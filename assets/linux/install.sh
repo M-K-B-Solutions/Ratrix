@@ -108,6 +108,9 @@ do_install() {
 
     install -Dm755 "${bin_src}" "${BIN_TARGET}"
     install -Dm644 "${desktop_src}" "${DESKTOP_TARGET}"
+    local escaped_bin
+    escaped_bin="$(printf '%s' "${BIN_TARGET}" | sed 's/[&|\\]/\\&/g')"
+    sed -i "s|^Exec=ratrix$|Exec=${escaped_bin}|" "${DESKTOP_TARGET}"
     install -Dm644 "${icons_dir}/ratrix.svg" "${SVG_TARGET}"
 
     for size in "${ICON_SIZES[@]}"; do
