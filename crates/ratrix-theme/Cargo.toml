@@ -1,0 +1,10 @@
+[package]
+name = "ratrix-theme"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "100% pure monochrome dark grayscale design tokens and typography for Ratrix"
+
+[lints]
+workspace = true

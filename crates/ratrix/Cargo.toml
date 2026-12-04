@@ -1,0 +1,46 @@
+[package]
+name = "ratrix"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[[bin]]
+name = "ratrix"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+dirs.workspace = true
+flume.workspace = true
+getrandom.workspace = true
+ratrix-core = { workspace = true, features = ["sdk"] }
+ratrix-media.workspace = true
+ratrix-rtc.workspace = true
+ratrix-theme.workspace = true
+ratrix-ui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+ksni = "0.3"
+notify-rust = { version = "4.11", default-features = false, features = ["z-with-tokio"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+notify-rust = { version = "4.11", default-features = false }
+tray-icon = "0.21"
+winreg = "0.56"
+
+[dev-dependencies]
+tempfile.workspace = true

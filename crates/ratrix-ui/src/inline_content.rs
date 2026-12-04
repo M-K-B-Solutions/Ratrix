@@ -1,0 +1,505 @@
+//! Pure inline `:shortcode:` message tokenizer for mixed text + custom emoji rendering.
+
+use std::collections::BTreeMap;
+
+use gpui::{div, prelude::*, px, AnyElement, ClipboardItem, Context, FontWeight, SharedString};
+use ratrix_core::{
+    is_safe_https_url, parse_message_markdown, validate_shortcode, InlineSpan, MarkdownBlock,
+    ResolvedPackEntry,
+};
+use ratrix_theme::{palette, spacing, typography};
+
+use crate::{
+    layouts::shared::render_mxc_image_box,
+    shell::RatrixShell,
+    style::{mono_ghost_button, mono_rgb},
+};
+
+/// Single visual token within a line of a timeline message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineSegment {
+    Text(String),
+    Emoji { shortcode: String, mxc_uri: String },
+}
+
+/// Tokenized multi-line representation of a text message body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenizedMessage {
+    pub lines: Vec<Vec<InlineSegment>>,
+    pub has_custom_emojis: bool,
+    pub is_jumbo_emoji_only: bool,
+}
+
+/// Tokenizes `body` into per-line segments, resolving `:shortcode:` tokens against:
+/// 1. Explicit per-event `data-mx-emoticon` `inline_emotes` (from remote senders), then
+/// 2. The room's inherited MSC2545 `room_emoticons`.
+///
+/// Preserves `::` sequences (`std::sync::Arc`), timestamps (`12:30:00`), and unknown
+/// `:shortcodes:` as plain text. When `has_custom_emojis` is false, callers can take the
+/// single-node text fast path.
+pub fn tokenize_message_lines(
+    body: &str,
+    inline_emotes: &BTreeMap<String, String>,
+    room_emoticons: &BTreeMap<String, ResolvedPackEntry>,
+) -> TokenizedMessage {
+    if !body.contains(':') || (inline_emotes.is_empty() && room_emoticons.is_empty()) {
+        return TokenizedMessage {
+            lines: Vec::new(),
+            has_custom_emojis: false,
+            is_jumbo_emoji_only: false,
+        };
+    }
+
+    let mut has_custom_emojis = false;
+    let mut emoji_count = 0usize;
+    let mut has_non_ws_text = false;
+    let mut lines = Vec::new();
+
+    for raw_line in body.split('\n') {
+        let mut raw_segments: Vec<InlineSegment> = Vec::new();
+        let bytes = raw_line.as_bytes();
+        let mut text_start = 0usize;
+        let mut cursor = 0usize;
+
+        while cursor < bytes.len() {
+            if bytes[cursor] == b':' {
+                if cursor + 1 < bytes.len() && bytes[cursor + 1] == b':' {
+                    cursor += 2;
+                    continue;
+                }
+                if let Some(rel_close) = bytes[cursor + 1..].iter().position(|&b| b == b':') {
+                    let close_idx = cursor + 1 + rel_close;
+                    let candidate = &raw_line[cursor + 1..close_idx];
+                    if validate_shortcode(candidate).is_ok() {
+                        let resolved_uri = inline_emotes.get(candidate).cloned().or_else(|| {
+                            room_emoticons
+                                .get(candidate)
+                                .map(|r| r.entry.mxc_uri.clone())
+                        });
+
+                        if let Some(mxc_uri) = resolved_uri {
+                            if cursor > text_start {
+                                let slice = &raw_line[text_start..cursor];
+                                if slice.chars().any(|c| !c.is_whitespace()) {
+                                    has_non_ws_text = true;
+                                }
+                                raw_segments.push(InlineSegment::Text(slice.to_owned()));
+                            }
+                            has_custom_emojis = true;
+                            emoji_count += 1;
+                            raw_segments.push(InlineSegment::Emoji {
+                                shortcode: candidate.to_owned(),
+                                mxc_uri,
+                            });
+                            cursor = close_idx + 1;
+                            text_start = cursor;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let ch_len = raw_line[cursor..].chars().next().map_or(1, char::len_utf8);
+            cursor += ch_len;
+        }
+
+        if text_start < raw_line.len() {
+            let slice = &raw_line[text_start..];
+            if slice.chars().any(|c| !c.is_whitespace()) {
+                has_non_ws_text = true;
+            }
+            raw_segments.push(InlineSegment::Text(slice.to_owned()));
+        }
+
+        // Split text segments into word-preserving tokens so flex-wrap wraps lines smoothly.
+        let mut wrapped_line = Vec::new();
+        for seg in raw_segments {
+            match seg {
+                InlineSegment::Emoji { .. } => wrapped_line.push(seg),
+                InlineSegment::Text(t) => push_wrap_tokens(&t, &mut wrapped_line),
+            }
+        }
+        lines.push(wrapped_line);
+    }
+
+    if !has_custom_emojis {
+        return TokenizedMessage {
+            lines: Vec::new(),
+            has_custom_emojis: false,
+            is_jumbo_emoji_only: false,
+        };
+    }
+
+    let is_jumbo_emoji_only = !has_non_ws_text && (1..=6).contains(&emoji_count);
+    TokenizedMessage {
+        lines,
+        has_custom_emojis: true,
+        is_jumbo_emoji_only,
+    }
+}
+
+fn push_wrap_tokens(text: &str, out: &mut Vec<InlineSegment>) {
+    let mut start = 0usize;
+    let mut chars = text.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        let is_ws = ch.is_whitespace();
+        let next_differs = chars
+            .peek()
+            .is_none_or(|(_, next_ch)| next_ch.is_whitespace() != is_ws);
+        if next_differs {
+            let end = idx + ch.len_utf8();
+            out.push(InlineSegment::Text(text[start..end].to_owned()));
+            start = end;
+        }
+    }
+}
+
+enum FlatInlineToken {
+    Word {
+        text: String,
+        bold: bool,
+        italic: bool,
+    },
+    InlineCode(String),
+    Link {
+        label: String,
+        url: String,
+    },
+    Emoji {
+        shortcode: String,
+        mxc_uri: String,
+    },
+}
+
+fn push_text_with_newlines(
+    s: &str,
+    bold: bool,
+    italic: bool,
+    lines: &mut Vec<Vec<FlatInlineToken>>,
+) {
+    let mut parts = s.split('\n').peekable();
+    while let Some(part) = parts.next() {
+        if !part.is_empty() {
+            // Split into word chunks preserving trailing/leading single spaces so flex-wrap lines flow cleanly.
+            let mut start = 0usize;
+            for (idx, ch) in part.char_indices() {
+                if ch == ' ' {
+                    let end = idx + 1;
+                    if end > start {
+                        lines.last_mut().unwrap().push(FlatInlineToken::Word {
+                            text: part[start..end].to_owned(),
+                            bold,
+                            italic,
+                        });
+                    }
+                    start = end;
+                }
+            }
+            if start < part.len() {
+                lines.last_mut().unwrap().push(FlatInlineToken::Word {
+                    text: part[start..].to_owned(),
+                    bold,
+                    italic,
+                });
+            }
+        }
+        if parts.peek().is_some() {
+            lines.push(Vec::new());
+        }
+    }
+}
+
+fn flatten_inline_spans(
+    spans: &[InlineSpan],
+    bold: bool,
+    italic: bool,
+    lines: &mut Vec<Vec<FlatInlineToken>>,
+) {
+    for span in spans {
+        match span {
+            InlineSpan::Text(t) => push_text_with_newlines(t, bold, italic, lines),
+            InlineSpan::Bold(inner) => flatten_inline_spans(inner, true, italic, lines),
+            InlineSpan::Italic(inner) => flatten_inline_spans(inner, bold, true, lines),
+            InlineSpan::InlineCode(code) => {
+                lines
+                    .last_mut()
+                    .unwrap()
+                    .push(FlatInlineToken::InlineCode(code.clone()));
+            }
+            InlineSpan::Link { label, url } => {
+                lines.last_mut().unwrap().push(FlatInlineToken::Link {
+                    label: label.clone(),
+                    url: url.clone(),
+                });
+            }
+            InlineSpan::CustomEmoji { shortcode, mxc_uri } => {
+                lines.last_mut().unwrap().push(FlatInlineToken::Emoji {
+                    shortcode: shortcode.clone(),
+                    mxc_uri: mxc_uri.clone(),
+                });
+            }
+        }
+    }
+}
+
+/// Renders a Matrix message body with safe monochrome Markdown, clickable `https://` links,
+/// fenced code blocks (`[COPY]`), and inline / jumbo MSC2545 custom emojis.
+pub fn render_markdown_message(
+    shell: &mut RatrixShell,
+    event_id: &str,
+    scope_prefix: &str,
+    body: &str,
+    inline_emotes: &BTreeMap<String, String>,
+    room_emoticons: &BTreeMap<String, ResolvedPackEntry>,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let parsed = parse_message_markdown(body, inline_emotes, room_emoticons);
+    if !parsed.has_rich_formatting {
+        return div()
+            .font_family(typography::FONT_UI_SANS)
+            .text_size(px(typography::TEXT_BASE))
+            .line_height(px(typography::LINE_HEIGHT_BODY))
+            .text_color(mono_rgb(palette::TEXT_PRIMARY))
+            .child(SharedString::from(body.to_owned()))
+            .into_any_element();
+    }
+
+    let emoji_px = if parsed.is_jumbo_emoji_only {
+        36.0
+    } else {
+        20.0
+    };
+
+    let mut block_els: Vec<AnyElement> = Vec::with_capacity(parsed.blocks.len());
+    for (block_idx, block) in parsed.blocks.into_iter().enumerate() {
+        match block {
+            MarkdownBlock::CodeBlock { language, code } => {
+                let header_tag = language
+                    .as_deref()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|l| l.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "code".to_owned());
+                let code_for_copy = code.clone();
+                block_els.push(
+                    div()
+                        .my(px(spacing::SPACE_MICRO))
+                        .bg(mono_rgb(palette::BG_VOID))
+                        .border_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_MICRO))
+                                .bg(mono_rgb(palette::BG_ELEVATED))
+                                .border_b_1()
+                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                                        .child(SharedString::from(header_tag)),
+                                )
+                                .child(
+                                    mono_ghost_button(
+                                        SharedString::from(format!(
+                                            "copy-code-{scope_prefix}-{event_id}-{block_idx}"
+                                        )),
+                                        "[COPY]",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |_, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                code_for_copy.clone(),
+                                            ));
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .p(px(spacing::SPACE_2))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .line_height(px(typography::LINE_HEIGHT_COMPACT))
+                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                .child(SharedString::from(code)),
+                        )
+                        .into_any_element(),
+                );
+            }
+            MarkdownBlock::Paragraph(spans) => {
+                let mut lines = vec![Vec::new()];
+                flatten_inline_spans(&spans, false, false, &mut lines);
+                for (line_idx, tokens) in lines.into_iter().enumerate() {
+                    if tokens.is_empty() {
+                        block_els.push(div().h(px(spacing::SPACE_1)).into_any_element());
+                        continue;
+                    }
+                    let mut row_els = Vec::with_capacity(tokens.len());
+                    for (tok_idx, tok) in tokens.into_iter().enumerate() {
+                        match tok {
+                            FlatInlineToken::Word { text, bold, italic } => {
+                                row_els.push(
+                                    div()
+                                        .font_family(typography::FONT_UI_SANS)
+                                        .text_size(px(typography::TEXT_BASE))
+                                        .line_height(px(typography::LINE_HEIGHT_BODY))
+                                        .text_color(mono_rgb(if bold {
+                                            palette::PURE_WHITE
+                                        } else {
+                                            palette::TEXT_PRIMARY
+                                        }))
+                                        .when(bold, |d| d.font_weight(FontWeight::BOLD))
+                                        .when(italic, |d| d.italic())
+                                        .child(SharedString::from(text))
+                                        .into_any_element(),
+                                );
+                            }
+                            FlatInlineToken::InlineCode(code) => {
+                                row_els.push(
+                                    div()
+                                        .px(px(spacing::SPACE_1))
+                                        .bg(mono_rgb(palette::BG_ELEVATED))
+                                        .border_1()
+                                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .child(SharedString::from(code))
+                                        .into_any_element(),
+                                );
+                            }
+                            FlatInlineToken::Link { label, url } => {
+                                let safe_url = url.clone();
+                                row_els.push(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "lnk-{scope_prefix}-{event_id}-{block_idx}-{line_idx}-{tok_idx}"
+                                        )))
+                                        .cursor_pointer()
+                                        .font_family(typography::FONT_UI_SANS)
+                                        .text_size(px(typography::TEXT_BASE))
+                                        .line_height(px(typography::LINE_HEIGHT_BODY))
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .underline()
+                                        .hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            if is_safe_https_url(&safe_url) {
+                                                cx.open_url(&safe_url);
+                                            }
+                                        }))
+                                        .child(SharedString::from(label))
+                                        .into_any_element(),
+                                );
+                            }
+                            FlatInlineToken::Emoji { shortcode, mxc_uri } => {
+                                let el_id = SharedString::from(format!(
+                                    "em-{scope_prefix}-{event_id}-{block_idx}-{line_idx}-{tok_idx}"
+                                ));
+                                row_els.push(render_mxc_image_box(
+                                    shell, el_id, &mxc_uri, &shortcode, emoji_px, emoji_px, false,
+                                ));
+                            }
+                        }
+                    }
+                    block_els.push(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_y(px(spacing::SPACE_MICRO))
+                            .children(row_els)
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_1))
+        .children(block_els)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use ratrix_core::{ImagePackEntry, ImagePackUsage, PackScope, ResolvedPackEntry};
+
+    use super::{tokenize_message_lines, InlineSegment};
+
+    fn room_emote(sc: &str, mxc: &str) -> (String, ResolvedPackEntry) {
+        (
+            sc.to_owned(),
+            ResolvedPackEntry {
+                entry: ImagePackEntry {
+                    shortcode: sc.to_owned(),
+                    mxc_uri: mxc.to_owned(),
+                    body: None,
+                    mime_type: Some("image/png".to_owned()),
+                    width: Some(32),
+                    height: Some(32),
+                    size_bytes: None,
+                    usage: ImagePackUsage::EMOTICON_ONLY,
+                },
+                scope: PackScope::Room {
+                    room_id: "!r:hs".to_owned(),
+                },
+                state_key: String::new(),
+                pack_name: "Default".to_owned(),
+                overridden_for_emoticon: false,
+                overridden_for_sticker: false,
+            },
+        )
+    }
+
+    #[test]
+    fn inline_tokenizer_preserves_plain_fast_path_and_detects_jumbo_emojis() {
+        let room_emotes = BTreeMap::from([
+            room_emote("ferris", "mxc://hs/ferris"),
+            room_emote("wave", "mxc://hs/wave"),
+        ]);
+        let empty = BTreeMap::new();
+
+        // Plain message with Rust path and timestamp takes fast path.
+        let plain =
+            tokenize_message_lines("std::sync::Arc at 12:30:00 :unknown:", &empty, &room_emotes);
+        assert!(!plain.has_custom_emojis);
+        assert!(!plain.is_jumbo_emoji_only);
+
+        // Adjacent custom emojis + only whitespace -> jumbo emoji mode!
+        let jumbo = tokenize_message_lines(":ferris::wave:  :ferris:", &empty, &room_emotes);
+        assert!(jumbo.has_custom_emojis);
+        assert!(jumbo.is_jumbo_emoji_only);
+        assert_eq!(jumbo.lines.len(), 1);
+        assert!(jumbo.lines[0].iter().any(|s| matches!(
+            s,
+            InlineSegment::Emoji { shortcode, mxc_uri } if shortcode == "ferris" && mxc_uri == "mxc://hs/ferris"
+        )));
+
+        // Mixed text & event inline_emotes overrides room emote
+        let event_emotes =
+            BTreeMap::from([("ferris".to_owned(), "mxc://hs/remote_ferris".to_owned())]);
+        let mixed = tokenize_message_lines("hello :ferris:\nstd::io", &event_emotes, &room_emotes);
+        assert!(mixed.has_custom_emojis);
+        assert!(!mixed.is_jumbo_emoji_only);
+        assert_eq!(mixed.lines.len(), 2);
+        assert!(mixed.lines[0].contains(&InlineSegment::Emoji {
+            shortcode: "ferris".to_owned(),
+            mxc_uri: "mxc://hs/remote_ferris".to_owned(),
+        }));
+        assert_eq!(
+            mixed.lines[1],
+            vec![InlineSegment::Text("std::io".to_owned())]
+        );
+    }
+}

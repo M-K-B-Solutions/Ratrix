@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Windows release packaging will be added once Windows testing completes post-v0.1.0-beta.
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpipewire-0.3-dev \
+            libdbus-1-dev \
+            libasound2-dev \
+            libsqlite3-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libfontconfig1-dev \
+            pkg-config \
+            libclang-dev \
+            binutils
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release -p ratrix --locked
+
+      - name: Verify dynamic PipeWire pw_init symbol
+        run: nm -D target/release/ratrix | grep -E '\bU pw_init\b'
+
+      - name: Package Linux release tarball
+        run: |
+          set -euo pipefail
+          STAGE_DIR="ratrix-${GITHUB_REF_NAME}-x86_64-linux"
+          TARBALL="${STAGE_DIR}.tar.gz"
+
+          rm -rf "${STAGE_DIR}" "${TARBALL}"
+          mkdir -p "${STAGE_DIR}/assets/linux" "${STAGE_DIR}/assets/icons"
+
+          install -m 0755 target/release/ratrix "${STAGE_DIR}/ratrix"
+          install -m 0755 assets/linux/install.sh "${STAGE_DIR}/assets/linux/install.sh"
+          install -m 0644 assets/linux/dev.ratrix.Ratrix.desktop "${STAGE_DIR}/assets/linux/dev.ratrix.Ratrix.desktop"
+          install -m 0644 assets/icons/ratrix.svg "${STAGE_DIR}/assets/icons/ratrix.svg"
+          for size in 16 24 32 48 64 128 256 512; do
+            install -m 0644 "assets/icons/ratrix-${size}.png" "${STAGE_DIR}/assets/icons/ratrix-${size}.png"
+          done
+          install -m 0644 README.md LICENSE-MIT LICENSE-APACHE THIRD_PARTY_LICENSES.md "${STAGE_DIR}/"
+
+          tar -czf "${TARBALL}" "${STAGE_DIR}"
+          rm -rf "${STAGE_DIR}"
+
+      - name: Smoke-test packaged installer and uninstaller
+        run: |
+          set -euo pipefail
+          STAGE_DIR="ratrix-${GITHUB_REF_NAME}-x86_64-linux"
+          TARBALL="${STAGE_DIR}.tar.gz"
+          SMOKE_EXTRACT="$(mktemp -d)"
+          SMOKE_HOME="/tmp/ratrix-smoke-home"
+
+          rm -rf "${SMOKE_HOME}"
+          mkdir -p "${SMOKE_HOME}"
+          tar -xzf "${TARBALL}" -C "${SMOKE_EXTRACT}"
+
+          (
+            unset XDG_DATA_HOME
+            export HOME="${SMOKE_HOME}"
+            cd "${SMOKE_EXTRACT}/${STAGE_DIR}"
+
+            ./assets/linux/install.sh
+            test -x "${SMOKE_HOME}/.local/bin/ratrix"
+            test -f "${SMOKE_HOME}/.local/share/applications/dev.ratrix.Ratrix.desktop"
+            test -f "${SMOKE_HOME}/.local/share/icons/hicolor/scalable/apps/ratrix.svg"
+            for size in 16 24 32 48 64 128 256 512; do
+              test -f "${SMOKE_HOME}/.local/share/icons/hicolor/${size}x${size}/apps/ratrix.png"
+            done
+
+            ./assets/linux/install.sh --uninstall
+            test ! -e "${SMOKE_HOME}/.local/bin/ratrix"
+            test ! -e "${SMOKE_HOME}/.local/share/applications/dev.ratrix.Ratrix.desktop"
+            test ! -e "${SMOKE_HOME}/.local/share/icons/hicolor/scalable/apps/ratrix.svg"
+            for size in 16 24 32 48 64 128 256 512; do
+              test ! -e "${SMOKE_HOME}/.local/share/icons/hicolor/${size}x${size}/apps/ratrix.png"
+            done
+          )
+
+          rm -rf "${SMOKE_EXTRACT}" "${SMOKE_HOME}"
+
+      - name: Upload Linux release tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ratrix-linux-x86_64
+          path: ratrix-${{ github.ref_name }}-x86_64-linux.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs:
+      - build-linux
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux release tarball artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ratrix-linux-x86_64
+          path: dist
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum ratrix-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            dist/ratrix-*.tar.gz
+            dist/SHA256SUMS.txt
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          generate_release_notes: true

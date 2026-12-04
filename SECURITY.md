@@ -1,0 +1,46 @@
+# Security Policy
+
+## Beta Security Disclaimer
+
+Ratrix `v0.1.0-beta` is a solo open-source public beta release. **It has not yet undergone a formal third-party cryptographic or security audit.** While Ratrix delegates core Matrix cryptography and transport primitives to audited upstream libraries (`matrix-sdk`, `vodozemac`, `rustls`, `livekit`) and enforces strict validation boundaries in application code, please evaluate your threat model accordingly before relying on a beta release for high-risk communications.
+
+---
+
+## Security Architecture Summary
+
+Ratrix is engineered around defense-in-depth and strict separation between UI rendering and cryptographic/network state:
+
+- **Matrix Messaging E2EE (`vodozemac`):** Olm/Megolm end-to-end encryption, cross-signing, SAS emoji/decimal verification, and recovery-key restore are provided by `matrix-sdk` (`0.19`) and `vodozemac`. Unverified states are surfaced explicitly (`[E2EE: UNVERIFIED]`) rather than hidden.
+- **MatrixRTC / LiveKit Media E2EE & Key Ratcheting:** Calls use per-participant 256-bit AES-GCM media encryption over LiveKit with RTP `FrameCryptor` key-index ratcheting (`mod 16` key ring) triggered automatically whenever a participant leaves a call, re-asserted across active local RTP senders.
+- **Olm Signalling & Membership Validation:** Inbound MatrixRTC encryption keys are accepted only when decrypted via Olm with an authenticated `sender_device` matching the payload `device_id` and verified against active room `m.call.member` state (`created_ts` forged-timestamp clamping included).
+- **Strict Focus & SFU URL Validation:** MSC4143 focus `service_url` values and `lk-jwt-service` LiveKit SFU URLs require `https://` / `wss://`. Plaintext `http://` / `ws://` is permitted strictly on explicit loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) for local development.
+- **Fail-Closed MSC4577 Soundboard:** Incoming `m.soundboard.play` packets on encrypted calls are dropped fail-closed (`UnencryptedInEncryptedCall`) if delivered unencrypted or over an unreliable data channel, alongside strict `mxc://` validation, payload size bounds (`<= 1 KiB`), per-sender mute, and token-bucket rate limiting.
+- **Split Local Media Cache (`SplitMediaCache`):** Public reusable assets (MSC2545 emojis/stickers, MSC4577 soundboard clips) live in a bounded plain LRU disk cache, while private room media uses either an OS-keyring-encrypted disk tier (`StoreCipher`) or `RamOnly` mode (zero disk writes; `Zeroizing<Vec<u8>>` in-memory LRU cleared on eviction or exit).
+- **Encrypted Session Persistence (`SessionEnvelopeV2`):** Persisted session envelopes (`ratrix_session.enc`) are encrypted with `StoreCipher` (`XChaCha20-Poly1305` + `200,000`-iteration `PBKDF2-HMAC-SHA256`), protected by an OS-keyring passphrase (`secret-service` / `kwallet` on Linux), and written atomically via sequence-numbered temporary files with `0600` permissions and `fsync` before `rename`.
+- **Secret Redaction in Diagnostics:** Token, credential, OpenID, SFU, and media-key structs implement custom redacted `Debug` formatting (`[REDACTED]`), and `scripts/perf_profile.py` scrubs bearer tokens and credentials from captured logs.
+- **Memory-Safety Boundary (`unsafe_code = "forbid"`):** The workspace enables `unsafe_code = "forbid"` in root `Cargo.toml` for `ratrix`, `ratrix-core`, `ratrix-rtc`, `ratrix-theme`, `ratrix-ui`, and `tests`. Only `ratrix-media` overrides this to `unsafe_code = "deny"` for bounded OS/FFI hardware probing (`VA-API`, `NVENC`) and explicit glibc `malloc_trim(0)` heap reclamation.
+
+---
+
+## Upstream Dependency Advisory Note (`RUSTSEC-2026-0459`)
+
+Locked builds currently resolve `libsqlite3-sys 0.38.2`, which is pinned transitively by upstream `matrix-sdk-sqlite 0.19.1` and flagged by `RUSTSEC-2026-0459` for its bundled SQLite C source.
+
+- **Linux impact:** Ratrix does **not** enable `libsqlite3-sys`'s `bundled` feature. Linux builds link dynamically against the host operating system's `libsqlite3.so` via `pkg-config` (`libsqlite3-dev`) rather than compiling the affected bundled C amalgamation. Keep your Linux distribution's `sqlite` package up to date.
+- We track upstream `matrix-sdk` releases to pick up newer `libsqlite3-sys` bounds as soon as they land.
+
+---
+
+## Reporting a Vulnerability
+
+**Please do not open public GitHub issues for security vulnerabilities.**
+
+Report security issues privately via **GitHub Private Vulnerability Reporting** on the repository:
+
+- https://github.com/M-K-B-Solutions/Ratrix/security/advisories/new
+
+When reporting, please include:
+1. A clear description of the vulnerability and its potential impact.
+2. Steps to reproduce or a minimal proof of concept.
+3. Your Ratrix version/commit, OS/Linux distribution, and desktop session (Wayland/X11).
+4. Any redacted logs (ensure access tokens, recovery keys, and private room IDs are removed).

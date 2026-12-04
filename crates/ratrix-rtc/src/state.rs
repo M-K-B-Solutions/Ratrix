@@ -1,0 +1,906 @@
+//! Pure deterministic [`RtcState`] and state-machine reducers decoupled from LiveKit/Matrix I/O.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ratrix_media::{HardwareCapabilities, DEFAULT_SOUNDBOARD_MASTER_VOLUME};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    encoder::{validate_screenshare_config, ResolvedScreensharePlan},
+    mixer::ParticipantAudioState,
+    protocol::{RtcEffect, RtcInternalEvent, RtcReduceOutcome},
+    signalling::LivekitFocusSpec,
+    soundboard::{validate_soundboard_volume, SoundboardPlayPayload},
+    telemetry::CallTelemetry,
+    voice::{VoiceInputMode, VoiceProfile},
+};
+
+/// Lifecycle state of the active MatrixRTC call.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallConnectionState {
+    #[default]
+    Idle,
+    DiscoveringFocus,
+    Joining,
+    Connected,
+    Reconnecting,
+    Failed(String),
+}
+
+impl CallConnectionState {
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        matches!(
+            self,
+            Self::DiscoveringFocus | Self::Joining | Self::Connected | Self::Reconnecting
+        )
+    }
+}
+
+/// Per-participant UI & audio routing snapshot inside [`RtcState`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParticipantState {
+    pub participant_id: String,
+    pub user_id: String,
+    pub device_id: String,
+    pub display_name: String,
+    pub audio: ParticipantAudioState,
+    pub is_speaking: bool,
+    pub mic_muted_remotely: bool,
+    pub has_screenshare_video: bool,
+    pub has_screenshare_audio: bool,
+    pub e2ee_key_installed: bool,
+    pub soundboard_muted: bool,
+}
+
+/// Deterministic RTC call state owned by `RtcActor` and mirrored to `ratrix-ui` over `RtcEvent`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RtcState {
+    pub connection: CallConnectionState,
+    pub active_room_id: Option<String>,
+    pub active_focus: Option<LivekitFocusSpec>,
+    pub local_participant_id: Option<String>,
+    pub mic_muted: bool,
+    pub deafened: bool,
+    pub mic_muted_before_deafen: Option<bool>,
+    pub voice_profile: VoiceProfile,
+    pub voice_input_mode: VoiceInputMode,
+    pub ptt_pressed: bool,
+    pub active_screenshare: Option<ResolvedScreensharePlan>,
+    pub participants: BTreeMap<String, ParticipantState>,
+    pub soundboard_master_volume: f32,
+    pub soundboard_muted_users: BTreeSet<String>,
+    pub telemetry: CallTelemetry,
+    pub hardware: HardwareCapabilities,
+    pub last_error: Option<String>,
+}
+
+impl RtcState {
+    pub fn new(hardware: HardwareCapabilities) -> Self {
+        Self {
+            connection: CallConnectionState::Idle,
+            active_room_id: None,
+            active_focus: None,
+            local_participant_id: None,
+            mic_muted: false,
+            deafened: false,
+            mic_muted_before_deafen: None,
+            voice_profile: VoiceProfile::default(),
+            voice_input_mode: VoiceInputMode::default(),
+            ptt_pressed: false,
+            active_screenshare: None,
+            participants: BTreeMap::new(),
+            soundboard_master_volume: DEFAULT_SOUNDBOARD_MASTER_VOLUME,
+            soundboard_muted_users: BTreeSet::new(),
+            telemetry: CallTelemetry::default(),
+            hardware,
+            last_error: None,
+        }
+    }
+
+    pub fn update_hardware_capabilities(&mut self, hardware: HardwareCapabilities) {
+        self.hardware = hardware;
+    }
+
+    /// Pure command reducer: validates commands and returns state changes + declarative effects.
+    pub fn reduce_command(&mut self, cmd: crate::protocol::RtcCommand) -> RtcReduceOutcome {
+        use crate::protocol::RtcCommand;
+
+        match cmd {
+            RtcCommand::JoinCall { room_id } => {
+                let trimmed = room_id.trim();
+                if trimmed.is_empty() {
+                    return self.fail_validation("join_call", "room_id must not be empty");
+                }
+                if self.connection.is_active() {
+                    if self.active_room_id.as_deref() == Some(trimmed) {
+                        return RtcReduceOutcome::noop();
+                    }
+                    return self.fail_validation(
+                        "join_call",
+                        format!(
+                            "already active in call `{}`",
+                            self.active_room_id.as_deref().unwrap_or("")
+                        ),
+                    );
+                }
+
+                self.connection = CallConnectionState::DiscoveringFocus;
+                self.active_room_id = Some(trimmed.to_owned());
+                self.active_focus = None;
+                self.local_participant_id = None;
+                self.participants.clear();
+                self.active_screenshare = None;
+                self.last_error = None;
+                self.telemetry = CallTelemetry::default();
+
+                RtcReduceOutcome::with_effect(
+                    true,
+                    RtcEffect::JoinRoomCall {
+                        room_id: trimmed.to_owned(),
+                        voice_profile: self.voice_profile,
+                        voice_input_mode: self.voice_input_mode,
+                    },
+                )
+            }
+            RtcCommand::LeaveCall => {
+                if !self.connection.is_active() && self.active_room_id.is_none() {
+                    return RtcReduceOutcome::noop();
+                }
+                self.reset_to_idle();
+                RtcReduceOutcome::with_effect(true, RtcEffect::LeaveRoomCall)
+            }
+            RtcCommand::SetMicMuted(muted) => {
+                if !muted && self.deafened {
+                    self.mic_muted = false;
+                    self.deafened = false;
+                    self.mic_muted_before_deafen = None;
+                    return RtcReduceOutcome {
+                        state_changed: true,
+                        effects: vec![
+                            RtcEffect::ApplyLocalMuteDeafen {
+                                mic_muted: false,
+                                deafened: false,
+                            },
+                            RtcEffect::SyncPlaybackMixerState,
+                        ],
+                        edge_events: Vec::new(),
+                    };
+                }
+                if self.mic_muted == muted {
+                    return RtcReduceOutcome::noop();
+                }
+                self.mic_muted = muted;
+                RtcReduceOutcome::with_effect(
+                    true,
+                    RtcEffect::ApplyLocalMuteDeafen {
+                        mic_muted: self.mic_muted,
+                        deafened: self.deafened,
+                    },
+                )
+            }
+            RtcCommand::SetDeafened(deafened) => {
+                if self.deafened == deafened {
+                    return RtcReduceOutcome::noop();
+                }
+                if deafened {
+                    self.mic_muted_before_deafen = Some(self.mic_muted);
+                    self.deafened = true;
+                    self.mic_muted = true;
+                    self.ptt_pressed = false;
+                } else {
+                    self.deafened = false;
+                    self.mic_muted = self.mic_muted_before_deafen.take().unwrap_or(false);
+                }
+                RtcReduceOutcome {
+                    state_changed: true,
+                    effects: vec![
+                        RtcEffect::ApplyLocalMuteDeafen {
+                            mic_muted: self.mic_muted,
+                            deafened: self.deafened,
+                        },
+                        RtcEffect::SyncPlaybackMixerState,
+                    ],
+                    edge_events: Vec::new(),
+                }
+            }
+            RtcCommand::SetVoiceProfile(profile) => {
+                if self.voice_profile == profile {
+                    return RtcReduceOutcome::noop();
+                }
+                self.voice_profile = profile;
+                if self.connection.is_active() {
+                    RtcReduceOutcome::with_effect(
+                        true,
+                        RtcEffect::UpdateMicrophoneProcessing { profile },
+                    )
+                } else {
+                    RtcReduceOutcome::changed()
+                }
+            }
+            RtcCommand::SetVoiceInputMode(mode) => {
+                if let Err(err) = mode.validate() {
+                    return self.fail_validation("voice_input_mode", err.to_string());
+                }
+                if self.voice_input_mode == mode {
+                    return RtcReduceOutcome::noop();
+                }
+                self.voice_input_mode = mode;
+                if !matches!(mode, VoiceInputMode::PushToTalk { .. }) {
+                    self.ptt_pressed = false;
+                }
+                RtcReduceOutcome::with_effect(true, RtcEffect::UpdateVoiceInputMode { mode })
+            }
+            RtcCommand::SetPttPressed(pressed) => {
+                if self.ptt_pressed == pressed {
+                    return RtcReduceOutcome::noop();
+                }
+                self.ptt_pressed = pressed;
+                RtcReduceOutcome::with_effect(true, RtcEffect::SetPttGate { pressed })
+            }
+            RtcCommand::StartScreenshare(cfg) => {
+                if self.connection != CallConnectionState::Connected {
+                    return self.fail_validation(
+                        "screenshare",
+                        "cannot start screenshare while call is not connected",
+                    );
+                }
+                match validate_screenshare_config(&cfg, &self.hardware) {
+                    Ok(plan) => {
+                        let restart = self.active_screenshare.is_some();
+                        self.active_screenshare = Some(plan.clone());
+                        RtcReduceOutcome::with_effect(
+                            true,
+                            RtcEffect::StartOrUpdateScreenshare { plan, restart },
+                        )
+                    }
+                    Err(err) => self.fail_validation("screenshare", err.to_string()),
+                }
+            }
+            RtcCommand::UpdateScreenshare(cfg) => {
+                if self.active_screenshare.is_none() {
+                    return self.fail_validation("screenshare", "no active screenshare to update");
+                }
+                match validate_screenshare_config(&cfg, &self.hardware) {
+                    Ok(plan) => {
+                        self.active_screenshare = Some(plan.clone());
+                        RtcReduceOutcome::with_effect(
+                            true,
+                            RtcEffect::StartOrUpdateScreenshare {
+                                plan,
+                                restart: true,
+                            },
+                        )
+                    }
+                    Err(err) => self.fail_validation("screenshare", err.to_string()),
+                }
+            }
+            RtcCommand::StopScreenshare => {
+                if self.active_screenshare.take().is_some() {
+                    self.clear_video_telemetry();
+                    RtcReduceOutcome::with_effect(true, RtcEffect::StopScreenshare)
+                } else if self.connection.is_active() {
+                    RtcReduceOutcome::with_effect(false, RtcEffect::StopScreenshare)
+                } else {
+                    RtcReduceOutcome::noop()
+                }
+            }
+            RtcCommand::SetLocalScreensharePreviewEnabled(enabled) => {
+                RtcReduceOutcome::with_effect(
+                    false,
+                    RtcEffect::SetLocalScreensharePreviewEnabled(enabled),
+                )
+            }
+            RtcCommand::SetParticipantVoiceVolume {
+                participant_id,
+                volume,
+            } => self
+                .update_participant_audio(&participant_id, |audio| audio.set_voice_volume(volume)),
+            RtcCommand::SetParticipantVoiceMuted {
+                participant_id,
+                muted,
+            } => self.update_participant_audio(&participant_id, |audio| {
+                audio.voice_muted = muted;
+                Ok(())
+            }),
+            RtcCommand::SetParticipantStreamVolume {
+                participant_id,
+                volume,
+            } => self
+                .update_participant_audio(&participant_id, |audio| audio.set_stream_volume(volume)),
+            RtcCommand::SetParticipantStreamMuted {
+                participant_id,
+                muted,
+            } => self.update_participant_audio(&participant_id, |audio| {
+                audio.stream_muted = muted;
+                Ok(())
+            }),
+            RtcCommand::PlaySoundboardClip { url, shortcode } => {
+                if self.connection != CallConnectionState::Connected {
+                    return self.fail_validation(
+                        "soundboard",
+                        "join a connected voice call before playing soundboard clips",
+                    );
+                }
+                match SoundboardPlayPayload::new(url, shortcode) {
+                    Ok(payload) => RtcReduceOutcome::with_effect(
+                        false,
+                        RtcEffect::PublishSoundboardPlay { payload },
+                    ),
+                    Err(err) => self.fail_validation("soundboard", err.to_string()),
+                }
+            }
+            RtcCommand::SetSoundboardMasterVolume(volume) => {
+                match validate_soundboard_volume(volume) {
+                    Ok(valid) => {
+                        if (self.soundboard_master_volume - valid).abs() < 1e-6 {
+                            return RtcReduceOutcome::noop();
+                        }
+                        self.soundboard_master_volume = valid;
+                        RtcReduceOutcome::changed()
+                    }
+                    Err(err) => self.fail_validation("soundboard", err.to_string()),
+                }
+            }
+            RtcCommand::SetParticipantSoundboardMuted { user_id, muted } => {
+                let trimmed = user_id.trim();
+                if trimmed.is_empty() {
+                    return RtcReduceOutcome::noop();
+                }
+                let changed = if muted {
+                    self.soundboard_muted_users.insert(trimmed.to_owned())
+                } else {
+                    self.soundboard_muted_users.remove(trimmed)
+                };
+                for p in self.participants.values_mut() {
+                    if p.user_id == trimmed || p.participant_id == trimmed {
+                        p.soundboard_muted = muted;
+                    }
+                }
+                if changed {
+                    RtcReduceOutcome::changed()
+                } else {
+                    RtcReduceOutcome::noop()
+                }
+            }
+            RtcCommand::DismissError => {
+                if self.last_error.is_none()
+                    && !matches!(self.connection, CallConnectionState::Failed(_))
+                {
+                    return RtcReduceOutcome::noop();
+                }
+                self.last_error = None;
+                if matches!(self.connection, CallConnectionState::Failed(_)) {
+                    self.connection = CallConnectionState::Idle;
+                }
+                RtcReduceOutcome::changed()
+            }
+            RtcCommand::Shutdown => {
+                self.reset_to_idle();
+                RtcReduceOutcome::with_effect(true, RtcEffect::ShutdownActor)
+            }
+        }
+    }
+
+    /// Pure internal event reducer driven by async MatrixRTC / LiveKit workers.
+    pub fn reduce_internal_event(&mut self, event: RtcInternalEvent) -> RtcReduceOutcome {
+        match event {
+            RtcInternalEvent::FocusDiscovered { room_id, focus } => {
+                if self.active_room_id.as_deref() != Some(room_id.as_str()) {
+                    return RtcReduceOutcome::noop();
+                }
+                self.active_focus = Some(focus);
+                self.connection = CallConnectionState::Joining;
+                RtcReduceOutcome::changed()
+            }
+            RtcInternalEvent::TransportConnected {
+                room_id,
+                local_participant_id,
+                e2ee_status,
+            } => {
+                if self.active_room_id.as_deref() != Some(room_id.as_str()) {
+                    return RtcReduceOutcome::noop();
+                }
+                self.connection = CallConnectionState::Connected;
+                self.local_participant_id = Some(local_participant_id);
+                self.telemetry.e2ee_status = e2ee_status;
+                RtcReduceOutcome::changed()
+            }
+            RtcInternalEvent::TransportReconnecting => {
+                if self.connection.is_active() {
+                    self.connection = CallConnectionState::Reconnecting;
+                    RtcReduceOutcome::changed()
+                } else {
+                    RtcReduceOutcome::noop()
+                }
+            }
+            RtcInternalEvent::TransportReconnected => {
+                if self.connection == CallConnectionState::Reconnecting {
+                    self.connection = CallConnectionState::Connected;
+                    RtcReduceOutcome::changed()
+                } else {
+                    RtcReduceOutcome::noop()
+                }
+            }
+            RtcInternalEvent::TransportDisconnected { reason } => {
+                if !self.connection.is_active() {
+                    return RtcReduceOutcome::noop();
+                }
+                self.reset_to_idle();
+                if let Some(msg) = reason {
+                    self.connection = CallConnectionState::Failed(msg.clone());
+                    self.last_error = Some(msg);
+                }
+                RtcReduceOutcome::changed()
+            }
+            RtcInternalEvent::MatrixMembersUpdated(_members) => RtcReduceOutcome::noop(),
+            RtcInternalEvent::RemoteParticipantConnected {
+                participant_id,
+                user_id,
+                device_id,
+                display_name,
+            } => {
+                let soundboard_muted = self.soundboard_muted_users.contains(&user_id)
+                    || self.soundboard_muted_users.contains(&participant_id);
+                let entry = self
+                    .participants
+                    .entry(participant_id.clone())
+                    .or_insert_with(|| ParticipantState {
+                        participant_id,
+                        user_id: user_id.clone(),
+                        device_id,
+                        display_name: display_name.unwrap_or_else(|| user_id.clone()),
+                        audio: ParticipantAudioState::default(),
+                        is_speaking: false,
+                        mic_muted_remotely: false,
+                        has_screenshare_video: false,
+                        has_screenshare_audio: false,
+                        e2ee_key_installed: false,
+                        soundboard_muted,
+                    });
+                let _ = entry;
+                RtcReduceOutcome::changed()
+            }
+            RtcInternalEvent::RemoteParticipantDisconnected { participant_id } => {
+                if self.participants.remove(&participant_id).is_some() {
+                    RtcReduceOutcome::with_effect(true, RtcEffect::SyncPlaybackMixerState)
+                } else {
+                    RtcReduceOutcome::noop()
+                }
+            }
+            RtcInternalEvent::RemoteScreenshareVideoState {
+                participant_id,
+                active,
+            } => {
+                if let Some(p) = self.participants.get_mut(&participant_id) {
+                    if p.has_screenshare_video != active {
+                        p.has_screenshare_video = active;
+                        return RtcReduceOutcome::changed();
+                    }
+                }
+                RtcReduceOutcome::noop()
+            }
+            RtcInternalEvent::RemoteScreenshareAudioState {
+                participant_id,
+                active,
+            } => {
+                if let Some(p) = self.participants.get_mut(&participant_id) {
+                    if p.has_screenshare_audio != active {
+                        p.has_screenshare_audio = active;
+                        return RtcReduceOutcome::changed();
+                    }
+                }
+                RtcReduceOutcome::noop()
+            }
+            RtcInternalEvent::RemoteParticipantSpeaking {
+                participant_id,
+                speaking,
+            } => {
+                if let Some(p) = self.participants.get_mut(&participant_id) {
+                    if p.is_speaking != speaking {
+                        p.is_speaking = speaking;
+                        return RtcReduceOutcome::changed();
+                    }
+                }
+                RtcReduceOutcome::noop()
+            }
+            RtcInternalEvent::RemoteParticipantMicMuted {
+                participant_id,
+                muted,
+            } => {
+                if let Some(p) = self.participants.get_mut(&participant_id) {
+                    if p.mic_muted_remotely != muted {
+                        p.mic_muted_remotely = muted;
+                        return RtcReduceOutcome::changed();
+                    }
+                }
+                RtcReduceOutcome::noop()
+            }
+            RtcInternalEvent::E2eeStatusUpdated {
+                status,
+                verified_peers,
+            } => {
+                let mut changed = self.telemetry.e2ee_status != status;
+                self.telemetry.e2ee_status = status;
+                for p in self.participants.values_mut() {
+                    let installed = verified_peers
+                        .iter()
+                        .any(|(u, d)| u == &p.user_id && d == &p.device_id);
+                    if p.e2ee_key_installed != installed {
+                        p.e2ee_key_installed = installed;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    RtcReduceOutcome::changed()
+                } else {
+                    RtcReduceOutcome::noop()
+                }
+            }
+            RtcInternalEvent::TelemetryUpdated(telemetry) => {
+                self.telemetry = telemetry;
+                RtcReduceOutcome::noop()
+            }
+            RtcInternalEvent::PttStateChanged(pressed) => {
+                let effective = pressed && !self.deafened;
+                if self.ptt_pressed == effective {
+                    return RtcReduceOutcome::noop();
+                }
+                self.ptt_pressed = effective;
+                RtcReduceOutcome::changed()
+            }
+            RtcInternalEvent::ScreenshareFailed { message } => {
+                self.active_screenshare = None;
+                self.clear_video_telemetry();
+                self.last_error = Some(message.clone());
+                RtcReduceOutcome {
+                    state_changed: true,
+                    effects: Vec::new(),
+                    edge_events: vec![("screenshare".to_owned(), message)],
+                }
+            }
+            RtcInternalEvent::Error {
+                scope,
+                message,
+                fatal,
+            } => {
+                self.last_error = Some(message.clone());
+                if fatal {
+                    self.reset_to_idle();
+                    self.connection = CallConnectionState::Failed(message.clone());
+                    self.last_error = Some(message.clone());
+                }
+                RtcReduceOutcome {
+                    state_changed: true,
+                    effects: Vec::new(),
+                    edge_events: vec![(scope, message)],
+                }
+            }
+        }
+    }
+
+    fn update_participant_audio<F>(&mut self, participant_id: &str, f: F) -> RtcReduceOutcome
+    where
+        F: FnOnce(&mut ParticipantAudioState) -> Result<(), crate::error::RtcValidationError>,
+    {
+        let Some(participant) = self.participants.get_mut(participant_id) else {
+            return RtcReduceOutcome::noop();
+        };
+        if let Err(err) = f(&mut participant.audio) {
+            return self.fail_validation("participant_audio", err.to_string());
+        }
+        RtcReduceOutcome::with_effect(true, RtcEffect::SyncPlaybackMixerState)
+    }
+
+    fn fail_validation(&mut self, scope: &str, message: impl Into<String>) -> RtcReduceOutcome {
+        let msg = message.into();
+        self.last_error = Some(msg.clone());
+        RtcReduceOutcome {
+            state_changed: true,
+            effects: Vec::new(),
+            edge_events: vec![(scope.to_owned(), msg)],
+        }
+    }
+
+    fn clear_video_telemetry(&mut self) {
+        self.telemetry.video_codec = None;
+        self.telemetry.resolution = None;
+        self.telemetry.fps = 0.0;
+        self.telemetry.video_bitrate_kbps = 0;
+        self.telemetry.encoder_backend = None;
+        self.telemetry.encoder_implementation = None;
+    }
+
+    fn reset_to_idle(&mut self) {
+        self.connection = CallConnectionState::Idle;
+        self.active_room_id = None;
+        self.active_focus = None;
+        self.local_participant_id = None;
+        self.ptt_pressed = false;
+        self.active_screenshare = None;
+        self.participants.clear();
+        self.telemetry = CallTelemetry::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratrix_media::{software_fallback_encoder, EncoderBackend, VideoCodec};
+
+    use super::*;
+    use crate::{
+        encoder::{FrameRatePreset, ResolutionPreset, ScreenshareConfig},
+        protocol::RtcCommand,
+        telemetry::CallE2eeStatus,
+    };
+
+    fn test_state() -> RtcState {
+        RtcState::new(HardwareCapabilities {
+            gpus: vec![],
+            encoders: vec![software_fallback_encoder()],
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn join_screenshare_participant_audio_and_leave_transitions() {
+        let mut state = test_state();
+
+        // Cannot start screenshare before call is Connected.
+        let early =
+            state.reduce_command(RtcCommand::StartScreenshare(ScreenshareConfig::default()));
+        assert!(!early.edge_events.is_empty());
+        assert!(state.active_screenshare.is_none());
+
+        // Join transitions to DiscoveringFocus.
+        let join = state.reduce_command(RtcCommand::JoinCall {
+            room_id: "!voice:localhost:8008".to_owned(),
+        });
+        assert_eq!(state.connection, CallConnectionState::DiscoveringFocus);
+        assert_eq!(join.effects.len(), 1);
+
+        state.reduce_internal_event(RtcInternalEvent::FocusDiscovered {
+            room_id: "!voice:localhost:8008".to_owned(),
+            focus: LivekitFocusSpec {
+                alias: "!voice:localhost:8008".to_owned(),
+                service_url: "http://localhost:8080".to_owned(),
+            },
+        });
+        assert_eq!(state.connection, CallConnectionState::Joining);
+
+        state.reduce_internal_event(RtcInternalEvent::TransportConnected {
+            room_id: "!voice:localhost:8008".to_owned(),
+            local_participant_id: "@alice:localhost:8008:ADEV".to_owned(),
+            e2ee_status: CallE2eeStatus::Locked {
+                cipher: "AES-GCM".to_owned(),
+                peers_verified: 0,
+            },
+        });
+        assert_eq!(state.connection, CallConnectionState::Connected);
+
+        // Start screenshare validates against HardwareCapabilities.
+        let share = state.reduce_command(RtcCommand::StartScreenshare(ScreenshareConfig {
+            codec: VideoCodec::Vp9,
+            resolution: ResolutionPreset::P1080,
+            fps: FrameRatePreset::Fps60,
+            max_bitrate_bps: 6_000_000,
+            simulcast: true,
+            preferred_backend: Some(EncoderBackend::Software),
+            include_system_audio: true,
+        }));
+        assert!(share.edge_events.is_empty());
+        assert_eq!(
+            state
+                .active_screenshare
+                .as_ref()
+                .unwrap()
+                .selected_encoder
+                .backend,
+            EncoderBackend::Software
+        );
+
+        // Remote participant joins -> independent Voice vs Stream audio adjustments.
+        state.reduce_internal_event(RtcInternalEvent::RemoteParticipantConnected {
+            participant_id: "@bob:localhost:8008:BDEV".to_owned(),
+            user_id: "@bob:localhost:8008".to_owned(),
+            device_id: "BDEV".to_owned(),
+            display_name: Some("Bob".to_owned()),
+        });
+        let v = state.reduce_command(RtcCommand::SetParticipantVoiceVolume {
+            participant_id: "@bob:localhost:8008:BDEV".to_owned(),
+            volume: 1.5,
+        });
+        assert_eq!(v.effects, vec![RtcEffect::SyncPlaybackMixerState]);
+        let s = state.reduce_command(RtcCommand::SetParticipantStreamMuted {
+            participant_id: "@bob:localhost:8008:BDEV".to_owned(),
+            muted: true,
+        });
+        assert_eq!(s.effects, vec![RtcEffect::SyncPlaybackMixerState]);
+
+        let bob = &state.participants["@bob:localhost:8008:BDEV"];
+        assert_eq!(bob.audio.voice_volume, 1.5);
+        assert!(!bob.audio.voice_muted);
+        assert!(bob.audio.stream_muted);
+
+        // Leave resets cleanly.
+        let leave = state.reduce_command(RtcCommand::LeaveCall);
+        assert_eq!(state.connection, CallConnectionState::Idle);
+        assert!(state.participants.is_empty());
+        assert!(state.active_screenshare.is_none());
+        assert_eq!(leave.effects, vec![RtcEffect::LeaveRoomCall]);
+    }
+
+    #[test]
+    fn deafen_saves_unmuted_mic_and_undeafen_restores_unmuted() {
+        let mut state = test_state();
+        assert!(!state.mic_muted);
+        assert!(!state.deafened);
+
+        let d1 = state.reduce_command(RtcCommand::SetDeafened(true));
+        assert!(d1.state_changed);
+        assert!(state.deafened);
+        assert!(state.mic_muted);
+        assert_eq!(state.mic_muted_before_deafen, Some(false));
+        assert_eq!(
+            d1.effects,
+            vec![
+                RtcEffect::ApplyLocalMuteDeafen {
+                    mic_muted: true,
+                    deafened: true,
+                },
+                RtcEffect::SyncPlaybackMixerState,
+            ]
+        );
+
+        let d0 = state.reduce_command(RtcCommand::SetDeafened(false));
+        assert!(d0.state_changed);
+        assert!(!state.deafened);
+        assert!(!state.mic_muted);
+        assert_eq!(state.mic_muted_before_deafen, None);
+        assert_eq!(
+            d0.effects,
+            vec![
+                RtcEffect::ApplyLocalMuteDeafen {
+                    mic_muted: false,
+                    deafened: false,
+                },
+                RtcEffect::SyncPlaybackMixerState,
+            ]
+        );
+    }
+
+    #[test]
+    fn deafen_saves_muted_mic_and_undeafen_keeps_mic_muted() {
+        let mut state = test_state();
+        state.reduce_command(RtcCommand::SetMicMuted(true));
+        assert!(state.mic_muted);
+
+        let d1 = state.reduce_command(RtcCommand::SetDeafened(true));
+        assert!(d1.state_changed);
+        assert!(state.deafened);
+        assert!(state.mic_muted);
+        assert_eq!(state.mic_muted_before_deafen, Some(true));
+
+        let d0 = state.reduce_command(RtcCommand::SetDeafened(false));
+        assert!(d0.state_changed);
+        assert!(!state.deafened);
+        assert!(state.mic_muted);
+        assert_eq!(state.mic_muted_before_deafen, None);
+        assert_eq!(
+            d0.effects,
+            vec![
+                RtcEffect::ApplyLocalMuteDeafen {
+                    mic_muted: true,
+                    deafened: false,
+                },
+                RtcEffect::SyncPlaybackMixerState,
+            ]
+        );
+    }
+
+    #[test]
+    fn manual_mic_unmute_while_deafened_disables_deafen() {
+        for initially_muted in [false, true] {
+            let mut state = test_state();
+            if initially_muted {
+                state.reduce_command(RtcCommand::SetMicMuted(true));
+            }
+            state.reduce_command(RtcCommand::SetDeafened(true));
+            assert!(state.deafened);
+            assert!(state.mic_muted);
+
+            let unmute = state.reduce_command(RtcCommand::SetMicMuted(false));
+            assert!(unmute.state_changed);
+            assert!(!state.deafened);
+            assert!(!state.mic_muted);
+            assert_eq!(state.mic_muted_before_deafen, None);
+            assert_eq!(
+                unmute.effects,
+                vec![
+                    RtcEffect::ApplyLocalMuteDeafen {
+                        mic_muted: false,
+                        deafened: false,
+                    },
+                    RtcEffect::SyncPlaybackMixerState,
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn idempotent_deafen_does_not_clobber_saved_mic_state() {
+        let mut state = test_state();
+        state.reduce_command(RtcCommand::SetDeafened(true));
+        assert_eq!(state.mic_muted_before_deafen, Some(false));
+
+        let second = state.reduce_command(RtcCommand::SetDeafened(true));
+        assert!(!second.state_changed);
+        assert!(second.effects.is_empty());
+        assert_eq!(state.mic_muted_before_deafen, Some(false));
+    }
+
+    #[test]
+    fn stop_screenshare_is_idempotent_while_connected_and_clears_video_telemetry() {
+        let mut state = test_state();
+        state.reduce_command(RtcCommand::JoinCall {
+            room_id: "!voice:localhost:8008".to_owned(),
+        });
+        state.reduce_internal_event(RtcInternalEvent::TransportConnected {
+            room_id: "!voice:localhost:8008".to_owned(),
+            local_participant_id: "@alice:localhost:8008:ADEV".to_owned(),
+            e2ee_status: CallE2eeStatus::Locked {
+                cipher: "AES-GCM".to_owned(),
+                peers_verified: 0,
+            },
+        });
+        state.reduce_command(RtcCommand::StartScreenshare(ScreenshareConfig::default()));
+        state.telemetry.video_codec = Some(VideoCodec::H264);
+        state.telemetry.resolution = Some((1920, 1080));
+        state.telemetry.fps = 60.0;
+        state.telemetry.video_bitrate_kbps = 4_500;
+        state.telemetry.encoder_backend = Some(EncoderBackend::Software);
+
+        let first = state.reduce_command(RtcCommand::StopScreenshare);
+        assert!(first.state_changed);
+        assert_eq!(first.effects, vec![RtcEffect::StopScreenshare]);
+        assert!(state.active_screenshare.is_none());
+        assert_eq!(state.telemetry.video_codec, None);
+        assert_eq!(state.telemetry.resolution, None);
+        assert_eq!(state.telemetry.video_bitrate_kbps, 0);
+
+        let second = state.reduce_command(RtcCommand::StopScreenshare);
+        assert!(!second.state_changed);
+        assert_eq!(second.effects, vec![RtcEffect::StopScreenshare]);
+    }
+
+    #[test]
+    fn screenshare_failed_clears_active_screenshare_and_video_telemetry() {
+        let mut state = test_state();
+        state.reduce_command(RtcCommand::JoinCall {
+            room_id: "!voice:localhost:8008".to_owned(),
+        });
+        state.reduce_internal_event(RtcInternalEvent::TransportConnected {
+            room_id: "!voice:localhost:8008".to_owned(),
+            local_participant_id: "@alice:localhost:8008:ADEV".to_owned(),
+            e2ee_status: CallE2eeStatus::Locked {
+                cipher: "AES-GCM".to_owned(),
+                peers_verified: 0,
+            },
+        });
+        state.reduce_command(RtcCommand::StartScreenshare(ScreenshareConfig::default()));
+        state.telemetry.video_codec = Some(VideoCodec::Vp8);
+        assert!(state.active_screenshare.is_some());
+
+        let fail = state.reduce_internal_event(RtcInternalEvent::ScreenshareFailed {
+            message: "portal cancelled".to_owned(),
+        });
+        assert!(fail.state_changed);
+        assert!(state.active_screenshare.is_none());
+        assert_eq!(state.telemetry.video_codec, None);
+        assert_eq!(state.last_error.as_deref(), Some("portal cancelled"));
+        assert_eq!(
+            fail.edge_events,
+            vec![("screenshare".to_owned(), "portal cancelled".to_owned())]
+        );
+    }
+}

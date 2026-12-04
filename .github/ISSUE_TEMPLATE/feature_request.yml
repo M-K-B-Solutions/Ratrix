@@ -1,0 +1,35 @@
+name: Feature Request
+description: Propose an improvement or new Matrix / MatrixRTC capability aligned with Ratrix's architecture
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check [docs/SPEC.md](https://github.com/M-K-B-Solutions/Ratrix/blob/main/docs/SPEC.md) before opening a feature request.
+        Ratrix enforces a pure-Rust GPUI stack, 100% pure-monochrome dark UI (`0px` corners), and Linux/Windows-only scope (no macOS).
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem / Use Case
+      description: What workflow or Matrix/MatrixRTC gap does this address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Behavior
+      description: Describe how this should behave in the UI or core/RTC layer.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered & Spec Alignment
+      description: Any relevant Matrix MSCs, monochrome UI considerations, or alternatives you considered.
+    validations:
+      required: false

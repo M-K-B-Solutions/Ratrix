@@ -1,0 +1,2594 @@
+//! Bounded `flume` channel bridge and background Tokio `CoreActor<B>`.
+
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+use tokio::{
+    sync::mpsc,
+    task::{JoinHandle, JoinSet},
+};
+
+use crate::{
+    backend::{
+        BackendError, CreateRoomRequest, EditMessageRequest, LoginConfig, MatrixBackend,
+        OAuthLoginConfig, RestoreConfig, SendAttachmentRequest, SendMessageRequest,
+        SendStickerRequest,
+    },
+    cache::SplitMediaCache,
+    image_pack::{ImagePack, ImagePackEntry},
+    protocol::{BackendEffect, BackendEvent, CoreCommand, CoreEvent, ReduceOutcome},
+    soundboard_pack::{SoundboardClipEntry, SoundboardPack},
+    state::AppState,
+};
+
+/// Maximum encrypted private image attachment size (16 MiB) decoded into inline UI previews.
+pub const MAX_PRIVATE_IMAGE_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bounded channel capacity between GPUI foreground thread and Tokio background actor.
+pub const BOUNDED_CHANNEL_CAPACITY: usize = 256;
+
+/// Internal bounded channel capacity for normalized `MatrixBackend` stream events.
+pub const BACKEND_EVENT_CAPACITY: usize = 512;
+
+/// Bounded queue capacity for serialized room image-pack / soundboard state writes.
+pub const PACK_WRITE_CHANNEL_CAPACITY: usize = 64;
+
+/// Bounded queue capacity for pack upload completion / write-finished notifications back to `CoreActor`.
+pub const PACK_ACTOR_MSG_CHANNEL_CAPACITY: usize = 128;
+
+/// Foreground UI half of the bounded `flume` bridge (zero `tokio` or `matrix-sdk` coupling).
+#[derive(Clone)]
+pub struct UiBridge {
+    pub cmd_tx: flume::Sender<CoreCommand>,
+    pub evt_rx: flume::Receiver<CoreEvent>,
+}
+
+impl UiBridge {
+    /// Non-blocking command dispatch suitable for GPUI click and keystroke handlers.
+    pub fn send(&self, cmd: CoreCommand) {
+        if let Err(err) = self.cmd_tx.try_send(cmd) {
+            tracing::warn!(
+                ?err,
+                "Dropped CoreCommand because bounded core channel is full or closed"
+            );
+        }
+    }
+}
+
+/// Background Tokio worker half of the bounded `flume` bridge.
+pub struct CoreWorkerEndpoints {
+    pub cmd_rx: flume::Receiver<CoreCommand>,
+    pub evt_tx: flume::Sender<CoreEvent>,
+}
+
+/// Creates the bounded `CoreCommand` and `CoreEvent` channel pair.
+pub fn create_bridge() -> (UiBridge, CoreWorkerEndpoints) {
+    let (cmd_tx, cmd_rx) = flume::bounded(BOUNDED_CHANNEL_CAPACITY);
+    let (evt_tx, evt_rx) = flume::bounded(BOUNDED_CHANNEL_CAPACITY);
+    (
+        UiBridge { cmd_tx, evt_rx },
+        CoreWorkerEndpoints { cmd_rx, evt_tx },
+    )
+}
+
+/// Runs the background core actor loop on the dedicated Tokio runtime, multiplexing
+/// foreground [`CoreCommand`]s and asynchronous [`BackendEvent`]s through pure reducers.
+pub async fn run_core_actor<B: MatrixBackend>(
+    state: AppState,
+    backend: Arc<B>,
+    endpoints: CoreWorkerEndpoints,
+) {
+    run_core_actor_with_cache(
+        state,
+        backend,
+        SplitMediaCache::new_ephemeral_ram_only(),
+        endpoints,
+    )
+    .await;
+}
+
+/// Runs the background core actor loop with an explicit [`SplitMediaCache`] instance.
+pub async fn run_core_actor_with_cache<B: MatrixBackend>(
+    mut state: AppState,
+    backend: Arc<B>,
+    media_cache: Arc<SplitMediaCache>,
+    endpoints: CoreWorkerEndpoints,
+) {
+    let (backend_evt_tx, backend_evt_rx) = flume::bounded::<BackendEvent>(BACKEND_EVENT_CAPACITY);
+    let mut effect_tasks: JoinSet<()> = JoinSet::new();
+    let (pack_tx_inner, pack_rx) = mpsc::channel::<PackWriteOp>(PACK_WRITE_CHANNEL_CAPACITY);
+    let (pack_msg_tx, mut pack_msg_rx) =
+        mpsc::channel::<PackActorMsg>(PACK_ACTOR_MSG_CHANNEL_CAPACITY);
+    let mut pack_tx = Some(pack_tx_inner);
+    let mut pack_writer_handle = Some(tokio::spawn(run_pack_writer_task(
+        Arc::clone(&backend),
+        backend_evt_tx.clone(),
+        pack_msg_tx.clone(),
+        pack_rx,
+    )));
+    let mut pack_coord = PackCoordinator::default();
+
+    tracing::info!(
+        layout = state.layout.code(),
+        e2ee = state.e2ee.tag(),
+        "ratrix-core background actor started"
+    );
+
+    loop {
+        let outcome = tokio::select! {
+            biased;
+            cmd_res = endpoints.cmd_rx.recv_async() => {
+                match cmd_res {
+                    Ok(cmd) => state.reduce_command(cmd),
+                    Err(_) => {
+                        tracing::info!("UI command sender closed; shutting down ratrix-core actor");
+                        drop(pack_msg_rx);
+                        drain_shutdown(
+                            &mut effect_tasks,
+                            pack_tx.take(),
+                            pack_writer_handle.take(),
+                            &backend,
+                            &media_cache,
+                        )
+                        .await;
+                        break;
+                    }
+                }
+            }
+            bevt_res = backend_evt_rx.recv_async() => {
+                match bevt_res {
+                    Ok(bevt) => {
+                        if matches!(
+                            bevt,
+                            BackendEvent::SessionEstablished { .. }
+                                | BackendEvent::LoggedOut
+                                | BackendEvent::SessionExpired { .. }
+                        ) {
+                            pack_coord.clear();
+                        }
+                        state.reduce_backend_event(bevt)
+                    }
+                    Err(_) => continue,
+                }
+            }
+            Some(pack_msg) = pack_msg_rx.recv() => {
+                handle_pack_actor_msg(
+                    &state,
+                    &mut pack_coord,
+                    pack_tx.as_ref(),
+                    &backend_evt_tx,
+                    pack_msg,
+                );
+                continue;
+            }
+            _ = effect_tasks.join_next(), if !effect_tasks.is_empty() => {
+                continue;
+            }
+        };
+
+        let Some(keep_running) = publish_outcome(
+            &state,
+            outcome,
+            &backend,
+            &media_cache,
+            &endpoints.evt_tx,
+            &backend_evt_tx,
+            &pack_msg_tx,
+            &mut pack_tx,
+            &mut pack_coord,
+            &mut effect_tasks,
+        )
+        .await
+        else {
+            drop(pack_msg_rx);
+            drain_shutdown(
+                &mut effect_tasks,
+                pack_tx.take(),
+                pack_writer_handle.take(),
+                &backend,
+                &media_cache,
+            )
+            .await;
+            break;
+        };
+        if !keep_running {
+            break;
+        }
+    }
+}
+
+type PackSlotKey = (String, String);
+
+struct PendingPackSlot<T> {
+    pack: Option<T>,
+    in_flight: usize,
+}
+
+#[derive(Default)]
+struct PackCoordinator {
+    image_packs: HashMap<PackSlotKey, PendingPackSlot<ImagePack>>,
+    soundboards: HashMap<PackSlotKey, PendingPackSlot<SoundboardPack>>,
+}
+
+impl PackCoordinator {
+    fn clear(&mut self) {
+        self.image_packs.clear();
+        self.soundboards.clear();
+    }
+}
+
+enum PackWriteOp {
+    PutImagePack {
+        target_id: String,
+        state_key: String,
+        pack: Option<ImagePack>,
+    },
+    PutSoundboard {
+        target_id: String,
+        state_key: String,
+        pack: Option<SoundboardPack>,
+    },
+}
+
+enum PackActorMsg {
+    ImageEntryUploaded {
+        target_id: String,
+        state_key: String,
+        base_pack: ImagePack,
+        entry: ImagePackEntry,
+    },
+    SoundboardClipUploaded {
+        target_id: String,
+        state_key: String,
+        base_pack: SoundboardPack,
+        entry: SoundboardClipEntry,
+    },
+    ImagePackWriteFinished {
+        target_id: String,
+        state_key: String,
+    },
+    SoundboardWriteFinished {
+        target_id: String,
+        state_key: String,
+    },
+}
+
+fn stage_explicit_pack_put<T>(
+    pending: &mut HashMap<PackSlotKey, PendingPackSlot<T>>,
+    target_id: &str,
+    state_key: &str,
+    pack: Option<T>,
+) {
+    let slot = pending
+        .entry((target_id.to_owned(), state_key.to_owned()))
+        .or_insert_with(|| PendingPackSlot {
+            pack: None,
+            in_flight: 0,
+        });
+    slot.pack = pack;
+    slot.in_flight += 1;
+}
+
+fn merge_uploaded_pack_entry<T: Clone>(
+    pending: &mut HashMap<PackSlotKey, PendingPackSlot<T>>,
+    authoritative: Option<&T>,
+    target_id: &str,
+    state_key: &str,
+    base_pack: T,
+    insert_entry: impl FnOnce(&mut T),
+) -> T {
+    let slot = pending
+        .entry((target_id.to_owned(), state_key.to_owned()))
+        .or_insert_with(|| PendingPackSlot {
+            pack: Some(authoritative.cloned().unwrap_or_else(|| base_pack.clone())),
+            in_flight: 0,
+        });
+    let next_pack = match slot.pack.as_mut() {
+        Some(existing) => {
+            insert_entry(existing);
+            existing.clone()
+        }
+        None => {
+            let mut rebuilt = base_pack;
+            insert_entry(&mut rebuilt);
+            slot.pack = Some(rebuilt.clone());
+            rebuilt
+        }
+    };
+    slot.in_flight += 1;
+    next_pack
+}
+
+fn finish_pending_pack_write<T>(
+    pending: &mut HashMap<PackSlotKey, PendingPackSlot<T>>,
+    target_id: &str,
+    state_key: &str,
+) {
+    let key = (target_id.to_owned(), state_key.to_owned());
+    if let Some(slot) = pending.get_mut(&key) {
+        slot.in_flight = slot.in_flight.saturating_sub(1);
+        if slot.in_flight == 0 {
+            pending.remove(&key);
+        }
+    }
+}
+
+fn handle_pack_actor_msg(
+    state: &AppState,
+    pack_coord: &mut PackCoordinator,
+    pack_tx: Option<&mpsc::Sender<PackWriteOp>>,
+    backend_evt_tx: &flume::Sender<BackendEvent>,
+    msg: PackActorMsg,
+) {
+    match msg {
+        PackActorMsg::ImageEntryUploaded {
+            target_id,
+            state_key,
+            base_pack,
+            entry,
+        } => {
+            let Some(tx) = pack_tx else {
+                return;
+            };
+            let Ok(permit) = tx.try_reserve() else {
+                tracing::warn!(
+                    target_id = %target_id,
+                    state_key = %state_key,
+                    "Pack write queue full; dropping image pack upload write"
+                );
+                let _ = backend_evt_tx.try_send(BackendEvent::Error {
+                    scope: "image_pack".to_owned(),
+                    message: "Image pack write queue is full; please retry shortly.".to_owned(),
+                });
+                return;
+            };
+            let authoritative = state
+                .room_image_packs
+                .get(&target_id)
+                .and_then(|m| m.get(&state_key));
+            let merged = merge_uploaded_pack_entry(
+                &mut pack_coord.image_packs,
+                authoritative,
+                &target_id,
+                &state_key,
+                base_pack,
+                move |pack| {
+                    pack.images.insert(entry.shortcode.clone(), entry);
+                },
+            );
+            permit.send(PackWriteOp::PutImagePack {
+                target_id,
+                state_key,
+                pack: Some(merged),
+            });
+        }
+        PackActorMsg::SoundboardClipUploaded {
+            target_id,
+            state_key,
+            base_pack,
+            entry,
+        } => {
+            let Some(tx) = pack_tx else {
+                return;
+            };
+            let Ok(permit) = tx.try_reserve() else {
+                tracing::warn!(
+                    target_id = %target_id,
+                    state_key = %state_key,
+                    "Pack write queue full; dropping soundboard upload write"
+                );
+                let _ = backend_evt_tx.try_send(BackendEvent::Error {
+                    scope: "soundboard".to_owned(),
+                    message: "Soundboard write queue is full; please retry shortly.".to_owned(),
+                });
+                return;
+            };
+            let authoritative = state
+                .room_soundboards
+                .get(&target_id)
+                .and_then(|m| m.get(&state_key));
+            let merged = merge_uploaded_pack_entry(
+                &mut pack_coord.soundboards,
+                authoritative,
+                &target_id,
+                &state_key,
+                base_pack,
+                move |pack| {
+                    pack.sounds.insert(entry.shortcode.clone(), entry);
+                },
+            );
+            permit.send(PackWriteOp::PutSoundboard {
+                target_id,
+                state_key,
+                pack: Some(merged),
+            });
+        }
+        PackActorMsg::ImagePackWriteFinished {
+            target_id,
+            state_key,
+        } => {
+            finish_pending_pack_write(&mut pack_coord.image_packs, &target_id, &state_key);
+        }
+        PackActorMsg::SoundboardWriteFinished {
+            target_id,
+            state_key,
+        } => {
+            finish_pending_pack_write(&mut pack_coord.soundboards, &target_id, &state_key);
+        }
+    }
+}
+
+async fn run_pack_writer_task<B: MatrixBackend>(
+    backend: Arc<B>,
+    backend_evt_tx: flume::Sender<BackendEvent>,
+    pack_msg_tx: mpsc::Sender<PackActorMsg>,
+    mut pack_rx: mpsc::Receiver<PackWriteOp>,
+) {
+    while let Some(op) = pack_rx.recv().await {
+        match op {
+            PackWriteOp::PutImagePack {
+                target_id,
+                state_key,
+                pack,
+            } => {
+                match backend
+                    .put_room_image_pack(&target_id, &state_key, pack.clone())
+                    .await
+                {
+                    Ok(()) => {
+                        let _ = backend_evt_tx
+                            .send_async(BackendEvent::RoomImagePackUpdated {
+                                room_id: target_id.clone(),
+                                state_key: state_key.clone(),
+                                pack,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = backend_evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "image_pack".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+                let _ = pack_msg_tx
+                    .send(PackActorMsg::ImagePackWriteFinished {
+                        target_id,
+                        state_key,
+                    })
+                    .await;
+            }
+            PackWriteOp::PutSoundboard {
+                target_id,
+                state_key,
+                pack,
+            } => {
+                match backend
+                    .put_room_soundboard(&target_id, &state_key, pack.clone())
+                    .await
+                {
+                    Ok(()) => {
+                        let _ = backend_evt_tx
+                            .send_async(BackendEvent::RoomSoundboardUpdated {
+                                room_id: target_id.clone(),
+                                state_key: state_key.clone(),
+                                pack,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = backend_evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "soundboard".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+                let _ = pack_msg_tx
+                    .send(PackActorMsg::SoundboardWriteFinished {
+                        target_id,
+                        state_key,
+                    })
+                    .await;
+            }
+        }
+    }
+}
+
+async fn drain_shutdown<B: MatrixBackend>(
+    effect_tasks: &mut JoinSet<()>,
+    pack_tx: Option<mpsc::Sender<PackWriteOp>>,
+    pack_writer_handle: Option<JoinHandle<()>>,
+    backend: &Arc<B>,
+    media_cache: &Arc<SplitMediaCache>,
+) {
+    // Allow brief in-flight SQLite / Matrix effects to finish cleanly before aborting stragglers
+    // so deadpool-sqlite / matrix-sdk-sqlite never panics with `Cancelled` during runtime teardown.
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !effect_tasks.is_empty() {
+        let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, effect_tasks.join_next()).await {
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+    if !effect_tasks.is_empty() {
+        effect_tasks.shutdown().await;
+    }
+
+    drop(pack_tx);
+    if let Some(handle) = pack_writer_handle {
+        let abort_handle = handle.abort_handle();
+        if tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .is_err()
+        {
+            abort_handle.abort();
+        }
+    }
+
+    let cache_for_wipe = Arc::clone(media_cache);
+    let _ = tokio::task::spawn_blocking(move || {
+        cache_for_wipe.shutdown_wipe_ram();
+    })
+    .await;
+    let _ = backend.shutdown().await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_outcome<B: MatrixBackend>(
+    state: &AppState,
+    outcome: ReduceOutcome,
+    backend: &Arc<B>,
+    media_cache: &Arc<SplitMediaCache>,
+    ui_evt_tx: &flume::Sender<CoreEvent>,
+    backend_evt_tx: &flume::Sender<BackendEvent>,
+    pack_msg_tx: &mpsc::Sender<PackActorMsg>,
+    pack_tx: &mut Option<mpsc::Sender<PackWriteOp>>,
+    pack_coord: &mut PackCoordinator,
+    effect_tasks: &mut JoinSet<()>,
+) -> Option<bool> {
+    if outcome.state_changed
+        && ui_evt_tx
+            .send_async(CoreEvent::StateChanged(Arc::new(state.clone())))
+            .await
+            .is_err()
+    {
+        tracing::info!("UI event receiver dropped; stopping ratrix-core actor");
+        return None;
+    }
+
+    for edge in outcome.edge_events {
+        if ui_evt_tx.send_async(edge).await.is_err() {
+            return None;
+        }
+    }
+
+    for effect in outcome.effects {
+        match effect {
+            BackendEffect::ShutdownActor => {
+                tracing::info!("ratrix-core actor executing ShutdownActor");
+                return None;
+            }
+            BackendEffect::PutRoomImagePack {
+                target_id,
+                state_key,
+                pack,
+            } => {
+                if let Some(tx) = pack_tx.as_ref() {
+                    match tx.try_reserve() {
+                        Ok(permit) => {
+                            stage_explicit_pack_put(
+                                &mut pack_coord.image_packs,
+                                &target_id,
+                                &state_key,
+                                pack.clone(),
+                            );
+                            permit.send(PackWriteOp::PutImagePack {
+                                target_id,
+                                state_key,
+                                pack,
+                            });
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                target_id = %target_id,
+                                state_key = %state_key,
+                                "Pack write queue full; dropping explicit image pack write"
+                            );
+                            let _ = ui_evt_tx
+                                .send_async(CoreEvent::ErrorOccurred {
+                                    scope: "image_pack".to_owned(),
+                                    message:
+                                        "Image pack write queue is full; please retry shortly."
+                                            .to_owned(),
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
+            BackendEffect::PutRoomSoundboard {
+                target_id,
+                state_key,
+                pack,
+            } => {
+                if let Some(tx) = pack_tx.as_ref() {
+                    match tx.try_reserve() {
+                        Ok(permit) => {
+                            stage_explicit_pack_put(
+                                &mut pack_coord.soundboards,
+                                &target_id,
+                                &state_key,
+                                pack.clone(),
+                            );
+                            permit.send(PackWriteOp::PutSoundboard {
+                                target_id,
+                                state_key,
+                                pack,
+                            });
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                target_id = %target_id,
+                                state_key = %state_key,
+                                "Pack write queue full; dropping explicit soundboard write"
+                            );
+                            let _ = ui_evt_tx
+                                .send_async(CoreEvent::ErrorOccurred {
+                                    scope: "soundboard".to_owned(),
+                                    message:
+                                        "Soundboard write queue is full; please retry shortly."
+                                            .to_owned(),
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
+            other => {
+                spawn_backend_effect(
+                    effect_tasks,
+                    Arc::clone(backend),
+                    Arc::clone(media_cache),
+                    backend_evt_tx.clone(),
+                    pack_msg_tx.clone(),
+                    other,
+                );
+            }
+        }
+    }
+
+    Some(true)
+}
+
+fn spawn_backend_effect<B: MatrixBackend>(
+    effect_tasks: &mut JoinSet<()>,
+    backend: Arc<B>,
+    media_cache: Arc<SplitMediaCache>,
+    evt_tx: flume::Sender<BackendEvent>,
+    pack_msg_tx: mpsc::Sender<PackActorMsg>,
+    effect: BackendEffect,
+) {
+    effect_tasks.spawn(async move {
+        match effect {
+            BackendEffect::DiscoverHomeserverAuth { homeserver_input } => {
+                let hs_clone = homeserver_input.clone();
+                match backend.discover_homeserver_auth(&homeserver_input).await {
+                    Ok(discovery) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::HomeserverDiscovered(discovery))
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::AuthFailed {
+                                homeserver_url: hs_clone,
+                                username: String::new(),
+                                reason: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::StartOAuthLogin {
+                homeserver_input,
+                store_dir,
+                store_passphrase,
+            } => {
+                let hs_clone = homeserver_input.clone();
+                match backend
+                    .start_oauth_login(
+                        OAuthLoginConfig {
+                            homeserver_input,
+                            store_dir,
+                            store_passphrase,
+                        },
+                        evt_tx.clone(),
+                    )
+                    .await
+                {
+                    Ok(meta) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::SessionEstablished(meta))
+                            .await;
+                    }
+                    Err(BackendError::Cancelled) => {
+                        let _ = evt_tx.send_async(BackendEvent::OAuthCancelled).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::AuthFailed {
+                                homeserver_url: hs_clone,
+                                username: String::new(),
+                                reason: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::CancelOAuthLogin => {
+                if let Err(err) = backend.cancel_oauth_login().await {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "auth".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::Login {
+                homeserver_url,
+                username,
+                password,
+                store_dir,
+                store_passphrase,
+            } => {
+                let hs_clone = homeserver_url.clone();
+                let user_clone = username.clone();
+                let res = backend
+                    .login(
+                        LoginConfig {
+                            homeserver_url,
+                            username,
+                            password,
+                            store_dir,
+                            store_passphrase,
+                        },
+                        evt_tx.clone(),
+                    )
+                    .await;
+                match res {
+                    Ok(meta) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::SessionEstablished(meta))
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::AuthFailed {
+                                homeserver_url: hs_clone,
+                                username: user_clone,
+                                reason: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::RestoreSession {
+                store_dir,
+                store_passphrase,
+            } => {
+                match backend
+                    .restore_session(
+                        RestoreConfig {
+                            store_dir,
+                            store_passphrase,
+                        },
+                        evt_tx.clone(),
+                    )
+                    .await
+                {
+                    Ok(meta) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::SessionEstablished(meta))
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::AuthFailed {
+                                homeserver_url: String::new(),
+                                username: String::new(),
+                                reason: format!("Session restore failed: {err}"),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::Logout => {
+                let res = backend.logout().await;
+                let cache_clone = Arc::clone(&media_cache);
+                if let Ok(stats) =
+                    tokio::task::spawn_blocking(move || cache_clone.wipe_private_and_delete_key())
+                        .await
+                {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::CacheStatsUpdated(stats))
+                        .await;
+                }
+                match res {
+                    Ok(()) => {
+                        let _ = evt_tx.send_async(BackendEvent::LoggedOut).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "logout".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::CreateSpace { name, topic } => {
+                if let Err(err) = backend.create_space(name, topic).await {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "create_space".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::CreateRoom {
+                name,
+                topic,
+                parent_space_id,
+                kind,
+                encrypted,
+                is_direct,
+                invite_user_ids,
+            } => match backend
+                .create_room(CreateRoomRequest {
+                    name,
+                    topic,
+                    parent_space_id,
+                    kind,
+                    encrypted,
+                    is_direct,
+                    invite_user_ids,
+                })
+                .await
+            {
+                Ok(room_id) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::RoomEntered { room_id })
+                        .await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "create_room".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
+            BackendEffect::JoinRoom { room_id } => match backend.join_room(&room_id).await {
+                Ok(joined_room_id) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::RoomEntered {
+                            room_id: joined_room_id,
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "join_room".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
+            BackendEffect::LeaveRoom { room_id } => {
+                if let Err(err) = backend.leave_room(&room_id).await {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "leave_room".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::PaginateBack { room_id, limit } => {
+                match backend.paginate_back(&room_id, limit).await {
+                    Ok(batch) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::TimelineDiff {
+                                room_id,
+                                items: batch.items,
+                                prepend_history: true,
+                                has_more_back: Some(batch.has_more_back),
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "paginate_back".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::SendMessage {
+                room_id,
+                client_txn_id,
+                body,
+                formatted_html,
+                reply_to_event_id,
+                thread_root_event_id,
+            } => {
+                match backend
+                    .send_message(SendMessageRequest {
+                        room_id: room_id.clone(),
+                        client_txn_id: client_txn_id.clone(),
+                        body,
+                        formatted_html,
+                        reply_to_event_id,
+                        thread_root_event_id,
+                    })
+                    .await
+                {
+                    Ok(event_id) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::MessageDelivered {
+                                room_id,
+                                client_txn_id,
+                                event_id,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::MessageDeliveryFailed {
+                                room_id,
+                                client_txn_id,
+                                error: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::SendSticker {
+                room_id,
+                client_txn_id,
+                body,
+                mxc_uri,
+                mime_type,
+                width,
+                height,
+                thread_root_event_id,
+            } => {
+                match backend
+                    .send_sticker(SendStickerRequest {
+                        room_id: room_id.clone(),
+                        client_txn_id: client_txn_id.clone(),
+                        body,
+                        mxc_uri,
+                        mime_type,
+                        width,
+                        height,
+                        thread_root_event_id,
+                    })
+                    .await
+                {
+                    Ok(event_id) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::MessageDelivered {
+                                room_id,
+                                client_txn_id,
+                                event_id,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::MessageDeliveryFailed {
+                                room_id,
+                                client_txn_id,
+                                error: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::FetchPublicMedia { mxc_uri } => {
+                let backend_ref = Arc::clone(&backend);
+                let uri_for_fetch = mxc_uri.clone();
+                match media_cache
+                    .get_or_fetch_public(&mxc_uri, || async move {
+                        backend_ref.download_public_media(&uri_for_fetch).await
+                    })
+                    .await
+                {
+                    Ok((blob, stats)) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::PublicMediaReady {
+                                mxc_uri,
+                                mime_type: blob.mime_type,
+                                data: blob.data,
+                            })
+                            .await;
+                        let _ = evt_tx
+                            .send_async(BackendEvent::CacheStatsUpdated(stats))
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::PublicMediaError {
+                                mxc_uri,
+                                reason: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::PutRoomImagePack { .. } => {}
+            BackendEffect::UploadAndPutPackEntry {
+                target_id,
+                state_key,
+                base_pack,
+                shortcode,
+                mime_type,
+                bytes,
+                width,
+                height,
+                usage,
+            } => {
+                match backend
+                    .upload_public_media(&mime_type, bytes.to_vec())
+                    .await
+                {
+                    Ok(mxc_uri) => {
+                        let cache_for_seed = Arc::clone(&media_cache);
+                        let seed_uri = mxc_uri.clone();
+                        let seed_mime = mime_type.clone();
+                        let seed_bytes = Arc::clone(&bytes);
+                        if let Ok(stats) = tokio::task::spawn_blocking(move || {
+                            cache_for_seed.put_public(&seed_uri, &seed_mime, &seed_bytes)
+                        })
+                        .await
+                        {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::CacheStatsUpdated(stats))
+                                .await;
+                        }
+
+                        let entry = ImagePackEntry {
+                            shortcode,
+                            mxc_uri,
+                            body: None,
+                            mime_type: Some(mime_type),
+                            width,
+                            height,
+                            size_bytes: Some(bytes.len() as u64),
+                            usage,
+                        };
+                        let _ = pack_msg_tx
+                            .send(PackActorMsg::ImageEntryUploaded {
+                                target_id,
+                                state_key,
+                                base_pack,
+                                entry,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "image_pack".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::PutRoomSoundboard { .. } => {}
+            BackendEffect::UploadAndPutSoundboardClip {
+                target_id,
+                state_key,
+                base_pack,
+                shortcode,
+                body,
+                mime_type,
+                duration_ms,
+                bytes,
+            } => {
+                match backend
+                    .upload_public_media(&mime_type, bytes.to_vec())
+                    .await
+                {
+                    Ok(mxc_uri) => {
+                        let cache_for_seed = Arc::clone(&media_cache);
+                        let seed_uri = mxc_uri.clone();
+                        let seed_mime = mime_type.clone();
+                        let seed_bytes = Arc::clone(&bytes);
+                        if let Ok(stats) = tokio::task::spawn_blocking(move || {
+                            cache_for_seed.put_public(&seed_uri, &seed_mime, &seed_bytes)
+                        })
+                        .await
+                        {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::CacheStatsUpdated(stats))
+                                .await;
+                        }
+
+                        let entry = SoundboardClipEntry {
+                            shortcode,
+                            mxc_uri,
+                            body,
+                            mime_type: Some(mime_type),
+                            size_bytes: Some(bytes.len() as u64),
+                            duration_ms,
+                        };
+                        let _ = pack_msg_tx
+                            .send(PackActorMsg::SoundboardClipUploaded {
+                                target_id,
+                                state_key,
+                                base_pack,
+                                entry,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "soundboard".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::ToggleReaction {
+                room_id,
+                target_event_id,
+                key,
+            } => {
+                if let Err(err) = backend
+                    .toggle_reaction(&room_id, &target_event_id, &key)
+                    .await
+                {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "toggle_reaction".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::SendAttachment {
+                room_id,
+                filename,
+                mime_type,
+                bytes,
+                thread_root_event_id,
+            } => {
+                let r_seed = room_id.clone();
+                let f_seed = filename.clone();
+                let m_seed = mime_type.clone();
+                let b_seed = Arc::clone(&bytes);
+                match backend
+                    .send_attachment(SendAttachmentRequest {
+                        room_id,
+                        filename,
+                        mime_type,
+                        bytes,
+                        thread_root_event_id,
+                    })
+                    .await
+                {
+                    Ok(event_id) => {
+                        if m_seed.starts_with("image/")
+                            && b_seed.len() <= MAX_PRIVATE_IMAGE_PREVIEW_BYTES
+                        {
+                            let cache_for_seed = Arc::clone(&media_cache);
+                            if let Ok(stats) = tokio::task::spawn_blocking(move || {
+                                cache_for_seed
+                                    .put_private(&r_seed, &event_id, &f_seed, &m_seed, &b_seed)
+                            })
+                            .await
+                            {
+                                let _ = evt_tx
+                                    .send_async(BackendEvent::CacheStatsUpdated(stats))
+                                    .await;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "send_attachment".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::DownloadAttachment { room_id, event_id } => {
+                let cache_for_get = Arc::clone(&media_cache);
+                let r_get = room_id.clone();
+                let e_get = event_id.clone();
+                let cached =
+                    tokio::task::spawn_blocking(move || cache_for_get.get_private(&r_get, &e_get))
+                        .await
+                        .ok()
+                        .flatten();
+
+                if let Some(hit) = cached {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::AttachmentDecrypted {
+                            room_id: hit.room_id,
+                            event_id: hit.event_id,
+                            filename: hit.filename,
+                            mime_type: hit.mime_type,
+                            data: hit.data,
+                        })
+                        .await;
+                    return;
+                }
+
+                match backend.download_attachment(&room_id, &event_id).await {
+                    Ok(dl) => {
+                        let cache_for_put = Arc::clone(&media_cache);
+                        let r_put = dl.room_id.clone();
+                        let e_put = dl.event_id.clone();
+                        let f_put = dl.filename.clone();
+                        let m_put = dl.mime_type.clone();
+                        let d_put = Arc::clone(&dl.data);
+                        let _ = evt_tx
+                            .send_async(BackendEvent::AttachmentDecrypted {
+                                room_id: dl.room_id,
+                                event_id: dl.event_id,
+                                filename: dl.filename,
+                                mime_type: dl.mime_type,
+                                data: dl.data,
+                            })
+                            .await;
+                        if let Ok(stats) = tokio::task::spawn_blocking(move || {
+                            cache_for_put.put_private(&r_put, &e_put, &f_put, &m_put, &d_put)
+                        })
+                        .await
+                        {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::CacheStatsUpdated(stats))
+                                .await;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "download_attachment".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::FetchPrivateImagePreview { room_id, event_id } => {
+                let cache_for_get = Arc::clone(&media_cache);
+                let r_get = room_id.clone();
+                let e_get = event_id.clone();
+                let cached =
+                    tokio::task::spawn_blocking(move || cache_for_get.get_private(&r_get, &e_get))
+                        .await
+                        .ok()
+                        .flatten();
+
+                if let Some(hit) = cached {
+                    if hit.data.len() > MAX_PRIVATE_IMAGE_PREVIEW_BYTES {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::PrivateImagePreviewError {
+                                room_id,
+                                event_id,
+                                reason: "Image exceeds 16 MiB inline preview limit".to_owned(),
+                            })
+                            .await;
+                    } else {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::PrivateImagePreviewReady {
+                                room_id: hit.room_id,
+                                event_id: hit.event_id,
+                                mime_type: hit.mime_type,
+                                data: hit.data,
+                            })
+                            .await;
+                    }
+                    return;
+                }
+
+                match backend.download_attachment(&room_id, &event_id).await {
+                    Ok(dl) => {
+                        let cache_for_put = Arc::clone(&media_cache);
+                        let r_put = dl.room_id.clone();
+                        let e_put = dl.event_id.clone();
+                        let f_put = dl.filename.clone();
+                        let m_put = dl.mime_type.clone();
+                        let d_put = Arc::clone(&dl.data);
+                        if let Ok(stats) = tokio::task::spawn_blocking(move || {
+                            cache_for_put.put_private(&r_put, &e_put, &f_put, &m_put, &d_put)
+                        })
+                        .await
+                        {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::CacheStatsUpdated(stats))
+                                .await;
+                        }
+
+                        if dl.data.len() > MAX_PRIVATE_IMAGE_PREVIEW_BYTES {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::PrivateImagePreviewError {
+                                    room_id: dl.room_id,
+                                    event_id: dl.event_id,
+                                    reason: "Image exceeds 16 MiB inline preview limit".to_owned(),
+                                })
+                                .await;
+                        } else {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::PrivateImagePreviewReady {
+                                    room_id: dl.room_id,
+                                    event_id: dl.event_id,
+                                    mime_type: dl.mime_type,
+                                    data: dl.data,
+                                })
+                                .await;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::PrivateImagePreviewError {
+                                room_id,
+                                event_id,
+                                reason: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::EditMessage {
+                room_id,
+                target_event_id,
+                new_body,
+                formatted_html,
+            } => {
+                if let Err(err) = backend
+                    .edit_message(EditMessageRequest {
+                        room_id,
+                        target_event_id,
+                        new_body,
+                        formatted_html,
+                    })
+                    .await
+                {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "edit".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::RedactMessage {
+                room_id,
+                target_event_id,
+                reason,
+            } => {
+                if let Err(err) = backend
+                    .redact_message(&room_id, &target_event_id, reason)
+                    .await
+                {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "redact".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::RecoverEncryption {
+                recovery_key,
+                fix_backup,
+            } => match backend.recover_encryption(recovery_key, fix_backup).await {
+                Ok(()) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::RecoveryCompleted {
+                            generated_key: None,
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "recovery".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
+            BackendEffect::EnableRecovery { passphrase } => {
+                match backend.enable_recovery(passphrase).await {
+                    Ok(generated_key) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RecoveryCompleted {
+                                generated_key: Some(generated_key),
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "recovery".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::BootstrapCrossSigning { password } => {
+                if let Err(err) = backend.bootstrap_cross_signing(password).await {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "bootstrap_cross_signing".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::StartUserVerification { user_id } => {
+                if let Err(err) = backend.request_user_verification(&user_id).await {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "request_user_verification".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::StartDeviceVerification { user_id, device_id } => {
+                if let Err(err) = backend
+                    .request_device_verification(&user_id, &device_id)
+                    .await
+                {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "request_device_verification".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::AcceptVerification { flow_id } => {
+                if let Err(err) = backend.accept_verification(&flow_id).await {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "accept_verification".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::ConfirmSas { flow_id } => {
+                if let Err(err) = backend.confirm_sas(&flow_id).await {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "confirm_sas".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::MismatchSas { flow_id } => {
+                if let Err(err) = backend.mismatch_sas(&flow_id).await {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "mismatch_sas".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::CancelVerification { flow_id } => {
+                if let Err(err) = backend.cancel_verification(&flow_id).await {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "cancel_verification".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::SetPrivateCacheMode(mode) => {
+                if let Ok(stats) =
+                    tokio::task::spawn_blocking(move || media_cache.set_private_mode(mode)).await
+                {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::CacheStatsUpdated(stats))
+                        .await;
+                }
+            }
+            BackendEffect::SetPublicCacheMaxMb(max_mb) => {
+                if let Ok(stats) =
+                    tokio::task::spawn_blocking(move || media_cache.set_public_max_mb(max_mb)).await
+                {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::CacheStatsUpdated(stats))
+                        .await;
+                }
+            }
+            BackendEffect::ClearPublicCache => {
+                if let Ok(stats) =
+                    tokio::task::spawn_blocking(move || media_cache.clear_public()).await
+                {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::CacheStatsUpdated(stats))
+                        .await;
+                }
+            }
+            BackendEffect::WipePrivateCache => {
+                if let Ok(stats) =
+                    tokio::task::spawn_blocking(move || media_cache.wipe_private_blobs()).await
+                {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::CacheStatsUpdated(stats))
+                        .await;
+                }
+            }
+            BackendEffect::WipePrivateRamCache => {
+                if let Ok(stats) =
+                    tokio::task::spawn_blocking(move || media_cache.wipe_private_ram_only()).await
+                {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::CacheStatsUpdated(stats))
+                        .await;
+                }
+            }
+            BackendEffect::ShutdownActor => {}
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        path::PathBuf,
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc, Mutex as StdMutex,
+        },
+        time::Duration,
+    };
+
+    use crate::{
+        actor::{
+            create_bridge, handle_pack_actor_msg, run_core_actor, run_core_actor_with_cache,
+            PackActorMsg, PackCoordinator, PackWriteOp, MAX_PRIVATE_IMAGE_PREVIEW_BYTES,
+        },
+        backend::{
+            BackendError, CreateRoomRequest, DownloadedAttachment, EditMessageRequest, LoginConfig,
+            MatrixBackend, OAuthLoginConfig, PaginatedBatch, RestoreConfig, SendAttachmentRequest,
+            SendMessageRequest, SendStickerRequest,
+        },
+        cache::SplitMediaCache,
+        domain::{AuthState, E2eeBannerState, LayoutMode, SessionMeta, SyncLifecycle},
+        image_pack::{ImagePack, ImagePackEntry, ImagePackUsage},
+        protocol::{BackendEvent, CoreCommand, CoreEvent},
+        soundboard_pack::SoundboardPack,
+        state::AppState,
+    };
+
+    #[derive(Default)]
+    struct MockMatrixBackend {
+        logout_calls: AtomicUsize,
+        shutdown_calls: AtomicUsize,
+        public_fetch_calls: AtomicUsize,
+        fail_pack_puts: AtomicBool,
+        evt_tx: StdMutex<Option<flume::Sender<BackendEvent>>>,
+        recorded_image_packs: StdMutex<Vec<Option<ImagePack>>>,
+        recorded_soundboards: StdMutex<Vec<Option<SoundboardPack>>>,
+    }
+
+    impl MatrixBackend for MockMatrixBackend {
+        async fn discover_homeserver_auth(
+            &self,
+            input: &str,
+        ) -> Result<crate::domain::HomeserverAuthDiscovery, BackendError> {
+            Ok(crate::domain::HomeserverAuthDiscovery {
+                input: input.to_owned(),
+                resolved_homeserver_url: format!("https://{input}"),
+                oauth_supported: input.contains("matrix.org"),
+                oauth_issuer: input
+                    .contains("matrix.org")
+                    .then(|| "https://account.matrix.org".to_owned()),
+                password_supported: !input.contains("matrix.org"),
+            })
+        }
+
+        async fn start_oauth_login(
+            &self,
+            cfg: OAuthLoginConfig,
+            evt_tx: flume::Sender<BackendEvent>,
+        ) -> Result<SessionMeta, BackendError> {
+            let _ = evt_tx
+                .send_async(BackendEvent::OAuthBrowserReady {
+                    homeserver_url: cfg.homeserver_input.clone(),
+                    authorization_url: "https://account.matrix.org/authorize?state=mock".to_owned(),
+                    redirect_uri: "http://127.0.0.1:41234/oauth/callback".to_owned(),
+                })
+                .await;
+            Ok(SessionMeta {
+                homeserver_url: cfg.homeserver_input,
+                user_id: "@oauth:matrix.org".to_owned(),
+                device_id: "OAUTHDEV".to_owned(),
+                cross_signing_ready: true,
+            })
+        }
+
+        async fn cancel_oauth_login(&self) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        async fn login(
+            &self,
+            cfg: LoginConfig,
+            evt_tx: flume::Sender<BackendEvent>,
+        ) -> Result<SessionMeta, BackendError> {
+            *self.evt_tx.lock().expect("lock evt_tx") = Some(evt_tx.clone());
+            let _ = evt_tx
+                .send_async(BackendEvent::SyncLifecycleChanged(SyncLifecycle::Syncing))
+                .await;
+            Ok(SessionMeta {
+                homeserver_url: cfg.homeserver_url,
+                user_id: format!("@{}:localhost:8008", cfg.username),
+                device_id: "MOCKDEV".to_owned(),
+                cross_signing_ready: true,
+            })
+        }
+
+        async fn restore_session(
+            &self,
+            _cfg: RestoreConfig,
+            _evt_tx: flume::Sender<BackendEvent>,
+        ) -> Result<SessionMeta, BackendError> {
+            Err(BackendError::NotAuthenticated)
+        }
+
+        async fn logout(&self) -> Result<(), BackendError> {
+            self.logout_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn shutdown(&self) -> Result<(), BackendError> {
+            self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn create_space(
+            &self,
+            _name: String,
+            _topic: Option<String>,
+        ) -> Result<String, BackendError> {
+            Ok("!space:localhost:8008".to_owned())
+        }
+
+        async fn create_room(&self, _req: CreateRoomRequest) -> Result<String, BackendError> {
+            Ok("!room:localhost:8008".to_owned())
+        }
+
+        async fn join_room(&self, room_id_or_alias: &str) -> Result<String, BackendError> {
+            Ok(room_id_or_alias.to_owned())
+        }
+
+        async fn leave_room(&self, _room_id: &str) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        async fn paginate_back(
+            &self,
+            _room_id: &str,
+            _limit: u16,
+        ) -> Result<PaginatedBatch, BackendError> {
+            Ok(PaginatedBatch {
+                items: Vec::new(),
+                has_more_back: false,
+            })
+        }
+
+        async fn send_message(&self, req: SendMessageRequest) -> Result<String, BackendError> {
+            Ok(format!("$srv_{}", req.client_txn_id))
+        }
+
+        async fn edit_message(&self, req: EditMessageRequest) -> Result<String, BackendError> {
+            Ok(format!("$edit_{}", req.target_event_id))
+        }
+
+        async fn redact_message(
+            &self,
+            _room_id: &str,
+            _target_event_id: &str,
+            _reason: Option<String>,
+        ) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        async fn toggle_reaction(
+            &self,
+            _room_id: &str,
+            _target_event_id: &str,
+            _key: &str,
+        ) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        async fn send_attachment(
+            &self,
+            _req: SendAttachmentRequest,
+        ) -> Result<String, BackendError> {
+            Ok("$srv_att".to_owned())
+        }
+
+        async fn download_attachment(
+            &self,
+            room_id: &str,
+            event_id: &str,
+        ) -> Result<DownloadedAttachment, BackendError> {
+            let (filename, mime_type, data): (&str, &str, Arc<[u8]>) = if event_id.contains("huge")
+            {
+                (
+                    "huge.png",
+                    "image/png",
+                    Arc::from(vec![0u8; MAX_PRIVATE_IMAGE_PREVIEW_BYTES + 1]),
+                )
+            } else if event_id.contains("img") {
+                ("pic.png", "image/png", Arc::from(*b"\x89PNG\r\n\x1a\n"))
+            } else {
+                (
+                    "hello.txt",
+                    "text/plain",
+                    Arc::from(*b"decrypted-mock-payload"),
+                )
+            };
+            Ok(DownloadedAttachment {
+                room_id: room_id.to_owned(),
+                event_id: event_id.to_owned(),
+                filename: filename.to_owned(),
+                mime_type: mime_type.to_owned(),
+                data,
+            })
+        }
+
+        async fn recover_encryption(
+            &self,
+            _recovery_key: crate::domain::SecretString,
+            _fix_backup: bool,
+        ) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        async fn enable_recovery(
+            &self,
+            _passphrase: Option<crate::domain::SecretString>,
+        ) -> Result<crate::domain::SecretString, BackendError> {
+            Ok(crate::domain::SecretString::new("EsTc-mock-recovery-key"))
+        }
+
+        async fn bootstrap_cross_signing(
+            &self,
+            _password: Option<crate::domain::SecretString>,
+        ) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        async fn request_user_verification(&self, _user_id: &str) -> Result<String, BackendError> {
+            Ok("flow-mock".to_owned())
+        }
+
+        async fn request_device_verification(
+            &self,
+            _user_id: &str,
+            _device_id: &str,
+        ) -> Result<String, BackendError> {
+            Ok("flow-mock".to_owned())
+        }
+
+        async fn accept_verification(&self, _flow_id: &str) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        async fn confirm_sas(&self, _flow_id: &str) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        async fn mismatch_sas(&self, _flow_id: &str) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        async fn cancel_verification(&self, _flow_id: &str) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        async fn download_public_media(
+            &self,
+            mxc_uri: &str,
+        ) -> Result<(String, Vec<u8>), BackendError> {
+            self.public_fetch_calls.fetch_add(1, Ordering::SeqCst);
+            Ok((
+                "image/png".to_owned(),
+                format!("public-bytes:{mxc_uri}").into_bytes(),
+            ))
+        }
+
+        async fn upload_public_media(
+            &self,
+            _mime_type: &str,
+            bytes: Vec<u8>,
+        ) -> Result<String, BackendError> {
+            match bytes.as_slice() {
+                b"slow" => {
+                    tokio::time::sleep(Duration::from_millis(75)).await;
+                    Ok("mxc://localhost/slow".to_owned())
+                }
+                b"fast" => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    Ok("mxc://localhost/fast".to_owned())
+                }
+                _ => Ok("mxc://localhost/uploaded1".to_owned()),
+            }
+        }
+
+        async fn put_room_image_pack(
+            &self,
+            _target_id: &str,
+            _state_key: &str,
+            pack: Option<ImagePack>,
+        ) -> Result<(), BackendError> {
+            if self.fail_pack_puts.load(Ordering::SeqCst) {
+                return Err(BackendError::Protocol("M_FORBIDDEN".to_owned()));
+            }
+            self.recorded_image_packs
+                .lock()
+                .expect("lock recorded_image_packs")
+                .push(pack);
+            Ok(())
+        }
+
+        async fn send_sticker(&self, req: SendStickerRequest) -> Result<String, BackendError> {
+            Ok(format!("$stk_{}", req.client_txn_id))
+        }
+
+        async fn put_room_soundboard(
+            &self,
+            _target_id: &str,
+            _state_key: &str,
+            pack: Option<SoundboardPack>,
+        ) -> Result<(), BackendError> {
+            if self.fail_pack_puts.load(Ordering::SeqCst) {
+                return Err(BackendError::Protocol("M_FORBIDDEN".to_owned()));
+            }
+            self.recorded_soundboards
+                .lock()
+                .expect("lock recorded_soundboards")
+                .push(pack);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn actor_drives_mock_backend_over_bounded_flume_channels() {
+        let initial = AppState::empty_logged_out();
+        let (ui_bridge, worker_endpoints) = create_bridge();
+        let backend = Arc::new(MockMatrixBackend::default());
+
+        let actor_handle = tokio::spawn(run_core_actor(
+            initial,
+            Arc::clone(&backend),
+            worker_endpoints,
+        ));
+
+        // 1. UI Layout transition
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::SetLayout(LayoutMode::LayoutB))
+            .await
+            .expect("send SetLayout");
+        let CoreEvent::StateChanged(snap1) = ui_bridge.evt_rx.recv_async().await.expect("snap1")
+        else {
+            panic!("expected StateChanged");
+        };
+        assert_eq!(snap1.layout, LayoutMode::LayoutB);
+
+        // 2. Login via MockMatrixBackend -> Authenticating -> Syncing + LoggedIn
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::Login {
+                homeserver_url: "http://localhost:8008".to_owned(),
+                username: "alice".to_owned(),
+                password: crate::domain::SecretString::new("pw"),
+                store_dir: PathBuf::from("/tmp/mock_alice"),
+                store_passphrase: crate::domain::SecretString::new("pass"),
+            })
+            .await
+            .expect("send Login");
+
+        let mut saw_logged_in = false;
+        for _ in 0..4 {
+            if let Ok(CoreEvent::StateChanged(snap)) = ui_bridge.evt_rx.recv_async().await {
+                if snap.auth.user_id() == Some("@alice:localhost:8008")
+                    && snap.e2ee == E2eeBannerState::Unverified
+                {
+                    saw_logged_in = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_logged_in, "expected LoggedIn state snapshot");
+
+        // 3. Attachment download streams out-of-band CoreEvent::AttachmentDownloaded
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::DownloadAttachment {
+                room_id: "!r:localhost".to_owned(),
+                event_id: "$e1".to_owned(),
+            })
+            .await
+            .expect("send DownloadAttachment");
+
+        let dl_evt = ui_bridge
+            .evt_rx
+            .recv_async()
+            .await
+            .expect("receive AttachmentDownloaded");
+        assert!(matches!(
+            dl_evt,
+            CoreEvent::AttachmentDownloaded { ref data, .. } if data.as_ref() == b"decrypted-mock-payload"
+        ));
+
+        // 4. Clean Shutdown calls shutdown() and never revokes session via logout()
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits cleanly");
+        assert_eq!(backend.shutdown_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.logout_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn restore_session_failure_transitions_to_auth_failed_and_offline() {
+        let initial = AppState::empty_logged_out();
+        let (ui_bridge, worker_endpoints) = create_bridge();
+        let backend = Arc::new(MockMatrixBackend::default());
+
+        let actor_handle = tokio::spawn(run_core_actor(
+            initial,
+            Arc::clone(&backend),
+            worker_endpoints,
+        ));
+
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::RestoreSession {
+                store_dir: PathBuf::from("/tmp/missing"),
+                store_passphrase: crate::domain::SecretString::new("pass"),
+            })
+            .await
+            .expect("send RestoreSession");
+
+        let CoreEvent::StateChanged(snap1) = ui_bridge.evt_rx.recv_async().await.expect("snap1")
+        else {
+            panic!("expected Authenticating StateChanged");
+        };
+        assert!(matches!(snap1.auth, AuthState::Authenticating { .. }));
+        assert_eq!(snap1.sync, SyncLifecycle::Connecting);
+
+        let mut saw_failed = false;
+        for _ in 0..4 {
+            if let Ok(CoreEvent::StateChanged(snap)) = ui_bridge.evt_rx.recv_async().await {
+                if matches!(snap.auth, AuthState::Failed { .. })
+                    && snap.sync == SyncLifecycle::Offline
+                    && snap.last_error.is_some()
+                {
+                    saw_failed = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_failed, "expected AuthFailed state after restore error");
+
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits cleanly");
+    }
+
+    #[tokio::test]
+    async fn actor_coalesces_public_media_fetches_and_wipes_private_cache_on_logout_and_shutdown() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let media_cache = SplitMediaCache::open(
+            dir.path().join("public"),
+            dir.path().join("private"),
+            Some(dir.path().join("prefs.json")),
+            Arc::new(crate::cache::UnavailableMediaKeyProvider),
+        );
+        media_cache.put_private("!r:hs", "$e1", "pic.png", "image/png", b"secret-ram");
+        assert!(media_cache.stats().private_ram_bytes_used > 0);
+
+        let initial = AppState::empty_logged_out();
+        let (ui_bridge, worker_endpoints) = create_bridge();
+        let backend = Arc::new(MockMatrixBackend::default());
+        let actor_handle = tokio::spawn(run_core_actor_with_cache(
+            initial,
+            Arc::clone(&backend),
+            Arc::clone(&media_cache),
+            worker_endpoints,
+        ));
+
+        // Dispatch two identical public media fetches; backend should be hit once and cached to disk.
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::FetchPublicMedia {
+                mxc_uri: "mxc://hs/emote1".to_owned(),
+            })
+            .await
+            .expect("send 1");
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::FetchPublicMedia {
+                mxc_uri: "mxc://hs/emote1".to_owned(),
+            })
+            .await
+            .expect("send 2");
+
+        let mut loaded_count = 0usize;
+        for _ in 0..8 {
+            if let Ok(CoreEvent::PublicMediaLoaded { mxc_uri, data, .. }) =
+                ui_bridge.evt_rx.recv_async().await
+            {
+                assert_eq!(mxc_uri, "mxc://hs/emote1");
+                assert_eq!(data.as_ref(), b"public-bytes:mxc://hs/emote1");
+                loaded_count += 1;
+                if loaded_count == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(loaded_count, 2);
+        assert_eq!(backend.public_fetch_calls.load(Ordering::SeqCst), 1);
+
+        // Logout wipes private RAM cache.
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::Logout)
+            .await
+            .expect("send Logout");
+        for _ in 0..6 {
+            if let Ok(CoreEvent::StateChanged(snap)) = ui_bridge.evt_rx.recv_async().await {
+                if snap.cache_stats.private_ram_bytes_used == 0 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(media_cache.stats().private_ram_bytes_used, 0);
+
+        // Re-populate private RAM and verify Shutdown also wipes RAM.
+        media_cache.put_private("!r:hs", "$e2", "pic2.png", "image/png", b"secret-ram-2");
+        assert!(media_cache.stats().private_ram_bytes_used > 0);
+
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits");
+        assert_eq!(media_cache.stats().private_ram_bytes_used, 0);
+    }
+
+    #[tokio::test]
+    async fn wipe_private_ram_cache_clears_ram_on_close_to_tray_command() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let media_cache = SplitMediaCache::open(
+            dir.path().join("public"),
+            dir.path().join("private"),
+            Some(dir.path().join("prefs.json")),
+            Arc::new(crate::cache::UnavailableMediaKeyProvider),
+        );
+        media_cache.put_private(
+            "!r:hs",
+            "$e1",
+            "tray.bin",
+            "application/octet-stream",
+            b"secret-ram",
+        );
+        assert!(media_cache.stats().private_ram_bytes_used > 0);
+
+        let initial = AppState::empty_logged_out();
+        let (ui_bridge, worker_endpoints) = create_bridge();
+        let backend = Arc::new(MockMatrixBackend::default());
+        let actor_handle = tokio::spawn(run_core_actor_with_cache(
+            initial,
+            Arc::clone(&backend),
+            Arc::clone(&media_cache),
+            worker_endpoints,
+        ));
+
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::WipePrivateRamCache)
+            .await
+            .expect("send WipePrivateRamCache");
+
+        for _ in 0..6 {
+            if let Ok(CoreEvent::StateChanged(snap)) = ui_bridge.evt_rx.recv_async().await {
+                if snap.cache_stats.private_ram_bytes_used == 0 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(media_cache.stats().private_ram_bytes_used, 0);
+
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits");
+    }
+
+    #[tokio::test]
+    async fn private_image_preview_respects_cache_and_16mib_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let media_cache = SplitMediaCache::open(
+            dir.path().join("public"),
+            dir.path().join("private"),
+            Some(dir.path().join("prefs.json")),
+            Arc::new(crate::cache::UnavailableMediaKeyProvider),
+        );
+
+        let initial = AppState::empty_logged_out();
+        let (ui_bridge, worker_endpoints) = create_bridge();
+        let backend = Arc::new(MockMatrixBackend::default());
+        let actor_handle = tokio::spawn(run_core_actor_with_cache(
+            initial,
+            Arc::clone(&backend),
+            Arc::clone(&media_cache),
+            worker_endpoints,
+        ));
+
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::FetchPrivateImagePreview {
+                room_id: "!r:hs".to_owned(),
+                event_id: "$img_ok".to_owned(),
+            })
+            .await
+            .expect("send preview ok");
+
+        let mut loaded_ok = false;
+        for _ in 0..8 {
+            if let Ok(CoreEvent::PrivateImagePreviewLoaded {
+                event_id,
+                mime_type,
+                ..
+            }) = ui_bridge.evt_rx.recv_async().await
+            {
+                assert_eq!(event_id, "$img_ok");
+                assert_eq!(mime_type, "image/png");
+                loaded_ok = true;
+                break;
+            }
+        }
+        assert!(loaded_ok);
+        assert!(media_cache.get_private("!r:hs", "$img_ok").is_some());
+
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::FetchPrivateImagePreview {
+                room_id: "!r:hs".to_owned(),
+                event_id: "$huge_img".to_owned(),
+            })
+            .await
+            .expect("send preview huge");
+
+        let mut failed_huge = false;
+        for _ in 0..8 {
+            if let Ok(CoreEvent::PrivateImagePreviewFailed {
+                event_id, reason, ..
+            }) = ui_bridge.evt_rx.recv_async().await
+            {
+                assert_eq!(event_id, "$huge_img");
+                assert!(reason.contains("16 MiB"));
+                failed_huge = true;
+                break;
+            }
+        }
+        assert!(failed_huge);
+
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits");
+    }
+
+    async fn wait_for_actor_state(
+        evt_rx: &flume::Receiver<CoreEvent>,
+        pred: impl Fn(&AppState) -> bool,
+    ) -> AppState {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let evt = tokio::time::timeout(rem, evt_rx.recv_async())
+                .await
+                .expect("timed out waiting for CoreEvent")
+                .expect("evt stream closed");
+            if let CoreEvent::StateChanged(snap) = evt {
+                if pred(&snap) {
+                    return (*snap).clone();
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_pack_uploads_merge_out_of_order_and_preserve_remote_updates() {
+        let initial = AppState::empty_logged_out();
+        let (ui_bridge, worker_endpoints) = create_bridge();
+        let backend = Arc::new(MockMatrixBackend::default());
+        let actor_handle = tokio::spawn(run_core_actor(
+            initial,
+            Arc::clone(&backend),
+            worker_endpoints,
+        ));
+
+        let target_id = "!space:hs".to_owned();
+        let state_key = "custom".to_owned();
+
+        // Log in so MockMatrixBackend captures `backend_evt_tx` for simulated remote sync updates.
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::Login {
+                homeserver_url: "http://localhost:8008".to_owned(),
+                username: "packtester".to_owned(),
+                password: crate::domain::SecretString::new("pw"),
+                store_dir: PathBuf::from("/tmp/ratrix-mock-pack"),
+                store_passphrase: crate::domain::SecretString::new("pw"),
+            })
+            .await
+            .expect("send Login");
+        let _ = wait_for_actor_state(&ui_bridge.evt_rx, |s| {
+            matches!(s.auth, AuthState::LoggedIn(_)) && s.sync == SyncLifecycle::Syncing
+        })
+        .await;
+
+        // Dispatch slow upload first and fast upload second; fast finishes first.
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::UploadPackEntry {
+                target_id: target_id.clone(),
+                state_key: state_key.clone(),
+                pack_display_name: Some("Space Emotes".to_owned()),
+                shortcode: "first".to_owned(),
+                mime_type: "image/png".to_owned(),
+                bytes: Arc::from(*b"slow"),
+                width: Some(32),
+                height: Some(32),
+                usage: ImagePackUsage::EMOTICON_ONLY,
+            })
+            .await
+            .expect("send slow upload");
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::UploadPackEntry {
+                target_id: target_id.clone(),
+                state_key: state_key.clone(),
+                pack_display_name: Some("Space Emotes".to_owned()),
+                shortcode: "second".to_owned(),
+                mime_type: "image/png".to_owned(),
+                bytes: Arc::from(*b"fast"),
+                width: Some(32),
+                height: Some(32),
+                usage: ImagePackUsage::EMOTICON_ONLY,
+            })
+            .await
+            .expect("send fast upload");
+
+        let snap = wait_for_actor_state(&ui_bridge.evt_rx, |s| {
+            s.room_image_packs
+                .get(&target_id)
+                .and_then(|m| m.get(&state_key))
+                .is_some_and(|p| p.images.contains_key("first") && p.images.contains_key("second"))
+        })
+        .await;
+        let committed = &snap.room_image_packs[&target_id][&state_key];
+        assert_eq!(committed.images.len(), 2);
+
+        // Concurrent soundboard uploads must also merge out-of-order without lost updates.
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::UploadSoundboardClip {
+                target_id: target_id.clone(),
+                state_key: state_key.clone(),
+                pack_display_name: Some("Space Sounds".to_owned()),
+                shortcode: "horn_slow".to_owned(),
+                body: Some("Slow Horn".to_owned()),
+                mime_type: "audio/ogg".to_owned(),
+                duration_ms: Some(400),
+                bytes: Arc::from(*b"slow"),
+            })
+            .await
+            .expect("send slow clip");
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::UploadSoundboardClip {
+                target_id: target_id.clone(),
+                state_key: state_key.clone(),
+                pack_display_name: Some("Space Sounds".to_owned()),
+                shortcode: "horn_fast".to_owned(),
+                body: Some("Fast Horn".to_owned()),
+                mime_type: "audio/ogg".to_owned(),
+                duration_ms: Some(300),
+                bytes: Arc::from(*b"fast"),
+            })
+            .await
+            .expect("send fast clip");
+
+        let sb_snap = wait_for_actor_state(&ui_bridge.evt_rx, |s| {
+            s.room_soundboards
+                .get(&target_id)
+                .and_then(|m| m.get(&state_key))
+                .is_some_and(|p| {
+                    p.sounds.contains_key("horn_slow") && p.sounds.contains_key("horn_fast")
+                })
+        })
+        .await;
+        assert_eq!(
+            sb_snap.room_soundboards[&target_id][&state_key]
+                .sounds
+                .len(),
+            2
+        );
+
+        // Simulate an external authoritative update arriving after in-flight writes finished;
+        // once `in_flight == 0`, the pending slot must have cleared so future uploads seed from it.
+        let mut remote_pack = committed.clone();
+        remote_pack.images.insert(
+            "remote_peer".to_owned(),
+            ImagePackEntry {
+                shortcode: "remote_peer".to_owned(),
+                mxc_uri: "mxc://localhost/remote".to_owned(),
+                body: None,
+                mime_type: Some("image/png".to_owned()),
+                width: Some(32),
+                height: Some(32),
+                size_bytes: Some(4),
+                usage: ImagePackUsage::EMOTICON_ONLY,
+            },
+        );
+        let backend_evt_tx = backend
+            .evt_tx
+            .lock()
+            .expect("lock evt_tx")
+            .clone()
+            .expect("captured backend evt_tx");
+        backend_evt_tx
+            .send_async(BackendEvent::RoomImagePackUpdated {
+                room_id: target_id.clone(),
+                state_key: state_key.clone(),
+                pack: Some(remote_pack),
+            })
+            .await
+            .expect("inject remote RoomImagePackUpdated");
+        let _ = wait_for_actor_state(&ui_bridge.evt_rx, |s| {
+            s.room_image_packs
+                .get(&target_id)
+                .and_then(|m| m.get(&state_key))
+                .is_some_and(|p| p.images.contains_key("remote_peer"))
+        })
+        .await;
+
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::UploadPackEntry {
+                target_id: target_id.clone(),
+                state_key: state_key.clone(),
+                pack_display_name: Some("Space Emotes".to_owned()),
+                shortcode: "third".to_owned(),
+                mime_type: "image/png".to_owned(),
+                bytes: Arc::from(*b"ok"),
+                width: Some(32),
+                height: Some(32),
+                usage: ImagePackUsage::EMOTICON_ONLY,
+            })
+            .await
+            .expect("send third upload");
+
+        let final_snap = wait_for_actor_state(&ui_bridge.evt_rx, |s| {
+            s.room_image_packs
+                .get(&target_id)
+                .and_then(|m| m.get(&state_key))
+                .is_some_and(|p| p.images.contains_key("third"))
+        })
+        .await;
+        let final_images = &final_snap.room_image_packs[&target_id][&state_key].images;
+        assert!(final_images.contains_key("first"));
+        assert!(final_images.contains_key("second"));
+        assert!(final_images.contains_key("remote_peer"));
+        assert!(final_images.contains_key("third"));
+
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits");
+    }
+
+    #[tokio::test]
+    async fn failed_pack_write_clears_pending_slot_without_polluting_future_uploads() {
+        let initial = AppState::empty_logged_out();
+        let (ui_bridge, worker_endpoints) = create_bridge();
+        let backend = Arc::new(MockMatrixBackend::default());
+        backend.fail_pack_puts.store(true, Ordering::SeqCst);
+
+        let actor_handle = tokio::spawn(run_core_actor(
+            initial,
+            Arc::clone(&backend),
+            worker_endpoints,
+        ));
+
+        let target_id = "!room:hs".to_owned();
+        let state_key = "custom".to_owned();
+
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::UploadPackEntry {
+                target_id: target_id.clone(),
+                state_key: state_key.clone(),
+                pack_display_name: Some("Room Pack".to_owned()),
+                shortcode: "rejected".to_owned(),
+                mime_type: "image/png".to_owned(),
+                bytes: Arc::from(*b"ok"),
+                width: Some(16),
+                height: Some(16),
+                usage: ImagePackUsage::EMOTICON_ONLY,
+            })
+            .await
+            .expect("send failing upload");
+
+        let err_snap =
+            wait_for_actor_state(&ui_bridge.evt_rx, |s| s.last_error.as_deref().is_some()).await;
+        assert!(err_snap
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("M_FORBIDDEN")));
+        assert!(err_snap.room_image_packs.is_empty());
+
+        // Re-allow puts and upload `:accepted:`; the rejected entry must not reappear.
+        backend.fail_pack_puts.store(false, Ordering::SeqCst);
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::UploadPackEntry {
+                target_id: target_id.clone(),
+                state_key: state_key.clone(),
+                pack_display_name: Some("Room Pack".to_owned()),
+                shortcode: "accepted".to_owned(),
+                mime_type: "image/png".to_owned(),
+                bytes: Arc::from(*b"ok"),
+                width: Some(16),
+                height: Some(16),
+                usage: ImagePackUsage::EMOTICON_ONLY,
+            })
+            .await
+            .expect("send succeeding upload");
+
+        let ok_snap = wait_for_actor_state(&ui_bridge.evt_rx, |s| {
+            s.room_image_packs
+                .get(&target_id)
+                .and_then(|m| m.get(&state_key))
+                .is_some_and(|p| p.images.contains_key("accepted"))
+        })
+        .await;
+        let final_pack = &ok_snap.room_image_packs[&target_id][&state_key];
+        assert!(!final_pack.images.contains_key("rejected"));
+        assert!(final_pack.images.contains_key("accepted"));
+
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits");
+    }
+
+    #[test]
+    fn bounded_pack_channel_rejects_overflow_without_mutating_coordinator() {
+        let state = AppState::empty_logged_out();
+        let mut coord = PackCoordinator::default();
+        let (pack_tx, _pack_rx) = tokio::sync::mpsc::channel::<PackWriteOp>(1);
+        let (bevt_tx, bevt_rx) = flume::bounded::<BackendEvent>(8);
+
+        let base_pack = ImagePack {
+            state_key: "custom".to_owned(),
+            display_name: None,
+            attribution: None,
+            avatar_url: None,
+            default_usage: ImagePackUsage::EMOTICON_ONLY,
+            images: Default::default(),
+        };
+        let entry1 = ImagePackEntry {
+            shortcode: "one".to_owned(),
+            mxc_uri: "mxc://hs/1".to_owned(),
+            body: None,
+            mime_type: None,
+            width: None,
+            height: None,
+            size_bytes: None,
+            usage: ImagePackUsage::EMOTICON_ONLY,
+        };
+        let entry2 = ImagePackEntry {
+            shortcode: "two".to_owned(),
+            mxc_uri: "mxc://hs/2".to_owned(),
+            ..entry1.clone()
+        };
+
+        handle_pack_actor_msg(
+            &state,
+            &mut coord,
+            Some(&pack_tx),
+            &bevt_tx,
+            PackActorMsg::ImageEntryUploaded {
+                target_id: "!r:hs".to_owned(),
+                state_key: "custom".to_owned(),
+                base_pack: base_pack.clone(),
+                entry: entry1,
+            },
+        );
+        assert_eq!(
+            coord.image_packs[&("!r:hs".to_owned(), "custom".to_owned())].in_flight,
+            1
+        );
+
+        // Channel capacity is 1; second send must emit Error and NOT increment `in_flight`.
+        handle_pack_actor_msg(
+            &state,
+            &mut coord,
+            Some(&pack_tx),
+            &bevt_tx,
+            PackActorMsg::ImageEntryUploaded {
+                target_id: "!r:hs".to_owned(),
+                state_key: "custom".to_owned(),
+                base_pack,
+                entry: entry2,
+            },
+        );
+        assert_eq!(
+            coord.image_packs[&("!r:hs".to_owned(), "custom".to_owned())].in_flight,
+            1
+        );
+        assert!(matches!(
+            bevt_rx.try_recv(),
+            Ok(BackendEvent::Error { scope, .. }) if scope == "image_pack"
+        ));
+    }
+}

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Ratrix
+Comment=Low-memory pure-Rust Matrix client
+Exec=ratrix
+Icon=ratrix
+Terminal=false
+Categories=Network;InstantMessaging;AudioVideo;
+StartupWMClass=ratrix
+StartupNotify=true

@@ -1,0 +1,20 @@
+[package]
+name = "ratrix-integration-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Integration and link-regression tests for Ratrix"
+
+[lints]
+workspace = true
+
+[[test]]
+name = "pipewire_webrtc_link_regression"
+path = "pipewire_webrtc_link_regression.rs"
+
+[dependencies]
+ratrix-core = { workspace = true, features = ["sdk"] }
+ratrix-media.workspace = true
+ratrix-rtc.workspace = true
+tokio.workspace = true

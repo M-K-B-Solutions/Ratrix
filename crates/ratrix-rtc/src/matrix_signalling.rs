@@ -1,0 +1,1249 @@
+//! `matrix-sdk` (`0.19`) implementation of [`MatrixRtcSignalling`] (MSC4143 + MSC4140 + OpenID +
+//! `vodozemac` Olm-encrypted `to_device` E2EE key distribution).
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    future::Future,
+    sync::{Arc, Mutex as StdMutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use matrix_sdk::{
+    deserialized_responses::{EncryptionInfo, RawAnySyncOrStrippedState, SyncOrStrippedState},
+    ruma::{
+        api::client::rtc::{transports, RtcTransport},
+        events::{
+            call::member::{
+                ActiveFocus, ActiveLivekitFocus, Application, CallApplicationContent,
+                CallMemberEventContent, CallScope, Focus, LivekitFocus, MembershipData,
+            },
+            AnySyncStateEvent, AnyToDeviceEvent, AnyToDeviceEventContent, StateEventType,
+            ToDeviceEventType,
+        },
+        serde::Raw,
+        to_device::DeviceIdOrAllDevices,
+        DeviceId, OwnedDeviceId, OwnedUserId, RoomId, TransactionId, UserId,
+    },
+    Client,
+};
+use ratrix_core::MatrixSdkBackend;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    error::RtcError,
+    signalling::{
+        build_well_known_client_urls, extract_safe_matrix_errcode, format_call_member_state_key,
+        is_msc4140_unsupported_response, is_valid_livekit_service_url, parse_rtc_transports_json,
+        parse_well_known_livekit_foci, resolve_authoritative_member_created_ts, CallMemberRecord,
+        EncryptionKeysPayload, LivekitFocusSpec, OpenIdTokenPayload,
+        ALT_ENCRYPTION_KEYS_TO_DEVICE_TYPE, CALL_MEMBER_EVENT_TYPE, ENCRYPTION_KEYS_TO_DEVICE_TYPE,
+        ROOM_CALL_ID,
+    },
+    tls::ensure_rustls_crypto_provider,
+    traits::{MatrixRtcSignalling, SignallingEvent, SignallingSubscription},
+};
+
+/// Production [`MatrixRtcSignalling`] backed by the shared [`MatrixSdkBackend`] session.
+#[derive(Clone)]
+pub struct MatrixSdkSignalling {
+    backend: Arc<MatrixSdkBackend>,
+    http: reqwest::Client,
+    cached_foci_by_homeserver: Arc<StdMutex<HashMap<String, Vec<LivekitFocusSpec>>>>,
+    msc4140_unavailable_homeservers: Arc<StdMutex<HashSet<String>>>,
+}
+
+impl MatrixSdkSignalling {
+    pub fn new(backend: Arc<MatrixSdkBackend>) -> Result<Self, RtcError> {
+        ensure_rustls_crypto_provider();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| RtcError::Signalling(format!("HTTP client build failed: {e}")))?;
+        Ok(Self {
+            backend,
+            http,
+            cached_foci_by_homeserver: Arc::new(StdMutex::new(HashMap::new())),
+            msc4140_unavailable_homeservers: Arc::new(StdMutex::new(HashSet::new())),
+        })
+    }
+
+    async fn client(&self) -> Result<Client, RtcError> {
+        self.backend
+            .sdk_client()
+            .await
+            .ok_or_else(|| RtcError::Signalling("Matrix session is not authenticated".to_owned()))
+    }
+
+    fn is_msc4140_unavailable(&self, homeserver_key: &str) -> bool {
+        self.msc4140_unavailable_homeservers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(homeserver_key)
+    }
+
+    fn mark_msc4140_unavailable(&self, homeserver_key: &str, status: u16, body: &str) {
+        let newly_marked = self
+            .msc4140_unavailable_homeservers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(homeserver_key.to_owned());
+        if newly_marked {
+            let errcode = extract_safe_matrix_errcode(body);
+            tracing::info!(
+                homeserver = %homeserver_key,
+                status,
+                errcode = ?errcode,
+                body_len = body.len(),
+                "MSC4140 delayed events unavailable on homeserver; using m.call.member TTL renewal + explicit leave"
+            );
+        }
+    }
+
+    async fn update_delayed_leave(&self, delay_id: &str, action: &str) -> Result<(), RtcError> {
+        let client = self.client().await?;
+        let hs_key = client
+            .homeserver()
+            .as_str()
+            .trim_end_matches('/')
+            .to_owned();
+        if self.is_msc4140_unavailable(&hs_key) {
+            return Ok(());
+        }
+        let Some(access_token) = client.access_token() else {
+            return Ok(());
+        };
+        let url = build_msc4140_update_url(client.homeserver().as_str(), delay_id, action)?;
+        match self
+            .http
+            .post(url)
+            .bearer_auth(&access_token)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {}
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if is_msc4140_unsupported_response(status.as_u16(), &body) {
+                    self.mark_msc4140_unavailable(&hs_key, status.as_u16(), &body);
+                } else {
+                    let errcode = extract_safe_matrix_errcode(&body);
+                    tracing::debug!(
+                        status = %status,
+                        errcode = ?errcode,
+                        body_len = body.len(),
+                        delay_id,
+                        action,
+                        "MSC4140 delayed leave update returned non-2xx"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::debug!(
+                    ?err,
+                    delay_id,
+                    action,
+                    "Failed updating MSC4140 delayed leave"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Request body for `PUT /_matrix/client/unstable/org.matrix.msc4140/rooms/{roomId}/delayed_event/{eventType}/{txnId}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct Msc4140DelayedEventBody {
+    delay_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state_key: Option<String>,
+    content: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct Msc4140DelayedEventResponse {
+    delay_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusDiscoveryStage {
+    WellKnownClient,
+    SdkCachedWellKnown,
+    RtcTransportsV1,
+    RtcTransportsMsc4143Unstable,
+}
+
+async fn discover_livekit_foci_with_cache<F, Fut>(
+    cache: &StdMutex<HashMap<String, Vec<LivekitFocusSpec>>>,
+    cache_key: &str,
+    mut probe_stage: F,
+) -> Result<Vec<LivekitFocusSpec>, RtcError>
+where
+    F: FnMut(FocusDiscoveryStage) -> Fut,
+    Fut: Future<Output = Vec<LivekitFocusSpec>>,
+{
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(cache_key)
+        .filter(|v| !v.is_empty())
+        .cloned()
+    {
+        return Ok(cached);
+    }
+
+    // Check `.well-known` (server_name + homeserver + SDK cache) BEFORE `/rtc/transports`
+    // so real homeservers like `matrix.org` don't incur 404 probe latency on Join Call.
+    for stage in [
+        FocusDiscoveryStage::WellKnownClient,
+        FocusDiscoveryStage::SdkCachedWellKnown,
+        FocusDiscoveryStage::RtcTransportsV1,
+        FocusDiscoveryStage::RtcTransportsMsc4143Unstable,
+    ] {
+        let foci = probe_stage(stage).await;
+        if !foci.is_empty() {
+            cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(cache_key.to_owned(), foci.clone());
+            return Ok(foci);
+        }
+    }
+
+    Err(RtcError::Signalling(
+        "homeserver advertised no MSC4143 LiveKit RTC focus".to_owned(),
+    ))
+}
+
+fn build_msc4143_unstable_transports_url(homeserver: &str) -> Result<reqwest::Url, RtcError> {
+    let mut url = reqwest::Url::parse(homeserver)
+        .map_err(|e| RtcError::Signalling(format!("invalid homeserver URL `{homeserver}`: {e}")))?;
+    {
+        let mut segs = url
+            .path_segments_mut()
+            .map_err(|_| RtcError::Signalling("homeserver URL cannot be a base".to_owned()))?;
+        segs.pop_if_empty();
+        segs.extend([
+            "_matrix",
+            "client",
+            "unstable",
+            "org.matrix.msc4143",
+            "rtc",
+            "transports",
+        ]);
+    }
+    Ok(url)
+}
+
+fn build_msc4140_schedule_url(
+    homeserver: &str,
+    room_id: &str,
+    event_type: &str,
+    txn_id: &str,
+) -> Result<reqwest::Url, RtcError> {
+    let mut url = reqwest::Url::parse(homeserver)
+        .map_err(|e| RtcError::Signalling(format!("invalid homeserver URL `{homeserver}`: {e}")))?;
+    {
+        let mut segs = url
+            .path_segments_mut()
+            .map_err(|_| RtcError::Signalling("homeserver URL cannot be a base".to_owned()))?;
+        segs.pop_if_empty();
+        segs.extend([
+            "_matrix",
+            "client",
+            "unstable",
+            "org.matrix.msc4140",
+            "rooms",
+            room_id,
+            "delayed_event",
+            event_type,
+            txn_id,
+        ]);
+    }
+    Ok(url)
+}
+
+fn build_msc4140_update_url(
+    homeserver: &str,
+    delay_id: &str,
+    action: &str,
+) -> Result<reqwest::Url, RtcError> {
+    let mut url = reqwest::Url::parse(homeserver)
+        .map_err(|e| RtcError::Signalling(format!("invalid homeserver URL `{homeserver}`: {e}")))?;
+    {
+        let mut segs = url
+            .path_segments_mut()
+            .map_err(|_| RtcError::Signalling("homeserver URL cannot be a base".to_owned()))?;
+        segs.pop_if_empty();
+        segs.extend([
+            "_matrix",
+            "client",
+            "unstable",
+            "org.matrix.msc4140",
+            "delayed_events",
+            delay_id,
+            action,
+        ]);
+    }
+    Ok(url)
+}
+
+impl MatrixRtcSignalling for MatrixSdkSignalling {
+    async fn local_identity(&self) -> Result<(String, String), RtcError> {
+        let client = self.client().await?;
+        let user_id = client
+            .user_id()
+            .ok_or_else(|| RtcError::Signalling("missing local user_id".to_owned()))?
+            .to_string();
+        let device_id = client
+            .device_id()
+            .ok_or_else(|| RtcError::Signalling("missing local device_id".to_owned()))?
+            .to_string();
+        Ok((user_id, device_id))
+    }
+
+    async fn discover_livekit_foci(&self) -> Result<Vec<LivekitFocusSpec>, RtcError> {
+        let client = self.client().await?;
+        let user_server_name = client
+            .user_id()
+            .map(|u| u.server_name().as_str().to_owned());
+        let homeserver_url = client
+            .homeserver()
+            .as_str()
+            .trim_end_matches('/')
+            .to_owned();
+        let cache_key = format!(
+            "{}|{}",
+            user_server_name.as_deref().unwrap_or(""),
+            homeserver_url
+        );
+
+        discover_livekit_foci_with_cache(&self.cached_foci_by_homeserver, &cache_key, |stage| {
+            let client = client.clone();
+            let http = self.http.clone();
+            let user_server_name = user_server_name.clone();
+            let homeserver_url = homeserver_url.clone();
+            async move {
+                match stage {
+                    FocusDiscoveryStage::WellKnownClient => {
+                        let candidate_urls = build_well_known_client_urls(
+                            user_server_name.as_deref(),
+                            &homeserver_url,
+                        );
+                        for well_known_url in candidate_urls {
+                            match http.get(&well_known_url).send().await {
+                                Ok(resp) if resp.status().is_success() => {
+                                    if let Ok(json) = resp.json::<serde_json::Value>().await {
+                                        let parsed = parse_well_known_livekit_foci(&json);
+                                        if !parsed.is_empty() {
+                                            return parsed;
+                                        }
+                                    }
+                                }
+                                Ok(resp) => {
+                                    tracing::debug!(
+                                        url = %well_known_url,
+                                        status = %resp.status(),
+                                        "Well-known MatrixRTC discovery returned non-2xx"
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::debug!(
+                                        url = %well_known_url,
+                                        ?err,
+                                        "Well-known MatrixRTC discovery request failed"
+                                    );
+                                }
+                            }
+                        }
+                        Vec::new()
+                    }
+                    FocusDiscoveryStage::SdkCachedWellKnown => {
+                        let mut foci = Vec::new();
+                        if let Ok(transports) = client.well_known_rtc_transports().await {
+                            for transport in transports {
+                                if let RtcTransport::LiveKit(lk) = transport {
+                                    if is_valid_livekit_service_url(&lk.service_url) {
+                                        foci.push(LivekitFocusSpec {
+                                            alias: String::new(),
+                                            service_url: lk.service_url.trim().to_owned(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        foci
+                    }
+                    FocusDiscoveryStage::RtcTransportsV1 => {
+                        let mut foci = Vec::new();
+                        if let Ok(resp) = client.send(transports::v1::Request::new()).await {
+                            for transport in resp.rtc_transports {
+                                if let RtcTransport::LiveKit(lk) = transport {
+                                    if is_valid_livekit_service_url(&lk.service_url) {
+                                        foci.push(LivekitFocusSpec {
+                                            alias: String::new(),
+                                            service_url: lk.service_url.trim().to_owned(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        foci
+                    }
+                    FocusDiscoveryStage::RtcTransportsMsc4143Unstable => {
+                        let Some(access_token) = client.access_token() else {
+                            return Vec::new();
+                        };
+                        let Ok(url) = build_msc4143_unstable_transports_url(&homeserver_url) else {
+                            return Vec::new();
+                        };
+                        if let Ok(resp) = http.get(url).bearer_auth(access_token).send().await {
+                            if resp.status().is_success() {
+                                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                                    return parse_rtc_transports_json(&json);
+                                }
+                            }
+                        }
+                        Vec::new()
+                    }
+                }
+            }
+        })
+        .await
+    }
+
+    async fn fetch_room_members(&self, room_id: &str) -> Result<Vec<CallMemberRecord>, RtcError> {
+        let client = self.client().await?;
+        let parsed_room = RoomId::parse(room_id)
+            .map_err(|e| RtcError::Signalling(format!("invalid room_id `{room_id}`: {e}")))?;
+        let room = client
+            .get_room(&parsed_room)
+            .ok_or_else(|| RtcError::Signalling(format!("room `{room_id}` not found")))?;
+
+        collect_room_call_members(&room).await
+    }
+
+    async fn publish_membership(
+        &self,
+        room_id: &str,
+        foci_preferred: Vec<LivekitFocusSpec>,
+        created_ts_ms: Option<u64>,
+        expires_ms: u64,
+    ) -> Result<(), RtcError> {
+        let client = self.client().await?;
+        let parsed_room = RoomId::parse(room_id)
+            .map_err(|e| RtcError::Signalling(format!("invalid room_id `{room_id}`: {e}")))?;
+        let room = client
+            .get_room(&parsed_room)
+            .ok_or_else(|| RtcError::Signalling(format!("room `{room_id}` not found")))?;
+        let user_id = client
+            .user_id()
+            .ok_or_else(|| RtcError::Signalling("missing local user_id".to_owned()))?;
+        let device_id = client
+            .device_id()
+            .ok_or_else(|| RtcError::Signalling("missing local device_id".to_owned()))?
+            .to_owned();
+
+        let state_key = format_call_member_state_key(user_id.as_str(), device_id.as_str());
+        let content =
+            build_call_member_content(device_id, foci_preferred, created_ts_ms, expires_ms);
+
+        let raw_json = serde_json::value::to_raw_value(&content)
+            .map_err(|e| RtcError::Signalling(format!("serialize call.member failed: {e}")))?;
+
+        room.send_state_event_raw(CALL_MEMBER_EVENT_TYPE, &state_key, raw_json)
+            .await
+            .map_err(|e| RtcError::Signalling(format!("send call.member failed: {e}")))?;
+
+        Ok(())
+    }
+
+    async fn clear_membership(&self, room_id: &str) -> Result<(), RtcError> {
+        let client = self.client().await?;
+        let parsed_room = RoomId::parse(room_id)
+            .map_err(|e| RtcError::Signalling(format!("invalid room_id `{room_id}`: {e}")))?;
+        let Some(room) = client.get_room(&parsed_room) else {
+            return Ok(());
+        };
+        let Some(user_id) = client.user_id() else {
+            return Ok(());
+        };
+        let Some(device_id) = client.device_id() else {
+            return Ok(());
+        };
+
+        let state_key = format_call_member_state_key(user_id.as_str(), device_id.as_str());
+        let empty = CallMemberEventContent::new_empty(None);
+        let raw_json = serde_json::value::to_raw_value(&empty).map_err(|e| {
+            RtcError::Signalling(format!("serialize empty call.member failed: {e}"))
+        })?;
+
+        room.send_state_event_raw(CALL_MEMBER_EVENT_TYPE, &state_key, raw_json)
+            .await
+            .map_err(|e| RtcError::Signalling(format!("clear call.member failed: {e}")))?;
+
+        Ok(())
+    }
+
+    async fn schedule_delayed_leave(
+        &self,
+        room_id: &str,
+        delay_ms: u64,
+    ) -> Result<Option<String>, RtcError> {
+        let client = self.client().await?;
+        let hs_key = client
+            .homeserver()
+            .as_str()
+            .trim_end_matches('/')
+            .to_owned();
+        if self.is_msc4140_unavailable(&hs_key) {
+            return Ok(None);
+        }
+        let _parsed_room = RoomId::parse(room_id)
+            .map_err(|e| RtcError::Signalling(format!("invalid room_id `{room_id}`: {e}")))?;
+        let user_id = client
+            .user_id()
+            .ok_or_else(|| RtcError::Signalling("missing local user_id".to_owned()))?;
+        let device_id = client
+            .device_id()
+            .ok_or_else(|| RtcError::Signalling("missing local device_id".to_owned()))?;
+        let access_token = client
+            .access_token()
+            .ok_or_else(|| RtcError::Signalling("missing local access_token".to_owned()))?;
+
+        let state_key = format_call_member_state_key(user_id.as_str(), device_id.as_str());
+        let empty = CallMemberEventContent::new_empty(None);
+        let content = serde_json::to_value(&empty)
+            .map_err(|e| RtcError::Signalling(format!("serialize delayed leave failed: {e}")))?;
+
+        let txn_id = TransactionId::new();
+        let url = build_msc4140_schedule_url(
+            client.homeserver().as_str(),
+            room_id,
+            CALL_MEMBER_EVENT_TYPE,
+            txn_id.as_str(),
+        )?;
+        let body = Msc4140DelayedEventBody {
+            delay_ms: delay_ms.max(1),
+            state_key: Some(state_key),
+            content,
+        };
+
+        let resp = match self
+            .http
+            .put(url)
+            .bearer_auth(&access_token)
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                tracing::warn!(?err, "MSC4140 delayed_event HTTP request failed");
+                return Ok(None);
+            }
+        };
+
+        let status = resp.status();
+        if status.is_success() {
+            let parsed = resp
+                .json::<Msc4140DelayedEventResponse>()
+                .await
+                .map_err(|e| {
+                    RtcError::Signalling(format!("invalid MSC4140 delay_id response: {e}"))
+                })?;
+            return Ok(Some(parsed.delay_id));
+        }
+
+        let err_body = resp.text().await.unwrap_or_default();
+        if is_msc4140_unsupported_response(status.as_u16(), &err_body) {
+            self.mark_msc4140_unavailable(&hs_key, status.as_u16(), &err_body);
+            return Ok(None);
+        }
+
+        let errcode = extract_safe_matrix_errcode(&err_body);
+        tracing::warn!(
+            status = %status,
+            errcode = ?errcode,
+            body_len = err_body.len(),
+            "MSC4140 delayed_event rejected by homeserver"
+        );
+        let err_detail = errcode.map(|c| format!(" ({c})")).unwrap_or_default();
+        Err(RtcError::Signalling(format!(
+            "MSC4140 delayed_event returned HTTP {status}{err_detail}"
+        )))
+    }
+
+    async fn restart_delayed_leave(&self, delay_id: &str) -> Result<(), RtcError> {
+        self.update_delayed_leave(delay_id, "restart").await
+    }
+
+    async fn cancel_delayed_leave(&self, delay_id: &str) -> Result<(), RtcError> {
+        self.update_delayed_leave(delay_id, "cancel").await
+    }
+
+    async fn request_openid_token(&self) -> Result<OpenIdTokenPayload, RtcError> {
+        let client = self.client().await?;
+        let resp = client
+            .account()
+            .request_openid_token()
+            .await
+            .map_err(|e| RtcError::Signalling(format!("request_openid_token failed: {e}")))?;
+
+        Ok(OpenIdTokenPayload {
+            access_token: resp.access_token,
+            token_type: resp.token_type.as_str().to_owned(),
+            matrix_server_name: resp.matrix_server_name.to_string(),
+            expires_in: resp.expires_in.as_secs(),
+        })
+    }
+
+    async fn send_encrypted_call_keys(
+        &self,
+        room_id: &str,
+        recipients: &[(String, String)],
+        payload: &EncryptionKeysPayload,
+    ) -> Result<Vec<(String, String)>, RtcError> {
+        if recipients.is_empty() {
+            return Ok(Vec::new());
+        }
+        let client = self.client().await?;
+
+        // Guard 1: Ensure peer membership and device keys are fetched before encrypting via Olm.
+        if let Ok(parsed_room) = RoomId::parse(room_id) {
+            if let Some(room) = client.get_room(&parsed_room) {
+                let _ = room.sync_members().await;
+            }
+        }
+
+        let mut target_map: BTreeMap<OwnedUserId, Vec<DeviceIdOrAllDevices>> = BTreeMap::new();
+        for (uid_str, dev_str) in recipients {
+            let Ok(uid) = UserId::parse(uid_str) else {
+                continue;
+            };
+            let dev_id: &DeviceId = dev_str.as_str().into();
+
+            // If OlmMachine doesn't know this device yet, query the homeserver for its keys.
+            let known = client
+                .encryption()
+                .get_device(&uid, dev_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            if !known {
+                let _ = client.encryption().request_user_identity(&uid).await;
+                let _ = client.encryption().get_user_devices(&uid).await;
+            }
+
+            target_map
+                .entry(uid)
+                .or_default()
+                .push(DeviceIdOrAllDevices::DeviceId(OwnedDeviceId::from(dev_id)));
+        }
+
+        if target_map.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let raw_json = serde_json::to_string(payload)
+            .map_err(|e| RtcError::E2ee(format!("serialize encryption_keys failed: {e}")))?;
+        let raw_content: Raw<AnyToDeviceEventContent> = Raw::from_json_string(raw_json)
+            .map_err(|e| RtcError::E2ee(format!("build raw encryption_keys failed: {e}")))?;
+
+        let event_type = ToDeviceEventType::from(ENCRYPTION_KEYS_TO_DEVICE_TYPE);
+        let failures = client
+            .send_encrypted_to_device(&event_type, target_map.clone(), raw_content.clone())
+            .await
+            .map_err(|e| RtcError::E2ee(format!("send_encrypted_to_device failed: {e}")))?;
+
+        // If any newly joined devices were still unknown on first pass, refresh keys once & retry.
+        if !failures.is_empty() {
+            let mut retry_map: BTreeMap<OwnedUserId, Vec<DeviceIdOrAllDevices>> = BTreeMap::new();
+            for (uid, devs) in &failures {
+                let _ = client.encryption().request_user_identity(uid).await;
+                retry_map.insert(
+                    uid.clone(),
+                    devs.iter()
+                        .cloned()
+                        .map(DeviceIdOrAllDevices::DeviceId)
+                        .collect(),
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let retry_failures = client
+                .send_encrypted_to_device(&event_type, retry_map, raw_content)
+                .await
+                .map_err(|e| {
+                    RtcError::E2ee(format!("retry send_encrypted_to_device failed: {e}"))
+                })?;
+
+            let mut failed_out = Vec::new();
+            for (uid, devs) in retry_failures {
+                for dev in devs {
+                    failed_out.push((uid.to_string(), dev.to_string()));
+                }
+            }
+            return Ok(failed_out);
+        }
+
+        Ok(Vec::new())
+    }
+
+    async fn subscribe_signalling_events(
+        &self,
+        room_id: &str,
+    ) -> Result<SignallingSubscription, RtcError> {
+        let client = self.client().await?;
+        let parsed_room = RoomId::parse(room_id)
+            .map_err(|e| RtcError::Signalling(format!("invalid room_id `{room_id}`: {e}")))?;
+
+        let (tx, rx) = flume::bounded::<SignallingEvent>(256);
+
+        let room_id_owned = room_id.to_owned();
+        let tx_state = tx.clone();
+        let state_handle = client.add_room_event_handler(
+            &parsed_room,
+            move |ev: Raw<AnySyncStateEvent>, room: matrix_sdk::Room| {
+                let tx_state = tx_state.clone();
+                let room_id_owned = room_id_owned.clone();
+                async move {
+                    let is_call_member = serde_json::from_str::<serde_json::Value>(ev.json().get())
+                        .ok()
+                        .and_then(|v| {
+                            v.get("type")
+                                .and_then(|t| t.as_str())
+                                .map(|t| t == CALL_MEMBER_EVENT_TYPE || t == "m.call.member")
+                        })
+                        .unwrap_or(false);
+                    if !is_call_member {
+                        return;
+                    }
+                    if let Ok(members) = collect_room_call_members(&room).await {
+                        let _ = tx_state
+                            .send_async(SignallingEvent::MembersSnapshot {
+                                room_id: room_id_owned,
+                                members,
+                            })
+                            .await;
+                    }
+                }
+            },
+        );
+
+        let tx_keys = tx.clone();
+        let keys_handle = client.add_event_handler(
+            move |ev: Raw<AnyToDeviceEvent>, encryption_info: Option<EncryptionInfo>| {
+                let tx_keys = tx_keys.clone();
+                async move {
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(ev.json().get()) else {
+                        return;
+                    };
+                    let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if ev_type != ENCRYPTION_KEYS_TO_DEVICE_TYPE
+                        && ev_type != ALT_ENCRYPTION_KEYS_TO_DEVICE_TYPE
+                    {
+                        return;
+                    }
+                    let sender = val
+                        .get("sender")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+
+                    // Hard security rule: strictly reject unencrypted or device-spoofed call key payloads.
+                    let Some(content_val) = val.get("content") else {
+                        return;
+                    };
+                    let Ok(payload) =
+                        serde_json::from_value::<EncryptionKeysPayload>(content_val.clone())
+                    else {
+                        tracing::warn!(sender = %sender, "Malformed RTC encryption_keys payload");
+                        return;
+                    };
+
+                    if let Err(reason) = validate_encrypted_to_device_sender(
+                        &sender,
+                        encryption_info.as_ref(),
+                        &payload.device_id,
+                    ) {
+                        tracing::warn!(
+                            sender = %sender,
+                            event_type = %ev_type,
+                            reason,
+                            "Rejected RTC encryption_keys to-device event"
+                        );
+                        return;
+                    }
+
+                    let _ = tx_keys
+                        .send_async(SignallingEvent::EncryptedCallKeysReceived {
+                            sender_user_id: sender,
+                            payload,
+                        })
+                        .await;
+                }
+            },
+        );
+
+        let client_for_cleanup = client.clone();
+        let cleanup: Box<dyn FnOnce() + Send> = Box::new(move || {
+            client_for_cleanup.remove_event_handler(state_handle);
+            client_for_cleanup.remove_event_handler(keys_handle);
+        });
+
+        Ok(SignallingSubscription::new(rx, Some(cleanup)))
+    }
+}
+
+fn validate_encrypted_to_device_sender(
+    event_sender: &str,
+    encryption_info: Option<&EncryptionInfo>,
+    payload_device_id: &str,
+) -> Result<(), &'static str> {
+    let Some(info) = encryption_info else {
+        return Err("missing Olm encryption_info");
+    };
+    if event_sender.trim().is_empty() || info.sender.as_str() != event_sender {
+        return Err("to-device sender does not match Olm sender");
+    }
+    if payload_device_id.trim().is_empty() || payload_device_id.trim() != payload_device_id {
+        return Err("invalid empty or padded payload device_id");
+    }
+    match info.sender_device.as_deref().map(DeviceId::as_str) {
+        Some(actual_device) if actual_device == payload_device_id => Ok(()),
+        Some(_) => Err("payload device_id does not match Olm sender_device"),
+        None => Err("missing Olm sender_device"),
+    }
+}
+
+fn build_call_member_content(
+    device_id: OwnedDeviceId,
+    foci_preferred: Vec<LivekitFocusSpec>,
+    created_ts_ms: Option<u64>,
+    expires_ms: u64,
+) -> CallMemberEventContent {
+    let ruma_foci: Vec<Focus> = foci_preferred
+        .into_iter()
+        .map(|f| Focus::Livekit(LivekitFocus::new(f.alias, f.service_url)))
+        .collect();
+
+    let created_ts = created_ts_ms.and_then(|ms| {
+        matrix_sdk::ruma::MilliSecondsSinceUnixEpoch::from_system_time(
+            UNIX_EPOCH + Duration::from_millis(ms),
+        )
+    });
+
+    CallMemberEventContent::new(
+        Application::Call(CallApplicationContent::new(
+            ROOM_CALL_ID.to_owned(),
+            CallScope::Room,
+        )),
+        device_id,
+        ActiveFocus::Livekit(ActiveLivekitFocus::new()),
+        ruma_foci,
+        created_ts,
+        Some(Duration::from_millis(expires_ms)),
+    )
+}
+
+async fn collect_room_call_members(
+    room: &matrix_sdk::Room,
+) -> Result<Vec<CallMemberRecord>, RtcError> {
+    let raw_msc_events = room
+        .get_state_events_static::<CallMemberEventContent>()
+        .await
+        .map_err(|e| RtcError::Signalling(format!("failed reading call.member state: {e}")))?;
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let mut out = Vec::new();
+    let mut seen_keys: HashSet<(String, String, String)> = HashSet::new();
+
+    for raw_ev in raw_msc_events {
+        let Ok(SyncOrStrippedState::Sync(sync_ev)) = raw_ev.deserialize() else {
+            continue;
+        };
+        let Some(orig) = sync_ev.as_original() else {
+            continue;
+        };
+        let origin_ts_ms = u64::from(orig.origin_server_ts.0);
+        push_active_call_memberships(
+            orig.sender.as_str(),
+            orig.state_key.as_ref(),
+            origin_ts_ms,
+            &orig.content,
+            now_ms,
+            &mut seen_keys,
+            &mut out,
+        );
+    }
+
+    // Also inspect stable `m.call.member` state events in case peers/servers publish the stabilized type.
+    if let Ok(raw_stable_events) = room
+        .get_state_events(StateEventType::from("m.call.member"))
+        .await
+    {
+        for raw_ev in raw_stable_events {
+            let RawAnySyncOrStrippedState::Sync(raw) = raw_ev else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.json().get()) else {
+                continue;
+            };
+            let Some(sender) = val.get("sender").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let state_key = val.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
+            let origin_ts_ms = val
+                .get("origin_server_ts")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let Some(content_val) = val.get("content") else {
+                continue;
+            };
+            let Ok(content) = serde_json::from_value::<CallMemberEventContent>(content_val.clone())
+            else {
+                continue;
+            };
+            push_active_call_memberships(
+                sender,
+                state_key,
+                origin_ts_ms,
+                &content,
+                now_ms,
+                &mut seen_keys,
+                &mut out,
+            );
+        }
+    }
+
+    Ok(out)
+}
+
+fn push_active_call_memberships(
+    sender: &str,
+    state_key: &str,
+    origin_ts_ms: u64,
+    content: &CallMemberEventContent,
+    now_ms: u64,
+    seen_keys: &mut HashSet<(String, String, String)>,
+    out: &mut Vec<CallMemberRecord>,
+) {
+    for m in content.memberships() {
+        if !m.is_room_call() {
+            continue;
+        }
+        let created_ts_ms = resolve_authoritative_member_created_ts(
+            origin_ts_ms,
+            m.created_ts().map(|t| u64::from(t.0)),
+        );
+        let expires_ms = match m {
+            MembershipData::Legacy(data) => {
+                u64::try_from(data.expires.as_millis()).unwrap_or(14_400_000)
+            }
+            MembershipData::Session(data) => {
+                u64::try_from(data.expires.as_millis()).unwrap_or(14_400_000)
+            }
+            #[allow(unreachable_patterns)]
+            _ => 14_400_000,
+        };
+        if now_ms > created_ts_ms.saturating_add(expires_ms) {
+            continue;
+        }
+
+        let mut foci = Vec::new();
+        for focus in m.foci_preferred() {
+            #[allow(unreachable_patterns)]
+            if let Focus::Livekit(lk) = focus {
+                if is_valid_livekit_service_url(&lk.service_url) {
+                    foci.push(LivekitFocusSpec {
+                        alias: lk.alias.clone(),
+                        service_url: lk.service_url.trim().to_owned(),
+                    });
+                }
+            }
+        }
+
+        let device_id = m.device_id().to_string();
+        let dedup_key = (sender.to_owned(), device_id.clone(), state_key.to_owned());
+        if seen_keys.insert(dedup_key) {
+            out.push(CallMemberRecord {
+                user_id: sender.to_owned(),
+                device_id,
+                state_key: state_key.to_owned(),
+                created_ts_ms,
+                expires_ms,
+                foci_preferred: foci,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn msc4140_schedule_body_uses_delay_ms_and_state_key() {
+        let body = Msc4140DelayedEventBody {
+            delay_ms: 12_000,
+            state_key: Some("_@alice:localhost:8008_DEV1_m.call".to_owned()),
+            content: serde_json::json!({}),
+        };
+        let val = serde_json::to_value(&body).expect("serialize");
+        assert_eq!(val["delay_ms"], serde_json::json!(12_000));
+        assert!(val.get("delay").is_none());
+        assert_eq!(
+            val["state_key"],
+            serde_json::json!("_@alice:localhost:8008_DEV1_m.call")
+        );
+        assert_eq!(val["content"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn msc4140_urls_encode_paths_cleanly() {
+        let sched = build_msc4140_schedule_url(
+            "http://localhost:8008/",
+            "!room:localhost:8008",
+            CALL_MEMBER_EVENT_TYPE,
+            "txn123",
+        )
+        .expect("schedule url");
+        assert_eq!(
+            sched.as_str(),
+            "http://localhost:8008/_matrix/client/unstable/org.matrix.msc4140/rooms/!room:localhost:8008/delayed_event/org.matrix.msc3401.call.member/txn123"
+        );
+
+        let restart = build_msc4140_update_url("http://localhost:8008", "delay/id+1", "restart")
+            .expect("restart url");
+        assert_eq!(
+            restart.as_str(),
+            "http://localhost:8008/_matrix/client/unstable/org.matrix.msc4140/delayed_events/delay%2Fid+1/restart"
+        );
+    }
+
+    #[tokio::test]
+    async fn well_known_discovery_takes_precedence_over_rtc_transports_and_caches() {
+        let cache: StdMutex<HashMap<String, Vec<LivekitFocusSpec>>> = StdMutex::new(HashMap::new());
+        let mut probed_stages = Vec::new();
+
+        let foci = discover_livekit_foci_with_cache(
+            &cache,
+            "matrix.org|https://matrix-client.matrix.org",
+            |stage| {
+                probed_stages.push(stage);
+                async move {
+                    match stage {
+                        FocusDiscoveryStage::WellKnownClient => vec![LivekitFocusSpec {
+                            alias: String::new(),
+                            service_url: "https://livekit-jwt.call.matrix.org".to_owned(),
+                        }],
+                        _ => vec![LivekitFocusSpec {
+                            alias: String::new(),
+                            service_url: "https://should-not-be-probed.example".to_owned(),
+                        }],
+                    }
+                }
+            },
+        )
+        .await
+        .expect("well-known should resolve");
+
+        assert_eq!(
+            foci,
+            vec![LivekitFocusSpec {
+                alias: String::new(),
+                service_url: "https://livekit-jwt.call.matrix.org".to_owned(),
+            }]
+        );
+        // Critical: RtcTransportsV1 and RtcTransportsMsc4143Unstable must NOT be probed!
+        assert_eq!(probed_stages, vec![FocusDiscoveryStage::WellKnownClient]);
+
+        // Second Join Call for the same homeserver hits the in-memory cache with zero probes.
+        let mut second_probes = Vec::new();
+        let cached = discover_livekit_foci_with_cache(
+            &cache,
+            "matrix.org|https://matrix-client.matrix.org",
+            |stage| {
+                second_probes.push(stage);
+                async { Vec::new() }
+            },
+        )
+        .await
+        .expect("cached focus");
+        assert_eq!(cached, foci);
+        assert!(second_probes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn discovery_falls_back_to_rtc_transports_only_when_well_known_empty() {
+        let cache: StdMutex<HashMap<String, Vec<LivekitFocusSpec>>> = StdMutex::new(HashMap::new());
+        let mut probed_stages = Vec::new();
+
+        let foci = discover_livekit_foci_with_cache(
+            &cache,
+            "localhost:8008|http://localhost:8008",
+            |stage| {
+                probed_stages.push(stage);
+                async move {
+                    match stage {
+                        FocusDiscoveryStage::RtcTransportsMsc4143Unstable => {
+                            vec![LivekitFocusSpec {
+                                alias: String::new(),
+                                service_url: "http://localhost:8080".to_owned(),
+                            }]
+                        }
+                        _ => Vec::new(),
+                    }
+                }
+            },
+        )
+        .await
+        .expect("unstable rtc/transports fallback");
+
+        assert_eq!(foci[0].service_url, "http://localhost:8080");
+        assert_eq!(
+            probed_stages,
+            vec![
+                FocusDiscoveryStage::WellKnownClient,
+                FocusDiscoveryStage::SdkCachedWellKnown,
+                FocusDiscoveryStage::RtcTransportsV1,
+                FocusDiscoveryStage::RtcTransportsMsc4143Unstable,
+            ]
+        );
+    }
+
+    #[test]
+    fn call_member_content_serializes_livekit_focus_active_and_foci_preferred() {
+        let content = build_call_member_content(
+            OwnedDeviceId::from("DEV1"),
+            vec![LivekitFocusSpec {
+                alias: "!room:matrix.org".to_owned(),
+                service_url: "https://livekit-jwt.call.matrix.org".to_owned(),
+            }],
+            Some(1_733_130_000_000),
+            14_400_000,
+        );
+        let json = serde_json::to_value(&content).expect("serialize m.call.member");
+        assert_eq!(json["application"], "m.call");
+        assert_eq!(json["call_id"], "");
+        assert_eq!(json["scope"], "m.room");
+        assert_eq!(json["device_id"], "DEV1");
+        assert_eq!(json["focus_active"]["type"], "livekit");
+        assert_eq!(json["focus_active"]["focus_selection"], "oldest_membership");
+        assert_eq!(json["foci_preferred"][0]["type"], "livekit");
+        assert_eq!(
+            json["foci_preferred"][0]["livekit_alias"],
+            "!room:matrix.org"
+        );
+        assert_eq!(
+            json["foci_preferred"][0]["livekit_service_url"],
+            "https://livekit-jwt.call.matrix.org"
+        );
+    }
+
+    #[test]
+    fn to_device_sender_validation_rejects_unencrypted_missing_or_spoofed_device_id() {
+        use matrix_sdk::deserialized_responses::{AlgorithmInfo, VerificationState};
+
+        let alice = UserId::parse("@alice:matrix.org").expect("alice");
+        let valid_info = EncryptionInfo {
+            sender: alice.clone(),
+            sender_device: Some(OwnedDeviceId::from("ALICE_DEV")),
+            forwarder: None,
+            algorithm_info: AlgorithmInfo::OlmV1Curve25519AesSha2 {
+                curve25519_public_key_base64: "abc".to_owned(),
+            },
+            verification_state: VerificationState::Verified,
+        };
+
+        assert!(validate_encrypted_to_device_sender(
+            "@alice:matrix.org",
+            Some(&valid_info),
+            "ALICE_DEV"
+        )
+        .is_ok());
+
+        // Missing EncryptionInfo (unencrypted) -> rejected.
+        assert!(
+            validate_encrypted_to_device_sender("@alice:matrix.org", None, "ALICE_DEV").is_err()
+        );
+
+        // Spoofed device_id != Olm sender_device -> rejected.
+        assert!(validate_encrypted_to_device_sender(
+            "@alice:matrix.org",
+            Some(&valid_info),
+            "SPOOFED_DEV"
+        )
+        .is_err());
+
+        // Missing Olm sender_device -> rejected.
+        let mut missing_dev = valid_info.clone();
+        missing_dev.sender_device = None;
+        assert!(validate_encrypted_to_device_sender(
+            "@alice:matrix.org",
+            Some(&missing_dev),
+            "ALICE_DEV"
+        )
+        .is_err());
+
+        // Mismatched sender -> rejected.
+        assert!(validate_encrypted_to_device_sender(
+            "@mallory:matrix.org",
+            Some(&valid_info),
+            "ALICE_DEV"
+        )
+        .is_err());
+
+        // Empty device_id -> rejected.
+        assert!(
+            validate_encrypted_to_device_sender("@alice:matrix.org", Some(&valid_info), "")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn push_active_call_memberships_prefers_origin_ts_and_strips_non_loopback_http_focus() {
+        let now_ms = 1_733_130_010_000;
+        let origin_ts_ms = 1_733_130_005_000;
+        let content = build_call_member_content(
+            OwnedDeviceId::from("MDEV"),
+            vec![
+                LivekitFocusSpec {
+                    alias: "!r:matrix.org".to_owned(),
+                    service_url: "http://evil-plaintext.example:8080".to_owned(),
+                },
+                LivekitFocusSpec {
+                    alias: "!r:matrix.org".to_owned(),
+                    service_url: "https://livekit-jwt.call.matrix.org".to_owned(),
+                },
+            ],
+            Some(1), // forged client created_ts = 1 ms
+            60_000,
+        );
+
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        push_active_call_memberships(
+            "@mallory:matrix.org",
+            "_@mallory:matrix.org_MDEV_m.call",
+            origin_ts_ms,
+            &content,
+            now_ms,
+            &mut seen,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].created_ts_ms, origin_ts_ms);
+        assert_eq!(out[0].foci_preferred.len(), 1);
+        assert_eq!(
+            out[0].foci_preferred[0].service_url,
+            "https://livekit-jwt.call.matrix.org"
+        );
+    }
+}

@@ -1,0 +1,2731 @@
+//! Thin composition adapter bridging `ratrix-ui` (`RtcViewBridge`) with `ratrix-rtc` (`run_rtc_actor`)
+//! and `ratrix-media` (`PlatformScreenCapture`, `PlatformAppAudioCapture`, `PlatformGlobalPtt`).
+
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    future::Future,
+    path::PathBuf,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex as StdMutex,
+    },
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+use ratrix_core::{MatrixBackend, MatrixSdkBackend, SplitMediaCache};
+use ratrix_media::{
+    decode_soundboard_audio, normalize_audio_devices, AppAudioCaptureRequest,
+    AppAudioCaptureSource, AppAudioTarget, AppAudioTargetDescriptor, AudioCaptureSession,
+    AudioChannels, AudioDeviceInfo, CaptureTargetDescriptor, CaptureTargetKind, CursorMode,
+    DecodedSoundClip, EncoderBackend, EncoderCapability, GlobalPttBackend, GlobalPttSession,
+    GpuClass, GpuInfo, GpuVendor, HardwareCapabilities, PixelFormat, PlatformAppAudioCapture,
+    PlatformGlobalPtt, PlatformScreenCapture, PttEvent, PttShortcutSpec, RawVideoFrame,
+    ScreenCaptureRequest, ScreenCaptureSession, ScreenCaptureSource, ScreenCaptureTarget,
+    StaticHardwareProbe, VideoCodec, DEFAULT_AUDIO_QUEUE_CAPACITY,
+    DEFAULT_SOUNDBOARD_MASTER_VOLUME, DEFAULT_VIDEO_QUEUE_CAPACITY,
+};
+use ratrix_rtc::{
+    create_rtc_bridge, enumerate_cpal_audio_devices, probe_livekit_runtime_encoders,
+    reconcile_hardware_with_runtime_encoders, run_rtc_actor, sender_audio_key,
+    validate_soundboard_volume, AudioDeviceSelection, CallConnectionState, CallE2eeStatus,
+    CallTelemetry, CpalAudioDevice, FrameRatePreset, LiveKitTransport, LocalAudioDevice,
+    MatrixSdkSignalling, NoopPttBackend, ParticipantAudioState, ParticipantState,
+    ReqwestJwtExchanger, ResolutionPreset, ResolvedScreensharePlan, RtcActorOptions, RtcCommand,
+    RtcError, RtcEvent, RtcState, ScreenshareCaptureProvider, ScreenshareCaptureStopper,
+    ScreenshareConfig, SoundboardPlaybackHandle, VoiceGate, VoiceInputMode, VoiceProfile,
+};
+use ratrix_ui::{
+    create_rtc_view_bridge, create_ui_video_slot, RtcViewBridge, RtcViewCommand, RtcViewEvent,
+    RtcViewWorkerEndpoints, UiAppAudioTarget, UiAudioDeviceInfo, UiCallConnectionState,
+    UiCallE2eeStatus, UiCallTelemetry, UiCaptureTarget, UiEncoderBackend, UiEncoderCapability,
+    UiFrameRatePreset, UiGpuClass, UiGpuInfo, UiGpuVendor, UiGraphicsPrefs, UiHardwareCapabilities,
+    UiMicMeter, UiParticipantAudio, UiParticipantState, UiPixelFormat, UiPttConfig,
+    UiResolutionPreset, UiResolvedScreensharePlan, UiRtcState, UiScreenshareConfig, UiVideoCodec,
+    UiVideoFrame, UiVideoFrameSender, UiVoiceInputMode, UiVoiceProfile,
+};
+use tokio::{
+    sync::{mpsc, oneshot, Semaphore},
+    task::JoinHandle,
+};
+
+use crate::prefs::{
+    coerce_persisted_prefs_for_hardware, persist_os_gpu_preference_on_save, save_rtc_prefs,
+    PersistedRtcPrefs,
+};
+
+const IDLE_MIC_METER_THROTTLE_MS: u64 = 50;
+const DECODED_CLIP_LRU_MAX_ENTRIES: usize = 16;
+const DECODED_CLIP_LRU_MAX_BYTES: usize = 16 * 1024 * 1024;
+const SOUNDBOARD_FETCH_CONCURRENCY: usize = 4;
+const MAX_PENDING_SOUNDBOARD_CLIPS: usize = 8;
+const LOCAL_PREVIEW_MAX_WIDTH: u32 = 1024;
+const LOCAL_PREVIEW_MAX_HEIGHT: u32 = 576;
+
+struct DecodedPlayJob {
+    url: String,
+    shortcode: String,
+    sender_participant_id: String,
+    sender_user_id: String,
+    is_local: bool,
+    clip: Arc<DecodedSoundClip>,
+}
+
+struct DecodedClipEntry {
+    clip: Arc<DecodedSoundClip>,
+    approx_bytes: usize,
+}
+
+/// Bounded in-memory LRU cache for already-decoded 48 kHz stereo PCM soundboard clips.
+struct DecodedClipLru {
+    entries: HashMap<String, DecodedClipEntry>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl DecodedClipLru {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, url: &str) -> Option<Arc<DecodedSoundClip>> {
+        let clip = self.entries.get(url)?.clip.clone();
+        self.touch(url);
+        Some(clip)
+    }
+
+    fn insert(&mut self, url: String, clip: Arc<DecodedSoundClip>) {
+        let approx_bytes = clip
+            .samples_48k_stereo
+            .len()
+            .saturating_mul(std::mem::size_of::<f32>());
+        if approx_bytes > self.max_bytes {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&url) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
+            self.order.retain(|k| k != &url);
+        }
+        self.entries
+            .insert(url.clone(), DecodedClipEntry { clip, approx_bytes });
+        self.order.push_back(url);
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+
+        while self.entries.len() > self.max_entries || self.total_bytes > self.max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+            }
+        }
+    }
+
+    fn touch(&mut self, url: &str) {
+        self.order.retain(|k| k != url);
+        self.order.push_back(url.to_owned());
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+}
+
+#[inline]
+fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Default)]
+struct CaptureSelectionState {
+    targets_discovered: bool,
+    capture_target_id: Option<String>,
+    audio_target_id: Option<String>,
+    restore_token: Option<String>,
+    capture_targets: Vec<CaptureTargetDescriptor>,
+    audio_targets: Vec<AppAudioTargetDescriptor>,
+}
+
+#[inline]
+fn needs_lazy_target_discovery(selection: &StdMutex<CaptureSelectionState>) -> bool {
+    !lock_unpoisoned(selection).targets_discovered
+}
+
+/// Platform `ScreenshareCaptureProvider` bridging `PlatformScreenCapture` + `PlatformAppAudioCapture`.
+struct PlatformScreenshareProvider {
+    screen_capture: PlatformScreenCapture,
+    app_audio: PlatformAppAudioCapture,
+    selection: Arc<StdMutex<CaptureSelectionState>>,
+}
+
+struct PlatformScreenshareStopper {
+    video_session: Option<ScreenCaptureSession>,
+    audio_session: Option<AudioCaptureSession>,
+}
+
+impl ScreenshareCaptureStopper for PlatformScreenshareStopper {
+    fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let audio_opt = self.audio_session.take();
+            let video_opt = self.video_session.take();
+            tracing::info!(
+                has_audio = audio_opt.is_some(),
+                has_video = video_opt.is_some(),
+                "PlatformScreenshareStopper stopping capture streams concurrently"
+            );
+
+            let stop_audio = async {
+                if let Some(mut audio) = audio_opt {
+                    if let Err(err) = audio.stop().await {
+                        tracing::warn!(%err, "App/system audio capture stop failed");
+                    }
+                }
+            };
+            let stop_video = async {
+                if let Some(mut video) = video_opt {
+                    if let Err(err) = video.stop().await {
+                        tracing::warn!(%err, "Screen capture stop failed");
+                    }
+                }
+            };
+            tokio::join!(stop_audio, stop_video);
+
+            tracing::info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "PlatformScreenshareStopper finished stopping capture streams"
+            );
+        })
+    }
+}
+
+impl PlatformScreenshareProvider {
+    fn new(selection: Arc<StdMutex<CaptureSelectionState>>) -> Self {
+        Self {
+            screen_capture: PlatformScreenCapture,
+            app_audio: PlatformAppAudioCapture,
+            selection,
+        }
+    }
+
+    fn resolve_video_target(&self) -> (ScreenCaptureTarget, Option<String>) {
+        let guard = lock_unpoisoned(&self.selection);
+        let target = match guard.capture_target_id.as_deref() {
+            Some(sel_id) => guard
+                .capture_targets
+                .iter()
+                .find(|t| t.id == sel_id)
+                .map(|desc| match desc.kind {
+                    CaptureTargetKind::Monitor => ScreenCaptureTarget::MonitorId(desc.id.clone()),
+                    CaptureTargetKind::Window => ScreenCaptureTarget::WindowId(desc.id.clone()),
+                    CaptureTargetKind::PortalPicker => ScreenCaptureTarget::default(),
+                })
+                .unwrap_or_default(),
+            None => ScreenCaptureTarget::default(),
+        };
+        (target, guard.restore_token.clone())
+    }
+
+    fn resolve_audio_target(&self) -> AppAudioTarget {
+        let guard = lock_unpoisoned(&self.selection);
+        match guard.audio_target_id.as_deref() {
+            Some(sel_id) => guard
+                .audio_targets
+                .iter()
+                .find(|a| app_audio_target_id(&a.target) == sel_id)
+                .map(|a| a.target.clone())
+                .unwrap_or(AppAudioTarget::SystemLoopback),
+            None => AppAudioTarget::SystemLoopback,
+        }
+    }
+}
+
+impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
+    async fn start_capture(
+        &self,
+        plan: &ResolvedScreensharePlan,
+    ) -> Result<ratrix_rtc::CapturedScreenshareStreams, RtcError> {
+        let (target, restore_token) = self.resolve_video_target();
+        let video_req = ScreenCaptureRequest {
+            target,
+            cursor_mode: CursorMode::Embedded,
+            preferred_format: PixelFormat::Nv12,
+            target_fps: plan.config.fps.as_u32(),
+            restore_token,
+            persist_restore_token: true,
+            queue_capacity: DEFAULT_VIDEO_QUEUE_CAPACITY,
+        };
+
+        let mut video_sess = self
+            .screen_capture
+            .start_capture(video_req)
+            .await
+            .map_err(|e| RtcError::Transport(format!("screen capture start failed: {e}")))?;
+
+        if let Some(tok) = video_sess.metadata().restore_token.clone() {
+            lock_unpoisoned(&self.selection).restore_token = Some(tok);
+        }
+
+        let Some(vrx) = video_sess.take_receiver() else {
+            let _ = video_sess.stop().await;
+            return Err(RtcError::Transport(
+                "screen capture session missing video receiver".to_owned(),
+            ));
+        };
+
+        let (audio_rx, audio_sess_opt) = if plan.config.include_system_audio {
+            let audio_target = self.resolve_audio_target();
+            match self
+                .app_audio
+                .start_capture(AppAudioCaptureRequest {
+                    target: audio_target,
+                    channels: AudioChannels::Stereo,
+                    queue_capacity: DEFAULT_AUDIO_QUEUE_CAPACITY,
+                })
+                .await
+            {
+                Ok(mut audio_sess) => match audio_sess.take_receiver() {
+                    Some(arx) => (Some(arx), Some(audio_sess)),
+                    None => {
+                        let _ = audio_sess.stop().await;
+                        (None, None)
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(%err, "App/system audio capture unavailable; continuing video-only screenshare");
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+
+        Ok(ratrix_rtc::CapturedScreenshareStreams::new(
+            vrx,
+            audio_rx,
+            Some(Box::new(PlatformScreenshareStopper {
+                video_session: Some(video_sess),
+                audio_session: audio_sess_opt,
+            })),
+        ))
+    }
+}
+
+/// Spawns `ratrix-rtc`'s `run_rtc_actor` plus the thin `RtcViewBridge` adapter on `bg_runtime`.
+pub fn start_rtc_host(
+    bg_runtime: &tokio::runtime::Runtime,
+    store_dir: PathBuf,
+    hardware_caps: HardwareCapabilities,
+    mut prefs: PersistedRtcPrefs,
+    active_startup_gpu_id: Option<String>,
+    matrix_backend: Arc<MatrixSdkBackend>,
+    media_cache: Arc<SplitMediaCache>,
+) -> (RtcViewBridge, UiRtcState, JoinHandle<()>) {
+    let runtime_backends = probe_livekit_runtime_encoders();
+    let hardware_caps = reconcile_hardware_with_runtime_encoders(hardware_caps, &runtime_backends);
+    if coerce_persisted_prefs_for_hardware(&mut prefs, &hardware_caps) {
+        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+            tracing::warn!(%err, "Failed saving coerced rtc_prefs.json");
+        } else {
+            tracing::info!(
+                codec = ?prefs.default_screenshare_codec,
+                encoder = ?prefs.default_encoder_backend,
+                "Coerced persisted RTC prefs to match probed hardware and runtime encoders"
+            );
+        }
+    }
+
+    let gpu_names: Vec<&str> = hardware_caps.gpus.iter().map(|g| g.name.as_str()).collect();
+    let encoder_summary: Vec<String> = hardware_caps
+        .available_encoders()
+        .into_iter()
+        .map(|e| format!("{:?}{:?}", e.backend, e.supported_codecs))
+        .collect();
+    tracing::info!(
+        gpus = ?gpu_names,
+        runtime_backends = ?runtime_backends,
+        encoders = ?encoder_summary,
+        "Initialized reconciled RTC hardware capabilities"
+    );
+
+    let (view_bridge, view_endpoints) = create_rtc_view_bridge();
+
+    let mut initial_ui_state = UiRtcState {
+        voice_profile: from_voice_profile(prefs.voice_profile),
+        voice_input_mode: from_voice_input_mode(prefs.voice_input_mode),
+        hardware: from_hardware_caps(&hardware_caps),
+        graphics_prefs: from_graphics_prefs(&prefs, active_startup_gpu_id.clone()),
+        selected_audio_input: prefs.selected_audio_input.clone(),
+        selected_audio_output: prefs.selected_audio_output.clone(),
+        soundboard_master_volume: validate_soundboard_volume(prefs.soundboard_master_volume)
+            .unwrap_or(DEFAULT_SOUNDBOARD_MASTER_VOLUME),
+        soundboard_muted_users: prefs.soundboard_muted_users.clone(),
+        ..Default::default()
+    };
+    if let Some(trigger) = prefs
+        .ptt_preferred_trigger
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        initial_ui_state.ptt_config.preferred_trigger = trigger.to_owned();
+    }
+
+    let seed_state = initial_ui_state.clone();
+    let handle = bg_runtime.spawn(run_rtc_host_loop(
+        view_endpoints,
+        store_dir,
+        hardware_caps,
+        prefs,
+        active_startup_gpu_id,
+        seed_state,
+        matrix_backend,
+        media_cache,
+    ));
+
+    (view_bridge, initial_ui_state, handle)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_rtc_host_loop(
+    endpoints: RtcViewWorkerEndpoints,
+    store_dir: PathBuf,
+    mut hardware_caps: HardwareCapabilities,
+    mut prefs: PersistedRtcPrefs,
+    active_startup_gpu_id: Option<String>,
+    mut ui_state: UiRtcState,
+    matrix_backend: Arc<MatrixSdkBackend>,
+    media_cache: Arc<SplitMediaCache>,
+) {
+    let (rtc_bridge, rtc_endpoints) = create_rtc_bridge();
+    let selection = Arc::new(StdMutex::new(CaptureSelectionState::default()));
+    let screenshare_provider = Arc::new(PlatformScreenshareProvider::new(Arc::clone(&selection)));
+    let audio_selection = Arc::new(StdMutex::new(AudioDeviceSelection {
+        input_device: prefs.selected_audio_input.clone(),
+        output_device: prefs.selected_audio_output.clone(),
+    }));
+
+    // Supplement PipeWire/WASAPI hardware-probe audio devices with live CPAL enumeration
+    // without blocking startup.
+    let base_audio_inputs = hardware_caps.audio_inputs.clone();
+    let base_audio_outputs = hardware_caps.audio_outputs.clone();
+    refresh_audio_devices(
+        &base_audio_inputs,
+        &base_audio_outputs,
+        &mut hardware_caps,
+        &mut ui_state,
+    )
+    .await;
+    let _ = endpoints
+        .evt_tx
+        .try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+
+    let signalling = match MatrixSdkSignalling::new(Arc::clone(&matrix_backend)) {
+        Ok(sig) => Arc::new(sig),
+        Err(err) => {
+            tracing::error!(%err, "Failed initializing MatrixSdkSignalling; RTC host exiting");
+            return;
+        }
+    };
+    let jwt_exchanger = match ReqwestJwtExchanger::new() {
+        Ok(jwt) => Arc::new(jwt),
+        Err(err) => {
+            tracing::error!(%err, "Failed initializing ReqwestJwtExchanger; RTC host exiting");
+            return;
+        }
+    };
+
+    let actor_task = tokio::spawn(run_rtc_actor(
+        rtc_endpoints,
+        signalling,
+        jwt_exchanger,
+        Arc::new(LiveKitTransport),
+        Arc::new(CpalAudioDevice::with_selection(Arc::clone(
+            &audio_selection,
+        ))),
+        Arc::new(StaticHardwareProbe(hardware_caps.clone())),
+        RtcActorOptions::<NoopPttBackend, PlatformScreenshareProvider>::with_screenshare(
+            screenshare_provider,
+        ),
+    ));
+
+    // Seed actor with persisted VoiceProfile, VoiceInputMode, and soundboard volume/mutes.
+    rtc_bridge.send(RtcCommand::SetVoiceProfile(prefs.voice_profile));
+    rtc_bridge.send(RtcCommand::SetVoiceInputMode(prefs.voice_input_mode));
+    rtc_bridge.send(RtcCommand::SetSoundboardMasterVolume(
+        ui_state.soundboard_master_volume,
+    ));
+    for user_id in &prefs.soundboard_muted_users {
+        rtc_bridge.send(RtcCommand::SetParticipantSoundboardMuted {
+            user_id: user_id.clone(),
+            muted: true,
+        });
+    }
+
+    let mut ptt_session: Option<GlobalPttSession> = None;
+    let mut video_forwarders: HashMap<(String, String), (UiVideoFrameSender, JoinHandle<()>)> =
+        HashMap::new();
+    let local_preview_enabled = Arc::new(AtomicBool::new(true));
+    let mut local_preview_forwarder: Option<(UiVideoFrameSender, JoinHandle<()>)> = None;
+    let mut soundboard_slot = LazySoundboardSlot::<SoundboardPlaybackHandle>::new(
+        ui_state.soundboard_master_volume,
+        ui_state.deafened,
+        prefs.selected_audio_output.clone(),
+    );
+    let (sb_open_tx, mut sb_open_rx) =
+        mpsc::channel::<(u64, Result<SoundboardPlaybackHandle, RtcError>)>(4);
+    let mut soundboard_lru =
+        DecodedClipLru::new(DECODED_CLIP_LRU_MAX_ENTRIES, DECODED_CLIP_LRU_MAX_BYTES);
+    let fetch_semaphore = Arc::new(Semaphore::new(SOUNDBOARD_FETCH_CONCURRENCY));
+    let (decoded_tx, mut decoded_rx) = mpsc::channel::<DecodedPlayJob>(16);
+    let mut idle_mic_stop_tx: Option<oneshot::Sender<()>> = None;
+    let mut idle_mic_task: Option<JoinHandle<()>> = None;
+    let (idle_meter_tx, idle_meter_rx) = flume::bounded::<UiMicMeter>(16);
+    let idle_voice_gate = Arc::new(StdMutex::new(VoiceGate::new(prefs.voice_input_mode)));
+    let mut last_call_mic_meter = UiMicMeter::default();
+
+    // Capture and app-audio targets are discovered lazily when opening the Encoder Rack,
+    // clicking Refresh Sources, or starting/updating a screenshare so Ratrix stays idle on launch.
+    loop {
+        tokio::select! {
+            biased;
+            cmd_res = endpoints.cmd_rx.recv_async() => {
+                let Ok(cmd) = cmd_res else {
+                    rtc_bridge.send(RtcCommand::Shutdown);
+                    break;
+                };
+                match cmd {
+                    RtcViewCommand::JoinCall { room_id } => {
+                        stop_idle_mic_test(&mut idle_mic_stop_tx, &mut idle_mic_task, &endpoints.evt_tx).await;
+                        rtc_bridge.send(RtcCommand::JoinCall { room_id });
+                        sync_host_ptt_session(
+                            prefs.voice_input_mode,
+                            false,
+                            &mut ui_state.ptt_config,
+                            &mut ptt_session,
+                        ).await;
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::LeaveCall => {
+                        soundboard_slot.reset().await;
+                        soundboard_lru.clear();
+                        abort_all_video_forwarders(&mut video_forwarders);
+                        abort_local_preview_forwarder(
+                            &mut local_preview_forwarder,
+                            Some(&endpoints.evt_tx),
+                        );
+                        rtc_bridge.send(RtcCommand::LeaveCall);
+                        if !last_call_mic_meter.testing_idle_mic {
+                            stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
+                        }
+                    }
+                    RtcViewCommand::SetMicMuted(muted) => {
+                        rtc_bridge.send(RtcCommand::SetMicMuted(muted));
+                    }
+                    RtcViewCommand::SetDeafened(deafened) => {
+                        ui_state.deafened = deafened;
+                        soundboard_slot.set_deafened(deafened);
+                        rtc_bridge.send(RtcCommand::SetDeafened(deafened));
+                    }
+                    RtcViewCommand::SetVoiceProfile(profile) => {
+                        let core_profile = to_voice_profile(profile);
+                        prefs.voice_profile = core_profile;
+                        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                            tracing::warn!(%err, "Failed persisting voice_profile");
+                        }
+                        ui_state.voice_profile = profile;
+                        rtc_bridge.send(RtcCommand::SetVoiceProfile(core_profile));
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::SetVoiceInputMode(mode) => {
+                        let core_mode = to_voice_input_mode(mode);
+                        if let Err(err) = core_mode.validate() {
+                            let _ = endpoints.evt_tx.try_send(RtcViewEvent::ErrorOccurred {
+                                scope: "voice_input_mode".to_owned(),
+                                message: err.to_string(),
+                            });
+                            continue;
+                        }
+                        prefs.voice_input_mode = core_mode;
+                        lock_unpoisoned(&idle_voice_gate).set_mode(core_mode);
+                        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                            tracing::warn!(%err, "Failed persisting voice_input_mode");
+                        }
+                        ui_state.voice_input_mode = mode;
+                        rtc_bridge.send(RtcCommand::SetVoiceInputMode(core_mode));
+                        sync_host_ptt_session(
+                            core_mode,
+                            ui_state.connection.is_active() || idle_mic_task.is_some(),
+                            &mut ui_state.ptt_config,
+                            &mut ptt_session,
+                        ).await;
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::SetPttShortcut(trigger) => {
+                        let trimmed = trigger.trim().to_owned();
+                        prefs.ptt_preferred_trigger = if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.clone())
+                        };
+                        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                            tracing::warn!(%err, "Failed persisting ptt_preferred_trigger");
+                        }
+                        if !trimmed.is_empty() {
+                            ui_state.ptt_config.preferred_trigger = trimmed;
+                        }
+                        // Force re-bind if PTT session is currently active or user wants to verify binding now.
+                        stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
+                        sync_host_ptt_session(
+                            prefs.voice_input_mode,
+                            ui_state.connection.is_active() || idle_mic_task.is_some(),
+                            &mut ui_state.ptt_config,
+                            &mut ptt_session,
+                        ).await;
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::SetPttPressed(pressed) => {
+                        lock_unpoisoned(&idle_voice_gate).set_ptt_pressed(pressed, now_ms());
+                        rtc_bridge.send(RtcCommand::SetPttPressed(pressed));
+                    }
+                    RtcViewCommand::SetIdleMicTest(enable) => {
+                        if enable && !ui_state.connection.is_active() && idle_mic_task.is_none() {
+                            match start_idle_mic_test(
+                                Arc::clone(&audio_selection),
+                                Arc::clone(&idle_voice_gate),
+                                idle_meter_tx.clone(),
+                            ).await {
+                                Ok((stop_tx, task)) => {
+                                    idle_mic_stop_tx = Some(stop_tx);
+                                    idle_mic_task = Some(task);
+                                    sync_host_ptt_session(
+                                        prefs.voice_input_mode,
+                                        true,
+                                        &mut ui_state.ptt_config,
+                                        &mut ptt_session,
+                                    ).await;
+                                }
+                                Err(err) => {
+                                    let _ = endpoints.evt_tx.try_send(RtcViewEvent::ErrorOccurred {
+                                        scope: "mic_test".to_owned(),
+                                        message: err,
+                                    });
+                                }
+                            }
+                        } else if !enable {
+                            stop_idle_mic_test(&mut idle_mic_stop_tx, &mut idle_mic_task, &endpoints.evt_tx).await;
+                            if !ui_state.connection.is_active() {
+                                stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
+                            }
+                        }
+                    }
+                    RtcViewCommand::SetAudioInputDevice(device_name) => {
+                        let normalized = device_name
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty());
+                        prefs.selected_audio_input = normalized.clone();
+                        lock_unpoisoned(&audio_selection).input_device = normalized.clone();
+                        ui_state.selected_audio_input = normalized;
+                        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                            tracing::warn!(%err, "Failed persisting selected_audio_input");
+                        }
+                        if idle_mic_task.is_some() {
+                            stop_idle_mic_test(&mut idle_mic_stop_tx, &mut idle_mic_task, &endpoints.evt_tx).await;
+                            match start_idle_mic_test(
+                                Arc::clone(&audio_selection),
+                                Arc::clone(&idle_voice_gate),
+                                idle_meter_tx.clone(),
+                            ).await {
+                                Ok((stop_tx, task)) => {
+                                    idle_mic_stop_tx = Some(stop_tx);
+                                    idle_mic_task = Some(task);
+                                }
+                                Err(err) => {
+                                    let _ = endpoints.evt_tx.try_send(RtcViewEvent::ErrorOccurred {
+                                        scope: "mic_test".to_owned(),
+                                        message: err,
+                                    });
+                                }
+                            }
+                        }
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::SetAudioOutputDevice(device_name) => {
+                        let normalized = device_name
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty());
+                        prefs.selected_audio_output = normalized.clone();
+                        lock_unpoisoned(&audio_selection).output_device = normalized.clone();
+                        ui_state.selected_audio_output = normalized.clone();
+                        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                            tracing::warn!(%err, "Failed persisting selected_audio_output");
+                        }
+                        if soundboard_slot.update_output_device(normalized).await {
+                            spawn_soundboard_open(&mut soundboard_slot, &sb_open_tx);
+                        }
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::RefreshAudioDevices => {
+                        refresh_audio_devices(
+                            &base_audio_inputs,
+                            &base_audio_outputs,
+                            &mut hardware_caps,
+                            &mut ui_state,
+                        )
+                        .await;
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::RefreshCaptureTargets => {
+                        refresh_targets(&selection, &mut ui_state).await;
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::StartScreenshare(cfg) => {
+                        if needs_lazy_target_discovery(&selection) {
+                            refresh_targets(&selection, &mut ui_state).await;
+                            let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                        }
+                        apply_selection_from_config(&selection, &cfg);
+                        rtc_bridge.send(RtcCommand::StartScreenshare(to_screenshare_config(&cfg)));
+                    }
+                    RtcViewCommand::UpdateScreenshare(cfg) => {
+                        if needs_lazy_target_discovery(&selection) {
+                            refresh_targets(&selection, &mut ui_state).await;
+                            let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                        }
+                        apply_selection_from_config(&selection, &cfg);
+                        rtc_bridge.send(RtcCommand::UpdateScreenshare(to_screenshare_config(&cfg)));
+                    }
+                    RtcViewCommand::StopScreenshare => {
+                        tracing::info!("RTC host dispatching StopScreenshare");
+                        abort_local_preview_forwarder(
+                            &mut local_preview_forwarder,
+                            Some(&endpoints.evt_tx),
+                        );
+                        rtc_bridge.send(RtcCommand::StopScreenshare);
+                    }
+                    RtcViewCommand::SetLocalScreensharePreviewEnabled(enabled) => {
+                        local_preview_enabled.store(enabled, Ordering::Release);
+                        if !enabled {
+                            if let Some((tx, _)) = local_preview_forwarder.as_ref() {
+                                tx.clear_pending();
+                            }
+                        }
+                        rtc_bridge.send(RtcCommand::SetLocalScreensharePreviewEnabled(enabled));
+                    }
+                    RtcViewCommand::SetParticipantVoiceVolume { participant_id, volume } => {
+                        rtc_bridge.send(RtcCommand::SetParticipantVoiceVolume { participant_id, volume });
+                    }
+                    RtcViewCommand::SetParticipantVoiceMuted { participant_id, muted } => {
+                        rtc_bridge.send(RtcCommand::SetParticipantVoiceMuted { participant_id, muted });
+                    }
+                    RtcViewCommand::SetParticipantStreamVolume { participant_id, volume } => {
+                        rtc_bridge.send(RtcCommand::SetParticipantStreamVolume { participant_id, volume });
+                    }
+                    RtcViewCommand::SetParticipantStreamMuted { participant_id, muted } => {
+                        rtc_bridge.send(RtcCommand::SetParticipantStreamMuted { participant_id, muted });
+                    }
+                    RtcViewCommand::PlaySoundboardClip { url, shortcode } => {
+                        rtc_bridge.send(RtcCommand::PlaySoundboardClip { url, shortcode });
+                    }
+                    RtcViewCommand::SetSoundboardMasterVolume(volume) => {
+                        let clamped = validate_soundboard_volume(volume)
+                            .unwrap_or(DEFAULT_SOUNDBOARD_MASTER_VOLUME);
+                        prefs.soundboard_master_volume = clamped;
+                        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                            tracing::warn!(%err, "Failed persisting soundboard_master_volume");
+                        }
+                        ui_state.soundboard_master_volume = clamped;
+                        soundboard_slot.set_master_volume(clamped);
+                        rtc_bridge.send(RtcCommand::SetSoundboardMasterVolume(clamped));
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::SetParticipantSoundboardMuted { user_id, muted } => {
+                        if muted {
+                            prefs.soundboard_muted_users.insert(user_id.clone());
+                        } else {
+                            prefs.soundboard_muted_users.remove(&user_id);
+                        }
+                        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                            tracing::warn!(%err, "Failed persisting soundboard_muted_users");
+                        }
+                        ui_state.soundboard_muted_users = prefs.soundboard_muted_users.clone();
+                        for p in ui_state.participants.values_mut() {
+                            if p.user_id == user_id {
+                                p.audio.soundboard_muted = muted;
+                            }
+                        }
+                        if muted {
+                            let mut keys = vec![sender_audio_key(&user_id, "")];
+                            for (pid, p) in &ui_state.participants {
+                                if p.user_id == user_id {
+                                    keys.push(sender_audio_key(&user_id, pid));
+                                }
+                            }
+                            soundboard_slot.mute_sender(&user_id, &keys);
+                        }
+                        rtc_bridge.send(RtcCommand::SetParticipantSoundboardMuted { user_id, muted });
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::StopAllSoundboard => {
+                        soundboard_slot.stop_all();
+                    }
+                    RtcViewCommand::SaveGraphicsPreferences {
+                        ui_gpu_id,
+                        ui_gpu_device_id,
+                        default_encoder,
+                        mark_prompt_completed,
+                    } => {
+                        let resolved_gpu = ui_gpu_id
+                            .as_deref()
+                            .and_then(|id| hardware_caps.gpus.iter().find(|g| g.id == id));
+                        prefs.selected_ui_gpu_id = ui_gpu_id;
+                        prefs.selected_ui_gpu_device_id =
+                            resolved_gpu.map(|g| g.device_id).or(ui_gpu_device_id);
+                        prefs.selected_ui_gpu_class = resolved_gpu.map(|g| g.class);
+                        if mark_prompt_completed {
+                            prefs.gpu_prompt_completed = true;
+                        }
+                        prefs.default_encoder_backend = default_encoder.map(to_encoder_backend);
+                        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                            let _ = endpoints.evt_tx.try_send(RtcViewEvent::ErrorOccurred {
+                                scope: "graphics_prefs".to_owned(),
+                                message: err,
+                            });
+                        } else {
+                            persist_os_gpu_preference_on_save(prefs.selected_ui_gpu_class);
+                            ui_state.graphics_prefs = from_graphics_prefs(&prefs, active_startup_gpu_id.clone());
+                            let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                        }
+                    }
+                    RtcViewCommand::DismissError => {
+                        ui_state.last_error = None;
+                        rtc_bridge.send(RtcCommand::DismissError);
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::Shutdown => {
+                        soundboard_slot.reset().await;
+                        soundboard_lru.clear();
+                        stop_idle_mic_test(&mut idle_mic_stop_tx, &mut idle_mic_task, &endpoints.evt_tx).await;
+                        stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
+                        abort_all_video_forwarders(&mut video_forwarders);
+                        abort_local_preview_forwarder(&mut local_preview_forwarder, None);
+                        rtc_bridge.send(RtcCommand::Shutdown);
+                        break;
+                    }
+                }
+            }
+            rtc_ev_res = rtc_bridge.evt_rx.recv_async() => {
+                let Ok(rtc_ev) = rtc_ev_res else {
+                    break;
+                };
+                match rtc_ev {
+                    RtcEvent::StateChanged(core_state) => {
+                        let was_active = ui_state.connection.is_active();
+                        let was_connected =
+                            matches!(ui_state.connection, UiCallConnectionState::Connected);
+                        merge_core_rtc_state(
+                            &mut ui_state,
+                            &core_state,
+                            &hardware_caps,
+                            &prefs,
+                            &active_startup_gpu_id,
+                        );
+                        let is_connected =
+                            matches!(ui_state.connection, UiCallConnectionState::Connected);
+
+                        // SoundboardPlaybackHandle stays unopened until the first clip plays.
+                        // Keep latest deafened/volume state synced even while Unopened.
+                        soundboard_slot.set_deafened(ui_state.deafened);
+                        soundboard_slot.set_master_volume(ui_state.soundboard_master_volume);
+                        if (was_connected && !is_connected) || !ui_state.connection.is_active() {
+                            soundboard_slot.reset().await;
+                        }
+
+                        if was_active && !ui_state.connection.is_active() {
+                            soundboard_lru.clear();
+                            abort_all_video_forwarders(&mut video_forwarders);
+                            abort_local_preview_forwarder(
+                                &mut local_preview_forwarder,
+                                Some(&endpoints.evt_tx),
+                            );
+                            if idle_mic_task.is_none() {
+                                stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
+                            }
+                        }
+                        let _ = endpoints.evt_tx.send_async(RtcViewEvent::StateChanged(Arc::new(ui_state.clone()))).await;
+                    }
+                    RtcEvent::TelemetryTick(t) => {
+                        let ui_t = from_call_telemetry(&t);
+                        ui_state.telemetry = ui_t.clone();
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::TelemetryTick(ui_t));
+                    }
+                    RtcEvent::MicLevelUpdated { level, gate_open } => {
+                        last_call_mic_meter = UiMicMeter {
+                            rms_dbfs: level.rms_dbfs,
+                            peak_dbfs: level.peak_dbfs,
+                            gate_open,
+                            testing_idle_mic: false,
+                        };
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::MicLevelUpdated(last_call_mic_meter));
+                    }
+                    RtcEvent::RemoteVideoTrackAttached {
+                        participant_id,
+                        track_id,
+                        frames,
+                    } => {
+                        let key = (participant_id.clone(), track_id.clone());
+                        if let Some((old_tx, old_task)) = video_forwarders.remove(&key) {
+                            old_tx.close();
+                            old_task.abort();
+                        }
+                        let (ui_tx, ui_rx) = create_ui_video_slot();
+                        let fwd_tx = ui_tx.clone();
+                        let fwd_task = tokio::spawn(async move {
+                            while let Some(raw) = frames.recv().await {
+                                let latest = match frames.recv_latest() {
+                                    Ok(newer) => newer,
+                                    Err(_) => raw,
+                                };
+                                if let Some(ui_frame) = convert_raw_video_frame(latest) {
+                                    if fwd_tx.send_latest(ui_frame).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            fwd_tx.close();
+                        });
+                        video_forwarders.insert(key, (ui_tx, fwd_task));
+                        let _ = endpoints.evt_tx.send_async(RtcViewEvent::RemoteVideoTrackAttached {
+                            participant_id,
+                            track_id,
+                            frames: ui_rx,
+                        }).await;
+                    }
+                    RtcEvent::RemoteVideoTrackDetached {
+                        participant_id,
+                        track_id,
+                    } => {
+                        let key = (participant_id.clone(), track_id.clone());
+                        if let Some((old_tx, old_task)) = video_forwarders.remove(&key) {
+                            old_tx.close();
+                            old_task.abort();
+                        }
+                        let _ = endpoints.evt_tx.send_async(RtcViewEvent::RemoteVideoTrackDetached {
+                            participant_id,
+                            track_id,
+                        }).await;
+                    }
+                    RtcEvent::LocalScreensharePreviewAttached { frames } => {
+                        abort_local_preview_forwarder(&mut local_preview_forwarder, None);
+                        let (ui_tx, ui_rx) = create_ui_video_slot();
+                        let fwd_tx = ui_tx.clone();
+                        let gate = Arc::clone(&local_preview_enabled);
+                        let fwd_task = tokio::spawn(async move {
+                            while let Some(raw) = frames.recv().await {
+                                if !gate.load(Ordering::Acquire) {
+                                    continue;
+                                }
+                                let latest = match frames.recv_latest() {
+                                    Ok(newer) => newer,
+                                    Err(_) => raw,
+                                };
+                                if let Some(ui_frame) = convert_local_preview_frame(latest) {
+                                    if fwd_tx.send_latest(ui_frame).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            fwd_tx.close();
+                        });
+                        local_preview_forwarder = Some((ui_tx, fwd_task));
+                        let _ = endpoints
+                            .evt_tx
+                            .send_async(RtcViewEvent::LocalScreensharePreviewAttached {
+                                frames: ui_rx,
+                            })
+                            .await;
+                    }
+                    RtcEvent::LocalScreensharePreviewDetached => {
+                        abort_local_preview_forwarder(&mut local_preview_forwarder, None);
+                        let _ = endpoints
+                            .evt_tx
+                            .send_async(RtcViewEvent::LocalScreensharePreviewDetached)
+                            .await;
+                    }
+                    RtcEvent::SoundboardPlayReceived {
+                        sender_participant_id,
+                        sender_user_id,
+                        url,
+                        shortcode,
+                        is_local,
+                    } => {
+                        if !matches!(ui_state.connection, UiCallConnectionState::Connected) {
+                            continue;
+                        }
+                        if !is_local && ui_state.soundboard_muted_users.contains(&sender_user_id) {
+                            continue;
+                        }
+                        if soundboard_slot.needs_open() {
+                            spawn_soundboard_open(&mut soundboard_slot, &sb_open_tx);
+                        }
+                        if let Some(clip) = soundboard_lru.get(&url) {
+                            soundboard_slot.enqueue_or_play(
+                                DecodedPlayJob {
+                                    url,
+                                    shortcode,
+                                    sender_participant_id,
+                                    sender_user_id,
+                                    is_local,
+                                    clip,
+                                },
+                                &endpoints.evt_tx,
+                            );
+                        } else if let Ok(permit) = Arc::clone(&fetch_semaphore).try_acquire_owned() {
+                            let cache = Arc::clone(&media_cache);
+                            let backend = Arc::clone(&matrix_backend);
+                            let decoded_tx = decoded_tx.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let url_for_fetch = url.clone();
+                                match cache
+                                    .get_or_fetch_public(&url, || async move {
+                                        backend
+                                            .download_public_media_capped(
+                                                &url_for_fetch,
+                                                ratrix_core::MAX_SOUNDBOARD_UPLOAD_BYTES,
+                                            )
+                                            .await
+                                    })
+                                    .await
+                                {
+                                    Ok((blob, _stats)) => {
+                                        let data = blob.data;
+                                        let mime = blob.mime_type;
+                                        let sc_log = shortcode.clone();
+                                        match tokio::task::spawn_blocking(move || {
+                                            decode_soundboard_audio(&data, Some(mime.as_str()))
+                                        })
+                                        .await
+                                        {
+                                            Ok(Ok(clip)) => {
+                                                let _ = decoded_tx
+                                                    .send(DecodedPlayJob {
+                                                        url,
+                                                        shortcode,
+                                                        sender_participant_id,
+                                                        sender_user_id,
+                                                        is_local,
+                                                        clip: Arc::new(clip),
+                                                    })
+                                                    .await;
+                                            }
+                                            Ok(Err(err)) => {
+                                                tracing::warn!(
+                                                    shortcode = %sc_log,
+                                                    %err,
+                                                    "Failed decoding soundboard clip"
+                                                );
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    shortcode = %sc_log,
+                                                    %err,
+                                                    "Soundboard decode task panicked"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(%url, %err, "Failed fetching public soundboard clip");
+                                    }
+                                }
+                            });
+                        } else {
+                            tracing::debug!(%shortcode, "Dropped soundboard fetch (concurrency limit reached)");
+                        }
+                    }
+                    RtcEvent::SoundboardPacketRejected {
+                        sender_participant_id,
+                        reason,
+                    } => {
+                        tracing::warn!(
+                            sender = ?sender_participant_id,
+                            %reason,
+                            "Rejected incoming soundboard packet"
+                        );
+                    }
+                    RtcEvent::ErrorOccurred { scope, message } => {
+                        ui_state.last_error = Some(message.clone());
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::ErrorOccurred { scope, message });
+                    }
+                }
+            }
+            Some((open_gen, open_res)) = sb_open_rx.recv() => {
+                let connected = matches!(ui_state.connection, UiCallConnectionState::Connected);
+                if let Some(mut stale) = soundboard_slot.on_open_completed(
+                    open_gen,
+                    open_res,
+                    connected,
+                    &ui_state.soundboard_muted_users,
+                    &endpoints.evt_tx,
+                ) {
+                    tokio::spawn(async move {
+                        stale.stop_async().await;
+                    });
+                }
+            }
+            Some(job) = decoded_rx.recv() => {
+                let clip_ref = Arc::clone(&job.clip);
+                soundboard_lru.insert(job.url.clone(), clip_ref);
+                if matches!(ui_state.connection, UiCallConnectionState::Connected)
+                    && (job.is_local || !ui_state.soundboard_muted_users.contains(&job.sender_user_id))
+                {
+                    if soundboard_slot.needs_open() {
+                        spawn_soundboard_open(&mut soundboard_slot, &sb_open_tx);
+                    }
+                    soundboard_slot.enqueue_or_play(job, &endpoints.evt_tx);
+                }
+            }
+            ptt_ev = recv_opt_flume(ptt_session.as_ref().map(|p| p.events())) => {
+                if let Some(ev) = ptt_ev {
+                    match ev {
+                        PttEvent::Pressed { .. } => {
+                            lock_unpoisoned(&idle_voice_gate).set_ptt_pressed(true, now_ms());
+                            rtc_bridge.send(RtcCommand::SetPttPressed(true));
+                        }
+                        PttEvent::Released { .. } => {
+                            lock_unpoisoned(&idle_voice_gate).set_ptt_pressed(false, now_ms());
+                            rtc_bridge.send(RtcCommand::SetPttPressed(false));
+                        }
+                        PttEvent::BindingChanged { trigger_description, .. } => {
+                            ui_state.ptt_config.bound_trigger = Some(trigger_description);
+                            let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                        }
+                    }
+                }
+            }
+            meter_res = idle_meter_rx.recv_async() => {
+                if let Ok(meter) = meter_res {
+                    let _ = endpoints.evt_tx.try_send(RtcViewEvent::MicLevelUpdated(meter));
+                }
+            }
+        }
+    }
+
+    let _ = actor_task.await;
+}
+
+async fn refresh_targets(
+    selection: &Arc<StdMutex<CaptureSelectionState>>,
+    ui_state: &mut UiRtcState,
+) {
+    let cap_res = PlatformScreenCapture.list_targets().await;
+    let aud_res = PlatformAppAudioCapture.list_targets().await;
+
+    let mut guard = lock_unpoisoned(selection);
+    guard.targets_discovered = true;
+    if let Ok(caps) = cap_res {
+        ui_state.capture_targets = caps
+            .iter()
+            .map(|c| UiCaptureTarget {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                kind_tag: match c.kind {
+                    CaptureTargetKind::PortalPicker => "PORTAL",
+                    CaptureTargetKind::Monitor => "MONITOR",
+                    CaptureTargetKind::Window => "WINDOW",
+                }
+                .to_owned(),
+                resolution_label: match (c.width, c.height) {
+                    (Some(w), Some(h)) => Some(format!("{w}x{h}")),
+                    _ => None,
+                },
+            })
+            .collect();
+        guard.capture_targets = caps;
+    }
+
+    if let Ok(auds) = aud_res {
+        ui_state.audio_targets = auds
+            .iter()
+            .map(|a| UiAppAudioTarget {
+                id: app_audio_target_id(&a.target),
+                display_name: a.display_name.clone(),
+                binary_name: a.binary_name.clone(),
+                is_system_loopback: matches!(a.target, AppAudioTarget::SystemLoopback),
+            })
+            .collect();
+        guard.audio_targets = auds;
+    }
+}
+
+fn apply_selection_from_config(
+    selection: &Arc<StdMutex<CaptureSelectionState>>,
+    cfg: &UiScreenshareConfig,
+) {
+    let mut guard = lock_unpoisoned(selection);
+    guard.capture_target_id = cfg.selected_capture_target_id.clone();
+    guard.audio_target_id = cfg.selected_audio_target_id.clone();
+}
+
+fn app_audio_target_id(target: &AppAudioTarget) -> String {
+    match target {
+        AppAudioTarget::SystemLoopback => "system-loopback".to_owned(),
+        AppAudioTarget::Application { id, .. } => format!("app:{id}"),
+    }
+}
+
+async fn sync_host_ptt_session(
+    mode: VoiceInputMode,
+    should_run: bool,
+    ptt_config: &mut UiPttConfig,
+    ptt_session: &mut Option<GlobalPttSession>,
+) {
+    if should_run && matches!(mode, VoiceInputMode::PushToTalk { .. }) {
+        if ptt_session.is_none() {
+            let spec = PttShortcutSpec {
+                id: "ratrix-ptt".to_owned(),
+                description: "Ratrix Push-to-Talk".to_owned(),
+                preferred_trigger: Some(ptt_config.preferred_trigger.clone()),
+            };
+            match PlatformGlobalPtt.start(spec).await {
+                Ok(sess) => {
+                    ptt_config.bound_trigger = sess.bound_trigger().map(str::to_owned);
+                    ptt_config.backend_status = "ACTIVE".to_owned();
+                    *ptt_session = Some(sess);
+                }
+                Err(err) => {
+                    ptt_config.backend_status = format!("UNAVAILABLE ({err})");
+                    tracing::warn!(%err, "Global Push-to-Talk unavailable; UI [HOLD PTT] remains usable");
+                }
+            }
+        }
+    } else {
+        stop_host_ptt(ptt_session, ptt_config).await;
+    }
+}
+
+async fn stop_host_ptt(ptt_session: &mut Option<GlobalPttSession>, ptt_config: &mut UiPttConfig) {
+    if let Some(mut sess) = ptt_session.take() {
+        let _ = sess.stop().await;
+    }
+    ptt_config.backend_status = "STANDBY".to_owned();
+}
+
+async fn refresh_audio_devices(
+    base_inputs: &[AudioDeviceInfo],
+    base_outputs: &[AudioDeviceInfo],
+    hardware_caps: &mut HardwareCapabilities,
+    ui_state: &mut UiRtcState,
+) {
+    let (cpal_inputs, cpal_outputs) = tokio::task::spawn_blocking(enumerate_cpal_audio_devices)
+        .await
+        .unwrap_or_default();
+
+    let mut merged_inputs = base_inputs.to_vec();
+    merged_inputs.extend(cpal_inputs);
+    let mut merged_outputs = base_outputs.to_vec();
+    merged_outputs.extend(cpal_outputs);
+
+    hardware_caps.audio_inputs = normalize_audio_devices(merged_inputs);
+    hardware_caps.audio_outputs = normalize_audio_devices(merged_outputs);
+    ui_state.hardware = from_hardware_caps(hardware_caps);
+}
+
+async fn start_idle_mic_test(
+    audio_selection: Arc<StdMutex<AudioDeviceSelection>>,
+    voice_gate: Arc<StdMutex<VoiceGate>>,
+    meter_tx: flume::Sender<UiMicMeter>,
+) -> Result<(oneshot::Sender<()>, JoinHandle<()>), String> {
+    let mut mic_sess = CpalAudioDevice::with_selection(audio_selection)
+        .start_mic_capture(AudioChannels::Mono)
+        .await
+        .map_err(|e| format!("Failed opening microphone for test: {e}"))?;
+    let rx = mic_sess
+        .take_receiver()
+        .ok_or_else(|| "microphone session missing receiver".to_owned())?;
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+    let task = tokio::spawn(async move {
+        let mut last_emit_ms = 0u64;
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop_rx => break,
+                maybe_frame = rx.recv() => {
+                    let Some(frame) = maybe_frame else { break; };
+                    let ts_ms = now_ms();
+                    let decision = lock_unpoisoned(&voice_gate).evaluate(
+                        frame.samples(),
+                        ts_ms,
+                        false,
+                        false,
+                    );
+                    if ts_ms.saturating_sub(last_emit_ms) >= IDLE_MIC_METER_THROTTLE_MS {
+                        last_emit_ms = ts_ms;
+                        let _ = meter_tx.try_send(UiMicMeter {
+                            rms_dbfs: decision.level.rms_dbfs,
+                            peak_dbfs: decision.level.peak_dbfs,
+                            gate_open: decision.transmit,
+                            testing_idle_mic: true,
+                        });
+                    }
+                }
+            }
+        }
+        mic_sess.stop().await;
+    });
+
+    Ok((stop_tx, task))
+}
+
+async fn stop_idle_mic_test(
+    stop_tx: &mut Option<oneshot::Sender<()>>,
+    task: &mut Option<JoinHandle<()>>,
+    evt_tx: &flume::Sender<RtcViewEvent>,
+) {
+    let was_running = task.is_some();
+    if let Some(tx) = stop_tx.take() {
+        let _ = tx.send(());
+    }
+    if let Some(h) = task.take() {
+        let _ = h.await;
+    }
+    if was_running {
+        let _ = evt_tx.try_send(RtcViewEvent::MicLevelUpdated(UiMicMeter::default()));
+    }
+}
+
+fn abort_all_video_forwarders(
+    forwarders: &mut HashMap<(String, String), (UiVideoFrameSender, JoinHandle<()>)>,
+) {
+    for (_, (tx, handle)) in forwarders.drain() {
+        tx.close();
+        handle.abort();
+    }
+}
+
+fn abort_local_preview_forwarder(
+    forwarder: &mut Option<(UiVideoFrameSender, JoinHandle<()>)>,
+    evt_tx: Option<&flume::Sender<RtcViewEvent>>,
+) {
+    if let Some((tx, handle)) = forwarder.take() {
+        tx.close();
+        handle.abort();
+        if let Some(evt_tx) = evt_tx {
+            let _ = evt_tx.try_send(RtcViewEvent::LocalScreensharePreviewDetached);
+        }
+    }
+}
+
+trait SoundboardOutputBackend: Send + 'static {
+    fn play_clip(&self, clip: Arc<DecodedSoundClip>, sender_key: u64);
+    fn mute_sender_now(&self, sender_key: u64);
+    fn stop_all(&self);
+    fn set_master_volume(&self, volume: f32);
+    fn set_deafened(&self, deafened: bool);
+    fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+impl SoundboardOutputBackend for SoundboardPlaybackHandle {
+    fn play_clip(&self, clip: Arc<DecodedSoundClip>, sender_key: u64) {
+        SoundboardPlaybackHandle::play_clip(self, clip, sender_key);
+    }
+
+    fn mute_sender_now(&self, sender_key: u64) {
+        SoundboardPlaybackHandle::mute_sender_now(self, sender_key);
+    }
+
+    fn stop_all(&self) {
+        SoundboardPlaybackHandle::stop_all(self);
+    }
+
+    fn set_master_volume(&self, volume: f32) {
+        SoundboardPlaybackHandle::set_master_volume(self, volume);
+    }
+
+    fn set_deafened(&self, deafened: bool) {
+        SoundboardPlaybackHandle::set_deafened(self, deafened);
+    }
+
+    fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(SoundboardPlaybackHandle::stop_async(self))
+    }
+}
+
+enum LazySoundboardState<H> {
+    Unopened,
+    Opening {
+        generation: u64,
+        pending: VecDeque<DecodedPlayJob>,
+    },
+    Ready(H),
+}
+
+/// Lazy state machine for `SoundboardPlaybackHandle` so normal voice calls open zero
+/// soundboard CPAL/PipeWire threads until the first soundboard clip actually plays.
+struct LazySoundboardSlot<H> {
+    state: LazySoundboardState<H>,
+    generation: u64,
+    master_volume: f32,
+    deafened: bool,
+    output_device: Option<String>,
+}
+
+impl<H: SoundboardOutputBackend> LazySoundboardSlot<H> {
+    fn new(master_volume: f32, deafened: bool, output_device: Option<String>) -> Self {
+        Self {
+            state: LazySoundboardState::Unopened,
+            generation: 0,
+            master_volume,
+            deafened,
+            output_device,
+        }
+    }
+
+    #[inline]
+    fn needs_open(&self) -> bool {
+        matches!(self.state, LazySoundboardState::Unopened)
+    }
+
+    fn begin_open(&mut self) -> Option<(u64, f32, bool, Option<String>)> {
+        if !matches!(self.state, LazySoundboardState::Unopened) {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let gen = self.generation;
+        self.state = LazySoundboardState::Opening {
+            generation: gen,
+            pending: VecDeque::new(),
+        };
+        Some((
+            gen,
+            self.master_volume,
+            self.deafened,
+            self.output_device.clone(),
+        ))
+    }
+
+    fn set_deafened(&mut self, deafened: bool) {
+        self.deafened = deafened;
+        if let LazySoundboardState::Ready(sb) = &self.state {
+            sb.set_deafened(deafened);
+        }
+    }
+
+    fn set_master_volume(&mut self, volume: f32) {
+        self.master_volume = volume;
+        if let LazySoundboardState::Ready(sb) = &self.state {
+            sb.set_master_volume(volume);
+        }
+    }
+
+    /// Updates the preferred output device. Returns `true` if an already-active or opening
+    /// soundboard output was reset and should immediately reopen on the new device.
+    async fn update_output_device(&mut self, device: Option<String>) -> bool {
+        if self.output_device == device {
+            return false;
+        }
+        self.output_device = device;
+        let was_active = !matches!(self.state, LazySoundboardState::Unopened);
+        if was_active {
+            self.reset().await;
+        }
+        was_active
+    }
+
+    fn enqueue_or_play(&mut self, job: DecodedPlayJob, evt_tx: &flume::Sender<RtcViewEvent>) {
+        match &mut self.state {
+            LazySoundboardState::Ready(sb) => {
+                trigger_soundboard_clip(
+                    sb,
+                    job.clip,
+                    &job.sender_user_id,
+                    &job.sender_participant_id,
+                    &job.shortcode,
+                    job.is_local,
+                    evt_tx,
+                );
+            }
+            LazySoundboardState::Opening { pending, .. } => {
+                while pending.len() >= MAX_PENDING_SOUNDBOARD_CLIPS {
+                    pending.pop_front();
+                }
+                pending.push_back(job);
+            }
+            LazySoundboardState::Unopened => {}
+        }
+    }
+
+    fn mute_sender(&mut self, user_id: &str, sender_keys: &[u64]) {
+        match &mut self.state {
+            LazySoundboardState::Ready(sb) => {
+                for &key in sender_keys {
+                    sb.mute_sender_now(key);
+                }
+            }
+            LazySoundboardState::Opening { pending, .. } => {
+                pending.retain(|job| job.is_local || job.sender_user_id != user_id);
+            }
+            LazySoundboardState::Unopened => {}
+        }
+    }
+
+    fn stop_all(&mut self) {
+        match &mut self.state {
+            LazySoundboardState::Ready(sb) => sb.stop_all(),
+            LazySoundboardState::Opening { pending, .. } => pending.clear(),
+            LazySoundboardState::Unopened => {}
+        }
+    }
+
+    /// Completes an off-reactor device open. Returns `Some(handle)` if the opened handle was
+    /// superseded (e.g. `LeaveCall` or device switch raced with open) and must be stopped off-reactor.
+    #[must_use]
+    fn on_open_completed(
+        &mut self,
+        open_gen: u64,
+        result: Result<H, RtcError>,
+        call_connected: bool,
+        muted_users: &std::collections::BTreeSet<String>,
+        evt_tx: &flume::Sender<RtcViewEvent>,
+    ) -> Option<H> {
+        let is_current = matches!(
+            &self.state,
+            LazySoundboardState::Opening { generation, .. } if *generation == open_gen
+        );
+        if !is_current || !call_connected {
+            return result.ok();
+        }
+
+        let pending = match std::mem::replace(&mut self.state, LazySoundboardState::Unopened) {
+            LazySoundboardState::Opening { pending, .. } => pending,
+            _ => VecDeque::new(),
+        };
+
+        match result {
+            Ok(handle) => {
+                handle.set_deafened(self.deafened);
+                handle.set_master_volume(self.master_volume);
+                for job in pending {
+                    if job.is_local || !muted_users.contains(&job.sender_user_id) {
+                        trigger_soundboard_clip(
+                            &handle,
+                            job.clip,
+                            &job.sender_user_id,
+                            &job.sender_participant_id,
+                            &job.shortcode,
+                            job.is_local,
+                            evt_tx,
+                        );
+                    }
+                }
+                self.state = LazySoundboardState::Ready(handle);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "Failed starting lazy soundboard audio stream; continuing without local SFX playback"
+                );
+            }
+        }
+        None
+    }
+
+    async fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        match std::mem::replace(&mut self.state, LazySoundboardState::Unopened) {
+            LazySoundboardState::Unopened => {}
+            LazySoundboardState::Opening { mut pending, .. } => {
+                pending.clear();
+            }
+            LazySoundboardState::Ready(mut handle) => {
+                handle.stop_async().await;
+            }
+        }
+    }
+}
+
+fn spawn_soundboard_open(
+    slot: &mut LazySoundboardSlot<SoundboardPlaybackHandle>,
+    open_tx: &mpsc::Sender<(u64, Result<SoundboardPlaybackHandle, RtcError>)>,
+) {
+    let Some((gen, volume, deafened, device)) = slot.begin_open() else {
+        return;
+    };
+    let tx = open_tx.clone();
+    tokio::spawn(async move {
+        let res = match tokio::task::spawn_blocking(move || {
+            SoundboardPlaybackHandle::start_with_device(volume, deafened, device)
+        })
+        .await
+        {
+            Ok(inner) => inner,
+            Err(err) => Err(RtcError::AudioDevice(format!(
+                "soundboard open task panicked: {err}"
+            ))),
+        };
+        let _ = tx.send((gen, res)).await;
+    });
+}
+
+fn trigger_soundboard_clip<H: SoundboardOutputBackend>(
+    sb: &H,
+    clip: Arc<DecodedSoundClip>,
+    sender_user_id: &str,
+    sender_participant_id: &str,
+    shortcode: &str,
+    is_local: bool,
+    evt_tx: &flume::Sender<RtcViewEvent>,
+) {
+    let duration_ms = clip.duration_ms;
+    let sender_key = sender_audio_key(sender_user_id, sender_participant_id);
+    sb.play_clip(clip, sender_key);
+    let _ = evt_tx.try_send(RtcViewEvent::SoundboardPlaybackStarted {
+        shortcode: shortcode.to_owned(),
+        sender_user_id: sender_user_id.to_owned(),
+        duration_ms,
+        is_local,
+    });
+}
+
+async fn recv_opt_flume<T>(rx: Option<&flume::Receiver<T>>) -> Option<T> {
+    match rx {
+        Some(r) => r.recv_async().await.ok(),
+        None => std::future::pending().await,
+    }
+}
+
+#[inline]
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn merge_core_rtc_state(
+    ui: &mut UiRtcState,
+    core: &RtcState,
+    host_caps: &HardwareCapabilities,
+    prefs: &PersistedRtcPrefs,
+    active_startup_gpu_id: &Option<String>,
+) {
+    ui.connection = from_connection_state(&core.connection);
+    ui.active_room_id = core.active_room_id.clone();
+    ui.local_participant_id = core.local_participant_id.clone();
+    ui.mic_muted = core.mic_muted;
+    ui.deafened = core.deafened;
+    ui.voice_profile = from_voice_profile(core.voice_profile);
+    ui.voice_input_mode = from_voice_input_mode(core.voice_input_mode);
+    ui.ptt_pressed = core.ptt_pressed;
+    ui.active_screenshare = core
+        .active_screenshare
+        .as_ref()
+        .map(from_resolved_screenshare_plan);
+    ui.participants = core
+        .participants
+        .iter()
+        .map(|(k, v)| (k.clone(), from_participant_state(v)))
+        .collect::<BTreeMap<_, _>>();
+    ui.telemetry = from_call_telemetry(&core.telemetry);
+    ui.hardware = from_hardware_caps(host_caps);
+    ui.graphics_prefs = from_graphics_prefs(prefs, active_startup_gpu_id.clone());
+    ui.selected_audio_input = prefs.selected_audio_input.clone();
+    ui.selected_audio_output = prefs.selected_audio_output.clone();
+    ui.soundboard_master_volume = core.soundboard_master_volume;
+    ui.soundboard_muted_users = core.soundboard_muted_users.clone();
+    ui.last_error = core.last_error.clone();
+}
+
+pub fn from_graphics_prefs(
+    prefs: &PersistedRtcPrefs,
+    active_startup_ui_gpu_id: Option<String>,
+) -> UiGraphicsPrefs {
+    UiGraphicsPrefs {
+        selected_ui_gpu_id: prefs.selected_ui_gpu_id.clone(),
+        selected_ui_gpu_device_id: prefs.selected_ui_gpu_device_id,
+        gpu_prompt_completed: prefs.gpu_prompt_completed,
+        active_startup_ui_gpu_id,
+        default_encoder_backend: prefs.default_encoder_backend.map(from_encoder_backend),
+        default_screenshare_codec: prefs.default_screenshare_codec.map(from_video_codec),
+    }
+}
+
+pub fn from_hardware_caps(caps: &HardwareCapabilities) -> UiHardwareCapabilities {
+    UiHardwareCapabilities {
+        gpus: caps.gpus.iter().map(from_gpu_info).collect(),
+        encoders: caps.encoders.iter().map(from_encoder_cap).collect(),
+        audio_inputs: caps
+            .audio_inputs
+            .iter()
+            .map(|d| UiAudioDeviceInfo {
+                name: d.name.clone(),
+                is_default: d.is_default,
+            })
+            .collect(),
+        audio_outputs: caps
+            .audio_outputs
+            .iter()
+            .map(|d| UiAudioDeviceInfo {
+                name: d.name.clone(),
+                is_default: d.is_default,
+            })
+            .collect(),
+        should_prompt_gpu_selection: caps.should_prompt_gpu_selection(),
+        recommended_ui_gpu_id: caps.recommended_ui_gpu().map(|g| g.id.clone()),
+    }
+}
+
+fn from_gpu_info(gpu: &GpuInfo) -> UiGpuInfo {
+    let class = match gpu.class {
+        GpuClass::Integrated => UiGpuClass::Integrated,
+        GpuClass::Discrete => UiGpuClass::Discrete,
+        GpuClass::Other => UiGpuClass::Other,
+    };
+    let vendor = match gpu.vendor {
+        GpuVendor::Intel => UiGpuVendor::Intel,
+        GpuVendor::Amd => UiGpuVendor::Amd,
+        GpuVendor::Nvidia => UiGpuVendor::Nvidia,
+        GpuVendor::Other(v) => UiGpuVendor::Other(v),
+    };
+    UiGpuInfo {
+        id: gpu.id.clone(),
+        name: gpu.name.clone(),
+        vendor,
+        vendor_id: gpu.vendor_id,
+        device_id: gpu.device_id,
+        class,
+        dedicated_vram_mb: gpu.dedicated_vram_mb,
+        driver_name: gpu.driver_name.clone(),
+        tradeoff_description: ratrix_media::ui_gpu_tradeoff_description(gpu.class).to_owned(),
+    }
+}
+
+fn from_encoder_cap(enc: &EncoderCapability) -> UiEncoderCapability {
+    UiEncoderCapability {
+        backend: from_encoder_backend(enc.backend),
+        display_name: enc.display_name.clone(),
+        gpu_id: enc.gpu_id.clone(),
+        gpu_class: enc.gpu_class.map(|c| match c {
+            GpuClass::Integrated => UiGpuClass::Integrated,
+            GpuClass::Discrete => UiGpuClass::Discrete,
+            GpuClass::Other => UiGpuClass::Other,
+        }),
+        supported_codecs: enc
+            .supported_codecs
+            .iter()
+            .copied()
+            .map(from_video_codec)
+            .collect(),
+        vram_fps_tradeoff: enc.vram_fps_tradeoff.clone(),
+        is_hardware: enc.is_hardware,
+        available: enc.available,
+    }
+}
+
+pub fn from_video_codec(c: VideoCodec) -> UiVideoCodec {
+    match c {
+        VideoCodec::H264 => UiVideoCodec::H264,
+        VideoCodec::Vp8 => UiVideoCodec::Vp8,
+        VideoCodec::Vp9 => UiVideoCodec::Vp9,
+        VideoCodec::Av1 => UiVideoCodec::Av1,
+    }
+}
+
+pub fn to_video_codec(c: UiVideoCodec) -> VideoCodec {
+    match c {
+        UiVideoCodec::H264 => VideoCodec::H264,
+        UiVideoCodec::Vp8 => VideoCodec::Vp8,
+        UiVideoCodec::Vp9 => VideoCodec::Vp9,
+        UiVideoCodec::Av1 => VideoCodec::Av1,
+    }
+}
+
+pub fn from_encoder_backend(b: EncoderBackend) -> UiEncoderBackend {
+    match b {
+        EncoderBackend::Nvenc => UiEncoderBackend::Nvenc,
+        EncoderBackend::Vaapi => UiEncoderBackend::Vaapi,
+        EncoderBackend::MediaFoundation => UiEncoderBackend::MediaFoundation,
+        EncoderBackend::Software => UiEncoderBackend::Software,
+    }
+}
+
+pub fn to_encoder_backend(b: UiEncoderBackend) -> EncoderBackend {
+    match b {
+        UiEncoderBackend::Nvenc => EncoderBackend::Nvenc,
+        UiEncoderBackend::Vaapi => EncoderBackend::Vaapi,
+        UiEncoderBackend::MediaFoundation => EncoderBackend::MediaFoundation,
+        UiEncoderBackend::Software => EncoderBackend::Software,
+    }
+}
+
+pub fn from_voice_profile(p: VoiceProfile) -> UiVoiceProfile {
+    match p {
+        VoiceProfile::StudioPure => UiVoiceProfile::StudioPure,
+        VoiceProfile::Balanced => UiVoiceProfile::Balanced,
+    }
+}
+
+pub fn to_voice_profile(p: UiVoiceProfile) -> VoiceProfile {
+    match p {
+        UiVoiceProfile::StudioPure => VoiceProfile::StudioPure,
+        UiVoiceProfile::Balanced => VoiceProfile::Balanced,
+    }
+}
+
+pub fn from_voice_input_mode(m: VoiceInputMode) -> UiVoiceInputMode {
+    match m {
+        VoiceInputMode::VoiceActivity {
+            threshold_dbfs,
+            holdover_ms,
+        } => UiVoiceInputMode::VoiceActivity {
+            threshold_dbfs,
+            holdover_ms,
+        },
+        VoiceInputMode::OpenMic => UiVoiceInputMode::OpenMic,
+        VoiceInputMode::PushToTalk { release_delay_ms } => {
+            UiVoiceInputMode::PushToTalk { release_delay_ms }
+        }
+    }
+}
+
+pub fn to_voice_input_mode(m: UiVoiceInputMode) -> VoiceInputMode {
+    match m {
+        UiVoiceInputMode::VoiceActivity {
+            threshold_dbfs,
+            holdover_ms,
+        } => VoiceInputMode::VoiceActivity {
+            threshold_dbfs,
+            holdover_ms,
+        },
+        UiVoiceInputMode::OpenMic => VoiceInputMode::OpenMic,
+        UiVoiceInputMode::PushToTalk { release_delay_ms } => {
+            VoiceInputMode::PushToTalk { release_delay_ms }
+        }
+    }
+}
+
+pub fn to_screenshare_config(cfg: &UiScreenshareConfig) -> ScreenshareConfig {
+    ScreenshareConfig {
+        codec: to_video_codec(cfg.codec),
+        resolution: match cfg.resolution {
+            UiResolutionPreset::P720 => ResolutionPreset::P720,
+            UiResolutionPreset::P1080 => ResolutionPreset::P1080,
+            UiResolutionPreset::P1440 => ResolutionPreset::P1440,
+            UiResolutionPreset::Native => ResolutionPreset::Native,
+        },
+        fps: match cfg.fps {
+            UiFrameRatePreset::Fps15 => FrameRatePreset::Fps15,
+            UiFrameRatePreset::Fps30 => FrameRatePreset::Fps30,
+            UiFrameRatePreset::Fps60 => FrameRatePreset::Fps60,
+        },
+        max_bitrate_bps: cfg.max_bitrate_bps,
+        simulcast: cfg.simulcast,
+        preferred_backend: cfg.preferred_backend.map(to_encoder_backend),
+        include_system_audio: cfg.include_system_audio,
+    }
+}
+
+fn from_resolved_screenshare_plan(plan: &ResolvedScreensharePlan) -> UiResolvedScreensharePlan {
+    UiResolvedScreensharePlan {
+        config: UiScreenshareConfig {
+            codec: from_video_codec(plan.config.codec),
+            resolution: match plan.config.resolution {
+                ResolutionPreset::P720 => UiResolutionPreset::P720,
+                ResolutionPreset::P1080 => UiResolutionPreset::P1080,
+                ResolutionPreset::P1440 => UiResolutionPreset::P1440,
+                ResolutionPreset::Native => UiResolutionPreset::Native,
+            },
+            fps: match plan.config.fps {
+                FrameRatePreset::Fps15 => UiFrameRatePreset::Fps15,
+                FrameRatePreset::Fps30 => UiFrameRatePreset::Fps30,
+                FrameRatePreset::Fps60 => UiFrameRatePreset::Fps60,
+            },
+            max_bitrate_bps: plan.config.max_bitrate_bps,
+            simulcast: plan.config.simulcast,
+            preferred_backend: plan.config.preferred_backend.map(from_encoder_backend),
+            include_system_audio: plan.config.include_system_audio,
+            selected_capture_target_id: None,
+            selected_audio_target_id: None,
+        },
+        selected_encoder_backend: from_encoder_backend(plan.selected_encoder.backend),
+        selected_encoder_name: plan.selected_encoder.display_name.clone(),
+        fallback_reason: plan.fallback_reason.clone(),
+    }
+}
+
+fn from_connection_state(conn: &CallConnectionState) -> UiCallConnectionState {
+    match conn {
+        CallConnectionState::Idle => UiCallConnectionState::Idle,
+        CallConnectionState::DiscoveringFocus => UiCallConnectionState::DiscoveringFocus,
+        CallConnectionState::Joining => UiCallConnectionState::Joining,
+        CallConnectionState::Connected => UiCallConnectionState::Connected,
+        CallConnectionState::Reconnecting => UiCallConnectionState::Reconnecting,
+        CallConnectionState::Failed(msg) => UiCallConnectionState::Failed(msg.clone()),
+    }
+}
+
+pub fn from_call_telemetry(t: &CallTelemetry) -> UiCallTelemetry {
+    UiCallTelemetry {
+        video_codec: t.video_codec.map(from_video_codec),
+        audio_codec: t.audio_codec.clone(),
+        resolution: t.resolution,
+        fps: t.fps,
+        video_bitrate_kbps: t.video_bitrate_kbps,
+        audio_bitrate_kbps: t.audio_bitrate_kbps,
+        rtt_ms: t.rtt_ms,
+        packet_loss_pct: t.packet_loss_pct,
+        encoder_backend: t.encoder_backend.map(from_encoder_backend),
+        encoder_implementation: t.encoder_implementation.clone(),
+        e2ee_status: match &t.e2ee_status {
+            CallE2eeStatus::Unencrypted => UiCallE2eeStatus::Unencrypted,
+            CallE2eeStatus::NegotiatingKeys {
+                keys_installed,
+                expected_peers,
+            } => UiCallE2eeStatus::NegotiatingKeys {
+                keys_installed: *keys_installed,
+                expected_peers: *expected_peers,
+            },
+            CallE2eeStatus::Locked {
+                cipher,
+                peers_verified,
+            } => UiCallE2eeStatus::Locked {
+                cipher: cipher.clone(),
+                peers_verified: *peers_verified,
+            },
+            CallE2eeStatus::Error { reason } => UiCallE2eeStatus::Error {
+                reason: reason.clone(),
+            },
+        },
+        sample_timestamp_ms: t.sample_timestamp_ms,
+    }
+}
+
+pub fn from_participant_state(p: &ParticipantState) -> UiParticipantState {
+    UiParticipantState {
+        participant_id: p.participant_id.clone(),
+        user_id: p.user_id.clone(),
+        device_id: p.device_id.clone(),
+        display_name: p.display_name.clone(),
+        audio: from_participant_audio(p.audio, p.soundboard_muted),
+        is_speaking: p.is_speaking,
+        mic_muted_remotely: p.mic_muted_remotely,
+        has_screenshare_video: p.has_screenshare_video,
+        has_screenshare_audio: p.has_screenshare_audio,
+        e2ee_key_installed: p.e2ee_key_installed,
+    }
+}
+
+fn from_participant_audio(a: ParticipantAudioState, soundboard_muted: bool) -> UiParticipantAudio {
+    UiParticipantAudio {
+        voice_volume: a.voice_volume,
+        voice_muted: a.voice_muted,
+        stream_volume: a.stream_volume,
+        stream_muted: a.stream_muted,
+        soundboard_muted,
+    }
+}
+
+pub fn convert_raw_video_frame(raw: RawVideoFrame) -> Option<UiVideoFrame> {
+    let fmt = match raw.format() {
+        PixelFormat::Nv12 => UiPixelFormat::Nv12,
+        PixelFormat::I420 => UiPixelFormat::I420,
+        PixelFormat::Bgra => UiPixelFormat::Bgra,
+    };
+    let width = raw.width();
+    let height = raw.height();
+    let strides = raw.strides();
+    let ts = raw.timestamp_us();
+    let bytes = raw.into_bytes();
+    UiVideoFrame::new(fmt, width, height, strides, bytes, ts).ok()
+}
+
+/// Computes aspect-preserving preview dimensions fitted within `max_w × max_h`,
+/// rounding down to even values when `require_even` is true (`NV12` / `I420`).
+///
+/// Returns `None` on zero source/target dimensions or when even dimensions cannot fit.
+pub fn compute_preview_dimensions(
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+    require_even: bool,
+) -> Option<(u32, u32)> {
+    if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
+        return None;
+    }
+    if require_even && (max_w < 2 || max_h < 2) {
+        return None;
+    }
+
+    let (mut dst_w, mut dst_h) = if src_w <= max_w && src_h <= max_h {
+        (src_w, src_h)
+    } else {
+        let w = u64::from(src_w);
+        let h = u64::from(src_h);
+        let mw = u64::from(max_w);
+        let mh = u64::from(max_h);
+        if w * mh >= h * mw {
+            let scaled_h = ((h * mw + (w / 2)) / w).max(1) as u32;
+            (max_w, scaled_h.min(max_h))
+        } else {
+            let scaled_w = ((w * mh + (h / 2)) / h).max(1) as u32;
+            (scaled_w.min(max_w), max_h)
+        }
+    };
+
+    if require_even {
+        dst_w = (dst_w & !1).max(2).min(max_w & !1);
+        dst_h = (dst_h & !1).max(2).min(max_h & !1);
+    }
+
+    Some((dst_w, dst_h))
+}
+
+struct PlaneSrc<'a> {
+    data: &'a [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+}
+
+struct PlaneDst<'a> {
+    data: &'a mut [u8],
+    width: usize,
+    height: usize,
+}
+
+/// Pure-Rust fixed-point bilinear downscaler for packed 1/2/4-channel planes with arbitrary
+/// `src.stride`, writing tightly packed rows into `dst.data`.
+fn bilinear_downsample_plane(src: PlaneSrc<'_>, dst: PlaneDst<'_>, channels: usize) -> Option<()> {
+    if src.width == 0 || src.height == 0 || dst.width == 0 || dst.height == 0 || channels == 0 {
+        return None;
+    }
+    let min_src_row = src.width.checked_mul(channels)?;
+    if src.stride < min_src_row {
+        return None;
+    }
+    let required_src = (src.height - 1)
+        .checked_mul(src.stride)?
+        .checked_add(min_src_row)?;
+    let required_dst = dst.width.checked_mul(channels)?.checked_mul(dst.height)?;
+    if src.data.len() < required_src || dst.data.len() < required_dst {
+        return None;
+    }
+
+    let mut x_coords = Vec::with_capacity(dst.width);
+    let x_den = dst.width.saturating_sub(1).max(1) as u64;
+    let x_num_max = src.width.saturating_sub(1) as u64;
+    for dx in 0..dst.width {
+        let sx_fp = ((dx as u64) * x_num_max * 65536) / x_den;
+        let x0 = ((sx_fp >> 16) as usize).min(src.width - 1);
+        let x1 = (x0 + 1).min(src.width - 1);
+        let fx = ((sx_fp & 0xFFFF) >> 8) as u32;
+        x_coords.push((x0 * channels, x1 * channels, fx));
+    }
+
+    let dst_row_bytes = dst.width * channels;
+    let y_den = dst.height.saturating_sub(1).max(1) as u64;
+    let y_num_max = src.height.saturating_sub(1) as u64;
+
+    for dy in 0..dst.height {
+        let sy_fp = ((dy as u64) * y_num_max * 65536) / y_den;
+        let y0 = ((sy_fp >> 16) as usize).min(src.height - 1);
+        let y1 = (y0 + 1).min(src.height - 1);
+        let fy = ((sy_fp & 0xFFFF) >> 8) as u32;
+        let inv_fy = 256 - fy;
+
+        let row0 = &src.data[y0 * src.stride..y0 * src.stride + min_src_row];
+        let row1 = &src.data[y1 * src.stride..y1 * src.stride + min_src_row];
+        let out_row = &mut dst.data[dy * dst_row_bytes..(dy + 1) * dst_row_bytes];
+
+        for (dx, &(x0_off, x1_off, fx)) in x_coords.iter().enumerate() {
+            let inv_fx = 256 - fx;
+            let dst_off = dx * channels;
+            for c in 0..channels {
+                let p00 = u32::from(row0[x0_off + c]);
+                let p01 = u32::from(row0[x1_off + c]);
+                let p10 = u32::from(row1[x0_off + c]);
+                let p11 = u32::from(row1[x1_off + c]);
+                let top = p00 * inv_fx + p01 * fx;
+                let bot = p10 * inv_fx + p11 * fx;
+                out_row[dst_off + c] = ((top * inv_fy + bot * fy + 32_768) >> 16) as u8;
+            }
+        }
+    }
+
+    Some(())
+}
+
+/// Converts a local screenshare preview [`RawVideoFrame`] into a [`UiVideoFrame`] bounded to
+/// `<= 1024×576` while preserving aspect ratio (never affecting the published LiveKit broadcast).
+pub fn convert_local_preview_frame(raw: RawVideoFrame) -> Option<UiVideoFrame> {
+    let src_w = raw.width();
+    let src_h = raw.height();
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+
+    if src_w <= LOCAL_PREVIEW_MAX_WIDTH && src_h <= LOCAL_PREVIEW_MAX_HEIGHT {
+        return convert_raw_video_frame(raw);
+    }
+
+    let fmt = raw.format();
+    let (dst_w, dst_h) = compute_preview_dimensions(
+        src_w,
+        src_h,
+        LOCAL_PREVIEW_MAX_WIDTH,
+        LOCAL_PREVIEW_MAX_HEIGHT,
+        fmt.requires_even_dimensions(),
+    )?;
+    let ts = raw.timestamp_us();
+
+    match fmt {
+        PixelFormat::Bgra => {
+            let src = raw.plane(0)?;
+            let row_bytes = (dst_w as usize).checked_mul(4)?;
+            let total = row_bytes.checked_mul(dst_h as usize)?;
+            let mut out = vec![0u8; total];
+            bilinear_downsample_plane(
+                PlaneSrc {
+                    data: src,
+                    width: src_w as usize,
+                    height: src_h as usize,
+                    stride: raw.stride(0) as usize,
+                },
+                PlaneDst {
+                    data: &mut out,
+                    width: dst_w as usize,
+                    height: dst_h as usize,
+                },
+                4,
+            )?;
+            UiVideoFrame::new(
+                UiPixelFormat::Bgra,
+                dst_w,
+                dst_h,
+                [dst_w * 4, 0, 0],
+                out,
+                ts,
+            )
+            .ok()
+        }
+        PixelFormat::Nv12 => {
+            let src_y = raw.plane(0)?;
+            let src_uv = raw.plane(1)?;
+            let y_len = (dst_w as usize).checked_mul(dst_h as usize)?;
+            let uv_w = (dst_w as usize) / 2;
+            let uv_h = (dst_h as usize) / 2;
+            let uv_len = dst_w as usize * uv_h;
+            let mut out = vec![0u8; y_len + uv_len];
+            let (out_y, out_uv) = out.split_at_mut(y_len);
+            bilinear_downsample_plane(
+                PlaneSrc {
+                    data: src_y,
+                    width: src_w as usize,
+                    height: src_h as usize,
+                    stride: raw.stride(0) as usize,
+                },
+                PlaneDst {
+                    data: out_y,
+                    width: dst_w as usize,
+                    height: dst_h as usize,
+                },
+                1,
+            )?;
+            bilinear_downsample_plane(
+                PlaneSrc {
+                    data: src_uv,
+                    width: (src_w as usize) / 2,
+                    height: (src_h as usize) / 2,
+                    stride: raw.stride(1) as usize,
+                },
+                PlaneDst {
+                    data: out_uv,
+                    width: uv_w,
+                    height: uv_h,
+                },
+                2,
+            )?;
+            UiVideoFrame::new(
+                UiPixelFormat::Nv12,
+                dst_w,
+                dst_h,
+                [dst_w, dst_w, 0],
+                out,
+                ts,
+            )
+            .ok()
+        }
+        PixelFormat::I420 => {
+            let src_y = raw.plane(0)?;
+            let src_u = raw.plane(1)?;
+            let src_v = raw.plane(2)?;
+            let y_len = (dst_w as usize).checked_mul(dst_h as usize)?;
+            let cw = (dst_w as usize) / 2;
+            let ch = (dst_h as usize) / 2;
+            let c_len = cw * ch;
+            let mut out = vec![0u8; y_len + c_len * 2];
+            let (out_y, out_uv) = out.split_at_mut(y_len);
+            let (out_u, out_v) = out_uv.split_at_mut(c_len);
+            bilinear_downsample_plane(
+                PlaneSrc {
+                    data: src_y,
+                    width: src_w as usize,
+                    height: src_h as usize,
+                    stride: raw.stride(0) as usize,
+                },
+                PlaneDst {
+                    data: out_y,
+                    width: dst_w as usize,
+                    height: dst_h as usize,
+                },
+                1,
+            )?;
+            bilinear_downsample_plane(
+                PlaneSrc {
+                    data: src_u,
+                    width: (src_w as usize) / 2,
+                    height: (src_h as usize) / 2,
+                    stride: raw.stride(1) as usize,
+                },
+                PlaneDst {
+                    data: out_u,
+                    width: cw,
+                    height: ch,
+                },
+                1,
+            )?;
+            bilinear_downsample_plane(
+                PlaneSrc {
+                    data: src_v,
+                    width: (src_w as usize) / 2,
+                    height: (src_h as usize) / 2,
+                    stride: raw.stride(2) as usize,
+                },
+                PlaneDst {
+                    data: out_v,
+                    width: cw,
+                    height: ch,
+                },
+                1,
+            )?;
+            UiVideoFrame::new(
+                UiPixelFormat::I420,
+                dst_w,
+                dst_h,
+                [dst_w, dst_w / 2, dst_w / 2],
+                out,
+                ts,
+            )
+            .ok()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratrix_media::{
+        encoder_tradeoff_description, software_fallback_encoder, AudioDeviceDirection,
+        EncoderBackend, HardwareCapabilities,
+    };
+
+    use super::*;
+
+    #[test]
+    fn dto_conversions_preserve_hardware_telemetry_and_participants() {
+        let caps = HardwareCapabilities {
+            gpus: vec![
+                GpuInfo {
+                    id: "igpu".to_owned(),
+                    name: "Intel UHD".to_owned(),
+                    vendor: GpuVendor::Intel,
+                    vendor_id: 0x8086,
+                    device_id: 0x9a49,
+                    class: GpuClass::Integrated,
+                    dedicated_vram_mb: None,
+                    driver_name: Some("i915".to_owned()),
+                    render_node: Some("/dev/dri/renderD128".to_owned()),
+                },
+                GpuInfo {
+                    id: "dgpu".to_owned(),
+                    name: "RTX 4070".to_owned(),
+                    vendor: GpuVendor::Nvidia,
+                    vendor_id: 0x10de,
+                    device_id: 0x2786,
+                    class: GpuClass::Discrete,
+                    dedicated_vram_mb: Some(12288),
+                    driver_name: Some("nvidia".to_owned()),
+                    render_node: None,
+                },
+            ],
+            encoders: vec![
+                EncoderCapability {
+                    backend: EncoderBackend::Vaapi,
+                    display_name: "Intel VA-API".to_owned(),
+                    gpu_id: Some("igpu".to_owned()),
+                    gpu_class: Some(GpuClass::Integrated),
+                    supported_codecs: vec![VideoCodec::H264, VideoCodec::Vp9],
+                    vram_fps_tradeoff: encoder_tradeoff_description(
+                        EncoderBackend::Vaapi,
+                        Some(GpuClass::Integrated),
+                    )
+                    .to_owned(),
+                    is_hardware: true,
+                    available: true,
+                },
+                software_fallback_encoder(),
+            ],
+            audio_inputs: vec![AudioDeviceInfo {
+                name: "USB Studio Mic".to_owned(),
+                direction: AudioDeviceDirection::Input,
+                is_default: true,
+            }],
+            audio_outputs: vec![AudioDeviceInfo {
+                name: "Studio Headphones".to_owned(),
+                direction: AudioDeviceDirection::Output,
+                is_default: true,
+            }],
+        };
+
+        let ui_caps = from_hardware_caps(&caps);
+        assert!(ui_caps.should_prompt_gpu_selection);
+        assert_eq!(ui_caps.recommended_ui_gpu_id.as_deref(), Some("igpu"));
+        assert_eq!(ui_caps.audio_inputs.len(), 1);
+        assert_eq!(ui_caps.audio_inputs[0].name, "USB Studio Mic");
+        assert_eq!(ui_caps.audio_outputs.len(), 1);
+        assert_eq!(ui_caps.audio_outputs[0].name, "Studio Headphones");
+        assert_eq!(
+            ui_caps
+                .available_encoders_for_codec(UiVideoCodec::Vp9)
+                .len(),
+            2
+        );
+        assert_eq!(
+            ui_caps
+                .available_encoders_for_codec(UiVideoCodec::Av1)
+                .len(),
+            0
+        );
+
+        let telemetry = CallTelemetry {
+            video_codec: Some(VideoCodec::Vp9),
+            audio_codec: "opus".to_owned(),
+            resolution: Some((2560, 1440)),
+            fps: 60.0,
+            video_bitrate_kbps: 10_000,
+            audio_bitrate_kbps: 96,
+            rtt_ms: Some(18),
+            packet_loss_pct: 0.2,
+            encoder_backend: Some(EncoderBackend::Vaapi),
+            encoder_implementation: Some("VAAPI".to_owned()),
+            e2ee_status: CallE2eeStatus::Locked {
+                cipher: "AES-GCM".to_owned(),
+                peers_verified: 2,
+            },
+            sample_timestamp_ms: 42,
+        };
+        let ui_tel = from_call_telemetry(&telemetry);
+        assert_eq!(ui_tel.video_codec, Some(UiVideoCodec::Vp9));
+        assert_eq!(ui_tel.e2ee_status.tag(), "[E2EE: LOCKED]");
+        assert_eq!(ui_tel.encoder_backend, Some(UiEncoderBackend::Vaapi));
+
+        let part = ParticipantState {
+            participant_id: "@bob:hs:DEV".to_owned(),
+            user_id: "@bob:hs".to_owned(),
+            device_id: "DEV".to_owned(),
+            display_name: "Bob".to_owned(),
+            audio: ParticipantAudioState {
+                voice_volume: 1.4,
+                voice_muted: false,
+                stream_volume: 0.6,
+                stream_muted: true,
+            },
+            soundboard_muted: true,
+            is_speaking: true,
+            mic_muted_remotely: false,
+            has_screenshare_video: true,
+            has_screenshare_audio: true,
+            e2ee_key_installed: true,
+        };
+        let ui_part = from_participant_state(&part);
+        assert_eq!(ui_part.audio.voice_volume, 1.4);
+        assert!(ui_part.audio.stream_muted);
+        assert!(ui_part.audio.soundboard_muted);
+        assert!(ui_part.e2ee_key_installed);
+    }
+
+    #[test]
+    fn decoded_clip_lru_evicts_by_entry_count_and_byte_budget() {
+        let mut lru = DecodedClipLru::new(2, 1024);
+        let mk = |floats: usize| {
+            Arc::new(DecodedSoundClip {
+                samples_48k_stereo: Arc::from(vec![0.1f32; floats]),
+                duration_ms: 100,
+            })
+        };
+
+        // 100 floats = 400 bytes each
+        lru.insert("mxc://hs/1".to_owned(), mk(100));
+        lru.insert("mxc://hs/2".to_owned(), mk(100));
+        assert!(lru.get("mxc://hs/1").is_some()); // bumps 1 to MRU; 2 is LRU
+        lru.insert("mxc://hs/3".to_owned(), mk(100)); // evicts 2 by max_entries=2
+        assert!(lru.get("mxc://hs/2").is_none());
+        assert!(lru.get("mxc://hs/1").is_some());
+
+        // 200 floats = 800 bytes; 400 + 800 = 1200 > 1024 -> evicts LRU ("mxc://hs/3")
+        lru.insert("mxc://hs/4".to_owned(), mk(200));
+        assert!(lru.get("mxc://hs/3").is_none());
+        assert!(lru.get("mxc://hs/4").is_some());
+    }
+
+    #[test]
+    fn raw_video_frame_converts_to_ui_video_frame_for_all_formats() {
+        let nv12 = RawVideoFrame::from_planes(
+            PixelFormat::Nv12,
+            4,
+            4,
+            &[(&[16u8; 16], 4), (&[128u8; 8], 4)],
+            11,
+        )
+        .unwrap();
+        let ui_nv12 = convert_raw_video_frame(nv12).unwrap();
+        assert_eq!(ui_nv12.format(), UiPixelFormat::Nv12);
+        assert_eq!(ui_nv12.plane(0).unwrap().len(), 16);
+        assert_eq!(ui_nv12.plane(1).unwrap().len(), 8);
+
+        let i420 = RawVideoFrame::from_planes(
+            PixelFormat::I420,
+            4,
+            4,
+            &[(&[16u8; 16], 4), (&[128u8; 4], 2), (&[128u8; 4], 2)],
+            22,
+        )
+        .unwrap();
+        let ui_i420 = convert_raw_video_frame(i420).unwrap();
+        assert_eq!(ui_i420.format(), UiPixelFormat::I420);
+        assert_eq!(ui_i420.plane(2).unwrap().len(), 4);
+
+        let bgra =
+            RawVideoFrame::new(PixelFormat::Bgra, 3, 2, [12, 0, 0], vec![0x77; 24], 33).unwrap();
+        let ui_bgra = convert_raw_video_frame(bgra).unwrap();
+        assert_eq!(ui_bgra.format(), UiPixelFormat::Bgra);
+        assert_eq!(ui_bgra.timestamp_us(), 33);
+    }
+
+    #[test]
+    fn convert_raw_video_frame_preserves_dimensions_and_planes_zero_copy() {
+        let buf = vec![0xA5u8; 64 * 4 * 32];
+        let orig_ptr = buf.as_ptr();
+        let raw = RawVideoFrame::new(PixelFormat::Bgra, 64, 32, [64 * 4, 0, 0], buf, 777).unwrap();
+        let ui = convert_raw_video_frame(raw).unwrap();
+        assert_eq!(ui.width(), 64);
+        assert_eq!(ui.height(), 32);
+        assert_eq!(ui.stride(0), 64 * 4);
+        assert_eq!(ui.timestamp_us(), 777);
+        assert_eq!(ui.plane(0).unwrap().as_ptr(), orig_ptr);
+    }
+
+    #[test]
+    fn capture_target_discovery_starts_lazy_until_first_refresh() {
+        let selection = StdMutex::new(CaptureSelectionState::default());
+        assert!(needs_lazy_target_discovery(&selection));
+        selection.lock().unwrap().targets_discovered = true;
+        assert!(!needs_lazy_target_discovery(&selection));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_pipewire_init_and_audio_target_discovery_do_not_hit_webrtc_stubs() {
+        ratrix_media::linux::ensure_pipewire_init();
+        let targets = PlatformAppAudioCapture
+            .list_targets()
+            .await
+            .expect("PipeWire audio target discovery should succeed cleanly");
+        assert!(
+            targets
+                .iter()
+                .any(|t| matches!(t.target, AppAudioTarget::SystemLoopback)),
+            "SystemLoopback target must always be returned"
+        );
+    }
+
+    #[test]
+    fn compute_preview_dimensions_preserves_aspect_even_yuv_and_guards_zero() {
+        assert_eq!(compute_preview_dimensions(0, 1080, 1024, 576, true), None);
+        assert_eq!(compute_preview_dimensions(1920, 0, 1024, 576, false), None);
+        assert_eq!(compute_preview_dimensions(1920, 1080, 0, 576, false), None);
+        assert_eq!(compute_preview_dimensions(1920, 1080, 1, 576, true), None);
+
+        assert_eq!(
+            compute_preview_dimensions(1920, 1080, 1024, 576, true),
+            Some((1024, 576))
+        );
+        assert_eq!(
+            compute_preview_dimensions(2560, 1440, 1024, 576, true),
+            Some((1024, 576))
+        );
+        assert_eq!(
+            compute_preview_dimensions(3440, 1440, 1024, 576, true),
+            Some((1024, 428))
+        );
+        assert_eq!(
+            compute_preview_dimensions(1920, 1200, 1024, 576, true),
+            Some((922, 576))
+        );
+        assert_eq!(
+            compute_preview_dimensions(1080, 1920, 1024, 576, true),
+            Some((324, 576))
+        );
+        assert_eq!(
+            compute_preview_dimensions(800, 450, 1024, 576, true),
+            Some((800, 450))
+        );
+    }
+
+    #[test]
+    fn convert_local_preview_frame_downscales_bgra_nv12_and_i420_with_padded_strides() {
+        // 1. Padded 1920x1080 BGRA -> 1024x576 BGRA preserving pixel color.
+        let bgra_stride = 1920 * 4 + 64;
+        let mut bgra_buf = vec![0u8; bgra_stride * 1080];
+        for row in 0..1080 {
+            let row_slice = &mut bgra_buf[row * bgra_stride..row * bgra_stride + 1920 * 4];
+            let (chunks, _) = row_slice.as_chunks_mut::<4>();
+            for px in chunks {
+                px.copy_from_slice(&[12, 34, 210, 0]);
+            }
+        }
+        let bgra_raw = RawVideoFrame::new(
+            PixelFormat::Bgra,
+            1920,
+            1080,
+            [bgra_stride as u32, 0, 0],
+            bgra_buf,
+            101,
+        )
+        .unwrap();
+        let bgra_ui = convert_local_preview_frame(bgra_raw).unwrap();
+        assert_eq!((bgra_ui.width(), bgra_ui.height()), (1024, 576));
+        assert_eq!(bgra_ui.stride(0), 1024 * 4);
+        assert_eq!(bgra_ui.timestamp_us(), 101);
+        assert_eq!(&bgra_ui.plane(0).unwrap()[0..4], &[12, 34, 210, 0]);
+
+        // 2. Padded 1920x1080 NV12 -> 1024x576 NV12 preserving Y and UV planes.
+        let nv12_y_stride = 2048usize;
+        let nv12_uv_stride = 2048usize;
+        let mut nv12_y = vec![0u8; nv12_y_stride * 1080];
+        for r in 0..1080 {
+            nv12_y[r * nv12_y_stride..r * nv12_y_stride + 1920].fill(63);
+        }
+        let mut nv12_uv = vec![0u8; nv12_uv_stride * 540];
+        for r in 0..540 {
+            let (pairs, _) =
+                nv12_uv[r * nv12_uv_stride..r * nv12_uv_stride + 1920].as_chunks_mut::<2>();
+            for pair in pairs {
+                pair[0] = 102;
+                pair[1] = 240;
+            }
+        }
+        let nv12_raw = RawVideoFrame::from_planes(
+            PixelFormat::Nv12,
+            1920,
+            1080,
+            &[
+                (&nv12_y, nv12_y_stride as u32),
+                (&nv12_uv, nv12_uv_stride as u32),
+            ],
+            202,
+        )
+        .unwrap();
+        let nv12_ui = convert_local_preview_frame(nv12_raw).unwrap();
+        assert_eq!((nv12_ui.width(), nv12_ui.height()), (1024, 576));
+        assert_eq!(nv12_ui.plane(0).unwrap().len(), 1024 * 576);
+        assert_eq!(nv12_ui.plane(1).unwrap().len(), 1024 * 288);
+        assert_eq!(nv12_ui.plane(0).unwrap()[0], 63);
+        assert_eq!(&nv12_ui.plane(1).unwrap()[0..2], &[102, 240]);
+
+        // 3. Padded 1920x1080 I420 -> 1024x576 I420.
+        let i420_y_stride = 2048usize;
+        let i420_uv_stride = 1024usize;
+        let mut i420_y = vec![0u8; i420_y_stride * 1080];
+        for r in 0..1080 {
+            i420_y[r * i420_y_stride..r * i420_y_stride + 1920].fill(32);
+        }
+        let mut i420_u = vec![0u8; i420_uv_stride * 540];
+        let mut i420_v = vec![0u8; i420_uv_stride * 540];
+        for r in 0..540 {
+            i420_u[r * i420_uv_stride..r * i420_uv_stride + 960].fill(240);
+            i420_v[r * i420_uv_stride..r * i420_uv_stride + 960].fill(118);
+        }
+        let i420_raw = RawVideoFrame::from_planes(
+            PixelFormat::I420,
+            1920,
+            1080,
+            &[
+                (&i420_y, i420_y_stride as u32),
+                (&i420_u, i420_uv_stride as u32),
+                (&i420_v, i420_uv_stride as u32),
+            ],
+            303,
+        )
+        .unwrap();
+        let i420_ui = convert_local_preview_frame(i420_raw).unwrap();
+        assert_eq!((i420_ui.width(), i420_ui.height()), (1024, 576));
+        assert_eq!(i420_ui.plane(0).unwrap()[0], 32);
+        assert_eq!(i420_ui.plane(1).unwrap()[0], 240);
+        assert_eq!(i420_ui.plane(2).unwrap()[0], 118);
+
+        // 4. <= 1024x576 passthrough remains zero-copy when Arc refcount == 1.
+        let small = vec![0x5Au8; 640 * 4 * 360];
+        let small_ptr = small.as_ptr();
+        let small_raw =
+            RawVideoFrame::new(PixelFormat::Bgra, 640, 360, [640 * 4, 0, 0], small, 404).unwrap();
+        let small_ui = convert_local_preview_frame(small_raw).unwrap();
+        assert_eq!((small_ui.width(), small_ui.height()), (640, 360));
+        assert_eq!(small_ui.plane(0).unwrap().as_ptr(), small_ptr);
+    }
+
+    #[tokio::test]
+    async fn lazy_soundboard_state_stays_unopened_on_connect_opens_on_first_clip_and_handles_leave_race(
+    ) {
+        use std::sync::atomic::AtomicUsize;
+
+        struct MockSoundboardLog {
+            played: Arc<StdMutex<Vec<(u64, String)>>>,
+            volume_bits: Arc<StdMutex<Vec<f32>>>,
+            deafened_states: Arc<StdMutex<Vec<bool>>>,
+            stopped: Arc<AtomicUsize>,
+        }
+
+        struct MockSoundboard {
+            played: Arc<StdMutex<Vec<(u64, String)>>>,
+            volume_bits: Arc<StdMutex<Vec<f32>>>,
+            deafened_states: Arc<StdMutex<Vec<bool>>>,
+            stopped: Arc<AtomicUsize>,
+        }
+
+        impl MockSoundboard {
+            fn new() -> (Self, MockSoundboardLog) {
+                let played = Arc::new(StdMutex::new(Vec::new()));
+                let volume_bits = Arc::new(StdMutex::new(Vec::new()));
+                let deafened_states = Arc::new(StdMutex::new(Vec::new()));
+                let stopped = Arc::new(AtomicUsize::new(0));
+                (
+                    Self {
+                        played: Arc::clone(&played),
+                        volume_bits: Arc::clone(&volume_bits),
+                        deafened_states: Arc::clone(&deafened_states),
+                        stopped: Arc::clone(&stopped),
+                    },
+                    MockSoundboardLog {
+                        played,
+                        volume_bits,
+                        deafened_states,
+                        stopped,
+                    },
+                )
+            }
+        }
+
+        impl SoundboardOutputBackend for MockSoundboard {
+            fn play_clip(&self, _clip: Arc<DecodedSoundClip>, sender_key: u64) {
+                self.played
+                    .lock()
+                    .unwrap()
+                    .push((sender_key, "played".to_owned()));
+            }
+            fn mute_sender_now(&self, _sender_key: u64) {}
+            fn stop_all(&self) {}
+            fn set_master_volume(&self, volume: f32) {
+                self.volume_bits.lock().unwrap().push(volume);
+            }
+            fn set_deafened(&self, deafened: bool) {
+                self.deafened_states.lock().unwrap().push(deafened);
+            }
+            fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                let s = Arc::clone(&self.stopped);
+                Box::pin(async move {
+                    s.fetch_add(1, Ordering::SeqCst);
+                })
+            }
+        }
+
+        let (evt_tx, evt_rx) = flume::bounded::<RtcViewEvent>(16);
+        let mk_job = |uid: &str, shortcode: &str, is_local: bool| DecodedPlayJob {
+            url: format!("mxc://hs/{shortcode}"),
+            shortcode: shortcode.to_owned(),
+            sender_participant_id: format!("{uid}:DEV"),
+            sender_user_id: uid.to_owned(),
+            is_local,
+            clip: Arc::new(DecodedSoundClip {
+                samples_48k_stereo: Arc::from(vec![0.0_f32; 96]),
+                duration_ms: 10,
+            }),
+        };
+
+        // 1. Connect -> Unopened; LeaveCall while Unopened is a clean no-op.
+        let mut slot = LazySoundboardSlot::<MockSoundboard>::new(0.8, false, None);
+        assert!(slot.needs_open());
+        slot.reset().await;
+        assert!(slot.needs_open());
+
+        // 2. Changes while Unopened persist and apply when first clip opens.
+        slot.set_deafened(true);
+        slot.set_master_volume(0.35);
+        assert!(!slot.update_output_device(Some("Headset".to_owned())).await);
+        assert!(slot.needs_open());
+
+        // First clip triggers Opening and queues both remote and local clips while opening.
+        let (open_gen, vol, deaf, dev) =
+            slot.begin_open().expect("transitions Unopened -> Opening");
+        assert!((vol - 0.35).abs() < f32::EPSILON);
+        assert!(deaf);
+        assert_eq!(dev.as_deref(), Some("Headset"));
+        assert!(!slot.needs_open());
+
+        slot.enqueue_or_play(mk_job("@bob:hs", "airhorn", false), &evt_tx);
+        slot.enqueue_or_play(mk_job("@alice:hs", "localpad", true), &evt_tx);
+
+        let (mock1, log1) = MockSoundboard::new();
+        let muted_users = std::collections::BTreeSet::new();
+        let stale = slot.on_open_completed(open_gen, Ok(mock1), true, &muted_users, &evt_tx);
+        assert!(stale.is_none());
+        assert_eq!(log1.deafened_states.lock().unwrap().as_slice(), &[true]);
+        assert_eq!(log1.volume_bits.lock().unwrap().as_slice(), &[0.35]);
+        assert_eq!(log1.played.lock().unwrap().len(), 2);
+        assert!(matches!(
+            evt_rx.try_recv(),
+            Ok(RtcViewEvent::SoundboardPlaybackStarted { .. })
+        ));
+        assert!(matches!(
+            evt_rx.try_recv(),
+            Ok(RtcViewEvent::SoundboardPlaybackStarted { .. })
+        ));
+
+        // LeaveCall stops Ready handle cleanly and reverts to Unopened.
+        slot.reset().await;
+        assert_eq!(log1.stopped.load(Ordering::SeqCst), 1);
+        assert!(slot.needs_open());
+
+        // 3. Race: LeaveCall occurs while Opening -> stale completed handle is returned for stop.
+        let (stale_gen, _, _, _) = slot.begin_open().unwrap();
+        slot.reset().await;
+        let (mock2, log2) = MockSoundboard::new();
+        let stale_handle =
+            slot.on_open_completed(stale_gen, Ok(mock2), false, &muted_users, &evt_tx);
+        assert!(stale_handle.is_some());
+        assert!(log2.played.lock().unwrap().is_empty());
+        stale_handle.unwrap().stop_async().await;
+    }
+}

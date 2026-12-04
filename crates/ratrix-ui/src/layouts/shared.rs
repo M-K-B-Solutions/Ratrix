@@ -1,0 +1,2611 @@
+//! Shared monochrome room header, virtualized unboxed message feed, and interactive composer.
+
+use gpui::{
+    div, img, list, prelude::*, px, AnyElement, Context, ExternalPaths, FontWeight, ImageSource,
+    ObjectFit, SharedString, Window,
+};
+use ratrix_core::{
+    AppState, CoreCommand, DeliveryState, LayoutMode, RecoveryState, RoomItem, RoomKind,
+    TimelineEventItem, TimelinePayload,
+};
+use ratrix_theme::{borders, palette, spacing, typography};
+
+use crate::{
+    inline_content::render_markdown_message,
+    media_assets::MediaAssetView,
+    rtc_bridge::{RtcViewCommand, UiCallConnectionState},
+    shell::{private_asset_key, AttachmentDownloadStatus, RatrixShell},
+    style::{
+        modal_scrim_bg, mono_avatar_tile, mono_call_e2ee_badge, mono_composer_action,
+        mono_cta_button, mono_framed_action_button, mono_ghost_button, mono_inline_action,
+        mono_rgb, mono_toggle_button, tactile_hard_shadow,
+    },
+    timeline_state::{
+        classify_row_date_divider_in_slice, classify_row_grouping_with_divider,
+        derive_monogram_initials, format_byte_size, short_hhmm, TimelineRowGrouping,
+    },
+    views::{
+        call_stage::render_call_stage,
+        emoji_picker::{filter_standard_emojis, render_emoji_picker_popover, PickerTarget},
+        soundboard_panel::render_soundboard_panel,
+        thread_drawer::render_thread_drawer,
+    },
+};
+
+#[inline]
+fn is_raw_matrix_room_id(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.starts_with('!') && trimmed.contains(':')
+}
+
+/// Resolves the human-readable room display name for the Call Stage, collapsed voice banner,
+/// and bottom-left mini call bar without ever leaking raw `!roomid:server` Matrix IDs.
+///
+/// Voice channels and Direct Messages omit `#` prefixes (e.g. `lobby`), while standard text
+/// channels keep `#channel`. Unresolved or raw IDs fall back to `"voice"`.
+pub fn resolve_call_room_display_name(state: &AppState, call_room_id: Option<&str>) -> String {
+    let target_room = call_room_id
+        .and_then(|id| state.rooms.iter().find(|r| r.id == id))
+        .or_else(|| {
+            call_room_id
+                .is_none()
+                .then(|| state.active_room())
+                .flatten()
+        });
+
+    let Some(room) = target_room else {
+        return "voice".to_owned();
+    };
+
+    let trimmed = room.name.trim();
+    if trimmed.is_empty() || is_raw_matrix_room_id(trimmed) {
+        return "voice".to_owned();
+    }
+
+    if room.kind == RoomKind::Voice || room.is_direct {
+        trimmed.trim_start_matches('#').to_owned()
+    } else {
+        format!("#{}", trimmed.trim_start_matches('#'))
+    }
+}
+
+/// Pure single-source control visibility matrix across Layouts A, B, and C.
+///
+/// Guarantees zero simultaneous duplicate `Mic`, `Deafen`, or `Leave`/`Disconnect` controls
+/// and hides the bottom-left mini call bar while viewing the expanded active Call Stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallUiVisibility {
+    pub call_stage_visible: bool,
+    pub show_mini_call_bar: bool,
+    pub show_sidebar_mic_deafen: bool,
+    pub show_top_voice_banner: bool,
+    pub show_top_banner_disconnect: bool,
+}
+
+impl CallUiVisibility {
+    pub fn compute(
+        layout: LayoutMode,
+        call_active: bool,
+        call_stage_expanded: bool,
+        active_room_id: &str,
+        call_room_id: Option<&str>,
+        is_voice_room: bool,
+    ) -> Self {
+        let viewing_call_room = call_active && call_room_id == Some(active_room_id);
+        match layout {
+            LayoutMode::LayoutB => Self {
+                call_stage_visible: true,
+                show_mini_call_bar: false,
+                show_sidebar_mic_deafen: false,
+                show_top_voice_banner: false,
+                show_top_banner_disconnect: false,
+            },
+            LayoutMode::LayoutA => {
+                let call_stage_visible = call_stage_expanded && (!call_active || viewing_call_room);
+                Self {
+                    call_stage_visible,
+                    show_mini_call_bar: call_active && !call_stage_visible,
+                    show_sidebar_mic_deafen: !call_stage_visible,
+                    show_top_voice_banner: !call_stage_visible
+                        && is_voice_room
+                        && (!call_active || viewing_call_room),
+                    show_top_banner_disconnect: false,
+                }
+            }
+            LayoutMode::LayoutC => {
+                let call_stage_visible = call_stage_expanded && (!call_active || viewing_call_room);
+                Self {
+                    call_stage_visible,
+                    show_mini_call_bar: false,
+                    show_sidebar_mic_deafen: false,
+                    show_top_voice_banner: !call_stage_visible && (is_voice_room || call_active),
+                    show_top_banner_disconnect: call_active && !call_stage_visible,
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub const fn mic_control_count(self) -> usize {
+        (self.call_stage_visible as usize) + (self.show_sidebar_mic_deafen as usize)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub const fn deafen_control_count(self) -> usize {
+        (self.call_stage_visible as usize) + (self.show_sidebar_mic_deafen as usize)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub const fn leave_control_count(self, call_active: bool) -> usize {
+        if !call_active {
+            return 0;
+        }
+        (self.call_stage_visible as usize)
+            + (self.show_mini_call_bar as usize)
+            + (self.show_top_banner_disconnect as usize)
+    }
+}
+
+#[inline]
+fn compact_mini_bar_connection_label(state: &UiCallConnectionState) -> &'static str {
+    match state {
+        UiCallConnectionState::Idle => "IDLE",
+        UiCallConnectionState::DiscoveringFocus | UiCallConnectionState::Joining => "JOINING",
+        UiCallConnectionState::Connected => "LIVE",
+        UiCallConnectionState::Reconnecting => "RECONN",
+        UiCallConnectionState::Failed(_) => "FAILED",
+    }
+}
+
+/// Formats a room label with `# ` for non-DM text channels, `◈ ` for voice rooms,
+/// and no `# ` prefix for Direct Messages.
+pub(crate) fn format_room_label(room: &RoomItem) -> String {
+    if room.is_direct {
+        match room.kind {
+            RoomKind::Text => room.name.clone(),
+            RoomKind::Voice => format!("◈ {}", room.name),
+        }
+    } else {
+        match room.kind {
+            RoomKind::Text => format!("# {}", room.name),
+            RoomKind::Voice => format!("◈ {}", room.name),
+        }
+    }
+}
+
+/// Renders the active room header, virtualized open unboxed message stream (with replies,
+/// threads, reactions, and encrypted attachments), optional Thread Drawer, and composer bar.
+pub fn render_room_chat_pane(
+    shell: &mut RatrixShell,
+    compact_drawer_mode: bool,
+    window: &Window,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let state = shell.state();
+    let active_room_id = state.active_room_id.clone();
+    let focused_thread = state.active_thread_root_id.clone();
+
+    if compact_drawer_mode && focused_thread.is_some() {
+        return render_thread_drawer(shell, true, window, cx);
+    }
+
+    let (
+        room_header_label,
+        room_name,
+        dm_peer_mxid,
+        dm_peer_target_mxid,
+        room_topic,
+        is_direct,
+        is_voice,
+        is_invited,
+        is_encrypted,
+    ) = match state.active_room() {
+        Some(room) => {
+            let dm_target = if room.is_direct {
+                room.dm_peer_mxid.clone()
+            } else {
+                None
+            };
+            let dm_mxid = dm_target.clone().filter(|mxid| mxid != &room.name);
+            (
+                format_room_label(room),
+                room.name.clone(),
+                dm_mxid,
+                dm_target,
+                room.topic.clone(),
+                room.is_direct,
+                room.kind == RoomKind::Voice,
+                room.is_invited,
+                room.is_encrypted,
+            )
+        }
+        None => (
+            "# unselected".to_owned(),
+            "unselected".to_owned(),
+            None,
+            None,
+            String::new(),
+            false,
+            false,
+            false,
+            true,
+        ),
+    };
+
+    let is_authenticated = state.auth.user_id().is_some();
+    let own_user_id = state.auth.user_id().map(str::to_owned);
+    let main_items_empty = state.main_timeline_for_active_room().is_empty();
+
+    let (has_more_back, loading_back) = state
+        .room_timeline(&active_room_id)
+        .map(|tl| (tl.has_more_back, tl.loading_back))
+        .unwrap_or((false, false));
+
+    let reply_banner = state.active_reply_to_id.as_ref().map(|reply_id| {
+        let found = state
+            .room_timeline(&active_room_id)
+            .and_then(|tl| tl.items.iter().find(|i| i.event_id == *reply_id));
+        let target_sender = found
+            .map(|i| i.display_sender())
+            .unwrap_or_else(|| "event".to_owned());
+        let snippet = found
+            .map(|i| i.payload.short_snippet())
+            .unwrap_or_else(|| reply_id.clone());
+        (target_sender, snippet)
+    });
+
+    let shell_entity = cx.entity().downgrade();
+    let main_list_element = list(shell.main_timeline_list.clone(), move |ix, _window, cx| {
+        let Some(shell_ent) = shell_entity.upgrade() else {
+            return div().into_any_element();
+        };
+        shell_ent.update(cx, |shell, cx| {
+            let items = shell.state().main_timeline_for_active_room();
+            let Some(&item) = items.get(ix) else {
+                return div().into_any_element();
+            };
+            let prev = ix.checked_sub(1).and_then(|p| items.get(p).copied());
+            let date_divider = classify_row_date_divider_in_slice(&items, ix);
+            let grouping = classify_row_grouping_with_divider(
+                ix,
+                prev,
+                item,
+                false,
+                ix > 0 && date_divider.is_some(),
+            );
+            let item_owned = item.clone();
+            render_timeline_event_row(
+                shell,
+                &item_owned,
+                grouping,
+                date_divider.as_deref(),
+                own_user_id.as_deref(),
+                false,
+                compact_drawer_mode,
+                cx,
+            )
+        })
+    })
+    .flex_1()
+    .min_h_0()
+    .w_full()
+    .px(px(spacing::SPACE_3))
+    .py(px(spacing::SPACE_2));
+
+    let room_id_for_paginate = active_room_id.clone();
+    let room_id_for_join = active_room_id.clone();
+    let room_id_for_decline = active_room_id.clone();
+    let room_id_for_attach = active_room_id.clone();
+    let room_id_for_drop = active_room_id.clone();
+    let composer_focused = shell.composer_input.read(cx).is_focused(window);
+    let has_reply_banner = reply_banner.is_some();
+    let main_picker_open = shell.emoji_picker.open_target == Some(PickerTarget::Main);
+
+    let rtc_snapshot = shell.rtc_state().clone();
+    let call_active = rtc_snapshot.connection.is_active();
+    let call_vis = CallUiVisibility::compute(
+        state.layout,
+        call_active,
+        shell.call_stage_expanded,
+        &active_room_id,
+        rtc_snapshot.active_room_id.as_deref(),
+        is_voice,
+    );
+    let stage_expanded = !compact_drawer_mode && call_vis.call_stage_visible;
+    let call_room_label = resolve_call_room_display_name(
+        state,
+        rtc_snapshot
+            .active_room_id
+            .as_deref()
+            .filter(|_| call_active),
+    );
+
+    let main_autocomplete_popup = if !main_picker_open {
+        render_shortcode_autocomplete_popup(shell, PickerTarget::Main, cx)
+    } else {
+        None
+    };
+    let main_emoji_popover = if main_picker_open {
+        Some(render_emoji_picker_popover(
+            shell,
+            PickerTarget::Main,
+            compact_drawer_mode,
+            cx,
+        ))
+    } else {
+        None
+    };
+
+    let soundboard_dock_open = !compact_drawer_mode && shell.soundboard_panel_open;
+    let show_drop_overlay = !is_invited && !active_room_id.is_empty() && cx.has_active_drag();
+    let show_jump_pill = shell.main_timeline_scrolled_up && !main_items_empty;
+    let unread_while_scrolled = shell.main_unread_while_scrolled;
+
+    let soundboard_panel_el = if soundboard_dock_open {
+        Some(render_soundboard_panel(shell, false, cx))
+    } else {
+        None
+    };
+    let expanded_stage_el = if stage_expanded {
+        let collapse_btn = mono_ghost_button("stage-collapse-btn", "Collapse")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.set_call_stage_expanded(false, window, cx);
+            }))
+            .into_any_element();
+        Some(render_call_stage(shell, Some(collapse_btn), cx))
+    } else {
+        None
+    };
+
+    let main_pane = div()
+        .id("main-chat-pane")
+        .group("chat-drop-zone")
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .bg(mono_rgb(palette::BG_BASE))
+        .when(!is_invited && !room_id_for_drop.is_empty(), |pane| {
+            pane.on_drop::<ExternalPaths>(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                this.send_dropped_files(paths.paths().to_vec(), room_id_for_drop.clone(), None, cx);
+            }))
+        })
+        // Room header bar
+        .child(
+            div()
+                .h(px(spacing::ROOM_HEADER_HEIGHT))
+                .flex_shrink_0()
+                .px(px(spacing::SPACE_4))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_3))
+                .bg(mono_rgb(palette::BG_BASE))
+                .border_b_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_3))
+                        .min_w_0()
+                        .flex_1()
+                        .child({
+                            let dm_avatar_el = if is_direct {
+                                Some(mono_avatar_tile(derive_monogram_initials(&room_name), 28.0))
+                            } else {
+                                None
+                            };
+                            let dm_click_mxid = dm_peer_target_mxid.clone();
+                            let dm_click_name = room_name.clone();
+                            div()
+                                .id("room-hdr-identity")
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .when_some(dm_click_mxid, |el, peer_mxid| {
+                                    el.cursor_pointer().hover(|s| s.opacity(0.85)).on_click(
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.open_user_profile(
+                                                peer_mxid.clone(),
+                                                Some(dm_click_name.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                })
+                                .children(dm_avatar_el)
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_MD))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .child(SharedString::from(room_header_label.clone())),
+                                )
+                        })
+                        .when_some(dm_peer_mxid, |row, mxid| {
+                            let click_mxid = mxid.clone();
+                            let click_name = room_name.clone();
+                            row.child(
+                                div()
+                                    .id("room-hdr-dm-mxid")
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .hover(|s| s.text_color(mono_rgb(palette::TEXT_PRIMARY)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_user_profile(
+                                            click_mxid.clone(),
+                                            Some(click_name.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(SharedString::from(mxid)),
+                            )
+                        })
+                        .when(!is_encrypted && !active_room_id.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(spacing::SPACE_1))
+                                    .border_1()
+                                    .border_color(mono_rgb(palette::BORDER_STRONG))
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                                    .child("UNENCRYPTED"),
+                            )
+                        })
+                        .when(!room_topic.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .font_family(typography::FONT_UI_SANS)
+                                    .text_size(px(typography::TEXT_SM))
+                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                    .child(SharedString::from(room_topic)),
+                            )
+                        }),
+                )
+                .when(
+                    is_authenticated
+                        && !active_room_id.is_empty()
+                        && !compact_drawer_mode
+                        && !is_voice
+                        && !call_active
+                        && !stage_expanded,
+                    |hdr| {
+                        let call_room_id = active_room_id.clone();
+                        hdr.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .flex_shrink_0()
+                                .child(
+                                    mono_toggle_button("room-hdr-call-btn", "Call", false)
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.join_call_in_room(call_room_id.clone());
+                                        })),
+                                ),
+                        )
+                    },
+                ),
+        )
+        // Compact single-line Voice Channel / Call bar (ONLY when Call Stage is collapsed)
+        .when(
+            !compact_drawer_mode && call_vis.show_top_voice_banner,
+            |this| {
+                let join_room_id = active_room_id.clone();
+                let status_summary = if call_active {
+                    let compact = rtc_snapshot.telemetry.format_compact_summary();
+                    if compact.is_empty() {
+                        format!(
+                            "● {} · {} · {} peers",
+                            rtc_snapshot.connection.tag(),
+                            call_room_label,
+                            rtc_snapshot.participants.len()
+                        )
+                    } else {
+                        format!(
+                            "● {} · {} · {} peers · {compact}",
+                            rtc_snapshot.connection.tag(),
+                            call_room_label,
+                            rtc_snapshot.participants.len()
+                        )
+                    }
+                } else {
+                    format!("Voice Channel · {call_room_label}")
+                };
+                this.child(
+                    div()
+                        .px(px(spacing::SPACE_4))
+                        .py(px(spacing::SPACE_2))
+                        .bg(mono_rgb(palette::BG_VOID))
+                        .border_b_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                        .child(SharedString::from(status_summary)),
+                                )
+                                .when(call_active, |row| {
+                                    row.child(
+                                        mono_call_e2ee_badge(
+                                            rtc_snapshot.telemetry.e2ee_status.clone(),
+                                        )
+                                        .flex_shrink_0(),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .flex_shrink_0()
+                                .when(!call_active && !join_room_id.is_empty(), |row| {
+                                    row.child(
+                                        mono_cta_button("voice-banner-join-btn", "Join Call", true)
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                this.join_call_in_room(join_room_id.clone());
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    mono_toggle_button(
+                                        "voice-banner-stage-btn",
+                                        "Expand Stage",
+                                        false,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.focus_active_call_stage(window, cx);
+                                        },
+                                    )),
+                                )
+                                .when(call_vis.show_top_banner_disconnect, |row| {
+                                    row.child(
+                                        mono_framed_action_button(
+                                            "voice-banner-leave-btn",
+                                            "Disconnect",
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, _| {
+                                                this.dispatch_rtc(RtcViewCommand::LeaveCall);
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        ),
+                )
+            },
+        )
+        // Optional expandable Call Stage docked above chat feed (Layouts A & C)
+        .when_some(expanded_stage_el, |pane, stage| {
+            pane.child(
+                div()
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(280.0))
+                    .overflow_hidden()
+                    .border_b_2()
+                    .border_color(mono_rgb(palette::BORDER_STRONG))
+                    .flex()
+                    .flex_col()
+                    .child(stage),
+            )
+        })
+        // Optional docked Soundboard pad rack (Layouts A & C)
+        .when_some(soundboard_panel_el, |pane, sb_el| {
+            pane.child(
+                div()
+                    .p(px(spacing::SPACE_3))
+                    .bg(mono_rgb(palette::BG_ELEVATED))
+                    .border_b_1()
+                    .border_color(mono_rgb(palette::BORDER_STRONG))
+                    .child(sb_el),
+            )
+        })
+        // Optional backward pagination strip
+        .when(
+            !active_room_id.is_empty() && (has_more_back || loading_back),
+            |this| {
+                this.child(
+                    div()
+                        .px(px(spacing::SPACE_4))
+                        .py(px(spacing::SPACE_1))
+                        .bg(mono_rgb(palette::BG_VOID))
+                        .border_b_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(if loading_back {
+                                    "Loading earlier messages..."
+                                } else {
+                                    "Earlier history available"
+                                }),
+                        )
+                        .when(!loading_back, |strip| {
+                            strip.child(
+                                mono_ghost_button("timeline-load-older-btn", "Load Older")
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.dispatch(CoreCommand::PaginateBack {
+                                            room_id: room_id_for_paginate.clone(),
+                                            limit: 50,
+                                        });
+                                    })),
+                            )
+                        }),
+                )
+            },
+        )
+        // Clean unboxed virtualized message stream
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .when(main_items_empty, |feed| {
+                    feed.child(
+                        div()
+                            .p(px(spacing::SPACE_4))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_SM))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child(if active_room_id.is_empty() {
+                                "Select a channel from the sidebar or press Ctrl+K."
+                            } else if is_invited {
+                                "Pending room invitation — accept below to join and decrypt."
+                            } else {
+                                "No messages in this channel yet."
+                            }),
+                    )
+                })
+                .when(!main_items_empty, |feed| feed.child(main_list_element))
+                // Floating Jump-to-Latest pill when scrolled up
+                .when(show_jump_pill, |feed| {
+                    let jump_label = if unread_while_scrolled > 0 {
+                        format!("↓ {unread_while_scrolled} new · Jump to latest")
+                    } else {
+                        "↓ Jump to latest".to_owned()
+                    };
+                    feed.child(
+                        div()
+                            .id("timeline-jump-latest-pill")
+                            .cursor_pointer()
+                            .absolute()
+                            .bottom(px(spacing::SPACE_3))
+                            .right(px(spacing::SPACE_4))
+                            .px(px(spacing::SPACE_3))
+                            .py(px(spacing::SPACE_1))
+                            .bg(mono_rgb(palette::BG_ELEVATED))
+                            .border_1()
+                            .border_color(mono_rgb(palette::BORDER_STRONG))
+                            .shadow(tactile_hard_shadow(palette::BORDER_STRONG))
+                            .text_color(mono_rgb(palette::PURE_WHITE))
+                            .hover(|s| {
+                                s.bg(mono_rgb(palette::PURE_WHITE))
+                                    .text_color(mono_rgb(palette::INVERT_FG))
+                                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.scroll_main_timeline_to_bottom(cx);
+                            }))
+                            .child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(SharedString::from(jump_label)),
+                            ),
+                    )
+                }),
+        )
+        // Cohesive bottom multiline composer shell (or Join bar for invited rooms)
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(px(spacing::SPACE_3))
+                .py(px(spacing::SPACE_2))
+                .bg(mono_rgb(palette::BG_BASE))
+                .border_t_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .child(if active_room_id.is_empty() {
+                    div()
+                        .py(px(spacing::SPACE_1))
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_XS))
+                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                        .child("No active channel")
+                        .into_any_element()
+                } else if is_invited {
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                .child(SharedString::from(if is_direct {
+                                    format!("Invited to {room_name}")
+                                } else {
+                                    format!("Invited to #{room_name}")
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .child(
+                                    mono_cta_button("composer-join-room-btn", "Accept", true)
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.dispatch(CoreCommand::JoinRoom {
+                                                room_id: room_id_for_join.clone(),
+                                            });
+                                        })),
+                                )
+                                .child(
+                                    mono_ghost_button("composer-decline-room-btn", "Decline")
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.dispatch(CoreCommand::LeaveRoom {
+                                                room_id: room_id_for_decline.clone(),
+                                            });
+                                        })),
+                                ),
+                        )
+                        .into_any_element()
+                } else {
+                    let shell_border = if composer_focused {
+                        palette::BORDER_BRIGHT
+                    } else {
+                        palette::BORDER_STRONG
+                    };
+                    let attach_label = if compact_drawer_mode { "+" } else { "+ Attach" };
+                    div()
+                        .w_full()
+                        .bg(mono_rgb(palette::BG_ELEVATED))
+                        .border_1()
+                        .border_color(mono_rgb(shell_border))
+                        .flex()
+                        .flex_col()
+                        .when_some(reply_banner, |shell_box, (target_sender, snippet)| {
+                            shell_box.child(
+                                div()
+                                    .w_full()
+                                    .px(px(spacing::SPACE_2))
+                                    .py(px(spacing::SPACE_1))
+                                    .bg(mono_rgb(palette::BG_BASE))
+                                    .border_b_1()
+                                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(spacing::SPACE_2))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(spacing::SPACE_2))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .w(px(borders::ACCENT_BAR_WIDTH))
+                                                    .h(px(14.0))
+                                                    .flex_shrink_0()
+                                                    .bg(mono_rgb(palette::BORDER_BRIGHT)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_XS))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                                    .child(SharedString::from(format!(
+                                                        "Replying to {target_sender}"
+                                                    ))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .font_family(typography::FONT_UI_SANS)
+                                                    .text_size(px(typography::TEXT_XS))
+                                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                                    .child(SharedString::from(snippet)),
+                                            ),
+                                    )
+                                    .child(
+                                        mono_inline_action("composer-cancel-reply-btn", "×")
+                                            .flex_shrink_0()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.dispatch(CoreCommand::SetReplyTarget(None));
+                                                this.composer_input.read(cx).focus(window);
+                                            })),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .w_full()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_1))
+                                .flex()
+                                .items_end()
+                                .gap(px(spacing::SPACE_1))
+                                .child(
+                                    div()
+                                        .min_h(px(28.0))
+                                        .flex()
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .gap(px(spacing::SPACE_MICRO))
+                                        .child(
+                                            mono_composer_action(
+                                                "composer-attach-btn",
+                                                attach_label,
+                                                false,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.pick_and_send_attachment(
+                                                        room_id_for_attach.clone(),
+                                                        None,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            mono_composer_action(
+                                                "composer-emoji-btn",
+                                                "Emoji",
+                                                main_picker_open,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.toggle_emoji_picker(
+                                                        PickerTarget::Main,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(borders::HAIRLINE_DIVIDER))
+                                                .h(px(spacing::SPACE_4))
+                                                .mx(px(spacing::SPACE_1))
+                                                .bg(mono_rgb(palette::BORDER_SUBTLE)),
+                                        ),
+                                )
+                                .child(div().flex_1().min_w_0().child(shell.composer_input.clone()))
+                                .child(
+                                    div()
+                                        .min_h(px(28.0))
+                                        .flex()
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .child(
+                                            mono_cta_button("composer-send-btn", "Send", true)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.send_main_message(cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .into_any_element()
+                }),
+        )
+        // Sharp drag-and-drop overlay when dragging external files over the chat pane
+        .when(show_drop_overlay, |pane| {
+            pane.child(
+                div()
+                    .absolute()
+                    .inset(px(spacing::SPACE_2))
+                    .bg(modal_scrim_bg())
+                    .border_2()
+                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                    .opacity(0.0)
+                    .group_drag_over::<ExternalPaths>("chat-drop-zone", |s| s.opacity(1.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(spacing::SPACE_1))
+                    .child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_MD))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(mono_rgb(palette::PURE_WHITE))
+                            .child(SharedString::from(format!(
+                                "DROP FILES TO ENCRYPT & SEND → {room_header_label}"
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .font_family(typography::FONT_UI_SANS)
+                            .text_size(px(typography::TEXT_XS))
+                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                            .child("Up to 6 files (100 MB max each) encrypted via Matrix E2EE"),
+                    ),
+            )
+        })
+        .when_some(main_autocomplete_popup, |pane, popup| {
+            let popup_bottom = if has_reply_banner {
+                spacing::COMPOSER_MIN_HEIGHT + spacing::SPACE_8 + spacing::SPACE_1
+            } else {
+                spacing::COMPOSER_MIN_HEIGHT + spacing::SPACE_3
+            };
+            pane.child(
+                div()
+                    .absolute()
+                    .bottom(px(popup_bottom))
+                    .left(px(spacing::SPACE_3))
+                    .max_w(px(440.0))
+                    .child(popup),
+            )
+        })
+        .when_some(main_emoji_popover, |pane, popover| {
+            let popover_bottom = if has_reply_banner {
+                spacing::COMPOSER_MIN_HEIGHT + spacing::SPACE_8 + spacing::SPACE_1
+            } else {
+                spacing::COMPOSER_MIN_HEIGHT + spacing::SPACE_3
+            };
+            pane.child(
+                div()
+                    .absolute()
+                    .bottom(px(popover_bottom))
+                    .left(px(spacing::SPACE_3))
+                    .when(compact_drawer_mode, |el| el.right(px(spacing::SPACE_3)))
+                    .child(popover),
+            )
+        });
+
+    if !compact_drawer_mode && focused_thread.is_some() {
+        div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(main_pane)
+            .child(render_thread_drawer(shell, false, window, cx))
+            .into_any_element()
+    } else {
+        main_pane.into_any_element()
+    }
+}
+
+/// Renders one clean unboxed timeline row (shared by both main feed and Thread Drawer).
+#[allow(clippy::too_many_arguments)]
+pub fn render_timeline_event_row(
+    shell: &mut RatrixShell,
+    msg: &TimelineEventItem,
+    grouping: TimelineRowGrouping,
+    date_divider: Option<&str>,
+    own_user_id: Option<&str>,
+    in_thread_drawer: bool,
+    compact_width: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let delivery_suffix = match &msg.delivery {
+        DeliveryState::Sending { .. } => Some("Sending..."),
+        DeliveryState::Sent => None,
+        DeliveryState::Failed { .. } => Some("Failed"),
+    };
+
+    let reply_banner = msg.in_reply_to.as_ref().map(|reply| {
+        let target_sender = reply.display_sender();
+        div()
+            .px(px(spacing::SPACE_2))
+            .py(px(spacing::SPACE_MICRO))
+            .mb(px(spacing::SPACE_MICRO))
+            .bg(mono_rgb(palette::BG_ELEVATED))
+            .border_l_2()
+            .border_color(mono_rgb(palette::BORDER_STRONG))
+            .font_family(typography::FONT_TABULAR_MONO)
+            .text_size(px(typography::TEXT_XS))
+            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+            .child(SharedString::from(format!(
+                "↳ {target_sender}: {}",
+                reply.snippet
+            )))
+    });
+
+    let dl_status = shell
+        .attachment_downloads
+        .get(&(msg.room_id.clone(), msg.event_id.clone()))
+        .cloned();
+
+    let scope_prefix = if in_thread_drawer { "th" } else { "mn" };
+    let resolved_packs = shell.state().resolved_packs_for_room(&msg.room_id);
+    let key_pair = (msg.room_id.clone(), msg.event_id.clone());
+    let is_own_message = own_user_id == Some(msg.sender.as_str());
+    let is_inline_editing = shell.inline_edit_target.as_ref() == Some(&key_pair);
+    let is_confirming_redact = shell.pending_redact_target.as_ref() == Some(&key_pair);
+    let is_reaction_picker_open = shell.reaction_picker_target.as_ref() == Some(&key_pair);
+    let recovery_incomplete = shell.state().recovery_state == RecoveryState::Incomplete;
+
+    let body_el: AnyElement = match &msg.payload {
+        TimelinePayload::Text {
+            body,
+            inline_emotes,
+        } => {
+            if is_inline_editing {
+                div()
+                    .pl(px(spacing::SPACE_2))
+                    .py(px(spacing::SPACE_1))
+                    .bg(mono_rgb(palette::BG_ELEVATED))
+                    .border_l_2()
+                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::SPACE_2))
+                    .child(shell.inline_edit_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child("Enter Save · Shift+Enter Newline · Esc Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::SPACE_1))
+                                    .child(
+                                        mono_ghost_button(
+                                            SharedString::from(format!(
+                                                "edit-cancel-{scope_prefix}-{}",
+                                                msg.event_id
+                                            )),
+                                            "Cancel",
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.cancel_inline_edit(Some(window), cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        mono_cta_button(
+                                            SharedString::from(format!(
+                                                "edit-save-{scope_prefix}-{}",
+                                                msg.event_id
+                                            )),
+                                            "Save",
+                                            true,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.save_inline_edit(window, cx);
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                render_markdown_message(
+                    shell,
+                    &msg.event_id,
+                    scope_prefix,
+                    body,
+                    inline_emotes,
+                    &resolved_packs.emoticons,
+                    cx,
+                )
+            }
+        }
+        TimelinePayload::Sticker(meta) => {
+            let (w, h) = clamp_sticker_box(meta.width, meta.height, 160.0, 128.0);
+            let el_id = SharedString::from(format!("stk-{scope_prefix}-{}", msg.event_id));
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_MICRO))
+                .child(render_mxc_image_box(
+                    shell,
+                    el_id,
+                    &meta.mxc_uri,
+                    &meta.body,
+                    w,
+                    h,
+                    true,
+                ))
+                .child(
+                    div()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                        .child(SharedString::from(format!("Sticker · {}", meta.body))),
+                )
+                .into_any_element()
+        }
+        TimelinePayload::Attachment(meta) => {
+            let room_id_dl = msg.room_id.clone();
+            let event_id_dl = msg.event_id.clone();
+            let is_image = meta.mime_type.starts_with("image/");
+            let size_label = meta
+                .size_bytes
+                .map(|b| format!(" · {}", format_byte_size(b)))
+                .unwrap_or_default();
+            let dims_label = match (meta.width, meta.height) {
+                (Some(w), Some(h)) => format!(" · {w}×{h}"),
+                _ => String::new(),
+            };
+            let enc_tag = if meta.is_encrypted { "E2EE" } else { "Plain" };
+
+            let (btn_label, is_busy) = match &dl_status {
+                Some(AttachmentDownloadStatus::Downloading) => ("Decrypting...", true),
+                Some(AttachmentDownloadStatus::Saved(_)) => ("Save Again", false),
+                Some(AttachmentDownloadStatus::Failed(_)) => ("Retry Save", false),
+                None => ("Save", false),
+            };
+
+            let status_note = match &dl_status {
+                Some(AttachmentDownloadStatus::Saved(name)) => Some(format!("Saved: {name}")),
+                Some(AttachmentDownloadStatus::Failed(err)) => Some(format!("Error: {err}")),
+                _ => None,
+            };
+
+            let preview_el = if is_image {
+                shell.request_private_image_preview(&msg.room_id, &msg.event_id);
+                let cache_key = private_asset_key(&msg.room_id, &msg.event_id);
+                let (max_w, max_h) = if compact_width {
+                    (260.0, 200.0)
+                } else {
+                    (420.0, 320.0)
+                };
+                let (pw, ph) = clamp_preview_box(
+                    meta.width,
+                    meta.height,
+                    max_w,
+                    max_h,
+                    240.0_f32.min(max_w),
+                    160.0_f32.min(max_h),
+                );
+                let el = match shell.private_image_assets.lookup(&cache_key) {
+                    MediaAssetView::Ready(render_img) => div()
+                        .p(px(spacing::SPACE_MICRO))
+                        .bg(mono_rgb(palette::BG_VOID))
+                        .border_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .hover(|s| s.border_color(mono_rgb(palette::BORDER_STRONG)))
+                        .child(
+                            img(ImageSource::Render(render_img.clone()))
+                                .id(SharedString::from(format!(
+                                    "priv-img-{scope_prefix}-{}",
+                                    msg.event_id
+                                )))
+                                .max_w(px(max_w))
+                                .max_h(px(max_h))
+                                .w(px(pw))
+                                .h(px(ph))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .into_any_element(),
+                    MediaAssetView::Failed(reason) => div()
+                        .px(px(spacing::SPACE_2))
+                        .py(px(spacing::SPACE_1))
+                        .bg(mono_rgb(palette::BG_ELEVATED))
+                        .border_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                        .child(SharedString::from(format!("Preview unavailable: {reason}")))
+                        .into_any_element(),
+                    MediaAssetView::Absent | MediaAssetView::Loading => div()
+                        .w(px(pw.min(240.0)))
+                        .h(px(ph.min(120.0)))
+                        .bg(mono_rgb(palette::BG_VOID))
+                        .border_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                        .child("Decrypting preview...")
+                        .into_any_element(),
+                };
+                Some(el)
+            } else {
+                None
+            };
+
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_1))
+                .children(preview_el)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                .child(SharedString::from(format!(
+                                    "{} · {enc_tag}{size_label}{dims_label}",
+                                    meta.filename
+                                ))),
+                        )
+                        .child(
+                            mono_ghost_button(
+                                SharedString::from(format!(
+                                    "dl-att-{scope_prefix}-{}",
+                                    msg.event_id
+                                )),
+                                btn_label,
+                            )
+                            .when(!is_busy, |btn| {
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.request_attachment_download(
+                                        room_id_dl.clone(),
+                                        event_id_dl.clone(),
+                                        cx,
+                                    );
+                                }))
+                            }),
+                        ),
+                )
+                .when_some(status_note, |col, note| {
+                    col.child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child(SharedString::from(note)),
+                    )
+                })
+                .into_any_element()
+        }
+        TimelinePayload::UnableToDecrypt { .. } => div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(spacing::SPACE_2))
+            .child(
+                div()
+                    .font_family(typography::FONT_UI_SANS)
+                    .text_size(px(typography::TEXT_XS))
+                    .italic()
+                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                    .child("Encrypted message — unlock with Recovery Key"),
+            )
+            .when(recovery_incomplete, |row| {
+                row.child(
+                    mono_inline_action(
+                        SharedString::from(format!("utd-unlock-{scope_prefix}-{}", msg.event_id)),
+                        "Unlock",
+                    )
+                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_account_recovery_settings(window, cx);
+                    })),
+                )
+            })
+            .into_any_element(),
+        TimelinePayload::Redacted => div()
+            .font_family(typography::FONT_TABULAR_MONO)
+            .text_size(px(typography::TEXT_XS))
+            .text_color(mono_rgb(palette::TEXT_MUTED))
+            .child("Message deleted")
+            .into_any_element(),
+    };
+
+    let mut reaction_pills: Vec<AnyElement> = Vec::with_capacity(msg.reactions.len());
+    for (idx, group) in msg.reactions.iter().enumerate() {
+        let room_id_rx = msg.room_id.clone();
+        let target_id_rx = msg.event_id.clone();
+        let key_rx = group.key.clone();
+        let is_own = own_user_id.is_some_and(|me| group.senders.contains(me));
+
+        let custom_mxc = if let Some(sc) = group
+            .key
+            .strip_prefix(':')
+            .and_then(|s| s.strip_suffix(':'))
+        {
+            resolved_packs
+                .emoticons
+                .get(sc)
+                .map(|r| (sc.to_owned(), r.entry.mxc_uri.clone()))
+        } else if group.key.starts_with("mxc://") {
+            Some(("emoji".to_owned(), group.key.clone()))
+        } else {
+            None
+        };
+
+        let (bg, fg, border) = if is_own {
+            (
+                palette::PURE_WHITE,
+                palette::INVERT_FG,
+                palette::BORDER_BRIGHT,
+            )
+        } else {
+            (
+                palette::BG_ELEVATED,
+                palette::TEXT_SECONDARY,
+                palette::BORDER_SUBTLE,
+            )
+        };
+
+        if let Some((sc, mxc_uri)) = custom_mxc {
+            let img_el = render_mxc_image_box(
+                shell,
+                SharedString::from(format!("rx-img-{scope_prefix}-{}-{idx}", msg.event_id)),
+                &mxc_uri,
+                &sc,
+                16.0,
+                16.0,
+                false,
+            );
+            reaction_pills.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "rx-{scope_prefix}-{}-{idx}",
+                        msg.event_id
+                    )))
+                    .cursor_pointer()
+                    .px(px(6.0))
+                    .py(px(spacing::SPACE_MICRO))
+                    .bg(mono_rgb(bg))
+                    .border_1()
+                    .border_color(mono_rgb(border))
+                    .hover(|s| s.border_color(mono_rgb(palette::BORDER_STRONG)))
+                    .flex()
+                    .items_center()
+                    .gap(px(spacing::SPACE_1))
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.dispatch(CoreCommand::ToggleReaction {
+                            room_id: room_id_rx.clone(),
+                            target_event_id: target_id_rx.clone(),
+                            key: key_rx.clone(),
+                        });
+                    }))
+                    .child(img_el)
+                    .child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .text_color(mono_rgb(fg))
+                            .child(SharedString::from(group.senders.len().to_string())),
+                    )
+                    .into_any_element(),
+            );
+        } else {
+            let label = format!("{} {}", group.key, group.senders.len());
+            reaction_pills.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "rx-{scope_prefix}-{}-{idx}",
+                        msg.event_id
+                    )))
+                    .cursor_pointer()
+                    .px(px(6.0))
+                    .py(px(spacing::SPACE_MICRO))
+                    .bg(mono_rgb(bg))
+                    .border_1()
+                    .border_color(mono_rgb(border))
+                    .hover(|s| s.border_color(mono_rgb(palette::BORDER_STRONG)))
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_XS))
+                    .text_color(mono_rgb(fg))
+                    .when(is_own, |el| el.font_weight(FontWeight::BOLD))
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.dispatch(CoreCommand::ToggleReaction {
+                            room_id: room_id_rx.clone(),
+                            target_event_id: target_id_rx.clone(),
+                            key: key_rx.clone(),
+                        });
+                    }))
+                    .child(SharedString::from(label))
+                    .into_any_element(),
+            );
+        }
+    }
+
+    let quick_picker_popover = if is_reaction_picker_open {
+        let query = shell
+            .reaction_picker_filter
+            .read(cx)
+            .text()
+            .trim()
+            .to_ascii_lowercase();
+        let quick_unicode_keys = ["👍", "👎", "❤️", "🔥", "😂", "👀", "✅", "🎉"];
+        let unicode_candidates: Vec<&'static str> = if query.is_empty() {
+            quick_unicode_keys.to_vec()
+        } else {
+            filter_standard_emojis(&query)
+                .into_iter()
+                .flat_map(|(_, items)| items.into_iter().map(|e| e.emoji))
+                .take(16)
+                .collect()
+        };
+
+        let mut unicode_btns = Vec::with_capacity(unicode_candidates.len());
+        for (u_idx, u_key) in unicode_candidates.iter().enumerate() {
+            let r_id = msg.room_id.clone();
+            let e_id = msg.event_id.clone();
+            let key_str = (*u_key).to_owned();
+            unicode_btns.push(
+                mono_ghost_button(
+                    SharedString::from(format!("qr-u-{scope_prefix}-{}-{u_idx}", msg.event_id)),
+                    *u_key,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.pick_quick_reaction(r_id.clone(), e_id.clone(), key_str.clone(), cx);
+                }))
+                .into_any_element(),
+            );
+        }
+
+        let matching_custom: Vec<(String, String)> = resolved_packs
+            .emoticons
+            .iter()
+            .filter(|(sc, _)| query.is_empty() || sc.to_ascii_lowercase().contains(&query))
+            .take(16)
+            .map(|(sc, entry)| (sc.clone(), entry.entry.mxc_uri.clone()))
+            .collect();
+
+        let mut custom_btns = Vec::with_capacity(matching_custom.len());
+        for (c_idx, (sc, mxc_uri)) in matching_custom.into_iter().enumerate() {
+            let r_id = msg.room_id.clone();
+            let e_id = msg.event_id.clone();
+            let react_key = format!(":{sc}:");
+            let img_el = render_mxc_image_box(
+                shell,
+                SharedString::from(format!("qr-cimg-{scope_prefix}-{}-{c_idx}", msg.event_id)),
+                &mxc_uri,
+                &sc,
+                18.0,
+                18.0,
+                false,
+            );
+            custom_btns.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "qr-c-{scope_prefix}-{}-{c_idx}",
+                        msg.event_id
+                    )))
+                    .cursor_pointer()
+                    .px(px(spacing::SPACE_1))
+                    .py(px(spacing::SPACE_MICRO))
+                    .bg(mono_rgb(palette::BG_BASE))
+                    .border_1()
+                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                    .hover(|s| {
+                        s.bg(mono_rgb(palette::BG_HOVER))
+                            .border_color(mono_rgb(palette::BORDER_STRONG))
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(spacing::SPACE_1))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pick_quick_reaction(r_id.clone(), e_id.clone(), react_key.clone(), cx);
+                    }))
+                    .child(img_el)
+                    .child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                            .child(SharedString::from(format!(":{sc}:"))),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let no_matches = unicode_btns.is_empty() && custom_btns.is_empty();
+
+        Some(
+            div()
+                .w_full()
+                .mt(px(spacing::SPACE_1))
+                .flex()
+                .justify_end()
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "qr-popover-{scope_prefix}-{}",
+                            msg.event_id
+                        )))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .when(!compact_width, |el| el.w(px(320.0)))
+                        .when(compact_width, |el| el.w_full().max_w(px(320.0)))
+                        .p(px(spacing::SPACE_2))
+                        .bg(mono_rgb(palette::BG_ELEVATED))
+                        .border_2()
+                        .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                        .shadow(tactile_hard_shadow(palette::BORDER_STRONG))
+                        .flex()
+                        .flex_col()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(spacing::SPACE_2))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(shell.reaction_picker_filter.clone()),
+                                )
+                                .child(
+                                    mono_ghost_button(
+                                        SharedString::from(format!(
+                                            "qr-close-{scope_prefix}-{}",
+                                            msg.event_id
+                                        )),
+                                        "Esc",
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.close_reaction_picker(cx);
+                                        },
+                                    )),
+                                ),
+                        )
+                        .when(!unicode_btns.is_empty(), |box_el| {
+                            box_el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(spacing::SPACE_1))
+                                    .children(unicode_btns),
+                            )
+                        })
+                        .when(!custom_btns.is_empty(), |box_el| {
+                            box_el.child(
+                                div()
+                                    .pt(px(spacing::SPACE_1))
+                                    .border_t_1()
+                                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(spacing::SPACE_1))
+                                    .children(custom_btns),
+                            )
+                        })
+                        .when(no_matches, |box_el| {
+                            box_el.child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child("No matching reactions"),
+                            )
+                        }),
+                ),
+        )
+    } else {
+        None
+    };
+
+    let thread_chip = if !in_thread_drawer {
+        msg.thread_summary.as_ref().map(|summary| {
+            let root_id = summary.root_event_id.clone();
+            let noun = if summary.reply_count == 1 {
+                "reply"
+            } else {
+                "replies"
+            };
+            mono_ghost_button(
+                SharedString::from(format!("thread-open-{}", msg.event_id)),
+                format!("Thread · {} {noun} →", summary.reply_count),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.dispatch(CoreCommand::SelectThread(Some(root_id.clone())));
+                this.thread_composer_input.read(cx).focus(window);
+            }))
+        })
+    } else {
+        None
+    };
+
+    let can_interact = !matches!(
+        msg.payload,
+        TimelinePayload::Redacted | TimelinePayload::UnableToDecrypt { .. }
+    ) && !matches!(msg.delivery, DeliveryState::Sending { .. });
+    let can_edit_own =
+        can_interact && is_own_message && matches!(msg.payload, TimelinePayload::Text { .. });
+    let can_redact_own = can_interact && is_own_message;
+
+    let edit_initial_body = match &msg.payload {
+        TimelinePayload::Text { body, .. } => body.clone(),
+        _ => String::new(),
+    };
+
+    let ev_for_reply = msg.event_id.clone();
+    let ev_for_thread = msg.event_id.clone();
+    let room_for_edit = msg.room_id.clone();
+    let ev_for_edit = msg.event_id.clone();
+    let room_for_redact_arm = msg.room_id.clone();
+    let ev_for_redact_arm = msg.event_id.clone();
+    let room_for_redact_confirm = msg.room_id.clone();
+    let ev_for_redact_confirm = msg.event_id.clone();
+    let room_for_react = msg.room_id.clone();
+    let ev_for_react = msg.event_id.clone();
+
+    let is_continuation = grouping == TimelineRowGrouping::Continuation;
+    let show_header = !is_continuation;
+    let row_group = SharedString::from(format!("row-grp-{scope_prefix}-{}", msg.event_id));
+    let time_label = SharedString::from(short_hhmm(&msg.formatted_time).to_owned());
+    let pin_action_bar = is_confirming_redact || is_reaction_picker_open;
+    let sender_display = msg.display_sender();
+    let sender_initials = derive_monogram_initials(&sender_display);
+    let sender_for_avatar = msg.sender.clone();
+    let display_for_avatar = sender_display.clone();
+    let sender_for_name = msg.sender.clone();
+    let display_for_name = sender_display.clone();
+
+    let mut row = div()
+        .id(SharedString::from(format!(
+            "msg-row-{scope_prefix}-{}",
+            msg.event_id
+        )))
+        .relative()
+        .group(row_group.clone())
+        .w_full()
+        .min_h(px(24.0))
+        .px(px(spacing::SPACE_2))
+        .hover(|s| s.bg(mono_rgb(palette::BG_ELEVATED)));
+
+    row = match grouping {
+        TimelineRowGrouping::FirstRow => row.pt(px(spacing::SPACE_1)).pb(px(spacing::SPACE_MICRO)),
+        TimelineRowGrouping::GroupStart => {
+            if date_divider.is_some() {
+                row.pt(px(spacing::SPACE_1)).pb(px(spacing::SPACE_MICRO))
+            } else {
+                row.pt(px(spacing::SPACE_3)).pb(px(spacing::SPACE_MICRO))
+            }
+        }
+        TimelineRowGrouping::Continuation => row.py(px(spacing::SPACE_MICRO)),
+    };
+
+    let gutter = if show_header {
+        div()
+            .w(px(spacing::TIMESTAMP_GUTTER_WIDTH))
+            .flex_shrink_0()
+            .pt(px(spacing::SPACE_MICRO))
+            .pr(px(spacing::SPACE_3))
+            .flex()
+            .justify_end()
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "msg-avatar-{scope_prefix}-{}",
+                        msg.event_id
+                    )))
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.85))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_user_profile(
+                            sender_for_avatar.clone(),
+                            Some(display_for_avatar.clone()),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(mono_avatar_tile(sender_initials, 28.0)),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .w(px(spacing::TIMESTAMP_GUTTER_WIDTH))
+            .flex_shrink_0()
+            .pt(px(spacing::SPACE_MICRO))
+            .pr(px(spacing::SPACE_3))
+            .flex()
+            .justify_end()
+            .opacity(0.0)
+            .group_hover(row_group.clone(), |s| s.opacity(1.0))
+            .font_family(typography::FONT_TABULAR_MONO)
+            .text_size(px(typography::TEXT_2XS))
+            .text_color(mono_rgb(palette::TEXT_MUTED))
+            .child(time_label.clone())
+            .into_any_element()
+    };
+
+    let mut content_col = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_MICRO))
+        .children(reply_banner);
+
+    if show_header {
+        content_col = content_col.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_2))
+                .min_w_0()
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "msg-sender-{scope_prefix}-{}",
+                            msg.event_id
+                        )))
+                        .cursor_pointer()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_SM))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(mono_rgb(palette::PURE_WHITE))
+                        .hover(|s| s.text_color(mono_rgb(palette::TEXT_SECONDARY)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_user_profile(
+                                sender_for_name.clone(),
+                                Some(display_for_name.clone()),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(SharedString::from(sender_display)),
+                )
+                .child(
+                    div()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                        .child(time_label),
+                )
+                .when(
+                    msg.is_edited && !matches!(msg.payload, TimelinePayload::Redacted),
+                    |hdr| {
+                        hdr.child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child("(edited)"),
+                        )
+                    },
+                )
+                .when_some(delivery_suffix, |hdr, tag| {
+                    hdr.child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child(tag),
+                    )
+                }),
+        );
+    }
+
+    content_col = content_col.child(body_el);
+
+    if is_continuation
+        && ((msg.is_edited && !matches!(msg.payload, TimelinePayload::Redacted))
+            || delivery_suffix.is_some())
+    {
+        content_col = content_col.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_2))
+                .when(
+                    msg.is_edited && !matches!(msg.payload, TimelinePayload::Redacted),
+                    |meta| {
+                        meta.child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child("(edited)"),
+                        )
+                    },
+                )
+                .when_some(delivery_suffix, |meta, tag| {
+                    meta.child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child(tag),
+                    )
+                }),
+        );
+    }
+
+    content_col = content_col.children(quick_picker_popover).when(
+        !reaction_pills.is_empty() || thread_chip.is_some(),
+        |col| {
+            col.child(
+                div()
+                    .pt(px(spacing::SPACE_MICRO))
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(spacing::SPACE_1))
+                    .children(reaction_pills)
+                    .children(thread_chip),
+            )
+        },
+    );
+
+    // Hide the top-right hover action bar completely while the row is in inline-edit mode.
+    let action_bar = if can_interact && !is_inline_editing {
+        let bar = div()
+            .id(SharedString::from(format!(
+                "row-actions-{scope_prefix}-{}",
+                msg.event_id
+            )))
+            .absolute()
+            .top(px(spacing::SPACE_MICRO))
+            .right(px(spacing::SPACE_2))
+            .bg(mono_rgb(palette::BG_ELEVATED))
+            .border_1()
+            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+            .flex()
+            .items_center()
+            .when(!pin_action_bar, |el| {
+                el.opacity(0.0).group_hover(row_group, |s| s.opacity(1.0))
+            })
+            .when(!in_thread_drawer, |actions| {
+                actions
+                    .child(
+                        mono_inline_action(
+                            format!("act-reply-{scope_prefix}-{}", msg.event_id),
+                            "Reply",
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.dispatch(CoreCommand::SetReplyTarget(Some(
+                                    ev_for_reply.clone(),
+                                )));
+                                this.composer_input.read(cx).focus(window);
+                            },
+                        )),
+                    )
+                    .child(
+                        mono_inline_action(
+                            format!("act-thread-{scope_prefix}-{}", msg.event_id),
+                            "Thread",
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.dispatch(CoreCommand::SelectThread(Some(
+                                    ev_for_thread.clone(),
+                                )));
+                                this.thread_composer_input.read(cx).focus(window);
+                            },
+                        )),
+                    )
+            })
+            .child(
+                mono_inline_action(
+                    format!("act-react-{scope_prefix}-{}", msg.event_id),
+                    "React",
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_reaction_picker(
+                        room_for_react.clone(),
+                        ev_for_react.clone(),
+                        window,
+                        cx,
+                    );
+                })),
+            )
+            .when(can_edit_own && !is_inline_editing, |actions| {
+                actions.child(
+                    mono_inline_action(format!("act-edit-{scope_prefix}-{}", msg.event_id), "Edit")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.begin_inline_edit(
+                                room_for_edit.clone(),
+                                ev_for_edit.clone(),
+                                edit_initial_body.clone(),
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+            })
+            .when(can_redact_own && !is_confirming_redact, |actions| {
+                actions.child(
+                    mono_inline_action(format!("act-del-{scope_prefix}-{}", msg.event_id), "Del")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.arm_redact_confirmation(
+                                room_for_redact_arm.clone(),
+                                ev_for_redact_arm.clone(),
+                                cx,
+                            );
+                        })),
+                )
+            })
+            .when(can_redact_own && is_confirming_redact, |actions| {
+                actions
+                    .child(
+                        mono_cta_button(
+                            SharedString::from(format!("act-cdel-{scope_prefix}-{}", msg.event_id)),
+                            "Confirm Delete",
+                            true,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.confirm_redact(
+                                room_for_redact_confirm.clone(),
+                                ev_for_redact_confirm.clone(),
+                                cx,
+                            );
+                        })),
+                    )
+                    .child(
+                        mono_inline_action(
+                            format!("act-xdel-{scope_prefix}-{}", msg.event_id),
+                            "Cancel",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_redact_confirmation(cx);
+                        })),
+                    )
+            });
+        Some(bar)
+    } else {
+        None
+    };
+
+    let row_el = row
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .w_full()
+                .child(gutter)
+                .child(content_col),
+        )
+        .children(action_bar)
+        .into_any_element();
+
+    if let Some(divider_label) = date_divider {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .w_full()
+                    .px(px(spacing::SPACE_2))
+                    .pt(px(spacing::SPACE_3))
+                    .pb(px(spacing::SPACE_2))
+                    .flex()
+                    .items_center()
+                    .gap(px(spacing::SPACE_3))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(borders::HAIRLINE_DIVIDER))
+                            .bg(mono_rgb(palette::BORDER_SUBTLE)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child(SharedString::from(divider_label.to_owned())),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(borders::HAIRLINE_DIVIDER))
+                            .bg(mono_rgb(palette::BORDER_SUBTLE)),
+                    ),
+            )
+            .child(row_el)
+            .into_any_element()
+    } else {
+        row_el
+    }
+}
+
+fn clamp_preview_box(
+    width: Option<u32>,
+    height: Option<u32>,
+    max_w: f32,
+    max_h: f32,
+    default_w: f32,
+    default_h: f32,
+) -> (f32, f32) {
+    match (width, height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => {
+            let wf = w as f32;
+            let hf = h as f32;
+            let scale = (max_w / wf).min(max_h / hf).min(1.0);
+            ((wf * scale).max(64.0), (hf * scale).max(48.0))
+        }
+        _ => (default_w, default_h),
+    }
+}
+
+/// Renders a non-blocking `mxc://` image box with deterministic dimensions and monochrome fallback.
+pub fn render_mxc_image_box(
+    shell: &mut RatrixShell,
+    element_id: SharedString,
+    mxc_uri: &str,
+    alt_label: &str,
+    width_px: f32,
+    height_px: f32,
+    bordered_frame: bool,
+) -> AnyElement {
+    shell.ensure_media_requested(mxc_uri);
+    match shell.media_assets.lookup(mxc_uri) {
+        MediaAssetView::Ready(render_img) => {
+            let rendered = img(ImageSource::Render(render_img.clone()))
+                .id(element_id)
+                .w(px(width_px))
+                .h(px(height_px))
+                .flex_shrink_0()
+                .object_fit(ObjectFit::Contain);
+            if bordered_frame {
+                div()
+                    .p(px(spacing::SPACE_MICRO))
+                    .bg(mono_rgb(palette::BG_ELEVATED))
+                    .border_1()
+                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                    .hover(|s| s.border_color(mono_rgb(palette::BORDER_STRONG)))
+                    .child(rendered)
+                    .into_any_element()
+            } else {
+                rendered.into_any_element()
+            }
+        }
+        MediaAssetView::Failed(_) => div()
+            .px(px(spacing::SPACE_MICRO))
+            .bg(mono_rgb(palette::BG_ELEVATED))
+            .border_1()
+            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+            .font_family(typography::FONT_TABULAR_MONO)
+            .text_size(px(typography::TEXT_2XS))
+            .text_color(mono_rgb(palette::TEXT_MUTED))
+            .child(SharedString::from(format!(":{alt_label}:")))
+            .into_any_element(),
+        MediaAssetView::Absent | MediaAssetView::Loading => div()
+            .w(px(width_px))
+            .h(px(height_px))
+            .flex_shrink_0()
+            .bg(mono_rgb(palette::BG_ELEVATED))
+            .border_1()
+            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+            .into_any_element(),
+    }
+}
+
+fn clamp_sticker_box(
+    width: Option<u32>,
+    height: Option<u32>,
+    max_edge: f32,
+    default_edge: f32,
+) -> (f32, f32) {
+    match (width, height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => {
+            let wf = w as f32;
+            let hf = h as f32;
+            let scale = (max_edge / wf.max(hf)).min(1.0);
+            ((wf * scale).max(32.0), (hf * scale).max(32.0))
+        }
+        _ => (default_edge, default_edge),
+    }
+}
+
+/// Renders the persistent bottom local user / mic / deafen control bar.
+pub fn render_bottom_user_bar(
+    shell: &RatrixShell,
+    id_prefix: &'static str,
+    vis: CallUiVisibility,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let state = shell.state();
+    let rtc = shell.rtc_state();
+    let mic_muted = rtc.mic_muted;
+    let deafened = rtc.deafened;
+    let call_active = rtc.connection.is_active();
+    let call_room_label = resolve_call_room_display_name(state, rtc.active_room_id.as_deref());
+    let conn_short = compact_mini_bar_connection_label(&rtc.connection);
+    let own_mxid = state.auth.user_id().map(str::to_owned);
+    let handle_str = own_mxid
+        .as_deref()
+        .and_then(|uid| {
+            state
+                .known_display_name_for_sender(&state.active_room_id, uid)
+                .or_else(|| Some(ratrix_core::mxid_localpart(uid).to_owned()))
+        })
+        .unwrap_or_else(|| "local".to_owned());
+    let own_initials = derive_monogram_initials(&handle_str);
+    let profile_mxid = own_mxid.clone();
+    let profile_name = handle_str.clone();
+
+    let mic_label = if mic_muted { "Muted" } else { "Mic" };
+    let deaf_label = if deafened { "Deaf" } else { "Deafen" };
+
+    div()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .when(vis.show_mini_call_bar && call_active, |col| {
+            col.child(
+                div()
+                    .px(px(spacing::SPACE_2))
+                    .py(px(spacing::SPACE_1))
+                    .bg(mono_rgb(palette::BG_BASE))
+                    .border_t_1()
+                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(spacing::SPACE_1))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(mono_rgb(palette::PURE_WHITE))
+                            .child(SharedString::from(format!(
+                                "● {conn_short} · {call_room_label}"
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::SPACE_1))
+                            .flex_shrink_0()
+                            .child(
+                                mono_toggle_button(
+                                    SharedString::from(format!("{id_prefix}-mini-stage-btn")),
+                                    "Stage",
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.focus_active_call_stage(window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                mono_framed_action_button(
+                                    SharedString::from(format!("{id_prefix}-mini-leave-btn")),
+                                    "Leave",
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, _| {
+                                        this.dispatch_rtc(RtcViewCommand::LeaveCall);
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+        })
+        .child(
+            div()
+                .h(px(spacing::USER_BAR_HEIGHT))
+                .px(px(spacing::SPACE_2))
+                .bg(mono_rgb(palette::BG_VOID))
+                .border_t_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_1))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-user-profile-btn")))
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .when_some(profile_mxid, |el, uid| {
+                            el.cursor_pointer()
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_user_profile(
+                                        uid.clone(),
+                                        Some(profile_name.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                        })
+                        .child(mono_avatar_tile(own_initials, 28.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .truncate()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                .child(SharedString::from(handle_str)),
+                        ),
+                )
+                .when(vis.show_sidebar_mic_deafen, |row| {
+                    row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::SPACE_1))
+                            .flex_shrink_0()
+                            .child(
+                                mono_toggle_button(
+                                    SharedString::from(format!("{id_prefix}-mic-btn")),
+                                    mic_label,
+                                    mic_muted,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, _| {
+                                        this.dispatch_rtc(RtcViewCommand::SetMicMuted(!mic_muted));
+                                    },
+                                )),
+                            )
+                            .child(
+                                mono_toggle_button(
+                                    SharedString::from(format!("{id_prefix}-deaf-btn")),
+                                    deaf_label,
+                                    deafened,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, _| {
+                                        this.dispatch_rtc(RtcViewCommand::SetDeafened(!deafened));
+                                    },
+                                )),
+                            ),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+/// Renders the sharp `0px` monochrome `:shortcode:` inline autocomplete popup above a composer.
+pub fn render_shortcode_autocomplete_popup(
+    shell: &mut RatrixShell,
+    target: PickerTarget,
+    cx: &mut Context<RatrixShell>,
+) -> Option<AnyElement> {
+    let (_trigger, candidates) = shell.active_autocomplete_candidates(target, cx)?;
+    let selected_idx = match target {
+        PickerTarget::Main => shell.main_autocomplete.selected_idx,
+        PickerTarget::Thread => shell.thread_autocomplete.selected_idx,
+    }
+    .min(candidates.len().saturating_sub(1));
+
+    let scope = match target {
+        PickerTarget::Main => "mn",
+        PickerTarget::Thread => "th",
+    };
+
+    let mut rows = Vec::with_capacity(candidates.len());
+    for (idx, cand) in candidates.into_iter().enumerate() {
+        let is_selected = idx == selected_idx;
+        let thumb = render_mxc_image_box(
+            shell,
+            SharedString::from(format!("ac-{scope}-{idx}")),
+            &cand.mxc_uri,
+            &cand.shortcode,
+            20.0,
+            20.0,
+            false,
+        );
+        let (bg, fg, meta_fg) = if is_selected {
+            (palette::PURE_WHITE, palette::INVERT_FG, palette::INVERT_FG)
+        } else {
+            (palette::BG_BASE, palette::TEXT_PRIMARY, palette::TEXT_MUTED)
+        };
+
+        rows.push(
+            div()
+                .id(SharedString::from(format!("ac-row-{scope}-{idx}")))
+                .cursor_pointer()
+                .px(px(spacing::SPACE_2))
+                .py(px(spacing::SPACE_1))
+                .bg(mono_rgb(bg))
+                .text_color(mono_rgb(fg))
+                .when(!is_selected, |el| {
+                    el.hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+                })
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.accept_autocomplete_candidate(target, idx, window, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .child(thumb)
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .child(SharedString::from(format!(":{}:", cand.shortcode))),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .text_color(mono_rgb(meta_fg))
+                        .child(SharedString::from(format!(
+                            "{} · {}",
+                            cand.origin_tag, cand.pack_name
+                        ))),
+                )
+                .into_any_element(),
+        );
+    }
+
+    Some(
+        div()
+            .id(SharedString::from(format!("ac-popup-{scope}")))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .bg(mono_rgb(palette::BG_ELEVATED))
+            .border_2()
+            .border_color(mono_rgb(palette::BORDER_BRIGHT))
+            .shadow(tactile_hard_shadow(palette::BORDER_STRONG))
+            .p(px(spacing::SPACE_1))
+            .flex()
+            .flex_col()
+            .gap(px(spacing::SPACE_MICRO))
+            .children(rows)
+            .child(
+                div()
+                    .pt(px(spacing::SPACE_1))
+                    .px(px(spacing::SPACE_1))
+                    .border_t_1()
+                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_2XS))
+                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                    .child("↑↓ Select · Tab/Enter Insert · Esc Dismiss"),
+            )
+            .into_any_element(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_room(name: &str, kind: RoomKind, is_direct: bool) -> RoomItem {
+        RoomItem {
+            id: "!room:example.org".to_owned(),
+            space_id: "space".to_owned(),
+            name: name.to_owned(),
+            topic: String::new(),
+            kind,
+            is_direct,
+            dm_peer_mxid: None,
+            is_encrypted: true,
+            is_invited: false,
+            unread_count: 0,
+            active_participants: 0,
+        }
+    }
+
+    #[test]
+    fn format_room_label_omits_hash_for_direct_messages() {
+        let dm = sample_room("Sam", RoomKind::Text, true);
+        assert_eq!(format_room_label(&dm), "Sam");
+    }
+
+    #[test]
+    fn format_room_label_keeps_hash_for_non_dm_text_channels() {
+        let chan = sample_room("general", RoomKind::Text, false);
+        assert_eq!(format_room_label(&chan), "# general");
+    }
+
+    #[test]
+    fn format_room_label_uses_voice_glyph_for_voice_rooms() {
+        let voice = sample_room("Lounge", RoomKind::Voice, false);
+        assert_eq!(format_room_label(&voice), "◈ Lounge");
+    }
+
+    #[test]
+    fn resolve_call_room_display_name_formats_voice_text_dm_and_hides_raw_ids() {
+        let mut state = AppState::default();
+        let mut voice = sample_room("lobby", RoomKind::Voice, false);
+        voice.id = "!voice_room_demo:example.org".to_owned();
+        let mut text = sample_room("general", RoomKind::Text, false);
+        text.id = "!text1:matrix.org".to_owned();
+        let mut dm = sample_room("alice", RoomKind::Text, true);
+        dm.id = "!dm1:matrix.org".to_owned();
+        let mut raw_named = sample_room("!rawonly:matrix.org", RoomKind::Voice, false);
+        raw_named.id = "!rawonly:matrix.org".to_owned();
+
+        state.rooms = vec![voice, text, dm, raw_named];
+        state.active_room_id = "!voice_room_demo:example.org".to_owned();
+
+        let voice_name =
+            resolve_call_room_display_name(&state, Some("!voice_room_demo:example.org"));
+        assert_eq!(voice_name, "lobby");
+        assert!(!voice_name.starts_with('#'));
+        assert!(!voice_name.contains("!voice_room_demo"));
+
+        assert_eq!(
+            resolve_call_room_display_name(&state, Some("!text1:matrix.org")),
+            "#general"
+        );
+        assert_eq!(
+            resolve_call_room_display_name(&state, Some("!dm1:matrix.org")),
+            "alice"
+        );
+        assert_eq!(
+            resolve_call_room_display_name(&state, Some("!rawonly:matrix.org")),
+            "voice"
+        );
+        assert_eq!(
+            resolve_call_room_display_name(&state, Some("!unknown:matrix.org")),
+            "voice"
+        );
+        assert_eq!(resolve_call_room_display_name(&state, None), "lobby");
+    }
+
+    #[test]
+    fn call_ui_visibility_never_duplicates_controls_across_layouts() {
+        let call_room = Some("!voice:matrix.org");
+        let other_room = "!general:matrix.org";
+
+        for layout in LayoutMode::ALL {
+            for is_voice_room in [false, true] {
+                for (call_active, call_stage_expanded, active_room_id) in [
+                    (false, false, "!voice:matrix.org"),
+                    (false, true, "!voice:matrix.org"),
+                    (true, true, "!voice:matrix.org"),
+                    (true, false, "!voice:matrix.org"),
+                    (true, true, other_room),
+                    (true, false, other_room),
+                ] {
+                    let vis = CallUiVisibility::compute(
+                        layout,
+                        call_active,
+                        call_stage_expanded,
+                        active_room_id,
+                        if call_active { call_room } else { None },
+                        is_voice_room,
+                    );
+
+                    assert!(
+                        vis.mic_control_count() <= 1,
+                        "duplicate mic buttons for {layout:?} active={call_active} exp={call_stage_expanded}"
+                    );
+                    assert!(
+                        vis.deafen_control_count() <= 1,
+                        "duplicate deafen buttons for {layout:?} active={call_active} exp={call_stage_expanded}"
+                    );
+                    assert!(
+                        vis.leave_control_count(call_active) <= 1,
+                        "duplicate leave/disconnect buttons for {layout:?} active={call_active} exp={call_stage_expanded}"
+                    );
+                    if vis.call_stage_visible {
+                        assert!(
+                            !vis.show_mini_call_bar,
+                            "mini call bar must stay hidden while Call Stage is visible ({layout:?})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Specific Layout A behaviors: expanded in call room hides mini bar; navigated away or collapsed shows mini bar.
+        let a_expanded = CallUiVisibility::compute(
+            LayoutMode::LayoutA,
+            true,
+            true,
+            "!voice:matrix.org",
+            call_room,
+            true,
+        );
+        assert!(a_expanded.call_stage_visible);
+        assert!(!a_expanded.show_mini_call_bar);
+        assert!(!a_expanded.show_sidebar_mic_deafen);
+
+        let a_collapsed = CallUiVisibility::compute(
+            LayoutMode::LayoutA,
+            true,
+            false,
+            "!voice:matrix.org",
+            call_room,
+            true,
+        );
+        assert!(!a_collapsed.call_stage_visible);
+        assert!(a_collapsed.show_mini_call_bar);
+        assert!(a_collapsed.show_sidebar_mic_deafen);
+        assert!(a_collapsed.show_top_voice_banner);
+        assert!(!a_collapsed.show_top_banner_disconnect);
+
+        let a_other_room = CallUiVisibility::compute(
+            LayoutMode::LayoutA,
+            true,
+            true,
+            other_room,
+            call_room,
+            false,
+        );
+        assert!(!a_other_room.call_stage_visible);
+        assert!(a_other_room.show_mini_call_bar);
+        assert!(a_other_room.show_sidebar_mic_deafen);
+    }
+}

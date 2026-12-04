@@ -1,0 +1,335 @@
+//! Bounded channel protocol enums (`RtcCommand`, `RtcEvent`, `RtcEffect`, `RtcInternalEvent`)
+//! connecting `ratrix-ui` (GPUI foreground) and `ratrix-rtc` (background Tokio runtime).
+
+use std::sync::Arc;
+
+use ratrix_media::{AudioLevel, FrameReceiver, RawVideoFrame};
+
+use crate::{
+    encoder::{ResolvedScreensharePlan, ScreenshareConfig},
+    signalling::{CallMemberRecord, LivekitFocusSpec},
+    soundboard::SoundboardPlayPayload,
+    state::RtcState,
+    telemetry::{CallE2eeStatus, CallTelemetry},
+    voice::{VoiceInputMode, VoiceProfile},
+};
+
+/// Bounded channel capacity for foreground -> RTC actor commands.
+pub const RTC_COMMAND_CHANNEL_CAPACITY: usize = 128;
+
+/// Bounded channel capacity for RTC actor -> foreground UI events.
+pub const RTC_EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// Bounded channel capacity for internal RTC worker events (signalling / transport / timers).
+pub const RTC_INTERNAL_EVENT_CAPACITY: usize = 512;
+
+/// Non-blocking foreground UI handle for dispatching [`RtcCommand`]s and receiving [`RtcEvent`]s.
+#[derive(Clone)]
+pub struct RtcUiBridge {
+    pub cmd_tx: flume::Sender<RtcCommand>,
+    pub evt_rx: flume::Receiver<RtcEvent>,
+}
+
+impl RtcUiBridge {
+    /// Non-blocking command dispatch suitable for GPUI click and hotkey callbacks.
+    pub fn send(&self, cmd: RtcCommand) {
+        if let Err(err) = self.cmd_tx.try_send(cmd) {
+            tracing::warn!(
+                ?err,
+                "Dropped RtcCommand because bounded RTC command channel is full or closed"
+            );
+        }
+    }
+}
+
+/// Background Tokio actor endpoints for `ratrix-rtc`.
+pub struct RtcWorkerEndpoints {
+    pub cmd_rx: flume::Receiver<RtcCommand>,
+    pub evt_tx: flume::Sender<RtcEvent>,
+}
+
+/// Creates a bounded [`RtcUiBridge`] / [`RtcWorkerEndpoints`] pair.
+pub fn create_rtc_bridge() -> (RtcUiBridge, RtcWorkerEndpoints) {
+    let (cmd_tx, cmd_rx) = flume::bounded(RTC_COMMAND_CHANNEL_CAPACITY);
+    let (evt_tx, evt_rx) = flume::bounded(RTC_EVENT_CHANNEL_CAPACITY);
+    (
+        RtcUiBridge { cmd_tx, evt_rx },
+        RtcWorkerEndpoints { cmd_rx, evt_tx },
+    )
+}
+
+/// Commands dispatched non-blockingly from `ratrix-ui` (or tests) into `RtcActor`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RtcCommand {
+    JoinCall {
+        room_id: String,
+    },
+    LeaveCall,
+    SetMicMuted(bool),
+    SetDeafened(bool),
+    SetVoiceProfile(VoiceProfile),
+    SetVoiceInputMode(VoiceInputMode),
+    /// Direct software/UI PTT press/release override (in addition to `GlobalPttBackend`).
+    SetPttPressed(bool),
+    StartScreenshare(ScreenshareConfig),
+    UpdateScreenshare(ScreenshareConfig),
+    StopScreenshare,
+    /// Toggles zero-copy/zero-overhead cloning of local screenshare frames for UI preview.
+    SetLocalScreensharePreviewEnabled(bool),
+    SetParticipantVoiceVolume {
+        participant_id: String,
+        volume: f32,
+    },
+    SetParticipantVoiceMuted {
+        participant_id: String,
+        muted: bool,
+    },
+    SetParticipantStreamVolume {
+        participant_id: String,
+        volume: f32,
+    },
+    SetParticipantStreamMuted {
+        participant_id: String,
+        muted: bool,
+    },
+    PlaySoundboardClip {
+        url: String,
+        shortcode: String,
+    },
+    SetSoundboardMasterVolume(f32),
+    SetParticipantSoundboardMuted {
+        user_id: String,
+        muted: bool,
+    },
+    DismissError,
+    Shutdown,
+}
+
+/// Events pushed from `RtcActor` (Tokio) to `ratrix-ui` (GPUI foreground).
+pub enum RtcEvent {
+    StateChanged(Arc<RtcState>),
+    TelemetryTick(CallTelemetry),
+    MicLevelUpdated {
+        level: AudioLevel,
+        gate_open: bool,
+    },
+    /// Hands off a bounded drop-oldest `RawVideoFrame` receiver directly to a `VideoViewport`.
+    RemoteVideoTrackAttached {
+        participant_id: String,
+        track_id: String,
+        frames: FrameReceiver<RawVideoFrame>,
+    },
+    RemoteVideoTrackDetached {
+        participant_id: String,
+        track_id: String,
+    },
+    /// Attaches the local screenshare preview receiver (zero extra encodes; cloning gated in `RtcActor`).
+    LocalScreensharePreviewAttached {
+        frames: FrameReceiver<RawVideoFrame>,
+    },
+    LocalScreensharePreviewDetached,
+    SoundboardPlayReceived {
+        sender_participant_id: String,
+        sender_user_id: String,
+        url: String,
+        shortcode: String,
+        is_local: bool,
+    },
+    SoundboardPacketRejected {
+        sender_participant_id: Option<String>,
+        reason: String,
+    },
+    ErrorOccurred {
+        scope: String,
+        message: String,
+    },
+}
+
+impl std::fmt::Debug for RtcEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StateChanged(_) => f.debug_tuple("StateChanged").field(&"<RtcState>").finish(),
+            Self::TelemetryTick(t) => f.debug_tuple("TelemetryTick").field(t).finish(),
+            Self::MicLevelUpdated { level, gate_open } => f
+                .debug_struct("MicLevelUpdated")
+                .field("level", level)
+                .field("gate_open", gate_open)
+                .finish(),
+            Self::RemoteVideoTrackAttached {
+                participant_id,
+                track_id,
+                ..
+            } => f
+                .debug_struct("RemoteVideoTrackAttached")
+                .field("participant_id", participant_id)
+                .field("track_id", track_id)
+                .finish(),
+            Self::RemoteVideoTrackDetached {
+                participant_id,
+                track_id,
+            } => f
+                .debug_struct("RemoteVideoTrackDetached")
+                .field("participant_id", participant_id)
+                .field("track_id", track_id)
+                .finish(),
+            Self::LocalScreensharePreviewAttached { .. } => {
+                f.debug_struct("LocalScreensharePreviewAttached").finish()
+            }
+            Self::LocalScreensharePreviewDetached => f.write_str("LocalScreensharePreviewDetached"),
+            Self::SoundboardPlayReceived {
+                sender_participant_id,
+                sender_user_id,
+                url,
+                shortcode,
+                is_local,
+            } => f
+                .debug_struct("SoundboardPlayReceived")
+                .field("sender_participant_id", sender_participant_id)
+                .field("sender_user_id", sender_user_id)
+                .field("url", url)
+                .field("shortcode", shortcode)
+                .field("is_local", is_local)
+                .finish(),
+            Self::SoundboardPacketRejected {
+                sender_participant_id,
+                reason,
+            } => f
+                .debug_struct("SoundboardPacketRejected")
+                .field("sender_participant_id", sender_participant_id)
+                .field("reason", reason)
+                .finish(),
+            Self::ErrorOccurred { scope, message } => f
+                .debug_struct("ErrorOccurred")
+                .field("scope", scope)
+                .field("message", message)
+                .finish(),
+        }
+    }
+}
+
+/// Declarative side-effect intents produced by pure `RtcState` reductions for `RtcActor` to run.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RtcEffect {
+    JoinRoomCall {
+        room_id: String,
+        voice_profile: VoiceProfile,
+        voice_input_mode: VoiceInputMode,
+    },
+    LeaveRoomCall,
+    UpdateMicrophoneProcessing {
+        profile: VoiceProfile,
+    },
+    UpdateVoiceInputMode {
+        mode: VoiceInputMode,
+    },
+    SetPttGate {
+        pressed: bool,
+    },
+    ApplyLocalMuteDeafen {
+        mic_muted: bool,
+        deafened: bool,
+    },
+    StartOrUpdateScreenshare {
+        plan: ResolvedScreensharePlan,
+        restart: bool,
+    },
+    StopScreenshare,
+    SetLocalScreensharePreviewEnabled(bool),
+    SyncPlaybackMixerState,
+    PublishSoundboardPlay {
+        payload: SoundboardPlayPayload,
+    },
+    ShutdownActor,
+}
+
+/// Normalized internal facts fed into `RtcState::reduce_internal_event` by async workers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RtcInternalEvent {
+    FocusDiscovered {
+        room_id: String,
+        focus: LivekitFocusSpec,
+    },
+    TransportConnected {
+        room_id: String,
+        local_participant_id: String,
+        e2ee_status: CallE2eeStatus,
+    },
+    TransportReconnecting,
+    TransportReconnected,
+    TransportDisconnected {
+        reason: Option<String>,
+    },
+    MatrixMembersUpdated(Vec<CallMemberRecord>),
+    RemoteParticipantConnected {
+        participant_id: String,
+        user_id: String,
+        device_id: String,
+        display_name: Option<String>,
+    },
+    RemoteParticipantDisconnected {
+        participant_id: String,
+    },
+    RemoteScreenshareVideoState {
+        participant_id: String,
+        active: bool,
+    },
+    RemoteScreenshareAudioState {
+        participant_id: String,
+        active: bool,
+    },
+    RemoteParticipantSpeaking {
+        participant_id: String,
+        speaking: bool,
+    },
+    RemoteParticipantMicMuted {
+        participant_id: String,
+        muted: bool,
+    },
+    E2eeStatusUpdated {
+        status: CallE2eeStatus,
+        verified_peers: Vec<(String, String)>,
+    },
+    TelemetryUpdated(CallTelemetry),
+    PttStateChanged(bool),
+    ScreenshareFailed {
+        message: String,
+    },
+    Error {
+        scope: String,
+        message: String,
+        fatal: bool,
+    },
+}
+
+/// Deterministic output of a pure `RtcState` reduction step.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct RtcReduceOutcome {
+    pub state_changed: bool,
+    pub effects: Vec<RtcEffect>,
+    pub edge_events: Vec<(String, String)>,
+}
+
+impl RtcReduceOutcome {
+    #[inline]
+    pub fn noop() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn changed() -> Self {
+        Self {
+            state_changed: true,
+            effects: Vec::new(),
+            edge_events: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn with_effect(state_changed: bool, effect: RtcEffect) -> Self {
+        Self {
+            state_changed,
+            effects: vec![effect],
+            edge_events: Vec::new(),
+        }
+    }
+}

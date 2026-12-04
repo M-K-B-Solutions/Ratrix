@@ -1,0 +1,21 @@
+[package]
+name = "ratrix-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Raw GPUI pure-monochrome desktop UI views and switchable layouts for Ratrix"
+
+[lints]
+workspace = true
+
+[dependencies]
+flume.workspace = true
+gpui.workspace = true
+image.workspace = true
+mime_guess.workspace = true
+ratrix-core.workspace = true
+ratrix-theme.workspace = true
+tracing.workspace = true
+unicode-segmentation.workspace = true
+yuv.workspace = true

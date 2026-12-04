@@ -1,0 +1,75 @@
+//! Core application state, deterministic reducers, `MatrixBackend` trait,
+//! `matrix-sdk` implementation, and bounded Tokio actor bridge.
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+compile_error!("Ratrix targets Linux and Windows desktop platforms only.");
+
+pub mod actor;
+pub mod backend;
+pub mod cache;
+pub mod domain;
+pub mod image_pack;
+pub mod markdown;
+pub mod oauth_callback;
+pub mod protocol;
+pub mod session_envelope;
+pub mod soundboard_pack;
+pub mod state;
+
+pub use actor::{
+    create_bridge, run_core_actor, run_core_actor_with_cache, CoreWorkerEndpoints, UiBridge,
+    BACKEND_EVENT_CAPACITY, BOUNDED_CHANNEL_CAPACITY,
+};
+#[cfg(feature = "sdk")]
+pub use backend::MatrixSdkBackend;
+pub use backend::{
+    BackendError, CreateRoomRequest, DownloadedAttachment, EditMessageRequest, LoginConfig,
+    MatrixBackend, NoopMatrixBackend, OAuthLoginConfig, PaginatedBatch, RestoreConfig,
+    SendAttachmentRequest, SendMessageRequest, SendStickerRequest,
+};
+pub use cache::{
+    CacheError, CacheSettings, CacheStats, CachedPrivateAttachment, CachedPublicBlob,
+    MediaKeyLookup, MediaKeyProvider, PrivateCacheMode, PrivateMediaCache, PublicDiskLruCache,
+    SplitMediaCache, UnavailableMediaKeyProvider, DEFAULT_PRIVATE_DISK_MAX_BYTES,
+    DEFAULT_PRIVATE_RAM_MAX_BYTES, DEFAULT_PUBLIC_CACHE_MAX_MB, PUBLIC_CACHE_PRESETS_MB,
+};
+pub use domain::{
+    format_display_label, mxid_localpart, zeroize_string, AttachmentMeta, AuthState, DeliveryState,
+    E2eeBannerState, HomeserverAuthDiscovery, LayoutMode, PendingEdit, ReactionGroup,
+    RecoveryState, ReplyPreview, RoomItem, RoomKind, RoomTimelineState, SasEmoji, SecretString,
+    SessionMeta, SpaceItem, StickerMeta, SyncLifecycle, SystemSettings, ThreadSummary,
+    TimelineEventItem, TimelinePayload, VerificationSession, VerificationStage,
+    SYNTHETIC_DM_SPACE_ID,
+};
+pub use image_pack::{
+    build_formatted_emote_html, extract_html_inline_emotes, parse_account_pack_rooms_json,
+    parse_image_pack_json, resolve_packs_for_room, serialize_image_pack_json, validate_mxc_uri,
+    validate_shortcode, ImagePack, ImagePackEntry, ImagePackUsage, PackScope, ResolvedPackEntry,
+    ResolvedPackView, ResolvedRoomPacks, MAX_SHORTCODE_LEN,
+};
+pub use markdown::{
+    is_safe_https_url, parse_message_markdown, render_safe_matrix_html,
+    strip_matrix_reply_fallback, InlineSpan, MarkdownBlock, ParsedMessageBody,
+};
+pub use oauth_callback::{
+    build_monochrome_callback_html_response, build_plain_http_status_response,
+    build_registered_loopback_uri, build_runtime_loopback_uri, is_browser_blocked_port,
+    oauth_state_matches, parse_http_callback_request, resolve_oauth_client_uri, CallbackOutcome,
+    CallbackParseResult, DEFAULT_OAUTH_CLIENT_URI, MAX_CALLBACK_REQUEST_BYTES, OAUTH_CALLBACK_PATH,
+    OAUTH_CLIENT_NAME,
+};
+pub use protocol::{BackendEffect, BackendEvent, CoreCommand, CoreEvent, ReduceOutcome, UiCommand};
+pub use session_envelope::{
+    decode_encrypted_session_bytes, encode_encrypted_session_bytes, read_encrypted_session_file,
+    write_encrypted_session_atomic, PersistedAuthSession, PersistedSessionMeta,
+    PersistedSessionTokens, SessionEnvelopeV2, SessionPersistenceGuard, SESSION_ENVELOPE_FILENAME,
+    SESSION_ENVELOPE_VERSION,
+};
+pub use soundboard_pack::{
+    parse_account_soundboard_rooms_json, parse_soundboard_pack_json, resolve_soundboard_for_room,
+    serialize_soundboard_pack_json, sniff_audio_mime, validate_soundboard_audio_mime,
+    ResolvedRoomSoundboard, ResolvedSoundboardClip, ResolvedSoundboardPackView,
+    SoundboardClipEntry, SoundboardPack, ACCOUNT_SOUNDBOARD_ROOMS_EVENT_TYPE,
+    MAX_SOUNDBOARD_UPLOAD_BYTES, ROOM_SOUNDBOARD_EVENT_TYPE,
+};
+pub use state::AppState;

@@ -1,0 +1,36 @@
+[package]
+name = "ratrix-rtc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "MatrixRTC (MSC4143/MSC4195) coordination, LiveKit E2EE, voice profiles, and cpal audio I/O for Ratrix"
+
+[lints]
+workspace = true
+
+[features]
+default = ["livekit-transport", "matrix-signalling", "audio-io"]
+livekit-transport = ["dep:livekit", "dep:futures-util", "dep:rustls"]
+matrix-signalling = ["dep:matrix-sdk", "dep:reqwest", "dep:futures-util", "dep:rustls", "ratrix-core/sdk"]
+audio-io = ["dep:cpal", "dep:rtrb"]
+
+[dependencies]
+base64.workspace = true
+cpal = { workspace = true, optional = true }
+flume.workspace = true
+futures-util = { workspace = true, optional = true }
+getrandom.workspace = true
+livekit = { workspace = true, optional = true }
+matrix-sdk = { workspace = true, optional = true }
+ratrix-core.workspace = true
+ratrix-media.workspace = true
+reqwest = { workspace = true, optional = true }
+rtrb = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true

@@ -1,0 +1,78 @@
+//! OS screen/audio capture, hardware GPU/encoder probing, and bounded media channels.
+//!
+//! Strictly targets **Linux (Wayland + PipeWire)** and **Windows (WGC + WASAPI + Raw Input)**
+//! with zero macOS code and zero `#[cfg(unix)]` branches.
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+compile_error!("Ratrix targets Linux and Windows desktop platforms only.");
+
+pub mod audio;
+pub mod channel;
+pub mod error;
+pub mod frame;
+pub mod hardware;
+pub mod soundboard_decode;
+pub mod soundboard_mixer;
+pub mod traits;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+#[cfg(target_os = "windows")]
+pub mod windows;
+
+pub use audio::{
+    compute_audio_level, convert_interleaved_channels, downmix_to_stereo, mono_to_stereo,
+    pcm_i16_to_f32, pcm_le_f32_bytes_to_vec, pcm_s32_to_f32, resample_interleaved_linear,
+    stereo_to_mono, AudioChannels, AudioLevel, LinearResampler, RawAudioFrame,
+    CANONICAL_AUDIO_SAMPLE_RATE_HZ, SILENCE_DBFS,
+};
+pub use channel::{
+    frame_channel, try_frame_channel, ChannelClosed, FrameChannelMetrics, FrameReceiver,
+    FrameSender, SendOutcome, TryRecvError, DEFAULT_AUDIO_QUEUE_CAPACITY,
+    DEFAULT_VIDEO_QUEUE_CAPACITY,
+};
+pub use error::{MediaError, MediaValidationError};
+pub use frame::{PixelFormat, RawVideoFrame, ValidatedFrameLayout, MAX_VIDEO_DIMENSION};
+pub use hardware::{
+    encoder_tradeoff_description, format_gpu_display_name, format_nvenc_display_name,
+    normalize_audio_devices, software_fallback_encoder, ui_gpu_tradeoff_description,
+    AudioDeviceDirection, AudioDeviceInfo, EncoderBackend, EncoderCapability, GpuClass, GpuInfo,
+    GpuVendor, HardwareCapabilities, VideoCodec,
+};
+pub use soundboard_decode::{
+    decode_soundboard_audio, parse_opus_head, DecodedSoundClip, ParsedOpusHead,
+    SoundboardDecodeError, MAX_FLAC_BLOCKS, MAX_MP3_FRAMES, MAX_OGG_PACKETS,
+    MAX_SOUNDBOARD_COMPRESSED_BYTES, MAX_SOUNDBOARD_DURATION_SECS,
+    MAX_SOUNDBOARD_OUTPUT_FRAMES_48K,
+};
+pub use soundboard_mixer::{
+    FixedStereoOutputResampler, SoundboardMixerEngine, SoundboardPeakLimiter,
+    DEFAULT_SOUNDBOARD_MASTER_VOLUME, MAX_SOUNDBOARD_POLYPHONY, SOUNDBOARD_LIMITER_CEILING_DBFS,
+    SOUNDBOARD_LIMITER_CEILING_LINEAR, SOUNDBOARD_LIMITER_RELEASE_MS,
+};
+pub use traits::{
+    AppAudioCaptureRequest, AppAudioCaptureSource, AppAudioTarget, AppAudioTargetDescriptor,
+    AudioCaptureSession, CaptureTargetDescriptor, CaptureTargetKind, CursorMode, GlobalPttBackend,
+    GlobalPttSession, HardwareProbe, PttEvent, PttShortcutSpec, ScreenCaptureMetadata,
+    ScreenCaptureRequest, ScreenCaptureSession, ScreenCaptureSource, ScreenCaptureTarget,
+    StaticHardwareProbe,
+};
+
+#[cfg(target_os = "linux")]
+pub use linux::{
+    reclaim_os_heap_memory, LinuxAppAudioCapture as PlatformAppAudioCapture,
+    LinuxGlobalPtt as PlatformGlobalPtt, LinuxHardwareProbe as PlatformHardwareProbe,
+    LinuxScreenCapture as PlatformScreenCapture,
+};
+
+#[cfg(target_os = "windows")]
+pub use windows::{
+    WindowsAppAudioCapture as PlatformAppAudioCapture, WindowsGlobalPtt as PlatformGlobalPtt,
+    WindowsHardwareProbe as PlatformHardwareProbe, WindowsScreenCapture as PlatformScreenCapture,
+};
+
+/// Zero-cost no-op on Windows (heap reclamation via `malloc_trim(0)` is Linux glibc-only).
+#[cfg(target_os = "windows")]
+#[inline]
+pub fn reclaim_os_heap_memory() {}

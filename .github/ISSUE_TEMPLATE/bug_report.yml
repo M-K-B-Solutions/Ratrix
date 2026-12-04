@@ -1,0 +1,100 @@
+name: Bug Report
+description: Report a crash, UI glitch, Matrix sync issue, or MatrixRTC call/screenshare bug (Linux v0.1.0-beta)
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with Ratrix `v0.1.0-beta`!
+        **Note:** `v0.1.0-beta` is verified on **Linux (Wayland/X11 + PipeWire)** only. Windows support is untested and planned post-beta.
+        **Security reminder:** Never paste access tokens, recovery keys, `ratrix_session.enc` contents, or private room IDs.
+
+  - type: input
+    id: ratrix_version
+    attributes:
+      label: Ratrix Version / Commit
+      description: Release tag or `git rev-parse --short HEAD`
+      placeholder: v0.1.0-beta
+    validations:
+      required: true
+
+  - type: input
+    id: os_distro
+    attributes:
+      label: OS / Linux Distribution & Kernel
+      description: e.g., CachyOS / Arch Linux, Ubuntu 24.04 LTS, Fedora 41
+      placeholder: Arch Linux (kernel 6.x)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: desktop_session
+    attributes:
+      label: Desktop Session & Compositor
+      options:
+        - Wayland (Hyprland / Sway / wlroots)
+        - Wayland (KDE Plasma)
+        - Wayland (GNOME)
+        - X11
+        - Other (specify in additional context)
+    validations:
+      required: true
+
+  - type: input
+    id: gpu_driver
+    attributes:
+      label: GPU & Driver
+      description: e.g., AMD Radeon RX 7800 XT (Mesa RADV), NVIDIA RTX 4070 (565.xx), Intel Iris Xe
+      placeholder: AMD / NVIDIA / Intel + driver version
+    validations:
+      required: true
+
+  - type: input
+    id: homeserver
+    attributes:
+      label: Homeserver & MatrixRTC Stack (Sanitized)
+      description: Software & version (e.g., Synapse + lk-jwt-service + LiveKit, Continuwuity, Conduit). Do not include private internal domains if sensitive.
+      placeholder: Synapse 1.x + lk-jwt-service + LiveKit
+    validations:
+      required: false
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Clear step-by-step instructions to trigger the bug.
+      placeholder: |
+        1. Launch Ratrix (`ratrix`)
+        2. Join room / start voice call
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      placeholder: |
+        Expected: ...
+        Actual: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Logs / Profiler Output
+      description: Paste relevant terminal output or `scripts/perf_profile.py` summary. Double-check that all Bearer tokens, passwords, keys, and personal Matrix handles are redacted.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission Checks
+      options:
+        - label: I have redacted all access tokens, recovery keys, passwords, and private Matrix IDs from my logs.
+          required: true

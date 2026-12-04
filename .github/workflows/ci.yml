@@ -1,0 +1,252 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  audit:
+    name: Invariant Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Assert zero macOS or cfg(unix) branches in crates/ and tests/
+        run: |
+          python3 - <<'EOF'
+          import pathlib
+          import re
+          import sys
+
+          def strip_rust_comments(src: str) -> str:
+              out = []
+              i = 0
+              n = len(src)
+              while i < n:
+                  if src[i] == "/" and i + 1 < n and src[i + 1] == "/":
+                      while i < n and src[i] != "\n":
+                          i += 1
+                  elif src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                      i += 2
+                      depth = 1
+                      while i < n and depth > 0:
+                          if src[i:i + 2] == "/*":
+                              depth += 1
+                              i += 2
+                          elif src[i:i + 2] == "*/":
+                              depth -= 1
+                              i += 2
+                          else:
+                              if src[i] == "\n":
+                                  out.append("\n")
+                              i += 1
+                  else:
+                      out.append(src[i])
+                      i += 1
+              return "".join(out)
+
+          def strip_toml_comments(src: str) -> str:
+              return "\n".join(line.split("#", 1)[0] for line in src.splitlines())
+
+          pattern = re.compile(r'target_os\s*=\s*"macos"|\bcfg\s*\([^)]*\bunix\b|cfg!\s*\([^)]*\bunix\b')
+          violations = []
+
+          for root in ("crates", "tests"):
+              for path in sorted(pathlib.Path(root).rglob("*")):
+                  if not path.is_file():
+                      continue
+                  if path.suffix == ".rs":
+                      text = strip_rust_comments(path.read_text(encoding="utf-8"))
+                  elif path.suffix == ".toml":
+                      text = strip_toml_comments(path.read_text(encoding="utf-8"))
+                  else:
+                      continue
+                  for lineno, line in enumerate(text.splitlines(), 1):
+                      if pattern.search(line):
+                          violations.append(f"{path}:{lineno}: {line.strip()}")
+
+          if violations:
+              print("Forbidden platform cfg found:", file=sys.stderr)
+              for v in violations:
+                  print(f"  {v}", file=sys.stderr)
+              sys.exit(1)
+          print("Platform invariant check passed.")
+          EOF
+
+      - name: Assert ratrix-ui has zero forbidden backend/runtime dependencies
+        run: |
+          python3 - <<'EOF'
+          import pathlib
+          import sys
+          import tomllib
+
+          forbidden = {"tokio", "matrix-sdk", "ratrix-rtc", "ratrix-media"}
+          data = tomllib.loads(pathlib.Path("crates/ratrix-ui/Cargo.toml").read_text(encoding="utf-8"))
+
+          found = []
+          for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+              for dep in data.get(section, {}):
+                  if dep in forbidden:
+                      found.append(f"{section}.{dep}")
+
+          for target_cfg, target_data in data.get("target", {}).items():
+              for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                  for dep in target_data.get(section, {}):
+                      if dep in forbidden:
+                          found.append(f"target.{target_cfg}.{section}.{dep}")
+
+          if found:
+              print("Forbidden dependencies in crates/ratrix-ui/Cargo.toml:", found, file=sys.stderr)
+              sys.exit(1)
+          print("ratrix-ui boundary check passed.")
+          EOF
+
+      - name: Assert zero GPL/AGPL/LGPL-only crates in dependency graph
+        run: |
+          python3 - <<'EOF'
+          import json
+          import re
+          import subprocess
+          import sys
+
+          COPYLEFT_RE = re.compile(r"\b(?:A?GPL|LGPL)\b", re.IGNORECASE)
+          TOKEN_RE = re.compile(r"\(|\)|\bAND\b|\bOR\b|/|[^\s()/]+")
+
+          def is_copyleft_only(expr: str) -> bool:
+              tokens = TOKEN_RE.findall(expr)
+              pos = 0
+
+              def parse_or() -> bool:
+                  nonlocal pos
+                  val = parse_and()
+                  while pos < len(tokens) and tokens[pos] in ("OR", "/"):
+                      pos += 1
+                      rhs = parse_and()
+                      val = val or rhs
+                  return val
+
+              def parse_and() -> bool:
+                  nonlocal pos
+                  val = parse_atom()
+                  while pos < len(tokens) and tokens[pos] == "AND":
+                      pos += 1
+                      rhs = parse_atom()
+                      val = val and rhs
+                  return val
+
+              def parse_atom() -> bool:
+                  nonlocal pos
+                  if pos >= len(tokens):
+                      return False
+                  tok = tokens[pos]
+                  if tok == "(":
+                      pos += 1
+                      val = parse_or()
+                      if pos < len(tokens) and tokens[pos] == ")":
+                          pos += 1
+                      return val
+                  pos += 1
+                  while pos < len(tokens) and tokens[pos] == "WITH":
+                      pos += 2
+                  return not bool(COPYLEFT_RE.search(tok))
+
+              # parse_or returns True if there exists a copyleft-free license option.
+              return not parse_or()
+
+          meta = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--format-version", "1", "--locked"],
+                  text=True,
+              )
+          )
+          bad = []
+          for pkg in meta["packages"]:
+              lic = pkg.get("license")
+              if not lic:
+                  reason = (
+                      f"<missing SPDX; license_file={pkg['license_file']}>"
+                      if pkg.get("license_file")
+                      else "<missing>"
+                  )
+                  bad.append((pkg["name"], pkg["version"], reason))
+              elif is_copyleft_only(lic):
+                  bad.append((pkg["name"], pkg["version"], lic))
+
+          if bad:
+              print("GPL/AGPL/LGPL-only or unlicensed crates detected:", file=sys.stderr)
+              for name, ver, lic in bad:
+                  print(f"  {name} {ver}: {lic}", file=sys.stderr)
+              sys.exit(1)
+          print(f"License audit passed across {len(meta['packages'])} packages.")
+          EOF
+
+      - name: Verify Python syntax of scripts/perf_profile.py
+        run: python3 -m py_compile scripts/perf_profile.py
+
+      - name: Run perf_profile.py self-test
+        run: python3 scripts/perf_profile.py --self-test
+
+  linux:
+    name: Linux (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpipewire-0.3-dev \
+            libdbus-1-dev \
+            libasound2-dev \
+            libsqlite3-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libfontconfig1-dev \
+            pkg-config \
+            libclang-dev \
+            binutils
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check ratrix-core without default features
+        run: cargo check -p ratrix-core --no-default-features
+
+      - name: Check ratrix-rtc without default features
+        run: cargo check -p ratrix-rtc --no-default-features
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Run PipeWire/WebRTC link regression test
+        run: cargo test --test pipewire_webrtc_link_regression
+
+      - name: Build ratrix binary
+        run: cargo build -p ratrix
+
+      - name: Verify dynamic PipeWire pw_init symbol
+        run: nm -D target/debug/ratrix | grep -E '\bU pw_init\b'
+
+  # Windows CI job omitted for the Linux-scoped v0.1.0-beta release;
+  # Windows support is currently untested and planned post-v0.1.0-beta.

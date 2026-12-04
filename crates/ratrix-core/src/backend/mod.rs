@@ -1,0 +1,543 @@
+//! Trait abstraction wrapping `matrix-sdk` + `vodozemac` behind clean domain contracts.
+
+#[cfg(feature = "sdk")]
+pub mod sdk;
+
+use std::{future::Future, path::PathBuf, sync::Arc};
+
+use thiserror::Error;
+
+use crate::{
+    domain::{HomeserverAuthDiscovery, RoomKind, SecretString, SessionMeta, TimelineEventItem},
+    image_pack::ImagePack,
+    protocol::BackendEvent,
+    soundboard_pack::SoundboardPack,
+};
+
+#[cfg(feature = "sdk")]
+pub use sdk::MatrixSdkBackend;
+
+/// Errors surfaced by [`MatrixBackend`] operations.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum BackendError {
+    #[error("not authenticated")]
+    NotAuthenticated,
+    #[error("authentication failed: {0}")]
+    Auth(String),
+    #[error("local encrypted store error: {0}")]
+    Store(String),
+    #[error("room `{0}` not found in local client state")]
+    RoomNotFound(String),
+    #[error("verification session `{0}` not found")]
+    VerificationNotFound(String),
+    #[error("attachment media source for event `{0}` is not cached")]
+    AttachmentNotFound(String),
+    #[error("insufficient permissions: {0}")]
+    Forbidden(String),
+    #[error("invalid parameter: {0}")]
+    InvalidInput(String),
+    #[error("operation cancelled")]
+    Cancelled,
+    #[error("matrix protocol error: {0}")]
+    Protocol(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct LoginConfig {
+    pub homeserver_url: String,
+    pub username: String,
+    pub password: SecretString,
+    pub store_dir: PathBuf,
+    pub store_passphrase: SecretString,
+}
+
+#[derive(Debug, Clone)]
+pub struct OAuthLoginConfig {
+    pub homeserver_input: String,
+    pub store_dir: PathBuf,
+    pub store_passphrase: SecretString,
+}
+
+#[derive(Debug, Clone)]
+pub struct RestoreConfig {
+    pub store_dir: PathBuf,
+    pub store_passphrase: SecretString,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateRoomRequest {
+    pub name: String,
+    pub topic: Option<String>,
+    pub parent_space_id: Option<String>,
+    pub kind: RoomKind,
+    pub encrypted: bool,
+    pub is_direct: bool,
+    pub invite_user_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SendMessageRequest {
+    pub room_id: String,
+    pub client_txn_id: String,
+    pub body: String,
+    pub formatted_html: Option<String>,
+    pub reply_to_event_id: Option<String>,
+    pub thread_root_event_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EditMessageRequest {
+    pub room_id: String,
+    pub target_event_id: String,
+    pub new_body: String,
+    pub formatted_html: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SendStickerRequest {
+    pub room_id: String,
+    pub client_txn_id: String,
+    pub body: String,
+    pub mxc_uri: String,
+    pub mime_type: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub thread_root_event_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SendAttachmentRequest {
+    pub room_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub bytes: Arc<[u8]>,
+    pub thread_root_event_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PaginatedBatch {
+    pub items: Vec<TimelineEventItem>,
+    pub has_more_back: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadedAttachment {
+    pub room_id: String,
+    pub event_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub data: Arc<[u8]>,
+}
+
+/// Clean application-level trait isolating `matrix-sdk` I/O from `AppState` reducers.
+pub trait MatrixBackend: Send + Sync + 'static {
+    fn discover_homeserver_auth(
+        &self,
+        input: &str,
+    ) -> impl Future<Output = Result<HomeserverAuthDiscovery, BackendError>> + Send;
+
+    fn start_oauth_login(
+        &self,
+        cfg: OAuthLoginConfig,
+        evt_tx: flume::Sender<BackendEvent>,
+    ) -> impl Future<Output = Result<SessionMeta, BackendError>> + Send;
+
+    fn cancel_oauth_login(&self) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn login(
+        &self,
+        cfg: LoginConfig,
+        evt_tx: flume::Sender<BackendEvent>,
+    ) -> impl Future<Output = Result<SessionMeta, BackendError>> + Send;
+
+    fn restore_session(
+        &self,
+        cfg: RestoreConfig,
+        evt_tx: flume::Sender<BackendEvent>,
+    ) -> impl Future<Output = Result<SessionMeta, BackendError>> + Send;
+
+    fn logout(&self) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    /// Aborts background sync and closes local client handles without revoking the server token.
+    fn shutdown(&self) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Ok(()) }
+    }
+
+    fn create_space(
+        &self,
+        name: String,
+        topic: Option<String>,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send;
+
+    fn create_room(
+        &self,
+        req: CreateRoomRequest,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send;
+
+    fn join_room(
+        &self,
+        room_id_or_alias: &str,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send;
+
+    fn leave_room(&self, room_id: &str) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn paginate_back(
+        &self,
+        room_id: &str,
+        limit: u16,
+    ) -> impl Future<Output = Result<PaginatedBatch, BackendError>> + Send;
+
+    fn send_message(
+        &self,
+        req: SendMessageRequest,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send;
+
+    fn edit_message(
+        &self,
+        req: EditMessageRequest,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send;
+
+    fn redact_message(
+        &self,
+        room_id: &str,
+        target_event_id: &str,
+        reason: Option<String>,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn toggle_reaction(
+        &self,
+        room_id: &str,
+        target_event_id: &str,
+        key: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn send_attachment(
+        &self,
+        req: SendAttachmentRequest,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send;
+
+    fn download_attachment(
+        &self,
+        room_id: &str,
+        event_id: &str,
+    ) -> impl Future<Output = Result<DownloadedAttachment, BackendError>> + Send;
+
+    fn recover_encryption(
+        &self,
+        recovery_key: SecretString,
+        fix_backup: bool,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn enable_recovery(
+        &self,
+        passphrase: Option<SecretString>,
+    ) -> impl Future<Output = Result<SecretString, BackendError>> + Send;
+
+    fn bootstrap_cross_signing(
+        &self,
+        password: Option<SecretString>,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn request_user_verification(
+        &self,
+        user_id: &str,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send;
+
+    fn request_device_verification(
+        &self,
+        user_id: &str,
+        device_id: &str,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send;
+
+    fn accept_verification(
+        &self,
+        flow_id: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn confirm_sas(&self, flow_id: &str) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn mismatch_sas(&self, flow_id: &str) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn cancel_verification(
+        &self,
+        flow_id: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn download_public_media(
+        &self,
+        mxc_uri: &str,
+    ) -> impl Future<Output = Result<(String, Vec<u8>), BackendError>> + Send;
+
+    /// Downloads unencrypted public media (`mxc://`) while enforcing a strict maximum byte cap
+    /// (`max_bytes`) during response streaming before buffering into memory.
+    fn download_public_media_capped(
+        &self,
+        mxc_uri: &str,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<(String, Vec<u8>), BackendError>> + Send {
+        let uri = mxc_uri.to_owned();
+        async move {
+            let (mime, bytes) = self.download_public_media(&uri).await?;
+            if bytes.len() > max_bytes {
+                return Err(BackendError::InvalidInput(format!(
+                    "public media exceeds maximum allowed size of {max_bytes} bytes"
+                )));
+            }
+            Ok((mime, bytes))
+        }
+    }
+
+    fn upload_public_media(
+        &self,
+        mime_type: &str,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send;
+
+    fn put_room_image_pack(
+        &self,
+        target_id: &str,
+        state_key: &str,
+        pack: Option<ImagePack>,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn send_sticker(
+        &self,
+        req: SendStickerRequest,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send;
+
+    fn put_room_soundboard(
+        &self,
+        target_id: &str,
+        state_key: &str,
+        pack: Option<SoundboardPack>,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+}
+
+/// Zero-network backend implementation used for offline UI tests or `--no-default-features` builds.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopMatrixBackend;
+
+impl MatrixBackend for NoopMatrixBackend {
+    async fn discover_homeserver_auth(
+        &self,
+        _input: &str,
+    ) -> Result<HomeserverAuthDiscovery, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn start_oauth_login(
+        &self,
+        _cfg: OAuthLoginConfig,
+        _evt_tx: flume::Sender<BackendEvent>,
+    ) -> Result<SessionMeta, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn cancel_oauth_login(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    async fn login(
+        &self,
+        _cfg: LoginConfig,
+        _evt_tx: flume::Sender<BackendEvent>,
+    ) -> Result<SessionMeta, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn restore_session(
+        &self,
+        _cfg: RestoreConfig,
+        _evt_tx: flume::Sender<BackendEvent>,
+    ) -> Result<SessionMeta, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn logout(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    async fn create_space(
+        &self,
+        _name: String,
+        _topic: Option<String>,
+    ) -> Result<String, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn create_room(&self, _req: CreateRoomRequest) -> Result<String, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn join_room(&self, _room_id_or_alias: &str) -> Result<String, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn leave_room(&self, _room_id: &str) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn paginate_back(
+        &self,
+        _room_id: &str,
+        _limit: u16,
+    ) -> Result<PaginatedBatch, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn send_message(&self, _req: SendMessageRequest) -> Result<String, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn edit_message(&self, _req: EditMessageRequest) -> Result<String, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn redact_message(
+        &self,
+        _room_id: &str,
+        _target_event_id: &str,
+        _reason: Option<String>,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn toggle_reaction(
+        &self,
+        _room_id: &str,
+        _target_event_id: &str,
+        _key: &str,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn send_attachment(&self, _req: SendAttachmentRequest) -> Result<String, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn download_attachment(
+        &self,
+        _room_id: &str,
+        _event_id: &str,
+    ) -> Result<DownloadedAttachment, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn recover_encryption(
+        &self,
+        _recovery_key: SecretString,
+        _fix_backup: bool,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn enable_recovery(
+        &self,
+        _passphrase: Option<SecretString>,
+    ) -> Result<SecretString, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn bootstrap_cross_signing(
+        &self,
+        _password: Option<SecretString>,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn request_user_verification(&self, _user_id: &str) -> Result<String, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn request_device_verification(
+        &self,
+        _user_id: &str,
+        _device_id: &str,
+    ) -> Result<String, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn accept_verification(&self, _flow_id: &str) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn confirm_sas(&self, _flow_id: &str) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn mismatch_sas(&self, _flow_id: &str) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn cancel_verification(&self, _flow_id: &str) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn download_public_media(
+        &self,
+        _mxc_uri: &str,
+    ) -> Result<(String, Vec<u8>), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn upload_public_media(
+        &self,
+        _mime_type: &str,
+        _bytes: Vec<u8>,
+    ) -> Result<String, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn put_room_image_pack(
+        &self,
+        _target_id: &str,
+        _state_key: &str,
+        _pack: Option<ImagePack>,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn send_sticker(&self, _req: SendStickerRequest) -> Result<String, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn put_room_soundboard(
+        &self,
+        _target_id: &str,
+        _state_key: &str,
+        _pack: Option<SoundboardPack>,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{LoginConfig, RestoreConfig};
+    use crate::domain::SecretString;
+
+    #[test]
+    fn login_and_restore_configs_redact_debug_output() {
+        let login = LoginConfig {
+            homeserver_url: "https://matrix.org".to_owned(),
+            username: "alice".to_owned(),
+            password: SecretString::new("login-pw-secret"),
+            store_dir: PathBuf::from("/tmp/store"),
+            store_passphrase: SecretString::new("login-store-secret"),
+        };
+        let dbg_login = format!("{login:?}");
+        assert!(!dbg_login.contains("login-pw-secret"));
+        assert!(!dbg_login.contains("login-store-secret"));
+        assert!(dbg_login.contains("[REDACTED]"));
+
+        let restore = RestoreConfig {
+            store_dir: PathBuf::from("/tmp/store"),
+            store_passphrase: SecretString::new("restore-store-secret"),
+        };
+        let dbg_restore = format!("{restore:?}");
+        assert!(!dbg_restore.contains("restore-store-secret"));
+        assert!(dbg_restore.contains("[REDACTED]"));
+    }
+}

@@ -1,0 +1,392 @@
+//! Dedicated, lock-free, zero-allocation `cpal` soundboard output stream (`ratrix-soundboard-io`).
+//!
+//! Isolated from participant voice & screenshare playback (`audio_io.rs`) and communicates
+//! with the real-time audio callback exclusively over wait-free `rtrb` SPSC ring buffers
+//! (`CmdRing` + deferred `RecycleRing` for off-RT `Arc<DecodedSoundClip>` deallocation).
+
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc,
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use cpal::{
+    traits::{DeviceTrait, StreamTrait},
+    FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
+};
+use ratrix_media::{DecodedSoundClip, FixedStereoOutputResampler, SoundboardMixerEngine};
+
+use crate::{audio_io::resolve_cpal_output_device, error::RtcError};
+
+const CMD_RING_CAPACITY: usize = 64;
+const RECYCLE_RING_CAPACITY: usize = 256;
+const FEEDER_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+enum SoundboardWorkerCmd {
+    Play {
+        clip: Arc<DecodedSoundClip>,
+        sender_key: u64,
+    },
+    MuteSender(u64),
+    StopAll,
+}
+
+enum SoundboardRtCmd {
+    Trigger {
+        clip: Arc<DecodedSoundClip>,
+        sender_key: u64,
+    },
+    MuteSender(u64),
+    StopAll,
+}
+
+/// Handle to the dedicated soundboard playback thread and real-time `cpal::Stream`.
+pub struct SoundboardPlaybackHandle {
+    cmd_tx: Option<flume::Sender<SoundboardWorkerCmd>>,
+    master_volume_bits: Arc<AtomicU32>,
+    deafened: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl SoundboardPlaybackHandle {
+    /// Spawns the dedicated `ratrix-soundboard-io` thread and opens an independent `cpal` output stream.
+    pub fn start(initial_volume: f32, initial_deafened: bool) -> Result<Self, RtcError> {
+        Self::start_with_device(initial_volume, initial_deafened, None)
+    }
+
+    /// Spawns the dedicated `ratrix-soundboard-io` thread targeting `preferred_output` (or System Default).
+    pub fn start_with_device(
+        initial_volume: f32,
+        initial_deafened: bool,
+        preferred_output: Option<String>,
+    ) -> Result<Self, RtcError> {
+        let clamped_vol = if initial_volume.is_finite() {
+            initial_volume.clamp(0.0, 1.0)
+        } else {
+            0.8
+        };
+        let master_volume_bits = Arc::new(AtomicU32::new(clamped_vol.to_bits()));
+        let deafened = Arc::new(AtomicBool::new(initial_deafened));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = flume::bounded::<SoundboardWorkerCmd>(CMD_RING_CAPACITY);
+        let (init_tx, init_rx) = flume::bounded::<Result<(), String>>(1);
+
+        let vol_worker = Arc::clone(&master_volume_bits);
+        let deaf_worker = Arc::clone(&deafened);
+        let stop_worker = Arc::clone(&stop_flag);
+
+        let join = thread::Builder::new()
+            .name("ratrix-soundboard-io".to_owned())
+            .spawn(move || {
+                run_soundboard_io_thread(
+                    cmd_rx,
+                    preferred_output,
+                    vol_worker,
+                    deaf_worker,
+                    stop_worker,
+                    init_tx,
+                );
+            })
+            .map_err(|e| {
+                RtcError::AudioDevice(format!("failed spawning soundboard audio thread: {e}"))
+            })?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                cmd_tx: Some(cmd_tx),
+                master_volume_bits,
+                deafened,
+                stop_flag,
+                join: Some(join),
+            }),
+            Ok(Err(msg)) => {
+                stop_flag.store(true, Ordering::Release);
+                drop(cmd_tx);
+                let _ = join.join();
+                Err(RtcError::AudioDevice(msg))
+            }
+            Err(_) => Err(RtcError::AudioDevice(
+                "soundboard audio thread exited during initialization".to_owned(),
+            )),
+        }
+    }
+
+    pub fn play_clip(&self, clip: Arc<DecodedSoundClip>, sender_key: u64) {
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.try_send(SoundboardWorkerCmd::Play { clip, sender_key });
+        }
+    }
+
+    pub fn mute_sender_now(&self, sender_key: u64) {
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.try_send(SoundboardWorkerCmd::MuteSender(sender_key));
+        }
+    }
+
+    pub fn stop_all(&self) {
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.try_send(SoundboardWorkerCmd::StopAll);
+        }
+    }
+
+    pub fn set_master_volume(&self, volume: f32) {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.master_volume_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_deafened(&self, deafened: bool) {
+        self.deafened.store(deafened, Ordering::Relaxed);
+    }
+
+    /// Signals non-blocking shutdown and joins the OS thread via `spawn_blocking`.
+    pub async fn stop_async(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        self.cmd_tx.take();
+        if let Some(join) = self.join.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = join.join();
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for SoundboardPlaybackHandle {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        self.cmd_tx.take();
+    }
+}
+
+fn run_soundboard_io_thread(
+    worker_rx: flume::Receiver<SoundboardWorkerCmd>,
+    preferred_output: Option<String>,
+    volume_bits: Arc<AtomicU32>,
+    deafened: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    init_tx: flume::Sender<Result<(), String>>,
+) {
+    let host = cpal::default_host();
+    let Some(device) = resolve_cpal_output_device(&host, preferred_output.as_deref()) else {
+        let _ = init_tx.send(Err("no default output device for soundboard".to_owned()));
+        return;
+    };
+    let supported = match device.default_output_config() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            let _ = init_tx.send(Err(format!("soundboard output config failed: {e}")));
+            return;
+        }
+    };
+
+    let dst_channels = usize::from(supported.channels()).max(1);
+    let dst_rate = supported.sample_rate().max(1);
+    let sample_format = supported.sample_format();
+    let stream_cfg = supported.config();
+
+    let (mut cmd_prod, cmd_cons) = rtrb::RingBuffer::<SoundboardRtCmd>::new(CMD_RING_CAPACITY);
+    let (recycle_prod, mut recycle_cons) =
+        rtrb::RingBuffer::<Arc<DecodedSoundClip>>::new(RECYCLE_RING_CAPACITY);
+
+    let stream = match build_typed_soundboard_stream(
+        &device,
+        stream_cfg,
+        sample_format,
+        dst_rate,
+        dst_channels,
+        cmd_cons,
+        recycle_prod,
+        Arc::clone(&volume_bits),
+        Arc::clone(&deafened),
+    ) {
+        Ok(s) => s,
+        Err(msg) => {
+            let _ = init_tx.send(Err(msg));
+            return;
+        }
+    };
+
+    if let Err(e) = stream.play() {
+        let _ = init_tx.send(Err(format!("failed starting soundboard stream: {e}")));
+        return;
+    }
+    let _ = init_tx.send(Ok(()));
+
+    while !stop_flag.load(Ordering::Acquire) {
+        // Guard #2: Always drain RecycleRing before waiting or pushing any new command so the
+        // real-time callback never encounters a full recycle ring.
+        drain_recycle_ring(&mut recycle_cons);
+
+        match worker_rx.recv_timeout(FEEDER_POLL_INTERVAL) {
+            Ok(cmd) => {
+                drain_recycle_ring(&mut recycle_cons);
+                let rt_cmd = match cmd {
+                    SoundboardWorkerCmd::Play { clip, sender_key } => {
+                        SoundboardRtCmd::Trigger { clip, sender_key }
+                    }
+                    SoundboardWorkerCmd::MuteSender(sender_key) => {
+                        SoundboardRtCmd::MuteSender(sender_key)
+                    }
+                    SoundboardWorkerCmd::StopAll => SoundboardRtCmd::StopAll,
+                };
+                if let Err(rtrb::PushError::Full(rejected)) = cmd_prod.push(rt_cmd) {
+                    tracing::debug!("Soundboard SPSC command ring full; dropping trigger");
+                    drop(rejected);
+                }
+            }
+            Err(flume::RecvTimeoutError::Timeout) => {}
+            Err(flume::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    drop(stream);
+    drain_recycle_ring(&mut recycle_cons);
+}
+
+#[inline]
+fn drain_recycle_ring(recycle_cons: &mut rtrb::Consumer<Arc<DecodedSoundClip>>) {
+    while let Ok(recycled) = recycle_cons.pop() {
+        drop(recycled);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_typed_soundboard_stream(
+    device: &cpal::Device,
+    config: StreamConfig,
+    sample_format: SampleFormat,
+    dst_rate: u32,
+    dst_channels: usize,
+    cmd_cons: rtrb::Consumer<SoundboardRtCmd>,
+    recycle_prod: rtrb::Producer<Arc<DecodedSoundClip>>,
+    volume_bits: Arc<AtomicU32>,
+    deafened: Arc<AtomicBool>,
+) -> Result<Stream, String> {
+    match sample_format {
+        SampleFormat::F32 => build_output_for::<f32>(
+            device,
+            config,
+            dst_rate,
+            dst_channels,
+            cmd_cons,
+            recycle_prod,
+            volume_bits,
+            deafened,
+        ),
+        SampleFormat::I16 => build_output_for::<i16>(
+            device,
+            config,
+            dst_rate,
+            dst_channels,
+            cmd_cons,
+            recycle_prod,
+            volume_bits,
+            deafened,
+        ),
+        SampleFormat::I32 => build_output_for::<i32>(
+            device,
+            config,
+            dst_rate,
+            dst_channels,
+            cmd_cons,
+            recycle_prod,
+            volume_bits,
+            deafened,
+        ),
+        SampleFormat::U16 => build_output_for::<u16>(
+            device,
+            config,
+            dst_rate,
+            dst_channels,
+            cmd_cons,
+            recycle_prod,
+            volume_bits,
+            deafened,
+        ),
+        other => Err(format!(
+            "unsupported cpal soundboard output sample format: {other:?}"
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_output_for<T>(
+    device: &cpal::Device,
+    config: StreamConfig,
+    dst_rate: u32,
+    dst_channels: usize,
+    mut cmd_cons: rtrb::Consumer<SoundboardRtCmd>,
+    mut recycle_prod: rtrb::Producer<Arc<DecodedSoundClip>>,
+    volume_bits: Arc<AtomicU32>,
+    deafened: Arc<AtomicBool>,
+) -> Result<Stream, String>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let mut engine = SoundboardMixerEngine::new();
+    let mut resampler = FixedStereoOutputResampler::new(dst_rate);
+
+    device
+        .build_output_stream(
+            config,
+            move |data: &mut [T], _info| {
+                // ZERO locks, ZERO heap allocations, ZERO deallocations on RT thread.
+                while let Ok(cmd) = cmd_cons.pop() {
+                    match cmd {
+                        SoundboardRtCmd::Trigger { clip, sender_key } => {
+                            if let Some(evicted) = engine.trigger_voice(clip, sender_key) {
+                                let _ = recycle_prod.push(evicted);
+                            }
+                        }
+                        SoundboardRtCmd::MuteSender(sender_key) => {
+                            engine.mute_sender(sender_key, |clip| {
+                                let _ = recycle_prod.push(clip);
+                            });
+                        }
+                        SoundboardRtCmd::StopAll => {
+                            engine.stop_all(|clip| {
+                                let _ = recycle_prod.push(clip);
+                            });
+                        }
+                    }
+                }
+
+                let master_vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
+                let is_deaf = deafened.load(Ordering::Relaxed);
+                let out_frames = data.len() / dst_channels;
+
+                resampler.render_frames(
+                    out_frames,
+                    dst_channels,
+                    |stereo_buf| {
+                        engine.render_stereo_48k(stereo_buf, master_vol, is_deaf, |done| {
+                            let _ = recycle_prod.push(done);
+                        });
+                    },
+                    |idx, sample| {
+                        data[idx] = T::from_sample(sample);
+                    },
+                );
+
+                // Zero any unaligned trailing slot if device buffer wasn't frame-aligned.
+                let aligned = out_frames * dst_channels;
+                for slot in &mut data[aligned..] {
+                    *slot = T::EQUILIBRIUM;
+                }
+            },
+            |err| {
+                tracing::warn!(?err, "cpal soundboard output audio stream error");
+            },
+            None,
+        )
+        .map_err(|e| format!("build soundboard output stream failed: {e}"))
+}

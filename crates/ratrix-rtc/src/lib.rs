@@ -1,0 +1,101 @@
+//! MatrixRTC (MSC4143/MSC4195) call coordination, `StudioPure`/`Balanced` voice profiles,
+//! LiveKit per-participant AES-GCM E2EE, granular screenshare publishing, and `cpal` audio I/O.
+//!
+//! Strictly targets Linux and Windows desktop platforms with `MIT OR Apache-2.0` dependencies,
+//! `unsafe_code = "forbid"`, zero macOS code, and zero `#[cfg(unix)]`.
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+compile_error!("Ratrix targets Linux and Windows desktop platforms only.");
+
+#[cfg(not(feature = "matrix-signalling"))]
+use ratrix_core as _;
+
+pub mod actor;
+#[cfg(feature = "audio-io")]
+pub mod audio_io;
+pub mod encoder;
+pub mod error;
+#[cfg(feature = "matrix-signalling")]
+pub mod jwt;
+#[cfg(feature = "livekit-transport")]
+pub mod livekit_transport;
+#[cfg(feature = "matrix-signalling")]
+pub mod matrix_signalling;
+pub mod mixer;
+pub mod protocol;
+pub mod signalling;
+pub mod soundboard;
+#[cfg(feature = "audio-io")]
+pub mod soundboard_output;
+pub mod state;
+pub mod telemetry;
+#[cfg(any(feature = "livekit-transport", feature = "matrix-signalling"))]
+pub mod tls;
+pub mod traits;
+pub mod voice;
+
+pub use actor::{
+    run_rtc_actor, CapturedScreenshareStreams, ChannelScreenshareProvider, NoopPttBackend,
+    RtcActorOptions, ScreenshareCaptureProvider, ScreenshareCaptureStopper,
+    UnavailableScreenshareProvider,
+};
+#[cfg(feature = "audio-io")]
+pub use audio_io::{enumerate_cpal_audio_devices, AudioDeviceSelection, CpalAudioDevice};
+pub use encoder::{
+    compatible_backends_for_codec, default_bitrate_bps, reconcile_hardware_with_runtime_encoders,
+    validate_screenshare_config, FrameRatePreset, ResolutionPreset, ResolvedScreensharePlan,
+    ScreenshareConfig, MAX_SCREENSHARE_BITRATE_BPS, MIN_SCREENSHARE_BITRATE_BPS,
+};
+pub use error::{RtcError, RtcValidationError};
+#[cfg(feature = "matrix-signalling")]
+pub use jwt::ReqwestJwtExchanger;
+#[cfg(feature = "livekit-transport")]
+pub use livekit_transport::{probe_livekit_runtime_encoders, LiveKitTransport};
+#[cfg(feature = "matrix-signalling")]
+pub use matrix_signalling::MatrixSdkSignalling;
+pub use mixer::{
+    f32_to_i16_clamped, f32_to_i16_into, soft_limit_sample, AudioMixer, AudioTrackRole, MixerInput,
+    ParticipantAudioState, DEFAULT_PARTICIPANT_VOLUME, MAX_PARTICIPANT_VOLUME,
+    MIN_PARTICIPANT_VOLUME,
+};
+pub use protocol::{
+    create_rtc_bridge, RtcCommand, RtcEffect, RtcEvent, RtcInternalEvent, RtcReduceOutcome,
+    RtcUiBridge, RtcWorkerEndpoints, RTC_COMMAND_CHANNEL_CAPACITY, RTC_EVENT_CHANNEL_CAPACITY,
+    RTC_INTERNAL_EVENT_CAPACITY,
+};
+pub use signalling::{
+    build_well_known_client_urls, derive_sfu_identity, elect_active_focus, extract_jwt_subject,
+    extract_safe_matrix_errcode, format_call_member_state_key, is_msc4140_unsupported_response,
+    is_valid_livekit_service_url, is_valid_livekit_sfu_url, parse_rtc_transports_json,
+    parse_sfu_identity, parse_well_known_livekit_foci, resolve_authoritative_member_created_ts,
+    should_fallback_to_legacy_sfu_payload, validate_sfu_token_request, CallMemberRecord,
+    EncodedMediaKey, EncryptionKeysPayload, LivekitFocusSpec, Msc4195SfuTokenRequest,
+    OpenIdTokenPayload, ParticipantKeyRing, RemoteParticipantKey, SfuMemberClaim, SfuTokenRequest,
+    SfuTokenResponse, ALT_ENCRYPTION_KEYS_TO_DEVICE_TYPE, CALL_MEMBER_EVENT_TYPE,
+    DEFAULT_MATRIX_RTC_SLOT_ID, ENCRYPTION_KEYS_TO_DEVICE_TYPE, LIVEKIT_KEY_RING_SIZE,
+    LOCAL_E2EE_KEY_RING_SIZE, MAX_ENCRYPTION_KEYS_PER_PAYLOAD, ROOM_CALL_ID,
+};
+pub use soundboard::{
+    evaluate_incoming_soundboard_packet, sender_audio_key, validate_soundboard_volume,
+    SoundboardPlayPayload, SoundboardRateLimiter, SoundboardRejectReason,
+    DEFAULT_SOUNDBOARD_BURST_TOKENS, DEFAULT_SOUNDBOARD_REFILL_PER_SEC,
+    MAX_SOUNDBOARD_PAYLOAD_BYTES, MAX_SOUNDBOARD_VOLUME, MIN_SOUNDBOARD_VOLUME,
+    SOUNDBOARD_DATA_TOPIC,
+};
+#[cfg(feature = "audio-io")]
+pub use soundboard_output::SoundboardPlaybackHandle;
+pub use state::{CallConnectionState, ParticipantState, RtcState};
+pub use telemetry::{CallE2eeStatus, CallTelemetry, RawTransportStats, TelemetryAggregator};
+#[cfg(any(feature = "livekit-transport", feature = "matrix-signalling"))]
+pub use tls::ensure_rustls_crypto_provider;
+pub use traits::{
+    AudioDeviceStopper, ConnectRequest, LocalAudioDevice, LocalMicSession, LocalPlaybackSession,
+    MatrixRtcSignalling, NullAudioDevice, RtcTransport, RtcTransportSession,
+    ScreenshareAudioPublishSpec, ScreenshareVideoPublishSpec, SfuJwtExchanger, SignallingEvent,
+    SignallingSubscription, TransportEvent,
+};
+pub use voice::{
+    VoiceGate, VoiceGateDecision, VoiceInputMode, VoiceProfile, VoiceProfileParams,
+    BALANCED_DEFAULT_BITRATE_BPS, DEFAULT_PTT_RELEASE_DELAY_MS, DEFAULT_VAD_HOLDOVER_MS,
+    DEFAULT_VAD_THRESHOLD_DBFS, STUDIO_PURE_DEFAULT_BITRATE_BPS, STUDIO_PURE_MIN_BITRATE_BPS,
+};

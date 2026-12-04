@@ -1,0 +1,70 @@
+# Contributing to Ratrix
+
+Thank you for your interest in contributing to Ratrix! Please read the workspace invariants and verification steps below before opening a pull request.
+
+## Scope Notice (`v0.1.0-beta`)
+
+- **Linux (Wayland/X11 + PipeWire)** is the verified and actively tested target for `v0.1.0-beta`.
+- **Windows (WGC + WASAPI)** has not been tested yet and is planned post-`v0.1.0-beta`. Keep Windows code clean where it already exists, and do not introduce broken cross-platform abstractions or untested platform claims.
+
+---
+
+## Hard Workspace Invariants
+
+Every pull request must uphold these rules (enforced automatically in `.github/workflows/ci.yml`):
+
+1. **Pure Rust & License Compatibility (`MIT OR Apache-2.0`):**
+   - Never add Electron, Tauri, WebViews, HTML/CSS bridges, or custom cryptography.
+   - Never introduce `GPL`-only, `AGPL`-only, or `LGPL`-only crates into the dependency graph. Any new dependency must offer a permissive license option compatible with `MIT OR Apache-2.0`.
+2. **Memory Safety (`unsafe_code = "forbid"`):**
+   - `[workspace.lints.rust]` enforces `unsafe_code = "forbid"` across `ratrix`, `ratrix-core`, `ratrix-rtc`, `ratrix-theme`, `ratrix-ui`, and `tests`.
+   - Only `ratrix-media` permits tightly scoped `unsafe` blocks (`unsafe_code = "deny"`) for OS/FFI hardware probes and `malloc_trim(0)`. Keep `unsafe` blocks minimal, isolated, and documented with `SAFETY:` comments.
+3. **Strict UI / Backend Boundary (`ratrix-ui` Isolation):**
+   - `crates/ratrix-ui/Cargo.toml` must **never** depend on `tokio`, `matrix-sdk`, `ratrix-rtc`, or `ratrix-media` (across all dependency sections and target tables).
+   - Never block the GPUI foreground thread. All Matrix sync, SQLite, RTC, and media I/O run on background Tokio/worker threads communicating with `ratrix-ui` exclusively over bounded async channels (`flume`).
+4. **Platform Boundary (Linux & Windows Only):**
+   - **Zero `target_os = "macos"` branches** and **zero `cfg(unix)` / `cfg!(unix)` gates** in `crates/` or `tests/`. Use explicit `target_os = "linux"` or `target_os = "windows"`.
+5. **100% Pure Monochrome Dark UI (`ratrix-theme` & `ratrix-ui`):**
+   - Dark mode only. Use **only** the 12 locked pure-grayscale tokens in `ratrix-theme::palette` (`R == G == B`, `#000000` to `#FFFFFF`): `BG_VOID`, `BG_BASE`, `BG_ELEVATED`, `BG_HOVER`, `BORDER_SUBTLE`, `BORDER_STRONG`, `BORDER_BRIGHT`, `TEXT_MUTED`, `TEXT_SECONDARY`, `TEXT_PRIMARY`, `PURE_WHITE`, `INVERT_FG`.
+   - **Zero hue saturation**, zero light theme, zero gradients, zero backdrop blur, zero soft shadows, and **sharp corners only** (`0px` default, `2px` absolute max).
+   - **GPUI `.active(...)` rules:** Interactive buttons and toggles use GPUI's `.active(...)` state to preserve exact geometry without jarring `#FFFFFF` flashes—dimming luminance calmly on press and snapping zero-blur hard offset shadows (`2px 2px 0px`) flat (`Vec::new()`).
+6. **Performance & Reclamation Rules:**
+   - Do not add custom global allocators (`mimalloc`, `jemalloc`) or `mallopt(...)`.
+   - Do not clone multi-MB raw video frames on hot paths or probe optional audio/GPU backends speculatively at startup.
+   - Ship unit tests alongside every pure logic module (state reducers, MSC2545/MSC4577 parsers/limiters, cache policy, signalling validation).
+
+---
+
+## Local Verification Commands
+
+Before pushing or opening a PR, install the Linux build prerequisites (see [README.md](README.md#option-2--build-from-source)) and run the exact CI verification suite:
+
+```bash
+# 1. Formatting check
+cargo fmt --all -- --check
+
+# 2. Pure-logic feature isolation checks
+cargo check -p ratrix-core --no-default-features
+cargo check -p ratrix-rtc --no-default-features
+
+# 3. Strict Clippy lints
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 4. Unit & integration tests
+cargo test --workspace
+cargo test --test pipewire_webrtc_link_regression
+
+# 5. Dynamic PipeWire linkage verification (must print `U pw_init`)
+cargo build -p ratrix
+nm -D target/debug/ratrix | grep -E '\bU pw_init\b'
+
+# 6. Profiler script validation
+python3 -m py_compile scripts/perf_profile.py
+python3 scripts/perf_profile.py --self-test
+```
+
+## Submitting a Pull Request
+
+1. Work in small, focused vertical slices with clear commit messages.
+2. Fill out every item in [the pull request template](.github/PULL_REQUEST_TEMPLATE.md).
+3. Ensure zero personal local paths, tokens, or real Matrix IDs/room IDs appear in commits, tests, or screenshots.

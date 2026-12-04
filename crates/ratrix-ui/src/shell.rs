@@ -1,0 +1,4501 @@
+//! Root GPUI application shell, App-level ForegroundCoordinator, and window bootstrap.
+
+use std::{
+    any::Any,
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+
+use gpui::{
+    actions, div, prelude::*, px, size, App, Application, AsyncApp, Bounds, Context, Entity,
+    FocusHandle, Focusable, FontWeight, Global, KeyBinding, ListAlignment, ListState,
+    PathPromptOptions, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
+    WindowHandle, WindowOptions,
+};
+use ratrix_core::{
+    sniff_audio_mime, validate_soundboard_audio_mime, AppState, AuthState, CoreCommand, CoreEvent,
+    LayoutMode, RecoveryState, SecretString, SyncLifecycle, TimelineEventItem, UiBridge,
+    MAX_SOUNDBOARD_UPLOAD_BYTES,
+};
+use ratrix_theme::{palette, spacing, typography};
+
+use crate::{
+    components::text_input::{bind_text_input_keys, InputEvent, MonoTextInput},
+    desktop_bridge::{
+        should_emit_desktop_notification, should_keep_alive_on_window_close, DesktopBridge,
+        DesktopCommand, DesktopEvent, ForegroundTrayInit,
+    },
+    layouts::{layout_a::render_layout_a, layout_b::render_layout_b, layout_c::render_layout_c},
+    media_assets::{decode_bytes_to_render_image, probe_image_dimensions, UiImageCache},
+    modals::{
+        gpu_setup_modal::{render_gpu_setup_modal, GpuSetupFormState},
+        pack_manager_modal::{render_pack_manager_modal, PackManagerFormState, StagedPackImage},
+        quick_jump_modal::render_quick_jump_modal,
+        room_modal::{
+            render_room_modal, validate_create_room_form, validate_join_room_target,
+            RoomModalFormState,
+        },
+        settings_modal::{render_settings_modal, SettingsTab},
+        user_profile_modal::{render_user_profile_modal, UserProfileTarget},
+        verification_modal::{render_verification_modal, VerificationFormState},
+    },
+    quick_jump::rank_quick_jump_rooms,
+    rtc_bridge::{
+        is_local_preview_stream_key, local_preview_stream_key, should_show_dual_gpu_modal,
+        RtcViewBridge, RtcViewCommand, RtcViewEvent, UiMicMeter, UiRtcState, UiVideoFrameReceiver,
+    },
+    shortcode_autocomplete::{
+        build_completion_replacement, extract_shortcode_trigger, rank_shortcode_candidates,
+        ShortcodeCandidate, ShortcodeTrigger, MAX_AUTOCOMPLETE_CANDIDATES,
+    },
+    style::{
+        mono_cta_button, mono_e2ee_clickable_badge, mono_ghost_button, mono_rgb, mono_toggle_button,
+    },
+    timeline_state::{
+        compute_row_date_dividers, compute_row_groupings_with_dividers, compute_timeline_sync_ops,
+        infer_mime_type, TimelineRowFingerprint, TimelineRowGrouping, TimelineSyncOp,
+    },
+    views::{
+        call_stage::render_local_preview_context_menu,
+        emoji_picker::{EmojiPickerState, PickerTarget},
+        encoder_rack::{
+            render_encoder_rack_overlay, should_refresh_targets_on_encoder_rack_action,
+            EncoderRackFormState, EncoderRackTab,
+        },
+        login_view::{
+            render_login_screen, validate_homeserver_input, validate_login_form, LoginAuthMode,
+            LoginFormState, SessionBootstrapInfo,
+        },
+        soundboard_panel::{
+            sanitize_stem_to_shortcode, ActivePadFlash, SoundboardPanelState, StagedSoundboardAudio,
+        },
+        video_viewport::VideoViewport,
+    },
+};
+
+actions!(
+    ratrix_shell,
+    [OpenSettings, CloseModal, ToggleQuickJump, QuitApp]
+);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveModal {
+    Settings,
+    QuickJump,
+    Verification,
+    PackManager,
+    DualGpuSetup,
+    RoomManager,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AutocompleteState {
+    pub selected_idx: usize,
+    pub dismissed_trigger: Option<(usize, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachmentDownloadStatus {
+    Downloading,
+    Saved(String),
+    Failed(String),
+}
+
+/// Pure UI state tracking whether the local screenshare preview is attached, actively watched,
+/// and whether its monochrome right-click context menu is open.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalPreviewUiState {
+    pub attached: bool,
+    pub watching: bool,
+    pub context_menu_pos: Option<(f32, f32)>,
+    pub last_dispatched_enabled: Option<bool>,
+}
+
+impl Default for LocalPreviewUiState {
+    fn default() -> Self {
+        Self {
+            attached: false,
+            watching: true,
+            context_menu_pos: None,
+            last_dispatched_enabled: None,
+        }
+    }
+}
+
+impl LocalPreviewUiState {
+    pub fn on_attached(&mut self) {
+        self.attached = true;
+        self.watching = true;
+        self.context_menu_pos = None;
+    }
+
+    pub fn on_detached(&mut self) {
+        self.attached = false;
+        self.context_menu_pos = None;
+    }
+
+    pub fn set_watching(&mut self, watching: bool) {
+        self.watching = watching;
+        self.context_menu_pos = None;
+    }
+
+    pub fn toggle_watching(&mut self) -> bool {
+        let next = !self.watching;
+        self.set_watching(next);
+        next
+    }
+
+    pub fn open_context_menu(&mut self, x: f32, y: f32) {
+        self.context_menu_pos = Some((x, y));
+    }
+
+    pub fn close_context_menu(&mut self) -> bool {
+        self.context_menu_pos.take().is_some()
+    }
+
+    #[inline]
+    pub const fn effective_backend_enabled(
+        &self,
+        active_stream_is_local: bool,
+        call_stage_visible: bool,
+    ) -> bool {
+        self.attached && self.watching && active_stream_is_local && call_stage_visible
+    }
+}
+
+/// Snapshot of modal/popover/editing state used to resolve single-step `Esc` priority.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EscapeContext {
+    pub preview_context_menu_open: bool,
+    pub user_profile_open: bool,
+    pub has_modal: bool,
+    pub encoder_rack_open: bool,
+    pub emoji_picker_open: bool,
+    pub reaction_picker_open: bool,
+    pub autocomplete_open: bool,
+    pub inline_edit_open: bool,
+    pub pending_redact_open: bool,
+    pub reply_target_open: bool,
+    pub thread_drawer_open: bool,
+}
+
+/// Ordered action returned by [`resolve_escape_action`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscapeAction {
+    ClosePreviewContextMenu,
+    CloseUserProfile,
+    CloseModal,
+    CollapseCallRack,
+    CloseEmojiPicker,
+    CloseReactionPicker,
+    DismissAutocomplete,
+    CancelInlineEdit,
+    CancelPendingRedact,
+    ClearReplyTarget,
+    CloseThreadDrawer,
+}
+
+/// Resolves the highest-priority single Escape action for the current UI state.
+pub const fn resolve_escape_action(ctx: &EscapeContext) -> Option<EscapeAction> {
+    if ctx.preview_context_menu_open {
+        Some(EscapeAction::ClosePreviewContextMenu)
+    } else if ctx.user_profile_open {
+        Some(EscapeAction::CloseUserProfile)
+    } else if ctx.has_modal {
+        Some(EscapeAction::CloseModal)
+    } else if ctx.encoder_rack_open {
+        Some(EscapeAction::CollapseCallRack)
+    } else if ctx.emoji_picker_open {
+        Some(EscapeAction::CloseEmojiPicker)
+    } else if ctx.reaction_picker_open {
+        Some(EscapeAction::CloseReactionPicker)
+    } else if ctx.autocomplete_open {
+        Some(EscapeAction::DismissAutocomplete)
+    } else if ctx.inline_edit_open {
+        Some(EscapeAction::CancelInlineEdit)
+    } else if ctx.pending_redact_open {
+        Some(EscapeAction::CancelPendingRedact)
+    } else if ctx.reply_target_open {
+        Some(EscapeAction::ClearReplyTarget)
+    } else if ctx.thread_drawer_open {
+        Some(EscapeAction::CloseThreadDrawer)
+    } else {
+        None
+    }
+}
+
+struct ForegroundCoordinator {
+    latest_state: Arc<AppState>,
+    latest_rtc_state: Arc<UiRtcState>,
+    latest_mic_meter: UiMicMeter,
+    attached_video_streams: BTreeMap<(String, String), UiVideoFrameReceiver>,
+    active_window: Option<WindowHandle<RatrixShell>>,
+    window_size: (f32, f32),
+    initial_settings_tab: Option<SettingsTab>,
+    initial_telemetry_hud_expanded: bool,
+    quitting: bool,
+    ui_bridge: UiBridge,
+    desktop_bridge: DesktopBridge,
+    rtc_bridge: RtcViewBridge,
+    session_bootstrap: SessionBootstrapInfo,
+    _tray_guard: Option<Box<dyn Any>>,
+}
+
+/// Optional window dimensions and initial presentation overrides for [`run_app_with_options`].
+#[derive(Clone)]
+pub struct ShellLaunchOptions {
+    pub window_width: f32,
+    pub window_height: f32,
+    pub initial_settings_tab: Option<SettingsTab>,
+    pub initial_telemetry_hud_expanded: bool,
+    pub initial_mic_meter: UiMicMeter,
+    pub initial_video_streams: BTreeMap<(String, String), UiVideoFrameReceiver>,
+}
+
+impl Default for ShellLaunchOptions {
+    fn default() -> Self {
+        Self {
+            window_width: 1280.0,
+            window_height: 800.0,
+            initial_settings_tab: None,
+            initial_telemetry_hud_expanded: false,
+            initial_mic_meter: UiMicMeter::default(),
+            initial_video_streams: BTreeMap::new(),
+        }
+    }
+}
+
+impl Global for ForegroundCoordinator {}
+
+const MAX_PRIVATE_PREVIEW_ASSETS: usize = 48;
+const MAX_PRIVATE_PREVIEW_BYTES_BUDGET: usize = 32 * 1024 * 1024;
+const MAX_DROPPED_ATTACHMENT_BYTES: usize = 100 * 1024 * 1024;
+
+#[inline]
+pub fn private_asset_key(room_id: &str, event_id: &str) -> String {
+    format!("{room_id}\u{001F}{event_id}")
+}
+
+/// Root foreground GPUI view holding the latest shared `Arc<AppState>` snapshot and interactive inputs.
+pub struct RatrixShell {
+    state: Arc<AppState>,
+    rtc_state: Arc<UiRtcState>,
+    bridge: UiBridge,
+    rtc_bridge: RtcViewBridge,
+    mic_meter: UiMicMeter,
+    tray_available: bool,
+    active_modal: Option<ActiveModal>,
+    pub user_profile_target: Option<UserProfileTarget>,
+    pub settings_tab: SettingsTab,
+    focus_handle: FocusHandle,
+    pub login_form: LoginFormState,
+    pub verification_form: VerificationFormState,
+    pub pack_manager_form: PackManagerFormState,
+    pub room_modal_form: RoomModalFormState,
+    pub emoji_picker: EmojiPickerState,
+    pub encoder_rack_form: EncoderRackFormState,
+    pub gpu_setup_form: GpuSetupFormState,
+    pub ptt_shortcut_input: Entity<MonoTextInput>,
+    pub recovery_key_input: Entity<MonoTextInput>,
+    pub recovery_passphrase_input: Entity<MonoTextInput>,
+    pub recovery_key_revealed: bool,
+    pub pending_backup_reset_confirm: bool,
+    pub generated_recovery_key: Option<SecretString>,
+    pub inline_edit_target: Option<(String, String)>,
+    pub inline_edit_input: Entity<MonoTextInput>,
+    pub pending_redact_target: Option<(String, String)>,
+    pub reaction_picker_target: Option<(String, String)>,
+    pub reaction_picker_filter: Entity<MonoTextInput>,
+    pub video_viewport: Entity<VideoViewport>,
+    pub active_video_stream: Option<(String, String)>,
+    pub available_video_streams: Vec<(String, String)>,
+    pub local_preview: LocalPreviewUiState,
+    pub call_stage_expanded: bool,
+    pub encoder_rack_open: bool,
+    pub telemetry_hud_expanded: bool,
+    pub soundboard_panel: SoundboardPanelState,
+    pub soundboard_panel_open: bool,
+    pub main_autocomplete: AutocompleteState,
+    pub thread_autocomplete: AutocompleteState,
+    pub composer_input: Entity<MonoTextInput>,
+    pub thread_composer_input: Entity<MonoTextInput>,
+    pub quick_jump_input: Entity<MonoTextInput>,
+    pub quick_jump_selected_idx: usize,
+    pub main_timeline_list: ListState,
+    pub thread_timeline_list: ListState,
+    pub main_timeline_scrolled_up: bool,
+    pub main_unread_while_scrolled: usize,
+    pub attachment_downloads: HashMap<(String, String), AttachmentDownloadStatus>,
+    pub media_assets: UiImageCache,
+    pub private_image_assets: UiImageCache,
+    prev_main_room_id: String,
+    prev_main_fps: Vec<TimelineRowFingerprint>,
+    prev_thread_scope_id: String,
+    prev_thread_fps: Vec<TimelineRowFingerprint>,
+    last_seen_verification_flow_id: Option<String>,
+    next_txn_seq: u64,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl RatrixShell {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        initial_state: Arc<AppState>,
+        initial_rtc_state: Arc<UiRtcState>,
+        initial_mic_meter: UiMicMeter,
+        initial_video_streams: &BTreeMap<(String, String), UiVideoFrameReceiver>,
+        bridge: UiBridge,
+        rtc_bridge: RtcViewBridge,
+        tray_available: bool,
+        session_bootstrap: SessionBootstrapInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        let login_form = LoginFormState::new(session_bootstrap, cx);
+        let verification_form = VerificationFormState::new(cx);
+        let pack_manager_form = PackManagerFormState::new(cx);
+        let room_modal_form = RoomModalFormState::new(cx);
+        let emoji_picker = EmojiPickerState::new(cx);
+        let encoder_rack_form = EncoderRackFormState::new(
+            initial_rtc_state.graphics_prefs.default_encoder_backend,
+            initial_rtc_state.graphics_prefs.default_screenshare_codec,
+            &initial_rtc_state.hardware,
+            cx,
+        );
+        let soundboard_panel = SoundboardPanelState::new(cx);
+        let gpu_setup_form = GpuSetupFormState::from_hardware(&initial_rtc_state.hardware);
+        let ptt_trigger = initial_rtc_state.ptt_config.preferred_trigger.clone();
+        let ptt_shortcut_input = cx.new(|cx| {
+            let mut input =
+                MonoTextInput::new("Shortcut (e.g. Control+Alt+v or F13)", false, true, cx);
+            input.set_text(ptt_trigger, cx);
+            input
+        });
+        let recovery_key_input = cx.new(|cx| {
+            MonoTextInput::new("Matrix Recovery Key or Security Passphrase", true, true, cx)
+        });
+        let recovery_passphrase_input = cx.new(|cx| {
+            MonoTextInput::new(
+                "Optional security passphrase (leave blank to auto-generate key)",
+                true,
+                true,
+                cx,
+            )
+        });
+        let inline_edit_input =
+            cx.new(|cx| MonoTextInput::new_multiline("Edit message...", false, cx));
+        let reaction_picker_filter =
+            cx.new(|cx| MonoTextInput::new("Filter reactions or :shortcode:...", false, true, cx));
+        let video_viewport = cx.new(|_| VideoViewport::new());
+
+        let composer_input = cx.new(|cx| {
+            MonoTextInput::new_multiline("Message channel...", false, cx).with_border(false)
+        });
+        let thread_composer_input = cx.new(|cx| {
+            MonoTextInput::new_multiline("Reply in thread...", false, cx).with_border(false)
+        });
+        let quick_jump_input =
+            cx.new(|cx| MonoTextInput::new("Filter rooms or spaces...", false, true, cx));
+
+        let initial_main_items = initial_state.main_timeline_for_active_room();
+        let initial_main_dividers = compute_row_date_dividers(&initial_main_items);
+        let initial_main_groupings =
+            compute_row_groupings_with_dividers(&initial_main_items, &initial_main_dividers, false);
+        let initial_main_fps: Vec<TimelineRowFingerprint> = initial_main_items
+            .into_iter()
+            .zip(initial_main_groupings)
+            .zip(initial_main_dividers)
+            .map(|((item, grouping), divider)| {
+                TimelineRowFingerprint::from_item(item)
+                    .with_grouping(grouping)
+                    .with_date_divider(divider)
+            })
+            .collect();
+        let initial_thread_items = initial_state.thread_timeline_for_active_room();
+        let initial_thread_dividers = compute_row_date_dividers(&initial_thread_items);
+        let initial_thread_groupings = compute_row_groupings_with_dividers(
+            &initial_thread_items,
+            &initial_thread_dividers,
+            true,
+        );
+        let initial_thread_fps: Vec<TimelineRowFingerprint> = initial_thread_items
+            .into_iter()
+            .zip(initial_thread_groupings)
+            .zip(initial_thread_dividers)
+            .map(|((item, grouping), divider)| {
+                TimelineRowFingerprint::from_item(item)
+                    .with_grouping(grouping)
+                    .with_date_divider(divider)
+            })
+            .collect();
+
+        let main_timeline_list =
+            ListState::new(initial_main_fps.len(), ListAlignment::Bottom, px(240.0));
+        // Align Thread Drawer from the top so 1-message / short threads never sit at the bottom
+        // with empty dead space above them.
+        let thread_timeline_list =
+            ListState::new(initial_thread_fps.len(), ListAlignment::Top, px(160.0));
+
+        // Track scroll-up state for Jump-to-Latest pill and auto-paginate backward at index 0.
+        let weak_for_scroll = cx.weak_entity();
+        main_timeline_list.set_scroll_handler(move |event, _window, cx| {
+            let _ = weak_for_scroll.update(cx, |shell, cx| {
+                let was_scrolled = shell.main_timeline_scrolled_up;
+                shell.main_timeline_scrolled_up = event.is_scrolled;
+                if !event.is_scrolled {
+                    shell.main_unread_while_scrolled = 0;
+                }
+                if event.is_scrolled && event.visible_range.start == 0 {
+                    let room_id = shell.state.active_room_id.clone();
+                    if let Some(tl) = shell.state.room_timeline(&room_id) {
+                        if tl.has_more_back && !tl.loading_back {
+                            shell.dispatch(CoreCommand::PaginateBack { room_id, limit: 50 });
+                        }
+                    }
+                }
+                if was_scrolled != shell.main_timeline_scrolled_up {
+                    cx.notify();
+                }
+            });
+        });
+
+        let mut subscriptions = Vec::new();
+
+        // Login form field subscriptions (Tab cycling & Enter submission)
+        let login_entities = [
+            login_form.homeserver_input.clone(),
+            login_form.username_input.clone(),
+            login_form.password_input.clone(),
+            login_form.store_passphrase_input.clone(),
+        ];
+        for (idx, ent) in login_entities.into_iter().enumerate() {
+            subscriptions.push(cx.subscribe_in(
+                &ent,
+                window,
+                move |this, _, event: &InputEvent, window, cx| {
+                    if *event == InputEvent::Changed && idx == 0 {
+                        cx.notify();
+                    }
+                    if this.login_form.handle_field_event(idx, event, window, cx)
+                        && !matches!(
+                            this.state.auth,
+                            AuthState::Discovering { .. }
+                                | AuthState::Authenticating { .. }
+                                | AuthState::AwaitingOAuthBrowser { .. }
+                        )
+                        && !this.login_form.pending_keyring_lookup
+                    {
+                        if idx == 0 && this.login_form.auth_mode == LoginAuthMode::AutoOAuth {
+                            let current_hs = this
+                                .login_form
+                                .homeserver_input
+                                .read(cx)
+                                .text()
+                                .trim()
+                                .to_owned();
+                            let disc = this
+                                .state
+                                .auth_discovery
+                                .as_ref()
+                                .filter(|d| d.input == current_hs)
+                                .cloned();
+                            match disc {
+                                None => this.discover_homeserver_auth(cx),
+                                Some(d) if d.oauth_supported => this.start_oauth_login(cx),
+                                Some(_) => this.submit_login_form(cx),
+                            }
+                        } else if idx == 3 && this.login_form.auth_mode == LoginAuthMode::AutoOAuth
+                        {
+                            let current_hs = this
+                                .login_form
+                                .homeserver_input
+                                .read(cx)
+                                .text()
+                                .trim()
+                                .to_owned();
+                            if this
+                                .state
+                                .auth_discovery
+                                .as_ref()
+                                .is_some_and(|d| d.input == current_hs && d.oauth_supported)
+                            {
+                                this.start_oauth_login(cx);
+                            } else {
+                                this.submit_login_form(cx);
+                            }
+                        } else {
+                            this.submit_login_form(cx);
+                        }
+                    }
+                },
+            ));
+        }
+
+        // Inline edit, quick reaction filter, and recovery key Enter/filter subscriptions
+        subscriptions.push(cx.subscribe_in(
+            &inline_edit_input,
+            window,
+            |this, ent, event: &InputEvent, window, cx| match event {
+                InputEvent::Submit => this.save_inline_edit(window, cx),
+                InputEvent::MoveUp => {
+                    ent.update(cx, |inp, cx| {
+                        inp.move_line_up(cx);
+                    });
+                }
+                InputEvent::MoveDown => {
+                    ent.update(cx, |inp, cx| {
+                        inp.move_line_down(cx);
+                    });
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &reaction_picker_filter,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if *event == InputEvent::Changed {
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &recovery_key_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if *event == InputEvent::Submit && !this.state.recovery_busy {
+                    this.submit_recover_encryption(false, cx);
+                }
+            },
+        ));
+
+        // Verification form field subscriptions
+        let ver_entities = [
+            verification_form.bootstrap_password_input.clone(),
+            verification_form.target_user_input.clone(),
+            verification_form.target_device_input.clone(),
+        ];
+        for (idx, ent) in ver_entities.into_iter().enumerate() {
+            subscriptions.push(cx.subscribe_in(
+                &ent,
+                window,
+                move |this, _, event: &InputEvent, window, cx| {
+                    if this
+                        .verification_form
+                        .handle_field_event(idx, event, window, cx)
+                    {
+                        if idx == 0 {
+                            let raw = this
+                                .verification_form
+                                .bootstrap_password_input
+                                .read(cx)
+                                .text()
+                                .to_owned();
+                            let password = if raw.is_empty() {
+                                None
+                            } else {
+                                Some(SecretString::new(raw))
+                            };
+                            this.dispatch(CoreCommand::BootstrapCrossSigning { password });
+                        } else {
+                            this.submit_start_verification(cx);
+                        }
+                    }
+                },
+            ));
+        }
+
+        // Main composer inline `:shortcode:` autocomplete + Enter submission + focus border sync
+        subscriptions.push(cx.subscribe_in(
+            &composer_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                this.handle_composer_input_event(PickerTarget::Main, event, window, cx);
+            },
+        ));
+        let main_composer_focus = composer_input.read(cx).focus_handle(cx);
+        subscriptions.push(cx.on_focus(&main_composer_focus, window, |_, _, cx| {
+            cx.notify();
+        }));
+        subscriptions.push(cx.on_blur(&main_composer_focus, window, |_, _, cx| {
+            cx.notify();
+        }));
+
+        // Thread composer inline `:shortcode:` autocomplete + Enter submission + focus border sync
+        subscriptions.push(cx.subscribe_in(
+            &thread_composer_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                this.handle_composer_input_event(PickerTarget::Thread, event, window, cx);
+            },
+        ));
+        let thread_composer_focus = thread_composer_input.read(cx).focus_handle(cx);
+        subscriptions.push(cx.on_focus(&thread_composer_focus, window, |_, _, cx| {
+            cx.notify();
+        }));
+        subscriptions.push(cx.on_blur(&thread_composer_focus, window, |_, _, cx| {
+            cx.notify();
+        }));
+
+        // Emoji picker filter live re-render
+        let picker_filter = emoji_picker.filter_input.clone();
+        subscriptions.push(cx.subscribe_in(
+            &picker_filter,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if *event == InputEvent::Changed {
+                    cx.notify();
+                }
+            },
+        ));
+
+        // Pack manager shortcode live validation re-render
+        let pm_sc_input = pack_manager_form.upload_shortcode_input.clone();
+        subscriptions.push(cx.subscribe_in(
+            &pm_sc_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if *event == InputEvent::Changed {
+                    this.pack_manager_form.validation_error = None;
+                    cx.notify();
+                }
+            },
+        ));
+
+        // Create / Join Room modal field subscriptions (Tab cycling & Enter submission)
+        let room_create_entities = [
+            room_modal_form.room_name_input.clone(),
+            room_modal_form.invites_input.clone(),
+        ];
+        for (idx, ent) in room_create_entities.into_iter().enumerate() {
+            subscriptions.push(cx.subscribe_in(
+                &ent,
+                window,
+                move |this, _, event: &InputEvent, window, cx| {
+                    if this
+                        .room_modal_form
+                        .handle_create_field_event(idx, event, window, cx)
+                    {
+                        this.submit_create_room_form(window, cx);
+                    }
+                },
+            ));
+        }
+        let room_join_ent = room_modal_form.join_target_input.clone();
+        subscriptions.push(cx.subscribe_in(
+            &room_join_ent,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Changed => {
+                    this.room_modal_form.validation_error = None;
+                    cx.notify();
+                }
+                InputEvent::Submit => {
+                    this.submit_join_room_form(window, cx);
+                }
+                _ => {}
+            },
+        ));
+
+        // Quick-Jump search palette keyboard navigation & Enter selection
+        subscriptions.push(cx.subscribe_in(
+            &quick_jump_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Changed => {
+                    this.quick_jump_selected_idx = 0;
+                    cx.notify();
+                }
+                InputEvent::MoveUp => {
+                    this.quick_jump_selected_idx = this.quick_jump_selected_idx.saturating_sub(1);
+                    cx.notify();
+                }
+                InputEvent::MoveDown => {
+                    let query = this.quick_jump_input.read(cx).text().to_owned();
+                    let count = rank_quick_jump_rooms(&this.state, &query).len();
+                    if count > 0 {
+                        this.quick_jump_selected_idx =
+                            (this.quick_jump_selected_idx + 1).min(count - 1);
+                    }
+                    cx.notify();
+                }
+                InputEvent::Submit => {
+                    let query = this.quick_jump_input.read(cx).text().to_owned();
+                    let candidates = rank_quick_jump_rooms(&this.state, &query);
+                    if let Some(chosen) = candidates
+                        .get(this.quick_jump_selected_idx)
+                        .or_else(|| candidates.first())
+                    {
+                        this.activate_quick_jump_room(
+                            chosen.room_id.clone(),
+                            chosen.is_invited,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                _ => {}
+            },
+        ));
+
+        // Encoder rack bitrate field subscriptions
+        let rack_br_input = encoder_rack_form.bitrate_input.clone();
+        subscriptions.push(cx.subscribe_in(
+            &rack_br_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Changed => {
+                    this.encoder_rack_form.bitrate_custom = true;
+                    this.encoder_rack_form.validation_error = None;
+                }
+                InputEvent::Submit => {
+                    let is_sharing = this.rtc_state.active_screenshare.is_some();
+                    this.submit_screenshare_config(is_sharing, cx);
+                }
+                _ => {}
+            },
+        ));
+
+        // Push-to-Talk shortcut input submission
+        subscriptions.push(cx.subscribe_in(
+            &ptt_shortcut_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if *event == InputEvent::Submit {
+                    let trig = this.ptt_shortcut_input.read(cx).text().trim().to_owned();
+                    if !trig.is_empty() {
+                        this.dispatch_rtc(RtcViewCommand::SetPttShortcut(trig));
+                    }
+                }
+            },
+        ));
+
+        // Re-attach any active remote video streams if window was restored from tray.
+        let available_video_streams: Vec<(String, String)> =
+            initial_video_streams.keys().cloned().collect();
+        let active_video_stream = initial_video_streams.iter().next().map(|(key, rx)| {
+            video_viewport.update(cx, |vp, cx| {
+                vp.attach_stream(key.clone(), rx.clone(), Some(window), cx);
+            });
+            key.clone()
+        });
+
+        let initial_modal = if should_show_dual_gpu_modal(
+            &initial_rtc_state.hardware,
+            &initial_rtc_state.graphics_prefs,
+        ) {
+            Some(ActiveModal::DualGpuSetup)
+        } else {
+            None
+        };
+
+        // Focus initial input depending on auth state
+        if matches!(initial_state.auth, AuthState::LoggedIn(_)) {
+            composer_input.read(cx).focus(window);
+        } else {
+            login_form.focus_initial(window, cx);
+        }
+
+        let prev_main_room_id = initial_state.active_room_id.clone();
+        let prev_thread_scope_id = format!(
+            "{}::{}",
+            initial_state.active_room_id,
+            initial_state.active_thread_root_id.as_deref().unwrap_or("")
+        );
+        let last_seen_verification_flow_id = initial_state
+            .verification
+            .as_ref()
+            .map(|v| v.flow_id.clone());
+
+        // Drop all decoded GPU RenderImages cleanly when the shell closes (including close-to-tray).
+        cx.on_release(|shell, cx| {
+            shell.clear_gpu_resources(None, cx);
+        })
+        .detach();
+
+        let local_key = local_preview_stream_key();
+        let mut local_preview = LocalPreviewUiState {
+            attached: initial_video_streams.contains_key(&local_key),
+            ..Default::default()
+        };
+        let call_stage_expanded =
+            initial_rtc_state.connection.is_active() || !available_video_streams.is_empty();
+        if local_preview.attached {
+            local_preview.last_dispatched_enabled = Some(
+                local_preview.effective_backend_enabled(
+                    active_video_stream
+                        .as_ref()
+                        .is_some_and(is_local_preview_stream_key),
+                    call_stage_expanded,
+                ),
+            );
+        }
+
+        Self {
+            state: initial_state,
+            rtc_state: initial_rtc_state,
+            bridge,
+            rtc_bridge,
+            mic_meter: initial_mic_meter,
+            tray_available,
+            active_modal: initial_modal,
+            user_profile_target: None,
+            settings_tab: SettingsTab::default(),
+            focus_handle,
+            login_form,
+            verification_form,
+            pack_manager_form,
+            room_modal_form,
+            emoji_picker,
+            encoder_rack_form,
+            gpu_setup_form,
+            ptt_shortcut_input,
+            recovery_key_input,
+            recovery_passphrase_input,
+            recovery_key_revealed: false,
+            pending_backup_reset_confirm: false,
+            generated_recovery_key: None,
+            inline_edit_target: None,
+            inline_edit_input,
+            pending_redact_target: None,
+            reaction_picker_target: None,
+            reaction_picker_filter,
+            video_viewport,
+            active_video_stream,
+            available_video_streams,
+            local_preview,
+            call_stage_expanded,
+            encoder_rack_open: false,
+            telemetry_hud_expanded: false,
+            soundboard_panel,
+            soundboard_panel_open: false,
+            main_autocomplete: AutocompleteState::default(),
+            thread_autocomplete: AutocompleteState::default(),
+            composer_input,
+            thread_composer_input,
+            quick_jump_input,
+            quick_jump_selected_idx: 0,
+            main_timeline_list,
+            thread_timeline_list,
+            main_timeline_scrolled_up: false,
+            main_unread_while_scrolled: 0,
+            attachment_downloads: HashMap::new(),
+            media_assets: UiImageCache::new(),
+            private_image_assets: UiImageCache::with_limits(
+                MAX_PRIVATE_PREVIEW_ASSETS,
+                MAX_PRIVATE_PREVIEW_BYTES_BUDGET,
+            ),
+            prev_main_room_id,
+            prev_main_fps: initial_main_fps,
+            prev_thread_scope_id,
+            prev_thread_fps: initial_thread_fps,
+            last_seen_verification_flow_id,
+            next_txn_seq: 0,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    #[inline]
+    pub fn state(&self) -> &AppState {
+        &self.state
+    }
+
+    #[inline]
+    pub fn rtc_state(&self) -> &UiRtcState {
+        &self.rtc_state
+    }
+
+    #[inline]
+    pub fn rtc_bridge(&self) -> RtcViewBridge {
+        self.rtc_bridge.clone()
+    }
+
+    #[inline]
+    pub fn mic_meter(&self) -> UiMicMeter {
+        self.mic_meter
+    }
+
+    #[inline]
+    pub fn tray_available(&self) -> bool {
+        self.tray_available
+    }
+
+    #[inline]
+    pub fn is_settings_open(&self) -> bool {
+        self.active_modal == Some(ActiveModal::Settings)
+    }
+
+    #[inline]
+    pub fn is_quick_jump_open(&self) -> bool {
+        self.active_modal == Some(ActiveModal::QuickJump)
+    }
+
+    #[inline]
+    pub fn is_verification_open(&self) -> bool {
+        self.active_modal == Some(ActiveModal::Verification)
+    }
+
+    #[inline]
+    pub fn is_pack_manager_open(&self) -> bool {
+        self.active_modal == Some(ActiveModal::PackManager)
+    }
+
+    #[inline]
+    pub fn is_room_modal_open(&self) -> bool {
+        self.active_modal == Some(ActiveModal::RoomManager)
+    }
+
+    /// Drops all decoded GPU `RenderImage`s (emoji/stickers + active video viewport textures)
+    /// and halts any idle microphone test cleanly on close-to-tray, logout, or app exit.
+    pub fn clear_gpu_resources(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        if self.mic_meter.testing_idle_mic {
+            self.rtc_bridge.send(RtcViewCommand::SetIdleMicTest(false));
+            self.mic_meter.testing_idle_mic = false;
+        }
+        self.media_assets.clear_all(window.as_deref_mut(), cx);
+        self.private_image_assets
+            .clear_all(window.as_deref_mut(), cx);
+        self.generated_recovery_key = None;
+        self.recovery_key_revealed = false;
+        self.recovery_key_input.update(cx, |inp, cx| inp.clear(cx));
+        self.recovery_passphrase_input
+            .update(cx, |inp, cx| inp.clear(cx));
+        self.video_viewport.update(cx, |vp, cx| {
+            vp.clear_stream(window, cx);
+        });
+        self.active_video_stream = None;
+        self.available_video_streams.clear();
+        self.local_preview.on_detached();
+        if self.local_preview.last_dispatched_enabled == Some(true) {
+            self.local_preview.last_dispatched_enabled = Some(false);
+            self.rtc_bridge
+                .send(RtcViewCommand::SetLocalScreensharePreviewEnabled(false));
+        }
+    }
+
+    pub fn dispatch(&self, cmd: CoreCommand) {
+        self.bridge.send(cmd);
+    }
+
+    pub fn dispatch_rtc(&self, cmd: RtcViewCommand) {
+        self.rtc_bridge.send(cmd);
+    }
+
+    pub fn join_call_in_room(&mut self, room_id: String) {
+        if room_id.trim().is_empty() {
+            return;
+        }
+        self.call_stage_expanded = true;
+        self.dispatch_rtc(RtcViewCommand::JoinCall { room_id });
+    }
+
+    pub fn open_encoder_rack(&mut self, tab: EncoderRackTab, cx: &mut Context<Self>) {
+        let prev_tab = self.encoder_rack_form.tab;
+        let opening_drawer = !self.encoder_rack_open;
+        let targets_empty =
+            self.rtc_state.capture_targets.is_empty() && self.rtc_state.audio_targets.is_empty();
+        self.encoder_rack_form.tab = tab;
+        self.encoder_rack_open = true;
+        if should_refresh_targets_on_encoder_rack_action(
+            opening_drawer,
+            prev_tab,
+            tab,
+            targets_empty,
+        ) {
+            self.dispatch_rtc(RtcViewCommand::RefreshCaptureTargets);
+        }
+        cx.notify();
+    }
+
+    pub fn select_encoder_rack_tab(&mut self, tab: EncoderRackTab, cx: &mut Context<Self>) {
+        let prev_tab = self.encoder_rack_form.tab;
+        let targets_empty =
+            self.rtc_state.capture_targets.is_empty() && self.rtc_state.audio_targets.is_empty();
+        self.encoder_rack_form.tab = tab;
+        if should_refresh_targets_on_encoder_rack_action(false, prev_tab, tab, targets_empty) {
+            self.dispatch_rtc(RtcViewCommand::RefreshCaptureTargets);
+        }
+        cx.notify();
+    }
+
+    pub fn submit_screenshare_config(&mut self, is_update: bool, cx: &mut Context<Self>) {
+        match self
+            .encoder_rack_form
+            .build_validated_config(&self.rtc_state.hardware, cx)
+        {
+            Ok(cfg) => {
+                if is_update {
+                    self.dispatch_rtc(RtcViewCommand::UpdateScreenshare(cfg));
+                } else {
+                    self.dispatch_rtc(RtcViewCommand::StartScreenshare(cfg));
+                }
+            }
+            Err(err) => {
+                self.encoder_rack_form.validation_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn confirm_dual_gpu_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let gpu_id = self.gpu_setup_form.selected_ui_gpu_id.clone();
+        let gpu_device_id = gpu_id
+            .as_deref()
+            .and_then(|id| self.rtc_state.hardware.gpu_by_id(id))
+            .map(|g| g.device_id);
+        let default_encoder = self.gpu_setup_form.selected_encoder;
+        self.encoder_rack_form.draft.preferred_backend = default_encoder;
+        self.dispatch_rtc(RtcViewCommand::SaveGraphicsPreferences {
+            ui_gpu_id: gpu_id,
+            ui_gpu_device_id: gpu_device_id,
+            default_encoder,
+            mark_prompt_completed: true,
+        });
+        if self.active_modal == Some(ActiveModal::DualGpuSetup) {
+            self.active_modal = None;
+        }
+        if matches!(self.state.auth, AuthState::LoggedIn(_)) {
+            self.composer_input.read(cx).focus(window);
+        } else {
+            self.login_form.focus_initial(window, cx);
+        }
+        cx.notify();
+    }
+
+    #[inline]
+    pub fn is_watching_local_preview(&self) -> bool {
+        self.local_preview.attached
+            && self.local_preview.watching
+            && self
+                .active_video_stream
+                .as_ref()
+                .is_some_and(is_local_preview_stream_key)
+    }
+
+    pub fn sync_local_preview_backend_flag(&mut self) {
+        let active_is_local = self
+            .active_video_stream
+            .as_ref()
+            .is_some_and(is_local_preview_stream_key);
+        let eff = self
+            .local_preview
+            .effective_backend_enabled(active_is_local, self.is_call_stage_currently_visible());
+        if self.local_preview.last_dispatched_enabled != Some(eff) {
+            self.local_preview.last_dispatched_enabled = Some(eff);
+            self.dispatch_rtc(RtcViewCommand::SetLocalScreensharePreviewEnabled(eff));
+        }
+    }
+
+    pub fn open_local_preview_context_menu(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        self.local_preview.open_context_menu(x, y);
+        cx.notify();
+    }
+
+    pub fn close_local_preview_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.local_preview.close_context_menu() {
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_local_screenshare_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = !self.is_watching_local_preview();
+        self.set_local_preview_watching(next, window, cx);
+    }
+
+    pub fn set_local_preview_watching(
+        &mut self,
+        watching: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_watching = self.local_preview.watching;
+        self.local_preview.set_watching(watching);
+        if prev_watching != watching {
+            tracing::info!(
+                watching,
+                attached = self.local_preview.attached,
+                "UI local screenshare preview watching toggled"
+            );
+        }
+        let local_key = local_preview_stream_key();
+
+        if watching {
+            if let Some(rx) = cx
+                .try_global::<ForegroundCoordinator>()
+                .and_then(|c| c.attached_video_streams.get(&local_key).cloned())
+            {
+                self.local_preview.attached = true;
+                if !self.available_video_streams.contains(&local_key) {
+                    self.available_video_streams.push(local_key.clone());
+                }
+                self.active_video_stream = Some(local_key.clone());
+                self.call_stage_expanded = true;
+                if self.is_call_stage_currently_visible() {
+                    self.video_viewport.update(cx, |vp, cx| {
+                        vp.attach_stream(local_key, rx, Some(window), cx);
+                    });
+                }
+            }
+        } else if self
+            .active_video_stream
+            .as_ref()
+            .is_some_and(is_local_preview_stream_key)
+        {
+            let remote_fb = cx.try_global::<ForegroundCoordinator>().and_then(|c| {
+                c.attached_video_streams
+                    .iter()
+                    .find(|(k, _)| !is_local_preview_stream_key(k))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+            });
+            if let Some((fb_key, fb_rx)) = remote_fb {
+                self.active_video_stream = Some(fb_key.clone());
+                if self.is_call_stage_currently_visible() {
+                    self.video_viewport.update(cx, |vp, cx| {
+                        vp.attach_stream(fb_key, fb_rx, Some(window), cx);
+                    });
+                }
+            } else {
+                self.active_video_stream = None;
+                self.video_viewport.update(cx, |vp, cx| {
+                    vp.clear_stream(Some(window), cx);
+                });
+            }
+        }
+
+        self.sync_local_preview_backend_flag();
+        cx.notify();
+    }
+
+    pub fn stop_screenshare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        tracing::info!("UI Stop Share triggered");
+        self.local_preview.on_detached();
+        let local_key = local_preview_stream_key();
+        self.available_video_streams.retain(|k| k != &local_key);
+
+        if self
+            .active_video_stream
+            .as_ref()
+            .is_some_and(is_local_preview_stream_key)
+        {
+            let remote_fb = cx.try_global::<ForegroundCoordinator>().and_then(|c| {
+                c.attached_video_streams
+                    .iter()
+                    .find(|(k, _)| !is_local_preview_stream_key(k))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+            });
+            if let Some((fb_key, fb_rx)) = remote_fb {
+                self.active_video_stream = Some(fb_key.clone());
+                if self.is_call_stage_currently_visible() {
+                    self.video_viewport.update(cx, |vp, cx| {
+                        vp.attach_stream(fb_key, fb_rx, Some(window), cx);
+                    });
+                }
+            } else {
+                self.active_video_stream = None;
+                self.video_viewport.update(cx, |vp, cx| {
+                    vp.clear_stream(Some(window), cx);
+                });
+            }
+        }
+
+        self.local_preview.last_dispatched_enabled = Some(false);
+        self.dispatch_rtc(RtcViewCommand::SetLocalScreensharePreviewEnabled(false));
+        self.dispatch_rtc(RtcViewCommand::StopScreenshare);
+        cx.notify();
+    }
+
+    pub fn select_video_stream(
+        &mut self,
+        key: (String, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx_opt = cx
+            .try_global::<ForegroundCoordinator>()
+            .and_then(|c| c.attached_video_streams.get(&key).cloned());
+        if let Some(rx) = rx_opt {
+            if is_local_preview_stream_key(&key) {
+                let prev_watching = self.local_preview.watching;
+                self.local_preview.set_watching(true);
+                if !prev_watching {
+                    tracing::info!(
+                        watching = true,
+                        attached = self.local_preview.attached,
+                        "UI local screenshare preview watching toggled"
+                    );
+                }
+            } else {
+                self.local_preview.close_context_menu();
+            }
+            self.active_video_stream = Some(key.clone());
+            if self.is_call_stage_currently_visible() {
+                self.video_viewport.update(cx, |vp, cx| {
+                    vp.attach_stream(key, rx, Some(window), cx);
+                });
+            }
+            self.sync_local_preview_backend_flag();
+            cx.notify();
+        }
+    }
+
+    pub fn is_call_stage_currently_visible(&self) -> bool {
+        let is_voice_room = self
+            .state
+            .active_room()
+            .is_some_and(|r| r.kind == ratrix_core::RoomKind::Voice);
+        crate::layouts::shared::CallUiVisibility::compute(
+            self.state.layout,
+            self.rtc_state.connection.is_active(),
+            self.call_stage_expanded,
+            &self.state.active_room_id,
+            self.rtc_state.active_room_id.as_deref(),
+            is_voice_room,
+        )
+        .call_stage_visible
+    }
+
+    pub fn sync_video_viewport_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_call_stage_currently_visible() {
+            let active_is_local = self
+                .active_video_stream
+                .as_ref()
+                .is_some_and(is_local_preview_stream_key);
+            if active_is_local {
+                let needs_clear = {
+                    let vp = self.video_viewport.read(cx);
+                    vp.active_stream_key().is_some() || vp.has_retained_images()
+                };
+                if needs_clear {
+                    self.video_viewport.update(cx, |vp, cx| {
+                        vp.clear_stream(Some(window), cx);
+                    });
+                }
+            } else {
+                let needs_suspend = {
+                    let vp = self.video_viewport.read(cx);
+                    vp.active_stream_key().is_some() || vp.has_retained_images()
+                };
+                if needs_suspend {
+                    self.video_viewport.update(cx, |vp, cx| {
+                        vp.suspend_stream(Some(window), cx);
+                    });
+                }
+            }
+            self.sync_local_preview_backend_flag();
+            return;
+        }
+
+        if let Some(key) = self.active_video_stream.clone() {
+            if is_local_preview_stream_key(&key) && !self.local_preview.watching {
+                self.sync_local_preview_backend_flag();
+                return;
+            }
+            let already_attached = self.video_viewport.read(cx).active_stream_key() == Some(&key);
+            if !already_attached {
+                let rx_opt = cx
+                    .try_global::<ForegroundCoordinator>()
+                    .and_then(|c| c.attached_video_streams.get(&key).cloned());
+                if let Some(rx) = rx_opt {
+                    self.video_viewport.update(cx, |vp, cx| {
+                        vp.attach_stream(key, rx, Some(window), cx);
+                    });
+                }
+            }
+        }
+        self.sync_local_preview_backend_flag();
+    }
+
+    pub fn set_call_stage_expanded(
+        &mut self,
+        expanded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.call_stage_expanded = expanded;
+        self.sync_video_viewport_visibility(window, cx);
+        cx.notify();
+    }
+
+    pub fn focus_active_call_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(call_room_id) = self.rtc_state.active_room_id.clone() {
+            if self.state.active_room_id != call_room_id {
+                self.dispatch(CoreCommand::SelectRoom(call_room_id));
+            }
+        }
+        self.call_stage_expanded = true;
+        self.sync_video_viewport_visibility(window, cx);
+        cx.notify();
+    }
+
+    pub fn apply_rtc_state_snapshot(
+        &mut self,
+        next_rtc: Arc<UiRtcState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_active = self.rtc_state.connection.is_active();
+        let is_active = next_rtc.connection.is_active();
+        let was_sharing = self.rtc_state.active_screenshare.is_some();
+        let is_sharing = next_rtc.active_screenshare.is_some();
+
+        self.encoder_rack_form
+            .coerce_for_hardware(&next_rtc.hardware);
+
+        if was_sharing && !is_sharing {
+            tracing::info!("UI screenshare state reset after Stop Share");
+            self.local_preview.close_context_menu();
+            if self
+                .active_video_stream
+                .as_ref()
+                .is_some_and(is_local_preview_stream_key)
+            {
+                self.active_video_stream = None;
+                self.video_viewport.update(cx, |vp, cx| {
+                    vp.clear_stream(Some(window), cx);
+                });
+            }
+        }
+
+        if !was_active && is_active {
+            self.call_stage_expanded = true;
+        } else if !is_active {
+            self.local_preview.on_detached();
+            let has_stale_media = was_active
+                || self.active_video_stream.is_some()
+                || !self.available_video_streams.is_empty()
+                || !self.soundboard_panel.active_pads.is_empty()
+                || self.telemetry_hud_expanded
+                || {
+                    let vp = self.video_viewport.read(cx);
+                    vp.has_retained_images() || vp.active_stream_key().is_some()
+                };
+            if has_stale_media {
+                self.telemetry_hud_expanded = false;
+                self.soundboard_panel.active_pads.clear();
+                self.available_video_streams.clear();
+                self.active_video_stream = None;
+                self.video_viewport.update(cx, |vp, cx| {
+                    vp.clear_stream(Some(window), cx);
+                });
+            }
+        }
+        if !should_show_dual_gpu_modal(&next_rtc.hardware, &next_rtc.graphics_prefs)
+            && self.active_modal == Some(ActiveModal::DualGpuSetup)
+        {
+            self.active_modal = None;
+        }
+        self.rtc_state = next_rtc;
+        if is_active {
+            self.sync_video_viewport_visibility(window, cx);
+        } else {
+            self.sync_local_preview_backend_flag();
+        }
+        cx.notify();
+    }
+
+    pub fn pick_soundboard_audio_file(&mut self, cx: &mut Context<Self>) {
+        let paths_rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select WAV, OGG/Opus, FLAC, or MP3 sound clip (<= 2 MiB)".into()),
+        });
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths_rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let res = bg
+                .spawn(async move {
+                    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                    if bytes.len() > MAX_SOUNDBOARD_UPLOAD_BYTES {
+                        return Err(format!(
+                            "Audio file exceeds 2 MiB limit ({} bytes).",
+                            bytes.len()
+                        ));
+                    }
+                    let mime_type = sniff_audio_mime(&bytes)
+                        .ok_or_else(|| {
+                            "Unsupported audio file (expected WAV, OGG/Opus, FLAC, or MP3)."
+                                .to_owned()
+                        })?
+                        .to_owned();
+                    validate_soundboard_audio_mime(&mime_type)?;
+                    let filename = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("clip.wav")
+                        .to_owned();
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(sanitize_stem_to_shortcode)
+                        .unwrap_or_default();
+                    Ok::<_, String>((
+                        StagedSoundboardAudio {
+                            filename,
+                            mime_type,
+                            bytes: Arc::from(bytes),
+                        },
+                        stem,
+                    ))
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok((staged, stem)) => {
+                        shell.soundboard_panel.upload.staged_file = Some(staged);
+                        shell.soundboard_panel.upload.upload_error = None;
+                        if shell
+                            .soundboard_panel
+                            .shortcode_input
+                            .read(cx)
+                            .text()
+                            .trim()
+                            .is_empty()
+                            && !stem.is_empty()
+                        {
+                            shell
+                                .soundboard_panel
+                                .shortcode_input
+                                .update(cx, |inp, cx| inp.set_text(stem, cx));
+                        }
+                    }
+                    Err(err) => {
+                        shell.soundboard_panel.upload.upload_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn submit_soundboard_upload(&mut self, room_id: &str, cx: &mut Context<Self>) {
+        let shortcode_raw = self
+            .soundboard_panel
+            .shortcode_input
+            .read(cx)
+            .text()
+            .to_owned();
+        if let Ok(cmd) = self
+            .soundboard_panel
+            .upload
+            .validate_and_begin_submit(room_id, &shortcode_raw)
+        {
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn handle_soundboard_playback_started(
+        &mut self,
+        shortcode: String,
+        sender_user_id: String,
+        duration_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.soundboard_panel.next_flash_generation =
+            self.soundboard_panel.next_flash_generation.wrapping_add(1);
+        let generation = self.soundboard_panel.next_flash_generation;
+        self.soundboard_panel.active_pads.insert(
+            shortcode.clone(),
+            ActivePadFlash {
+                generation,
+                sender_user_id,
+            },
+        );
+        cx.notify();
+
+        let timer_ms = duration_ms.clamp(250, 15_000);
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            bg.timer(Duration::from_millis(timer_ms)).await;
+            let _ = this.update(cx, |shell, cx| {
+                let matches_gen = shell
+                    .soundboard_panel
+                    .active_pads
+                    .get(&shortcode)
+                    .is_some_and(|flash| flash.generation == generation);
+                if matches_gen {
+                    shell.soundboard_panel.active_pads.remove(&shortcode);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn handle_soundboard_error(&mut self, message: String, cx: &mut Context<Self>) {
+        // Guard #3: record inline error without clearing `upload_open`, `staged_file`, or `shortcode_input`.
+        self.soundboard_panel.upload.record_backend_error(message);
+        cx.notify();
+    }
+
+    pub fn apply_rtc_telemetry(
+        &mut self,
+        telemetry: crate::rtc_bridge::UiCallTelemetry,
+        cx: &mut Context<Self>,
+    ) {
+        let mut updated = (*self.rtc_state).clone();
+        updated.telemetry = telemetry;
+        self.rtc_state = Arc::new(updated);
+        if self.rtc_state.connection.is_active() || self.call_stage_expanded {
+            cx.notify();
+        }
+    }
+
+    pub fn apply_mic_meter(&mut self, meter: UiMicMeter, cx: &mut Context<Self>) {
+        self.mic_meter = meter;
+        if (self.active_modal == Some(ActiveModal::Settings)
+            && self.settings_tab == SettingsTab::Audio)
+            || self.rtc_state.connection.is_active()
+        {
+            cx.notify();
+        }
+    }
+
+    pub fn attach_remote_video_stream(
+        &mut self,
+        key: (String, String),
+        frames: UiVideoFrameReceiver,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.available_video_streams.contains(&key) {
+            self.available_video_streams.push(key.clone());
+        }
+        if self.active_video_stream.is_none() || self.active_video_stream.as_ref() == Some(&key) {
+            self.active_video_stream = Some(key.clone());
+            self.set_call_stage_expanded(true, window, cx);
+            if self.is_call_stage_currently_visible() {
+                self.video_viewport.update(cx, |vp, cx| {
+                    vp.attach_stream(key, frames, Some(window), cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn attach_local_screenshare_preview(
+        &mut self,
+        frames: UiVideoFrameReceiver,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = local_preview_stream_key();
+        self.local_preview.on_attached();
+        if !self.available_video_streams.contains(&key) {
+            self.available_video_streams.push(key.clone());
+        }
+        if self.active_video_stream.is_none() || self.active_video_stream.as_ref() == Some(&key) {
+            self.active_video_stream = Some(key.clone());
+            self.set_call_stage_expanded(true, window, cx);
+            if self.is_call_stage_currently_visible() {
+                self.video_viewport.update(cx, |vp, cx| {
+                    vp.attach_stream(key, frames, Some(window), cx);
+                });
+            }
+        }
+        self.sync_local_preview_backend_flag();
+        cx.notify();
+    }
+
+    pub fn detach_local_screenshare_preview(
+        &mut self,
+        fallback: Option<((String, String), UiVideoFrameReceiver)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let local_key = local_preview_stream_key();
+        self.local_preview.on_detached();
+        self.available_video_streams.retain(|k| k != &local_key);
+        if self.active_video_stream.as_ref() == Some(&local_key) {
+            if let Some((fb_key, fb_rx)) = fallback {
+                self.active_video_stream = Some(fb_key.clone());
+                if self.is_call_stage_currently_visible() {
+                    self.video_viewport.update(cx, |vp, cx| {
+                        vp.attach_stream(fb_key, fb_rx, Some(window), cx);
+                    });
+                }
+            } else {
+                self.active_video_stream = None;
+                self.video_viewport.update(cx, |vp, cx| {
+                    vp.clear_stream(Some(window), cx);
+                });
+            }
+        }
+        self.sync_local_preview_backend_flag();
+        cx.notify();
+    }
+
+    pub fn detach_remote_video_stream(
+        &mut self,
+        key: &(String, String),
+        fallback: Option<((String, String), UiVideoFrameReceiver)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.available_video_streams.retain(|k| k != key);
+        if self.active_video_stream.as_ref() == Some(key) {
+            let usable_fallback = fallback.filter(|(fb_key, _)| {
+                !is_local_preview_stream_key(fb_key) || self.local_preview.watching
+            });
+            if let Some((fb_key, fb_rx)) = usable_fallback {
+                self.active_video_stream = Some(fb_key.clone());
+                self.video_viewport.update(cx, |vp, cx| {
+                    vp.attach_stream(fb_key, fb_rx, Some(window), cx);
+                });
+            } else {
+                self.active_video_stream = None;
+                self.video_viewport.update(cx, |vp, cx| {
+                    vp.clear_stream(Some(window), cx);
+                });
+            }
+        }
+        self.sync_local_preview_backend_flag();
+        cx.notify();
+    }
+
+    fn row_fingerprint_for(
+        &self,
+        item: &TimelineEventItem,
+        grouping: TimelineRowGrouping,
+        date_divider: Option<String>,
+    ) -> TimelineRowFingerprint {
+        let key = (item.room_id.clone(), item.event_id.clone());
+        let is_editing = self.inline_edit_target.as_ref() == Some(&key);
+        let is_confirming = self.pending_redact_target.as_ref() == Some(&key);
+        let is_picker = self.reaction_picker_target.as_ref() == Some(&key);
+        let preview_tag = self
+            .private_image_assets
+            .state_tag(&private_asset_key(&item.room_id, &item.event_id));
+        TimelineRowFingerprint::from_item(item)
+            .with_grouping(grouping)
+            .with_date_divider(date_divider)
+            .with_ui_flags(is_editing, is_confirming, is_picker, preview_tag)
+    }
+
+    pub fn scroll_main_timeline_to_bottom(&mut self, cx: &mut Context<Self>) {
+        let count = self.state.main_timeline_for_active_room().len();
+        self.main_timeline_list.reset(count);
+        self.main_timeline_scrolled_up = false;
+        self.main_unread_while_scrolled = 0;
+        cx.notify();
+    }
+
+    pub fn sync_timeline_lists(&mut self) {
+        let next_room_id = self.state.active_room_id.clone();
+        let main_items = self.state.main_timeline_for_active_room();
+        let main_dividers = compute_row_date_dividers(&main_items);
+        let main_groupings =
+            compute_row_groupings_with_dividers(&main_items, &main_dividers, false);
+        let next_main_fps: Vec<TimelineRowFingerprint> = main_items
+            .into_iter()
+            .zip(main_groupings)
+            .zip(main_dividers)
+            .map(|((item, grouping), divider)| self.row_fingerprint_for(item, grouping, divider))
+            .collect();
+
+        if self.prev_main_room_id != next_room_id {
+            self.main_timeline_scrolled_up = false;
+            self.main_unread_while_scrolled = 0;
+        } else if self.main_timeline_scrolled_up && next_main_fps.len() > self.prev_main_fps.len() {
+            // Only count tail appends (not backward history prepends) as new unread messages.
+            let was_tail_append = self
+                .prev_main_fps
+                .first()
+                .zip(next_main_fps.first())
+                .is_some_and(|(a, b)| a.event_id == b.event_id);
+            if was_tail_append {
+                self.main_unread_while_scrolled = self
+                    .main_unread_while_scrolled
+                    .saturating_add(next_main_fps.len() - self.prev_main_fps.len());
+            }
+        }
+
+        for op in compute_timeline_sync_ops(
+            &self.prev_main_room_id,
+            &next_room_id,
+            &self.prev_main_fps,
+            &next_main_fps,
+        ) {
+            match op {
+                TimelineSyncOp::Reset(count) => self.main_timeline_list.reset(count),
+                TimelineSyncOp::Splice { range, new_count } => {
+                    self.main_timeline_list.splice(range, new_count)
+                }
+            }
+        }
+        self.prev_main_room_id = next_room_id.clone();
+        self.prev_main_fps = next_main_fps;
+
+        let next_thread_scope_id = format!(
+            "{}::{}",
+            next_room_id,
+            self.state.active_thread_root_id.as_deref().unwrap_or("")
+        );
+        let thread_items = self.state.thread_timeline_for_active_room();
+        let thread_dividers = compute_row_date_dividers(&thread_items);
+        let thread_groupings =
+            compute_row_groupings_with_dividers(&thread_items, &thread_dividers, true);
+        let next_thread_fps: Vec<TimelineRowFingerprint> = thread_items
+            .into_iter()
+            .zip(thread_groupings)
+            .zip(thread_dividers)
+            .map(|((item, grouping), divider)| self.row_fingerprint_for(item, grouping, divider))
+            .collect();
+        for op in compute_timeline_sync_ops(
+            &self.prev_thread_scope_id,
+            &next_thread_scope_id,
+            &self.prev_thread_fps,
+            &next_thread_fps,
+        ) {
+            match op {
+                TimelineSyncOp::Reset(count) => self.thread_timeline_list.reset(count),
+                TimelineSyncOp::Splice { range, new_count } => {
+                    self.thread_timeline_list.splice(range, new_count)
+                }
+            }
+        }
+        self.prev_thread_scope_id = next_thread_scope_id;
+        self.prev_thread_fps = next_thread_fps;
+    }
+
+    fn clear_sensitive_recovery_inputs(&mut self, cx: &mut Context<Self>) {
+        self.generated_recovery_key = None;
+        self.recovery_key_revealed = false;
+        self.pending_backup_reset_confirm = false;
+        self.recovery_key_input.update(cx, |inp, cx| {
+            inp.set_masked(true, cx);
+            inp.clear(cx);
+        });
+        self.recovery_passphrase_input
+            .update(cx, |inp, cx| inp.clear(cx));
+    }
+
+    pub fn apply_state_snapshot(
+        &mut self,
+        next_state: Arc<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_logged_in = matches!(self.state.auth, AuthState::LoggedIn(_));
+        let is_logged_in = matches!(next_state.auth, AuthState::LoggedIn(_));
+        let private_cache_wiped = (self.state.cache_stats.private_ram_bytes_used > 0
+            && next_state.cache_stats.private_ram_bytes_used == 0)
+            || (self.state.cache_stats.private_disk_bytes_used > 0
+                && next_state.cache_stats.private_disk_bytes_used == 0);
+
+        let room_changed = self.state.active_room_id != next_state.active_room_id;
+        let layout_changed = self.state.layout != next_state.layout;
+        if room_changed {
+            self.inline_edit_target = None;
+            self.pending_redact_target = None;
+            self.reaction_picker_target = None;
+            if self.rtc_state.connection.is_active()
+                && self.rtc_state.active_room_id.as_deref()
+                    != Some(next_state.active_room_id.as_str())
+                && next_state.layout != LayoutMode::LayoutB
+            {
+                self.call_stage_expanded = false;
+            }
+        }
+
+        // 1 & 2. Reconcile main and thread timeline virtualization (handled cleanly after `self.state` swaps,
+        // or swap `self.state` first while keeping `was_logged_in` / `private_cache_wiped` flags).
+        // Keep verification & placeholder updates aligned before calling `sync_timeline_lists`.
+        if let Some(ref ver) = next_state.verification {
+            if self.last_seen_verification_flow_id.as_deref() != Some(ver.flow_id.as_str()) {
+                self.last_seen_verification_flow_id = Some(ver.flow_id.clone());
+                self.verification_form.force_new_flow = false;
+                if is_logged_in {
+                    self.active_modal = Some(ActiveModal::Verification);
+                }
+            }
+        }
+
+        if let Some(room) = next_state.active_room() {
+            let ph = format!("Message #{}...", room.name);
+            self.composer_input
+                .update(cx, |input, cx| input.set_placeholder(ph, cx));
+        }
+
+        self.state = next_state;
+        if room_changed || layout_changed {
+            self.sync_video_viewport_visibility(window, cx);
+        }
+        if private_cache_wiped {
+            self.private_image_assets.clear_all(Some(window), cx);
+        }
+        self.sync_timeline_lists();
+
+        let resolved_sb = self.state.resolved_soundboard_for_active_room();
+        if self
+            .soundboard_panel
+            .upload
+            .reconcile_uploaded(&resolved_sb.clips)
+        {
+            self.soundboard_panel
+                .shortcode_input
+                .update(cx, |inp, cx| inp.set_text(String::new(), cx));
+        }
+
+        // 5. Auth transition focus management & secret scrubbing
+        if !was_logged_in && is_logged_in {
+            self.login_form.clear_sensitive(cx);
+            self.login_form.validation_error = None;
+            if self.active_modal.is_none() {
+                self.composer_input.read(cx).focus(window);
+            }
+        } else if was_logged_in && !is_logged_in {
+            self.active_modal = None;
+            self.user_profile_target = None;
+            self.pending_backup_reset_confirm = false;
+            self.emoji_picker.open_target = None;
+            self.inline_edit_target = None;
+            self.pending_redact_target = None;
+            self.reaction_picker_target = None;
+            self.main_autocomplete = AutocompleteState::default();
+            self.thread_autocomplete = AutocompleteState::default();
+            self.attachment_downloads.clear();
+            self.soundboard_panel.active_pads.clear();
+            self.soundboard_panel.upload.reset_and_close();
+            self.soundboard_panel_open = false;
+            self.room_modal_form.reset(cx);
+            self.clear_gpu_resources(Some(window), cx);
+            self.login_form.focus_initial(window, cx);
+        }
+
+        cx.notify();
+    }
+
+    pub fn restore_workspace_focus(&self, window: &mut Window, cx: &Context<Self>) {
+        if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
+            self.login_form.focus_initial(window, cx);
+        } else if self.state.active_thread_root_id.is_some() {
+            self.thread_composer_input.read(cx).focus(window);
+        } else if !self.state.active_room_id.is_empty() {
+            self.composer_input.read(cx).focus(window);
+        } else {
+            window.focus(&self.focus_handle);
+        }
+    }
+
+    pub fn open_user_profile(
+        &mut self,
+        user_id: String,
+        preferred_display_name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if user_id.trim().is_empty() {
+            return;
+        }
+        self.emoji_picker.open_target = None;
+        self.reaction_picker_target = None;
+        self.user_profile_target = Some(UserProfileTarget::from_state(
+            &self.state,
+            user_id,
+            preferred_display_name,
+        ));
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn close_user_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.user_profile_target.take().is_some() {
+            self.restore_workspace_focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn start_verification_for_user(
+        &mut self,
+        user_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
+            return;
+        }
+        self.user_profile_target = None;
+        self.emoji_picker.open_target = None;
+        self.verification_form.force_new_flow = true;
+        self.verification_form
+            .target_user_input
+            .update(cx, |inp, cx| inp.set_text(user_id, cx));
+        self.verification_form
+            .target_device_input
+            .update(cx, |inp, cx| inp.clear(cx));
+        self.active_modal = Some(ActiveModal::Verification);
+        self.verification_form.focus_initial(window, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal == Some(ActiveModal::Settings) {
+            self.close_modal(window, cx);
+        } else {
+            self.user_profile_target = None;
+            self.emoji_picker.open_target = None;
+            self.active_modal = Some(ActiveModal::Settings);
+            window.focus(&self.focus_handle);
+            cx.notify();
+        }
+    }
+
+    pub fn open_settings_tab(
+        &mut self,
+        tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.user_profile_target = None;
+        self.emoji_picker.open_target = None;
+        self.settings_tab = tab;
+        self.active_modal = Some(ActiveModal::Settings);
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn toggle_quick_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
+            return;
+        }
+        if self.active_modal == Some(ActiveModal::QuickJump) {
+            self.close_modal(window, cx);
+        } else {
+            self.user_profile_target = None;
+            self.active_modal = Some(ActiveModal::QuickJump);
+            self.quick_jump_selected_idx = 0;
+            self.quick_jump_input
+                .update(cx, |input, cx| input.clear(cx));
+            self.quick_jump_input.read(cx).focus(window);
+            cx.notify();
+        }
+    }
+
+    pub fn open_verification(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
+            return;
+        }
+        self.user_profile_target = None;
+        self.emoji_picker.open_target = None;
+        self.active_modal = Some(ActiveModal::Verification);
+        if self.state.verification.is_none() {
+            self.verification_form.focus_initial(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn open_pack_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
+            return;
+        }
+        self.user_profile_target = None;
+        self.emoji_picker.open_target = None;
+        self.pack_manager_form.validation_error = None;
+        self.active_modal = Some(ActiveModal::PackManager);
+        self.pack_manager_form.focus_initial(window, cx);
+        cx.notify();
+    }
+
+    pub fn open_room_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
+            return;
+        }
+        self.user_profile_target = None;
+        self.emoji_picker.open_target = None;
+        self.room_modal_form.validation_error = None;
+        self.active_modal = Some(ActiveModal::RoomManager);
+        self.room_modal_form.focus_active_tab(window, cx);
+        cx.notify();
+    }
+
+    pub fn submit_create_room_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name_raw = self
+            .room_modal_form
+            .room_name_input
+            .read(cx)
+            .text()
+            .to_owned();
+        let invites_raw = self
+            .room_modal_form
+            .invites_input
+            .read(cx)
+            .text()
+            .to_owned();
+        let (name, invite_user_ids) = match validate_create_room_form(&name_raw, &invites_raw) {
+            Ok(valid) => valid,
+            Err(err) => {
+                self.room_modal_form.validation_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let parent_space_id = self
+            .state
+            .active_space()
+            .filter(|s| !s.is_synthetic_dm_bucket)
+            .map(|s| s.id.clone());
+        let encrypted = self.room_modal_form.encrypted;
+        let kind = self.room_modal_form.kind;
+        self.dispatch(CoreCommand::CreateRoom {
+            name,
+            topic: None,
+            parent_space_id,
+            kind,
+            encrypted,
+            is_direct: false,
+            invite_user_ids,
+        });
+        self.room_modal_form.reset(cx);
+        self.close_modal(window, cx);
+    }
+
+    pub fn submit_join_room_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self
+            .room_modal_form
+            .join_target_input
+            .read(cx)
+            .text()
+            .to_owned();
+        let room_id = match validate_join_room_target(&raw) {
+            Ok(target) => target,
+            Err(err) => {
+                self.room_modal_form.validation_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        self.dispatch(CoreCommand::JoinRoom { room_id });
+        self.room_modal_form.reset(cx);
+        self.close_modal(window, cx);
+    }
+
+    pub fn toggle_emoji_picker(
+        &mut self,
+        target: PickerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
+            return;
+        }
+        if self.emoji_picker.open_target == Some(target) {
+            self.close_emoji_picker(window, cx);
+        } else {
+            self.emoji_picker.open_target = Some(target);
+            self.emoji_picker
+                .filter_input
+                .update(cx, |input, cx| input.clear(cx));
+            self.emoji_picker.filter_input.read(cx).focus(window);
+            cx.notify();
+        }
+    }
+
+    pub fn close_emoji_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = self.emoji_picker.open_target.take() {
+            match target {
+                PickerTarget::Main => self.composer_input.read(cx).focus(window),
+                PickerTarget::Thread => self.thread_composer_input.read(cx).focus(window),
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal == Some(ActiveModal::Settings) {
+            if self.mic_meter.testing_idle_mic {
+                self.dispatch_rtc(RtcViewCommand::SetIdleMicTest(false));
+            }
+            self.clear_sensitive_recovery_inputs(cx);
+        }
+        if self.active_modal.take().is_some() {
+            self.restore_workspace_focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let autocomplete_open = self
+            .active_autocomplete_candidates(PickerTarget::Main, cx)
+            .is_some_and(|(_, c)| !c.is_empty())
+            || self
+                .active_autocomplete_candidates(PickerTarget::Thread, cx)
+                .is_some_and(|(_, c)| !c.is_empty());
+
+        let ctx = EscapeContext {
+            preview_context_menu_open: self.local_preview.context_menu_pos.is_some(),
+            user_profile_open: self.user_profile_target.is_some(),
+            has_modal: self.active_modal.is_some(),
+            encoder_rack_open: self.encoder_rack_open,
+            emoji_picker_open: self.emoji_picker.open_target.is_some(),
+            reaction_picker_open: self.reaction_picker_target.is_some(),
+            autocomplete_open,
+            inline_edit_open: self.inline_edit_target.is_some(),
+            pending_redact_open: self.pending_redact_target.is_some(),
+            reply_target_open: self.state.active_reply_to_id.is_some(),
+            thread_drawer_open: self.state.active_thread_root_id.is_some(),
+        };
+
+        let Some(action) = resolve_escape_action(&ctx) else {
+            return;
+        };
+
+        match action {
+            EscapeAction::ClosePreviewContextMenu => self.close_local_preview_context_menu(cx),
+            EscapeAction::CloseUserProfile => self.close_user_profile(window, cx),
+            EscapeAction::CloseModal => self.close_modal(window, cx),
+            EscapeAction::CollapseCallRack => {
+                self.encoder_rack_open = false;
+                cx.notify();
+            }
+            EscapeAction::CloseEmojiPicker => self.close_emoji_picker(window, cx),
+            EscapeAction::CloseReactionPicker => {
+                self.reaction_picker_target = None;
+                self.reaction_picker_filter
+                    .update(cx, |inp, cx| inp.clear(cx));
+                self.sync_timeline_lists();
+                self.restore_workspace_focus(window, cx);
+                cx.notify();
+            }
+            EscapeAction::DismissAutocomplete => {
+                let _ = self.dismiss_active_autocomplete(PickerTarget::Main, cx)
+                    || self.dismiss_active_autocomplete(PickerTarget::Thread, cx);
+            }
+            EscapeAction::CancelInlineEdit => {
+                self.inline_edit_target = None;
+                self.inline_edit_input.update(cx, |inp, cx| inp.clear(cx));
+                self.sync_timeline_lists();
+                self.restore_workspace_focus(window, cx);
+                cx.notify();
+            }
+            EscapeAction::CancelPendingRedact => {
+                self.pending_redact_target = None;
+                self.sync_timeline_lists();
+                cx.notify();
+            }
+            EscapeAction::ClearReplyTarget => {
+                self.dispatch(CoreCommand::SetReplyTarget(None));
+                self.restore_workspace_focus(window, cx);
+            }
+            EscapeAction::CloseThreadDrawer => {
+                self.dispatch(CoreCommand::SelectThread(None));
+                self.composer_input.read(cx).focus(window);
+            }
+        }
+    }
+
+    pub fn quit_application(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_gpu_resources(Some(window), cx);
+        if let Some(coord) = cx.try_global::<ForegroundCoordinator>() {
+            coord.rtc_bridge.send(RtcViewCommand::Shutdown);
+            coord.desktop_bridge.send(DesktopCommand::Shutdown);
+        } else {
+            self.dispatch_rtc(RtcViewCommand::Shutdown);
+        }
+        if cx.has_global::<ForegroundCoordinator>() {
+            cx.global_mut::<ForegroundCoordinator>().quitting = true;
+        }
+        cx.quit();
+    }
+
+    fn dismiss_active_autocomplete(
+        &mut self,
+        target: PickerTarget,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((trigger, candidates)) = self.active_autocomplete_candidates(target, cx) else {
+            return false;
+        };
+        if candidates.is_empty() {
+            return false;
+        }
+        let ac = match target {
+            PickerTarget::Main => &mut self.main_autocomplete,
+            PickerTarget::Thread => &mut self.thread_autocomplete,
+        };
+        ac.dismissed_trigger = Some((trigger.replace_range.start, trigger.query));
+        cx.notify();
+        true
+    }
+
+    pub fn active_autocomplete_candidates(
+        &self,
+        target: PickerTarget,
+        cx: &App,
+    ) -> Option<(ShortcodeTrigger, Vec<ShortcodeCandidate>)> {
+        let (input_ent, ac) = match target {
+            PickerTarget::Main => (&self.composer_input, &self.main_autocomplete),
+            PickerTarget::Thread => (&self.thread_composer_input, &self.thread_autocomplete),
+        };
+        let input = input_ent.read(cx);
+        let trigger =
+            extract_shortcode_trigger(input.text(), input.cursor_offset(), input.has_selection())?;
+        if let Some((ref start, ref q)) = ac.dismissed_trigger {
+            if *start == trigger.replace_range.start && *q == trigger.query {
+                return None;
+            }
+        }
+        let resolved = self.state.resolved_packs_for_active_room();
+        let candidates = rank_shortcode_candidates(
+            &resolved.emoticons,
+            &trigger.query,
+            MAX_AUTOCOMPLETE_CANDIDATES,
+        );
+        if candidates.is_empty() {
+            None
+        } else {
+            Some((trigger, candidates))
+        }
+    }
+
+    pub fn accept_autocomplete_candidate(
+        &mut self,
+        target: PickerTarget,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((trigger, candidates)) = self.active_autocomplete_candidates(target, cx) else {
+            return;
+        };
+        let Some(chosen) = candidates.get(idx).or_else(|| candidates.first()) else {
+            return;
+        };
+        let replacement = build_completion_replacement(&chosen.shortcode);
+        let input_ent = match target {
+            PickerTarget::Main => self.composer_input.clone(),
+            PickerTarget::Thread => self.thread_composer_input.clone(),
+        };
+        input_ent.update(cx, |input, cx| {
+            input.replace_byte_range(trigger.replace_range, &replacement, cx);
+            input.focus(window);
+        });
+        let ac = match target {
+            PickerTarget::Main => &mut self.main_autocomplete,
+            PickerTarget::Thread => &mut self.thread_autocomplete,
+        };
+        ac.selected_idx = 0;
+        ac.dismissed_trigger = None;
+        cx.notify();
+    }
+
+    fn handle_composer_input_event(
+        &mut self,
+        target: PickerTarget,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Changed | InputEvent::CursorMoved => {
+                let (input_ent, ac) = match target {
+                    PickerTarget::Main => (&self.composer_input, &mut self.main_autocomplete),
+                    PickerTarget::Thread => {
+                        (&self.thread_composer_input, &mut self.thread_autocomplete)
+                    }
+                };
+                let input = input_ent.read(cx);
+                let current_trig = extract_shortcode_trigger(
+                    input.text(),
+                    input.cursor_offset(),
+                    input.has_selection(),
+                )
+                .map(|t| (t.replace_range.start, t.query));
+                if ac.dismissed_trigger != current_trig {
+                    ac.dismissed_trigger = None;
+                }
+                ac.selected_idx = 0;
+                cx.notify();
+            }
+            InputEvent::MoveUp => {
+                if self.active_autocomplete_candidates(target, cx).is_some() {
+                    let ac = match target {
+                        PickerTarget::Main => &mut self.main_autocomplete,
+                        PickerTarget::Thread => &mut self.thread_autocomplete,
+                    };
+                    ac.selected_idx = ac.selected_idx.saturating_sub(1);
+                    cx.notify();
+                } else {
+                    let input_ent = match target {
+                        PickerTarget::Main => self.composer_input.clone(),
+                        PickerTarget::Thread => self.thread_composer_input.clone(),
+                    };
+                    input_ent.update(cx, |input, cx| {
+                        input.move_line_up(cx);
+                    });
+                }
+            }
+            InputEvent::MoveDown => {
+                if let Some((_, candidates)) = self.active_autocomplete_candidates(target, cx) {
+                    let count = candidates.len();
+                    let ac = match target {
+                        PickerTarget::Main => &mut self.main_autocomplete,
+                        PickerTarget::Thread => &mut self.thread_autocomplete,
+                    };
+                    if count > 0 {
+                        ac.selected_idx = (ac.selected_idx + 1).min(count - 1);
+                    }
+                    cx.notify();
+                } else {
+                    let input_ent = match target {
+                        PickerTarget::Main => self.composer_input.clone(),
+                        PickerTarget::Thread => self.thread_composer_input.clone(),
+                    };
+                    input_ent.update(cx, |input, cx| {
+                        input.move_line_down(cx);
+                    });
+                }
+            }
+            InputEvent::TabNext => {
+                if self.active_autocomplete_candidates(target, cx).is_some() {
+                    let idx = match target {
+                        PickerTarget::Main => self.main_autocomplete.selected_idx,
+                        PickerTarget::Thread => self.thread_autocomplete.selected_idx,
+                    };
+                    self.accept_autocomplete_candidate(target, idx, window, cx);
+                }
+            }
+            InputEvent::Submit => {
+                if self.active_autocomplete_candidates(target, cx).is_some() {
+                    let idx = match target {
+                        PickerTarget::Main => self.main_autocomplete.selected_idx,
+                        PickerTarget::Thread => self.thread_autocomplete.selected_idx,
+                    };
+                    self.accept_autocomplete_candidate(target, idx, window, cx);
+                    return;
+                }
+                match target {
+                    PickerTarget::Main => self.send_main_message(cx),
+                    PickerTarget::Thread => {
+                        if let Some(root_id) = self.state.active_thread_root_id.clone() {
+                            self.send_thread_message(root_id, cx);
+                        }
+                    }
+                }
+            }
+            InputEvent::TabPrev => {}
+        }
+    }
+
+    pub fn insert_emoji_into_composer(
+        &mut self,
+        target: PickerTarget,
+        shortcode: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let insertion = build_completion_replacement(shortcode);
+        self.insert_text_into_composer(target, &insertion, window, cx);
+    }
+
+    pub fn insert_unicode_emoji_into_composer(
+        &mut self,
+        target: PickerTarget,
+        emoji: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_text_into_composer(target, emoji, window, cx);
+    }
+
+    fn insert_text_into_composer(
+        &mut self,
+        target: PickerTarget,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input_ent = match target {
+            PickerTarget::Main => self.composer_input.clone(),
+            PickerTarget::Thread => self.thread_composer_input.clone(),
+        };
+        input_ent.update(cx, |input, cx| {
+            let pos = input.cursor_offset();
+            input.replace_byte_range(pos..pos, text, cx);
+        });
+        self.close_emoji_picker(window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_sticker_from_picker(
+        &mut self,
+        target: PickerTarget,
+        shortcode: String,
+        body: String,
+        mxc_uri: String,
+        mime_type: String,
+        width: Option<u32>,
+        height: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let room_id = self.state.active_room_id.clone();
+        if room_id.is_empty() {
+            return;
+        }
+        let thread_root_event_id = match target {
+            PickerTarget::Main => None,
+            PickerTarget::Thread => self.state.active_thread_root_id.clone(),
+        };
+        self.next_txn_seq += 1;
+        let client_txn_id = format!("ratrix-stk-{}", self.next_txn_seq);
+        self.dispatch(CoreCommand::SendSticker {
+            room_id,
+            client_txn_id,
+            shortcode,
+            body,
+            mxc_uri,
+            mime_type,
+            width,
+            height,
+            thread_root_event_id,
+        });
+        self.close_emoji_picker(window, cx);
+    }
+
+    pub fn pick_pack_image_file(&mut self, cx: &mut Context<Self>) {
+        let paths_rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select PNG, WebP, GIF, or JPEG for image pack".into()),
+        });
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths_rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let res = bg
+                .spawn(async move {
+                    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                    let (width, height, mime_type) = probe_image_dimensions(&bytes)?;
+                    let filename = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("emote.png")
+                        .to_owned();
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect::<String>();
+                    Ok::<_, String>((
+                        StagedPackImage {
+                            filename,
+                            mime_type,
+                            bytes: Arc::from(bytes),
+                            width,
+                            height,
+                        },
+                        stem,
+                    ))
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok((staged, stem)) => {
+                        shell.pack_manager_form.staged_file = Some(staged);
+                        shell.pack_manager_form.validation_error = None;
+                        if shell
+                            .pack_manager_form
+                            .upload_shortcode_input
+                            .read(cx)
+                            .text()
+                            .trim()
+                            .is_empty()
+                            && !stem.is_empty()
+                        {
+                            shell
+                                .pack_manager_form
+                                .upload_shortcode_input
+                                .update(cx, |i, cx| i.set_text(stem, cx));
+                        }
+                    }
+                    Err(err) => {
+                        shell.pack_manager_form.validation_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn submit_pack_entry_upload(
+        &mut self,
+        target_id: String,
+        state_key: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(staged) = self.pack_manager_form.staged_file.clone() else {
+            self.pack_manager_form.validation_error =
+                Some("Select an image file first.".to_owned());
+            cx.notify();
+            return;
+        };
+        let shortcode = self
+            .pack_manager_form
+            .upload_shortcode_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_owned();
+        if let Err(err) = ratrix_core::validate_shortcode(&shortcode) {
+            self.pack_manager_form.validation_error = Some(err);
+            cx.notify();
+            return;
+        }
+        let usage = ratrix_core::ImagePackUsage {
+            emoticon: self.pack_manager_form.upload_use_emoticon,
+            sticker: self.pack_manager_form.upload_use_sticker,
+        };
+        if usage.is_empty() {
+            self.pack_manager_form.validation_error =
+                Some("Enable at least [EMOTE] or [STICKER] usage.".to_owned());
+            cx.notify();
+            return;
+        }
+        self.pack_manager_form.validation_error = None;
+        self.pack_manager_form.staged_file = None;
+        self.pack_manager_form
+            .upload_shortcode_input
+            .update(cx, |i, cx| i.clear(cx));
+        self.dispatch(CoreCommand::UploadPackEntry {
+            target_id,
+            state_key,
+            pack_display_name: None,
+            shortcode,
+            mime_type: staged.mime_type,
+            bytes: staged.bytes,
+            width: Some(staged.width),
+            height: Some(staged.height),
+            usage,
+        });
+        cx.notify();
+    }
+
+    pub fn activate_quick_jump_room(
+        &mut self,
+        room_id: String,
+        is_invited: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_invited {
+            self.dispatch(CoreCommand::JoinRoom {
+                room_id: room_id.clone(),
+            });
+        }
+        self.dispatch(CoreCommand::SelectRoom(room_id));
+        self.close_modal(window, cx);
+    }
+
+    pub fn submit_login_form(&mut self, cx: &mut Context<Self>) {
+        let hs = self.login_form.homeserver_input.read(cx).text().to_owned();
+        let user = self.login_form.username_input.read(cx).text().to_owned();
+        let pw = self.login_form.password_input.read(cx).text().to_owned();
+        let passphrase_opt = if self.login_form.bootstrap.keyring_available {
+            None
+        } else {
+            Some(
+                self.login_form
+                    .store_passphrase_input
+                    .read(cx)
+                    .text()
+                    .to_owned(),
+            )
+        };
+
+        let validated = match validate_login_form(&hs, &user, &pw, passphrase_opt.as_deref()) {
+            Ok(v) => v,
+            Err(err) => {
+                self.login_form.validation_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+
+        self.login_form.validation_error = None;
+        let store_dir = self.login_form.bootstrap.store_dir.clone();
+
+        if let Some(manual_passphrase) = validated.store_passphrase {
+            self.dispatch(CoreCommand::Login {
+                homeserver_url: validated.homeserver_url,
+                username: validated.username,
+                password: validated.password,
+                store_dir,
+                store_passphrase: manual_passphrase,
+            });
+            return;
+        }
+
+        let resolver = Arc::clone(&self.login_form.bootstrap.resolve_or_create_passphrase);
+        self.login_form.pending_keyring_lookup = true;
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg.spawn(async move { resolver() }).await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.login_form.pending_keyring_lookup = false;
+                match res {
+                    Ok(passphrase) => {
+                        shell.dispatch(CoreCommand::Login {
+                            homeserver_url: validated.homeserver_url,
+                            username: validated.username,
+                            password: validated.password,
+                            store_dir,
+                            store_passphrase: SecretString::new(passphrase),
+                        });
+                    }
+                    Err(err) => {
+                        shell.login_form.validation_error = Some(err);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn submit_restore_with_passphrase(&mut self, cx: &mut Context<Self>) {
+        let passphrase = self
+            .login_form
+            .store_passphrase_input
+            .read(cx)
+            .text()
+            .to_owned();
+        if passphrase.is_empty() {
+            self.login_form.validation_error =
+                Some("Enter your store passphrase to unlock the saved session.".to_owned());
+            cx.notify();
+            return;
+        }
+        self.login_form.validation_error = None;
+        self.dispatch(CoreCommand::RestoreSession {
+            store_dir: self.login_form.bootstrap.store_dir.clone(),
+            store_passphrase: SecretString::new(passphrase),
+        });
+    }
+
+    pub fn discover_homeserver_auth(&mut self, cx: &mut Context<Self>) {
+        let raw_hs = self.login_form.homeserver_input.read(cx).text().to_owned();
+        let validated_hs = match validate_homeserver_input(&raw_hs) {
+            Ok(v) => v,
+            Err(err) => {
+                self.login_form.validation_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        self.login_form.validation_error = None;
+        self.dispatch(CoreCommand::DiscoverHomeserverAuth {
+            homeserver_input: validated_hs,
+        });
+    }
+
+    pub fn start_oauth_login(&mut self, cx: &mut Context<Self>) {
+        let raw_hs = self.login_form.homeserver_input.read(cx).text().to_owned();
+        let validated_hs = match validate_homeserver_input(&raw_hs) {
+            Ok(v) => v,
+            Err(err) => {
+                self.login_form.validation_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+
+        let store_dir = self.login_form.bootstrap.store_dir.clone();
+        if !self.login_form.bootstrap.keyring_available {
+            let pass = self
+                .login_form
+                .store_passphrase_input
+                .read(cx)
+                .text()
+                .to_owned();
+            if pass.is_empty() {
+                self.login_form.validation_error = Some(
+                    "Store passphrase is required when the OS keyring is unavailable.".to_owned(),
+                );
+                cx.notify();
+                return;
+            }
+            self.login_form.validation_error = None;
+            self.dispatch(CoreCommand::StartOAuthLogin {
+                homeserver_input: validated_hs,
+                store_dir,
+                store_passphrase: SecretString::new(pass),
+            });
+            return;
+        }
+
+        self.login_form.validation_error = None;
+        let resolver = Arc::clone(&self.login_form.bootstrap.resolve_or_create_passphrase);
+        self.login_form.pending_keyring_lookup = true;
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res = bg.spawn(async move { resolver() }).await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.login_form.pending_keyring_lookup = false;
+                match res {
+                    Ok(passphrase) => {
+                        shell.dispatch(CoreCommand::StartOAuthLogin {
+                            homeserver_input: validated_hs,
+                            store_dir,
+                            store_passphrase: SecretString::new(passphrase),
+                        });
+                    }
+                    Err(err) => {
+                        shell.login_form.validation_error = Some(err);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn logout_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch_rtc(RtcViewCommand::SetIdleMicTest(false));
+        self.dispatch_rtc(RtcViewCommand::LeaveCall);
+        self.clear_gpu_resources(Some(window), cx);
+        self.room_modal_form.reset(cx);
+        if cx.has_global::<ForegroundCoordinator>() {
+            cx.global_mut::<ForegroundCoordinator>()
+                .attached_video_streams
+                .clear();
+        }
+        let clear_fn = Arc::clone(&self.login_form.bootstrap.clear_saved_passphrase);
+        cx.background_executor()
+            .spawn(async move {
+                clear_fn();
+            })
+            .detach();
+        self.dispatch(CoreCommand::Logout);
+        self.close_modal(window, cx);
+    }
+
+    pub fn send_main_message(&mut self, cx: &mut Context<Self>) {
+        let room_id = self.state.active_room_id.clone();
+        if room_id.is_empty() {
+            return;
+        }
+        let body = self.composer_input.read(cx).text().to_owned();
+        if body.trim().is_empty() {
+            return;
+        }
+        self.next_txn_seq += 1;
+        let client_txn_id = format!("ratrix-txn-{}", self.next_txn_seq);
+        let reply_to_event_id = self.state.active_reply_to_id.clone();
+
+        self.composer_input.update(cx, |input, cx| input.clear(cx));
+        self.scroll_main_timeline_to_bottom(cx);
+        self.dispatch(CoreCommand::SendMessage {
+            room_id,
+            client_txn_id,
+            body,
+            reply_to_event_id,
+            thread_root_event_id: None,
+        });
+    }
+
+    pub fn send_thread_message(&mut self, root_event_id: String, cx: &mut Context<Self>) {
+        let room_id = self.state.active_room_id.clone();
+        if room_id.is_empty() {
+            return;
+        }
+        let body = self.thread_composer_input.read(cx).text().to_owned();
+        if body.trim().is_empty() {
+            return;
+        }
+        self.next_txn_seq += 1;
+        let client_txn_id = format!("ratrix-txn-{}", self.next_txn_seq);
+
+        self.thread_composer_input
+            .update(cx, |input, cx| input.clear(cx));
+        self.dispatch(CoreCommand::SendMessage {
+            room_id,
+            client_txn_id,
+            body,
+            reply_to_event_id: None,
+            thread_root_event_id: Some(root_event_id),
+        });
+    }
+
+    pub fn pick_and_send_attachment(
+        &mut self,
+        room_id: String,
+        thread_root_event_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if room_id.is_empty() {
+            return;
+        }
+        let paths_rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select file to encrypt & send".into()),
+        });
+        let bg = cx.background_executor().clone();
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths_rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+
+            let read_res = bg
+                .spawn(async move {
+                    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                    let filename = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("attachment.bin")
+                        .to_owned();
+                    let mime_type = infer_mime_type(&path);
+                    Ok::<_, String>((filename, mime_type, Arc::<[u8]>::from(bytes)))
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, _| match read_res {
+                Ok((filename, mime_type, bytes)) => {
+                    shell.dispatch(CoreCommand::SendAttachment {
+                        room_id,
+                        filename,
+                        mime_type,
+                        bytes,
+                        thread_root_event_id,
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "Failed to read attachment from disk");
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn request_attachment_download(
+        &mut self,
+        room_id: String,
+        event_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.attachment_downloads.insert(
+            (room_id.clone(), event_id.clone()),
+            AttachmentDownloadStatus::Downloading,
+        );
+        self.dispatch(CoreCommand::DownloadAttachment { room_id, event_id });
+        cx.notify();
+    }
+
+    pub fn handle_attachment_downloaded(
+        &mut self,
+        room_id: String,
+        event_id: String,
+        filename: String,
+        data: Arc<[u8]>,
+        cx: &mut Context<Self>,
+    ) {
+        let default_dir = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let save_rx = cx.prompt_for_new_path(&default_dir, Some(&filename));
+        let bg = cx.background_executor().clone();
+
+        cx.spawn(async move |this, cx| {
+            let status = match save_rx.await {
+                Ok(Ok(Some(dest_path))) => {
+                    let write_res = bg
+                        .spawn(async move {
+                            std::fs::write(&dest_path, &data).map_err(|e| e.to_string())?;
+                            let saved_name = dest_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("saved")
+                                .to_owned();
+                            Ok::<_, String>(saved_name)
+                        })
+                        .await;
+                    match write_res {
+                        Ok(name) => AttachmentDownloadStatus::Saved(name),
+                        Err(err) => AttachmentDownloadStatus::Failed(err),
+                    }
+                }
+                Ok(Ok(None)) => {
+                    // User cancelled Save-As dialog cleanly.
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.attachment_downloads.remove(&(room_id, event_id));
+                        cx.notify();
+                    });
+                    return;
+                }
+                _ => AttachmentDownloadStatus::Failed("Save dialog failed".to_owned()),
+            };
+
+            let _ = this.update(cx, |shell, cx| {
+                shell
+                    .attachment_downloads
+                    .insert((room_id, event_id), status);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn ensure_media_requested(&mut self, mxc_uri: &str) {
+        if self.media_assets.mark_fetching_if_absent(mxc_uri) {
+            self.dispatch(CoreCommand::FetchPublicMedia {
+                mxc_uri: mxc_uri.to_owned(),
+            });
+        }
+    }
+
+    pub fn handle_public_media_loaded(
+        &mut self,
+        mxc_uri: String,
+        data: Arc<[u8]>,
+        cx: &mut Context<Self>,
+    ) {
+        self.media_assets.mark_decoding(&mxc_uri);
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let decode_res = bg
+                .spawn(async move { decode_bytes_to_render_image(&data, 256) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match decode_res {
+                    Ok((render_img, approx_bytes)) => {
+                        shell.media_assets.insert_ready(
+                            mxc_uri,
+                            render_img,
+                            approx_bytes,
+                            None,
+                            cx,
+                        );
+                    }
+                    Err(reason) => {
+                        shell.media_assets.mark_failed(&mxc_uri, reason);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn handle_public_media_failed(
+        &mut self,
+        mxc_uri: String,
+        reason: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.media_assets.mark_failed(&mxc_uri, reason);
+        cx.notify();
+    }
+
+    pub fn open_account_recovery_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_tab = SettingsTab::Account;
+        self.active_modal = Some(ActiveModal::Settings);
+        let focus = self.recovery_key_input.read(cx).focus_handle(cx);
+        window.focus(&focus);
+        cx.notify();
+    }
+
+    pub fn submit_recover_encryption(&mut self, fix_backup: bool, cx: &mut Context<Self>) {
+        let key_raw = self.recovery_key_input.read(cx).text().trim().to_owned();
+        self.recovery_key_revealed = false;
+        self.pending_backup_reset_confirm = false;
+        self.recovery_key_input.update(cx, |inp, cx| {
+            inp.set_masked(true, cx);
+            inp.clear(cx);
+        });
+        if key_raw.is_empty() {
+            cx.notify();
+            return;
+        }
+        self.dispatch(CoreCommand::RecoverEncryption {
+            recovery_key: SecretString::new(key_raw),
+            fix_backup,
+        });
+        cx.notify();
+    }
+
+    pub fn submit_enable_recovery(&mut self, cx: &mut Context<Self>) {
+        self.pending_backup_reset_confirm = false;
+        let raw = self
+            .recovery_passphrase_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_owned();
+        self.recovery_passphrase_input
+            .update(cx, |inp, cx| inp.clear(cx));
+        let passphrase = if raw.is_empty() {
+            None
+        } else {
+            Some(SecretString::new(raw))
+        };
+        self.dispatch(CoreCommand::EnableRecovery { passphrase });
+        cx.notify();
+    }
+
+    pub fn clear_generated_recovery_key(&mut self, cx: &mut Context<Self>) {
+        self.generated_recovery_key = None;
+        cx.notify();
+    }
+
+    pub fn handle_recovery_key_generated(
+        &mut self,
+        recovery_key: SecretString,
+        cx: &mut Context<Self>,
+    ) {
+        self.generated_recovery_key = Some(recovery_key);
+        self.settings_tab = SettingsTab::Account;
+        self.active_modal = Some(ActiveModal::Settings);
+        cx.notify();
+    }
+
+    pub fn wipe_private_cache(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.private_image_assets.clear_all(Some(window), cx);
+        self.sync_timeline_lists();
+        self.dispatch(CoreCommand::WipePrivateCache);
+        cx.notify();
+    }
+
+    pub fn begin_inline_edit(
+        &mut self,
+        room_id: String,
+        event_id: String,
+        current_body: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_redact_target = None;
+        self.reaction_picker_target = None;
+        self.inline_edit_target = Some((room_id, event_id));
+        self.inline_edit_input.update(cx, |inp, cx| {
+            inp.set_text(current_body, cx);
+        });
+        let focus = self.inline_edit_input.read(cx).focus_handle(cx);
+        window.focus(&focus);
+        self.sync_timeline_lists();
+        cx.notify();
+    }
+
+    pub fn cancel_inline_edit(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.inline_edit_target.take().is_some() {
+            self.inline_edit_input.update(cx, |inp, cx| inp.clear(cx));
+            self.sync_timeline_lists();
+            if let Some(w) = window {
+                self.composer_input.read(cx).focus(w);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn save_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((room_id, target_event_id)) = self.inline_edit_target.clone() else {
+            return;
+        };
+        let new_body = self.inline_edit_input.read(cx).text().to_owned();
+        if new_body.trim().is_empty() {
+            return;
+        }
+        self.inline_edit_target = None;
+        self.inline_edit_input.update(cx, |inp, cx| inp.clear(cx));
+        self.sync_timeline_lists();
+        self.composer_input.read(cx).focus(window);
+        self.dispatch(CoreCommand::EditMessage {
+            room_id,
+            target_event_id,
+            new_body,
+        });
+        cx.notify();
+    }
+
+    pub fn arm_redact_confirmation(
+        &mut self,
+        room_id: String,
+        event_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.inline_edit_target = None;
+        self.reaction_picker_target = None;
+        self.pending_redact_target = Some((room_id, event_id));
+        self.sync_timeline_lists();
+        cx.notify();
+    }
+
+    pub fn cancel_redact_confirmation(&mut self, cx: &mut Context<Self>) {
+        if self.pending_redact_target.take().is_some() {
+            self.sync_timeline_lists();
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_redact(&mut self, room_id: String, event_id: String, cx: &mut Context<Self>) {
+        self.pending_redact_target = None;
+        self.sync_timeline_lists();
+        self.dispatch(CoreCommand::RedactMessage {
+            room_id,
+            target_event_id: event_id,
+            reason: None,
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_reaction_picker(
+        &mut self,
+        room_id: String,
+        event_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = (room_id, event_id);
+        if self.reaction_picker_target.as_ref() == Some(&target) {
+            self.reaction_picker_target = None;
+            self.reaction_picker_filter
+                .update(cx, |inp, cx| inp.clear(cx));
+        } else {
+            self.inline_edit_target = None;
+            self.pending_redact_target = None;
+            self.reaction_picker_target = Some(target);
+            self.reaction_picker_filter
+                .update(cx, |inp, cx| inp.clear(cx));
+            let focus = self.reaction_picker_filter.read(cx).focus_handle(cx);
+            window.focus(&focus);
+        }
+        self.sync_timeline_lists();
+        cx.notify();
+    }
+
+    pub fn close_reaction_picker(&mut self, cx: &mut Context<Self>) {
+        if self.reaction_picker_target.take().is_some() {
+            self.reaction_picker_filter
+                .update(cx, |inp, cx| inp.clear(cx));
+            self.sync_timeline_lists();
+            cx.notify();
+        }
+    }
+
+    pub fn pick_quick_reaction(
+        &mut self,
+        room_id: String,
+        target_event_id: String,
+        key: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.reaction_picker_target = None;
+        self.reaction_picker_filter
+            .update(cx, |inp, cx| inp.clear(cx));
+        self.sync_timeline_lists();
+        self.dispatch(CoreCommand::ToggleReaction {
+            room_id,
+            target_event_id,
+            key,
+        });
+        cx.notify();
+    }
+
+    pub fn request_private_image_preview(&mut self, room_id: &str, event_id: &str) {
+        let key = private_asset_key(room_id, event_id);
+        if self.private_image_assets.mark_fetching_if_absent(&key) {
+            self.dispatch(CoreCommand::FetchPrivateImagePreview {
+                room_id: room_id.to_owned(),
+                event_id: event_id.to_owned(),
+            });
+        }
+    }
+
+    pub fn handle_private_image_preview_loaded(
+        &mut self,
+        room_id: String,
+        event_id: String,
+        data: Arc<[u8]>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = private_asset_key(&room_id, &event_id);
+        self.private_image_assets.mark_decoding(&key);
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let decode_res = bg
+                .spawn(async move { decode_bytes_to_render_image(&data, 840) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match decode_res {
+                    Ok((render_img, approx_bytes)) => {
+                        shell.private_image_assets.insert_ready(
+                            key,
+                            render_img,
+                            approx_bytes,
+                            None,
+                            cx,
+                        );
+                    }
+                    Err(reason) => {
+                        shell.private_image_assets.mark_failed(&key, reason);
+                    }
+                }
+                shell.sync_timeline_lists();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn handle_private_image_preview_failed(
+        &mut self,
+        room_id: String,
+        event_id: String,
+        reason: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = private_asset_key(&room_id, &event_id);
+        self.private_image_assets.mark_failed(&key, reason);
+        self.sync_timeline_lists();
+        cx.notify();
+    }
+
+    pub fn send_dropped_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        room_id: String,
+        thread_root_event_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if room_id.is_empty() || paths.is_empty() {
+            return;
+        }
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = bg
+                .spawn(async move {
+                    let mut out = Vec::new();
+                    for path in paths.into_iter().take(6) {
+                        let Ok(meta) = std::fs::metadata(&path) else {
+                            continue;
+                        };
+                        if !meta.is_file() || meta.len() > MAX_DROPPED_ATTACHMENT_BYTES as u64 {
+                            continue;
+                        }
+                        if let Ok(bytes) = std::fs::read(&path) {
+                            let filename = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("attachment.bin")
+                                .to_owned();
+                            let mime_type = infer_mime_type(&path);
+                            out.push((filename, mime_type, Arc::<[u8]>::from(bytes)));
+                        }
+                    }
+                    out
+                })
+                .await;
+            let _ = this.update(cx, |shell, _| {
+                for (filename, mime_type, bytes) in loaded {
+                    shell.dispatch(CoreCommand::SendAttachment {
+                        room_id: room_id.clone(),
+                        filename,
+                        mime_type,
+                        bytes,
+                        thread_root_event_id: thread_root_event_id.clone(),
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn submit_start_verification(&mut self, cx: &mut Context<Self>) {
+        let raw_user = self
+            .verification_form
+            .target_user_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_owned();
+        let target_user = if raw_user.is_empty() {
+            match self.state.auth.user_id() {
+                Some(me) => me.to_owned(),
+                None => return,
+            }
+        } else {
+            raw_user
+        };
+        let target_device = self
+            .verification_form
+            .target_device_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_owned();
+
+        self.verification_form.force_new_flow = false;
+        if target_device.is_empty() {
+            self.dispatch(CoreCommand::StartUserVerification {
+                user_id: target_user,
+            });
+        } else {
+            self.dispatch(CoreCommand::StartDeviceVerification {
+                user_id: target_user,
+                device_id: target_device,
+            });
+        }
+        cx.notify();
+    }
+}
+
+impl Render for RatrixShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_logged_in = matches!(self.state.auth, AuthState::LoggedIn(_));
+        let layout_label = format!("Layout {}", self.state.layout.code());
+        let (sync_label, sync_live) = match self.state.sync {
+            SyncLifecycle::Offline => ("Offline", false),
+            SyncLifecycle::Connecting => ("Connecting", false),
+            SyncLifecycle::Syncing => ("● Live", true),
+            SyncLifecycle::Reconnecting => ("Reconnecting", false),
+        };
+        let e2ee_state = self.state.e2ee;
+        let settings_open = self.is_settings_open();
+        let quick_jump_open = self.is_quick_jump_open();
+        let show_recovery_banner = is_logged_in
+            && self.state.recovery_state == RecoveryState::Incomplete
+            && !self.state.recovery_banner_dismissed;
+        let global_error = if is_logged_in {
+            self.state.last_error.clone()
+        } else {
+            None
+        };
+
+        let body_element = if !is_logged_in {
+            render_login_screen(self, cx)
+        } else {
+            match self.state.layout {
+                LayoutMode::LayoutA => render_layout_a(self, window, cx),
+                LayoutMode::LayoutB => render_layout_b(self, window, cx),
+                LayoutMode::LayoutC => render_layout_c(self, window, cx),
+            }
+        };
+
+        let modal_overlay = match self.active_modal {
+            Some(ActiveModal::Settings) => Some(render_settings_modal(self, cx)),
+            Some(ActiveModal::QuickJump) => Some(render_quick_jump_modal(self, cx)),
+            Some(ActiveModal::Verification) => Some(render_verification_modal(self, cx)),
+            Some(ActiveModal::PackManager) => Some(render_pack_manager_modal(self, cx)),
+            Some(ActiveModal::DualGpuSetup) => Some(render_gpu_setup_modal(self, cx)),
+            Some(ActiveModal::RoomManager) => Some(render_room_modal(self, cx)),
+            None => None,
+        };
+        let encoder_rack_overlay =
+            (is_logged_in && self.encoder_rack_open).then(|| render_encoder_rack_overlay(self, cx));
+        let user_profile_overlay = self
+            .user_profile_target
+            .as_ref()
+            .map(|profile| render_user_profile_modal(self, profile, cx));
+        let local_preview_ctx_overlay = render_local_preview_context_menu(self, window, cx);
+
+        div()
+            .id("ratrix-root-shell")
+            .key_context("RatrixShell")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                cx.stop_propagation();
+                this.toggle_settings(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleQuickJump, window, cx| {
+                cx.stop_propagation();
+                this.toggle_quick_jump(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseModal, window, cx| {
+                cx.stop_propagation();
+                this.handle_escape(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &QuitApp, window, cx| {
+                cx.stop_propagation();
+                this.quit_application(window, cx);
+            }))
+            .relative()
+            .size_full()
+            .bg(mono_rgb(palette::BG_BASE))
+            .text_color(mono_rgb(palette::TEXT_PRIMARY))
+            .flex()
+            .flex_col()
+            // Razor-thin top status bar (version, layout, sync, clickable E2EE badge, Quick Jump, Settings)
+            .child(
+                div()
+                    .h(px(spacing::TOP_STATUS_BAR_HEIGHT))
+                    .flex_shrink_0()
+                    .px(px(spacing::SPACE_3))
+                    .bg(mono_rgb(palette::BG_VOID))
+                    .border_b_1()
+                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::SPACE_3))
+                            .child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                                    .child("RATRIX"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child(SharedString::from(layout_label)),
+                            )
+                            .child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .text_color(mono_rgb(if sync_live {
+                                        palette::TEXT_SECONDARY
+                                    } else {
+                                        palette::TEXT_MUTED
+                                    }))
+                                    .child(sync_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                mono_e2ee_clickable_badge(
+                                    "top-bar-e2ee-badge",
+                                    e2ee_state,
+                                    is_logged_in,
+                                )
+                                .when(is_logged_in, |el| {
+                                    el.on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_verification(window, cx);
+                                    }))
+                                }),
+                            )
+                            .when(is_logged_in, |row| {
+                                row.child(
+                                    mono_toggle_button(
+                                        "top-bar-jump-btn",
+                                        "Quick Jump Ctrl+K",
+                                        quick_jump_open,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.toggle_quick_jump(window, cx);
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(
+                                mono_toggle_button(
+                                    "top-bar-settings-btn",
+                                    "Settings",
+                                    settings_open,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.toggle_settings(window, cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            // Sleek single-line dismissible monochrome E2EE recovery banner
+            .when(show_recovery_banner, |shell_div| {
+                shell_div.child(
+                    div()
+                        .h(px(spacing::RECOVERY_BANNER_HEIGHT))
+                        .flex_shrink_0()
+                        .px(px(spacing::SPACE_3))
+                        .bg(mono_rgb(palette::BG_ELEVATED))
+                        .border_l_2()
+                        .border_b_1()
+                        .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_3))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .child("E2EE Recovery"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_UI_SANS)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                        .overflow_hidden()
+                                        .child("Enter your Recovery Key to restore cross-signing & decrypt older history."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .flex_shrink_0()
+                                .child(
+                                    mono_cta_button(
+                                        "top-recovery-enter-btn",
+                                        "Restore Key",
+                                        true,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_account_recovery_settings(window, cx);
+                                    })),
+                                )
+                                .child(
+                                    mono_ghost_button("top-recovery-dismiss-btn", "Dismiss")
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            this.dispatch(CoreCommand::DismissRecoveryBanner);
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            // Optional non-fatal error strip when authenticated
+            .when_some(global_error, |shell_div, err_msg| {
+                shell_div.child(
+                    div()
+                        .px(px(spacing::SPACE_3))
+                        .py(px(spacing::SPACE_1))
+                        .bg(mono_rgb(palette::BG_VOID))
+                        .border_l_2()
+                        .border_b_1()
+                        .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                .child(SharedString::from(format!("Error: {err_msg}"))),
+                        )
+                        .child(
+                            mono_ghost_button("top-err-dismiss-btn", "Dismiss")
+                                .flex_shrink_0()
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.dispatch(CoreCommand::DismissError);
+                                })),
+                        ),
+                )
+            })
+            // Login view OR active switchable layout container
+            .child(body_element)
+            // Floating Encoder Rack / Audio Mixer / Soundboard overlay
+            .children(encoder_rack_overlay)
+            // Optional sharp Neo-Brutalist modal overlay
+            .children(modal_overlay)
+            // Optional compact monochrome User Profile Card overlay
+            .children(user_profile_overlay)
+            // Optional monochrome right-click context menu for local screenshare preview
+            .children(local_preview_ctx_overlay)
+    }
+}
+
+fn open_or_focus_main_window(cx: &mut App) {
+    let existing = cx
+        .try_global::<ForegroundCoordinator>()
+        .and_then(|c| c.active_window);
+
+    if let Some(handle) = existing {
+        if handle
+            .update(cx, |_, window, _| {
+                window.activate_window();
+            })
+            .is_ok()
+        {
+            return;
+        }
+    }
+
+    let (
+        initial_state,
+        initial_rtc_state,
+        initial_mic_meter,
+        initial_video_streams,
+        window_size,
+        initial_settings_tab,
+        initial_telemetry_hud_expanded,
+        ui_bridge,
+        rtc_bridge,
+        tray_available,
+        session_bootstrap,
+        desktop_bridge,
+    ) = {
+        let coord = cx.global_mut::<ForegroundCoordinator>();
+        (
+            Arc::clone(&coord.latest_state),
+            Arc::clone(&coord.latest_rtc_state),
+            coord.latest_mic_meter,
+            coord.attached_video_streams.clone(),
+            coord.window_size,
+            coord.initial_settings_tab.take(),
+            std::mem::take(&mut coord.initial_telemetry_hud_expanded),
+            coord.ui_bridge.clone(),
+            coord.rtc_bridge.clone(),
+            coord.desktop_bridge.tray_available,
+            coord.session_bootstrap.clone(),
+            coord.desktop_bridge.clone(),
+        )
+    };
+
+    let bounds = Bounds::centered(None, size(px(window_size.0), px(window_size.1)), cx);
+    let window_options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Ratrix".into()),
+            ..Default::default()
+        }),
+        focus: true,
+        show: true,
+        is_movable: true,
+        is_resizable: true,
+        is_minimizable: true,
+        ..Default::default()
+    };
+
+    match cx.open_window(window_options, |window, cx| {
+        cx.activate(false);
+        let shell = cx.new(|cx| {
+            let mut shell = RatrixShell::new(
+                initial_state,
+                initial_rtc_state,
+                initial_mic_meter,
+                &initial_video_streams,
+                ui_bridge,
+                rtc_bridge,
+                tray_available,
+                session_bootstrap,
+                window,
+                cx,
+            );
+            if initial_telemetry_hud_expanded {
+                shell.telemetry_hud_expanded = true;
+            }
+            if let Some(tab) = initial_settings_tab {
+                shell.open_settings_tab(tab, window, cx);
+            }
+            shell
+        });
+        let weak_shell = shell.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(coord) = cx.try_global::<ForegroundCoordinator>() else {
+                return true;
+            };
+            if !coord.quitting
+                && coord.latest_state.system.minimize_to_tray_on_close
+                && !coord.desktop_bridge.tray_available
+            {
+                // Avoid stranding an unrecoverable ghost process when no tray daemon exists.
+                window.minimize_window();
+                return false;
+            }
+            if let Some(shell_ent) = weak_shell.upgrade() {
+                shell_ent.update(cx, |shell, cx| {
+                    shell.clear_gpu_resources(Some(window), cx);
+                });
+            }
+            true
+        });
+
+        shell
+    }) {
+        Ok(window_handle) => {
+            let coord = cx.global_mut::<ForegroundCoordinator>();
+            coord.active_window = Some(window_handle);
+            let unread_count = coord
+                .latest_state
+                .rooms
+                .iter()
+                .map(|r| r.unread_count)
+                .fold(0, u32::saturating_add);
+            let logged_in = matches!(coord.latest_state.auth, AuthState::LoggedIn(_));
+            desktop_bridge.send(DesktopCommand::UpdateTray {
+                tooltip: build_tray_tooltip(&coord.latest_state),
+                unread_count,
+                window_visible: true,
+                logged_in,
+            });
+        }
+        Err(err) => {
+            tracing::error!(?err, "Failed to open primary Ratrix GPUI window");
+        }
+    }
+}
+
+fn build_tray_tooltip(state: &AppState) -> String {
+    let user = state.auth.user_id().unwrap_or("offline");
+    format!("Ratrix ({user}) {}", state.e2ee.tag())
+}
+
+/// Launches the foreground GPUI event loop and opens the primary Ratrix desktop window.
+pub fn run_app(
+    initial_state: AppState,
+    ui_bridge: UiBridge,
+    desktop_bridge: DesktopBridge,
+    rtc_bridge: RtcViewBridge,
+    initial_rtc_state: UiRtcState,
+    session_bootstrap: SessionBootstrapInfo,
+    foreground_tray_init: Option<ForegroundTrayInit>,
+) {
+    run_app_with_options(
+        initial_state,
+        ui_bridge,
+        desktop_bridge,
+        rtc_bridge,
+        initial_rtc_state,
+        session_bootstrap,
+        foreground_tray_init,
+        ShellLaunchOptions::default(),
+    );
+}
+
+/// Launches the foreground GPUI event loop with explicit [`ShellLaunchOptions`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_app_with_options(
+    initial_state: AppState,
+    ui_bridge: UiBridge,
+    desktop_bridge: DesktopBridge,
+    rtc_bridge: RtcViewBridge,
+    initial_rtc_state: UiRtcState,
+    session_bootstrap: SessionBootstrapInfo,
+    foreground_tray_init: Option<ForegroundTrayInit>,
+    options: ShellLaunchOptions,
+) {
+    Application::new().run(move |cx: &mut App| {
+        cx.bind_keys([
+            KeyBinding::new("ctrl-k", ToggleQuickJump, None),
+            KeyBinding::new("ctrl-,", OpenSettings, None),
+            KeyBinding::new("escape", CloseModal, None),
+            KeyBinding::new("ctrl-q", QuitApp, None),
+        ]);
+        bind_text_input_keys(cx);
+
+        let tray_guard = foreground_tray_init.and_then(|init| init());
+
+        let evt_rx = ui_bridge.evt_rx.clone();
+        let desktop_evt_rx = desktop_bridge.evt_rx.clone();
+        let rtc_evt_rx = rtc_bridge.evt_rx.clone();
+
+        cx.set_global(ForegroundCoordinator {
+            latest_state: Arc::new(initial_state),
+            latest_rtc_state: Arc::new(initial_rtc_state),
+            latest_mic_meter: options.initial_mic_meter,
+            attached_video_streams: options.initial_video_streams,
+            active_window: None,
+            window_size: (options.window_width, options.window_height),
+            initial_settings_tab: options.initial_settings_tab,
+            initial_telemetry_hud_expanded: options.initial_telemetry_hud_expanded,
+            quitting: false,
+            ui_bridge,
+            desktop_bridge,
+            rtc_bridge,
+            session_bootstrap,
+            _tray_guard: tray_guard,
+        });
+
+        // App-level fallbacks when window focus is `None`; view-handled actions call `cx.stop_propagation()` to stay single-fire.
+        cx.on_action(|_: &ToggleQuickJump, cx| {
+            if let Some(handle) = cx
+                .try_global::<ForegroundCoordinator>()
+                .and_then(|c| c.active_window)
+            {
+                let _ = handle.update(cx, |shell, window, cx| {
+                    shell.toggle_quick_jump(window, cx);
+                });
+            }
+        });
+        cx.on_action(|_: &OpenSettings, cx| {
+            if let Some(handle) = cx
+                .try_global::<ForegroundCoordinator>()
+                .and_then(|c| c.active_window)
+            {
+                let _ = handle.update(cx, |shell, window, cx| {
+                    shell.toggle_settings(window, cx);
+                });
+            }
+        });
+        cx.on_action(|_: &CloseModal, cx| {
+            if let Some(handle) = cx
+                .try_global::<ForegroundCoordinator>()
+                .and_then(|c| c.active_window)
+            {
+                let _ = handle.update(cx, |shell, window, cx| {
+                    shell.handle_escape(window, cx);
+                });
+            }
+        });
+        cx.on_action(|_: &QuitApp, cx| {
+            let active_window = cx
+                .try_global::<ForegroundCoordinator>()
+                .and_then(|c| c.active_window);
+            if let Some(handle) = active_window {
+                let _ = handle.update(cx, |shell, window, cx| {
+                    shell.quit_application(window, cx);
+                });
+            } else if cx.has_global::<ForegroundCoordinator>() {
+                let (rtc_bridge, desktop_bridge) = {
+                    let coord = cx.global_mut::<ForegroundCoordinator>();
+                    coord.quitting = true;
+                    (coord.rtc_bridge.clone(), coord.desktop_bridge.clone())
+                };
+                rtc_bridge.send(RtcViewCommand::Shutdown);
+                desktop_bridge.send(DesktopCommand::Shutdown);
+                cx.quit();
+            } else {
+                cx.quit();
+            }
+        });
+
+        // App-level CoreEvent pump: stays alive even with zero open GPUI windows when hidden in tray.
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            while let Ok(event) = evt_rx.recv_async().await {
+                match event {
+                    CoreEvent::StateChanged(next_state) => {
+                        let res = cx.update(|cx| {
+                            let (active_window, desktop_bridge) = {
+                                let coord = cx.global_mut::<ForegroundCoordinator>();
+                                if matches!(next_state.auth, AuthState::LoggedOut) {
+                                    coord.attached_video_streams.clear();
+                                }
+                                coord.latest_state = Arc::clone(&next_state);
+                                (coord.active_window, coord.desktop_bridge.clone())
+                            };
+                            let unread_count = next_state
+                                .rooms
+                                .iter()
+                                .map(|r| r.unread_count)
+                                .fold(0, u32::saturating_add);
+                            let logged_in = matches!(next_state.auth, AuthState::LoggedIn(_));
+                            desktop_bridge.send(DesktopCommand::UpdateTray {
+                                tooltip: build_tray_tooltip(&next_state),
+                                unread_count,
+                                window_visible: active_window.is_some(),
+                                logged_in,
+                            });
+
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, window, cx| {
+                                    shell.apply_state_snapshot(next_state, window, cx);
+                                });
+                            }
+                        });
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                    CoreEvent::AttachmentDownloaded {
+                        room_id,
+                        event_id,
+                        filename,
+                        data,
+                        ..
+                    } => {
+                        let _ = cx.update(|cx| {
+                            let active_window = cx
+                                .try_global::<ForegroundCoordinator>()
+                                .and_then(|c| c.active_window);
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, _window, cx| {
+                                    shell.handle_attachment_downloaded(
+                                        room_id, event_id, filename, data, cx,
+                                    );
+                                });
+                            }
+                        });
+                    }
+                    CoreEvent::DesktopNotification {
+                        room_id,
+                        room_name,
+                        sender,
+                        summary,
+                    } => {
+                        let _ = cx.update(|cx| {
+                            let active_win = cx.global::<ForegroundCoordinator>().active_window;
+                            let window_open_and_active = active_win
+                                .and_then(|h| {
+                                    h.update(cx, |_, window, _| window.is_window_active()).ok()
+                                })
+                                .unwrap_or(false);
+                            let coord = cx.global::<ForegroundCoordinator>();
+                            if should_emit_desktop_notification(
+                                coord.latest_state.system.desktop_notifications,
+                                window_open_and_active,
+                                &coord.latest_state.active_room_id,
+                                &room_id,
+                            ) {
+                                coord.desktop_bridge.send(DesktopCommand::SendNotification {
+                                    room_id,
+                                    room_name,
+                                    sender,
+                                    summary,
+                                });
+                            }
+                        });
+                    }
+                    CoreEvent::ErrorOccurred { scope, message } => {
+                        tracing::warn!(%scope, %message, "Core error surfaced to UI");
+                        if scope == "soundboard" {
+                            let _ = cx.update(|cx| {
+                                let active_window = cx
+                                    .try_global::<ForegroundCoordinator>()
+                                    .and_then(|c| c.active_window);
+                                if let Some(handle) = active_window {
+                                    let _ = handle.update(cx, |shell, _window, cx| {
+                                        shell.handle_soundboard_error(message, cx);
+                                    });
+                                }
+                            });
+                        }
+                    }
+                    CoreEvent::PublicMediaLoaded { mxc_uri, data, .. } => {
+                        let _ = cx.update(|cx| {
+                            let active_window = cx
+                                .try_global::<ForegroundCoordinator>()
+                                .and_then(|c| c.active_window);
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, _window, cx| {
+                                    shell.handle_public_media_loaded(mxc_uri, data, cx);
+                                });
+                            }
+                        });
+                    }
+                    CoreEvent::PublicMediaFailed { mxc_uri, reason } => {
+                        let _ = cx.update(|cx| {
+                            let active_window = cx
+                                .try_global::<ForegroundCoordinator>()
+                                .and_then(|c| c.active_window);
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, _window, cx| {
+                                    shell.handle_public_media_failed(mxc_uri, reason, cx);
+                                });
+                            }
+                        });
+                    }
+                    CoreEvent::OpenBrowserUrl { url } => {
+                        if (url.starts_with("https://") || url.starts_with("http://127.0.0.1"))
+                            && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+                        {
+                            let _ = cx.update(|cx| {
+                                cx.open_url(&url);
+                            });
+                        }
+                    }
+                    CoreEvent::RecoveryKeyGenerated { recovery_key } => {
+                        let _ = cx.update(|cx| {
+                            let active_window = cx
+                                .try_global::<ForegroundCoordinator>()
+                                .and_then(|c| c.active_window);
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, _window, cx| {
+                                    shell.handle_recovery_key_generated(recovery_key, cx);
+                                });
+                            }
+                        });
+                    }
+                    CoreEvent::PrivateImagePreviewLoaded {
+                        room_id,
+                        event_id,
+                        data,
+                        ..
+                    } => {
+                        let _ = cx.update(|cx| {
+                            let active_window = cx
+                                .try_global::<ForegroundCoordinator>()
+                                .and_then(|c| c.active_window);
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, _window, cx| {
+                                    shell.handle_private_image_preview_loaded(
+                                        room_id, event_id, data, cx,
+                                    );
+                                });
+                            }
+                        });
+                    }
+                    CoreEvent::PrivateImagePreviewFailed {
+                        room_id,
+                        event_id,
+                        reason,
+                    } => {
+                        let _ = cx.update(|cx| {
+                            let active_window = cx
+                                .try_global::<ForegroundCoordinator>()
+                                .and_then(|c| c.active_window);
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, _window, cx| {
+                                    shell.handle_private_image_preview_failed(
+                                        room_id, event_id, reason, cx,
+                                    );
+                                });
+                            }
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
+
+        // App-level RtcViewEvent pump: stays alive even while hidden in tray so active calls keep state & tracks.
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            while let Ok(event) = rtc_evt_rx.recv_async().await {
+                match event {
+                    RtcViewEvent::StateChanged(next_rtc) => {
+                        let res = cx.update(|cx| {
+                            let active_window = {
+                                let coord = cx.global_mut::<ForegroundCoordinator>();
+                                if !next_rtc.connection.is_active() {
+                                    coord.attached_video_streams.clear();
+                                }
+                                coord.latest_rtc_state = Arc::clone(&next_rtc);
+                                coord.active_window
+                            };
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, window, cx| {
+                                    shell.apply_rtc_state_snapshot(next_rtc, window, cx);
+                                });
+                            }
+                        });
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                    RtcViewEvent::TelemetryTick(telemetry) => {
+                        let _ = cx.update(|cx| {
+                            let active_window = {
+                                let coord = cx.global_mut::<ForegroundCoordinator>();
+                                let mut updated = (*coord.latest_rtc_state).clone();
+                                updated.telemetry = telemetry.clone();
+                                coord.latest_rtc_state = Arc::new(updated);
+                                coord.active_window
+                            };
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, _window, cx| {
+                                    shell.apply_rtc_telemetry(telemetry, cx);
+                                });
+                            }
+                        });
+                    }
+                    RtcViewEvent::MicLevelUpdated(meter) => {
+                        let _ = cx.update(|cx| {
+                            let active_window = {
+                                let coord = cx.global_mut::<ForegroundCoordinator>();
+                                coord.latest_mic_meter = meter;
+                                coord.active_window
+                            };
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, _window, cx| {
+                                    shell.apply_mic_meter(meter, cx);
+                                });
+                            }
+                        });
+                    }
+                    RtcViewEvent::RemoteVideoTrackAttached {
+                        participant_id,
+                        track_id,
+                        frames,
+                    } => {
+                        let _ = cx.update(|cx| {
+                            let key = (participant_id, track_id);
+                            let active_window = {
+                                let coord = cx.global_mut::<ForegroundCoordinator>();
+                                coord
+                                    .attached_video_streams
+                                    .insert(key.clone(), frames.clone());
+                                coord.active_window
+                            };
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, window, cx| {
+                                    shell.attach_remote_video_stream(key, frames, window, cx);
+                                });
+                            }
+                        });
+                    }
+                    RtcViewEvent::RemoteVideoTrackDetached {
+                        participant_id,
+                        track_id,
+                    } => {
+                        let _ = cx.update(|cx| {
+                            let key = (participant_id, track_id);
+                            let (active_window, fallback) = {
+                                let coord = cx.global_mut::<ForegroundCoordinator>();
+                                coord.attached_video_streams.remove(&key);
+                                let fb = coord
+                                    .attached_video_streams
+                                    .iter()
+                                    .find(|(k, _)| !is_local_preview_stream_key(k))
+                                    .or_else(|| coord.attached_video_streams.iter().next())
+                                    .map(|(k, v)| (k.clone(), v.clone()));
+                                (coord.active_window, fb)
+                            };
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, window, cx| {
+                                    shell.detach_remote_video_stream(&key, fallback, window, cx);
+                                });
+                            }
+                        });
+                    }
+                    RtcViewEvent::LocalScreensharePreviewAttached { frames } => {
+                        let _ = cx.update(|cx| {
+                            let key = local_preview_stream_key();
+                            let active_window = {
+                                let coord = cx.global_mut::<ForegroundCoordinator>();
+                                coord.attached_video_streams.insert(key, frames.clone());
+                                coord.active_window
+                            };
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, window, cx| {
+                                    shell.attach_local_screenshare_preview(frames, window, cx);
+                                });
+                            }
+                        });
+                    }
+                    RtcViewEvent::LocalScreensharePreviewDetached => {
+                        let _ = cx.update(|cx| {
+                            let key = local_preview_stream_key();
+                            let (active_window, fallback) = {
+                                let coord = cx.global_mut::<ForegroundCoordinator>();
+                                coord.attached_video_streams.remove(&key);
+                                let fb = coord
+                                    .attached_video_streams
+                                    .iter()
+                                    .find(|(k, _)| !is_local_preview_stream_key(k))
+                                    .map(|(k, v)| (k.clone(), v.clone()));
+                                (coord.active_window, fb)
+                            };
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, window, cx| {
+                                    shell.detach_local_screenshare_preview(fallback, window, cx);
+                                });
+                            }
+                        });
+                    }
+                    RtcViewEvent::SoundboardPlaybackStarted {
+                        shortcode,
+                        sender_user_id,
+                        duration_ms,
+                        ..
+                    } => {
+                        let _ = cx.update(|cx| {
+                            let active_window = cx
+                                .try_global::<ForegroundCoordinator>()
+                                .and_then(|c| c.active_window);
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, _window, cx| {
+                                    shell.handle_soundboard_playback_started(
+                                        shortcode,
+                                        sender_user_id,
+                                        duration_ms,
+                                        cx,
+                                    );
+                                });
+                            }
+                        });
+                    }
+                    RtcViewEvent::ErrorOccurred { scope, message } => {
+                        tracing::warn!(%scope, %message, "RTC error surfaced to UI");
+                    }
+                }
+            }
+        })
+        .detach();
+
+        // App-level DesktopEvent pump: restores or toggles window from system tray or quits cleanly.
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            while let Ok(event) = desktop_evt_rx.recv_async().await {
+                let res = cx.update(|cx| match event {
+                    DesktopEvent::ShowWindow => {
+                        open_or_focus_main_window(cx);
+                    }
+                    DesktopEvent::ToggleWindow => {
+                        let coord = cx.global::<ForegroundCoordinator>();
+                        let active = coord.active_window;
+                        let can_hide = coord.latest_state.system.minimize_to_tray_on_close
+                            && coord.desktop_bridge.tray_available;
+                        if let Some(handle) = active {
+                            if can_hide {
+                                let _ = handle.update(cx, |shell, window, cx| {
+                                    shell.clear_gpu_resources(Some(window), cx);
+                                    window.remove_window();
+                                });
+                            } else {
+                                let _ = handle.update(cx, |_, window, _| {
+                                    window.activate_window();
+                                });
+                            }
+                        } else {
+                            open_or_focus_main_window(cx);
+                        }
+                    }
+                    DesktopEvent::QuitRequested => {
+                        let (active_window, rtc_bridge, desktop_bridge) = {
+                            let coord = cx.global_mut::<ForegroundCoordinator>();
+                            coord.quitting = true;
+                            (
+                                coord.active_window,
+                                coord.rtc_bridge.clone(),
+                                coord.desktop_bridge.clone(),
+                            )
+                        };
+                        if let Some(handle) = active_window {
+                            let _ = handle.update(cx, |shell, window, cx| {
+                                shell.clear_gpu_resources(Some(window), cx);
+                            });
+                        }
+                        rtc_bridge.send(RtcViewCommand::Shutdown);
+                        desktop_bridge.send(DesktopCommand::Shutdown);
+                        cx.quit();
+                    }
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                let (
+                    keep_alive,
+                    unread_count,
+                    tooltip,
+                    logged_in,
+                    ui_bridge,
+                    rtc_bridge,
+                    desktop_bridge,
+                ) = {
+                    let coord = cx.global_mut::<ForegroundCoordinator>();
+                    coord.active_window = None;
+                    let keep_alive = should_keep_alive_on_window_close(
+                        coord.latest_state.system.minimize_to_tray_on_close,
+                        coord.desktop_bridge.tray_available,
+                        coord.quitting,
+                    );
+                    let unread_count = coord
+                        .latest_state
+                        .rooms
+                        .iter()
+                        .map(|r| r.unread_count)
+                        .fold(0, u32::saturating_add);
+                    let tooltip = build_tray_tooltip(&coord.latest_state);
+                    let logged_in = matches!(coord.latest_state.auth, AuthState::LoggedIn(_));
+                    (
+                        keep_alive,
+                        unread_count,
+                        tooltip,
+                        logged_in,
+                        coord.ui_bridge.clone(),
+                        coord.rtc_bridge.clone(),
+                        coord.desktop_bridge.clone(),
+                    )
+                };
+
+                if keep_alive {
+                    ui_bridge.send(CoreCommand::WipePrivateRamCache);
+                    desktop_bridge.send(DesktopCommand::UpdateTray {
+                        tooltip,
+                        unread_count,
+                        window_visible: false,
+                        logged_in,
+                    });
+                } else {
+                    rtc_bridge.send(RtcViewCommand::Shutdown);
+                    desktop_bridge.send(DesktopCommand::Shutdown);
+                    cx.quit();
+                }
+            }
+        })
+        .detach();
+
+        open_or_focus_main_window(cx);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_escape_action, EscapeAction, EscapeContext, LocalPreviewUiState};
+
+    #[test]
+    fn escape_priority_unwinds_topmost_layer_in_order() {
+        let mut ctx = EscapeContext {
+            preview_context_menu_open: true,
+            user_profile_open: true,
+            has_modal: true,
+            encoder_rack_open: true,
+            emoji_picker_open: true,
+            reaction_picker_open: true,
+            autocomplete_open: true,
+            inline_edit_open: true,
+            pending_redact_open: true,
+            reply_target_open: true,
+            thread_drawer_open: true,
+        };
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::ClosePreviewContextMenu)
+        );
+        ctx.preview_context_menu_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::CloseUserProfile)
+        );
+        ctx.user_profile_open = false;
+
+        assert_eq!(resolve_escape_action(&ctx), Some(EscapeAction::CloseModal));
+        ctx.has_modal = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::CollapseCallRack)
+        );
+        ctx.encoder_rack_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::CloseEmojiPicker)
+        );
+        ctx.emoji_picker_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::CloseReactionPicker)
+        );
+        ctx.reaction_picker_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::DismissAutocomplete)
+        );
+        ctx.autocomplete_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::CancelInlineEdit)
+        );
+        ctx.inline_edit_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::CancelPendingRedact)
+        );
+        ctx.pending_redact_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::ClearReplyTarget)
+        );
+        ctx.reply_target_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::CloseThreadDrawer)
+        );
+        ctx.thread_drawer_open = false;
+
+        assert_eq!(resolve_escape_action(&ctx), None);
+    }
+
+    #[test]
+    fn local_preview_ui_state_transitions_cover_toggle_context_menu_collapse_and_detach() {
+        let mut st = LocalPreviewUiState::default();
+        assert!(!st.attached);
+        assert!(st.watching);
+        assert!(!st.effective_backend_enabled(true, true));
+
+        // Attaching enables backend preview feed when Call Stage is visible & local stream selected.
+        st.on_attached();
+        assert!(st.attached);
+        assert!(st.watching);
+        assert!(st.effective_backend_enabled(true, true));
+
+        // Collapsing Call Stage or viewing a remote stream disables backend preview frame cloning.
+        assert!(!st.effective_backend_enabled(true, false));
+        assert!(!st.effective_backend_enabled(false, true));
+
+        // Right-click menu opens & closes on Esc or toggle/hide.
+        st.open_context_menu(240.0, 180.0);
+        assert_eq!(st.context_menu_pos, Some((240.0, 180.0)));
+        assert!(st.close_context_menu());
+        assert_eq!(st.context_menu_pos, None);
+
+        // Toggle off / Hide Preview clears watching & disables backend feed; toggle on resumes.
+        st.open_context_menu(300.0, 220.0);
+        assert!(!st.toggle_watching());
+        assert!(!st.watching);
+        assert_eq!(st.context_menu_pos, None);
+        assert!(!st.effective_backend_enabled(true, true));
+
+        assert!(st.toggle_watching());
+        assert!(st.watching);
+        assert!(st.effective_backend_enabled(true, true));
+
+        // Stopping screenshare / leaving call detaches cleanly.
+        st.open_context_menu(100.0, 100.0);
+        st.on_detached();
+        assert!(!st.attached);
+        assert_eq!(st.context_menu_pos, None);
+        assert!(!st.effective_backend_enabled(true, true));
+    }
+}

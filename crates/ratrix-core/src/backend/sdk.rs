@@ -1,0 +1,5168 @@
+//! `matrix-sdk` (`0.19`) + `vodozemac` + encrypted SQLite implementation of [`MatrixBackend`].
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    pin::pin,
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
+
+use futures_util::StreamExt;
+use matrix_sdk::{
+    attachment::{AttachmentConfig, AttachmentInfo, BaseFileInfo, BaseImageInfo},
+    authentication::{
+        matrix::MatrixSession,
+        oauth::{
+            registration::{ApplicationType, ClientMetadata, Localized, OAuthGrantType},
+            ClientId, ClientRegistrationData, CsrfToken, OAuthSession, UserSession,
+        },
+    },
+    config::SyncSettings,
+    deserialized_responses::{RawAnySyncOrStrippedState, SyncOrStrippedState},
+    encryption::{
+        recovery::RecoveryState as SdkRecoveryState,
+        verification::{
+            SasState, SasVerification, Verification, VerificationRequest, VerificationRequestState,
+        },
+        BackupDownloadStrategy, EncryptionSettings,
+    },
+    media::{MediaEventContent, MediaFormat, MediaRequestParameters},
+    reqwest::{Response as ReqwestResponse, Url},
+    room::{
+        edit::EditedContent,
+        reply::{EnforceThread, Reply},
+        MessagesOptions, Room,
+    },
+    ruma::{
+        api::{
+            client::{
+                room::create_room::{
+                    v3::{CreationContent, Request as CreateRoomApiRequest, RoomPreset},
+                    RoomPowerLevelsContentOverride,
+                },
+                session::get_login_types::v3::LoginType,
+                sync::sync_events::v5 as sliding_sync_v5,
+                uiaa,
+            },
+            error::ErrorKind,
+            Metadata, SupportedVersions,
+        },
+        events::{
+            call::member::CallMemberEventContent,
+            key::verification::{request::ToDeviceKeyVerificationRequestEvent, VerificationMethod},
+            reaction::{OriginalSyncReactionEvent, ReactionEventContent, SyncReactionEvent},
+            relation::{Annotation, Thread},
+            room::{
+                encrypted::OriginalSyncRoomEncryptedEvent,
+                encryption::RoomEncryptionEventContent,
+                message::{
+                    AddMentions, MessageFormat, MessageType, OriginalSyncRoomMessageEvent,
+                    Relation, ReplyWithinThread, RoomMessageEventContent,
+                    RoomMessageEventContentWithoutRelation, SyncRoomMessageEvent,
+                },
+                redaction::{OriginalSyncRoomRedactionEvent, SyncRoomRedactionEvent},
+                ImageInfo, MediaSource,
+            },
+            space::child::SpaceChildEventContent,
+            sticker::{
+                OriginalSyncStickerEvent, StickerEventContent, StickerMediaSource, SyncStickerEvent,
+            },
+            AnyGlobalAccountDataEvent, AnyInitialStateEvent, AnySyncMessageLikeEvent,
+            AnySyncStateEvent, AnySyncTimelineEvent, GlobalAccountDataEventType, InitialStateEvent,
+            StateEventType,
+        },
+        room::RoomType,
+        serde::Raw,
+        EventId, MxcUri, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId,
+        RoomId, RoomOrAliasId, TransactionId, UInt, UserId,
+    },
+    sliding_sync::{
+        SlidingSyncList, SlidingSyncMode, Version as SlidingSyncVersion,
+        VersionBuilder as SlidingSyncVersionBuilder,
+    },
+    utils::UrlOrQuery,
+    AuthApi, AuthSession, Client, EncryptionState, RoomState, SessionChange,
+    SessionMeta as SdkSessionMeta, SessionTokens,
+};
+use mime::Mime;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::{watch, RwLock},
+    task::{AbortHandle, JoinHandle},
+};
+
+use crate::{
+    backend::{
+        BackendError, CreateRoomRequest, DownloadedAttachment, EditMessageRequest, LoginConfig,
+        MatrixBackend, OAuthLoginConfig, PaginatedBatch, RestoreConfig, SendAttachmentRequest,
+        SendMessageRequest, SendStickerRequest,
+    },
+    cache::MAX_PUBLIC_SINGLE_ASSET_BYTES,
+    domain::{
+        format_display_label, AttachmentMeta, DeliveryState, HomeserverAuthDiscovery,
+        RecoveryState, ReplyPreview, RoomItem, RoomKind, SasEmoji, SecretString, SessionMeta,
+        SpaceItem, StickerMeta, SyncLifecycle, TimelineEventItem, TimelinePayload,
+        VerificationSession, VerificationStage, SYNTHETIC_DM_SPACE_ID,
+    },
+    image_pack::{
+        extract_html_inline_emotes, parse_account_pack_rooms_json, parse_image_pack_json,
+        serialize_image_pack_json, validate_mxc_uri, ImagePack,
+    },
+    markdown::strip_matrix_reply_fallback,
+    oauth_callback::{
+        build_monochrome_callback_html_response, build_plain_http_status_response,
+        build_registered_loopback_uri, build_runtime_loopback_uri, is_browser_blocked_port,
+        oauth_state_matches, parse_http_callback_request, resolve_oauth_client_uri,
+        CallbackOutcome, CallbackParseResult, MAX_CALLBACK_REQUEST_BYTES, OAUTH_CLIENT_NAME,
+    },
+    protocol::BackendEvent,
+    session_envelope::{
+        read_encrypted_session_file, PersistedAuthSession, PersistedSessionMeta,
+        PersistedSessionTokens, SessionEnvelopeV2, SessionPersistenceGuard,
+        SESSION_ENVELOPE_FILENAME,
+    },
+    soundboard_pack::{
+        parse_account_soundboard_rooms_json, parse_soundboard_pack_json,
+        serialize_soundboard_pack_json, sniff_audio_mime, SoundboardPack,
+        ACCOUNT_SOUNDBOARD_ROOMS_EVENT_TYPE, ROOM_SOUNDBOARD_EVENT_TYPE,
+    },
+};
+
+const VOICE_ROOM_CUSTOM_TYPE: &str = "org.matrix.msc3417.call";
+const SYNC_SHUTDOWN_GRACE_SECS: u64 = 3;
+const MAX_CACHED_UTD_EVENTS: usize = 512;
+const OAUTH_LOGIN_TIMEOUT_SECS: u64 = 300;
+const PUBLIC_MEDIA_DOWNLOAD_TIMEOUT_SECS: u64 = 15;
+
+#[inline]
+fn lock_maps(maps: &StdMutex<SdkRuntimeMaps>) -> std::sync::MutexGuard<'_, SdkRuntimeMaps> {
+    maps.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Never auto-bootstrap cross-signing on background login/sync: a new device logging into an
+/// existing account must never race or overwrite the user's server-side cross-signing identity.
+/// Cross-signing is bootstrapped explicitly (and only when absent on the server) inside
+/// `enable_recovery` / `bootstrap_cross_signing`.
+#[inline]
+fn ratrix_encryption_settings() -> EncryptionSettings {
+    EncryptionSettings {
+        auto_enable_cross_signing: false,
+        auto_enable_backups: true,
+        backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
+    }
+}
+
+#[derive(Clone)]
+struct CachedMediaEntry {
+    filename: String,
+    mime_type: String,
+    source: MediaSource,
+}
+
+#[derive(Clone)]
+struct CachedUtdEvent {
+    room_id: String,
+    event_id: String,
+    session_id: Option<String>,
+    raw: Raw<OriginalSyncRoomEncryptedEvent>,
+}
+
+#[derive(Default)]
+struct SdkRuntimeMaps {
+    ver_requests: HashMap<String, VerificationRequest>,
+    sas_verifications: HashMap<String, SasVerification>,
+    media_sources: HashMap<(String, String), CachedMediaEntry>,
+    utd_events: HashMap<(String, String), CachedUtdEvent>,
+    utd_order: VecDeque<(String, String)>,
+    /// `(room_id, target_event_id, key) -> own reaction OwnedEventId`
+    own_reactions: HashMap<(String, String, String), OwnedEventId>,
+    /// `(room_id, reaction_event_id) -> (target_event_id, sender, key)`
+    reaction_by_event_id: HashMap<(String, String), (String, String, String)>,
+    /// Cached resolved display names (`@user:server` -> display name) across rooms/heroes.
+    display_name_cache: HashMap<String, String>,
+    synced_pack_rooms: HashSet<String>,
+    synced_account_packs: bool,
+    watcher_aborts: Vec<AbortHandle>,
+}
+
+impl SdkRuntimeMaps {
+    fn record_utd(&mut self, entry: CachedUtdEvent) {
+        let key = (entry.room_id.clone(), entry.event_id.clone());
+        if !self.utd_events.contains_key(&key) {
+            while self.utd_order.len() >= MAX_CACHED_UTD_EVENTS {
+                if let Some(evicted) = self.utd_order.pop_front() {
+                    self.utd_events.remove(&evicted);
+                }
+            }
+            self.utd_order.push_back(key.clone());
+        }
+        self.utd_events.insert(key, entry);
+    }
+
+    fn take_utds_for_session(&mut self, room_id: &str, session_id: &str) -> Vec<CachedUtdEvent> {
+        let matching_keys: Vec<(String, String)> = self
+            .utd_events
+            .iter()
+            .filter_map(|(key, ev)| {
+                if key.0 == room_id && ev.session_id.as_deref().is_none_or(|sid| sid == session_id)
+                {
+                    Some(key.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut out = Vec::with_capacity(matching_keys.len());
+        if !matching_keys.is_empty() {
+            for key in &matching_keys {
+                if let Some(ev) = self.utd_events.remove(key) {
+                    out.push(ev);
+                }
+            }
+            self.utd_order.retain(|k| self.utd_events.contains_key(k));
+        }
+        out
+    }
+
+    fn utd_room_ids(&self) -> Vec<OwnedRoomId> {
+        let mut unique = HashSet::new();
+        for (room_id, _) in self.utd_events.keys() {
+            unique.insert(room_id.clone());
+        }
+        unique
+            .into_iter()
+            .filter_map(|r| RoomId::parse(&r).ok())
+            .collect()
+    }
+}
+
+struct PendingOAuthState {
+    cancel_tx: watch::Sender<bool>,
+    client: Client,
+    csrf_state: Option<CsrfToken>,
+}
+
+struct ActiveSdkSession {
+    client: Client,
+    homeserver_url: String,
+    store_dir: PathBuf,
+    persistence_guard: Arc<StdMutex<SessionPersistenceGuard>>,
+    e2ee_init_rx: watch::Receiver<bool>,
+    sync_shutdown_tx: watch::Sender<bool>,
+    sync_join: Option<JoinHandle<()>>,
+    evt_tx: flume::Sender<BackendEvent>,
+    maps: Arc<StdMutex<SdkRuntimeMaps>>,
+}
+
+impl ActiveSdkSession {
+    async fn stop_background_tasks(&mut self) {
+        let _ = self.sync_shutdown_tx.send(true);
+        {
+            let mut guard = lock_maps(&self.maps);
+            for handle in guard.watcher_aborts.drain(..) {
+                handle.abort();
+            }
+        }
+        if let Some(join) = self.sync_join.take() {
+            let abort_handle = join.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(SYNC_SHUTDOWN_GRACE_SECS), join)
+                .await
+                .is_err()
+            {
+                tracing::debug!("Background Matrix sync exceeded shutdown grace window; aborting");
+                abort_handle.abort();
+            }
+        }
+    }
+}
+
+impl Drop for ActiveSdkSession {
+    fn drop(&mut self) {
+        let _ = self.sync_shutdown_tx.send(true);
+        if let Some(join) = self.sync_join.take() {
+            join.abort();
+        }
+        let mut guard = lock_maps(&self.maps);
+        for handle in guard.watcher_aborts.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
+/// Production [`MatrixBackend`] wrapping `matrix_sdk::Client` with encrypted SQLite storage,
+/// `StoreCipher`-encrypted session persistence, OAuth 2.0 / MAS, MSC4186 Sliding Sync, and `vodozemac` E2EE.
+#[derive(Default, Clone)]
+pub struct MatrixSdkBackend {
+    active: Arc<RwLock<Option<ActiveSdkSession>>>,
+    pending_oauth: Arc<RwLock<Option<PendingOAuthState>>>,
+}
+
+fn map_sdk_recovery_state(state: SdkRecoveryState) -> RecoveryState {
+    match state {
+        SdkRecoveryState::Unknown => RecoveryState::Unknown,
+        SdkRecoveryState::Disabled => RecoveryState::Disabled,
+        SdkRecoveryState::Enabled => RecoveryState::Enabled,
+        SdkRecoveryState::Incomplete => RecoveryState::Incomplete,
+    }
+}
+
+fn auth_session_to_envelope(
+    homeserver_url: &str,
+    session: &AuthSession,
+) -> Option<SessionEnvelopeV2> {
+    let auth = match session {
+        AuthSession::Matrix(m) => PersistedAuthSession::Matrix {
+            meta: PersistedSessionMeta {
+                user_id: m.meta.user_id.to_string(),
+                device_id: m.meta.device_id.to_string(),
+            },
+            tokens: PersistedSessionTokens {
+                access_token: m.tokens.access_token.clone(),
+                refresh_token: m.tokens.refresh_token.clone(),
+            },
+        },
+        AuthSession::OAuth(o) => PersistedAuthSession::OAuth {
+            client_id: o.client_id.as_str().to_owned(),
+            meta: PersistedSessionMeta {
+                user_id: o.user.meta.user_id.to_string(),
+                device_id: o.user.meta.device_id.to_string(),
+            },
+            tokens: PersistedSessionTokens {
+                access_token: o.user.tokens.access_token.clone(),
+                refresh_token: o.user.tokens.refresh_token.clone(),
+            },
+        },
+        _ => return None,
+    };
+    Some(SessionEnvelopeV2::new(homeserver_url.to_owned(), auth))
+}
+
+async fn build_sdk_client(
+    server_or_url: &str,
+    exact_homeserver_url: bool,
+    store_dir: &Path,
+    passphrase: &str,
+) -> Result<Client, BackendError> {
+    let builder = if exact_homeserver_url {
+        Client::builder().homeserver_url(server_or_url)
+    } else {
+        Client::builder().server_name_or_homeserver_url(server_or_url)
+    };
+    builder
+        .sqlite_store(store_dir, Some(passphrase))
+        .handle_refresh_tokens()
+        .with_encryption_settings(ratrix_encryption_settings())
+        .build()
+        .await
+        .map_err(|e| BackendError::Store(e.to_string()))
+}
+
+fn attach_session_callbacks(
+    client: &Client,
+    persistence_guard: Arc<StdMutex<SessionPersistenceGuard>>,
+) -> Result<(), BackendError> {
+    let reload_guard = Arc::clone(&persistence_guard);
+    let save_guard = persistence_guard;
+    client
+        .set_session_callbacks(
+            Box::new(move |_client| {
+                let guard = reload_guard.lock().unwrap_or_else(|p| p.into_inner());
+                let maybe_tokens = guard
+                    .reload_tokens()
+                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+                let Some(tokens) = maybe_tokens else {
+                    return Err("session unavailable or already logged out".into());
+                };
+                Ok(SessionTokens {
+                    access_token: tokens.access_token.clone(),
+                    refresh_token: tokens.refresh_token.clone(),
+                })
+            }),
+            Box::new(move |client| {
+                let Some(auth_session) = client.session() else {
+                    return Ok(());
+                };
+                let mut guard = save_guard.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.is_logged_out() {
+                    return Ok(());
+                }
+                let Some(envelope) =
+                    auth_session_to_envelope(guard.homeserver_url(), &auth_session)
+                else {
+                    return Ok(());
+                };
+                guard
+                    .save(&envelope)
+                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })
+            }),
+        )
+        .map_err(|e| BackendError::Store(format!("failed to register session callbacks: {e}")))
+}
+
+async fn check_password_login_supported(client: &Client) -> bool {
+    match client.matrix_auth().get_login_types().await {
+        Ok(resp) => resp
+            .flows
+            .iter()
+            .any(|flow| matches!(flow, LoginType::Password(_))),
+        Err(_) => false,
+    }
+}
+
+async fn bind_loopback_listener() -> Result<(TcpListener, u16), BackendError> {
+    for _ in 0..16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
+            BackendError::Auth(format!("failed binding OAuth loopback listener: {e}"))
+        })?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| BackendError::Auth(format!("loopback local_addr failed: {e}")))?
+            .port();
+        if !is_browser_blocked_port(port) {
+            return Ok((listener, port));
+        }
+    }
+    Err(BackendError::Auth(
+        "could not bind an unblocked ephemeral port on 127.0.0.1".to_owned(),
+    ))
+}
+
+fn build_oauth_registration_data(
+    redirect_uri: &str,
+    client_uri: &Url,
+) -> Result<ClientRegistrationData, BackendError> {
+    let parsed_redirect = Url::parse(redirect_uri)
+        .map_err(|e| BackendError::InvalidInput(format!("invalid OAuth redirect URI: {e}")))?;
+    let mut metadata = ClientMetadata::new(
+        ApplicationType::Native,
+        vec![OAuthGrantType::AuthorizationCode {
+            redirect_uris: vec![parsed_redirect],
+        }],
+        Localized::new(client_uri.clone(), []),
+    );
+    metadata.client_name = Some(Localized::new(OAUTH_CLIENT_NAME.to_owned(), []));
+    let raw_meta = Raw::new(&metadata)
+        .map_err(|e| BackendError::Auth(format!("failed serializing OAuth metadata: {e}")))?;
+    Ok(ClientRegistrationData::from(raw_meta))
+}
+
+async fn wait_for_oauth_callback(
+    listener: TcpListener,
+    expected_state: &str,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<(SecretString, CallbackOutcome), BackendError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(OAUTH_LOGIN_TIMEOUT_SECS);
+    loop {
+        if *cancel_rx.borrow() {
+            return Err(BackendError::Cancelled);
+        }
+        let accept_res = tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(BackendError::Auth("OAuth browser authorization timed out".to_owned()));
+            }
+            _ = cancel_rx.changed() => {
+                return Err(BackendError::Cancelled);
+            }
+            res = listener.accept() => res,
+        };
+
+        let Ok((mut stream, _addr)) = accept_res else {
+            continue;
+        };
+
+        let mut buf = vec![0u8; MAX_CALLBACK_REQUEST_BYTES + 1];
+        let mut total = 0usize;
+        let read_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while total < MAX_CALLBACK_REQUEST_BYTES + 1 {
+            let n = match tokio::time::timeout_at(read_deadline, stream.read(&mut buf[total..]))
+                .await
+            {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(n)) => n,
+                Ok(Err(_)) => break,
+            };
+            total += n;
+            if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+
+        match parse_http_callback_request(&buf[..total]) {
+            CallbackParseResult::IgnoreProbe => {
+                let _ = stream
+                    .write_all(&build_plain_http_status_response(404, "Not Found"))
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+            CallbackParseResult::Reject { status, reason } => {
+                let _ = stream
+                    .write_all(&build_plain_http_status_response(status, reason))
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+            CallbackParseResult::Callback { raw_query, outcome } => {
+                let callback_state = match &outcome {
+                    CallbackOutcome::Code { state, .. } => Some(state.expose()),
+                    CallbackOutcome::Error { state, .. } => {
+                        state.as_ref().map(SecretString::expose)
+                    }
+                    CallbackOutcome::MissingParams => None,
+                };
+                if !callback_state.is_some_and(|s| oauth_state_matches(s, expected_state)) {
+                    tracing::warn!(
+                        "Ignored OAuth loopback callback with missing or mismatched CSRF state"
+                    );
+                    let _ = stream
+                        .write_all(&build_plain_http_status_response(
+                            400,
+                            "Invalid or mismatched OAuth state",
+                        ))
+                        .await;
+                    let _ = stream.shutdown().await;
+                    continue;
+                }
+
+                let (ok, headline, detail) = match &outcome {
+                    CallbackOutcome::Code { .. } => (
+                        true,
+                        "Return to Ratrix Desktop",
+                        "Authorization complete. You may close this tab and return to Ratrix Desktop."
+                            .to_owned(),
+                    ),
+                    CallbackOutcome::Error {
+                        error,
+                        error_description,
+                        ..
+                    } => {
+                        let desc = error_description.as_deref().unwrap_or(error.as_str());
+                        (
+                            false,
+                            "Authorization failed",
+                            format!("Authorization was not completed: {desc}"),
+                        )
+                    }
+                    CallbackOutcome::MissingParams => (
+                        false,
+                        "Missing callback parameters",
+                        "Callback missing authorization parameters. Please retry in Ratrix."
+                            .to_owned(),
+                    ),
+                };
+                let resp = build_monochrome_callback_html_response(ok, headline, &detail);
+                let _ = stream.write_all(&resp).await;
+                let _ = stream.shutdown().await;
+                return Ok((raw_query, outcome));
+            }
+        }
+    }
+}
+
+fn spawn_session_change_watcher(
+    client: Client,
+    persistence_guard: Arc<StdMutex<SessionPersistenceGuard>>,
+    sync_shutdown_tx: watch::Sender<bool>,
+    evt_tx: flume::Sender<BackendEvent>,
+) -> AbortHandle {
+    let mut rx = client.subscribe_to_session_changes();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(SessionChange::UnknownToken(data)) => {
+                    {
+                        let mut g = persistence_guard.lock().unwrap_or_else(|p| p.into_inner());
+                        g.mark_logged_out();
+                    }
+                    let _ = sync_shutdown_tx.send(true);
+                    let _ = evt_tx
+                        .send_async(BackendEvent::SessionExpired {
+                            reason: "Access and refresh tokens rejected by homeserver".to_owned(),
+                            soft_logout: data.soft_logout,
+                        })
+                        .await;
+                    break;
+                }
+                Ok(SessionChange::TokensRefreshed) => {
+                    tracing::debug!("Homeserver session tokens refreshed cleanly");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+    .abort_handle()
+}
+
+fn spawn_recovery_watcher(client: Client, evt_tx: flume::Sender<BackendEvent>) -> AbortHandle {
+    tokio::spawn(async move {
+        let initial = client.encryption().recovery().state();
+        let _ = evt_tx
+            .send_async(BackendEvent::RecoveryStateChanged(map_sdk_recovery_state(
+                initial,
+            )))
+            .await;
+        let mut stream = pin!(client.encryption().recovery().state_stream());
+        while let Some(next_state) = stream.next().await {
+            let mapped = map_sdk_recovery_state(next_state);
+            if evt_tx
+                .send_async(BackendEvent::RecoveryStateChanged(mapped))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            if matches!(next_state, SdkRecoveryState::Enabled) {
+                emit_encryption_status(&client, &evt_tx).await;
+            }
+        }
+    })
+    .abort_handle()
+}
+
+fn spawn_room_keys_watcher(
+    client: Client,
+    maps: Arc<StdMutex<SdkRuntimeMaps>>,
+    evt_tx: flume::Sender<BackendEvent>,
+) -> AbortHandle {
+    tokio::spawn(async move {
+        let Some(stream) = client.encryption().room_keys_received_stream().await else {
+            return;
+        };
+        let mut stream = pin!(stream);
+        while let Some(batch_res) = stream.next().await {
+            let Ok(keys) = batch_res else {
+                continue;
+            };
+            for key_info in keys {
+                let room_id_str = key_info.room_id.to_string();
+                let candidates = {
+                    let mut guard = lock_maps(&maps);
+                    guard.take_utds_for_session(&room_id_str, &key_info.session_id)
+                };
+                if candidates.is_empty() {
+                    continue;
+                }
+                let Some(room) = client.get_room(&key_info.room_id) else {
+                    continue;
+                };
+                let is_encrypted = matches!(room.encryption_state(), EncryptionState::Encrypted);
+                for utd in candidates {
+                    if let Ok(tl_ev) = room.decrypt_event(&utd.raw, None).await {
+                        if !dispatch_decrypted_timeline_event(
+                            &client,
+                            &room_id_str,
+                            &tl_ev,
+                            is_encrypted,
+                            &maps,
+                            &evt_tx,
+                        )
+                        .await
+                        {
+                            lock_maps(&maps).record_utd(utd);
+                        }
+                    } else {
+                        lock_maps(&maps).record_utd(utd);
+                    }
+                }
+            }
+        }
+    })
+    .abort_handle()
+}
+
+impl MatrixSdkBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    async fn install_session(
+        &self,
+        client: Client,
+        homeserver_url: String,
+        store_dir: PathBuf,
+        persistence_guard: Arc<StdMutex<SessionPersistenceGuard>>,
+        evt_tx: flume::Sender<BackendEvent>,
+    ) -> Result<SessionMeta, BackendError> {
+        // Shut down any prior session cleanly before installing the new one.
+        self.stop_existing_session().await;
+
+        let user_id = client
+            .user_id()
+            .ok_or(BackendError::NotAuthenticated)?
+            .to_string();
+        let device_id = client
+            .device_id()
+            .ok_or(BackendError::NotAuthenticated)?
+            .to_string();
+
+        let cross_signing_ready = client
+            .encryption()
+            .cross_signing_status()
+            .await
+            .is_some_and(|st| st.is_complete());
+
+        let maps = Arc::new(StdMutex::new(SdkRuntimeMaps::default()));
+        register_client_handlers(&client, &maps, &evt_tx);
+
+        // Warm own display name into `display_name_cache` without blocking session setup.
+        {
+            let client_own = client.clone();
+            let maps_own = Arc::clone(&maps);
+            let own_uid = user_id.clone();
+            let own_name_abort = tokio::spawn(async move {
+                if let Ok(Some(name)) = client_own.account().get_display_name().await {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() {
+                        lock_maps(&maps_own)
+                            .display_name_cache
+                            .insert(own_uid, trimmed.to_owned());
+                    }
+                }
+            })
+            .abort_handle();
+            lock_maps(&maps).watcher_aborts.push(own_name_abort);
+        }
+
+        let (e2ee_init_tx, e2ee_init_rx) = watch::channel(false);
+        let e2ee_init_abort = {
+            let client_e2ee = client.clone();
+            tokio::spawn(async move {
+                // Consume SDK E2EE initialization in a single tracked task so background sync
+                // and recovery commands never contend with `setup_e2ee` on `cache.account` /
+                // `private_identity` async mutexes (AB-BA deadlock in matrix-sdk-crypto 0.19.1)
+                // or compete over the one-shot `setup_e2ee.take()` handle.
+                client_e2ee
+                    .encryption()
+                    .wait_for_e2ee_initialization_tasks()
+                    .await;
+                let _ = e2ee_init_tx.send(true);
+            })
+            .abort_handle()
+        };
+
+        let (sync_shutdown_tx, sync_shutdown_rx) = watch::channel(false);
+        let session_change_abort = spawn_session_change_watcher(
+            client.clone(),
+            Arc::clone(&persistence_guard),
+            sync_shutdown_tx.clone(),
+            evt_tx.clone(),
+        );
+        let recovery_abort = spawn_recovery_watcher(client.clone(), evt_tx.clone());
+        let room_keys_abort =
+            spawn_room_keys_watcher(client.clone(), Arc::clone(&maps), evt_tx.clone());
+        {
+            let mut guard = lock_maps(&maps);
+            guard.watcher_aborts.push(e2ee_init_abort);
+            guard.watcher_aborts.push(session_change_abort);
+            guard.watcher_aborts.push(recovery_abort);
+            guard.watcher_aborts.push(room_keys_abort);
+        }
+
+        let sync_join = spawn_background_sync(
+            client.clone(),
+            Arc::clone(&maps),
+            evt_tx.clone(),
+            e2ee_init_rx.clone(),
+            sync_shutdown_rx,
+        );
+
+        let meta = SessionMeta {
+            homeserver_url: homeserver_url.clone(),
+            user_id,
+            device_id,
+            cross_signing_ready,
+        };
+
+        let mut guard = self.active.write().await;
+        *guard = Some(ActiveSdkSession {
+            client,
+            homeserver_url,
+            store_dir,
+            persistence_guard,
+            e2ee_init_rx,
+            sync_shutdown_tx,
+            sync_join: Some(sync_join),
+            evt_tx,
+            maps,
+        });
+
+        Ok(meta)
+    }
+
+    async fn stop_existing_session(&self) {
+        let prev = {
+            let mut guard = self.active.write().await;
+            guard.take()
+        };
+        if let Some(mut session) = prev {
+            session.stop_background_tasks().await;
+            drop(session);
+        }
+    }
+
+    /// Exposes the currently authenticated `matrix_sdk::Client` so `ratrix-rtc` can reuse the
+    /// single Sliding Sync session, encrypted SQLite store, and `vodozemac` Olm machine.
+    pub async fn sdk_client(&self) -> Option<Client> {
+        let guard = self.active.read().await;
+        guard.as_ref().map(|active| active.client.clone())
+    }
+
+    async fn wait_for_active_e2ee_init(&self) -> Result<(), BackendError> {
+        let mut e2ee_init_rx = {
+            let guard = self.active.read().await;
+            let active = guard.as_ref().ok_or(BackendError::NotAuthenticated)?;
+            active.e2ee_init_rx.clone()
+        };
+        if wait_for_e2ee_init(&mut e2ee_init_rx).await {
+            Ok(())
+        } else {
+            Err(BackendError::NotAuthenticated)
+        }
+    }
+
+    async fn with_client<F, Fut, T>(&self, f: F) -> Result<T, BackendError>
+    where
+        F: FnOnce(
+            Client,
+            Arc<StdMutex<SdkRuntimeMaps>>,
+            flume::Sender<BackendEvent>,
+            String,
+        ) -> Fut,
+        Fut: std::future::Future<Output = Result<T, BackendError>>,
+    {
+        let (client, maps, evt_tx, hs) = {
+            let guard = self.active.read().await;
+            let active = guard.as_ref().ok_or(BackendError::NotAuthenticated)?;
+            (
+                active.client.clone(),
+                Arc::clone(&active.maps),
+                active.evt_tx.clone(),
+                active.homeserver_url.clone(),
+            )
+        };
+        f(client, maps, evt_tx, hs).await
+    }
+}
+
+impl MatrixBackend for MatrixSdkBackend {
+    async fn discover_homeserver_auth(
+        &self,
+        input: &str,
+    ) -> Result<HomeserverAuthDiscovery, BackendError> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(BackendError::InvalidInput(
+                "homeserver URL or domain is required".to_owned(),
+            ));
+        }
+
+        let client = Client::builder()
+            .server_name_or_homeserver_url(trimmed)
+            .build()
+            .await
+            .map_err(|e| BackendError::Auth(format!("homeserver discovery failed: {e}")))?;
+
+        let resolved_homeserver_url = client.homeserver().to_string();
+        match client.oauth().server_metadata().await {
+            Ok(meta) => {
+                let password_supported = check_password_login_supported(&client).await;
+                Ok(HomeserverAuthDiscovery {
+                    input: trimmed.to_owned(),
+                    resolved_homeserver_url,
+                    oauth_supported: true,
+                    oauth_issuer: Some(meta.issuer.to_string()),
+                    password_supported,
+                })
+            }
+            Err(err) if err.is_not_supported() => {
+                let password_supported = check_password_login_supported(&client).await;
+                Ok(HomeserverAuthDiscovery {
+                    input: trimmed.to_owned(),
+                    resolved_homeserver_url,
+                    oauth_supported: false,
+                    oauth_issuer: None,
+                    password_supported,
+                })
+            }
+            Err(err) => Err(BackendError::Auth(format!("OAuth discovery failed: {err}"))),
+        }
+    }
+
+    async fn start_oauth_login(
+        &self,
+        cfg: OAuthLoginConfig,
+        evt_tx: flume::Sender<BackendEvent>,
+    ) -> Result<SessionMeta, BackendError> {
+        self.cancel_oauth_login().await?;
+
+        std::fs::create_dir_all(&cfg.store_dir)
+            .map_err(|e| BackendError::Store(format!("failed to create store dir: {e}")))?;
+
+        let (listener, port) = bind_loopback_listener().await?;
+        let runtime_redirect_uri = build_runtime_loopback_uri(port);
+        let runtime_redirect_url = Url::parse(&runtime_redirect_uri)
+            .map_err(|e| BackendError::InvalidInput(format!("invalid redirect URI: {e}")))?;
+
+        let client = build_sdk_client(
+            cfg.homeserver_input.trim(),
+            false,
+            &cfg.store_dir,
+            cfg.store_passphrase.expose(),
+        )
+        .await?;
+
+        let resolved_homeserver_url = client.homeserver().to_string();
+        let persistence_guard = Arc::new(StdMutex::new(SessionPersistenceGuard::new(
+            cfg.store_dir.clone(),
+            cfg.store_passphrase.expose().to_owned(),
+            resolved_homeserver_url.clone(),
+        )));
+        attach_session_callbacks(&client, Arc::clone(&persistence_guard))?;
+
+        let client_uri_str =
+            resolve_oauth_client_uri(std::env::var("RATRIX_OAUTH_CLIENT_URI").ok().as_deref());
+        let client_uri = Url::parse(&client_uri_str)
+            .map_err(|e| BackendError::InvalidInput(format!("invalid client_uri: {e}")))?;
+
+        let portless_reg =
+            build_oauth_registration_data(&build_registered_loopback_uri(), &client_uri)?;
+        let oauth = client.oauth();
+
+        let auth_data = match oauth
+            .login(runtime_redirect_url.clone(), None, Some(portless_reg), None)
+            .build()
+            .await
+        {
+            Ok(data) => data,
+            Err(err)
+                if err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("invalid_redirect_uri") =>
+            {
+                let exact_reg = build_oauth_registration_data(&runtime_redirect_uri, &client_uri)?;
+                oauth
+                    .login(runtime_redirect_url.clone(), None, Some(exact_reg), None)
+                    .build()
+                    .await
+                    .map_err(|e| BackendError::Auth(format!("OAuth login init failed: {e}")))?
+            }
+            Err(err) => {
+                return Err(BackendError::Auth(format!(
+                    "OAuth login init failed: {e}",
+                    e = err
+                )));
+            }
+        };
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        {
+            let mut guard = self.pending_oauth.write().await;
+            *guard = Some(PendingOAuthState {
+                cancel_tx,
+                client: client.clone(),
+                csrf_state: Some(auth_data.state.clone()),
+            });
+        }
+
+        let _ = evt_tx
+            .send_async(BackendEvent::OAuthBrowserReady {
+                homeserver_url: resolved_homeserver_url.clone(),
+                authorization_url: auth_data.url.to_string(),
+                redirect_uri: runtime_redirect_uri,
+            })
+            .await;
+
+        let callback_res =
+            wait_for_oauth_callback(listener, auth_data.state.secret(), cancel_rx).await;
+        {
+            let mut guard = self.pending_oauth.write().await;
+            *guard = None;
+        }
+
+        let (raw_query, outcome) = match callback_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                oauth.abort_login(&auth_data.state).await;
+                return Err(err);
+            }
+        };
+
+        if matches!(outcome, CallbackOutcome::MissingParams) {
+            oauth.abort_login(&auth_data.state).await;
+            return Err(BackendError::Auth(
+                "OAuth callback missing code/state query parameters".to_owned(),
+            ));
+        }
+
+        if let Err(err) = oauth
+            .finish_login(UrlOrQuery::Query(raw_query.expose().to_owned()))
+            .await
+        {
+            oauth.abort_login(&auth_data.state).await;
+            let msg = err.to_string();
+            if msg.to_ascii_lowercase().contains("cancelled") {
+                return Err(BackendError::Cancelled);
+            }
+            return Err(BackendError::Auth(format!(
+                "OAuth token exchange failed: {msg}"
+            )));
+        }
+
+        let auth_session = client
+            .session()
+            .ok_or_else(|| BackendError::Auth("missing session after OAuth login".to_owned()))?;
+        if let Some(envelope) = auth_session_to_envelope(&resolved_homeserver_url, &auth_session) {
+            save_persistence_guard_blocking(Arc::clone(&persistence_guard), envelope).await?;
+        }
+
+        self.install_session(
+            client,
+            resolved_homeserver_url,
+            cfg.store_dir,
+            persistence_guard,
+            evt_tx,
+        )
+        .await
+    }
+
+    async fn cancel_oauth_login(&self) -> Result<(), BackendError> {
+        let pending = {
+            let mut guard = self.pending_oauth.write().await;
+            guard.take()
+        };
+        if let Some(p) = pending {
+            let _ = p.cancel_tx.send(true);
+            if let Some(state) = p.csrf_state {
+                p.client.oauth().abort_login(&state).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn login(
+        &self,
+        cfg: LoginConfig,
+        evt_tx: flume::Sender<BackendEvent>,
+    ) -> Result<SessionMeta, BackendError> {
+        std::fs::create_dir_all(&cfg.store_dir)
+            .map_err(|e| BackendError::Store(format!("failed to create store dir: {e}")))?;
+
+        let client = build_sdk_client(
+            cfg.homeserver_url.trim(),
+            false,
+            &cfg.store_dir,
+            cfg.store_passphrase.expose(),
+        )
+        .await?;
+
+        let resolved_homeserver_url = client.homeserver().to_string();
+        let persistence_guard = Arc::new(StdMutex::new(SessionPersistenceGuard::new(
+            cfg.store_dir.clone(),
+            cfg.store_passphrase.expose().to_owned(),
+            resolved_homeserver_url.clone(),
+        )));
+        attach_session_callbacks(&client, Arc::clone(&persistence_guard))?;
+
+        let login_res = client
+            .matrix_auth()
+            .login_username(&cfg.username, cfg.password.expose())
+            .initial_device_display_name("Ratrix Desktop")
+            .request_refresh_token()
+            .await;
+
+        if let Err(err) = login_res {
+            // Fall back smoothly without `refresh_token` if a Synapse/Dendrite node rejects it.
+            let msg = err.to_string();
+            if msg.contains("M_INVALID_PARAM") || msg.contains("M_UNRECOGNIZED") {
+                client
+                    .matrix_auth()
+                    .login_username(&cfg.username, cfg.password.expose())
+                    .initial_device_display_name("Ratrix Desktop")
+                    .await
+                    .map_err(|e| BackendError::Auth(e.to_string()))?;
+            } else {
+                return Err(BackendError::Auth(msg));
+            }
+        }
+
+        let auth_session = client
+            .session()
+            .ok_or_else(|| BackendError::Auth("missing session after login".to_owned()))?;
+        if let Some(envelope) = auth_session_to_envelope(&resolved_homeserver_url, &auth_session) {
+            save_persistence_guard_blocking(Arc::clone(&persistence_guard), envelope).await?;
+        }
+
+        self.install_session(
+            client,
+            resolved_homeserver_url,
+            cfg.store_dir,
+            persistence_guard,
+            evt_tx,
+        )
+        .await
+    }
+
+    async fn restore_session(
+        &self,
+        cfg: RestoreConfig,
+        evt_tx: flume::Sender<BackendEvent>,
+    ) -> Result<SessionMeta, BackendError> {
+        let store_dir_for_read = cfg.store_dir.clone();
+        let store_pass_for_read = cfg.store_passphrase.clone();
+        let envelope = tokio::task::spawn_blocking(move || {
+            read_encrypted_session_file(&store_dir_for_read, store_pass_for_read.expose())
+        })
+        .await
+        .map_err(|e| BackendError::Store(format!("session read task panicked: {e}")))?
+        .map_err(BackendError::Store)?;
+
+        let client = build_sdk_client(
+            &envelope.homeserver_url,
+            true,
+            &cfg.store_dir,
+            cfg.store_passphrase.expose(),
+        )
+        .await?;
+
+        let persistence_guard = Arc::new(StdMutex::new(SessionPersistenceGuard::new(
+            cfg.store_dir.clone(),
+            cfg.store_passphrase.expose().to_owned(),
+            envelope.homeserver_url.clone(),
+        )));
+        attach_session_callbacks(&client, Arc::clone(&persistence_guard))?;
+
+        let auth_session: AuthSession = match &envelope.auth {
+            PersistedAuthSession::Matrix { meta, tokens } => {
+                let user_id: OwnedUserId = UserId::parse(&meta.user_id)
+                    .map_err(|e| BackendError::Store(format!("invalid restored user_id: {e}")))?;
+                let device_id: OwnedDeviceId = OwnedDeviceId::from(meta.device_id.as_str());
+                AuthSession::Matrix(MatrixSession {
+                    meta: SdkSessionMeta { user_id, device_id },
+                    tokens: SessionTokens {
+                        access_token: tokens.access_token.clone(),
+                        refresh_token: tokens.refresh_token.clone(),
+                    },
+                })
+            }
+            PersistedAuthSession::OAuth {
+                client_id,
+                meta,
+                tokens,
+            } => {
+                let user_id: OwnedUserId = UserId::parse(&meta.user_id)
+                    .map_err(|e| BackendError::Store(format!("invalid restored user_id: {e}")))?;
+                let device_id: OwnedDeviceId = OwnedDeviceId::from(meta.device_id.as_str());
+                AuthSession::OAuth(Box::new(OAuthSession {
+                    client_id: ClientId::new(client_id.clone()),
+                    user: UserSession {
+                        meta: SdkSessionMeta { user_id, device_id },
+                        tokens: SessionTokens {
+                            access_token: tokens.access_token.clone(),
+                            refresh_token: tokens.refresh_token.clone(),
+                        },
+                    },
+                }))
+            }
+        };
+
+        client
+            .restore_session(auth_session)
+            .await
+            .map_err(|e| BackendError::Store(format!("failed to restore session: {e}")))?;
+
+        self.install_session(
+            client,
+            envelope.homeserver_url.clone(),
+            cfg.store_dir,
+            persistence_guard,
+            evt_tx,
+        )
+        .await
+    }
+
+    async fn logout(&self) -> Result<(), BackendError> {
+        let _ = self.cancel_oauth_login().await;
+        let prev = {
+            let mut guard = self.active.write().await;
+            guard.take()
+        };
+        if let Some(mut active) = prev {
+            {
+                let mut pg = active
+                    .persistence_guard
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                pg.mark_logged_out();
+            }
+            active.stop_background_tasks().await;
+            match active.client.auth_api() {
+                Some(AuthApi::OAuth(oauth)) => {
+                    if let Err(err) = oauth.logout().await {
+                        tracing::debug!(?err, "OAuth logout returned non-fatal error");
+                    }
+                }
+                Some(AuthApi::Matrix(matrix_auth)) => {
+                    if let Err(err) = matrix_auth.logout().await {
+                        tracing::debug!(?err, "Homeserver logout returned non-fatal error");
+                    }
+                }
+                Some(_) | None => {}
+            }
+            let store_dir = active.store_dir.clone();
+            // Drop Client and SQLite handles before deleting session envelope and DB files.
+            drop(active);
+            clean_session_store_files(&store_dir);
+        }
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> Result<(), BackendError> {
+        self.stop_existing_session().await;
+        Ok(())
+    }
+
+    async fn create_space(
+        &self,
+        name: String,
+        topic: Option<String>,
+    ) -> Result<String, BackendError> {
+        self.with_client(|client, _maps, evt_tx, _hs| async move {
+            let mut creation = CreationContent::new();
+            creation.room_type = Some(RoomType::Space);
+
+            let mut req = CreateRoomApiRequest::new();
+            req.name = Some(name);
+            req.topic = topic;
+            req.preset = Some(RoomPreset::PrivateChat);
+            req.creation_content =
+                Some(Raw::new(&creation).map_err(|e| BackendError::Protocol(e.to_string()))?);
+
+            let room = client
+                .create_room(req)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            emit_topology_snapshot(&client, &evt_tx).await;
+            Ok(room.room_id().to_string())
+        })
+        .await
+    }
+
+    async fn create_room(&self, req: CreateRoomRequest) -> Result<String, BackendError> {
+        self.with_client(|client, _maps, evt_tx, _hs| async move {
+            let mut invites: Vec<OwnedUserId> = Vec::with_capacity(req.invite_user_ids.len());
+            for raw_uid in &req.invite_user_ids {
+                let parsed = UserId::parse(raw_uid).map_err(|e| {
+                    BackendError::InvalidInput(format!("invalid user_id `{raw_uid}`: {e}"))
+                })?;
+                invites.push(parsed);
+            }
+
+            let mut api_req = CreateRoomApiRequest::new();
+            api_req.name = Some(req.name);
+            api_req.topic = req.topic;
+            api_req.is_direct = req.is_direct;
+            api_req.invite = invites;
+            api_req.preset = Some(if req.is_direct {
+                RoomPreset::TrustedPrivateChat
+            } else {
+                RoomPreset::PrivateChat
+            });
+
+            if req.kind == RoomKind::Voice {
+                let mut creation = CreationContent::new();
+                creation.room_type = Some(RoomType::from(VOICE_ROOM_CUSTOM_TYPE));
+                api_req.creation_content =
+                    Some(Raw::new(&creation).map_err(|e| BackendError::Protocol(e.to_string()))?);
+            }
+
+            if req.encrypted {
+                let enc_state: Raw<AnyInitialStateEvent> = InitialStateEvent::with_empty_state_key(
+                    RoomEncryptionEventContent::with_recommended_defaults(),
+                )
+                .to_raw_any();
+                api_req.initial_state = vec![enc_state];
+            }
+
+            // Allow standard room members (PL 0) to publish MatrixRTC call.member state events
+            // (and MSC4140 delayed leaves) while preserving standard Matrix admin/mod event levels.
+            api_req.power_level_content_override = Some(build_matrix_rtc_power_level_override()?);
+
+            let created_room = client
+                .create_room(api_req)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            if let Some(ref parent_space_str) = req.parent_space_id {
+                let parent_id = RoomId::parse(parent_space_str).map_err(|e| {
+                    BackendError::InvalidInput(format!(
+                        "invalid space_id `{parent_space_str}`: {e}"
+                    ))
+                })?;
+                if let Some(space_room) = client.get_room(&parent_id) {
+                    let mut via: Vec<_> = created_room
+                        .room_id()
+                        .server_name()
+                        .map(ToOwned::to_owned)
+                        .into_iter()
+                        .collect();
+                    if via.is_empty() {
+                        if let Some(uid) = client.user_id() {
+                            via.push(uid.server_name().to_owned());
+                        }
+                    }
+                    let child_content = SpaceChildEventContent::new(via);
+                    space_room
+                        .send_state_event_for_key(created_room.room_id(), child_content)
+                        .await
+                        .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                }
+            }
+
+            emit_topology_snapshot(&client, &evt_tx).await;
+            Ok(created_room.room_id().to_string())
+        })
+        .await
+    }
+
+    async fn join_room(&self, room_id_or_alias: &str) -> Result<String, BackendError> {
+        let target = room_id_or_alias.trim().to_owned();
+        self.with_client(|client, _maps, evt_tx, _hs| async move {
+            let parsed = RoomOrAliasId::parse(&target).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room ID or alias `{target}`: {e}"))
+            })?;
+
+            let joined_room = if let Ok(room_id) = RoomId::parse(parsed.as_str()) {
+                // Pre-fetch the inviter's device & cross-signing keys before joining so an in-room
+                // `m.key.verification.request` arriving in the first post-join Sliding Sync response
+                // is never discarded by `OlmMachine` for missing sender device data.
+                let is_local_invite = if let Some(invited_room) = client.get_room(&room_id) {
+                    if invited_room.state() == RoomState::Invited {
+                        if let Ok(details) = invited_room.invite_details().await {
+                            if let Some(inviter) = details.inviter {
+                                if let Err(err) = client
+                                    .encryption()
+                                    .request_user_identity(inviter.user_id())
+                                    .await
+                                {
+                                    tracing::debug!(
+                                        ?err,
+                                        inviter = %inviter.user_id(),
+                                        "Non-fatal error pre-fetching inviter device keys before join"
+                                    );
+                                }
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                if is_local_invite {
+                    client
+                        .join_room_by_id(&room_id)
+                        .await
+                        .map_err(|e| BackendError::Protocol(e.to_string()))?
+                } else {
+                    let via: Vec<OwnedServerName> = room_id
+                        .server_name()
+                        .map(ToOwned::to_owned)
+                        .into_iter()
+                        .collect();
+                    client
+                        .join_room_by_id_or_alias(&parsed, &via)
+                        .await
+                        .map_err(|e| BackendError::Protocol(e.to_string()))?
+                }
+            } else {
+                let via: Vec<OwnedServerName> = parsed
+                    .server_name()
+                    .map(ToOwned::to_owned)
+                    .into_iter()
+                    .collect();
+                client
+                    .join_room_by_id_or_alias(&parsed, &via)
+                    .await
+                    .map_err(|e| BackendError::Protocol(e.to_string()))?
+            };
+
+            let joined_id = joined_room.room_id().to_string();
+            emit_topology_snapshot(&client, &evt_tx).await;
+            Ok(joined_id)
+        })
+        .await
+    }
+
+    async fn leave_room(&self, room_id: &str) -> Result<(), BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        self.with_client(|client, _maps, evt_tx, _hs| async move {
+            let parsed = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+            room.leave()
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            emit_topology_snapshot(&client, &evt_tx).await;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn paginate_back(
+        &self,
+        room_id: &str,
+        limit: u16,
+    ) -> Result<PaginatedBatch, BackendError> {
+        let room_id_owned = room_id.to_owned();
+        self.with_client(|client, maps, evt_tx, _hs| async move {
+            let parsed = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+
+            let mut opts = MessagesOptions::backward();
+            opts.limit = limit.into();
+            let resp = room
+                .messages(opts)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            let mut items: Vec<TimelineEventItem> = Vec::new();
+            let mut member_name_cache: HashMap<OwnedUserId, Option<String>> = HashMap::new();
+            // `backward()` returns newest-first; reverse so prepended slice is chronological.
+            for tl_event in resp.chunk.into_iter().rev() {
+                let is_encrypted = tl_event.encryption_info().is_some();
+                match tl_event.raw().deserialize() {
+                    Ok(AnySyncTimelineEvent::MessageLike(
+                        AnySyncMessageLikeEvent::RoomMessage(SyncRoomMessageEvent::Original(orig)),
+                    )) => {
+                        if let Some(Relation::Replacement(repl)) = &orig.content.relates_to {
+                            if let Some((new_body, inline_emotes)) =
+                                extract_replacement_body(&repl.new_content.msgtype)
+                            {
+                                let target_id = repl.event_id.to_string();
+                                let edit_ts = u64::from(orig.origin_server_ts.0);
+                                let sender_str = orig.sender.to_string();
+                                if let Some(target_item) =
+                                    items.iter_mut().find(|it| it.event_id == target_id)
+                                {
+                                    if target_item.sender == sender_str
+                                        && !matches!(target_item.payload, TimelinePayload::Redacted)
+                                        && target_item
+                                            .latest_edit_ts_ms
+                                            .is_none_or(|prev| edit_ts >= prev)
+                                    {
+                                        target_item.payload = TimelinePayload::Text {
+                                            body: new_body,
+                                            inline_emotes,
+                                        };
+                                        target_item.is_edited = true;
+                                        target_item.latest_edit_ts_ms = Some(edit_ts);
+                                    }
+                                } else {
+                                    let _ = evt_tx
+                                        .send_async(BackendEvent::MessageEdited {
+                                            room_id: room_id_owned.clone(),
+                                            target_event_id: target_id,
+                                            edit_event_id: orig.event_id.to_string(),
+                                            sender: sender_str,
+                                            new_body,
+                                            inline_emotes,
+                                            edited_ts_ms: edit_ts,
+                                        })
+                                        .await;
+                                }
+                            }
+                        } else {
+                            let sender_display_name = resolve_member_display_name_cached(
+                                Some(&room),
+                                &orig.sender,
+                                &mut member_name_cache,
+                                &maps,
+                            )
+                            .await;
+                            if let Some(item) = convert_timeline_message(
+                                &room_id_owned,
+                                orig.event_id.as_str(),
+                                orig.sender.as_str(),
+                                sender_display_name,
+                                u64::from(orig.origin_server_ts.0),
+                                &orig.content,
+                                is_encrypted,
+                                &maps,
+                            ) {
+                                items.push(item);
+                            }
+                        }
+                    }
+                    Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::Sticker(
+                        SyncStickerEvent::Original(orig),
+                    ))) => {
+                        let sender_display_name = resolve_member_display_name_cached(
+                            Some(&room),
+                            &orig.sender,
+                            &mut member_name_cache,
+                            &maps,
+                        )
+                        .await;
+                        if let Some(item) = convert_sticker_message(
+                            &room_id_owned,
+                            orig.event_id.as_str(),
+                            orig.sender.as_str(),
+                            sender_display_name,
+                            u64::from(orig.origin_server_ts.0),
+                            &orig.content,
+                            is_encrypted,
+                        ) {
+                            items.push(item);
+                        }
+                    }
+                    Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::Reaction(
+                        SyncReactionEvent::Original(orig),
+                    ))) => {
+                        let target_id = orig.content.relates_to.event_id.to_string();
+                        let key = orig.content.relates_to.key.clone();
+                        let sender = orig.sender.to_string();
+                        {
+                            let mut guard = lock_maps(&maps);
+                            guard.reaction_by_event_id.insert(
+                                (room_id_owned.clone(), orig.event_id.to_string()),
+                                (target_id.clone(), sender.clone(), key.clone()),
+                            );
+                            if client.user_id().is_some_and(|me| me == orig.sender) {
+                                guard.own_reactions.insert(
+                                    (room_id_owned.clone(), target_id.clone(), key.clone()),
+                                    orig.event_id.clone(),
+                                );
+                            }
+                        }
+                        if let Some(target_item) =
+                            items.iter_mut().find(|it| it.event_id == target_id)
+                        {
+                            upsert_reaction_group(&mut target_item.reactions, &key, &sender);
+                        } else {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::ReactionUpserted {
+                                    room_id: room_id_owned.clone(),
+                                    target_event_id: target_id,
+                                    sender,
+                                    key,
+                                })
+                                .await;
+                        }
+                    }
+                    Ok(AnySyncTimelineEvent::MessageLike(
+                        AnySyncMessageLikeEvent::RoomRedaction(SyncRoomRedactionEvent::Original(
+                            orig,
+                        )),
+                    )) => {
+                        if let Some(redacted_id) = orig.content.redacts.or(orig.redacts) {
+                            let redacted_str = redacted_id.to_string();
+                            let removed_reaction = {
+                                let mut guard = lock_maps(&maps);
+                                let rx = guard
+                                    .reaction_by_event_id
+                                    .remove(&(room_id_owned.clone(), redacted_str.clone()));
+                                if let Some((ref target_id, ref sender, ref key)) = rx {
+                                    if client.user_id().is_some_and(|me| me.as_str() == sender) {
+                                        guard.own_reactions.remove(&(
+                                            room_id_owned.clone(),
+                                            target_id.clone(),
+                                            key.clone(),
+                                        ));
+                                    }
+                                }
+                                rx
+                            };
+                            if let Some((target_event_id, sender, key)) = removed_reaction {
+                                if let Some(target_item) =
+                                    items.iter_mut().find(|it| it.event_id == target_event_id)
+                                {
+                                    remove_reaction_from_groups(
+                                        &mut target_item.reactions,
+                                        &key,
+                                        &sender,
+                                    );
+                                } else {
+                                    let _ = evt_tx
+                                        .send_async(BackendEvent::ReactionRemoved {
+                                            room_id: room_id_owned.clone(),
+                                            target_event_id,
+                                            sender,
+                                            key,
+                                        })
+                                        .await;
+                                }
+                            } else if let Some(target_item) =
+                                items.iter_mut().find(|it| it.event_id == redacted_str)
+                            {
+                                target_item.payload = TimelinePayload::Redacted;
+                                target_item.reactions.clear();
+                            } else {
+                                let _ = evt_tx
+                                    .send_async(BackendEvent::EventRedacted {
+                                        room_id: room_id_owned.clone(),
+                                        target_event_id: redacted_str,
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                    Ok(AnySyncTimelineEvent::MessageLike(
+                        AnySyncMessageLikeEvent::RoomEncrypted(_),
+                    )) => {
+                        let raw_enc = tl_event
+                            .raw()
+                            .clone()
+                            .cast_unchecked::<OriginalSyncRoomEncryptedEvent>();
+                        let sender_display_name = match extract_raw_encrypted_sender(&raw_enc)
+                            .and_then(|s| UserId::parse(&s).ok())
+                        {
+                            Some(uid) => {
+                                resolve_member_display_name_cached(
+                                    Some(&room),
+                                    &uid,
+                                    &mut member_name_cache,
+                                    &maps,
+                                )
+                                .await
+                            }
+                            None => None,
+                        };
+                        if let Some(item) =
+                            utd_from_raw(&room_id_owned, raw_enc, sender_display_name, &maps)
+                        {
+                            items.push(item);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            Ok(PaginatedBatch {
+                items,
+                has_more_back: resp.end.is_some(),
+            })
+        })
+        .await
+    }
+
+    async fn send_message(&self, req: SendMessageRequest) -> Result<String, BackendError> {
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let parsed_room = RoomId::parse(&req.room_id).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{}`: {e}", req.room_id))
+            })?;
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(req.room_id.clone()))?;
+
+            let base_content = match req.formatted_html.as_deref() {
+                Some(html) => RoomMessageEventContentWithoutRelation::text_html(&req.body, html),
+                None => RoomMessageEventContentWithoutRelation::text_plain(&req.body),
+            };
+
+            let content: RoomMessageEventContent = match (
+                req.thread_root_event_id.as_deref(),
+                req.reply_to_event_id.as_deref(),
+            ) {
+                (Some(root_str), maybe_reply_str) => {
+                    let target_str = maybe_reply_str.unwrap_or(root_str);
+                    let target_id = EventId::parse(target_str).map_err(|e| {
+                        BackendError::InvalidInput(format!("invalid event_id `{target_str}`: {e}"))
+                    })?;
+                    let is_reply = if maybe_reply_str.is_some() {
+                        ReplyWithinThread::Yes
+                    } else {
+                        ReplyWithinThread::No
+                    };
+                    match room
+                        .make_reply_event(
+                            base_content.clone(),
+                            Reply {
+                                event_id: target_id.clone(),
+                                enforce_thread: EnforceThread::Threaded(is_reply),
+                                add_mentions: AddMentions::Yes,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(built) => built,
+                        Err(_) => {
+                            let root_id = EventId::parse(root_str).map_err(|e| {
+                                BackendError::InvalidInput(format!(
+                                    "invalid root `{root_str}`: {e}"
+                                ))
+                            })?;
+                            let mut fallback = match req.formatted_html.as_deref() {
+                                Some(html) => RoomMessageEventContent::text_html(&req.body, html),
+                                None => RoomMessageEventContent::text_plain(&req.body),
+                            };
+                            fallback.relates_to =
+                                Some(Relation::Thread(Thread::plain(root_id, target_id)));
+                            fallback
+                        }
+                    }
+                }
+                (None, Some(reply_str)) => {
+                    let reply_id = EventId::parse(reply_str).map_err(|e| {
+                        BackendError::InvalidInput(format!("invalid reply `{reply_str}`: {e}"))
+                    })?;
+                    room.make_reply_event(
+                        base_content,
+                        Reply {
+                            event_id: reply_id,
+                            enforce_thread: EnforceThread::MaybeThreaded,
+                            add_mentions: AddMentions::Yes,
+                        },
+                    )
+                    .await
+                    .map_err(|e| BackendError::Protocol(e.to_string()))?
+                }
+                (None, None) => match req.formatted_html.as_deref() {
+                    Some(html) => RoomMessageEventContent::text_html(&req.body, html),
+                    None => RoomMessageEventContent::text_plain(&req.body),
+                },
+            };
+
+            let txn_id: &TransactionId = req.client_txn_id.as_str().into();
+            let resp = room
+                .send(content)
+                .with_transaction_id(txn_id.into())
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            Ok(resp.response.event_id.to_string())
+        })
+        .await
+    }
+
+    async fn toggle_reaction(
+        &self,
+        room_id: &str,
+        target_event_id: &str,
+        key: &str,
+    ) -> Result<(), BackendError> {
+        let room_id_owned = room_id.to_owned();
+        let target_owned = target_event_id.to_owned();
+        let key_owned = key.to_owned();
+
+        self.with_client(|client, maps, evt_tx, _hs| async move {
+            let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+
+            let existing_reaction_id = {
+                let mut guard = lock_maps(&maps);
+                guard.own_reactions.remove(&(
+                    room_id_owned.clone(),
+                    target_owned.clone(),
+                    key_owned.clone(),
+                ))
+            };
+
+            if let Some(reaction_ev_id) = existing_reaction_id {
+                room.redact(&reaction_ev_id, None, None)
+                    .await
+                    .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                if let Some(me) = client.user_id() {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::ReactionRemoved {
+                            room_id: room_id_owned,
+                            target_event_id: target_owned,
+                            sender: me.to_string(),
+                            key: key_owned,
+                        })
+                        .await;
+                }
+            } else {
+                let target_id = EventId::parse(&target_owned).map_err(|e| {
+                    BackendError::InvalidInput(format!(
+                        "invalid target event `{target_owned}`: {e}"
+                    ))
+                })?;
+                let content =
+                    ReactionEventContent::new(Annotation::new(target_id, key_owned.clone()));
+                let resp = room
+                    .send(content)
+                    .await
+                    .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                let me_str = client.user_id().map(|u| u.to_string()).unwrap_or_default();
+                {
+                    let mut guard = lock_maps(&maps);
+                    guard.own_reactions.insert(
+                        (
+                            room_id_owned.clone(),
+                            target_owned.clone(),
+                            key_owned.clone(),
+                        ),
+                        resp.response.event_id.clone(),
+                    );
+                    guard.reaction_by_event_id.insert(
+                        (room_id_owned.clone(), resp.response.event_id.to_string()),
+                        (target_owned.clone(), me_str.clone(), key_owned.clone()),
+                    );
+                }
+                if !me_str.is_empty() {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::ReactionUpserted {
+                            room_id: room_id_owned,
+                            target_event_id: target_owned,
+                            sender: me_str,
+                            key: key_owned,
+                        })
+                        .await;
+                }
+            }
+
+            Ok(())
+        })
+        .await
+    }
+
+    async fn send_attachment(&self, req: SendAttachmentRequest) -> Result<String, BackendError> {
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let parsed_room = RoomId::parse(&req.room_id).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{}`: {e}", req.room_id))
+            })?;
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(req.room_id.clone()))?;
+
+            let content_type: Mime = req
+                .mime_type
+                .parse()
+                .unwrap_or(mime::APPLICATION_OCTET_STREAM);
+
+            let size = UInt::new(req.bytes.len() as u64);
+            let att_info = if content_type.type_() == mime::IMAGE {
+                let dims = sniff_image_dimensions(&req.bytes);
+                AttachmentInfo::Image(BaseImageInfo {
+                    height: dims.map(|(_, h)| UInt::from(h)),
+                    width: dims.map(|(w, _)| UInt::from(w)),
+                    size,
+                    blurhash: None,
+                    is_animated: None,
+                })
+            } else {
+                AttachmentInfo::File(BaseFileInfo { size })
+            };
+
+            let mut config = AttachmentConfig::new().info(att_info);
+            if let Some(ref root_str) = req.thread_root_event_id {
+                let root_id = EventId::parse(root_str).map_err(|e| {
+                    BackendError::InvalidInput(format!("invalid thread root `{root_str}`: {e}"))
+                })?;
+                config = config.reply(Some(Reply {
+                    event_id: root_id,
+                    enforce_thread: EnforceThread::Threaded(ReplyWithinThread::No),
+                    add_mentions: AddMentions::No,
+                }));
+            }
+
+            let resp = room
+                .send_attachment(&req.filename, &content_type, req.bytes.to_vec(), config)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            Ok(resp.event_id.to_string())
+        })
+        .await
+    }
+
+    async fn download_attachment(
+        &self,
+        room_id: &str,
+        event_id: &str,
+    ) -> Result<DownloadedAttachment, BackendError> {
+        let room_id_owned = room_id.to_owned();
+        let event_id_owned = event_id.to_owned();
+
+        self.with_client(|client, maps, _evt_tx, _hs| async move {
+            let entry = {
+                let guard = lock_maps(&maps);
+                guard
+                    .media_sources
+                    .get(&(room_id_owned.clone(), event_id_owned.clone()))
+                    .cloned()
+            }
+            .ok_or_else(|| BackendError::AttachmentNotFound(event_id_owned.clone()))?;
+
+            // `use_cache = false` keeps decrypted private room attachments strictly in RAM
+            // rather than writing plaintext into matrix-sdk's default SQLite media table.
+            let bytes = client
+                .media()
+                .get_media_content(
+                    &MediaRequestParameters {
+                        source: entry.source,
+                        format: MediaFormat::File,
+                    },
+                    false,
+                )
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            Ok(DownloadedAttachment {
+                room_id: room_id_owned,
+                event_id: event_id_owned,
+                filename: entry.filename,
+                mime_type: entry.mime_type,
+                data: Arc::from(bytes),
+            })
+        })
+        .await
+    }
+
+    async fn edit_message(&self, req: EditMessageRequest) -> Result<String, BackendError> {
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let parsed_room = RoomId::parse(&req.room_id).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{}`: {e}", req.room_id))
+            })?;
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(req.room_id.clone()))?;
+            let target_id = EventId::parse(&req.target_event_id).map_err(|e| {
+                BackendError::InvalidInput(format!(
+                    "invalid event_id `{}`: {e}",
+                    req.target_event_id
+                ))
+            })?;
+
+            let base_content = match req.formatted_html.as_deref() {
+                Some(html) => {
+                    RoomMessageEventContentWithoutRelation::text_html(&req.new_body, html)
+                }
+                None => RoomMessageEventContentWithoutRelation::text_plain(&req.new_body),
+            };
+            let edit_content = room
+                .make_edit_event(&target_id, EditedContent::RoomMessage(base_content))
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            let resp = room
+                .send(edit_content)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            Ok(resp.response.event_id.to_string())
+        })
+        .await
+    }
+
+    async fn redact_message(
+        &self,
+        room_id: &str,
+        target_event_id: &str,
+        reason: Option<String>,
+    ) -> Result<(), BackendError> {
+        let room_id_owned = room_id.to_owned();
+        let target_owned = target_event_id.to_owned();
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+            let target_id = EventId::parse(&target_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid event_id `{target_owned}`: {e}"))
+            })?;
+            room.redact(&target_id, reason.as_deref(), None)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn recover_encryption(
+        &self,
+        recovery_key: SecretString,
+        fix_backup: bool,
+    ) -> Result<(), BackendError> {
+        self.wait_for_active_e2ee_init().await?;
+        self.with_client(|client, maps, evt_tx, _hs| async move {
+            let trimmed = recovery_key.expose().trim();
+            if trimmed.is_empty() {
+                return Err(BackendError::InvalidInput(
+                    "recovery key or passphrase is required".to_owned(),
+                ));
+            }
+            let recovery = client.encryption().recovery();
+            let res = if fix_backup {
+                recovery.recover_and_fix_backup(trimmed).await
+            } else {
+                recovery.recover(trimmed).await
+            };
+            drop(recovery_key);
+            res.map_err(|e| BackendError::Auth(format!("encryption recovery failed: {e}")))?;
+
+            emit_encryption_status(&client, &evt_tx).await;
+            let _ = evt_tx
+                .send_async(BackendEvent::RecoveryStateChanged(map_sdk_recovery_state(
+                    recovery.state(),
+                )))
+                .await;
+
+            let mut download_rooms: HashSet<OwnedRoomId> =
+                lock_maps(&maps).utd_room_ids().into_iter().collect();
+            for room in client.joined_rooms().into_iter().take(64) {
+                if matches!(room.encryption_state(), EncryptionState::Encrypted) {
+                    download_rooms.insert(room.room_id().to_owned());
+                }
+            }
+            for rid in download_rooms {
+                if let Err(err) = client
+                    .encryption()
+                    .backups()
+                    .download_room_keys_for_room(&rid)
+                    .await
+                {
+                    tracing::debug!(
+                        ?err,
+                        room_id = %rid,
+                        "Room key backup download finished with non-fatal status"
+                    );
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn enable_recovery(
+        &self,
+        passphrase: Option<SecretString>,
+    ) -> Result<SecretString, BackendError> {
+        self.wait_for_active_e2ee_init().await?;
+        self.with_client(|client, _maps, evt_tx, _hs| async move {
+            client
+                .encryption()
+                .bootstrap_cross_signing_if_needed(None)
+                .await
+                .map_err(|e| {
+                    BackendError::Protocol(format!(
+                        "cross-signing bootstrap failed before enabling recovery: {e}"
+                    ))
+                })?;
+
+            let recovery = client.encryption().recovery();
+            let mut enable_fut = recovery.enable();
+            if let Some(ref pass) = passphrase {
+                let trimmed = pass.expose().trim();
+                if !trimmed.is_empty() {
+                    enable_fut = enable_fut.with_passphrase(trimmed);
+                }
+            }
+            let generated = enable_fut
+                .await
+                .map_err(|e| BackendError::Protocol(format!("enable recovery failed: {e}")))?;
+            drop(passphrase);
+
+            emit_encryption_status(&client, &evt_tx).await;
+            let _ = evt_tx
+                .send_async(BackendEvent::RecoveryStateChanged(map_sdk_recovery_state(
+                    recovery.state(),
+                )))
+                .await;
+
+            Ok(SecretString::new(generated))
+        })
+        .await
+    }
+
+    async fn bootstrap_cross_signing(
+        &self,
+        password: Option<SecretString>,
+    ) -> Result<(), BackendError> {
+        self.with_client(|client, _maps, evt_tx, _hs| async move {
+            if let Err(err) = client.encryption().bootstrap_cross_signing(None).await {
+                if let (Some(uiaa_info), Some(pw)) = (err.as_uiaa_response(), password) {
+                    let uid = client
+                        .user_id()
+                        .ok_or(BackendError::NotAuthenticated)?
+                        .to_string();
+                    let mut auth_pw = uiaa::Password::new(
+                        uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(uid)),
+                        pw.expose().to_owned(),
+                    );
+                    drop(pw);
+                    auth_pw.session = uiaa_info.session.clone();
+                    client
+                        .encryption()
+                        .bootstrap_cross_signing(Some(uiaa::AuthData::Password(auth_pw)))
+                        .await
+                        .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                } else {
+                    return Err(BackendError::Protocol(err.to_string()));
+                }
+            }
+
+            emit_encryption_status(&client, &evt_tx).await;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn request_user_verification(&self, user_id: &str) -> Result<String, BackendError> {
+        let uid_owned = user_id.to_owned();
+        self.with_client(|client, maps, evt_tx, _hs| async move {
+            let parsed_uid = UserId::parse(&uid_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid user_id `{uid_owned}`: {e}"))
+            })?;
+
+            let identity = match client
+                .encryption()
+                .get_user_identity(&parsed_uid)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?
+            {
+                Some(id) => id,
+                None => client
+                    .encryption()
+                    .request_user_identity(&parsed_uid)
+                    .await
+                    .map_err(|e| BackendError::Protocol(e.to_string()))?
+                    .ok_or_else(|| {
+                        BackendError::Protocol(format!(
+                            "user `{uid_owned}` has no cross-signing identity published"
+                        ))
+                    })?,
+            };
+
+            let req = identity
+                .request_verification_with_methods(vec![VerificationMethod::SasV1])
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            let flow_id = req.flow_id().to_owned();
+            track_verification_request(client, req, maps, evt_tx).await;
+            Ok(flow_id)
+        })
+        .await
+    }
+
+    async fn request_device_verification(
+        &self,
+        user_id: &str,
+        device_id: &str,
+    ) -> Result<String, BackendError> {
+        let uid_owned = user_id.to_owned();
+        let dev_owned = device_id.to_owned();
+        self.with_client(|client, maps, evt_tx, _hs| async move {
+            let parsed_uid = UserId::parse(&uid_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid user_id `{uid_owned}`: {e}"))
+            })?;
+            let device = client
+                .encryption()
+                .get_device(&parsed_uid, dev_owned.as_str().into())
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?
+                .ok_or_else(|| {
+                    BackendError::Protocol(format!(
+                        "device `{dev_owned}` for `{uid_owned}` not found"
+                    ))
+                })?;
+
+            let req = device
+                .request_verification_with_methods(vec![VerificationMethod::SasV1])
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            let flow_id = req.flow_id().to_owned();
+            track_verification_request(client, req, maps, evt_tx).await;
+            Ok(flow_id)
+        })
+        .await
+    }
+
+    async fn accept_verification(&self, flow_id: &str) -> Result<(), BackendError> {
+        let flow_owned = flow_id.to_owned();
+        self.with_client(|_client, maps, _evt_tx, _hs| async move {
+            let req = {
+                let guard = lock_maps(&maps);
+                guard.ver_requests.get(&flow_owned).cloned()
+            }
+            .ok_or_else(|| BackendError::VerificationNotFound(flow_owned.clone()))?;
+
+            req.accept_with_methods(vec![VerificationMethod::SasV1])
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))
+        })
+        .await
+    }
+
+    async fn confirm_sas(&self, flow_id: &str) -> Result<(), BackendError> {
+        let flow_owned = flow_id.to_owned();
+        self.with_client(|_client, maps, _evt_tx, _hs| async move {
+            let sas = {
+                let guard = lock_maps(&maps);
+                guard.sas_verifications.get(&flow_owned).cloned()
+            }
+            .ok_or_else(|| BackendError::VerificationNotFound(flow_owned.clone()))?;
+
+            sas.confirm()
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))
+        })
+        .await
+    }
+
+    async fn mismatch_sas(&self, flow_id: &str) -> Result<(), BackendError> {
+        let flow_owned = flow_id.to_owned();
+        self.with_client(|_client, maps, _evt_tx, _hs| async move {
+            let sas = {
+                let guard = lock_maps(&maps);
+                guard.sas_verifications.get(&flow_owned).cloned()
+            }
+            .ok_or_else(|| BackendError::VerificationNotFound(flow_owned.clone()))?;
+
+            sas.mismatch()
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))
+        })
+        .await
+    }
+
+    async fn cancel_verification(&self, flow_id: &str) -> Result<(), BackendError> {
+        let flow_owned = flow_id.to_owned();
+        self.with_client(|_client, maps, _evt_tx, _hs| async move {
+            let sas_opt = {
+                let guard = lock_maps(&maps);
+                guard.sas_verifications.get(&flow_owned).cloned()
+            };
+            if let Some(sas) = sas_opt {
+                return sas
+                    .cancel()
+                    .await
+                    .map_err(|e| BackendError::Protocol(e.to_string()));
+            }
+            let req = {
+                let guard = lock_maps(&maps);
+                guard.ver_requests.get(&flow_owned).cloned()
+            }
+            .ok_or(BackendError::VerificationNotFound(flow_owned))?;
+
+            req.cancel()
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))
+        })
+        .await
+    }
+
+    async fn download_public_media(
+        &self,
+        mxc_uri: &str,
+    ) -> Result<(String, Vec<u8>), BackendError> {
+        self.download_public_media_capped(mxc_uri, MAX_PUBLIC_SINGLE_ASSET_BYTES)
+            .await
+    }
+
+    async fn download_public_media_capped(
+        &self,
+        mxc_uri: &str,
+        max_bytes: usize,
+    ) -> Result<(String, Vec<u8>), BackendError> {
+        validate_mxc_uri(mxc_uri).map_err(BackendError::InvalidInput)?;
+        let owned_mxc = <&MxcUri>::from(mxc_uri).to_owned();
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let bytes = stream_bounded_mxc_download(&client, &owned_mxc, max_bytes).await?;
+            let mime = sniff_media_mime(&bytes).to_owned();
+            Ok((mime, bytes))
+        })
+        .await
+    }
+
+    async fn upload_public_media(
+        &self,
+        mime_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<String, BackendError> {
+        let content_type: Mime = mime_type.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM);
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let resp = client
+                .media()
+                .upload(&content_type, bytes, None)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            Ok(resp.content_uri.to_string())
+        })
+        .await
+    }
+
+    async fn put_room_image_pack(
+        &self,
+        target_id: &str,
+        state_key: &str,
+        pack: Option<ImagePack>,
+    ) -> Result<(), BackendError> {
+        let target_owned = target_id.to_owned();
+        let state_key_owned = state_key.to_owned();
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let parsed_room = RoomId::parse(&target_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{target_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(target_owned.clone()))?;
+
+            let json_val = serialize_image_pack_json(pack.as_ref());
+            let raw_json = serde_json::value::to_raw_value(&json_val)
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            if let Err(err) = room
+                .send_state_event_raw("m.room.image_pack", &state_key_owned, raw_json)
+                .await
+            {
+                if matches!(err.client_api_error_kind(), Some(ErrorKind::Forbidden)) {
+                    return Err(BackendError::Forbidden(format!(
+                        "Missing power level to edit image packs in `{target_owned}` (requires room/Space state event permission)."
+                    )));
+                }
+                return Err(BackendError::Protocol(err.to_string()));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn put_room_soundboard(
+        &self,
+        target_id: &str,
+        state_key: &str,
+        pack: Option<SoundboardPack>,
+    ) -> Result<(), BackendError> {
+        let target_owned = target_id.to_owned();
+        let state_key_owned = state_key.to_owned();
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let parsed_room = RoomId::parse(&target_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{target_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(target_owned.clone()))?;
+
+            let json_val = serialize_soundboard_pack_json(pack.as_ref());
+            let raw_json = serde_json::value::to_raw_value(&json_val)
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            if let Err(err) = room
+                .send_state_event_raw(ROOM_SOUNDBOARD_EVENT_TYPE, &state_key_owned, raw_json)
+                .await
+            {
+                if matches!(err.client_api_error_kind(), Some(ErrorKind::Forbidden)) {
+                    return Err(BackendError::Forbidden(format!(
+                        "403 M_FORBIDDEN: Missing power level to edit soundboard in `{target_owned}` (requires moderator / state event permission)."
+                    )));
+                }
+                return Err(BackendError::Protocol(err.to_string()));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn send_sticker(&self, req: SendStickerRequest) -> Result<String, BackendError> {
+        validate_mxc_uri(&req.mxc_uri).map_err(BackendError::InvalidInput)?;
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let parsed_room = RoomId::parse(&req.room_id).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{}`: {e}", req.room_id))
+            })?;
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(req.room_id.clone()))?;
+
+            let mut info = ImageInfo::new();
+            info.mimetype = Some(req.mime_type);
+            info.width = req.width.map(UInt::from);
+            info.height = req.height.map(UInt::from);
+
+            let owned_mxc = <&MxcUri>::from(req.mxc_uri.as_str()).to_owned();
+            let mut content = StickerEventContent::new(req.body, info, owned_mxc);
+            if let Some(ref root_str) = req.thread_root_event_id {
+                let root_id = EventId::parse(root_str).map_err(|e| {
+                    BackendError::InvalidInput(format!("invalid thread root `{root_str}`: {e}"))
+                })?;
+                content.relates_to =
+                    Some(Relation::Thread(Thread::plain(root_id.clone(), root_id)));
+            }
+
+            let txn_id: &TransactionId = req.client_txn_id.as_str().into();
+            let resp = room
+                .send(content)
+                .with_transaction_id(txn_id.into())
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            Ok(resp.response.event_id.to_string())
+        })
+        .await
+    }
+}
+
+fn clean_session_store_files(store_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(store_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with(SESSION_ENVELOPE_FILENAME) || name.contains(".sqlite") {
+            if let Err(err) = std::fs::remove_file(&path) {
+                tracing::warn!(
+                    ?err,
+                    path = %path.display(),
+                    "Failed to remove stale session/SQLite file during logout"
+                );
+            }
+        }
+    }
+}
+
+fn register_client_handlers(
+    client: &Client,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+    evt_tx: &flume::Sender<BackendEvent>,
+) {
+    // 1. Live room message events (text, replies, threads, encrypted attachments, in-room SAS)
+    {
+        let maps = Arc::clone(maps);
+        let evt_tx = evt_tx.clone();
+        client.add_event_handler(
+            move |ev: OriginalSyncRoomMessageEvent, room: Room, client: Client| {
+                let maps = Arc::clone(&maps);
+                let evt_tx = evt_tx.clone();
+                async move {
+                    if matches!(ev.content.msgtype, MessageType::VerificationRequest(_)) {
+                        if client.user_id().is_some_and(|me| me == ev.sender) {
+                            return;
+                        }
+                        if let Some(req) = client
+                            .encryption()
+                            .get_verification_request(&ev.sender, &ev.event_id)
+                            .await
+                        {
+                            track_verification_request(client, req, maps, evt_tx).await;
+                        }
+                        return;
+                    }
+
+                    if let Some(Relation::Replacement(repl)) = &ev.content.relates_to {
+                        if let Some((new_body, inline_emotes)) =
+                            extract_replacement_body(&repl.new_content.msgtype)
+                        {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::MessageEdited {
+                                    room_id: room.room_id().to_string(),
+                                    target_event_id: repl.event_id.to_string(),
+                                    edit_event_id: ev.event_id.to_string(),
+                                    sender: ev.sender.to_string(),
+                                    new_body,
+                                    inline_emotes,
+                                    edited_ts_ms: u64::from(ev.origin_server_ts.0),
+                                })
+                                .await;
+                        }
+                        return;
+                    }
+
+                    let is_encrypted =
+                        matches!(room.encryption_state(), EncryptionState::Encrypted);
+                    let sender_display_name =
+                        resolve_member_display_name(Some(&room), &ev.sender, &maps).await;
+                    if let Some(item) = convert_timeline_message(
+                        room.room_id().as_str(),
+                        ev.event_id.as_str(),
+                        ev.sender.as_str(),
+                        sender_display_name,
+                        u64::from(ev.origin_server_ts.0),
+                        &ev.content,
+                        is_encrypted,
+                        &maps,
+                    ) {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::TimelineDiff {
+                                room_id: room.room_id().to_string(),
+                                items: vec![item],
+                                prepend_history: false,
+                                has_more_back: None,
+                            })
+                            .await;
+                    }
+                }
+            },
+        );
+    }
+
+    // 2. Live reaction annotations (`m.reaction`)
+    {
+        let maps = Arc::clone(maps);
+        let evt_tx = evt_tx.clone();
+        client.add_event_handler(
+            move |ev: OriginalSyncReactionEvent, room: Room, client: Client| {
+                let maps = Arc::clone(&maps);
+                let evt_tx = evt_tx.clone();
+                async move {
+                    let room_id = room.room_id().to_string();
+                    let target_id = ev.content.relates_to.event_id.to_string();
+                    let key = ev.content.relates_to.key.clone();
+                    let sender = ev.sender.to_string();
+
+                    {
+                        let mut guard = lock_maps(&maps);
+                        guard.reaction_by_event_id.insert(
+                            (room_id.clone(), ev.event_id.to_string()),
+                            (target_id.clone(), sender.clone(), key.clone()),
+                        );
+                        if client.user_id().is_some_and(|me| me == ev.sender) {
+                            guard.own_reactions.insert(
+                                (room_id.clone(), target_id.clone(), key.clone()),
+                                ev.event_id.clone(),
+                            );
+                        }
+                    }
+
+                    let _ = evt_tx
+                        .send_async(BackendEvent::ReactionUpserted {
+                            room_id,
+                            target_event_id: target_id,
+                            sender,
+                            key,
+                        })
+                        .await;
+                }
+            },
+        );
+    }
+
+    // 3. Redactions (both message redactions and reaction removals)
+    {
+        let maps = Arc::clone(maps);
+        let evt_tx = evt_tx.clone();
+        client.add_event_handler(
+            move |ev: OriginalSyncRoomRedactionEvent, room: Room, client: Client| {
+                let maps = Arc::clone(&maps);
+                let evt_tx = evt_tx.clone();
+                async move {
+                    let Some(redacted_id) = ev.content.redacts.or(ev.redacts) else {
+                        return;
+                    };
+                    let room_id = room.room_id().to_string();
+                    let redacted_str = redacted_id.to_string();
+
+                    let removed_reaction = {
+                        let mut guard = lock_maps(&maps);
+                        let rx = guard
+                            .reaction_by_event_id
+                            .remove(&(room_id.clone(), redacted_str.clone()));
+                        if let Some((ref target_event_id, ref sender, ref key)) = rx {
+                            if client.user_id().is_some_and(|me| me.as_str() == sender) {
+                                guard.own_reactions.remove(&(
+                                    room_id.clone(),
+                                    target_event_id.clone(),
+                                    key.clone(),
+                                ));
+                            }
+                        }
+                        rx
+                    };
+
+                    if let Some((target_event_id, sender, key)) = removed_reaction {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::ReactionRemoved {
+                                room_id,
+                                target_event_id,
+                                sender,
+                                key,
+                            })
+                            .await;
+                    } else {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::EventRedacted {
+                                room_id,
+                                target_event_id: redacted_str,
+                            })
+                            .await;
+                    }
+                }
+            },
+        );
+    }
+
+    // 4. Live sticker events (`m.sticker`)
+    {
+        let maps = Arc::clone(maps);
+        let evt_tx = evt_tx.clone();
+        client.add_event_handler(move |ev: OriginalSyncStickerEvent, room: Room| {
+            let maps = Arc::clone(&maps);
+            let evt_tx = evt_tx.clone();
+            async move {
+                let is_encrypted = matches!(room.encryption_state(), EncryptionState::Encrypted);
+                let sender_display_name =
+                    resolve_member_display_name(Some(&room), &ev.sender, &maps).await;
+                if let Some(item) = convert_sticker_message(
+                    room.room_id().as_str(),
+                    ev.event_id.as_str(),
+                    ev.sender.as_str(),
+                    sender_display_name,
+                    u64::from(ev.origin_server_ts.0),
+                    &ev.content,
+                    is_encrypted,
+                ) {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::TimelineDiff {
+                            room_id: room.room_id().to_string(),
+                            items: vec![item],
+                            prepend_history: false,
+                            has_more_back: None,
+                        })
+                        .await;
+                }
+            }
+        });
+    }
+
+    // 4b. Undecrypted live `m.room.encrypted` events (retained in bounded UTD cache)
+    {
+        let maps = Arc::clone(maps);
+        let evt_tx = evt_tx.clone();
+        client.add_event_handler(move |ev: Raw<OriginalSyncRoomEncryptedEvent>, room: Room| {
+            let maps = Arc::clone(&maps);
+            let evt_tx = evt_tx.clone();
+            async move {
+                let room_id = room.room_id().to_string();
+                let sender_display_name =
+                    match extract_raw_encrypted_sender(&ev).and_then(|s| UserId::parse(&s).ok()) {
+                        Some(uid) => resolve_member_display_name(Some(&room), &uid, &maps).await,
+                        None => None,
+                    };
+                if let Some(item) = utd_from_raw(&room_id, ev, sender_display_name, &maps) {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::TimelineDiff {
+                            room_id,
+                            items: vec![item],
+                            prepend_history: false,
+                            has_more_back: None,
+                        })
+                        .await;
+                }
+            }
+        });
+    }
+
+    // 5. Live MSC2545 room/Space image pack updates (`m.room.image_pack`, `im.ponies.room_emotes`)
+    {
+        let evt_tx = evt_tx.clone();
+        client.add_event_handler(move |ev: Raw<AnySyncStateEvent>, room: Room| {
+            let evt_tx = evt_tx.clone();
+            async move {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(ev.json().get()) {
+                    let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if ev_type == "m.room.image_pack" || ev_type == "im.ponies.room_emotes" {
+                        let state_key = val
+                            .get("state_key")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        let content = val
+                            .get("content")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        let pack = parse_image_pack_json(state_key.clone(), &content);
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomImagePackUpdated {
+                                room_id: room.room_id().to_string(),
+                                state_key,
+                                pack,
+                            })
+                            .await;
+                    } else if ev_type == ROOM_SOUNDBOARD_EVENT_TYPE {
+                        let state_key = val
+                            .get("state_key")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        let content = val
+                            .get("content")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        let pack = parse_soundboard_pack_json(state_key.clone(), &content);
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomSoundboardUpdated {
+                                room_id: room.room_id().to_string(),
+                                state_key,
+                                pack,
+                            })
+                            .await;
+                    }
+                }
+            }
+        });
+    }
+
+    // 6. Live user global image pack account data (`m.image_pack`, `im.ponies.user_emotes`, `m.image_pack.rooms`)
+    {
+        let evt_tx = evt_tx.clone();
+        client.add_event_handler(move |ev: Raw<AnyGlobalAccountDataEvent>| {
+            let evt_tx = evt_tx.clone();
+            async move {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(ev.json().get()) {
+                    emit_account_pack_from_json(&val, &evt_tx).await;
+                }
+            }
+        });
+    }
+
+    // 7. Incoming To-Device interactive verification requests
+    {
+        let maps = Arc::clone(maps);
+        let evt_tx = evt_tx.clone();
+        client.add_event_handler(
+            move |ev: ToDeviceKeyVerificationRequestEvent, client: Client| {
+                let maps = Arc::clone(&maps);
+                let evt_tx = evt_tx.clone();
+                async move {
+                    if let Some(req) = client
+                        .encryption()
+                        .get_verification_request(&ev.sender, &ev.content.transaction_id)
+                        .await
+                    {
+                        track_verification_request(client, req, maps, evt_tx).await;
+                    }
+                }
+            },
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncTransportMode {
+    /// Homeserver advertises MSC4186 (`org.matrix.simplified_msc3575`).
+    /// Strictly stay on native Sliding Sync for the lifetime of this session/store.
+    NativeSlidingSync,
+    /// Homeserver does not advertise native Sliding Sync; use `/sync` v2 exclusively.
+    LegacySyncV2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlidingSyncErrorAction {
+    /// Server rejected `pos` with `M_UNKNOWN_POS`; expire the Sliding Sync session and reconnect.
+    ExpireAndReconnect,
+    /// Transient transport/server error; back off and restart the Sliding Sync stream.
+    BackoffAndReconnect,
+}
+
+fn select_sync_transport_mode(supported: &SupportedVersions) -> SyncTransportMode {
+    match SlidingSyncVersionBuilder::DiscoverNative.build(Some(supported)) {
+        Ok(SlidingSyncVersion::Native) => SyncTransportMode::NativeSlidingSync,
+        Ok(SlidingSyncVersion::None) | Err(_) => SyncTransportMode::LegacySyncV2,
+    }
+}
+
+fn classify_sliding_sync_error_kind(kind: Option<&ErrorKind>) -> SlidingSyncErrorAction {
+    if matches!(kind, Some(ErrorKind::UnknownPos)) {
+        SlidingSyncErrorAction::ExpireAndReconnect
+    } else {
+        SlidingSyncErrorAction::BackoffAndReconnect
+    }
+}
+
+fn build_native_sliding_sync_extensions() -> (
+    sliding_sync_v5::request::E2EE,
+    sliding_sync_v5::request::ToDevice,
+    sliding_sync_v5::request::AccountData,
+) {
+    let mut e2ee = sliding_sync_v5::request::E2EE::default();
+    e2ee.enabled = Some(true);
+
+    let mut to_device = sliding_sync_v5::request::ToDevice::default();
+    to_device.enabled = Some(true);
+
+    let mut account_data = sliding_sync_v5::request::AccountData::default();
+    account_data.enabled = Some(true);
+
+    (e2ee, to_device, account_data)
+}
+
+/// Computes capped exponential backoff for consecutive `M_UNKNOWN_POS` Sliding Sync expirations
+/// so duplicate or expired sessions never tight-loop against the homeserver.
+///
+/// Schedule: 1 -> 500ms, 2 -> 1s, 3 -> 2s, 4 -> 4s, 5 -> 8s, 6 -> 16s, 7+ -> 30s.
+fn compute_unknown_pos_backoff(consecutive_attempts: u32) -> Duration {
+    const BASE_MS: u64 = 500;
+    const MAX_MS: u64 = 30_000;
+    let exp = consecutive_attempts.saturating_sub(1).min(6);
+    let delay_ms = BASE_MS.saturating_mul(1u64 << exp).min(MAX_MS);
+    Duration::from_millis(delay_ms)
+}
+
+/// Computes capped exponential backoff for transient sync transport errors.
+///
+/// Schedule: 1 -> 2s, 2 -> 4s, 3 -> 8s, 4 -> 16s, 5+ -> 30s.
+fn compute_transient_sync_backoff(consecutive_attempts: u32) -> Duration {
+    const BASE_SECS: u64 = 2;
+    const MAX_SECS: u64 = 30;
+    let exp = consecutive_attempts.saturating_sub(1).min(4);
+    let delay_secs = BASE_SECS.saturating_mul(1u64 << exp).min(MAX_SECS);
+    Duration::from_secs(delay_secs)
+}
+
+async fn sleep_or_shutdown(duration: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
+    if *shutdown_rx.borrow() {
+        return true;
+    }
+    tokio::select! {
+        biased;
+        res = shutdown_rx.changed() => res.is_err() || *shutdown_rx.borrow(),
+        _ = tokio::time::sleep(duration) => false,
+    }
+}
+
+async fn save_persistence_guard_blocking(
+    persistence_guard: Arc<StdMutex<SessionPersistenceGuard>>,
+    envelope: SessionEnvelopeV2,
+) -> Result<(), BackendError> {
+    tokio::task::spawn_blocking(move || {
+        let mut g = persistence_guard.lock().unwrap_or_else(|p| p.into_inner());
+        g.save(&envelope)
+    })
+    .await
+    .map_err(|e| BackendError::Store(format!("session save task panicked: {e}")))?
+    .map_err(BackendError::Store)
+}
+
+async fn wait_for_e2ee_init(e2ee_init_rx: &mut watch::Receiver<bool>) -> bool {
+    loop {
+        if *e2ee_init_rx.borrow() {
+            return true;
+        }
+        if e2ee_init_rx.changed().await.is_err() {
+            return *e2ee_init_rx.borrow();
+        }
+    }
+}
+
+async fn wait_for_e2ee_init_or_shutdown(
+    e2ee_init_rx: &mut watch::Receiver<bool>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    loop {
+        if *shutdown_rx.borrow() {
+            return false;
+        }
+        if *e2ee_init_rx.borrow() {
+            return true;
+        }
+        tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    return false;
+                }
+            }
+            res = e2ee_init_rx.changed() => {
+                match res {
+                    Ok(()) => {
+                        if *e2ee_init_rx.borrow() {
+                            return true;
+                        }
+                    }
+                    Err(_) => {
+                        // Closed sender on logout/shutdown: return true only if already signaled ready
+                        // and not shutting down, avoiding any tight spin.
+                        return *e2ee_init_rx.borrow() && !*shutdown_rx.borrow();
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn spawn_background_sync(
+    client: Client,
+    maps: Arc<StdMutex<SdkRuntimeMaps>>,
+    evt_tx: flume::Sender<BackendEvent>,
+    mut e2ee_init_rx: watch::Receiver<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        if evt_tx
+            .send_async(BackendEvent::SyncLifecycleChanged(
+                SyncLifecycle::Connecting,
+            ))
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        if !wait_for_e2ee_init_or_shutdown(&mut e2ee_init_rx, &mut shutdown_rx).await {
+            return;
+        }
+
+        emit_encryption_status(&client, &evt_tx).await;
+
+        let Some(mode) = discover_sync_transport_mode(&client, &evt_tx, &mut shutdown_rx).await
+        else {
+            return;
+        };
+
+        // Never mix MSC4186 Sliding Sync and `/sync` v2 on the same session/store:
+        // `/sync` v2 persists `s...` next_batch tokens into the crypto store that break
+        // Synapse's integer `extensions.to_device.since` parameter in MSC4186.
+        match mode {
+            SyncTransportMode::NativeSlidingSync => {
+                tracing::info!("Homeserver advertises MSC4186; starting native Sliding Sync");
+                run_native_sliding_sync_loop(&client, &maps, &evt_tx, &mut shutdown_rx).await;
+            }
+            SyncTransportMode::LegacySyncV2 => {
+                tracing::info!(
+                    "Homeserver does not advertise MSC4186; falling back to /sync v2 exclusively"
+                );
+                run_legacy_sync_v2_loop(&client, &maps, &evt_tx, &mut shutdown_rx).await;
+            }
+        }
+    })
+}
+
+async fn discover_sync_transport_mode(
+    client: &Client,
+    evt_tx: &flume::Sender<BackendEvent>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Option<SyncTransportMode> {
+    let mut consecutive_errors: u32 = 0;
+    loop {
+        if *shutdown_rx.borrow() || evt_tx.is_disconnected() {
+            return None;
+        }
+        let versions_res = tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    return None;
+                }
+                continue;
+            }
+            res = client.supported_versions() => res,
+        };
+        match versions_res {
+            Ok(supported) => return Some(select_sync_transport_mode(&supported)),
+            Err(err) => {
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                let backoff = compute_transient_sync_backoff(consecutive_errors);
+                tracing::warn!(
+                    ?err,
+                    attempt = consecutive_errors,
+                    backoff_ms = backoff.as_millis() as u64,
+                    "Failed to query /_matrix/client/versions before starting sync; retrying"
+                );
+                if evt_tx
+                    .send_async(BackendEvent::SyncLifecycleChanged(
+                        SyncLifecycle::Reconnecting,
+                    ))
+                    .await
+                    .is_err()
+                {
+                    return None;
+                }
+                if sleep_or_shutdown(backoff, shutdown_rx).await {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+async fn run_native_sliding_sync_loop(
+    client: &Client,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+    evt_tx: &flume::Sender<BackendEvent>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    let mut build_errors: u32 = 0;
+    let sliding_sync = loop {
+        if *shutdown_rx.borrow() || evt_tx.is_disconnected() {
+            return;
+        }
+        let build_res = tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    return;
+                }
+                continue;
+            }
+            res = build_native_sliding_sync(client) => res,
+        };
+        match build_res {
+            Ok(ss) => break ss,
+            Err(err) => {
+                build_errors = build_errors.saturating_add(1);
+                let backoff = compute_transient_sync_backoff(build_errors);
+                tracing::warn!(
+                    ?err,
+                    attempt = build_errors,
+                    backoff_ms = backoff.as_millis() as u64,
+                    "Failed to build MSC4186 Sliding Sync; retrying"
+                );
+                if evt_tx
+                    .send_async(BackendEvent::SyncLifecycleChanged(
+                        SyncLifecycle::Reconnecting,
+                    ))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if sleep_or_shutdown(backoff, shutdown_rx).await {
+                    return;
+                }
+            }
+        }
+    };
+
+    let mut consecutive_unknown_pos: u32 = 0;
+    let mut consecutive_transient_errors: u32 = 0;
+
+    loop {
+        if *shutdown_rx.borrow() || evt_tx.is_disconnected() {
+            return;
+        }
+
+        // `SlidingSync::sync()` terminates its stream on the first `Err`, so each
+        // retry creates a fresh stream after the previous stream is dropped.
+        let stream_err = {
+            let stream = sliding_sync.sync();
+            let mut stream = pin!(stream);
+            let mut err_out = None;
+
+            loop {
+                if *shutdown_rx.borrow() || evt_tx.is_disconnected() {
+                    return;
+                }
+                let maybe_step = tokio::select! {
+                    biased;
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            return;
+                        }
+                        continue;
+                    }
+                    step = stream.next() => step,
+                };
+                let Some(step) = maybe_step else {
+                    break;
+                };
+                if *shutdown_rx.borrow() || evt_tx.is_disconnected() {
+                    return;
+                }
+                match step {
+                    Ok(_summary) => {
+                        consecutive_unknown_pos = 0;
+                        consecutive_transient_errors = 0;
+                        if evt_tx
+                            .send_async(BackendEvent::SyncLifecycleChanged(SyncLifecycle::Syncing))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        emit_topology_snapshot(client, evt_tx).await;
+                        emit_initial_image_packs(client, maps, evt_tx).await;
+                        emit_encryption_status(client, evt_tx).await;
+                    }
+                    Err(err) => {
+                        err_out = Some(err);
+                        break;
+                    }
+                }
+            }
+
+            err_out
+        };
+
+        if *shutdown_rx.borrow() || evt_tx.is_disconnected() {
+            return;
+        }
+
+        match stream_err {
+            Some(err) => match classify_sliding_sync_error_kind(err.client_api_error_kind()) {
+                SlidingSyncErrorAction::ExpireAndReconnect => {
+                    consecutive_transient_errors = 0;
+                    consecutive_unknown_pos = consecutive_unknown_pos.saturating_add(1);
+                    let backoff = compute_unknown_pos_backoff(consecutive_unknown_pos);
+                    tracing::warn!(
+                        ?err,
+                        attempt = consecutive_unknown_pos,
+                        backoff_ms = backoff.as_millis() as u64,
+                        "Sliding Sync session expired (M_UNKNOWN_POS); expiring session and backing off"
+                    );
+                    sliding_sync.expire_session().await;
+                    if evt_tx
+                        .send_async(BackendEvent::SyncLifecycleChanged(
+                            SyncLifecycle::Reconnecting,
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if sleep_or_shutdown(backoff, shutdown_rx).await {
+                        return;
+                    }
+                }
+                SlidingSyncErrorAction::BackoffAndReconnect => {
+                    consecutive_unknown_pos = 0;
+                    consecutive_transient_errors = consecutive_transient_errors.saturating_add(1);
+                    let backoff = compute_transient_sync_backoff(consecutive_transient_errors);
+                    tracing::warn!(
+                        ?err,
+                        attempt = consecutive_transient_errors,
+                        backoff_ms = backoff.as_millis() as u64,
+                        "Transient Sliding Sync error; backing off before reconnect"
+                    );
+                    if evt_tx
+                        .send_async(BackendEvent::SyncLifecycleChanged(
+                            SyncLifecycle::Reconnecting,
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if sleep_or_shutdown(backoff, shutdown_rx).await {
+                        return;
+                    }
+                }
+            },
+            None => {
+                if *shutdown_rx.borrow() || evt_tx.is_disconnected() {
+                    return;
+                }
+                if sleep_or_shutdown(Duration::from_millis(250), shutdown_rx).await {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn run_legacy_sync_v2_loop(
+    client: &Client,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+    evt_tx: &flume::Sender<BackendEvent>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    let mut settings = SyncSettings::default().timeout(Duration::from_secs(15));
+    let mut consecutive_errors: u32 = 0;
+    loop {
+        if *shutdown_rx.borrow() || evt_tx.is_disconnected() {
+            return;
+        }
+        let sync_res = tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    return;
+                }
+                continue;
+            }
+            res = client.sync_once(settings.clone()) => res,
+        };
+        match sync_res {
+            Ok(resp) => {
+                consecutive_errors = 0;
+                settings = settings.token(resp.next_batch);
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                if evt_tx
+                    .send_async(BackendEvent::SyncLifecycleChanged(SyncLifecycle::Syncing))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                emit_topology_snapshot(client, evt_tx).await;
+                emit_initial_image_packs(client, maps, evt_tx).await;
+                emit_encryption_status(client, evt_tx).await;
+            }
+            Err(err) => {
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                let backoff = compute_transient_sync_backoff(consecutive_errors);
+                tracing::warn!(
+                    ?err,
+                    attempt = consecutive_errors,
+                    backoff_ms = backoff.as_millis() as u64,
+                    "Legacy /sync v2 iteration failed; backing off"
+                );
+                if evt_tx
+                    .send_async(BackendEvent::SyncLifecycleChanged(
+                        SyncLifecycle::Reconnecting,
+                    ))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if sleep_or_shutdown(backoff, shutdown_rx).await {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn build_native_sliding_sync(
+    client: &Client,
+) -> Result<matrix_sdk::SlidingSync, matrix_sdk::Error> {
+    let list = SlidingSyncList::builder("all_rooms")
+        .sync_mode(SlidingSyncMode::new_growing(50))
+        .timeline_limit(30)
+        .required_state(vec![
+            (StateEventType::RoomEncryption, String::new()),
+            (StateEventType::SpaceChild, "*".to_owned()),
+            (StateEventType::RoomCreate, String::new()),
+            (StateEventType::RoomName, String::new()),
+            (StateEventType::RoomTopic, String::new()),
+            (StateEventType::RoomTombstone, String::new()),
+            (StateEventType::CallMember, "*".to_owned()),
+            (StateEventType::from("m.room.image_pack"), "*".to_owned()),
+            (
+                StateEventType::from("im.ponies.room_emotes"),
+                "*".to_owned(),
+            ),
+            (
+                StateEventType::from(ROOM_SOUNDBOARD_EVENT_TYPE),
+                "*".to_owned(),
+            ),
+        ]);
+
+    let (e2ee, to_device, account_data) = build_native_sliding_sync_extensions();
+
+    client
+        .sliding_sync("ratrix-main")?
+        .version(SlidingSyncVersion::Native)
+        .with_e2ee_extension(e2ee)
+        .with_to_device_extension(to_device)
+        .with_account_data_extension(account_data)
+        .add_list(list)
+        .build()
+        .await
+}
+
+async fn emit_topology_snapshot(client: &Client, evt_tx: &flume::Sender<BackendEvent>) {
+    let all_rooms = client.rooms();
+    let mut spaces = Vec::new();
+    let mut child_to_parent: HashMap<OwnedRoomId, String> = HashMap::new();
+
+    // First pass: collect joined Spaces and their `m.space.child` links.
+    for room in &all_rooms {
+        if room.state() == RoomState::Joined && room.is_space() {
+            let space_id_str = room.room_id().to_string();
+            let space_name = room
+                .name()
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| space_id_str.clone());
+
+            let mut child_ids = Vec::new();
+            if let Ok(raw_children) = room
+                .get_state_events_static::<SpaceChildEventContent>()
+                .await
+            {
+                for raw_ev in raw_children {
+                    if let Ok(deserialized) = raw_ev.deserialize() {
+                        if let Some(original) = deserialized.as_sync().and_then(|s| s.as_original())
+                        {
+                            // In Matrix Spaces, non-empty `via` marks an active child relation.
+                            if !original.content.via.is_empty() {
+                                child_to_parent
+                                    .entry(original.state_key.clone())
+                                    .or_insert_with(|| space_id_str.clone());
+                                child_ids.push(original.state_key.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+
+            child_ids.sort();
+            spaces.push(SpaceItem {
+                code: SpaceItem::derive_code(&space_name),
+                id: space_id_str,
+                name: space_name,
+                child_room_ids: child_ids,
+                is_synthetic_dm_bucket: false,
+            });
+        }
+    }
+
+    spaces.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+
+    // Second pass: collect non-Space joined and invited rooms.
+    let mut rooms = Vec::new();
+    for room in &all_rooms {
+        if room.is_space() {
+            continue;
+        }
+        let state = room.state();
+        if state != RoomState::Joined && state != RoomState::Invited {
+            continue;
+        }
+
+        let room_id_str = room.room_id().to_string();
+        let topic = room.topic().unwrap_or_default();
+        let is_direct = room.is_direct().await.unwrap_or(false);
+        let dm_peer_mxid = if is_direct {
+            let targets = room.direct_targets();
+            if targets.len() == 1 {
+                targets.into_iter().next().map(|u| u.to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let raw_display_name = room
+            .display_name()
+            .await
+            .ok()
+            .map(|d| d.to_string())
+            .filter(|n| !n.is_empty());
+        let name = if is_direct {
+            format_display_label(
+                raw_display_name.as_deref(),
+                dm_peer_mxid.as_deref().unwrap_or(&room_id_str),
+            )
+        } else {
+            raw_display_name.unwrap_or_else(|| room_id_str.clone())
+        };
+        let is_encrypted = matches!(room.encryption_state(), EncryptionState::Encrypted);
+        let is_voice = room
+            .room_type()
+            .is_some_and(|rt| rt.as_str() == VOICE_ROOM_CUSTOM_TYPE);
+
+        let parent_space = child_to_parent
+            .get(room.room_id())
+            .cloned()
+            .unwrap_or_else(|| SYNTHETIC_DM_SPACE_ID.to_owned());
+
+        let active_participants = count_active_call_participants(room).await;
+
+        rooms.push(RoomItem {
+            id: room_id_str,
+            space_id: parent_space,
+            name,
+            topic,
+            kind: if is_voice {
+                RoomKind::Voice
+            } else {
+                RoomKind::Text
+            },
+            is_direct,
+            dm_peer_mxid,
+            is_encrypted,
+            is_invited: state == RoomState::Invited,
+            unread_count: room
+                .unread_notification_counts()
+                .notification_count
+                .try_into()
+                .unwrap_or(u32::MAX),
+            active_participants,
+        });
+    }
+
+    rooms.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+
+    let _ = evt_tx
+        .send_async(BackendEvent::TopologyUpdated { spaces, rooms })
+        .await;
+}
+
+async fn count_active_call_participants(room: &Room) -> usize {
+    if room.state() != RoomState::Joined {
+        return 0;
+    }
+    let Ok(raw_members) = room
+        .get_state_events_static::<CallMemberEventContent>()
+        .await
+    else {
+        return 0;
+    };
+
+    let mut count = 0usize;
+    for raw_ev in raw_members {
+        if let Ok(SyncOrStrippedState::Sync(sync_ev)) = raw_ev.deserialize() {
+            if let Some(original) = sync_ev.as_original() {
+                count = count.saturating_add(
+                    original
+                        .content
+                        .active_memberships(Some(original.origin_server_ts))
+                        .len(),
+                );
+            }
+        }
+    }
+    count
+}
+
+async fn emit_encryption_status(client: &Client, evt_tx: &flume::Sender<BackendEvent>) {
+    let cross_signing_ready = client
+        .encryption()
+        .cross_signing_status()
+        .await
+        .is_some_and(|st| st.is_complete());
+
+    let own_device_verified = match (client.user_id(), client.device_id()) {
+        (Some(uid), Some(did)) => client
+            .encryption()
+            .get_device(uid, did)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|dev| dev.is_verified()),
+        _ => false,
+    };
+
+    let _ = evt_tx
+        .send_async(BackendEvent::EncryptionStatusChanged {
+            cross_signing_ready,
+            verified: cross_signing_ready && own_device_verified,
+        })
+        .await;
+}
+
+async fn track_verification_request(
+    client: Client,
+    req: VerificationRequest,
+    maps: Arc<StdMutex<SdkRuntimeMaps>>,
+    evt_tx: flume::Sender<BackendEvent>,
+) {
+    let flow_id = req.flow_id().to_owned();
+    let other_user_id = req.other_user_id().to_string();
+    let initiated_by_us = req.we_started();
+
+    {
+        let mut guard = lock_maps(&maps);
+        if guard.ver_requests.contains_key(&flow_id) {
+            return;
+        }
+        guard.ver_requests.insert(flow_id.clone(), req.clone());
+    }
+
+    let _ = evt_tx
+        .send_async(BackendEvent::VerificationUpdated(VerificationSession {
+            flow_id: flow_id.clone(),
+            other_user_id: other_user_id.clone(),
+            other_device_id: None,
+            stage: VerificationStage::Requested { initiated_by_us },
+        }))
+        .await;
+
+    let maps_for_abort = Arc::clone(&maps);
+    let join = tokio::spawn(async move {
+        let mut stream = req.changes();
+        // Inspect current state first before awaiting incremental updates.
+        let initial_state = req.state();
+        handle_ver_req_state(
+            &client,
+            &req,
+            initial_state,
+            &flow_id,
+            &other_user_id,
+            &maps,
+            &evt_tx,
+        )
+        .await;
+
+        while let Some(state) = stream.next().await {
+            let terminal = matches!(
+                state,
+                VerificationRequestState::Transitioned { .. }
+                    | VerificationRequestState::Done
+                    | VerificationRequestState::Cancelled(_)
+            );
+            handle_ver_req_state(
+                &client,
+                &req,
+                state,
+                &flow_id,
+                &other_user_id,
+                &maps,
+                &evt_tx,
+            )
+            .await;
+            if terminal {
+                break;
+            }
+        }
+    });
+    lock_maps(&maps_for_abort)
+        .watcher_aborts
+        .push(join.abort_handle());
+}
+
+async fn handle_ver_req_state(
+    client: &Client,
+    req: &VerificationRequest,
+    state: VerificationRequestState,
+    flow_id: &str,
+    other_user_id: &str,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+    evt_tx: &flume::Sender<BackendEvent>,
+) {
+    match state {
+        VerificationRequestState::Created { .. } | VerificationRequestState::Requested { .. } => {}
+        VerificationRequestState::Ready {
+            other_device_data, ..
+        } => {
+            let dev_id = Some(other_device_data.device_id().to_string());
+            let _ = evt_tx
+                .send_async(BackendEvent::VerificationUpdated(VerificationSession {
+                    flow_id: flow_id.to_owned(),
+                    other_user_id: other_user_id.to_owned(),
+                    other_device_id: dev_id,
+                    stage: VerificationStage::Ready,
+                }))
+                .await;
+
+            // The initiator drives the transition from Ready -> SAS v1.
+            if req.we_started() {
+                if let Ok(Some(sas)) = req.start_sas().await {
+                    spawn_sas_watcher(
+                        client.clone(),
+                        sas,
+                        flow_id.to_owned(),
+                        Arc::clone(maps),
+                        evt_tx.clone(),
+                    )
+                    .await;
+                }
+            }
+        }
+        VerificationRequestState::Transitioned {
+            verification: Verification::SasV1(sas),
+        } => {
+            spawn_sas_watcher(
+                client.clone(),
+                sas,
+                flow_id.to_owned(),
+                Arc::clone(maps),
+                evt_tx.clone(),
+            )
+            .await;
+        }
+        VerificationRequestState::Transitioned { .. } => {}
+        VerificationRequestState::Done => {
+            let _ = evt_tx
+                .send_async(BackendEvent::VerificationUpdated(VerificationSession {
+                    flow_id: flow_id.to_owned(),
+                    other_user_id: other_user_id.to_owned(),
+                    other_device_id: None,
+                    stage: VerificationStage::Done,
+                }))
+                .await;
+            emit_encryption_status(client, evt_tx).await;
+        }
+        VerificationRequestState::Cancelled(info) => {
+            let _ = evt_tx
+                .send_async(BackendEvent::VerificationUpdated(VerificationSession {
+                    flow_id: flow_id.to_owned(),
+                    other_user_id: other_user_id.to_owned(),
+                    other_device_id: None,
+                    stage: VerificationStage::Cancelled {
+                        reason: info.reason().to_owned(),
+                    },
+                }))
+                .await;
+        }
+    }
+}
+
+async fn spawn_sas_watcher(
+    client: Client,
+    sas: SasVerification,
+    flow_id: String,
+    maps: Arc<StdMutex<SdkRuntimeMaps>>,
+    evt_tx: flume::Sender<BackendEvent>,
+) {
+    {
+        let mut guard = lock_maps(&maps);
+        if guard.sas_verifications.contains_key(&flow_id) {
+            return;
+        }
+        guard.sas_verifications.insert(flow_id.clone(), sas.clone());
+    }
+
+    // Responder accepts the SAS start automatically once the VerificationRequest was accepted.
+    if !sas.we_started() {
+        let _ = sas.accept().await;
+    }
+
+    let maps_for_abort = Arc::clone(&maps);
+    let join = tokio::spawn(async move {
+        let other_uid = sas.other_user_id().to_string();
+        let other_dev = Some(sas.other_device().device_id().to_string());
+        let mut stream = sas.changes();
+
+        let initial = sas.state();
+        handle_sas_state(
+            &client, &sas, initial, &flow_id, &other_uid, &other_dev, &evt_tx,
+        )
+        .await;
+
+        while let Some(state) = stream.next().await {
+            let done = matches!(state, SasState::Done { .. } | SasState::Cancelled(_));
+            handle_sas_state(
+                &client, &sas, state, &flow_id, &other_uid, &other_dev, &evt_tx,
+            )
+            .await;
+            if done {
+                break;
+            }
+        }
+    });
+    lock_maps(&maps_for_abort)
+        .watcher_aborts
+        .push(join.abort_handle());
+}
+
+async fn handle_sas_state(
+    client: &Client,
+    sas: &SasVerification,
+    state: SasState,
+    flow_id: &str,
+    other_uid: &str,
+    other_dev: &Option<String>,
+    evt_tx: &flume::Sender<BackendEvent>,
+) {
+    match state {
+        SasState::Started { .. } if !sas.we_started() => {
+            let _ = sas.accept().await;
+        }
+        SasState::KeysExchanged { decimals, .. } => {
+            let emojis = sas.emoji().map(|arr| {
+                Box::new(arr.map(|em| SasEmoji {
+                    symbol: em.symbol.to_owned(),
+                    description: em.description.to_owned(),
+                }))
+            });
+            let _ = evt_tx
+                .send_async(BackendEvent::VerificationUpdated(VerificationSession {
+                    flow_id: flow_id.to_owned(),
+                    other_user_id: other_uid.to_owned(),
+                    other_device_id: other_dev.clone(),
+                    stage: VerificationStage::KeysExchanged { emojis, decimals },
+                }))
+                .await;
+        }
+        SasState::Confirmed => {
+            let _ = evt_tx
+                .send_async(BackendEvent::VerificationUpdated(VerificationSession {
+                    flow_id: flow_id.to_owned(),
+                    other_user_id: other_uid.to_owned(),
+                    other_device_id: other_dev.clone(),
+                    stage: VerificationStage::ConfirmedWaitingPeer,
+                }))
+                .await;
+        }
+        SasState::Done { .. } => {
+            let _ = evt_tx
+                .send_async(BackendEvent::VerificationUpdated(VerificationSession {
+                    flow_id: flow_id.to_owned(),
+                    other_user_id: other_uid.to_owned(),
+                    other_device_id: other_dev.clone(),
+                    stage: VerificationStage::Done,
+                }))
+                .await;
+            let _ = evt_tx
+                .send_async(BackendEvent::EncryptionStatusChanged {
+                    cross_signing_ready: true,
+                    verified: true,
+                })
+                .await;
+            emit_encryption_status(client, evt_tx).await;
+        }
+        SasState::Cancelled(info) => {
+            let _ = evt_tx
+                .send_async(BackendEvent::VerificationUpdated(VerificationSession {
+                    flow_id: flow_id.to_owned(),
+                    other_user_id: other_uid.to_owned(),
+                    other_device_id: other_dev.clone(),
+                    stage: VerificationStage::Cancelled {
+                        reason: info.reason().to_owned(),
+                    },
+                }))
+                .await;
+        }
+        SasState::Created { .. } | SasState::Started { .. } | SasState::Accepted { .. } => {}
+    }
+}
+
+fn extract_replacement_body(
+    msgtype: &MessageType,
+) -> Option<(String, std::collections::BTreeMap<String, String>)> {
+    match msgtype {
+        MessageType::Text(t) => {
+            let inline_emotes = t
+                .formatted
+                .as_ref()
+                .filter(|f| f.format == MessageFormat::Html)
+                .map(|f| extract_html_inline_emotes(&f.body))
+                .unwrap_or_default();
+            Some((t.body.clone(), inline_emotes))
+        }
+        MessageType::Notice(n) => {
+            let inline_emotes = n
+                .formatted
+                .as_ref()
+                .filter(|f| f.format == MessageFormat::Html)
+                .map(|f| extract_html_inline_emotes(&f.body))
+                .unwrap_or_default();
+            Some((n.body.clone(), inline_emotes))
+        }
+        MessageType::Emote(e) => {
+            let inline_emotes = e
+                .formatted
+                .as_ref()
+                .filter(|f| f.format == MessageFormat::Html)
+                .map(|f| extract_html_inline_emotes(&f.body))
+                .unwrap_or_default();
+            Some((format!("* {}", e.body), inline_emotes))
+        }
+        _ => None,
+    }
+}
+
+fn upsert_reaction_group(groups: &mut Vec<crate::domain::ReactionGroup>, key: &str, sender: &str) {
+    if let Some(group) = groups.iter_mut().find(|g| g.key == key) {
+        group.senders.insert(sender.to_owned());
+    } else {
+        groups.push(crate::domain::ReactionGroup {
+            key: key.to_owned(),
+            senders: [sender.to_owned()].into_iter().collect(),
+        });
+    }
+}
+
+fn remove_reaction_from_groups(
+    groups: &mut Vec<crate::domain::ReactionGroup>,
+    key: &str,
+    sender: &str,
+) {
+    if let Some(idx) = groups.iter().position(|g| g.key == key) {
+        groups[idx].senders.remove(sender);
+        if groups[idx].senders.is_empty() {
+            groups.remove(idx);
+        }
+    }
+}
+
+fn extract_raw_encrypted_sender(raw: &Raw<OriginalSyncRoomEncryptedEvent>) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(raw.json().get()).ok()?;
+    val.get("sender")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn utd_from_raw(
+    room_id: &str,
+    raw: Raw<OriginalSyncRoomEncryptedEvent>,
+    sender_display_name: Option<String>,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+) -> Option<TimelineEventItem> {
+    let val: serde_json::Value = serde_json::from_str(raw.json().get()).ok()?;
+    let event_id = val.get("event_id").and_then(|v| v.as_str())?.to_owned();
+    let sender = val
+        .get("sender")
+        .and_then(|v| v.as_str())
+        .unwrap_or("@unknown")
+        .to_owned();
+    let timestamp_ms = val
+        .get("origin_server_ts")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let session_id = val
+        .get("content")
+        .and_then(|c| c.get("session_id"))
+        .and_then(|s| s.as_str())
+        .map(str::to_owned);
+
+    let resolved_name = select_resolved_display_name(
+        sender_display_name.as_deref(),
+        None,
+        lock_maps(maps)
+            .display_name_cache
+            .get(&sender)
+            .map(String::as_str),
+    );
+
+    lock_maps(maps).record_utd(CachedUtdEvent {
+        room_id: room_id.to_owned(),
+        event_id: event_id.clone(),
+        session_id: session_id.clone(),
+        raw,
+    });
+
+    Some(TimelineEventItem {
+        event_id,
+        room_id: room_id.to_owned(),
+        sender,
+        sender_display_name: resolved_name,
+        timestamp_ms,
+        formatted_time: format_utc_hms(timestamp_ms),
+        payload: TimelinePayload::UnableToDecrypt { session_id },
+        in_reply_to: None,
+        thread_root_id: None,
+        thread_summary: None,
+        reactions: Vec::new(),
+        is_encrypted: true,
+        delivery: DeliveryState::Sent,
+        is_edited: false,
+        latest_edit_ts_ms: None,
+    })
+}
+
+async fn dispatch_decrypted_timeline_event(
+    client: &Client,
+    room_id: &str,
+    tl_ev: &matrix_sdk::deserialized_responses::TimelineEvent,
+    is_encrypted: bool,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+    evt_tx: &flume::Sender<BackendEvent>,
+) -> bool {
+    match tl_ev.raw().deserialize() {
+        Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+            SyncRoomMessageEvent::Original(orig),
+        ))) => {
+            if let Some(Relation::Replacement(repl)) = &orig.content.relates_to {
+                if let Some((new_body, inline_emotes)) =
+                    extract_replacement_body(&repl.new_content.msgtype)
+                {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::MessageEdited {
+                            room_id: room_id.to_owned(),
+                            target_event_id: repl.event_id.to_string(),
+                            edit_event_id: orig.event_id.to_string(),
+                            sender: orig.sender.to_string(),
+                            new_body,
+                            inline_emotes,
+                            edited_ts_ms: u64::from(orig.origin_server_ts.0),
+                        })
+                        .await;
+                }
+            } else {
+                let room = RoomId::parse(room_id)
+                    .ok()
+                    .and_then(|rid| client.get_room(&rid));
+                let sender_display_name =
+                    resolve_member_display_name(room.as_ref(), &orig.sender, maps).await;
+                if let Some(item) = convert_timeline_message(
+                    room_id,
+                    orig.event_id.as_str(),
+                    orig.sender.as_str(),
+                    sender_display_name,
+                    u64::from(orig.origin_server_ts.0),
+                    &orig.content,
+                    is_encrypted,
+                    maps,
+                ) {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::TimelineDiff {
+                            room_id: room_id.to_owned(),
+                            items: vec![item],
+                            prepend_history: false,
+                            has_more_back: None,
+                        })
+                        .await;
+                }
+            }
+            true
+        }
+        Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::Sticker(
+            SyncStickerEvent::Original(orig),
+        ))) => {
+            let room = RoomId::parse(room_id)
+                .ok()
+                .and_then(|rid| client.get_room(&rid));
+            let sender_display_name =
+                resolve_member_display_name(room.as_ref(), &orig.sender, maps).await;
+            if let Some(item) = convert_sticker_message(
+                room_id,
+                orig.event_id.as_str(),
+                orig.sender.as_str(),
+                sender_display_name,
+                u64::from(orig.origin_server_ts.0),
+                &orig.content,
+                is_encrypted,
+            ) {
+                let _ = evt_tx
+                    .send_async(BackendEvent::TimelineDiff {
+                        room_id: room_id.to_owned(),
+                        items: vec![item],
+                        prepend_history: false,
+                        has_more_back: None,
+                    })
+                    .await;
+            }
+            true
+        }
+        Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::Reaction(
+            SyncReactionEvent::Original(orig),
+        ))) => {
+            let target_id = orig.content.relates_to.event_id.to_string();
+            let key = orig.content.relates_to.key.clone();
+            let sender = orig.sender.to_string();
+            {
+                let mut guard = lock_maps(maps);
+                guard.reaction_by_event_id.insert(
+                    (room_id.to_owned(), orig.event_id.to_string()),
+                    (target_id.clone(), sender.clone(), key.clone()),
+                );
+                if client.user_id().is_some_and(|me| me == orig.sender) {
+                    guard.own_reactions.insert(
+                        (room_id.to_owned(), target_id.clone(), key.clone()),
+                        orig.event_id.clone(),
+                    );
+                }
+            }
+            let _ = evt_tx
+                .send_async(BackendEvent::ReactionUpserted {
+                    room_id: room_id.to_owned(),
+                    target_event_id: target_id,
+                    sender,
+                    key,
+                })
+                .await;
+            true
+        }
+        Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomEncrypted(_))) => false,
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+/// Sniffs pixel `(width, height)` for PNG, GIF, JPEG, and WebP headers without external deps.
+fn sniff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature + IHDR chunk (length, "IHDR", width u32 BE, height u32 BE)
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // GIF87a / GIF89a
+    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // WebP (RIFF....WEBPVP8 / VP8L / VP8X)
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        if &bytes[12..16] == b"VP8X" {
+            let w = 1
+                + (u32::from(bytes[24])
+                    | (u32::from(bytes[25]) << 8)
+                    | (u32::from(bytes[26]) << 16));
+            let h = 1
+                + (u32::from(bytes[27])
+                    | (u32::from(bytes[28]) << 8)
+                    | (u32::from(bytes[29]) << 16));
+            return Some((w, h));
+        }
+        if &bytes[12..16] == b"VP8 " && bytes.len() >= 30 {
+            let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
+            let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        }
+    }
+    // JPEG SOFn marker scan
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut idx = 2usize;
+        while idx + 4 < bytes.len() {
+            if bytes[idx] != 0xFF {
+                idx += 1;
+                continue;
+            }
+            while idx < bytes.len() && bytes[idx] == 0xFF {
+                idx += 1;
+            }
+            if idx >= bytes.len() {
+                break;
+            }
+            let marker = bytes[idx];
+            idx += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+                continue;
+            }
+            if idx + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = usize::from(u16::from_be_bytes([bytes[idx], bytes[idx + 1]]));
+            if seg_len < 2 || idx + seg_len > bytes.len() {
+                break;
+            }
+            let is_sof = matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            );
+            if is_sof && seg_len >= 7 {
+                let h = u32::from(u16::from_be_bytes([bytes[idx + 3], bytes[idx + 4]]));
+                let w = u32::from(u16::from_be_bytes([bytes[idx + 5], bytes[idx + 6]]));
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            idx += seg_len;
+        }
+    }
+    None
+}
+
+fn select_resolved_display_name(
+    member_name: Option<&str>,
+    hero_name: Option<&str>,
+    cached_name: Option<&str>,
+) -> Option<String> {
+    [member_name, hero_name, cached_name]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+async fn resolve_member_display_name(
+    room: Option<&Room>,
+    sender: &UserId,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+) -> Option<String> {
+    let member_name = if let Some(room) = room {
+        room.get_member_no_sync(sender)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|member| {
+                member
+                    .display_name()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+    } else {
+        None
+    };
+
+    let hero_name = if member_name.is_none() {
+        room.and_then(|r| {
+            r.clone_info()
+                .heroes()
+                .iter()
+                .find(|h| h.user_id == sender)
+                .and_then(|h| {
+                    h.display_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+        })
+    } else {
+        None
+    };
+
+    let cached_name = if member_name.is_none() && hero_name.is_none() {
+        lock_maps(maps)
+            .display_name_cache
+            .get(sender.as_str())
+            .cloned()
+    } else {
+        None
+    };
+
+    let resolved = select_resolved_display_name(
+        member_name.as_deref(),
+        hero_name.as_deref(),
+        cached_name.as_deref(),
+    );
+
+    if let Some(ref name) = resolved {
+        lock_maps(maps)
+            .display_name_cache
+            .insert(sender.as_str().to_owned(), name.clone());
+    }
+
+    resolved
+}
+
+async fn resolve_member_display_name_cached(
+    room: Option<&Room>,
+    sender: &UserId,
+    cache: &mut HashMap<OwnedUserId, Option<String>>,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+) -> Option<String> {
+    if let Some(cached) = cache.get(sender) {
+        return cached.clone();
+    }
+    let resolved = resolve_member_display_name(room, sender, maps).await;
+    cache.insert(sender.to_owned(), resolved.clone());
+    resolved
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_timeline_message(
+    room_id: &str,
+    event_id: &str,
+    sender: &str,
+    sender_display_name: Option<String>,
+    timestamp_ms: u64,
+    content: &RoomMessageEventContent,
+    is_encrypted: bool,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+) -> Option<TimelineEventItem> {
+    let mut in_reply_to = None;
+    let mut thread_root_id = None;
+
+    match &content.relates_to {
+        Some(Relation::Reply(reply_rel)) => {
+            in_reply_to = Some(ReplyPreview {
+                target_event_id: reply_rel.in_reply_to.event_id.to_string(),
+                sender: None,
+                sender_display_name: None,
+                snippet: String::new(),
+            });
+        }
+        Some(Relation::Thread(thread)) => {
+            thread_root_id = Some(thread.event_id.to_string());
+            if !thread.is_falling_back {
+                if let Some(ref reply_rel) = thread.in_reply_to {
+                    in_reply_to = Some(ReplyPreview {
+                        target_event_id: reply_rel.event_id.to_string(),
+                        sender: None,
+                        sender_display_name: None,
+                        snippet: String::new(),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let payload = match &content.msgtype {
+        MessageType::Text(t) => {
+            let inline_emotes = t
+                .formatted
+                .as_ref()
+                .filter(|f| f.format == MessageFormat::Html)
+                .map(|f| extract_html_inline_emotes(&f.body))
+                .unwrap_or_default();
+            let clean_body = if in_reply_to.is_some() {
+                strip_matrix_reply_fallback(&t.body).to_owned()
+            } else {
+                t.body.clone()
+            };
+            TimelinePayload::Text {
+                body: clean_body,
+                inline_emotes,
+            }
+        }
+        MessageType::Notice(n) => {
+            let inline_emotes = n
+                .formatted
+                .as_ref()
+                .filter(|f| f.format == MessageFormat::Html)
+                .map(|f| extract_html_inline_emotes(&f.body))
+                .unwrap_or_default();
+            let clean_body = if in_reply_to.is_some() {
+                strip_matrix_reply_fallback(&n.body).to_owned()
+            } else {
+                n.body.clone()
+            };
+            TimelinePayload::Text {
+                body: clean_body,
+                inline_emotes,
+            }
+        }
+        MessageType::Emote(e) => {
+            let inline_emotes = e
+                .formatted
+                .as_ref()
+                .filter(|f| f.format == MessageFormat::Html)
+                .map(|f| extract_html_inline_emotes(&f.body))
+                .unwrap_or_default();
+            let clean = if in_reply_to.is_some() {
+                strip_matrix_reply_fallback(&e.body)
+            } else {
+                e.body.as_str()
+            };
+            TimelinePayload::Text {
+                body: format!("* {clean}"),
+                inline_emotes,
+            }
+        }
+        MessageType::File(f) => {
+            let mime_str = f
+                .info
+                .as_ref()
+                .and_then(|i| i.mimetype.clone())
+                .unwrap_or_else(|| "application/octet-stream".to_owned());
+            let size_bytes = f.info.as_ref().and_then(|i| i.size.map(u64::from));
+            cache_attachment_source(
+                maps,
+                room_id,
+                event_id,
+                f.filename().to_owned(),
+                mime_str,
+                size_bytes,
+                None,
+                None,
+                f.source(),
+            )
+        }
+        MessageType::Image(i) => {
+            let mime_str = i
+                .info
+                .as_ref()
+                .and_then(|inf| inf.mimetype.clone())
+                .unwrap_or_else(|| "image/png".to_owned());
+            let size_bytes = i.info.as_ref().and_then(|inf| inf.size.map(u64::from));
+            let width = i
+                .info
+                .as_ref()
+                .and_then(|inf| inf.width)
+                .and_then(|u| u32::try_from(u64::from(u)).ok());
+            let height = i
+                .info
+                .as_ref()
+                .and_then(|inf| inf.height)
+                .and_then(|u| u32::try_from(u64::from(u)).ok());
+            cache_attachment_source(
+                maps,
+                room_id,
+                event_id,
+                i.filename().to_owned(),
+                mime_str,
+                size_bytes,
+                width,
+                height,
+                i.source(),
+            )
+        }
+        MessageType::Audio(a) => {
+            let mime_str = a
+                .info
+                .as_ref()
+                .and_then(|inf| inf.mimetype.clone())
+                .unwrap_or_else(|| "audio/ogg".to_owned());
+            let size_bytes = a.info.as_ref().and_then(|inf| inf.size.map(u64::from));
+            cache_attachment_source(
+                maps,
+                room_id,
+                event_id,
+                a.filename().to_owned(),
+                mime_str,
+                size_bytes,
+                None,
+                None,
+                a.source(),
+            )
+        }
+        MessageType::Video(v) => {
+            let mime_str = v
+                .info
+                .as_ref()
+                .and_then(|inf| inf.mimetype.clone())
+                .unwrap_or_else(|| "video/mp4".to_owned());
+            let size_bytes = v.info.as_ref().and_then(|inf| inf.size.map(u64::from));
+            cache_attachment_source(
+                maps,
+                room_id,
+                event_id,
+                v.filename().to_owned(),
+                mime_str,
+                size_bytes,
+                None,
+                None,
+                v.source(),
+            )
+        }
+        _ => return None,
+    };
+
+    Some(TimelineEventItem {
+        event_id: event_id.to_owned(),
+        room_id: room_id.to_owned(),
+        sender: sender.to_owned(),
+        sender_display_name,
+        timestamp_ms,
+        formatted_time: format_utc_hms(timestamp_ms),
+        payload,
+        in_reply_to,
+        thread_root_id,
+        thread_summary: None,
+        reactions: Vec::new(),
+        is_encrypted,
+        delivery: DeliveryState::Sent,
+        is_edited: false,
+        latest_edit_ts_ms: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cache_attachment_source(
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+    room_id: &str,
+    event_id: &str,
+    filename: String,
+    mime_type: String,
+    size_bytes: Option<u64>,
+    width: Option<u32>,
+    height: Option<u32>,
+    source: Option<MediaSource>,
+) -> TimelinePayload {
+    let media_encrypted = matches!(&source, Some(MediaSource::Encrypted(_)));
+    if let Some(src) = source {
+        let mut guard = lock_maps(maps);
+        guard.media_sources.insert(
+            (room_id.to_owned(), event_id.to_owned()),
+            CachedMediaEntry {
+                filename: filename.clone(),
+                mime_type: mime_type.clone(),
+                source: src,
+            },
+        );
+    }
+
+    TimelinePayload::Attachment(AttachmentMeta {
+        filename,
+        mime_type,
+        size_bytes,
+        is_encrypted: media_encrypted,
+        width,
+        height,
+    })
+}
+
+fn format_utc_hms(timestamp_ms: u64) -> String {
+    let total_secs = timestamp_ms / 1000;
+    let hours = (total_secs / 3600) % 24;
+    let mins = (total_secs / 60) % 60;
+    let secs = total_secs % 60;
+    format!("{hours:02}:{mins:02}:{secs:02}")
+}
+
+fn convert_sticker_message(
+    room_id: &str,
+    event_id: &str,
+    sender: &str,
+    sender_display_name: Option<String>,
+    timestamp_ms: u64,
+    content: &StickerEventContent,
+    is_encrypted: bool,
+) -> Option<TimelineEventItem> {
+    let mxc_uri = match &content.source {
+        StickerMediaSource::Plain(uri) => uri.to_string(),
+        #[allow(unreachable_patterns)]
+        _ => return None,
+    };
+    if validate_mxc_uri(&mxc_uri).is_err() {
+        return None;
+    }
+
+    let mut thread_root_id = None;
+    let mut in_reply_to = None;
+    if let Some(relates) = &content.relates_to {
+        match relates {
+            Relation::Thread(thread) => {
+                thread_root_id = Some(thread.event_id.to_string());
+                if !thread.is_falling_back {
+                    if let Some(ref reply_rel) = thread.in_reply_to {
+                        in_reply_to = Some(ReplyPreview {
+                            target_event_id: reply_rel.event_id.to_string(),
+                            sender: None,
+                            sender_display_name: None,
+                            snippet: String::new(),
+                        });
+                    }
+                }
+            }
+            Relation::Reply(reply_rel) => {
+                in_reply_to = Some(ReplyPreview {
+                    target_event_id: reply_rel.in_reply_to.event_id.to_string(),
+                    sender: None,
+                    sender_display_name: None,
+                    snippet: String::new(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let mime_type = content
+        .info
+        .mimetype
+        .clone()
+        .unwrap_or_else(|| "image/png".to_owned());
+    let width = content
+        .info
+        .width
+        .and_then(|u| u32::try_from(u64::from(u)).ok());
+    let height = content
+        .info
+        .height
+        .and_then(|u| u32::try_from(u64::from(u)).ok());
+
+    Some(TimelineEventItem {
+        event_id: event_id.to_owned(),
+        room_id: room_id.to_owned(),
+        sender: sender.to_owned(),
+        sender_display_name,
+        timestamp_ms,
+        formatted_time: format_utc_hms(timestamp_ms),
+        payload: TimelinePayload::Sticker(StickerMeta {
+            body: content.body.clone(),
+            mxc_uri,
+            mime_type,
+            width,
+            height,
+        }),
+        in_reply_to,
+        thread_root_id,
+        thread_summary: None,
+        reactions: Vec::new(),
+        is_encrypted,
+        delivery: DeliveryState::Sent,
+        is_edited: false,
+        latest_edit_ts_ms: None,
+    })
+}
+
+async fn emit_initial_image_packs(
+    client: &Client,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+    evt_tx: &flume::Sender<BackendEvent>,
+) {
+    let rooms_to_scan: Vec<Room> = {
+        let mut guard = lock_maps(maps);
+        client
+            .rooms()
+            .into_iter()
+            .filter(|r| {
+                r.state() == RoomState::Joined
+                    && guard.synced_pack_rooms.insert(r.room_id().to_string())
+            })
+            .collect()
+    };
+
+    for room in rooms_to_scan {
+        let room_id = room.room_id().to_string();
+        for ev_type in [
+            StateEventType::from("m.room.image_pack"),
+            StateEventType::from("im.ponies.room_emotes"),
+        ] {
+            if let Ok(raw_events) = room.get_state_events(ev_type).await {
+                for raw in raw_events {
+                    let val_res = match &raw {
+                        RawAnySyncOrStrippedState::Sync(r) => {
+                            serde_json::from_str::<serde_json::Value>(r.json().get())
+                        }
+                        RawAnySyncOrStrippedState::Stripped(r) => {
+                            serde_json::from_str::<serde_json::Value>(r.json().get())
+                        }
+                    };
+                    if let Ok(val) = val_res {
+                        let state_key = val
+                            .get("state_key")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        let content = val
+                            .get("content")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        let pack = parse_image_pack_json(state_key.clone(), &content);
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomImagePackUpdated {
+                                room_id: room_id.clone(),
+                                state_key,
+                                pack,
+                            })
+                            .await;
+                    }
+                }
+            }
+        }
+
+        if let Ok(raw_events) = room
+            .get_state_events(StateEventType::from(ROOM_SOUNDBOARD_EVENT_TYPE))
+            .await
+        {
+            for raw in raw_events {
+                let val_res = match &raw {
+                    RawAnySyncOrStrippedState::Sync(r) => {
+                        serde_json::from_str::<serde_json::Value>(r.json().get())
+                    }
+                    RawAnySyncOrStrippedState::Stripped(r) => {
+                        serde_json::from_str::<serde_json::Value>(r.json().get())
+                    }
+                };
+                if let Ok(val) = val_res {
+                    let state_key = val
+                        .get("state_key")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let content = val
+                        .get("content")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    let pack = parse_soundboard_pack_json(state_key.clone(), &content);
+                    let _ = evt_tx
+                        .send_async(BackendEvent::RoomSoundboardUpdated {
+                            room_id: room_id.clone(),
+                            state_key,
+                            pack,
+                        })
+                        .await;
+                }
+            }
+        }
+    }
+
+    let should_scan_account = {
+        let mut guard = lock_maps(maps);
+        if guard.synced_account_packs {
+            false
+        } else {
+            guard.synced_account_packs = true;
+            true
+        }
+    };
+
+    if should_scan_account {
+        for raw_type in [
+            "m.image_pack",
+            "im.ponies.user_emotes",
+            "m.image_pack.rooms",
+            ACCOUNT_SOUNDBOARD_ROOMS_EVENT_TYPE,
+        ] {
+            let ev_type = GlobalAccountDataEventType::from(raw_type);
+            if let Ok(Some(raw_content)) = client.account().account_data_raw(ev_type).await {
+                if let Ok(content) =
+                    serde_json::from_str::<serde_json::Value>(raw_content.json().get())
+                {
+                    emit_account_pack_content(raw_type, &content, evt_tx).await;
+                }
+            }
+        }
+    }
+}
+
+async fn emit_account_pack_from_json(
+    ev_val: &serde_json::Value,
+    evt_tx: &flume::Sender<BackendEvent>,
+) {
+    let Some(ev_type) = ev_val.get("type").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let Some(content) = ev_val.get("content") else {
+        return;
+    };
+    emit_account_pack_content(ev_type, content, evt_tx).await;
+}
+
+async fn emit_account_pack_content(
+    ev_type: &str,
+    content: &serde_json::Value,
+    evt_tx: &flume::Sender<BackendEvent>,
+) {
+    match ev_type {
+        "m.image_pack" | "im.ponies.user_emotes" => {
+            let pack = parse_image_pack_json(ev_type.to_owned(), content);
+            let _ = evt_tx
+                .send_async(BackendEvent::AccountImagePackUpdated {
+                    state_key: ev_type.to_owned(),
+                    pack,
+                })
+                .await;
+        }
+        "m.image_pack.rooms" => {
+            let parsed = parse_account_pack_rooms_json(content);
+            let _ = evt_tx
+                .send_async(BackendEvent::AccountPackRoomsUpdated(parsed))
+                .await;
+        }
+        ACCOUNT_SOUNDBOARD_ROOMS_EVENT_TYPE => {
+            let parsed = parse_account_soundboard_rooms_json(content);
+            let _ = evt_tx
+                .send_async(BackendEvent::AccountSoundboardRoomsUpdated(parsed))
+                .await;
+        }
+        _ => {}
+    }
+}
+
+fn build_mxc_download_url(
+    homeserver: &Url,
+    mxc_uri: &MxcUri,
+    use_auth: bool,
+) -> Result<Url, BackendError> {
+    let (server_name, media_id) = mxc_uri
+        .parts()
+        .map_err(|e| BackendError::InvalidInput(format!("invalid mxc URI: {e}")))?;
+    let mut url = homeserver.clone();
+    url.set_query(None);
+    url.set_fragment(None);
+    {
+        let mut segs = url
+            .path_segments_mut()
+            .map_err(|_| BackendError::Protocol("homeserver URL cannot be a base".to_owned()))?;
+        segs.pop_if_empty();
+        if use_auth {
+            segs.extend([
+                "_matrix",
+                "client",
+                "v1",
+                "media",
+                "download",
+                server_name.as_str(),
+                media_id,
+            ]);
+        } else {
+            segs.extend([
+                "_matrix",
+                "media",
+                "v3",
+                "download",
+                server_name.as_str(),
+                media_id,
+            ]);
+        }
+    }
+    Ok(url)
+}
+
+async fn read_bounded_response_bytes(
+    mut resp: ReqwestResponse,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BackendError> {
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(BackendError::Protocol(format!(
+            "upstream media server returned HTTP {}",
+            status.as_u16()
+        )));
+    }
+    if let Some(declared_len) = resp.content_length() {
+        if declared_len > max_bytes as u64 {
+            return Err(BackendError::InvalidInput(format!(
+                "public media Content-Length ({declared_len} bytes) exceeds {max_bytes} byte cap"
+            )));
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0)
+        .min(max_bytes)
+        .min(64 * 1024);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| BackendError::Protocol(format!("media stream error: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BackendError::InvalidInput(format!(
+                "public media stream exceeds {max_bytes} byte cap"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn stream_bounded_mxc_download(
+    client: &Client,
+    mxc_uri: &MxcUri,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BackendError> {
+    let supported_versions = client
+        .supported_versions()
+        .await
+        .map_err(|e| BackendError::Protocol(e.to_string()))?;
+    let use_auth =
+        matrix_sdk::ruma::api::client::authenticated_media::get_content::v1::Request::PATH_BUILDER
+            .is_supported(&supported_versions);
+    let url = build_mxc_download_url(&client.homeserver(), mxc_uri, use_auth)?;
+    let mut req = client
+        .http_client()
+        .get(url)
+        .timeout(Duration::from_secs(PUBLIC_MEDIA_DOWNLOAD_TIMEOUT_SECS));
+    if use_auth {
+        let token = client
+            .access_token()
+            .ok_or(BackendError::NotAuthenticated)?;
+        req = req.bearer_auth(token);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| BackendError::Protocol(format!("public media request failed: {e}")))?;
+    read_bounded_response_bytes(resp, max_bytes).await
+}
+
+fn sniff_media_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if let Some(audio_mime) = sniff_audio_mime(bytes) {
+        audio_mime
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Builds a `power_level_content_override` granting PL 0 for MatrixRTC `call.member` state events
+/// while preserving all standard Matrix room governance event power levels.
+fn build_matrix_rtc_power_level_override(
+) -> Result<Raw<RoomPowerLevelsContentOverride>, BackendError> {
+    let val = serde_json::json!({
+        "events": {
+            "m.room.name": 50,
+            "m.room.power_levels": 100,
+            "m.room.history_visibility": 100,
+            "m.room.canonical_alias": 50,
+            "m.room.avatar": 50,
+            "m.room.tombstone": 100,
+            "m.room.server_acl": 100,
+            "m.room.encryption": 100,
+            "org.matrix.msc3401.call.member": 0,
+            "m.call.member": 0
+        }
+    });
+    let raw_str = serde_json::to_string(&val).map_err(|e| BackendError::Protocol(e.to_string()))?;
+    Raw::from_json_string(raw_str).map_err(|e| BackendError::Protocol(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use matrix_sdk::ruma::api::client::discovery::get_supported_versions;
+
+    use super::*;
+
+    #[test]
+    fn transport_mode_selects_native_sliding_sync_only_when_msc4186_advertised() {
+        let mut resp_native = get_supported_versions::Response::new(vec![]);
+        resp_native.unstable_features = [("org.matrix.simplified_msc3575".to_owned(), true)].into();
+        assert_eq!(
+            select_sync_transport_mode(&resp_native.as_supported_versions()),
+            SyncTransportMode::NativeSlidingSync
+        );
+
+        let mut resp_disabled = get_supported_versions::Response::new(vec![]);
+        resp_disabled.unstable_features =
+            [("org.matrix.simplified_msc3575".to_owned(), false)].into();
+        assert_eq!(
+            select_sync_transport_mode(&resp_disabled.as_supported_versions()),
+            SyncTransportMode::LegacySyncV2
+        );
+
+        let resp_absent = get_supported_versions::Response::new(vec![]);
+        assert_eq!(
+            select_sync_transport_mode(&resp_absent.as_supported_versions()),
+            SyncTransportMode::LegacySyncV2
+        );
+    }
+
+    #[test]
+    fn sliding_sync_error_classifier_routes_unknown_pos_to_expire_session() {
+        assert_eq!(
+            classify_sliding_sync_error_kind(Some(&ErrorKind::UnknownPos)),
+            SlidingSyncErrorAction::ExpireAndReconnect
+        );
+        assert_eq!(
+            classify_sliding_sync_error_kind(Some(&ErrorKind::InvalidParam)),
+            SlidingSyncErrorAction::BackoffAndReconnect
+        );
+        assert_eq!(
+            classify_sliding_sync_error_kind(None),
+            SlidingSyncErrorAction::BackoffAndReconnect
+        );
+    }
+
+    #[test]
+    fn native_sliding_sync_extensions_enable_e2ee_to_device_and_account_data() {
+        let (e2ee, to_device, account_data) = build_native_sliding_sync_extensions();
+        assert_eq!(e2ee.enabled, Some(true));
+        assert_eq!(to_device.enabled, Some(true));
+        assert!(
+            to_device.since.is_none(),
+            "to_device.since must be restored solely from MSC4186 crypto store state"
+        );
+        assert_eq!(account_data.enabled, Some(true));
+        assert!(account_data.lists.is_none());
+        assert!(account_data.rooms.is_none());
+    }
+
+    #[test]
+    fn logout_cleanup_removes_session_envelope_and_sqlite_files_only() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let p_enc = dir.path().join(SESSION_ENVELOPE_FILENAME);
+        let p_db = dir.path().join("matrix-sdk-state.sqlite3");
+        let p_wal = dir.path().join("matrix-sdk-state.sqlite3-wal");
+        let p_crypto = dir.path().join("matrix-sdk-crypto.sqlite3");
+        let p_keep = dir.path().join("unrelated.txt");
+
+        for p in [&p_enc, &p_db, &p_wal, &p_crypto, &p_keep] {
+            std::fs::write(p, b"test").expect("write");
+        }
+
+        clean_session_store_files(dir.path());
+
+        assert!(!p_enc.exists());
+        assert!(!p_db.exists());
+        assert!(!p_wal.exists());
+        assert!(!p_crypto.exists());
+        assert!(p_keep.exists());
+    }
+
+    #[test]
+    fn matrix_rtc_power_level_override_allows_call_member_at_pl_zero() {
+        let raw = build_matrix_rtc_power_level_override().expect("power levels override");
+        let val: serde_json::Value = serde_json::from_str(raw.json().get()).expect("valid json");
+        assert_eq!(val["events"]["org.matrix.msc3401.call.member"], 0);
+        assert_eq!(val["events"]["m.call.member"], 0);
+        assert_eq!(val["events"]["m.room.power_levels"], 100);
+        assert_eq!(val["events"]["m.room.encryption"], 100);
+    }
+
+    #[test]
+    fn unknown_pos_and_transient_backoffs_grow_exponentially_with_cap() {
+        assert_eq!(compute_unknown_pos_backoff(1), Duration::from_millis(500));
+        assert_eq!(compute_unknown_pos_backoff(2), Duration::from_secs(1));
+        assert_eq!(compute_unknown_pos_backoff(3), Duration::from_secs(2));
+        assert_eq!(compute_unknown_pos_backoff(4), Duration::from_secs(4));
+        assert_eq!(compute_unknown_pos_backoff(5), Duration::from_secs(8));
+        assert_eq!(compute_unknown_pos_backoff(6), Duration::from_secs(16));
+        assert_eq!(compute_unknown_pos_backoff(7), Duration::from_secs(30));
+        assert_eq!(compute_unknown_pos_backoff(50), Duration::from_secs(30));
+
+        assert_eq!(compute_transient_sync_backoff(1), Duration::from_secs(2));
+        assert_eq!(compute_transient_sync_backoff(2), Duration::from_secs(4));
+        assert_eq!(compute_transient_sync_backoff(3), Duration::from_secs(8));
+        assert_eq!(compute_transient_sync_backoff(4), Duration::from_secs(16));
+        assert_eq!(compute_transient_sync_backoff(5), Duration::from_secs(30));
+        assert_eq!(compute_transient_sync_backoff(99), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn utd_cache_evicts_oldest_entries_at_512_cap() {
+        let mut maps = SdkRuntimeMaps::default();
+        let dummy_raw: Raw<OriginalSyncRoomEncryptedEvent> =
+            serde_json::from_str(r#"{"event_id":"$e","type":"m.room.encrypted"}"#)
+                .expect("dummy raw");
+        for i in 0..(MAX_CACHED_UTD_EVENTS + 10) {
+            maps.record_utd(CachedUtdEvent {
+                room_id: "!r:hs".to_owned(),
+                event_id: format!("$ev_{i}"),
+                session_id: Some(format!("sess_{}", i % 4)),
+                raw: dummy_raw.clone(),
+            });
+        }
+        assert_eq!(maps.utd_events.len(), MAX_CACHED_UTD_EVENTS);
+        assert!(!maps
+            .utd_events
+            .contains_key(&("!r:hs".to_owned(), "$ev_0".to_owned())));
+        assert!(!maps
+            .utd_events
+            .contains_key(&("!r:hs".to_owned(), "$ev_9".to_owned())));
+        assert!(maps
+            .utd_events
+            .contains_key(&("!r:hs".to_owned(), "$ev_10".to_owned())));
+    }
+
+    #[test]
+    fn sniffs_png_and_gif_dimensions_cleanly() {
+        let mut png = Vec::from(*b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR");
+        png.extend_from_slice(&320u32.to_be_bytes());
+        png.extend_from_slice(&240u32.to_be_bytes());
+        assert_eq!(sniff_image_dimensions(&png), Some((320, 240)));
+
+        let gif = b"GIF89a\x40\x01\xc8\x00";
+        assert_eq!(sniff_image_dimensions(gif), Some((320, 200)));
+        assert_eq!(sniff_image_dimensions(b"not-an-image"), None);
+    }
+
+    #[test]
+    fn encryption_settings_disable_background_auto_cross_signing() {
+        let settings = ratrix_encryption_settings();
+        assert!(!settings.auto_enable_cross_signing);
+    }
+
+    #[test]
+    fn utd_events_resolve_consistent_sender_display_names_from_member_hero_or_cache() {
+        // Priority order: cached room member -> room hero -> fallback cross-room cache.
+        assert_eq!(
+            select_resolved_display_name(Some("  Sam  "), Some("hero"), Some("cached")),
+            Some("Sam".to_owned())
+        );
+        assert_eq!(
+            select_resolved_display_name(Some("   "), Some("Sam"), Some("cached")),
+            Some("Sam".to_owned())
+        );
+        assert_eq!(
+            select_resolved_display_name(None, None, Some("Alice")),
+            Some("Alice".to_owned())
+        );
+        assert_eq!(select_resolved_display_name(None, Some(""), None), None);
+
+        let maps = Arc::new(StdMutex::new(SdkRuntimeMaps::default()));
+        let raw_peer: Raw<OriginalSyncRoomEncryptedEvent> = serde_json::from_str(
+            r#"{
+                "event_id": "$utd_peer",
+                "sender": "@sam_demo:example.org",
+                "origin_server_ts": 1733130000000,
+                "type": "m.room.encrypted",
+                "content": {"session_id": "sess_1"}
+            }"#,
+        )
+        .expect("raw utd peer");
+        assert_eq!(
+            extract_raw_encrypted_sender(&raw_peer).as_deref(),
+            Some("@sam_demo:example.org")
+        );
+
+        let peer_item = utd_from_raw("!dm:matrix.org", raw_peer, Some("Sam".to_owned()), &maps)
+            .expect("utd item");
+        assert_eq!(peer_item.sender_display_name.as_deref(), Some("Sam"));
+        assert_eq!(peer_item.display_sender(), "Sam");
+
+        // When room member lookup is absent, cached own display name prevents fallback to raw localpart.
+        lock_maps(&maps)
+            .display_name_cache
+            .insert("@alice_demo:example.org".to_owned(), "Alice".to_owned());
+        let raw_self: Raw<OriginalSyncRoomEncryptedEvent> = serde_json::from_str(
+            r#"{
+                "event_id": "$utd_self",
+                "sender": "@alice_demo:example.org",
+                "origin_server_ts": 1733130005000,
+                "type": "m.room.encrypted",
+                "content": {"session_id": "sess_2"}
+            }"#,
+        )
+        .expect("raw utd self");
+        let self_item = utd_from_raw("!dm:matrix.org", raw_self, None, &maps).expect("utd self");
+        assert_eq!(self_item.sender_display_name.as_deref(), Some("Alice"));
+        assert_eq!(self_item.display_sender(), "Alice");
+    }
+
+    #[tokio::test]
+    async fn e2ee_init_gate_unblocks_when_ready() {
+        let (init_tx, mut init_rx) = watch::channel(false);
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let gate_task = tokio::spawn(async move {
+            wait_for_e2ee_init_or_shutdown(&mut init_rx, &mut shutdown_rx).await
+        });
+
+        tokio::task::yield_now().await;
+        assert!(!gate_task.is_finished());
+
+        init_tx.send(true).expect("signal init ready");
+        assert!(gate_task.await.expect("gate task finishes"));
+    }
+
+    #[tokio::test]
+    async fn e2ee_init_gate_exits_cleanly_on_shutdown_or_closed_sender() {
+        let (_init_tx, mut init_rx) = watch::channel(false);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let gate_task = tokio::spawn(async move {
+            wait_for_e2ee_init_or_shutdown(&mut init_rx, &mut shutdown_rx).await
+        });
+        shutdown_tx.send(true).expect("signal shutdown");
+        assert!(!gate_task.await.expect("shutdown gate returns false"));
+
+        let (closed_tx, mut closed_rx) = watch::channel(false);
+        let (_shutdown2_tx, mut shutdown2_rx) = watch::channel(false);
+        let gate_closed_task = tokio::spawn(async move {
+            wait_for_e2ee_init_or_shutdown(&mut closed_rx, &mut shutdown2_rx).await
+        });
+        drop(closed_tx);
+        assert!(!gate_closed_task
+            .await
+            .expect("closed unfinished gate returns false"));
+
+        let (ready_then_closed_tx, mut ready_then_closed_rx) = watch::channel(false);
+        ready_then_closed_tx.send(true).expect("mark ready");
+        drop(ready_then_closed_tx);
+        let (_shutdown3_tx, mut shutdown3_rx) = watch::channel(false);
+        assert!(wait_for_e2ee_init_or_shutdown(&mut ready_then_closed_rx, &mut shutdown3_rx).await);
+    }
+
+    #[test]
+    fn build_mxc_download_url_builds_auth_and_legacy_endpoints_safely() {
+        let hs = Url::parse("https://matrix.example.org/").expect("valid hs");
+        let mxc = <&MxcUri>::from("mxc://remote.example/clip_123");
+        let auth_url = build_mxc_download_url(&hs, mxc, true).expect("auth url");
+        assert_eq!(
+            auth_url.as_str(),
+            "https://matrix.example.org/_matrix/client/v1/media/download/remote.example/clip_123"
+        );
+        let legacy_url = build_mxc_download_url(&hs, mxc, false).expect("legacy url");
+        assert_eq!(
+            legacy_url.as_str(),
+            "https://matrix.example.org/_matrix/media/v3/download/remote.example/clip_123"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_oauth_callback_rejects_mismatched_state_before_closing_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let srv = tokio::spawn(async move {
+            wait_for_oauth_callback(listener, "expected_csrf_state", cancel_rx).await
+        });
+
+        // 1. Send wrong-state callback -> must get 400 and keep listener alive!
+        let mut bad_client = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect bad");
+        bad_client
+            .write_all(b"GET /oauth/callback?code=evil&state=wrong_state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .expect("write bad");
+        let mut bad_resp = String::new();
+        bad_client
+            .read_to_string(&mut bad_resp)
+            .await
+            .expect("read bad");
+        assert!(bad_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+        assert!(!bad_resp.contains("[AUTH: COMPLETE]"));
+
+        // 2. Send matching-state callback -> must succeed with 200 and security headers.
+        let mut ok_client = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect ok");
+        ok_client
+            .write_all(b"GET /oauth/callback?code=good_code&state=expected_csrf_state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .expect("write ok");
+        let mut ok_resp = String::new();
+        ok_client
+            .read_to_string(&mut ok_resp)
+            .await
+            .expect("read ok");
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(ok_resp.contains("Content-Security-Policy:"));
+        assert!(ok_resp.contains("[AUTH: COMPLETE]"));
+
+        let (raw_query, outcome) = srv.await.expect("join").expect("callback ok");
+        assert_eq!(
+            raw_query.expose(),
+            "code=good_code&state=expected_csrf_state"
+        );
+        assert!(matches!(
+            outcome,
+            CallbackOutcome::Code { ref code, ref state }
+                if code.expose() == "good_code" && state.expose() == "expected_csrf_state"
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_bounded_response_bytes_enforces_2mib_cap_before_buffering() {
+        use crate::soundboard_pack::MAX_SOUNDBOARD_UPLOAD_BYTES;
+
+        async fn serve_once(response: Vec<u8>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf).await;
+                    let _ = stream.write_all(&response).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+            format!("http://127.0.0.1:{}/media", addr.port())
+        }
+
+        let http = matrix_sdk::reqwest::Client::new();
+
+        // 1. Declared Content-Length > 2 MiB is rejected immediately.
+        let oversized_len = MAX_SOUNDBOARD_UPLOAD_BYTES + 1;
+        let hdr_only = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+        );
+        let url1 = serve_once(hdr_only.into_bytes()).await;
+        let resp1 = http.get(&url1).send().await.expect("send 1");
+        let err1 = read_bounded_response_bytes(resp1, MAX_SOUNDBOARD_UPLOAD_BYTES)
+            .await
+            .expect_err("oversized Content-Length must reject");
+        assert!(matches!(err1, BackendError::InvalidInput(_)));
+
+        // 2. Chunked stream without Content-Length exceeding 2 MiB aborts mid-stream.
+        let mut chunked_resp =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        let big_chunk = vec![b'A'; MAX_SOUNDBOARD_UPLOAD_BYTES + 64];
+        chunked_resp.extend_from_slice(format!("{:X}\r\n", big_chunk.len()).as_bytes());
+        chunked_resp.extend_from_slice(&big_chunk);
+        chunked_resp.extend_from_slice(b"\r\n0\r\n\r\n");
+        let url2 = serve_once(chunked_resp).await;
+        let resp2 = http.get(&url2).send().await.expect("send 2");
+        let err2 = read_bounded_response_bytes(resp2, MAX_SOUNDBOARD_UPLOAD_BYTES)
+            .await
+            .expect_err("oversized chunked stream must abort");
+        assert!(matches!(err2, BackendError::InvalidInput(_)));
+
+        // 3. Valid <= 2 MiB payload succeeds intact.
+        let payload = b"OggS\x00\x02valid-soundboard-clip";
+        let mut ok_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        ok_resp.extend_from_slice(payload);
+        let url3 = serve_once(ok_resp).await;
+        let resp3 = http.get(&url3).send().await.expect("send 3");
+        let bytes = read_bounded_response_bytes(resp3, MAX_SOUNDBOARD_UPLOAD_BYTES)
+            .await
+            .expect("valid payload succeeds");
+        assert_eq!(bytes, payload);
+    }
+}

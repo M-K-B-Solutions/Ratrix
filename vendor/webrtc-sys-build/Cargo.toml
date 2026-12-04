@@ -1,0 +1,20 @@
+[package]
+name = "webrtc-sys-build"
+version = "0.3.21"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Patched webrtc-sys-build that isolates libwebrtc.a Linux PipeWire stubs from system libpipewire-0.3"
+
+[lib]
+name = "webrtc_sys_build"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1.0"
+fs2 = "0.4"
+regex = "1.0"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "blocking"] }
+scratch = "1.0"
+semver = "1.0"
+zip = { version = "9.0.4", default-features = false, features = ["deflate-flate2-zlib-rs"] }

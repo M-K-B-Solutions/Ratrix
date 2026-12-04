@@ -1,0 +1,14 @@
+[package]
+name = "xattr"
+version = "0.2.3"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Safe rustix-backed compatibility shim for legacy xattr 0.2.3 (pulled by zed-async-tar in gpui 0.2.2) on modern libc >= 0.2.191"
+
+[features]
+default = ["unsupported"]
+unsupported = []
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }

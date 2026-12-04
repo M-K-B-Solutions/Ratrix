@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Advisory)
+    url: https://github.com/M-K-B-Solutions/Ratrix/security/advisories/new
+    about: Please report security issues privately via GitHub Private Vulnerability Reporting rather than public issues.
+  - name: Security Policy
+    url: https://github.com/M-K-B-Solutions/Ratrix/blob/main/SECURITY.md
+    about: Read Ratrix's security architecture, beta disclaimer, and disclosure process.
+  - name: Discussions & Questions
+    url: https://github.com/M-K-B-Solutions/Ratrix/discussions
+    about: Ask usage, build, or self-hosting questions in GitHub Discussions.

@@ -1,0 +1,2113 @@
+//! Settings Modal (`SPEC.md` §4.3, §4.4, §4.7 & §5.4).
+//!
+//! Fixed-geometry `780px × 560px` two-column layout:
+//! `180px` left navigation rail (`General`, `Graphics & Encoding`, `Audio`, `Privacy & Cache`,
+//! `Account`) + `flex_1` independently scrollable right content pane.
+
+use gpui::{
+    div, prelude::*, px, AnyElement, App, ClipboardItem, Context, FontWeight, MouseButton,
+    SharedString, Window,
+};
+use ratrix_core::{
+    CacheSettings, CoreCommand, LayoutMode, PrivateCacheMode, RecoveryState, SystemSettings,
+    PUBLIC_CACHE_PRESETS_MB,
+};
+use ratrix_theme::{palette, spacing, typography};
+
+use crate::{
+    components::mono_slider::{render_mono_slider_bar, MonoSliderConfig},
+    rtc_bridge::{
+        dbfs_to_meter_fraction, format_ui_gpu_display_name, RtcViewCommand, UiAudioDeviceInfo,
+        UiEncoderBackend, UiVoiceInputMode, UiVoiceProfile,
+    },
+    shell::RatrixShell,
+    style::{
+        modal_scrim_bg, mono_cta_button, mono_ghost_button, mono_hairline_h, mono_modal_header,
+        mono_rgb, mono_section_overline, mono_toggle_button,
+    },
+    timeline_state::format_byte_size,
+};
+
+const SETTINGS_MODAL_WIDTH: f32 = 780.0;
+const SETTINGS_MODAL_HEIGHT: f32 = 560.0;
+const SETTINGS_NAV_RAIL_WIDTH: f32 = 180.0;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    GraphicsEncoding,
+    Audio,
+    PrivacyCache,
+    Account,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 5] = [
+        Self::General,
+        Self::GraphicsEncoding,
+        Self::Audio,
+        Self::PrivacyCache,
+        Self::Account,
+    ];
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::GraphicsEncoding => "Graphics & Encoding",
+            Self::Audio => "Audio",
+            Self::PrivacyCache => "Privacy & Cache",
+            Self::Account => "Account",
+        }
+    }
+}
+
+pub fn render_settings_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyElement {
+    let state = shell.state();
+    let active_tab = shell.settings_tab;
+    let is_logged_in = state.auth.session().is_some();
+
+    let tab_buttons: Vec<AnyElement> = SettingsTab::ALL
+        .into_iter()
+        .filter(|tab| *tab != SettingsTab::Account || is_logged_in)
+        .map(|tab| {
+            let active = tab == active_tab;
+            render_settings_tab_item(
+                SharedString::from(format!("settings-tab-{:?}", tab)),
+                tab.label(),
+                active,
+                cx.listener(move |this, _, window, cx| {
+                    if this.settings_tab == SettingsTab::Audio
+                        && tab != SettingsTab::Audio
+                        && this.mic_meter().testing_idle_mic
+                    {
+                        this.dispatch_rtc(RtcViewCommand::SetIdleMicTest(false));
+                    }
+                    if this.settings_tab == SettingsTab::Account && tab != SettingsTab::Account {
+                        this.pending_backup_reset_confirm = false;
+                    }
+                    this.settings_tab = tab;
+                    if tab == SettingsTab::Audio
+                        && matches!(
+                            this.rtc_state().voice_input_mode,
+                            UiVoiceInputMode::PushToTalk { .. }
+                        )
+                    {
+                        this.ptt_shortcut_input.read(cx).focus(window);
+                    }
+                    cx.notify();
+                }),
+            )
+        })
+        .collect();
+
+    let tab_body = match active_tab {
+        SettingsTab::General => render_general_tab(shell, cx),
+        SettingsTab::GraphicsEncoding => render_graphics_encoding_tab(shell, cx),
+        SettingsTab::Audio => render_audio_tab(shell, cx),
+        SettingsTab::PrivacyCache => {
+            render_privacy_cache_section(state.cache, state.cache_stats, cx)
+        }
+        SettingsTab::Account => render_account_tab(shell, cx),
+    };
+
+    div()
+        .id("settings-modal-backdrop")
+        .occlude()
+        .absolute()
+        .inset_0()
+        .bg(modal_scrim_bg())
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(spacing::SPACE_6))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.close_modal(window, cx);
+            }),
+        )
+        .child(
+            div()
+                .id("settings-modal-panel")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .w(px(SETTINGS_MODAL_WIDTH))
+                .h(px(SETTINGS_MODAL_HEIGHT))
+                .max_w_full()
+                .max_h_full()
+                .overflow_hidden()
+                .bg(mono_rgb(palette::BG_ELEVATED))
+                .border_1()
+                .border_color(mono_rgb(palette::BORDER_STRONG))
+                .flex()
+                .flex_col()
+                // Fixed Modal Header
+                .child(div().flex_shrink_0().child(mono_modal_header(
+                    "Settings",
+                    "settings-close-btn",
+                    cx.listener(|this, _, window, cx| {
+                        this.close_modal(window, cx);
+                    }),
+                )))
+                // Fixed Two-Column Body: 180px Left Navigation Rail + Scrollable Content Pane
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(
+                            div()
+                                .id("settings-nav-rail")
+                                .w(px(SETTINGS_NAV_RAIL_WIDTH))
+                                .flex_shrink_0()
+                                .h_full()
+                                .bg(mono_rgb(palette::BG_BASE))
+                                .border_r_1()
+                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                .py(px(spacing::SPACE_2))
+                                .flex()
+                                .flex_col()
+                                .gap(px(spacing::SPACE_MICRO))
+                                .children(tab_buttons),
+                        )
+                        .child(
+                            div()
+                                .id("settings-content-scroll")
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .h_full()
+                                .overflow_y_scroll()
+                                .p(px(spacing::SPACE_4))
+                                .flex()
+                                .flex_col()
+                                .gap(px(spacing::SPACE_4))
+                                .child(tab_body),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_settings_tab_item(
+    id: SharedString,
+    label: &'static str,
+    active: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .w_full()
+        .py(px(spacing::SPACE_2))
+        .pr(px(spacing::SPACE_3))
+        .pl(px(if active {
+            spacing::SPACE_3 - 2.0
+        } else {
+            spacing::SPACE_3
+        }))
+        .bg(mono_rgb(if active {
+            palette::BG_HOVER
+        } else {
+            palette::BG_BASE
+        }))
+        .when(active, |el| {
+            el.border_l_2()
+                .border_color(mono_rgb(palette::BORDER_BRIGHT))
+        })
+        .when(!active, |el| {
+            el.hover(|s| {
+                s.bg(mono_rgb(palette::BG_HOVER))
+                    .text_color(mono_rgb(palette::PURE_WHITE))
+            })
+        })
+        .text_color(mono_rgb(if active {
+            palette::PURE_WHITE
+        } else {
+            palette::TEXT_SECONDARY
+        }))
+        .on_click(on_click)
+        .child(
+            div()
+                .font_family(typography::FONT_TABULAR_MONO)
+                .text_size(px(typography::TEXT_XS))
+                .font_weight(if active {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .child(label),
+        )
+        .into_any_element()
+}
+
+fn render_general_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyElement {
+    let state = shell.state();
+    let current_layout = state.layout;
+    let tray_enabled = state.system.minimize_to_tray_on_close;
+    let notifications_enabled = state.system.desktop_notifications;
+    let tray_available = shell.tray_available();
+
+    let layout_cards: Vec<AnyElement> = LayoutMode::ALL
+        .into_iter()
+        .map(|mode| {
+            let is_selected = mode == current_layout;
+            let status_badge = if is_selected {
+                format!("Active · {}", mode.code())
+            } else {
+                format!("Layout {}", mode.code())
+            };
+
+            div()
+                .id(SharedString::from(format!(
+                    "settings-layout-{}",
+                    mode.code()
+                )))
+                .cursor_pointer()
+                .py(px(spacing::SPACE_2))
+                .pr(px(spacing::SPACE_3))
+                .pl(px(if is_selected {
+                    spacing::SPACE_3 - 2.0
+                } else {
+                    spacing::SPACE_3
+                }))
+                .bg(mono_rgb(if is_selected {
+                    palette::BG_HOVER
+                } else {
+                    palette::BG_ELEVATED
+                }))
+                .border_b_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .when(is_selected, |el| {
+                    el.border_l_2()
+                        .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                })
+                .when(!is_selected, |el| {
+                    el.hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+                })
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_MICRO))
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.dispatch(CoreCommand::SetLayout(mode));
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_SM))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::PURE_WHITE))
+                                .child(mode.title()),
+                        )
+                        .child(
+                            div()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_MICRO))
+                                .bg(mono_rgb(if is_selected {
+                                    palette::PURE_WHITE
+                                } else {
+                                    palette::BG_BASE
+                                }))
+                                .text_color(mono_rgb(if is_selected {
+                                    palette::INVERT_FG
+                                } else {
+                                    palette::TEXT_SECONDARY
+                                }))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .child(SharedString::from(status_badge)),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(typography::FONT_UI_SANS)
+                        .text_size(px(typography::TEXT_SM))
+                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                        .child(mode.description()),
+                )
+                .into_any_element()
+        })
+        .collect();
+
+    let tray_toggle_row = render_system_toggle_card(
+        "settings-toggle-tray",
+        "Minimize to System Tray on Close",
+        tray_enabled,
+        SystemSettings::TRAY_ON_DESCRIPTION,
+        SystemSettings::TRAY_OFF_DESCRIPTION,
+        CoreCommand::SetMinimizeToTray(!tray_enabled),
+        cx,
+    );
+
+    let notifications_toggle_row = render_system_toggle_card(
+        "settings-toggle-notifications",
+        "Desktop Notifications",
+        notifications_enabled,
+        SystemSettings::NOTIFICATIONS_ON_DESCRIPTION,
+        SystemSettings::NOTIFICATIONS_OFF_DESCRIPTION,
+        CoreCommand::SetDesktopNotifications(!notifications_enabled),
+        cx,
+    );
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_4))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .pb(px(spacing::SPACE_2))
+                        .child(mono_section_overline("Window Layout (A / B / C)")),
+                )
+                .children(layout_cards),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .pb(px(spacing::SPACE_2))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(mono_section_overline("System Behavior"))
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(if tray_available {
+                                    palette::TEXT_SECONDARY
+                                } else {
+                                    palette::TEXT_MUTED
+                                }))
+                                .child(if tray_available {
+                                    "Tray Host Ready"
+                                } else {
+                                    "Tray Host Unavailable"
+                                }),
+                        ),
+                )
+                .child(tray_toggle_row)
+                .child(notifications_toggle_row),
+        )
+        .into_any_element()
+}
+
+fn render_graphics_encoding_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyElement {
+    let rtc = shell.rtc_state();
+    let prefs = &rtc.graphics_prefs;
+    let available_encoders = rtc.hardware.available_encoders();
+    let restart_needed = prefs.restart_required();
+
+    let auto_gpu_selected = prefs.selected_ui_gpu_id.is_none();
+    let default_enc = prefs.default_encoder_backend;
+    let prompt_done = prefs.gpu_prompt_completed;
+
+    let mut gpu_cards: Vec<AnyElement> = vec![render_gpu_choice_card(
+        "settings-gpu-auto".to_owned(),
+        "Auto · OS Default Adapter".to_owned(),
+        "Uses your OS / Vulkan / DXGI default graphics adapter without forcing a device override."
+            .to_owned(),
+        None,
+        auto_gpu_selected,
+        prefs.active_startup_ui_gpu_id.is_none(),
+        None,
+        None,
+        default_enc,
+        prompt_done,
+        cx,
+    )];
+
+    for gpu in &rtc.hardware.gpus {
+        let is_selected = prefs.selected_ui_gpu_id.as_deref() == Some(gpu.id.as_str());
+        let is_active_now = prefs.active_startup_ui_gpu_id.as_deref() == Some(gpu.id.as_str());
+        let vram = gpu
+            .dedicated_vram_mb
+            .map(|mb| format!(" · {mb} MB VRAM"))
+            .unwrap_or_default();
+        let drv = gpu
+            .driver_name
+            .as_deref()
+            .map(|d| format!(" · Driver: {d}"))
+            .unwrap_or_default();
+        let meta = Some(format!(
+            "PCI {:04x}:{:04x}{vram}{drv}",
+            gpu.vendor_id, gpu.device_id
+        ));
+
+        gpu_cards.push(render_gpu_choice_card(
+            format!("settings-gpu-{}", gpu.id),
+            format!(
+                "{} · {}",
+                gpu.class.tag(),
+                format_ui_gpu_display_name(gpu.vendor, &gpu.name)
+            ),
+            gpu.tradeoff_description.clone(),
+            meta,
+            is_selected,
+            is_active_now,
+            Some(gpu.id.clone()),
+            Some(gpu.device_id),
+            default_enc,
+            prompt_done,
+            cx,
+        ));
+    }
+
+    let sel_gpu_id = prefs.selected_ui_gpu_id.clone();
+    let sel_gpu_dev = prefs.selected_ui_gpu_device_id;
+    let auto_enc_selected = prefs.default_encoder_backend.is_none();
+    let auto_codec_list = rtc
+        .hardware
+        .selectable_codecs()
+        .into_iter()
+        .map(|c| c.label())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let auto_codec_summary = if auto_codec_list.is_empty() {
+        "H.264 / VP8 / VP9".to_owned()
+    } else {
+        auto_codec_list
+    };
+
+    let mut encoder_cards: Vec<AnyElement> = vec![render_default_encoder_card(
+        "settings-enc-auto".to_owned(),
+        "Auto · Best Available Hardware".to_owned(),
+        auto_codec_summary,
+        "Automatically selects the highest-priority local hardware encoder compatible with each screenshare codec.".to_owned(),
+        auto_enc_selected,
+        sel_gpu_id.clone(),
+        sel_gpu_dev,
+        None,
+        prompt_done,
+        cx,
+    )];
+
+    for enc in available_encoders {
+        let codecs = enc
+            .supported_codecs
+            .iter()
+            .map(|c| c.label())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        let tag = if enc.is_hardware { "HW" } else { "SW" };
+        encoder_cards.push(render_default_encoder_card(
+            format!("settings-enc-{:?}", enc.backend),
+            format!("{tag} · {}", enc.display_name),
+            codecs,
+            enc.vram_fps_tradeoff.clone(),
+            prefs.default_encoder_backend == Some(enc.backend),
+            sel_gpu_id.clone(),
+            sel_gpu_dev,
+            Some(enc.backend),
+            prompt_done,
+            cx,
+        ));
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_4))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(div().pb(px(spacing::SPACE_2)).child(mono_section_overline(
+                    "UI Renderer GPU (Applied on Startup)",
+                )))
+                .when(restart_needed, |col| {
+                    col.child(
+                        div()
+                            .mb(px(spacing::SPACE_2))
+                            .p(px(spacing::SPACE_2))
+                            .bg(mono_rgb(palette::PURE_WHITE))
+                            .text_color(mono_rgb(palette::INVERT_FG))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Restart Ratrix to apply the selected UI renderer GPU"),
+                    )
+                })
+                .children(gpu_cards),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(div().pb(px(spacing::SPACE_2)).child(mono_section_overline(
+                    "Default Screenshare Encoder (Host Probed)",
+                )))
+                .children(encoder_cards),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_gpu_choice_card(
+    id: String,
+    title: String,
+    description: String,
+    meta: Option<String>,
+    is_selected: bool,
+    is_active_now: bool,
+    gpu_id: Option<String>,
+    gpu_device_id: Option<u32>,
+    default_encoder: Option<UiEncoderBackend>,
+    prompt_done: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(id))
+        .cursor_pointer()
+        .py(px(spacing::SPACE_2))
+        .pr(px(spacing::SPACE_3))
+        .pl(px(if is_selected {
+            spacing::SPACE_3 - 2.0
+        } else {
+            spacing::SPACE_3
+        }))
+        .bg(mono_rgb(if is_selected {
+            palette::BG_HOVER
+        } else {
+            palette::BG_ELEVATED
+        }))
+        .border_b_1()
+        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+        .when(is_selected, |el| {
+            el.border_l_2()
+                .border_color(mono_rgb(palette::BORDER_BRIGHT))
+        })
+        .when(!is_selected, |el| {
+            el.hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+        })
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_MICRO))
+        .on_click(cx.listener(move |this, _, _, _| {
+            this.dispatch_rtc(RtcViewCommand::SaveGraphicsPreferences {
+                ui_gpu_id: gpu_id.clone(),
+                ui_gpu_device_id: gpu_device_id,
+                default_encoder,
+                mark_prompt_completed: prompt_done,
+            });
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_SM))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(mono_rgb(palette::PURE_WHITE))
+                        .child(SharedString::from(title)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(spacing::SPACE_1))
+                        .when(is_active_now, |row| {
+                            row.child(
+                                div()
+                                    .px(px(spacing::SPACE_1))
+                                    .bg(mono_rgb(palette::BG_BASE))
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                    .child("Active"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_MICRO))
+                                .bg(mono_rgb(if is_selected {
+                                    palette::PURE_WHITE
+                                } else {
+                                    palette::BG_BASE
+                                }))
+                                .text_color(mono_rgb(if is_selected {
+                                    palette::INVERT_FG
+                                } else {
+                                    palette::TEXT_SECONDARY
+                                }))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .child(if is_selected { "Saved" } else { "Select" }),
+                        ),
+                ),
+        )
+        .when_some(meta, |col, m| {
+            col.child(
+                div()
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_2XS))
+                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                    .child(SharedString::from(m)),
+            )
+        })
+        .child(
+            div()
+                .font_family(typography::FONT_UI_SANS)
+                .text_size(px(typography::TEXT_SM))
+                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                .child(SharedString::from(description)),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_default_encoder_card(
+    id: String,
+    title: String,
+    codecs: String,
+    tradeoff: String,
+    is_selected: bool,
+    selected_gpu_id: Option<String>,
+    selected_gpu_device_id: Option<u32>,
+    backend: Option<UiEncoderBackend>,
+    prompt_done: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(id))
+        .cursor_pointer()
+        .py(px(spacing::SPACE_2))
+        .pr(px(spacing::SPACE_3))
+        .pl(px(if is_selected {
+            spacing::SPACE_3 - 2.0
+        } else {
+            spacing::SPACE_3
+        }))
+        .bg(mono_rgb(if is_selected {
+            palette::BG_HOVER
+        } else {
+            palette::BG_ELEVATED
+        }))
+        .border_b_1()
+        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+        .when(is_selected, |el| {
+            el.border_l_2()
+                .border_color(mono_rgb(palette::BORDER_BRIGHT))
+        })
+        .when(!is_selected, |el| {
+            el.hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+        })
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_MICRO))
+        .on_click(cx.listener(move |this, _, _, _| {
+            this.encoder_rack_form.draft.preferred_backend = backend;
+            this.dispatch_rtc(RtcViewCommand::SaveGraphicsPreferences {
+                ui_gpu_id: selected_gpu_id.clone(),
+                ui_gpu_device_id: selected_gpu_device_id,
+                default_encoder: backend,
+                mark_prompt_completed: prompt_done,
+            });
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_SM))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(mono_rgb(palette::PURE_WHITE))
+                        .child(SharedString::from(title)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .text_color(mono_rgb(if is_selected {
+                            palette::PURE_WHITE
+                        } else {
+                            palette::TEXT_MUTED
+                        }))
+                        .child(SharedString::from(codecs)),
+                ),
+        )
+        .child(
+            div()
+                .font_family(typography::FONT_UI_SANS)
+                .text_size(px(typography::TEXT_SM))
+                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                .child(SharedString::from(tradeoff)),
+        )
+        .into_any_element()
+}
+
+fn render_audio_device_selector(
+    section_title: &'static str,
+    id_prefix: &'static str,
+    devices: &[UiAudioDeviceInfo],
+    selected_name: Option<&str>,
+    is_input: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let default_selected = selected_name.is_none();
+    let default_target_name = devices
+        .iter()
+        .find(|d| d.is_default)
+        .map(|d| d.name.as_str());
+
+    let mut rows: Vec<AnyElement> = vec![render_audio_device_row(
+        format!("{id_prefix}-default"),
+        "System Default".to_owned(),
+        default_target_name.map(|n| format!("Follows OS default ({n})")),
+        default_selected,
+        false,
+        None,
+        is_input,
+        cx,
+    )];
+
+    let mut matched_saved = default_selected;
+    for (idx, dev) in devices.iter().enumerate() {
+        let is_selected = selected_name == Some(dev.name.as_str());
+        if is_selected {
+            matched_saved = true;
+        }
+        let subtitle = if dev.is_default {
+            Some("OS Default Device".to_owned())
+        } else {
+            None
+        };
+        rows.push(render_audio_device_row(
+            format!("{id_prefix}-dev-{idx}"),
+            dev.name.clone(),
+            subtitle,
+            is_selected,
+            dev.is_default,
+            Some(dev.name.clone()),
+            is_input,
+            cx,
+        ));
+    }
+
+    if let (false, Some(saved)) = (matched_saved, selected_name) {
+        rows.push(render_audio_device_row(
+            format!("{id_prefix}-saved-missing"),
+            saved.to_owned(),
+            Some("Saved device unavailable — falls back to System Default".to_owned()),
+            true,
+            false,
+            Some(saved.to_owned()),
+            is_input,
+            cx,
+        ));
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .pb(px(spacing::SPACE_2))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .child(mono_section_overline(section_title))
+                .child(
+                    mono_ghost_button(format!("{id_prefix}-refresh"), "Refresh").on_click(
+                        cx.listener(|this, _, _, _| {
+                            this.dispatch_rtc(RtcViewCommand::RefreshAudioDevices);
+                        }),
+                    ),
+                ),
+        )
+        .children(rows)
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_audio_device_row(
+    id: String,
+    title: String,
+    subtitle: Option<String>,
+    is_selected: bool,
+    is_os_default: bool,
+    device_value: Option<String>,
+    is_input: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(id))
+        .cursor_pointer()
+        .py(px(spacing::SPACE_2))
+        .pr(px(spacing::SPACE_3))
+        .pl(px(if is_selected {
+            spacing::SPACE_3 - 2.0
+        } else {
+            spacing::SPACE_3
+        }))
+        .bg(mono_rgb(if is_selected {
+            palette::BG_HOVER
+        } else {
+            palette::BG_ELEVATED
+        }))
+        .border_b_1()
+        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+        .when(is_selected, |el| {
+            el.border_l_2()
+                .border_color(mono_rgb(palette::BORDER_BRIGHT))
+        })
+        .when(!is_selected, |el| {
+            el.hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+        })
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_MICRO))
+        .on_click(cx.listener(move |this, _, _, _| {
+            let cmd = if is_input {
+                RtcViewCommand::SetAudioInputDevice(device_value.clone())
+            } else {
+                RtcViewCommand::SetAudioOutputDevice(device_value.clone())
+            };
+            this.dispatch_rtc(cmd);
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(typography::FONT_UI_SANS)
+                        .text_size(px(typography::TEXT_SM))
+                        .font_weight(if is_selected {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(mono_rgb(if is_selected {
+                            palette::PURE_WHITE
+                        } else {
+                            palette::TEXT_PRIMARY
+                        }))
+                        .child(SharedString::from(title)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(spacing::SPACE_1))
+                        .when(is_os_default && !is_selected, |row| {
+                            row.child(
+                                div()
+                                    .px(px(spacing::SPACE_1))
+                                    .bg(mono_rgb(palette::BG_BASE))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .child("OS Default"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_MICRO))
+                                .bg(mono_rgb(if is_selected {
+                                    palette::PURE_WHITE
+                                } else {
+                                    palette::BG_BASE
+                                }))
+                                .text_color(mono_rgb(if is_selected {
+                                    palette::INVERT_FG
+                                } else {
+                                    palette::TEXT_SECONDARY
+                                }))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .child(if is_selected { "Active" } else { "Select" }),
+                        ),
+                ),
+        )
+        .when_some(subtitle, |col, sub| {
+            col.child(
+                div()
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_2XS))
+                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                    .child(SharedString::from(sub)),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyElement {
+    let rtc = shell.rtc_state();
+    let meter = shell.mic_meter();
+    let is_in_call = rtc.connection.is_active();
+    let current_profile = rtc.voice_profile;
+    let current_mode = rtc.voice_input_mode;
+    let input_selector = render_audio_device_selector(
+        "Input Device (Microphone)",
+        "settings-audio-in",
+        &rtc.hardware.audio_inputs,
+        rtc.selected_audio_input.as_deref(),
+        true,
+        cx,
+    );
+    let output_selector = render_audio_device_selector(
+        "Output Device (Speakers / Headset)",
+        "settings-audio-out",
+        &rtc.hardware.audio_outputs,
+        rtc.selected_audio_output.as_deref(),
+        false,
+        cx,
+    );
+
+    let profile_cards: Vec<AnyElement> = UiVoiceProfile::ALL
+        .into_iter()
+        .map(|prof| {
+            let active = prof == current_profile;
+            div()
+                .id(SharedString::from(format!("settings-vp-{:?}", prof)))
+                .cursor_pointer()
+                .py(px(spacing::SPACE_2))
+                .pr(px(spacing::SPACE_3))
+                .pl(px(if active {
+                    spacing::SPACE_3 - 2.0
+                } else {
+                    spacing::SPACE_3
+                }))
+                .bg(mono_rgb(if active {
+                    palette::BG_HOVER
+                } else {
+                    palette::BG_ELEVATED
+                }))
+                .border_b_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .when(active, |el| {
+                    el.border_l_2()
+                        .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                })
+                .when(!active, |el| {
+                    el.hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+                })
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_MICRO))
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.dispatch_rtc(RtcViewCommand::SetVoiceProfile(prof));
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_SM))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::PURE_WHITE))
+                                .child(prof.label()),
+                        )
+                        .child(
+                            div()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_MICRO))
+                                .bg(mono_rgb(if active {
+                                    palette::PURE_WHITE
+                                } else {
+                                    palette::BG_BASE
+                                }))
+                                .text_color(mono_rgb(if active {
+                                    palette::INVERT_FG
+                                } else {
+                                    palette::TEXT_SECONDARY
+                                }))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .child(if active { "Active" } else { prof.short_tag() }),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(typography::FONT_UI_SANS)
+                        .text_size(px(typography::TEXT_SM))
+                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                        .child(prof.description()),
+                )
+                .into_any_element()
+        })
+        .collect();
+
+    let is_vad = matches!(current_mode, UiVoiceInputMode::VoiceActivity { .. });
+    let is_open = matches!(current_mode, UiVoiceInputMode::OpenMic);
+    let is_ptt = matches!(current_mode, UiVoiceInputMode::PushToTalk { .. });
+
+    let meter_frac = dbfs_to_meter_fraction(meter.rms_dbfs);
+    let vad_threshold_opt = match current_mode {
+        UiVoiceInputMode::VoiceActivity { threshold_dbfs, .. } => Some(threshold_dbfs),
+        _ => None,
+    };
+    let threshold_frac = vad_threshold_opt.map(dbfs_to_meter_fraction);
+    let rms_text = if meter.rms_dbfs <= -119.0 {
+        "RMS: Silence".to_owned()
+    } else {
+        format!("RMS: {:.1} dBFS", meter.rms_dbfs)
+    };
+
+    let meter_block = div()
+        .py(px(spacing::SPACE_2))
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_2))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                .child(SharedString::from(rms_text)),
+                        )
+                        .child(
+                            div()
+                                .px(px(spacing::SPACE_1))
+                                .bg(mono_rgb(if meter.gate_open {
+                                    palette::PURE_WHITE
+                                } else {
+                                    palette::BG_BASE
+                                }))
+                                .text_color(mono_rgb(if meter.gate_open {
+                                    palette::INVERT_FG
+                                } else {
+                                    palette::TEXT_MUTED
+                                }))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .child(if meter.gate_open {
+                                    "TX Open"
+                                } else {
+                                    "TX Gated"
+                                }),
+                        ),
+                )
+                .when(!is_in_call, |row| {
+                    let testing = meter.testing_idle_mic;
+                    row.child(
+                        mono_toggle_button(
+                            "settings-audio-test-mic",
+                            if testing { "Stop Mic Test" } else { "Test Mic" },
+                            testing,
+                        )
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.dispatch_rtc(RtcViewCommand::SetIdleMicTest(!testing));
+                        })),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(14.0))
+                .bg(mono_rgb(palette::BG_VOID))
+                .border_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .child(div().h_full().w(gpui::relative(meter_frac)).bg(mono_rgb(
+                    if meter.gate_open {
+                        palette::PURE_WHITE
+                    } else {
+                        palette::TEXT_SECONDARY
+                    },
+                )))
+                .when_some(threshold_frac, |bar, tf| {
+                    bar.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(gpui::relative(tf))
+                            .w(px(2.0))
+                            .bg(mono_rgb(palette::PURE_WHITE)),
+                    )
+                }),
+        );
+
+    let mode_detail = match current_mode {
+        UiVoiceInputMode::VoiceActivity {
+            threshold_dbfs,
+            holdover_ms,
+        } => {
+            let bridge_thresh = shell.rtc_bridge();
+            let holdover_buttons: Vec<AnyElement> = [150u32, 250, 400, 600]
+                .into_iter()
+                .map(|ms| {
+                    mono_toggle_button(
+                        SharedString::from(format!("settings-vad-hold-{ms}")),
+                        SharedString::from(format!("{ms} ms")),
+                        holdover_ms == ms,
+                    )
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.dispatch_rtc(RtcViewCommand::SetVoiceInputMode(
+                            UiVoiceInputMode::VoiceActivity {
+                                threshold_dbfs,
+                                holdover_ms: ms,
+                            },
+                        ));
+                    }))
+                    .into_any_element()
+                })
+                .collect();
+
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_2))
+                .child(meter_block)
+                .child(mono_hairline_h())
+                .child(
+                    div()
+                        .pt(px(spacing::SPACE_1))
+                        .flex()
+                        .flex_col()
+                        .gap(px(spacing::SPACE_2))
+                        .child(mono_section_overline("VAD Activation Threshold (-80..0 dBFS)"))
+                        .child(render_mono_slider_bar(
+                            MonoSliderConfig {
+                                id: "settings-vad-thresh",
+                                value: threshold_dbfs,
+                                min: -80.0,
+                                max: -6.0,
+                                step: 2.0,
+                                segments: 24,
+                                unity_fraction: Some((-42.0 - (-80.0)) / (-6.0 - (-80.0))),
+                                value_label: format!("{threshold_dbfs:.0} dB"),
+                                unity_label: Some("-42 dB"),
+                                disabled: false,
+                            },
+                            move |new_db, _, _| {
+                                bridge_thresh.send(RtcViewCommand::SetVoiceInputMode(
+                                    UiVoiceInputMode::VoiceActivity {
+                                        threshold_dbfs: new_db.round(),
+                                        holdover_ms,
+                                    },
+                                ));
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                                        .child("Release holdover"),
+                                )
+                                .children(holdover_buttons),
+                        ),
+                )
+                .into_any_element()
+        }
+        UiVoiceInputMode::OpenMic => div()
+            .flex()
+            .flex_col()
+            .gap(px(spacing::SPACE_2))
+            .child(meter_block)
+            .child(
+                div()
+                    .pt(px(spacing::SPACE_1))
+                    .font_family(typography::FONT_UI_SANS)
+                    .text_size(px(typography::TEXT_SM))
+                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                    .child("Open Mic transmits continuously whenever your microphone is unmuted and not deafened."),
+            )
+            .into_any_element(),
+        UiVoiceInputMode::PushToTalk { release_delay_ms } => {
+            #[cfg(target_os = "linux")]
+            let presets: &[&str] = &["Control+Alt+v", "Super+v", "Control+Shift+m"];
+            #[cfg(target_os = "windows")]
+            let presets: &[&str] = &["F13", "V", "CapsLock", "XButton1"];
+
+            let preset_btns: Vec<AnyElement> = presets
+                .iter()
+                .map(|&trig| {
+                    mono_toggle_button(
+                        SharedString::from(format!("settings-ptt-pre-{trig}")),
+                        trig,
+                        rtc.ptt_config.preferred_trigger == trig,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.ptt_shortcut_input
+                            .update(cx, |inp, cx| inp.set_text(trig.to_owned(), cx));
+                        this.dispatch_rtc(RtcViewCommand::SetPttShortcut(trig.to_owned()));
+                    }))
+                    .into_any_element()
+                })
+                .collect();
+
+            let release_btns: Vec<AnyElement> = [0u32, 120, 250, 500]
+                .into_iter()
+                .map(|ms| {
+                    mono_toggle_button(
+                        SharedString::from(format!("settings-ptt-rel-{ms}")),
+                        SharedString::from(format!("{ms} ms")),
+                        release_delay_ms == ms,
+                    )
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.dispatch_rtc(RtcViewCommand::SetVoiceInputMode(
+                            UiVoiceInputMode::PushToTalk {
+                                release_delay_ms: ms,
+                            },
+                        ));
+                    }))
+                    .into_any_element()
+                })
+                .collect();
+
+            div()
+                .pt(px(spacing::SPACE_2))
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_XS))
+                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                        .child(SharedString::from(format!(
+                            "Global shortcut status: {} · Bound: {}",
+                            rtc.ptt_config.backend_status,
+                            rtc.ptt_config.bound_trigger.as_deref().unwrap_or("Unbound")
+                        ))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .child(div().flex_1().child(shell.ptt_shortcut_input.clone()))
+                        .child(
+                            mono_cta_button("settings-ptt-apply-btn", "Apply", true).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    let trig = this
+                                        .ptt_shortcut_input
+                                        .read(cx)
+                                        .text()
+                                        .trim()
+                                        .to_owned();
+                                    if !trig.is_empty() {
+                                        this.dispatch_rtc(RtcViewCommand::SetPttShortcut(trig));
+                                    }
+                                }),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(spacing::SPACE_1))
+                        .children(preset_btns),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child("Release tail delay"),
+                        )
+                        .children(release_btns),
+                )
+                .into_any_element()
+        }
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_4))
+        .child(input_selector)
+        .child(output_selector)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .pb(px(spacing::SPACE_2))
+                        .child(mono_section_overline("Voice Profile (Opus & DSP)")),
+                )
+                .children(profile_cards),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_2))
+                .child(mono_section_overline("Microphone Input Mode"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_1))
+                        .child(
+                            mono_toggle_button("settings-mode-vad", "VAD", is_vad).on_click(
+                                cx.listener(|this, _, _, _| {
+                                    this.dispatch_rtc(RtcViewCommand::SetVoiceInputMode(
+                                        UiVoiceInputMode::default(),
+                                    ));
+                                }),
+                            ),
+                        )
+                        .child(
+                            mono_toggle_button("settings-mode-open", "Open Mic", is_open).on_click(
+                                cx.listener(|this, _, _, _| {
+                                    this.dispatch_rtc(RtcViewCommand::SetVoiceInputMode(
+                                        UiVoiceInputMode::OpenMic,
+                                    ));
+                                }),
+                            ),
+                        )
+                        .child(
+                            mono_toggle_button("settings-mode-ptt", "Push-to-Talk", is_ptt)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dispatch_rtc(RtcViewCommand::SetVoiceInputMode(
+                                        UiVoiceInputMode::PushToTalk {
+                                            release_delay_ms: 120,
+                                        },
+                                    ));
+                                    this.ptt_shortcut_input.read(cx).focus(window);
+                                })),
+                        ),
+                )
+                .child(mode_detail),
+        )
+        .into_any_element()
+}
+
+fn render_account_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyElement {
+    let state = shell.state();
+    let Some(meta) = state.auth.session().cloned() else {
+        return div().into_any_element();
+    };
+    let cross_tag = if meta.cross_signing_ready {
+        "Cross-Signing Ready"
+    } else {
+        "Cross-Signing Missing"
+    };
+    let recovery_state = state.recovery_state;
+    let recovery_busy = state.recovery_busy;
+    let show_restore_box = recovery_state == RecoveryState::Incomplete
+        || recovery_state == RecoveryState::Enabled
+        || recovery_state == RecoveryState::Unknown;
+    let revealed = shell.recovery_key_revealed;
+    let confirming_backup_reset = shell.pending_backup_reset_confirm;
+    let generated_key = shell
+        .generated_recovery_key
+        .as_ref()
+        .map(|k| k.expose().to_owned());
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_4))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_2))
+                .child(mono_section_overline("Account & E2EE Session"))
+                .child(
+                    div()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_XS))
+                        .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                        .child(SharedString::from(format!(
+                            "User: {} · Device: {}",
+                            meta.user_id, meta.device_id
+                        ))),
+                )
+                .child(
+                    div()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_XS))
+                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                        .child(SharedString::from(format!(
+                            "Server: {} · {cross_tag}",
+                            meta.homeserver_url
+                        ))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            mono_ghost_button("settings-open-ver-btn", "Open E2EE Verification")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_verification(window, cx);
+                                })),
+                        )
+                        .child(
+                            mono_ghost_button("settings-logout-btn", "Log Out").on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.logout_account(window, cx);
+                                }),
+                            ),
+                        ),
+                ),
+        )
+        .child(mono_hairline_h())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_3))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(mono_section_overline("E2EE Secret Storage & Recovery"))
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(if recovery_state == RecoveryState::Enabled {
+                                    palette::PURE_WHITE
+                                } else {
+                                    palette::TEXT_SECONDARY
+                                }))
+                                .child(if recovery_busy {
+                                    "Working..."
+                                } else {
+                                    recovery_state.tag()
+                                }),
+                        ),
+                )
+                .when_some(generated_key, |card, key_str| {
+                    let key_for_copy = key_str.clone();
+                    card.child(
+                        div()
+                            .pl(px(spacing::SPACE_3))
+                            .pr(px(spacing::SPACE_2))
+                            .py(px(spacing::SPACE_2))
+                            .bg(mono_rgb(palette::BG_BASE))
+                            .border_l_2()
+                            .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                            .flex()
+                            .flex_col()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                                    .child("One-Time Recovery Key — Save Offline Now"),
+                            )
+                            .child(
+                                div()
+                                    .p(px(spacing::SPACE_2))
+                                    .bg(mono_rgb(palette::BG_VOID))
+                                    .border_1()
+                                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                                    .child(SharedString::from(key_str)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(spacing::SPACE_2))
+                                    .child(
+                                        mono_cta_button(
+                                            "recovery-copy-key-btn",
+                                            "Copy Key",
+                                            true,
+                                        )
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                key_for_copy.clone(),
+                                            ));
+                                        })),
+                                    )
+                                    .child(
+                                        mono_ghost_button("recovery-clear-key-btn", "Clear")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.clear_generated_recovery_key(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                })
+                .when(show_restore_box, |card| {
+                    card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                div()
+                                    .font_family(typography::FONT_UI_SANS)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                    .child(
+                                        "Enter your Matrix Recovery Key or Security Passphrase to unlock cross-signing and decrypt historical room keys.",
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::SPACE_2))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(shell.recovery_key_input.clone()),
+                                    )
+                                    .child(
+                                        mono_ghost_button(
+                                            "recovery-toggle-reveal-btn",
+                                            if revealed { "Hide" } else { "Show" },
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.recovery_key_revealed =
+                                                !this.recovery_key_revealed;
+                                            let masked = !this.recovery_key_revealed;
+                                            this.recovery_key_input.update(cx, |input, cx| {
+                                                input.set_masked(masked, cx);
+                                            });
+                                            cx.notify();
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(spacing::SPACE_2))
+                                    .when(!confirming_backup_reset, |row| {
+                                        row.child(
+                                            mono_ghost_button(
+                                                "recovery-fix-backup-btn",
+                                                "Reset & Fix Backup",
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if !this.state().recovery_busy {
+                                                    this.pending_backup_reset_confirm = true;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                        )
+                                    })
+                                    .child(
+                                        mono_cta_button(
+                                            "recovery-restore-btn",
+                                            if recovery_busy {
+                                                "Restoring..."
+                                            } else {
+                                                "Restore Keys"
+                                            },
+                                            !recovery_busy,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.state().recovery_busy {
+                                                this.submit_recover_encryption(false, cx);
+                                            }
+                                        })),
+                                    ),
+                            )
+                            .when(confirming_backup_reset, |box_el| {
+                                box_el.child(
+                                    div()
+                                        .pl(px(spacing::SPACE_3))
+                                        .pr(px(spacing::SPACE_2))
+                                        .py(px(spacing::SPACE_2))
+                                        .bg(mono_rgb(palette::BG_BASE))
+                                        .border_l_2()
+                                        .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(spacing::SPACE_2))
+                                        .child(
+                                            div()
+                                                .font_family(typography::FONT_UI_SANS)
+                                                .text_size(px(typography::TEXT_XS))
+                                                .text_color(mono_rgb(palette::PURE_WHITE))
+                                                .child("This overwrites Secret Storage and may make older history unreadable."),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_end()
+                                                .gap(px(spacing::SPACE_2))
+                                                .child(
+                                                    mono_ghost_button(
+                                                        "recovery-fix-backup-cancel-btn",
+                                                        "Cancel",
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.pending_backup_reset_confirm = false;
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .child(
+                                                    mono_cta_button(
+                                                        "recovery-fix-backup-confirm-btn",
+                                                        if recovery_busy {
+                                                            "Resetting..."
+                                                        } else {
+                                                            "Confirm Reset"
+                                                        },
+                                                        !recovery_busy,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if !this.state().recovery_busy {
+                                                            this.submit_recover_encryption(true, cx);
+                                                        }
+                                                    })),
+                                                ),
+                                        ),
+                                )
+                            }),
+                    )
+                })
+                .when(recovery_state == RecoveryState::Disabled, |card| {
+                    card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                div()
+                                    .font_family(typography::FONT_UI_SANS)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                    .child(
+                                        "Secret Storage & Key Backup are currently disabled. Enable recovery (with an optional security passphrase) to safeguard E2EE keys.",
+                                    ),
+                            )
+                            .child(shell.recovery_passphrase_input.clone())
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .child(
+                                        mono_cta_button(
+                                            "recovery-enable-btn",
+                                            if recovery_busy {
+                                                "Enabling..."
+                                            } else {
+                                                "Enable Recovery"
+                                            },
+                                            !recovery_busy,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.state().recovery_busy {
+                                                this.submit_enable_recovery(cx);
+                                            }
+                                        })),
+                                    ),
+                            ),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+fn render_privacy_cache_section(
+    settings: CacheSettings,
+    stats: ratrix_core::CacheStats,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let ram_only_effective = stats.effective_private_mode == PrivateCacheMode::RamOnly;
+    let ram_only_requested = settings.private_mode == PrivateCacheMode::RamOnly;
+    let keyring_available = stats.keyring_available;
+    let forced_ram_only = !keyring_available;
+
+    let toggle_label = if forced_ram_only {
+        "On (Forced)"
+    } else if ram_only_effective {
+        "On"
+    } else {
+        "Off"
+    };
+
+    let keyring_badge = if keyring_available {
+        "Keyring Ready"
+    } else {
+        "Keyring Unavailable — Forced RAM-Only"
+    };
+
+    let on_text_color = if ram_only_effective {
+        palette::TEXT_PRIMARY
+    } else {
+        palette::TEXT_MUTED
+    };
+    let off_text_color = if !ram_only_effective {
+        palette::TEXT_PRIMARY
+    } else {
+        palette::TEXT_MUTED
+    };
+
+    let next_mode = if ram_only_requested {
+        PrivateCacheMode::EncryptedAtRest
+    } else {
+        PrivateCacheMode::RamOnly
+    };
+
+    let private_usage_text = if ram_only_effective {
+        format!(
+            "RAM buffer: {}",
+            format_byte_size(stats.private_ram_bytes_used)
+        )
+    } else {
+        format!(
+            "Encrypted disk: {} · RAM: {}",
+            format_byte_size(stats.private_disk_bytes_used),
+            format_byte_size(stats.private_ram_bytes_used)
+        )
+    };
+
+    let public_usage_text = format!(
+        "Used: {} / {} MB ({} items)",
+        format_byte_size(stats.public_bytes_used),
+        settings.public_max_mb,
+        stats.public_item_count
+    );
+
+    let preset_buttons: Vec<AnyElement> = PUBLIC_CACHE_PRESETS_MB
+        .into_iter()
+        .map(|mb| {
+            let is_active = settings.public_max_mb == mb;
+            mono_toggle_button(
+                SharedString::from(format!("settings-public-cap-{mb}")),
+                SharedString::from(format!("{mb} MB")),
+                is_active,
+            )
+            .on_click(cx.listener(move |this, _, _, _| {
+                this.dispatch(CoreCommand::SetPublicCacheMaxMb(mb));
+            }))
+            .into_any_element()
+        })
+        .collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_4))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(mono_section_overline("Privacy & Media Cache"))
+                .child(
+                    div()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .text_color(mono_rgb(if keyring_available {
+                            palette::TEXT_SECONDARY
+                        } else {
+                            palette::PURE_WHITE
+                        }))
+                        .child(keyring_badge),
+                ),
+        )
+        // Private Room Media Tier Section
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_SM))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::PURE_WHITE))
+                                .child("Private Room Media — RAM-Only Mode"),
+                        )
+                        .child(
+                            mono_toggle_button(
+                                "settings-toggle-private-ram-only",
+                                toggle_label,
+                                ram_only_effective,
+                            )
+                            .when(!forced_ram_only, |btn| {
+                                btn.on_click(cx.listener(move |this, _, _, _| {
+                                    this.dispatch(CoreCommand::SetPrivateCacheMode(next_mode));
+                                }))
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(spacing::SPACE_1))
+                        .child(render_on_off_description_row(
+                            "On",
+                            CacheSettings::PRIVATE_RAM_ONLY_ON_DESCRIPTION,
+                            on_text_color,
+                        ))
+                        .child(render_on_off_description_row(
+                            "Off",
+                            CacheSettings::PRIVATE_RAM_ONLY_OFF_DESCRIPTION,
+                            off_text_color,
+                        )),
+                )
+                .child(
+                    div()
+                        .pt(px(spacing::SPACE_1))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(SharedString::from(private_usage_text)),
+                        )
+                        .child(
+                            mono_ghost_button("settings-wipe-private-cache", "Wipe Private Cache")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.wipe_private_cache(window, cx);
+                                })),
+                        ),
+                ),
+        )
+        .child(mono_hairline_h())
+        // Public Asset LRU Disk Cache Section
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_SM))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::PURE_WHITE))
+                                .child("Public Asset LRU Disk Cache (Emojis / Stickers / Audio)"),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                .child(SharedString::from(public_usage_text)),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(typography::FONT_UI_SANS)
+                        .text_size(px(typography::TEXT_SM))
+                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                        .child(CacheSettings::PUBLIC_CACHE_DESCRIPTION),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(spacing::SPACE_1))
+                                .children(preset_buttons),
+                        )
+                        .child(
+                            mono_ghost_button("settings-clear-public-cache", "Clear Public Cache")
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.dispatch(CoreCommand::ClearPublicCache);
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_system_toggle_card(
+    id: &'static str,
+    title: &'static str,
+    enabled: bool,
+    on_description: &'static str,
+    off_description: &'static str,
+    toggle_cmd: CoreCommand,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let toggle_label = if enabled { "On" } else { "Off" };
+    let on_text_color = if enabled {
+        palette::TEXT_PRIMARY
+    } else {
+        palette::TEXT_MUTED
+    };
+    let off_text_color = if !enabled {
+        palette::TEXT_PRIMARY
+    } else {
+        palette::TEXT_MUTED
+    };
+
+    div()
+        .py(px(spacing::SPACE_3))
+        .border_b_1()
+        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_2))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_SM))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(mono_rgb(palette::PURE_WHITE))
+                        .child(title),
+                )
+                .child(
+                    mono_toggle_button(id, toggle_label, enabled).on_click(cx.listener(
+                        move |this, _, _, _| {
+                            this.dispatch(toggle_cmd.clone());
+                        },
+                    )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_1))
+                .child(render_on_off_description_row(
+                    "On",
+                    on_description,
+                    on_text_color,
+                ))
+                .child(render_on_off_description_row(
+                    "Off",
+                    off_description,
+                    off_text_color,
+                )),
+        )
+        .into_any_element()
+}
+
+fn render_on_off_description_row(
+    label: &'static str,
+    description: &'static str,
+    text_color: ratrix_theme::MonoColor,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(spacing::SPACE_2))
+        .child(
+            div()
+                .w(px(28.0))
+                .flex_shrink_0()
+                .font_family(typography::FONT_TABULAR_MONO)
+                .text_size(px(typography::TEXT_XS))
+                .font_weight(FontWeight::BOLD)
+                .text_color(mono_rgb(text_color))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_family(typography::FONT_UI_SANS)
+                .text_size(px(typography::TEXT_SM))
+                .text_color(mono_rgb(text_color))
+                .child(description),
+        )
+        .into_any_element()
+}

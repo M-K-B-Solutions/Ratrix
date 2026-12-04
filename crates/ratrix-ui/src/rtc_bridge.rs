@@ -1,0 +1,1610 @@
+//! Pure UI-facing RTC, hardware, screenshare, and video frame boundary for `ratrix-ui`.
+//!
+//! Mirrors `desktop_bridge.rs`: zero `tokio`, zero `matrix-sdk`, zero `ratrix-rtc`, and zero
+//! `ratrix-media` dependencies live inside `ratrix-ui`. The composition root (`crates/ratrix`)
+//! adapts `ratrix-rtc` and `ratrix-media` over these DTOs and bounded `flume` channels.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
+
+/// Bounded channel capacity for GPUI foreground -> RTC host commands.
+pub const RTC_VIEW_CMD_CAPACITY: usize = 128;
+
+/// Bounded channel capacity for RTC host -> GPUI foreground events.
+pub const RTC_VIEW_EVT_CAPACITY: usize = 256;
+
+/// Minimum allowed screenshare video max bitrate (`250 kbps`).
+pub const MIN_BITRATE_BPS: u64 = 250_000;
+
+/// Maximum allowed screenshare video max bitrate (`25 Mbps`).
+pub const MAX_BITRATE_BPS: u64 = 25_000_000;
+
+/// Minimum per-participant audio gain (`0.0` = 0%).
+pub const MIN_PARTICIPANT_VOL: f32 = 0.0;
+
+/// Maximum per-participant audio gain (`2.0` = 200%).
+pub const MAX_PARTICIPANT_VOL: f32 = 2.0;
+
+/// Silence floor in dBFS matching `ratrix-media`.
+pub const UI_SILENCE_DBFS: f32 = -120.0;
+
+/// Visual meter floor in dBFS for live monochrome RMS meter rendering.
+pub const UI_METER_FLOOR_DBFS: f32 = -80.0;
+
+/// Maximum video frame edge accepted across the UI bridge.
+pub const MAX_UI_VIDEO_DIM: u32 = 16_384;
+
+/// Synthetic stream key identifying the local screenshare preview in `VideoViewport`.
+pub const LOCAL_PREVIEW_PARTICIPANT_ID: &str = "__ratrix_local_preview__";
+pub const LOCAL_PREVIEW_TRACK_ID: &str = "local-screenshare";
+
+/// Canonical key used in `RatrixShell` and `VideoViewport` for the local screenshare preview.
+#[inline]
+pub fn local_preview_stream_key() -> (String, String) {
+    (
+        LOCAL_PREVIEW_PARTICIPANT_ID.to_owned(),
+        LOCAL_PREVIEW_TRACK_ID.to_owned(),
+    )
+}
+
+/// Returns `true` when `key` identifies the local screenshare preview stream.
+#[inline]
+pub fn is_local_preview_stream_key(key: &(String, String)) -> bool {
+    key.0 == LOCAL_PREVIEW_PARTICIPANT_ID && key.1 == LOCAL_PREVIEW_TRACK_ID
+}
+
+/// Broad GPU architecture classification for UI renderer selection and encoder hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiGpuClass {
+    Integrated,
+    Discrete,
+    Other,
+}
+
+impl UiGpuClass {
+    #[inline]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Integrated => "[iGPU]",
+            Self::Discrete => "[dGPU]",
+            Self::Other => "[OTHER]",
+        }
+    }
+
+    #[inline]
+    pub const fn tradeoff_description(self) -> &'static str {
+        match self {
+            Self::Integrated => {
+                "Recommended for gaming — keeps dedicated GPU VRAM and clocks completely untouched."
+            }
+            Self::Discrete => {
+                "Extra headroom for multi-monitor high-refresh setups; reserves small dGPU VRAM and keeps clocks active."
+            }
+            Self::Other => {
+                "Fallback or virtual display adapter; lower performance for high-refresh rendering."
+            }
+        }
+    }
+}
+
+/// Known PCI GPU vendor identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiGpuVendor {
+    Intel,
+    Amd,
+    Nvidia,
+    Other(u32),
+}
+
+impl UiGpuVendor {
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Intel => "Intel",
+            Self::Amd => "AMD",
+            Self::Nvidia => "NVIDIA",
+            Self::Other(_) => "Other",
+        }
+    }
+}
+
+/// Deduplicates and formats a UI GPU adapter display name with its vendor label.
+///
+/// Only prepends the vendor name when the adapter string does not already start
+/// with it (case-insensitively), and collapses repeated leading vendor prefixes.
+pub fn format_ui_gpu_display_name(vendor: UiGpuVendor, adapter_name: &str) -> String {
+    let trimmed = adapter_name.trim();
+    if trimmed.is_empty() {
+        return match vendor {
+            UiGpuVendor::Other(_) => "Unknown GPU".to_owned(),
+            _ => format!("{} GPU", vendor.label()),
+        };
+    }
+
+    let vendor_label = match vendor {
+        UiGpuVendor::Other(_) => return trimmed.to_owned(),
+        _ => vendor.label(),
+    };
+
+    let mut rest = trimmed;
+    let mut saw_vendor = false;
+    while let Some(after) = strip_leading_vendor_word(rest, vendor_label) {
+        saw_vendor = true;
+        let next = after.trim_start();
+        if next.is_empty() {
+            return vendor_label.to_owned();
+        }
+        rest = next;
+    }
+
+    if saw_vendor {
+        format!("{vendor_label} {rest}")
+    } else if starts_with_vendor_prefix_ci(trimmed, vendor_label) {
+        trimmed.to_owned()
+    } else {
+        format!("{vendor_label} {trimmed}")
+    }
+}
+
+fn starts_with_vendor_prefix_ci(text: &str, vendor: &str) -> bool {
+    if text.len() < vendor.len() || !text.is_char_boundary(vendor.len()) {
+        return false;
+    }
+    let (head, tail) = text.split_at(vendor.len());
+    if !head.eq_ignore_ascii_case(vendor) {
+        return false;
+    }
+    tail.chars()
+        .next()
+        .is_none_or(|c| !c.is_ascii_alphanumeric())
+}
+
+fn strip_leading_vendor_word<'a>(text: &'a str, vendor: &str) -> Option<&'a str> {
+    if text.len() < vendor.len() || !text.is_char_boundary(vendor.len()) {
+        return None;
+    }
+    let (head, tail) = text.split_at(vendor.len());
+    if !head.eq_ignore_ascii_case(vendor) {
+        return None;
+    }
+    match tail.chars().next() {
+        None => Some(tail),
+        Some(c) if c.is_whitespace() => Some(tail),
+        _ => None,
+    }
+}
+
+/// Probed host graphics adapter metadata exposed to `ratrix-ui`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiGpuInfo {
+    pub id: String,
+    pub name: String,
+    pub vendor: UiGpuVendor,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub class: UiGpuClass,
+    pub dedicated_vram_mb: Option<u64>,
+    pub driver_name: Option<String>,
+    pub tradeoff_description: String,
+}
+
+/// Selectable screenshare video codecs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UiVideoCodec {
+    H264,
+    Vp8,
+    Vp9,
+    Av1,
+}
+
+impl UiVideoCodec {
+    pub const ALL: [Self; 4] = [Self::H264, Self::Vp8, Self::Vp9, Self::Av1];
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Vp8 => "VP8",
+            Self::Vp9 => "VP9",
+            Self::Av1 => "AV1",
+        }
+    }
+}
+
+/// Screenshare encoder backend identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiEncoderBackend {
+    Nvenc,
+    Vaapi,
+    MediaFoundation,
+    Software,
+}
+
+impl UiEncoderBackend {
+    #[inline]
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::Nvenc => "NVENC",
+            Self::Vaapi => "VA-API",
+            Self::MediaFoundation => "MF-HW",
+            Self::Software => "SW",
+        }
+    }
+
+    #[inline]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Nvenc => "NVIDIA NVENC (Hardware)",
+            Self::Vaapi => "VA-API Hardware (Intel / AMD)",
+            Self::MediaFoundation => "Windows Media Foundation (Hardware)",
+            Self::Software => "CPU Software Fallback (OpenH264 / libvpx / SVT)",
+        }
+    }
+
+    #[inline]
+    pub const fn is_hardware(self) -> bool {
+        !matches!(self, Self::Software)
+    }
+}
+
+/// Probed local video encoder entry presented in Encoder Rack and Settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiEncoderCapability {
+    pub backend: UiEncoderBackend,
+    pub display_name: String,
+    pub gpu_id: Option<String>,
+    pub gpu_class: Option<UiGpuClass>,
+    pub supported_codecs: Vec<UiVideoCodec>,
+    pub vram_fps_tradeoff: String,
+    pub is_hardware: bool,
+    pub available: bool,
+}
+
+/// Discoverable local audio input or output device surfaced in `Settings → Audio`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiAudioDeviceInfo {
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// Aggregated GPU, encoder, and audio device capabilities probed at startup.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UiHardwareCapabilities {
+    pub gpus: Vec<UiGpuInfo>,
+    pub encoders: Vec<UiEncoderCapability>,
+    pub audio_inputs: Vec<UiAudioDeviceInfo>,
+    pub audio_outputs: Vec<UiAudioDeviceInfo>,
+    pub should_prompt_gpu_selection: bool,
+    pub recommended_ui_gpu_id: Option<String>,
+}
+
+impl UiHardwareCapabilities {
+    /// Returns ONLY locally available encoders with at least one supported codec.
+    pub fn available_encoders(&self) -> Vec<&UiEncoderCapability> {
+        self.encoders
+            .iter()
+            .filter(|e| e.available && !e.supported_codecs.is_empty())
+            .collect()
+    }
+
+    /// Filters available encoders to backends supporting `codec`.
+    pub fn available_encoders_for_codec(&self, codec: UiVideoCodec) -> Vec<&UiEncoderCapability> {
+        self.available_encoders()
+            .into_iter()
+            .filter(|e| e.supported_codecs.contains(&codec))
+            .collect()
+    }
+
+    /// Returns `true` when at least one available *hardware* encoder supports `codec`.
+    #[inline]
+    pub fn has_hardware_codec(&self, codec: UiVideoCodec) -> bool {
+        self.encoders
+            .iter()
+            .any(|e| e.available && e.is_hardware && e.supported_codecs.contains(&codec))
+    }
+
+    /// Returns whether `codec` is selectable for screensharing on this host.
+    ///
+    /// `AV1` is strictly hardware-gated so GPUs without HW AV1 (e.g. Turing GTX 1650 SUPER)
+    /// do not expose AV1 as an active option.
+    #[inline]
+    pub fn is_codec_selectable(&self, codec: UiVideoCodec) -> bool {
+        match codec {
+            UiVideoCodec::Av1 => self.has_hardware_codec(UiVideoCodec::Av1),
+            UiVideoCodec::H264 | UiVideoCodec::Vp8 | UiVideoCodec::Vp9 => {
+                !self.available_encoders_for_codec(codec).is_empty()
+            }
+        }
+    }
+
+    /// Returns the ordered list of screenshare codecs selectable for this host/runtime.
+    pub fn selectable_codecs(&self) -> Vec<UiVideoCodec> {
+        UiVideoCodec::ALL
+            .into_iter()
+            .filter(|&codec| self.is_codec_selectable(codec))
+            .collect()
+    }
+
+    /// Resolves which encoder backend would actually be selected for `(preferred, codec)`.
+    pub fn resolve_active_encoder(
+        &self,
+        preferred: Option<UiEncoderBackend>,
+        codec: UiVideoCodec,
+    ) -> Option<&UiEncoderCapability> {
+        let mut candidates = self.available_encoders_for_codec(codec);
+        candidates.sort_by_key(|e| {
+            (
+                if e.is_hardware { 0u8 } else { 1u8 },
+                match e.backend {
+                    UiEncoderBackend::Nvenc => 0u8,
+                    UiEncoderBackend::Vaapi => 1u8,
+                    UiEncoderBackend::MediaFoundation => 2u8,
+                    UiEncoderBackend::Software => 3u8,
+                },
+            )
+        });
+        if let Some(pref) = preferred {
+            if let Some(found) = candidates.iter().find(|e| e.backend == pref) {
+                return Some(*found);
+            }
+        }
+        candidates.into_iter().next()
+    }
+
+    pub fn gpu_by_id(&self, id: &str) -> Option<&UiGpuInfo> {
+        self.gpus.iter().find(|g| g.id == id)
+    }
+}
+
+/// Persisted UI GPU and default encoder preferences surfaced to Settings and First-Launch modal.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UiGraphicsPrefs {
+    pub selected_ui_gpu_id: Option<String>,
+    pub selected_ui_gpu_device_id: Option<u32>,
+    pub gpu_prompt_completed: bool,
+    pub active_startup_ui_gpu_id: Option<String>,
+    pub default_encoder_backend: Option<UiEncoderBackend>,
+    pub default_screenshare_codec: Option<UiVideoCodec>,
+}
+
+impl UiGraphicsPrefs {
+    /// True when the saved UI renderer GPU differs from the adapter active for this process.
+    #[inline]
+    pub fn restart_required(&self) -> bool {
+        self.selected_ui_gpu_id != self.active_startup_ui_gpu_id
+    }
+}
+
+/// Voice fidelity profile selector (`SPEC.md` §4.4).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiVoiceProfile {
+    #[default]
+    StudioPure,
+    Balanced,
+}
+
+impl UiVoiceProfile {
+    pub const ALL: [Self; 2] = [Self::StudioPure, Self::Balanced];
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StudioPure => "Studio / Pure",
+            Self::Balanced => "Balanced Call",
+        }
+    }
+
+    #[inline]
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::StudioPure => "[STUDIO // PURE]",
+            Self::Balanced => "[BALANCED]",
+        }
+    }
+
+    #[inline]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::StudioPure => {
+                "48 kHz fullband Opus (96 kbps). WebRTC AGC, Noise Suppression, and AEC bypassed so clean microphones stay natural and uncompressed."
+            }
+            Self::Balanced => {
+                "48 kHz Opus (48 kbps) with WebRTC Acoustic Echo Cancellation (AEC) and light Noise Suppression (NS) for speakers or noisy rooms."
+            }
+        }
+    }
+}
+
+/// Microphone transmission gating mode.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum UiVoiceInputMode {
+    VoiceActivity {
+        threshold_dbfs: f32,
+        holdover_ms: u32,
+    },
+    OpenMic,
+    PushToTalk {
+        release_delay_ms: u32,
+    },
+}
+
+impl Default for UiVoiceInputMode {
+    fn default() -> Self {
+        Self::VoiceActivity {
+            threshold_dbfs: -42.0,
+            holdover_ms: 250,
+        }
+    }
+}
+
+impl UiVoiceInputMode {
+    #[inline]
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::VoiceActivity { .. } => "VAD",
+            Self::OpenMic => "OPEN MIC",
+            Self::PushToTalk { .. } => "PTT",
+        }
+    }
+}
+
+/// Global Push-to-Talk shortcut configuration & live OS portal/Raw Input binding state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiPttConfig {
+    pub preferred_trigger: String,
+    pub bound_trigger: Option<String>,
+    pub backend_status: String,
+}
+
+impl Default for UiPttConfig {
+    fn default() -> Self {
+        #[cfg(target_os = "linux")]
+        let default_trigger = "Control+Alt+v".to_owned();
+        #[cfg(target_os = "windows")]
+        let default_trigger = "F13".to_owned();
+
+        Self {
+            preferred_trigger: default_trigger,
+            bound_trigger: None,
+            backend_status: "STANDBY".to_owned(),
+        }
+    }
+}
+
+/// Throttled (~20 Hz) microphone RMS/peak meter snapshot for `Settings → Audio` & call stage.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UiMicMeter {
+    pub rms_dbfs: f32,
+    pub peak_dbfs: f32,
+    pub gate_open: bool,
+    pub testing_idle_mic: bool,
+}
+
+impl Default for UiMicMeter {
+    fn default() -> Self {
+        Self {
+            rms_dbfs: UI_SILENCE_DBFS,
+            peak_dbfs: UI_SILENCE_DBFS,
+            gate_open: false,
+            testing_idle_mic: false,
+        }
+    }
+}
+
+/// Screenshare resolution preset.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiResolutionPreset {
+    P720,
+    #[default]
+    P1080,
+    P1440,
+    Native,
+}
+
+impl UiResolutionPreset {
+    pub const ALL: [Self; 4] = [Self::P720, Self::P1080, Self::P1440, Self::Native];
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::P720 => "720P",
+            Self::P1080 => "1080P",
+            Self::P1440 => "1440P",
+            Self::Native => "NATIVE",
+        }
+    }
+}
+
+/// Screenshare frame rate preset.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiFrameRatePreset {
+    Fps15 = 15,
+    #[default]
+    Fps30 = 30,
+    Fps60 = 60,
+}
+
+impl UiFrameRatePreset {
+    pub const ALL: [Self; 3] = [Self::Fps15, Self::Fps30, Self::Fps60];
+
+    #[inline]
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fps15 => "15 FPS",
+            Self::Fps30 => "30 FPS",
+            Self::Fps60 => "60 FPS",
+        }
+    }
+}
+
+/// Discoverable screen/window capture target for Encoder Rack selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiCaptureTarget {
+    pub id: String,
+    pub name: String,
+    pub kind_tag: String,
+    pub resolution_label: Option<String>,
+}
+
+/// Discoverable isolated application/system audio source for `SCREEN_SHARE_AUDIO`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiAppAudioTarget {
+    pub id: String,
+    pub display_name: String,
+    pub binary_name: Option<String>,
+    pub is_system_loopback: bool,
+}
+
+/// User-selected screenshare encoder & capture parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiScreenshareConfig {
+    pub codec: UiVideoCodec,
+    pub resolution: UiResolutionPreset,
+    pub fps: UiFrameRatePreset,
+    pub max_bitrate_bps: u64,
+    pub simulcast: bool,
+    pub preferred_backend: Option<UiEncoderBackend>,
+    pub include_system_audio: bool,
+    pub selected_capture_target_id: Option<String>,
+    pub selected_audio_target_id: Option<String>,
+}
+
+impl Default for UiScreenshareConfig {
+    fn default() -> Self {
+        Self {
+            codec: UiVideoCodec::H264,
+            resolution: UiResolutionPreset::P1080,
+            fps: UiFrameRatePreset::Fps30,
+            max_bitrate_bps: recommended_bitrate_bps(
+                UiResolutionPreset::P1080,
+                UiFrameRatePreset::Fps30,
+            ),
+            simulcast: false,
+            preferred_backend: None,
+            include_system_audio: true,
+            selected_capture_target_id: None,
+            selected_audio_target_id: None,
+        }
+    }
+}
+
+/// Active resolved screenshare plan reported back from `RtcActor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiResolvedScreensharePlan {
+    pub config: UiScreenshareConfig,
+    pub selected_encoder_backend: UiEncoderBackend,
+    pub selected_encoder_name: String,
+    pub fallback_reason: Option<String>,
+}
+
+/// Lifecycle state of the active MatrixRTC call.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum UiCallConnectionState {
+    #[default]
+    Idle,
+    DiscoveringFocus,
+    Joining,
+    Connected,
+    Reconnecting,
+    Failed(String),
+}
+
+impl UiCallConnectionState {
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        matches!(
+            self,
+            Self::DiscoveringFocus | Self::Joining | Self::Connected | Self::Reconnecting
+        )
+    }
+
+    #[inline]
+    pub const fn tag(&self) -> &'static str {
+        match self {
+            Self::Idle => "[CALL: IDLE]",
+            Self::DiscoveringFocus => "[CALL: DISCOVERING]",
+            Self::Joining => "[CALL: JOINING]",
+            Self::Connected => "[CALL: LIVE]",
+            Self::Reconnecting => "[CALL: RECONNECTING]",
+            Self::Failed(_) => "[CALL: FAILED]",
+        }
+    }
+}
+
+/// Honest end-to-end encryption lock state for the active RTC call.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum UiCallE2eeStatus {
+    #[default]
+    Unencrypted,
+    NegotiatingKeys {
+        keys_installed: usize,
+        expected_peers: usize,
+    },
+    Locked {
+        cipher: String,
+        peers_verified: usize,
+    },
+    Error {
+        reason: String,
+    },
+}
+
+impl UiCallE2eeStatus {
+    #[inline]
+    pub const fn tag(&self) -> &'static str {
+        match self {
+            Self::Unencrypted => "[E2EE: OFF]",
+            Self::NegotiatingKeys { .. } => "[E2EE: SYNCING]",
+            Self::Locked { .. } => "[E2EE: LOCKED]",
+            Self::Error { .. } => "[E2EE: ERROR]",
+        }
+    }
+}
+
+/// Live 1 Hz telemetry snapshot rendered in the monochrome call HUD.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiCallTelemetry {
+    pub video_codec: Option<UiVideoCodec>,
+    pub audio_codec: String,
+    pub resolution: Option<(u32, u32)>,
+    pub fps: f32,
+    pub video_bitrate_kbps: u32,
+    pub audio_bitrate_kbps: u32,
+    pub rtt_ms: Option<u32>,
+    pub packet_loss_pct: f32,
+    pub encoder_backend: Option<UiEncoderBackend>,
+    pub encoder_implementation: Option<String>,
+    pub e2ee_status: UiCallE2eeStatus,
+    pub sample_timestamp_ms: u64,
+}
+
+impl Default for UiCallTelemetry {
+    fn default() -> Self {
+        Self {
+            video_codec: None,
+            audio_codec: "opus".to_owned(),
+            resolution: None,
+            fps: 0.0,
+            video_bitrate_kbps: 0,
+            audio_bitrate_kbps: 0,
+            rtt_ms: None,
+            packet_loss_pct: 0.0,
+            encoder_backend: None,
+            encoder_implementation: None,
+            e2ee_status: UiCallE2eeStatus::Unencrypted,
+            sample_timestamp_ms: 0,
+        }
+    }
+}
+
+impl UiCallTelemetry {
+    /// Formats a deterministic tabular monospace telemetry readout for the Call Stage HUD.
+    pub fn format_hud_line(&self) -> String {
+        let codec_str =
+            self.video_codec
+                .map(UiVideoCodec::label)
+                .unwrap_or(if self.audio_codec.is_empty() {
+                    "---"
+                } else {
+                    "OPUS"
+                });
+        let res_str = match self.resolution {
+            Some((w, h)) => format!("{w}x{h}"),
+            None => "---".to_owned(),
+        };
+        let fps_str = if self.fps > 0.0 {
+            format!("{:.0}", self.fps.round())
+        } else {
+            "--".to_owned()
+        };
+        let total_kbps = self
+            .video_bitrate_kbps
+            .saturating_add(self.audio_bitrate_kbps);
+        let rtt_str = match self.rtt_ms {
+            Some(ms) => format!("{ms}ms"),
+            None => "--".to_owned(),
+        };
+        let backend_str = if self.video_codec.is_some()
+            && (is_software_impl_name(self.encoder_implementation.as_deref())
+                || matches!(self.encoder_backend, Some(UiEncoderBackend::Software)))
+        {
+            "CPU (SW)"
+        } else {
+            self.encoder_backend
+                .map(UiEncoderBackend::short_tag)
+                .unwrap_or("OPUS")
+        };
+
+        format!(
+            "CODEC: {codec_str} | RES: {res_str} | FPS: {fps_str} | RATE: {total_kbps} kbps | RTT: {rtt_str} | LOSS: {:.1}% | ENC: {backend_str}",
+            self.packet_loss_pct.clamp(0.0, 100.0)
+        )
+    }
+
+    /// Formats a concise one-line telemetry summary for collapsed Call Stage headers.
+    pub fn format_compact_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some((w, h)) = self.resolution {
+            if self.fps > 0.0 {
+                parts.push(format!("{w}x{h} · {:.0}fps", self.fps.round()));
+            } else {
+                parts.push(format!("{w}x{h}"));
+            }
+        } else {
+            parts.push("Opus 48kHz".to_owned());
+        }
+        if let Some(ms) = self.rtt_ms {
+            parts.push(format!("{ms}ms"));
+        }
+        parts.join(" · ")
+    }
+}
+
+fn is_software_impl_name(impl_name: Option<&str>) -> bool {
+    let Some(name) = impl_name else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.contains("openh264")
+        || lower.contains("libvpx")
+        || lower.contains("libaom")
+        || lower.contains("svt")
+        || lower.contains("software")
+        || lower.contains("x264")
+}
+
+/// Independent per-participant Voice, Stream Audio, and Soundboard mute snapshot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UiParticipantAudio {
+    pub voice_volume: f32,
+    pub voice_muted: bool,
+    pub stream_volume: f32,
+    pub stream_muted: bool,
+    pub soundboard_muted: bool,
+}
+
+impl Default for UiParticipantAudio {
+    fn default() -> Self {
+        Self {
+            voice_volume: 1.0,
+            voice_muted: false,
+            stream_volume: 1.0,
+            stream_muted: false,
+            soundboard_muted: false,
+        }
+    }
+}
+
+/// Remote participant state rendered in Call Stage & Audio Mixer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiParticipantState {
+    pub participant_id: String,
+    pub user_id: String,
+    pub device_id: String,
+    pub display_name: String,
+    pub audio: UiParticipantAudio,
+    pub is_speaking: bool,
+    pub mic_muted_remotely: bool,
+    pub has_screenshare_video: bool,
+    pub has_screenshare_audio: bool,
+    pub e2ee_key_installed: bool,
+}
+
+/// Default local soundboard master output volume scalar (`0.0..=1.0`).
+pub const DEFAULT_UI_SOUNDBOARD_VOLUME: f32 = 0.8;
+
+/// Complete UI-facing RTC & hardware state snapshot mirrored from `rtc_host`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiRtcState {
+    pub connection: UiCallConnectionState,
+    pub active_room_id: Option<String>,
+    pub local_participant_id: Option<String>,
+    pub mic_muted: bool,
+    pub deafened: bool,
+    pub voice_profile: UiVoiceProfile,
+    pub voice_input_mode: UiVoiceInputMode,
+    pub ptt_pressed: bool,
+    pub ptt_config: UiPttConfig,
+    pub active_screenshare: Option<UiResolvedScreensharePlan>,
+    pub participants: BTreeMap<String, UiParticipantState>,
+    pub telemetry: UiCallTelemetry,
+    pub hardware: UiHardwareCapabilities,
+    pub graphics_prefs: UiGraphicsPrefs,
+    pub selected_audio_input: Option<String>,
+    pub selected_audio_output: Option<String>,
+    pub capture_targets: Vec<UiCaptureTarget>,
+    pub audio_targets: Vec<UiAppAudioTarget>,
+    pub soundboard_master_volume: f32,
+    pub soundboard_muted_users: BTreeSet<String>,
+    pub last_error: Option<String>,
+}
+
+impl Default for UiRtcState {
+    fn default() -> Self {
+        Self {
+            connection: UiCallConnectionState::default(),
+            active_room_id: None,
+            local_participant_id: None,
+            mic_muted: false,
+            deafened: false,
+            voice_profile: UiVoiceProfile::default(),
+            voice_input_mode: UiVoiceInputMode::default(),
+            ptt_pressed: false,
+            ptt_config: UiPttConfig::default(),
+            active_screenshare: None,
+            participants: BTreeMap::new(),
+            telemetry: UiCallTelemetry::default(),
+            hardware: UiHardwareCapabilities::default(),
+            graphics_prefs: UiGraphicsPrefs::default(),
+            selected_audio_input: None,
+            selected_audio_output: None,
+            capture_targets: Vec::new(),
+            audio_targets: Vec::new(),
+            soundboard_master_volume: DEFAULT_UI_SOUNDBOARD_VOLUME,
+            soundboard_muted_users: BTreeSet::new(),
+            last_error: None,
+        }
+    }
+}
+
+/// Pixel memory layout transferred across the zero-Tokio `VideoViewport` mailbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiPixelFormat {
+    Nv12,
+    I420,
+    Bgra,
+}
+
+impl UiPixelFormat {
+    #[inline]
+    pub const fn plane_count(self) -> usize {
+        match self {
+            Self::Nv12 => 2,
+            Self::I420 => 3,
+            Self::Bgra => 1,
+        }
+    }
+
+    #[inline]
+    pub const fn requires_even_dimensions(self) -> bool {
+        matches!(self, Self::Nv12 | Self::I420)
+    }
+}
+
+/// Validated raw video frame transferred from `rtc_host` to `VideoViewport` with zero Tokio types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiVideoFrame {
+    format: UiPixelFormat,
+    width: u32,
+    height: u32,
+    strides: [u32; 3],
+    plane_offsets: [usize; 3],
+    plane_sizes: [usize; 3],
+    data: Vec<u8>,
+    timestamp_us: u64,
+}
+
+impl UiVideoFrame {
+    /// Constructs and validates plane bounds/strides for `NV12`, `I420`, or `BGRA`.
+    pub fn new(
+        format: UiPixelFormat,
+        width: u32,
+        height: u32,
+        strides: [u32; 3],
+        data: Vec<u8>,
+        timestamp_us: u64,
+    ) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err(format!("invalid zero frame dimensions {width}x{height}"));
+        }
+        if width > MAX_UI_VIDEO_DIM || height > MAX_UI_VIDEO_DIM {
+            return Err(format!(
+                "frame dimensions {width}x{height} exceed {MAX_UI_VIDEO_DIM}"
+            ));
+        }
+        if format.requires_even_dimensions()
+            && (!width.is_multiple_of(2) || !height.is_multiple_of(2))
+        {
+            return Err(format!(
+                "subsampled YUV frame requires even dimensions, got {width}x{height}"
+            ));
+        }
+
+        let plane_count = format.plane_count();
+        let mut plane_offsets = [0usize; 3];
+        let mut plane_sizes = [0usize; 3];
+        let mut cursor = 0usize;
+
+        for (plane, &stride) in strides.iter().enumerate() {
+            if plane >= plane_count {
+                continue;
+            }
+            let min_stride = match (format, plane) {
+                (UiPixelFormat::Bgra, 0) => width.checked_mul(4).ok_or("stride overflow")?,
+                (UiPixelFormat::Nv12, 0 | 1) => width,
+                (UiPixelFormat::I420, 0) => width,
+                (UiPixelFormat::I420, 1 | 2) => width / 2,
+                _ => return Err("invalid plane index".to_owned()),
+            };
+            if stride < min_stride {
+                return Err(format!(
+                    "plane {plane} stride {stride} smaller than minimum {min_stride}"
+                ));
+            }
+            let rows = match (format, plane) {
+                (UiPixelFormat::Bgra, 0) => height,
+                (UiPixelFormat::Nv12, 0) => height,
+                (UiPixelFormat::Nv12, 1) => height / 2,
+                (UiPixelFormat::I420, 0) => height,
+                (UiPixelFormat::I420, 1 | 2) => height / 2,
+                _ => return Err("invalid plane index".to_owned()),
+            };
+            let bytes = (stride as usize)
+                .checked_mul(rows as usize)
+                .ok_or("plane byte size overflow")?;
+            plane_offsets[plane] = cursor;
+            plane_sizes[plane] = bytes;
+            cursor = cursor
+                .checked_add(bytes)
+                .ok_or("total frame byte size overflow")?;
+        }
+
+        if data.len() < cursor {
+            return Err(format!(
+                "frame buffer too small: need {cursor} bytes, got {}",
+                data.len()
+            ));
+        }
+
+        Ok(Self {
+            format,
+            width,
+            height,
+            strides,
+            plane_offsets,
+            plane_sizes,
+            data,
+            timestamp_us,
+        })
+    }
+
+    #[inline]
+    pub const fn format(&self) -> UiPixelFormat {
+        self.format
+    }
+
+    #[inline]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[inline]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[inline]
+    pub const fn strides(&self) -> [u32; 3] {
+        self.strides
+    }
+
+    #[inline]
+    pub const fn stride(&self, plane: usize) -> u32 {
+        if plane < 3 {
+            self.strides[plane]
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub const fn timestamp_us(&self) -> u64 {
+        self.timestamp_us
+    }
+
+    #[inline]
+    pub fn plane(&self, index: usize) -> Option<&[u8]> {
+        if index >= self.format.plane_count() {
+            return None;
+        }
+        let start = self.plane_offsets[index];
+        let end = start.checked_add(self.plane_sizes[index])?;
+        self.data.get(start..end)
+    }
+}
+
+struct VideoSlotState {
+    latest: Option<UiVideoFrame>,
+    closed: bool,
+    dropped_total: u64,
+}
+
+/// Zero-Tokio 1-slot drop-oldest producer handle for pushing decoded video frames to GPUI.
+#[derive(Clone)]
+pub struct UiVideoFrameSender {
+    state: Arc<Mutex<VideoSlotState>>,
+    notify_tx: flume::Sender<()>,
+}
+
+/// Zero-Tokio 1-slot drop-oldest consumer handle awaited directly on GPUI's `background_executor()`.
+#[derive(Clone)]
+pub struct UiVideoFrameReceiver {
+    state: Arc<Mutex<VideoSlotState>>,
+    notify_rx: flume::Receiver<()>,
+}
+
+/// Creates a bounded 1-slot latest-frame video mailbox without any Tokio dependency.
+pub fn create_ui_video_slot() -> (UiVideoFrameSender, UiVideoFrameReceiver) {
+    let state = Arc::new(Mutex::new(VideoSlotState {
+        latest: None,
+        closed: false,
+        dropped_total: 0,
+    }));
+    let (notify_tx, notify_rx) = flume::bounded(1);
+    (
+        UiVideoFrameSender {
+            state: Arc::clone(&state),
+            notify_tx,
+        },
+        UiVideoFrameReceiver { state, notify_rx },
+    )
+}
+
+/// Error returned when sending to a closed [`UiVideoFrameSender`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiVideoSlotClosed;
+
+impl std::fmt::Display for UiVideoSlotClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("video frame slot closed")
+    }
+}
+
+impl std::error::Error for UiVideoSlotClosed {}
+
+impl UiVideoFrameSender {
+    /// Stores `frame` in the latest-frame slot (overwriting any unread stale frame) and wakes GPUI.
+    ///
+    /// Returns `Ok(true)` if an older unread frame was overwritten, `Ok(false)` if slot was empty,
+    /// or `Err(UiVideoSlotClosed)` if the slot was closed.
+    pub fn send_latest(&self, frame: UiVideoFrame) -> Result<bool, UiVideoSlotClosed> {
+        let replaced = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.closed {
+                return Err(UiVideoSlotClosed);
+            }
+            let was_occupied = guard.latest.is_some();
+            if was_occupied {
+                guard.dropped_total = guard.dropped_total.saturating_add(1);
+            }
+            guard.latest = Some(frame);
+            was_occupied
+        };
+        let _ = self.notify_tx.try_send(());
+        Ok(replaced)
+    }
+
+    /// Drops any unread frame currently buffered in the 1-slot mailbox without closing the slot.
+    pub fn clear_pending(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.latest = None;
+    }
+
+    /// Marks the stream closed and wakes any awaiting receiver.
+    pub fn close(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.closed = true;
+        guard.latest = None;
+        let _ = self.notify_tx.try_send(());
+    }
+}
+
+impl UiVideoFrameReceiver {
+    /// Takes the latest queued frame if available without blocking.
+    pub fn take_latest(&self) -> Option<UiVideoFrame> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.latest.take()
+    }
+
+    /// Asynchronously waits for the next latest video frame (compatible with GPUI `background_executor`).
+    pub async fn recv_latest_async(&self) -> Option<UiVideoFrame> {
+        loop {
+            let is_closed = {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(frame) = guard.latest.take() {
+                    return Some(frame);
+                }
+                guard.closed
+            };
+            if is_closed {
+                return None;
+            }
+            if self.notify_rx.recv_async().await.is_err() {
+                return self.take_latest();
+            }
+        }
+    }
+
+    pub fn dropped_total(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .dropped_total
+    }
+}
+
+/// Commands sent non-blockingly from `ratrix-ui` to `crates/ratrix/src/rtc_host.rs`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RtcViewCommand {
+    JoinCall {
+        room_id: String,
+    },
+    LeaveCall,
+    SetMicMuted(bool),
+    SetDeafened(bool),
+    SetVoiceProfile(UiVoiceProfile),
+    SetVoiceInputMode(UiVoiceInputMode),
+    SetPttShortcut(String),
+    SetPttPressed(bool),
+    SetIdleMicTest(bool),
+    SetAudioInputDevice(Option<String>),
+    SetAudioOutputDevice(Option<String>),
+    RefreshAudioDevices,
+    RefreshCaptureTargets,
+    StartScreenshare(UiScreenshareConfig),
+    UpdateScreenshare(UiScreenshareConfig),
+    StopScreenshare,
+    SetLocalScreensharePreviewEnabled(bool),
+    SetParticipantVoiceVolume {
+        participant_id: String,
+        volume: f32,
+    },
+    SetParticipantVoiceMuted {
+        participant_id: String,
+        muted: bool,
+    },
+    SetParticipantStreamVolume {
+        participant_id: String,
+        volume: f32,
+    },
+    SetParticipantStreamMuted {
+        participant_id: String,
+        muted: bool,
+    },
+    PlaySoundboardClip {
+        url: String,
+        shortcode: String,
+    },
+    SetSoundboardMasterVolume(f32),
+    SetParticipantSoundboardMuted {
+        user_id: String,
+        muted: bool,
+    },
+    StopAllSoundboard,
+    SaveGraphicsPreferences {
+        ui_gpu_id: Option<String>,
+        ui_gpu_device_id: Option<u32>,
+        default_encoder: Option<UiEncoderBackend>,
+        mark_prompt_completed: bool,
+    },
+    DismissError,
+    Shutdown,
+}
+
+/// Events emitted from `crates/ratrix/src/rtc_host.rs` back into GPUI's foreground coordinator.
+pub enum RtcViewEvent {
+    StateChanged(Arc<UiRtcState>),
+    TelemetryTick(UiCallTelemetry),
+    MicLevelUpdated(UiMicMeter),
+    RemoteVideoTrackAttached {
+        participant_id: String,
+        track_id: String,
+        frames: UiVideoFrameReceiver,
+    },
+    RemoteVideoTrackDetached {
+        participant_id: String,
+        track_id: String,
+    },
+    LocalScreensharePreviewAttached {
+        frames: UiVideoFrameReceiver,
+    },
+    LocalScreensharePreviewDetached,
+    SoundboardPlaybackStarted {
+        shortcode: String,
+        sender_user_id: String,
+        duration_ms: u64,
+        is_local: bool,
+    },
+    ErrorOccurred {
+        scope: String,
+        message: String,
+    },
+}
+
+/// Foreground GPUI handle for dispatching [`RtcViewCommand`]s and receiving [`RtcViewEvent`]s.
+#[derive(Clone)]
+pub struct RtcViewBridge {
+    pub cmd_tx: flume::Sender<RtcViewCommand>,
+    pub evt_rx: flume::Receiver<RtcViewEvent>,
+}
+
+impl RtcViewBridge {
+    /// Non-blocking dispatch suitable for GPUI button, slider, and modal callbacks.
+    pub fn send(&self, cmd: RtcViewCommand) {
+        if let Err(err) = self.cmd_tx.try_send(cmd) {
+            tracing::debug!(?err, "Dropped RtcViewCommand (channel full or closed)");
+        }
+    }
+
+    /// Creates a disconnected no-op bridge for standalone tests and layout previews.
+    pub fn noop() -> Self {
+        let (bridge, _endpoints) = create_rtc_view_bridge();
+        bridge
+    }
+}
+
+/// Background worker endpoints consumed by `crates/ratrix/src/rtc_host.rs`.
+pub struct RtcViewWorkerEndpoints {
+    pub cmd_rx: flume::Receiver<RtcViewCommand>,
+    pub evt_tx: flume::Sender<RtcViewEvent>,
+}
+
+/// Creates a bounded [`RtcViewBridge`] / [`RtcViewWorkerEndpoints`] pair.
+pub fn create_rtc_view_bridge() -> (RtcViewBridge, RtcViewWorkerEndpoints) {
+    let (cmd_tx, cmd_rx) = flume::bounded(RTC_VIEW_CMD_CAPACITY);
+    let (evt_tx, evt_rx) = flume::bounded(RTC_VIEW_EVT_CAPACITY);
+    (
+        RtcViewBridge { cmd_tx, evt_rx },
+        RtcViewWorkerEndpoints { cmd_rx, evt_tx },
+    )
+}
+
+/// Conditional First-Launch Dual-GPU Modal rule (`SPEC.md` §4.3):
+/// shown ONLY when BOTH an iGPU and dGPU were detected AND no preference has been saved yet.
+#[inline]
+pub fn should_show_dual_gpu_modal(
+    hardware: &UiHardwareCapabilities,
+    prefs: &UiGraphicsPrefs,
+) -> bool {
+    hardware.should_prompt_gpu_selection
+        && !prefs.gpu_prompt_completed
+        && prefs.selected_ui_gpu_id.is_none()
+}
+
+/// Recommended starting bitrate in bps for a `(UiResolutionPreset, UiFrameRatePreset)` pair.
+#[inline]
+pub const fn recommended_bitrate_bps(
+    resolution: UiResolutionPreset,
+    fps: UiFrameRatePreset,
+) -> u64 {
+    match (resolution, fps) {
+        (UiResolutionPreset::P720, UiFrameRatePreset::Fps15) => 1_200_000,
+        (UiResolutionPreset::P720, UiFrameRatePreset::Fps30) => 2_200_000,
+        (UiResolutionPreset::P720, UiFrameRatePreset::Fps60) => 3_500_000,
+        (UiResolutionPreset::P1080, UiFrameRatePreset::Fps15) => 2_500_000,
+        (UiResolutionPreset::P1080, UiFrameRatePreset::Fps30) => 4_500_000,
+        (UiResolutionPreset::P1080, UiFrameRatePreset::Fps60) => 6_500_000,
+        (UiResolutionPreset::P1440, UiFrameRatePreset::Fps15) => 4_000_000,
+        (UiResolutionPreset::P1440, UiFrameRatePreset::Fps30) => 7_000_000,
+        (UiResolutionPreset::P1440, UiFrameRatePreset::Fps60) => 10_000_000,
+        (UiResolutionPreset::Native, UiFrameRatePreset::Fps15) => 5_000_000,
+        (UiResolutionPreset::Native, UiFrameRatePreset::Fps30) => 8_000_000,
+        (UiResolutionPreset::Native, UiFrameRatePreset::Fps60) => 12_000_000,
+    }
+}
+
+/// Parses a user-entered bitrate string (e.g. `"6000"` kbps or `"6.5M"` / `"6500 kbps"`) into bps.
+pub fn parse_bitrate_input_bps(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Err("Enter a bitrate between 250 kbps and 25000 kbps.".to_owned());
+    }
+
+    let bps = if let Some(num_str) = trimmed
+        .strip_suffix("mbps")
+        .or_else(|| trimmed.strip_suffix('m'))
+    {
+        let mbps: f64 = num_str
+            .trim()
+            .parse()
+            .map_err(|_| "Invalid Mbps bitrate number.".to_owned())?;
+        if !mbps.is_finite() || mbps <= 0.0 {
+            return Err("Bitrate must be positive.".to_owned());
+        }
+        (mbps * 1_000_000.0).round() as u64
+    } else {
+        let num_str = trimmed
+            .strip_suffix("kbps")
+            .or_else(|| trimmed.strip_suffix('k'))
+            .unwrap_or(&trimmed)
+            .trim();
+        let kbps: f64 = num_str
+            .parse()
+            .map_err(|_| "Invalid kbps bitrate number.".to_owned())?;
+        if !kbps.is_finite() || kbps <= 0.0 {
+            return Err("Bitrate must be positive.".to_owned());
+        }
+        (kbps * 1_000.0).round() as u64
+    };
+
+    if !(MIN_BITRATE_BPS..=MAX_BITRATE_BPS).contains(&bps) {
+        return Err(format!(
+            "Bitrate must be between {} kbps and {} kbps.",
+            MIN_BITRATE_BPS / 1_000,
+            MAX_BITRATE_BPS / 1_000
+        ));
+    }
+    Ok(bps)
+}
+
+/// Normalizes a dBFS reading (`UI_METER_FLOOR_DBFS..=0.0`) into `0.0..=1.0`.
+#[inline]
+pub fn dbfs_to_meter_fraction(dbfs: f32) -> f32 {
+    if !dbfs.is_finite() {
+        return 0.0;
+    }
+    ((dbfs - UI_METER_FLOOR_DBFS) / (0.0 - UI_METER_FLOOR_DBFS)).clamp(0.0, 1.0)
+}
+
+/// Maps a normalized `0.0..=1.0` meter fraction back to dBFS (`UI_METER_FLOOR_DBFS..=0.0`).
+#[inline]
+pub fn meter_fraction_to_dbfs(fraction: f32) -> f32 {
+    let clamped = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    UI_METER_FLOOR_DBFS + clamped * (0.0 - UI_METER_FLOOR_DBFS)
+}
+
+/// Formats a `0.0..=2.0` participant volume scalar as `"0%"`..`"200%"`.
+#[inline]
+pub fn format_volume_percent(volume: f32) -> String {
+    let clamped = if volume.is_finite() {
+        volume.clamp(MIN_PARTICIPANT_VOL, MAX_PARTICIPANT_VOL)
+    } else {
+        1.0
+    };
+    format!("{:.0}%", (clamped * 100.0).round())
+}
+
+/// Formats a `0.0..=1.0` soundboard master volume scalar as `"0%"`..`"100%"`.
+#[inline]
+pub fn format_soundboard_volume_percent(volume: f32) -> String {
+    let clamped = if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_UI_SOUNDBOARD_VOLUME
+    };
+    format!("{:.0}%", (clamped * 100.0).round())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_gpu(id: &str, class: UiGpuClass, vendor: UiGpuVendor, dev_id: u32) -> UiGpuInfo {
+        UiGpuInfo {
+            id: id.to_owned(),
+            name: format!("{id} GPU"),
+            vendor,
+            vendor_id: 0x8086,
+            device_id: dev_id,
+            class,
+            dedicated_vram_mb: None,
+            driver_name: None,
+            tradeoff_description: class.tradeoff_description().to_owned(),
+        }
+    }
+
+    #[test]
+    fn dual_gpu_modal_trigger_matrix() {
+        let single_gpu = UiHardwareCapabilities {
+            gpus: vec![sample_gpu(
+                "igpu",
+                UiGpuClass::Integrated,
+                UiGpuVendor::Intel,
+                1,
+            )],
+            encoders: vec![],
+            should_prompt_gpu_selection: false,
+            recommended_ui_gpu_id: Some("igpu".to_owned()),
+            ..Default::default()
+        };
+        let dual_gpu = UiHardwareCapabilities {
+            gpus: vec![
+                sample_gpu("igpu", UiGpuClass::Integrated, UiGpuVendor::Intel, 1),
+                sample_gpu("dgpu", UiGpuClass::Discrete, UiGpuVendor::Nvidia, 2),
+            ],
+            encoders: vec![],
+            should_prompt_gpu_selection: true,
+            recommended_ui_gpu_id: Some("igpu".to_owned()),
+            ..Default::default()
+        };
+
+        let fresh_prefs = UiGraphicsPrefs::default();
+        assert!(!should_show_dual_gpu_modal(&single_gpu, &fresh_prefs));
+        assert!(should_show_dual_gpu_modal(&dual_gpu, &fresh_prefs));
+
+        let completed_prefs = UiGraphicsPrefs {
+            gpu_prompt_completed: true,
+            ..Default::default()
+        };
+        assert!(!should_show_dual_gpu_modal(&dual_gpu, &completed_prefs));
+
+        let saved_gpu_prefs = UiGraphicsPrefs {
+            selected_ui_gpu_id: Some("igpu".to_owned()),
+            ..Default::default()
+        };
+        assert!(!should_show_dual_gpu_modal(&dual_gpu, &saved_gpu_prefs));
+    }
+
+    #[test]
+    fn bitrate_input_parsing_and_bounds() {
+        assert_eq!(parse_bitrate_input_bps("6000").unwrap(), 6_000_000);
+        assert_eq!(parse_bitrate_input_bps("6500 kbps").unwrap(), 6_500_000);
+        assert_eq!(parse_bitrate_input_bps("6.5M").unwrap(), 6_500_000);
+        assert_eq!(parse_bitrate_input_bps("25 mbps").unwrap(), 25_000_000);
+        assert_eq!(parse_bitrate_input_bps("250").unwrap(), 250_000);
+
+        assert!(parse_bitrate_input_bps("").is_err());
+        assert!(parse_bitrate_input_bps("100").is_err());
+        assert!(parse_bitrate_input_bps("30000").is_err());
+        assert!(parse_bitrate_input_bps("abc").is_err());
+    }
+
+    #[test]
+    fn dbfs_normalization_and_volume_formatting() {
+        assert_eq!(dbfs_to_meter_fraction(-80.0), 0.0);
+        assert_eq!(dbfs_to_meter_fraction(-120.0), 0.0);
+        assert_eq!(dbfs_to_meter_fraction(0.0), 1.0);
+        assert!((dbfs_to_meter_fraction(-40.0) - 0.5).abs() < 0.001);
+        assert!((meter_fraction_to_dbfs(0.5) - (-40.0)).abs() < 0.001);
+
+        assert_eq!(format_volume_percent(0.0), "0%");
+        assert_eq!(format_volume_percent(1.0), "100%");
+        assert_eq!(format_volume_percent(2.0), "200%");
+        assert_eq!(format_volume_percent(5.0), "200%");
+
+        assert_eq!(format_soundboard_volume_percent(0.0), "0%");
+        assert_eq!(format_soundboard_volume_percent(0.8), "80%");
+        assert_eq!(format_soundboard_volume_percent(1.5), "100%");
+        assert_eq!(format_soundboard_volume_percent(f32::NAN), "80%");
+    }
+
+    #[test]
+    fn ui_video_frame_validation_and_slot_coalescing() {
+        assert!(
+            UiVideoFrame::new(UiPixelFormat::Nv12, 63, 32, [64, 64, 0], vec![0; 4096], 0).is_err()
+        );
+        assert!(UiVideoFrame::new(UiPixelFormat::Bgra, 0, 10, [0, 0, 0], vec![], 0).is_err());
+        assert!(
+            UiVideoFrame::new(UiPixelFormat::I420, 64, 32, [64, 30, 32], vec![0; 4096], 0).is_err()
+        );
+
+        let f1 =
+            UiVideoFrame::new(UiPixelFormat::Bgra, 4, 4, [16, 0, 0], vec![1; 64], 100).unwrap();
+        let f2 =
+            UiVideoFrame::new(UiPixelFormat::Bgra, 4, 4, [16, 0, 0], vec![2; 64], 200).unwrap();
+
+        let (tx, rx) = create_ui_video_slot();
+        assert_eq!(tx.send_latest(f1), Ok(false));
+        assert_eq!(tx.send_latest(f2), Ok(true));
+        assert_eq!(rx.dropped_total(), 1);
+
+        let latest = rx.take_latest().expect("latest frame present");
+        assert_eq!(latest.timestamp_us(), 200);
+        assert!(rx.take_latest().is_none());
+
+        tx.close();
+        let f3 =
+            UiVideoFrame::new(UiPixelFormat::Bgra, 4, 4, [16, 0, 0], vec![3; 64], 300).unwrap();
+        assert!(tx.send_latest(f3).is_err());
+    }
+
+    #[test]
+    fn telemetry_hud_line_formats_cleanly() {
+        let t = UiCallTelemetry {
+            video_codec: Some(UiVideoCodec::H264),
+            audio_codec: "opus".to_owned(),
+            resolution: Some((1920, 1080)),
+            fps: 60.0,
+            video_bitrate_kbps: 6000,
+            audio_bitrate_kbps: 96,
+            rtt_ms: Some(12),
+            packet_loss_pct: 0.5,
+            encoder_backend: Some(UiEncoderBackend::Vaapi),
+            encoder_implementation: None,
+            e2ee_status: UiCallE2eeStatus::Locked {
+                cipher: "AES-GCM".to_owned(),
+                peers_verified: 1,
+            },
+            sample_timestamp_ms: 1000,
+        };
+        assert_eq!(
+            t.format_hud_line(),
+            "CODEC: H.264 | RES: 1920x1080 | FPS: 60 | RATE: 6096 kbps | RTT: 12ms | LOSS: 0.5% | ENC: VA-API"
+        );
+        assert_eq!(t.format_compact_summary(), "1920x1080 · 60fps · 12ms");
+
+        let audio_only = UiCallTelemetry {
+            rtt_ms: Some(18),
+            ..Default::default()
+        };
+        assert_eq!(audio_only.format_compact_summary(), "Opus 48kHz · 18ms");
+        assert_eq!(
+            UiCallTelemetry::default().format_compact_summary(),
+            "Opus 48kHz"
+        );
+    }
+
+    #[test]
+    fn ui_gpu_display_name_deduplicates_vendor_prefixes() {
+        assert_eq!(
+            format_ui_gpu_display_name(UiGpuVendor::Nvidia, "NVIDIA GeForce GTX 1650 SUPER"),
+            "NVIDIA GeForce GTX 1650 SUPER"
+        );
+        assert_eq!(
+            format_ui_gpu_display_name(UiGpuVendor::Nvidia, "NVIDIA NVIDIA GeForce GTX 1650 SUPER"),
+            "NVIDIA GeForce GTX 1650 SUPER"
+        );
+        assert_eq!(
+            format_ui_gpu_display_name(UiGpuVendor::Nvidia, "nvidia GeForce GTX 1650 SUPER"),
+            "NVIDIA GeForce GTX 1650 SUPER"
+        );
+        assert_eq!(
+            format_ui_gpu_display_name(UiGpuVendor::Nvidia, "GeForce GTX 1650 SUPER"),
+            "NVIDIA GeForce GTX 1650 SUPER"
+        );
+        assert_eq!(
+            format_ui_gpu_display_name(UiGpuVendor::Intel, "Intel(R) UHD Graphics"),
+            "Intel(R) UHD Graphics"
+        );
+        assert_eq!(
+            format_ui_gpu_display_name(UiGpuVendor::Amd, "Radeon RX 7800 XT"),
+            "AMD Radeon RX 7800 XT"
+        );
+    }
+}

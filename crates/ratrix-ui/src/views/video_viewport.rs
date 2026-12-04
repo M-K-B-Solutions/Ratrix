@@ -1,0 +1,997 @@
+//! Isolated, double-buffered `VideoViewport` GPUI element (`SPEC.md` §3 & §4.4).
+//!
+//! Decodes incoming `NV12` / `I420` / `BGRA` frames off the foreground thread on
+//! `cx.background_executor()` using SIMD (`yuv`), enforces `>= 1024x1024` dedicated
+//! atlas texture ownership so `cx.drop_image(...)` always frees GPU VRAM immediately,
+//! and keeps all video surface painting encapsulated in this single module for zero-copy
+//! GPU surface upgrades in future phases.
+
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
+use gpui::{
+    fill, px, relative, App, Bounds, ContentMask, Context, Corners, Element, ElementId, Entity,
+    GlobalElementId, IntoElement, LayoutId, Pixels, Render, RenderImage, Style, Window,
+};
+use image::{Frame, RgbaImage};
+use ratrix_theme::palette;
+use yuv::{
+    yuv420_to_bgra, yuv_nv12_to_bgra, YuvBiPlanarImage, YuvConversionMode, YuvPlanarImage,
+    YuvRange, YuvStandardMatrix,
+};
+
+use crate::{
+    rtc_bridge::{is_local_preview_stream_key, UiPixelFormat, UiVideoFrame, UiVideoFrameReceiver},
+    style::mono_rgb,
+};
+
+#[inline]
+pub(crate) fn should_retain_raw_frame_for_stream(stream_key: &(String, String)) -> bool {
+    !is_local_preview_stream_key(stream_key)
+}
+
+/// GPUI's `BladeAtlas` and `DirectXAtlas` clamp atlas pages to at least `1024x1024` and only
+/// destroy the backing GPU texture when `live_atlas_keys == 0`. Padding sub-1024px frames to
+/// `>= 1024` guarantees each video frame exclusively owns its atlas texture and frees cleanly.
+pub const MIN_ATLAS_EDGE_PX: u32 = 1024;
+
+/// Floating-point layout rectangle used for aspect-preserving fit and padded paint-rect math.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RectF {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Computes an aspect-preserving, centered display rect inside `container`.
+pub fn compute_display_rect(container: RectF, content_w: u32, content_h: u32) -> RectF {
+    if container.w <= 0.0 || container.h <= 0.0 || content_w == 0 || content_h == 0 {
+        return container;
+    }
+
+    let src_aspect = content_w as f32 / content_h as f32;
+    let dst_aspect = container.w / container.h;
+
+    if src_aspect > dst_aspect {
+        let w = container.w;
+        let h = container.w / src_aspect;
+        RectF {
+            x: container.x,
+            y: container.y + (container.h - h) * 0.5,
+            w,
+            h,
+        }
+    } else {
+        let h = container.h;
+        let w = container.h * src_aspect;
+        RectF {
+            x: container.x + (container.w - w) * 0.5,
+            y: container.y,
+            w,
+            h,
+        }
+    }
+}
+
+/// Computes the painted image bounds for a `>= 1024x1024` padded `RenderImage` anchored at
+/// `display_rect` origin so sub-1024p frames (720p/360p) never squash or shrink when clipped
+/// to `display_rect` via `window.with_content_mask(...)`.
+pub fn compute_padded_paint_rect(
+    display_rect: RectF,
+    content_w: u32,
+    content_h: u32,
+    padded_w: u32,
+    padded_h: u32,
+) -> RectF {
+    let cw = content_w.max(1) as f32;
+    let ch = content_h.max(1) as f32;
+    let pw = padded_w.max(content_w).max(1) as f32;
+    let ph = padded_h.max(content_h).max(1) as f32;
+
+    RectF {
+        x: display_rect.x,
+        y: display_rect.y,
+        w: display_rect.w * (pw / cw),
+        h: display_rect.h * (ph / ch),
+    }
+}
+
+/// CPU-decoded, atlas-ready BGRA `RenderImage` produced off the foreground thread.
+pub struct ConvertedVideoFrame {
+    pub image: Arc<RenderImage>,
+    pub content_width: u32,
+    pub content_height: u32,
+    pub padded_width: u32,
+    pub padded_height: u32,
+    pub timestamp_us: u64,
+}
+
+/// Converts a validated [`UiVideoFrame`] (`NV12` / `I420` / `BGRA`) into an atlas-safe BGRA
+/// `Arc<RenderImage>` using SIMD (`yuv`) with zero GPU work on the caller's thread.
+pub fn convert_frame_to_render_image(frame: &UiVideoFrame) -> Result<ConvertedVideoFrame, String> {
+    let width = frame.width();
+    let height = frame.height();
+    if width == 0 || height == 0 {
+        return Err("cannot convert zero-sized video frame".to_owned());
+    }
+
+    let padded_w = width.max(MIN_ATLAS_EDGE_PX);
+    let padded_h = height.max(MIN_ATLAS_EDGE_PX);
+    let dst_stride = padded_w
+        .checked_mul(4)
+        .ok_or_else(|| "destination BGRA stride overflow".to_owned())?;
+    let total_bytes = (dst_stride as usize)
+        .checked_mul(padded_h as usize)
+        .ok_or_else(|| "destination BGRA buffer size overflow".to_owned())?;
+    let active_bytes = (dst_stride as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "active BGRA slice overflow".to_owned())?;
+
+    let mut bgra = vec![0u8; total_bytes];
+
+    match frame.format() {
+        UiPixelFormat::Nv12 => {
+            let y_plane = frame.plane(0).ok_or("missing NV12 Y plane")?;
+            let uv_plane = frame.plane(1).ok_or("missing NV12 UV plane")?;
+            let image = YuvBiPlanarImage {
+                y_plane,
+                y_stride: frame.stride(0),
+                uv_plane,
+                uv_stride: frame.stride(1),
+                width,
+                height,
+            };
+            yuv_nv12_to_bgra(
+                &image,
+                &mut bgra[..active_bytes],
+                dst_stride,
+                YuvRange::Limited,
+                YuvStandardMatrix::Bt709,
+                YuvConversionMode::Balanced,
+            )
+            .map_err(|e| format!("NV12 -> BGRA SIMD conversion failed: {e:?}"))?;
+        }
+        UiPixelFormat::I420 => {
+            let y_plane = frame.plane(0).ok_or("missing I420 Y plane")?;
+            let u_plane = frame.plane(1).ok_or("missing I420 U plane")?;
+            let v_plane = frame.plane(2).ok_or("missing I420 V plane")?;
+            let image = YuvPlanarImage {
+                y_plane,
+                y_stride: frame.stride(0),
+                u_plane,
+                u_stride: frame.stride(1),
+                v_plane,
+                v_stride: frame.stride(2),
+                width,
+                height,
+            };
+            yuv420_to_bgra(
+                &image,
+                &mut bgra[..active_bytes],
+                dst_stride,
+                YuvRange::Limited,
+                YuvStandardMatrix::Bt709,
+            )
+            .map_err(|e| format!("I420 -> BGRA SIMD conversion failed: {e:?}"))?;
+        }
+        UiPixelFormat::Bgra => {
+            let src = frame.plane(0).ok_or("missing BGRA plane")?;
+            let src_stride = frame.stride(0) as usize;
+            let row_bytes = (width as usize) * 4;
+            let dst_stride_usize = dst_stride as usize;
+            for row in 0..(height as usize) {
+                let src_start = row * src_stride;
+                let dst_start = row * dst_stride_usize;
+                let src_row = src
+                    .get(src_start..src_start + row_bytes)
+                    .ok_or("BGRA source row out of bounds")?;
+                let dst_row = &mut bgra[dst_start..dst_start + row_bytes];
+                dst_row.copy_from_slice(src_row);
+                let (chunks, _) = dst_row.as_chunks_mut::<4>();
+                for px in chunks {
+                    px[3] = 0xFF;
+                }
+            }
+        }
+    }
+
+    let rgba_buf = RgbaImage::from_raw(padded_w, padded_h, bgra)
+        .ok_or_else(|| "failed wrapping BGRA buffer into image frame".to_owned())?;
+    let render_image = Arc::new(RenderImage::new(vec![Frame::new(rgba_buf)]));
+
+    Ok(ConvertedVideoFrame {
+        image: render_image,
+        content_width: width,
+        content_height: height,
+        padded_width: padded_w,
+        padded_height: padded_h,
+        timestamp_us: frame.timestamp_us(),
+    })
+}
+
+struct SlotFrame<T> {
+    image: T,
+    content_width: u32,
+    content_height: u32,
+    padded_width: u32,
+    padded_height: u32,
+    painted: Arc<AtomicBool>,
+}
+
+/// Pure, GPUI-window-independent double-buffer image lifetime state machine.
+pub(crate) struct VideoSlotBookkeeping<T> {
+    front: Option<SlotFrame<T>>,
+    retired: Option<T>,
+    stream_generation: u64,
+    frames_presented: u64,
+    frames_dropped_unpainted: u64,
+    images_dropped_total: u64,
+}
+
+impl<T> Default for VideoSlotBookkeeping<T> {
+    fn default() -> Self {
+        Self {
+            front: None,
+            retired: None,
+            stream_generation: 0,
+            frames_presented: 0,
+            frames_dropped_unpainted: 0,
+            images_dropped_total: 0,
+        }
+    }
+}
+
+impl<T> VideoSlotBookkeeping<T> {
+    #[inline]
+    pub fn stream_generation(&self) -> u64 {
+        self.stream_generation
+    }
+
+    #[inline]
+    pub fn frames_presented(&self) -> u64 {
+        self.frames_presented
+    }
+
+    #[inline]
+    pub fn frames_dropped_unpainted(&self) -> u64 {
+        self.frames_dropped_unpainted
+    }
+
+    #[inline]
+    pub fn images_dropped_total(&self) -> u64 {
+        self.images_dropped_total
+    }
+
+    #[inline]
+    pub fn has_retained_images(&self) -> bool {
+        self.front.is_some() || self.retired.is_some()
+    }
+
+    pub fn present(
+        &mut self,
+        generation: u64,
+        image: T,
+        content_size: (u32, u32),
+        padded_size: (u32, u32),
+        mut on_drop_image: impl FnMut(T),
+    ) -> bool {
+        let (content_width, content_height) = content_size;
+        let (padded_width, padded_height) = padded_size;
+        if generation != self.stream_generation {
+            self.images_dropped_total = self.images_dropped_total.saturating_add(1);
+            on_drop_image(image);
+            return false;
+        }
+
+        let next_slot = SlotFrame {
+            image,
+            content_width,
+            content_height,
+            padded_width,
+            padded_height,
+            painted: Arc::new(AtomicBool::new(false)),
+        };
+
+        if let Some(prev_front) = self.front.take() {
+            if !prev_front.painted.load(Ordering::Acquire) {
+                // Previous front frame was never uploaded to the GPU atlas -> drop CPU handle directly.
+                self.frames_dropped_unpainted = self.frames_dropped_unpainted.saturating_add(1);
+                drop(prev_front);
+            } else if let Some(old_retired) = self.retired.replace(prev_front.image) {
+                self.images_dropped_total = self.images_dropped_total.saturating_add(1);
+                on_drop_image(old_retired);
+            }
+        }
+
+        self.front = Some(next_slot);
+        self.frames_presented = self.frames_presented.saturating_add(1);
+        true
+    }
+
+    pub fn clear(&mut self, mut on_drop_image: impl FnMut(T)) {
+        self.stream_generation = self.stream_generation.wrapping_add(1);
+        if let Some(old_retired) = self.retired.take() {
+            self.images_dropped_total = self.images_dropped_total.saturating_add(1);
+            on_drop_image(old_retired);
+        }
+        if let Some(old_front) = self.front.take() {
+            self.images_dropped_total = self.images_dropped_total.saturating_add(1);
+            on_drop_image(old_front.image);
+        }
+    }
+
+    pub fn retire_after_paint(&mut self, mut on_drop_image: impl FnMut(T)) {
+        if let Some(old_retired) = self.retired.take() {
+            self.images_dropped_total = self.images_dropped_total.saturating_add(1);
+            on_drop_image(old_retired);
+        }
+    }
+}
+
+/// Self-contained GPUI entity managing double-buffered 60 FPS video decoding and explicit
+/// GPU sprite-atlas texture lifetime (`cx.drop_image(...)`).
+pub struct VideoViewport {
+    active_stream_key: Option<(String, String)>,
+    slots: VideoSlotBookkeeping<Arc<RenderImage>>,
+    last_raw_frame: Option<UiVideoFrame>,
+    suspended_stream_key: Option<(String, String)>,
+    suspended_raw_frame: Option<UiVideoFrame>,
+    decode_task: Option<gpui::Task<()>>,
+}
+
+impl Default for VideoViewport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VideoViewport {
+    pub fn new() -> Self {
+        Self {
+            active_stream_key: None,
+            slots: VideoSlotBookkeeping::default(),
+            last_raw_frame: None,
+            suspended_stream_key: None,
+            suspended_raw_frame: None,
+            decode_task: None,
+        }
+    }
+
+    #[inline]
+    pub fn active_stream_key(&self) -> Option<&(String, String)> {
+        self.active_stream_key.as_ref()
+    }
+
+    #[inline]
+    pub fn content_dimensions(&self) -> Option<(u32, u32)> {
+        self.slots
+            .front
+            .as_ref()
+            .map(|f| (f.content_width, f.content_height))
+    }
+
+    #[inline]
+    pub fn frames_presented(&self) -> u64 {
+        self.slots.frames_presented()
+    }
+
+    #[inline]
+    pub fn frames_dropped_unpainted(&self) -> u64 {
+        self.slots.frames_dropped_unpainted()
+    }
+
+    #[inline]
+    pub fn images_dropped_total(&self) -> u64 {
+        self.slots.images_dropped_total()
+    }
+
+    #[inline]
+    pub fn has_retained_images(&self) -> bool {
+        self.slots.has_retained_images()
+    }
+
+    /// Attaches a remote video frame stream, spawning an off-thread SIMD decode loop on
+    /// `cx.background_executor()` and freeing any previously held GPU textures first.
+    ///
+    /// If the same stream was previously suspended (Call Stage collapsed/hidden), the most
+    /// recent cached raw frame is re-decoded immediately if no newer frame has arrived yet.
+    pub fn attach_stream(
+        &mut self,
+        stream_key: (String, String),
+        receiver: UiVideoFrameReceiver,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let retain_raw = should_retain_raw_frame_for_stream(&stream_key);
+        let resume_raw = if retain_raw && self.suspended_stream_key.as_ref() == Some(&stream_key) {
+            self.suspended_raw_frame.take()
+        } else {
+            None
+        };
+        self.clear_stream(window, cx);
+        self.active_stream_key = Some(stream_key);
+        let gen = self.slots.stream_generation();
+        let bg = cx.background_executor().clone();
+
+        let task = cx.spawn(async move |this, cx| {
+            // Prefer any newer frame queued while suspended; otherwise immediately repaint resume_raw.
+            let initial_raw = receiver.take_latest().or(resume_raw);
+            if let Some(raw) = initial_raw {
+                let converted = bg
+                    .spawn(async move {
+                        let res = convert_frame_to_render_image(&raw);
+                        let kept = if retain_raw { Some(raw) } else { None };
+                        (res, kept)
+                    })
+                    .await;
+                if let (Ok(frame), kept_raw) = converted {
+                    let alive = this
+                        .update(cx, |vp, cx| {
+                            vp.present_converted_frame(gen, frame, kept_raw, cx)
+                        })
+                        .is_ok();
+                    if !alive {
+                        return;
+                    }
+                }
+            }
+
+            while let Some(raw) = receiver.recv_latest_async().await {
+                let converted = bg
+                    .spawn(async move {
+                        let res = convert_frame_to_render_image(&raw);
+                        let kept = if retain_raw { Some(raw) } else { None };
+                        (res, kept)
+                    })
+                    .await;
+                let (Ok(frame), kept_raw) = converted else {
+                    continue;
+                };
+                let alive = this
+                    .update(cx, |vp, cx| {
+                        vp.present_converted_frame(gen, frame, kept_raw, cx)
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        });
+
+        self.decode_task = Some(task);
+        cx.notify();
+    }
+
+    /// Presents a background-decoded frame into the double-buffered slot, explicitly dropping
+    /// replaced GPU atlas textures via `cx.drop_image(...)`.
+    pub fn present_converted_frame(
+        &mut self,
+        generation: u64,
+        converted: ConvertedVideoFrame,
+        raw_frame: Option<UiVideoFrame>,
+        cx: &mut Context<Self>,
+    ) {
+        let presented = self.slots.present(
+            generation,
+            converted.image,
+            (converted.content_width, converted.content_height),
+            (converted.padded_width, converted.padded_height),
+            |img| cx.drop_image(img, None),
+        );
+        if presented {
+            if let Some(raw) = raw_frame {
+                if self
+                    .active_stream_key
+                    .as_ref()
+                    .is_some_and(should_retain_raw_frame_for_stream)
+                {
+                    self.last_raw_frame = Some(raw);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    /// Suspends decoding & releases all heavy GPU/CPU `RenderImage` buffers when the Call Stage
+    /// is collapsed or navigated away from, while retaining only 1 raw frame for instant resume
+    /// of remote streams (local preview never retains `last_raw_frame`).
+    pub fn suspend_stream(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if let Some(key) = self.active_stream_key.take() {
+            let retain_raw = should_retain_raw_frame_for_stream(&key);
+            self.suspended_stream_key = Some(key);
+            if retain_raw {
+                if let Some(raw) = self.last_raw_frame.take() {
+                    self.suspended_raw_frame = Some(raw);
+                }
+            } else {
+                self.last_raw_frame = None;
+            }
+        }
+        self.decode_task = None;
+        self.slots.clear(|img| {
+            cx.drop_image(img, window.as_deref_mut());
+        });
+        cx.notify();
+    }
+
+    /// Clears the active stream and drops all GPU atlas textures immediately via `cx.drop_image(...)`.
+    pub fn clear_stream(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.decode_task = None;
+        self.active_stream_key = None;
+        self.last_raw_frame = None;
+        self.suspended_stream_key = None;
+        self.suspended_raw_frame = None;
+        self.slots.clear(|img| {
+            cx.drop_image(img, window.as_deref_mut());
+        });
+        cx.notify();
+    }
+
+    fn retire_after_paint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.slots.retire_after_paint(|img| {
+            cx.drop_image(img, Some(window));
+        });
+    }
+}
+
+impl Render for VideoViewport {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        VideoViewportCanvas {
+            viewport: cx.entity(),
+        }
+    }
+}
+
+struct VideoViewportCanvas {
+    viewport: Entity<VideoViewport>,
+}
+
+impl IntoElement for VideoViewportCanvas {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for VideoViewportCanvas {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = relative(1.0).into();
+        style.size.height = relative(1.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // Pure #000000 (`BG_VOID`) video stage backdrop.
+        window.paint_quad(fill(bounds, mono_rgb(palette::BG_VOID)));
+
+        let (frame_info, has_retired) = {
+            let vp = self.viewport.read(cx);
+            let info = vp.slots.front.as_ref().map(|f| {
+                (
+                    Arc::clone(&f.image),
+                    f.content_width,
+                    f.content_height,
+                    f.padded_width,
+                    f.padded_height,
+                    Arc::clone(&f.painted),
+                )
+            });
+            (info, vp.slots.retired.is_some())
+        };
+
+        let Some((image, cw, ch, pw, ph, painted)) = frame_info else {
+            return;
+        };
+
+        let container = RectF {
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            w: f32::from(bounds.size.width),
+            h: f32::from(bounds.size.height),
+        };
+        let display_rect = compute_display_rect(container, cw, ch);
+        let paint_rect = compute_padded_paint_rect(display_rect, cw, ch, pw, ph);
+
+        let display_bounds = Bounds::new(
+            gpui::point(px(display_rect.x), px(display_rect.y)),
+            gpui::size(px(display_rect.w), px(display_rect.h)),
+        );
+        let paint_bounds = Bounds::new(
+            gpui::point(px(paint_rect.x), px(paint_rect.y)),
+            gpui::size(px(paint_rect.w), px(paint_rect.h)),
+        );
+        let clip_bounds = display_bounds.intersect(&window.content_mask().bounds);
+
+        painted.store(true, Ordering::Release);
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: clip_bounds,
+            }),
+            |window| {
+                let _ = window.paint_image(paint_bounds, Corners::default(), image, 0, false);
+            },
+        );
+
+        if has_retired {
+            let weak = self.viewport.downgrade();
+            window.on_next_frame(move |window, cx| {
+                let _ = weak.update(cx, |vp, cx| {
+                    vp.retire_after_paint(window, cx);
+                });
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padded_paint_rect_preserves_sub_1024_aspect_without_squashing() {
+        // 1280x720 (padded to 1280x1024) inside a 1920x1080 container
+        let container_1080 = RectF {
+            x: 10.0,
+            y: 20.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        let disp_720 = compute_display_rect(container_1080, 1280, 720);
+        assert!((disp_720.w - 1920.0).abs() < 0.01);
+        assert!((disp_720.h - 1080.0).abs() < 0.01);
+
+        let paint_720 = compute_padded_paint_rect(disp_720, 1280, 720, 1280, 1024);
+        assert_eq!(paint_720.x, disp_720.x);
+        assert_eq!(paint_720.y, disp_720.y);
+        assert!((paint_720.w - 1920.0).abs() < 0.01);
+        assert!((paint_720.h - (1080.0 * (1024.0 / 720.0))).abs() < 0.01);
+
+        // 640x360 (padded to 1024x1024) inside a 1000x800 container -> letterboxed 1000x562.5
+        let container_4_3 = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 1000.0,
+            h: 800.0,
+        };
+        let disp_360 = compute_display_rect(container_4_3, 640, 360);
+        assert!((disp_360.w - 1000.0).abs() < 0.01);
+        assert!((disp_360.h - 562.5).abs() < 0.01);
+        assert!((disp_360.y - 118.75).abs() < 0.01);
+
+        let paint_360 = compute_padded_paint_rect(disp_360, 640, 360, 1024, 1024);
+        assert_eq!(paint_360.x, disp_360.x);
+        assert_eq!(paint_360.y, disp_360.y);
+        assert!((paint_360.w - (1000.0 * (1024.0 / 640.0))).abs() < 0.01);
+        assert!((paint_360.h - (562.5 * (1024.0 / 360.0))).abs() < 0.01);
+
+        // 1920x1080 (no padding needed) stays 1:1 with display_rect
+        let paint_1080 = compute_padded_paint_rect(disp_720, 1920, 1080, 1920, 1080);
+        assert_eq!(paint_1080, disp_720);
+    }
+
+    #[test]
+    fn yuv_nv12_and_i420_preserve_exact_bgra_channel_order() {
+        // Guard 2: Non-grayscale BT.709 Limited vectors verify exact [B, G, R, 0xFF] byte order.
+        // BT.709 Limited pure Red  (R=255, G=0,   B=0)   -> Y=63, U=102, V=240
+        // BT.709 Limited pure Blue (R=0,   G=0,   B=255) -> Y=32, U=240, V=118
+        let w = 4u32;
+        let h = 4u32;
+
+        // 1. NV12 Red (tight strides)
+        let mut nv12_red = vec![63u8; (w * h) as usize];
+        nv12_red.extend_from_slice(&[102u8, 240u8].repeat((w * h / 4) as usize));
+        let frame_nv12_red =
+            UiVideoFrame::new(UiPixelFormat::Nv12, w, h, [w, w, 0], nv12_red, 1).unwrap();
+        let conv_nv12_red = convert_frame_to_render_image(&frame_nv12_red).unwrap();
+        assert_eq!(conv_nv12_red.padded_width, MIN_ATLAS_EDGE_PX);
+        assert_eq!(conv_nv12_red.padded_height, MIN_ATLAS_EDGE_PX);
+        let px = &conv_nv12_red.image.as_bytes(0).unwrap()[0..4];
+        assert!(
+            px[2] >= 220 && px[1] <= 30 && px[0] <= 30 && px[3] == 0xFF,
+            "NV12 red expected [B<=30, G<=30, R>=220, 255], got {px:?}"
+        );
+
+        // 2. NV12 Blue (tight strides)
+        let mut nv12_blue = vec![32u8; (w * h) as usize];
+        nv12_blue.extend_from_slice(&[240u8, 118u8].repeat((w * h / 4) as usize));
+        let frame_nv12_blue =
+            UiVideoFrame::new(UiPixelFormat::Nv12, w, h, [w, w, 0], nv12_blue, 2).unwrap();
+        let conv_nv12_blue = convert_frame_to_render_image(&frame_nv12_blue).unwrap();
+        let px = &conv_nv12_blue.image.as_bytes(0).unwrap()[0..4];
+        assert!(
+            px[0] >= 220 && px[1] <= 30 && px[2] <= 30 && px[3] == 0xFF,
+            "NV12 blue expected [B>=220, G<=30, R<=30, 255], got {px:?}"
+        );
+
+        // 3. I420 Red (with padded Y/U/V strides)
+        let y_stride = 8u32;
+        let uv_stride = 4u32;
+        let mut i420_red = vec![63u8; (y_stride * h) as usize];
+        i420_red.extend(vec![102u8; (uv_stride * (h / 2)) as usize]);
+        i420_red.extend(vec![240u8; (uv_stride * (h / 2)) as usize]);
+        let frame_i420_red = UiVideoFrame::new(
+            UiPixelFormat::I420,
+            w,
+            h,
+            [y_stride, uv_stride, uv_stride],
+            i420_red,
+            3,
+        )
+        .unwrap();
+        let conv_i420_red = convert_frame_to_render_image(&frame_i420_red).unwrap();
+        let px = &conv_i420_red.image.as_bytes(0).unwrap()[0..4];
+        assert!(
+            px[2] >= 220 && px[1] <= 30 && px[0] <= 30 && px[3] == 0xFF,
+            "I420 red expected [B<=30, G<=30, R>=220, 255], got {px:?}"
+        );
+
+        // 4. I420 Blue
+        let mut i420_blue = vec![32u8; (w * h) as usize];
+        i420_blue.extend(vec![240u8; ((w / 2) * (h / 2)) as usize]);
+        i420_blue.extend(vec![118u8; ((w / 2) * (h / 2)) as usize]);
+        let frame_i420_blue =
+            UiVideoFrame::new(UiPixelFormat::I420, w, h, [w, w / 2, w / 2], i420_blue, 4).unwrap();
+        let conv_i420_blue = convert_frame_to_render_image(&frame_i420_blue).unwrap();
+        let px = &conv_i420_blue.image.as_bytes(0).unwrap()[0..4];
+        assert!(
+            px[0] >= 220 && px[1] <= 30 && px[2] <= 30 && px[3] == 0xFF,
+            "I420 blue expected [B>=220, G<=30, R<=30, 255], got {px:?}"
+        );
+    }
+
+    #[test]
+    fn bgra_padded_stride_and_odd_dimensions_pad_to_atlas_minimum() {
+        let w = 5u32;
+        let h = 3u32;
+        let stride = 32u32;
+        let mut src = vec![0u8; (stride * h) as usize];
+        // Pixel (0,0) = [10, 20, 200, 0] -> alpha normalized to 0xFF
+        src[0..4].copy_from_slice(&[10, 20, 200, 0]);
+        let frame = UiVideoFrame::new(UiPixelFormat::Bgra, w, h, [stride, 0, 0], src, 99).unwrap();
+
+        let conv = convert_frame_to_render_image(&frame).unwrap();
+        assert_eq!(conv.content_width, 5);
+        assert_eq!(conv.content_height, 3);
+        assert_eq!(conv.padded_width, MIN_ATLAS_EDGE_PX);
+        assert_eq!(conv.padded_height, MIN_ATLAS_EDGE_PX);
+
+        let bytes = conv.image.as_bytes(0).unwrap();
+        assert_eq!(&bytes[0..4], &[10, 20, 200, 0xFF]);
+        // Padded region outside active 5x3 remains zeroed (#000000)
+        assert_eq!(&bytes[20..24], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn video_viewport_bookkeeping_drops_retired_unpainted_stale_and_clear() {
+        let mut slots = VideoSlotBookkeeping::<u32>::default();
+        let mut dropped: Vec<u32> = Vec::new();
+        let gen0 = slots.stream_generation();
+
+        // 1. Present frame 1, never paint it, then present frame 2 -> unpainted frame dropped directly.
+        assert!(slots.present(gen0, 101, (1280, 720), (1280, 1024), |id| dropped.push(id)));
+        assert_eq!(slots.frames_presented(), 1);
+        assert_eq!(slots.frames_dropped_unpainted(), 0);
+        assert!(slots.has_retained_images());
+
+        assert!(slots.present(gen0, 102, (1280, 720), (1280, 1024), |id| dropped.push(id)));
+        assert_eq!(slots.frames_presented(), 2);
+        assert_eq!(slots.frames_dropped_unpainted(), 1);
+        assert_eq!(dropped, Vec::<u32>::new());
+
+        // 2. Stale-generation frame is immediately dropped via callback without replacing front.
+        assert!(
+            !slots.present(gen0.wrapping_add(1), 999, (1280, 720), (1280, 1024), |id| {
+                dropped.push(id)
+            })
+        );
+        assert_eq!(dropped, vec![999]);
+        assert_eq!(slots.images_dropped_total(), 1);
+
+        // 3. Mark front (102) painted, present 103 -> 102 moves to retired; mark 103 painted, present 104 -> 102 dropped!
+        slots
+            .front
+            .as_ref()
+            .unwrap()
+            .painted
+            .store(true, Ordering::Release);
+        assert!(slots.present(gen0, 103, (1280, 720), (1280, 1024), |id| dropped.push(id)));
+        assert_eq!(slots.retired, Some(102));
+
+        slots
+            .front
+            .as_ref()
+            .unwrap()
+            .painted
+            .store(true, Ordering::Release);
+        assert!(slots.present(gen0, 104, (1280, 720), (1280, 1024), |id| dropped.push(id)));
+        assert_eq!(dropped, vec![999, 102]);
+        assert_eq!(slots.retired, Some(103));
+
+        // 4. retire_after_paint drops 103 cleanly; clear drops front (104) and leaves zero retained images.
+        slots.retire_after_paint(|id| dropped.push(id));
+        assert_eq!(dropped, vec![999, 102, 103]);
+        assert!(slots.has_retained_images());
+
+        slots.clear(|id| dropped.push(id));
+        assert_eq!(dropped, vec![999, 102, 103, 104]);
+        assert!(!slots.has_retained_images());
+        assert_eq!(slots.images_dropped_total(), 4);
+        assert_ne!(slots.stream_generation(), gen0);
+    }
+
+    #[test]
+    fn video_viewport_suspend_clears_render_images_and_resumes_latest_frame() {
+        let mut vp = VideoViewport::new();
+        let key = ("@bob:matrix.org:DEV".to_owned(), "TR1".to_owned());
+        let raw =
+            UiVideoFrame::new(UiPixelFormat::Bgra, 4, 4, [16, 0, 0], vec![0xFFu8; 64], 42).unwrap();
+
+        let conv = convert_frame_to_render_image(&raw).unwrap();
+        let gen0 = vp.slots.stream_generation();
+        vp.active_stream_key = Some(key.clone());
+        vp.slots.present(
+            gen0,
+            conv.image,
+            (conv.content_width, conv.content_height),
+            (conv.padded_width, conv.padded_height),
+            |_| {},
+        );
+        vp.last_raw_frame = Some(raw);
+        assert!(vp.has_retained_images());
+
+        // Emulate suspend: drops RenderImages cleanly while keeping 1 compact raw resume frame.
+        vp.suspended_stream_key = vp.active_stream_key.take();
+        vp.suspended_raw_frame = vp.last_raw_frame.take();
+        vp.slots.clear(|_| {});
+        assert!(!vp.has_retained_images());
+        assert!(vp.suspended_stream_key.as_ref() == Some(&key));
+        assert_eq!(
+            vp.suspended_raw_frame.as_ref().map(|f| f.timestamp_us()),
+            Some(42)
+        );
+
+        // Resuming same stream key yields the cached raw frame immediately; empty receiver falls back to it.
+        let (tx, rx) = crate::rtc_bridge::create_ui_video_slot();
+        drop(tx);
+        let resumed = rx.take_latest().or_else(|| {
+            if vp.suspended_stream_key.as_ref() == Some(&key) {
+                vp.suspended_raw_frame.take()
+            } else {
+                None
+            }
+        });
+        assert_eq!(resumed.as_ref().map(|f| f.timestamp_us()), Some(42));
+    }
+
+    #[test]
+    fn video_viewport_clear_drops_front_retired_and_raw_frames_completely() {
+        let mut vp = VideoViewport::new();
+        let key = crate::rtc_bridge::local_preview_stream_key();
+        let raw1 =
+            UiVideoFrame::new(UiPixelFormat::Bgra, 4, 4, [16, 0, 0], vec![0xAAu8; 64], 10).unwrap();
+        let raw2 =
+            UiVideoFrame::new(UiPixelFormat::Bgra, 4, 4, [16, 0, 0], vec![0xBBu8; 64], 20).unwrap();
+
+        let conv1 = convert_frame_to_render_image(&raw1).unwrap();
+        let conv2 = convert_frame_to_render_image(&raw2).unwrap();
+        let gen0 = vp.slots.stream_generation();
+        vp.active_stream_key = Some(key);
+        vp.slots.present(
+            gen0,
+            conv1.image,
+            (conv1.content_width, conv1.content_height),
+            (conv1.padded_width, conv1.padded_height),
+            |_| {},
+        );
+        vp.slots
+            .front
+            .as_ref()
+            .unwrap()
+            .painted
+            .store(true, Ordering::Release);
+        vp.slots.present(
+            gen0,
+            conv2.image,
+            (conv2.content_width, conv2.content_height),
+            (conv2.padded_width, conv2.padded_height),
+            |_| {},
+        );
+        vp.last_raw_frame = Some(raw2);
+        assert!(vp.has_retained_images());
+
+        // Clear on hide/stop/leave releases both front + retired RenderImages and raw cache.
+        vp.active_stream_key = None;
+        vp.last_raw_frame = None;
+        vp.suspended_stream_key = None;
+        vp.suspended_raw_frame = None;
+        vp.slots.clear(|_| {});
+        assert!(!vp.has_retained_images());
+        assert!(vp.active_stream_key().is_none());
+        assert!(vp.last_raw_frame.is_none());
+        assert!(vp.suspended_raw_frame.is_none());
+    }
+
+    #[test]
+    fn local_preview_viewport_pads_1024x576_to_dedicated_atlas_and_skips_last_raw_frame() {
+        let local_key = crate::rtc_bridge::local_preview_stream_key();
+        let remote_key = ("@bob:matrix.org:DEV".to_owned(), "TR1".to_owned());
+        assert!(!should_retain_raw_frame_for_stream(&local_key));
+        assert!(should_retain_raw_frame_for_stream(&remote_key));
+
+        let raw_1024x576 = UiVideoFrame::new(
+            UiPixelFormat::Bgra,
+            1024,
+            576,
+            [1024 * 4, 0, 0],
+            vec![0x80u8; 1024 * 576 * 4],
+            123,
+        )
+        .unwrap();
+        let conv = convert_frame_to_render_image(&raw_1024x576).unwrap();
+        assert_eq!(conv.content_width, 1024);
+        assert_eq!(conv.content_height, 576);
+        assert_eq!(conv.padded_width, MIN_ATLAS_EDGE_PX);
+        assert_eq!(conv.padded_height, MIN_ATLAS_EDGE_PX);
+
+        let container = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        let disp = compute_display_rect(container, conv.content_width, conv.content_height);
+        assert!((disp.w - 1920.0).abs() < 0.01);
+        assert!((disp.h - 1080.0).abs() < 0.01);
+        let paint = compute_padded_paint_rect(
+            disp,
+            conv.content_width,
+            conv.content_height,
+            conv.padded_width,
+            conv.padded_height,
+        );
+        assert!((paint.w - 1920.0).abs() < 0.01);
+        assert!((paint.h - (1080.0 * (1024.0 / 576.0))).abs() < 0.01);
+    }
+}

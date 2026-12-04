@@ -1,0 +1,678 @@
+//! Pure channel protocol enums (`CoreCommand`, `BackendEvent`, `BackendEffect`, `CoreEvent`).
+//!
+//! Decoupled from `matrix-sdk` so both `ratrix-ui` and pure reducer tests compile
+//! without linking protocol or database internals.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+};
+
+use crate::{
+    cache::{CacheStats, PrivateCacheMode},
+    domain::{
+        HomeserverAuthDiscovery, LayoutMode, RecoveryState, RoomItem, RoomKind, SecretString,
+        SessionMeta, SpaceItem, SyncLifecycle, TimelineEventItem, VerificationSession,
+    },
+    image_pack::{ImagePack, ImagePackUsage},
+    soundboard_pack::SoundboardPack,
+    state::AppState,
+};
+
+/// Commands sent non-blockingly from `ratrix-ui` (GPUI foreground) to `ratrix-core` (Tokio).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreCommand {
+    // --- Shell & Layout ---
+    SetLayout(LayoutMode),
+    SetMinimizeToTray(bool),
+    SetDesktopNotifications(bool),
+    SetPrivateCacheMode(PrivateCacheMode),
+    SetPublicCacheMaxMb(u32),
+    ClearPublicCache,
+    WipePrivateCache,
+    /// Wipes only the in-memory `RamOnly` private attachment LRU (e.g. when hiding window to tray)
+    /// without removing `EncryptedAtRest` disk blobs or OS keyring keys.
+    WipePrivateRamCache,
+    SelectSpace(String),
+    SelectRoom(String),
+    SelectThread(Option<String>),
+    SetReplyTarget(Option<String>),
+    ToggleRightChatDrawer,
+    ToggleMicMute,
+    ToggleDeafen,
+    DismissError,
+
+    // --- Single-Account Auth & Encrypted SQLite Persistence ---
+    DiscoverHomeserverAuth {
+        homeserver_input: String,
+    },
+    StartOAuthLogin {
+        homeserver_input: String,
+        store_dir: PathBuf,
+        store_passphrase: SecretString,
+    },
+    CancelOAuthLogin,
+    Login {
+        homeserver_url: String,
+        username: String,
+        password: SecretString,
+        store_dir: PathBuf,
+        store_passphrase: SecretString,
+    },
+    RestoreSession {
+        store_dir: PathBuf,
+        store_passphrase: SecretString,
+    },
+    Logout,
+
+    // --- Spaces, Rooms & Timeline Operations ---
+    CreateSpace {
+        name: String,
+        topic: Option<String>,
+    },
+    CreateRoom {
+        name: String,
+        topic: Option<String>,
+        parent_space_id: Option<String>,
+        kind: RoomKind,
+        encrypted: bool,
+        is_direct: bool,
+        invite_user_ids: Vec<String>,
+    },
+    JoinRoom {
+        room_id: String,
+    },
+    LeaveRoom {
+        room_id: String,
+    },
+    PaginateBack {
+        room_id: String,
+        limit: u16,
+    },
+    SendMessage {
+        room_id: String,
+        client_txn_id: String,
+        body: String,
+        reply_to_event_id: Option<String>,
+        thread_root_event_id: Option<String>,
+    },
+    ToggleReaction {
+        room_id: String,
+        target_event_id: String,
+        key: String,
+    },
+    SendAttachment {
+        room_id: String,
+        filename: String,
+        mime_type: String,
+        bytes: Arc<[u8]>,
+        thread_root_event_id: Option<String>,
+    },
+    DownloadAttachment {
+        room_id: String,
+        event_id: String,
+    },
+    EditMessage {
+        room_id: String,
+        target_event_id: String,
+        new_body: String,
+    },
+    RedactMessage {
+        room_id: String,
+        target_event_id: String,
+        reason: Option<String>,
+    },
+    FetchPrivateImagePreview {
+        room_id: String,
+        event_id: String,
+    },
+
+    // --- MSC2545 Custom Emojis, Stickers & Public Media Cache ---
+    FetchPublicMedia {
+        mxc_uri: String,
+    },
+    SendSticker {
+        room_id: String,
+        client_txn_id: String,
+        shortcode: String,
+        body: String,
+        mxc_uri: String,
+        mime_type: String,
+        width: Option<u32>,
+        height: Option<u32>,
+        thread_root_event_id: Option<String>,
+    },
+    CreateImagePack {
+        target_id: String,
+        state_key: String,
+        display_name: Option<String>,
+        usage: ImagePackUsage,
+    },
+    DeleteImagePack {
+        target_id: String,
+        state_key: String,
+    },
+    UploadPackEntry {
+        target_id: String,
+        state_key: String,
+        pack_display_name: Option<String>,
+        shortcode: String,
+        mime_type: String,
+        bytes: Arc<[u8]>,
+        width: Option<u32>,
+        height: Option<u32>,
+        usage: ImagePackUsage,
+    },
+    UpdatePackEntry {
+        target_id: String,
+        state_key: String,
+        old_shortcode: String,
+        new_shortcode: String,
+        body: Option<String>,
+        usage: ImagePackUsage,
+    },
+    RemovePackEntry {
+        target_id: String,
+        state_key: String,
+        shortcode: String,
+    },
+
+    // --- MSC4577 Call Soundboard Packs ---
+    UploadSoundboardClip {
+        target_id: String,
+        state_key: String,
+        pack_display_name: Option<String>,
+        shortcode: String,
+        body: Option<String>,
+        mime_type: String,
+        duration_ms: Option<u64>,
+        bytes: Arc<[u8]>,
+    },
+    RemoveSoundboardClip {
+        target_id: String,
+        state_key: String,
+        shortcode: String,
+    },
+
+    // --- E2EE Secret Storage, Cross-Signing & SAS Verification ---
+    RecoverEncryption {
+        recovery_key: SecretString,
+        fix_backup: bool,
+    },
+    EnableRecovery {
+        passphrase: Option<SecretString>,
+    },
+    DismissRecoveryBanner,
+    BootstrapCrossSigning {
+        password: Option<SecretString>,
+    },
+    StartUserVerification {
+        user_id: String,
+    },
+    StartDeviceVerification {
+        user_id: String,
+        device_id: String,
+    },
+    AcceptVerification {
+        flow_id: String,
+    },
+    ConfirmSas {
+        flow_id: String,
+    },
+    MismatchSas {
+        flow_id: String,
+    },
+    CancelVerification {
+        flow_id: String,
+    },
+
+    // --- Actor Lifecycle ---
+    Shutdown,
+}
+
+/// Compatibility alias for Phase 0 callers.
+pub type UiCommand = CoreCommand;
+
+/// Normalized facts emitted by any `MatrixBackend` implementation into `AppState::reduce_backend_event`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendEvent {
+    HomeserverDiscovered(HomeserverAuthDiscovery),
+    OAuthBrowserReady {
+        homeserver_url: String,
+        authorization_url: String,
+        redirect_uri: String,
+    },
+    OAuthCancelled,
+    SessionEstablished(SessionMeta),
+    SessionExpired {
+        reason: String,
+        soft_logout: bool,
+    },
+    AuthFailed {
+        homeserver_url: String,
+        username: String,
+        reason: String,
+    },
+    LoggedOut,
+    SyncLifecycleChanged(SyncLifecycle),
+    TopologyUpdated {
+        spaces: Vec<SpaceItem>,
+        rooms: Vec<RoomItem>,
+    },
+    RoomEntered {
+        room_id: String,
+    },
+    TimelineDiff {
+        room_id: String,
+        items: Vec<TimelineEventItem>,
+        prepend_history: bool,
+        has_more_back: Option<bool>,
+    },
+    MessageDelivered {
+        room_id: String,
+        client_txn_id: String,
+        event_id: String,
+    },
+    MessageDeliveryFailed {
+        room_id: String,
+        client_txn_id: String,
+        error: String,
+    },
+    MessageEdited {
+        room_id: String,
+        target_event_id: String,
+        edit_event_id: String,
+        sender: String,
+        new_body: String,
+        inline_emotes: BTreeMap<String, String>,
+        edited_ts_ms: u64,
+    },
+    ReactionUpserted {
+        room_id: String,
+        target_event_id: String,
+        sender: String,
+        key: String,
+    },
+    ReactionRemoved {
+        room_id: String,
+        target_event_id: String,
+        sender: String,
+        key: String,
+    },
+    EventRedacted {
+        room_id: String,
+        target_event_id: String,
+    },
+    AttachmentDecrypted {
+        room_id: String,
+        event_id: String,
+        filename: String,
+        mime_type: String,
+        data: Arc<[u8]>,
+    },
+    PrivateImagePreviewReady {
+        room_id: String,
+        event_id: String,
+        mime_type: String,
+        data: Arc<[u8]>,
+    },
+    PrivateImagePreviewError {
+        room_id: String,
+        event_id: String,
+        reason: String,
+    },
+    VerificationUpdated(VerificationSession),
+    EncryptionStatusChanged {
+        cross_signing_ready: bool,
+        verified: bool,
+    },
+    RecoveryStateChanged(RecoveryState),
+    RecoveryCompleted {
+        generated_key: Option<SecretString>,
+    },
+    RoomImagePackUpdated {
+        room_id: String,
+        state_key: String,
+        pack: Option<ImagePack>,
+    },
+    AccountImagePackUpdated {
+        state_key: String,
+        pack: Option<ImagePack>,
+    },
+    AccountPackRoomsUpdated(BTreeMap<String, BTreeSet<String>>),
+    RoomSoundboardUpdated {
+        room_id: String,
+        state_key: String,
+        pack: Option<SoundboardPack>,
+    },
+    AccountSoundboardRoomsUpdated(BTreeMap<String, BTreeSet<String>>),
+    PublicMediaReady {
+        mxc_uri: String,
+        mime_type: String,
+        data: Arc<[u8]>,
+    },
+    PublicMediaError {
+        mxc_uri: String,
+        reason: String,
+    },
+    CacheStatsUpdated(CacheStats),
+    Error {
+        scope: String,
+        message: String,
+    },
+}
+
+/// Declarative side-effect intents returned by `AppState::reduce_command` for `CoreActor` to execute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendEffect {
+    DiscoverHomeserverAuth {
+        homeserver_input: String,
+    },
+    StartOAuthLogin {
+        homeserver_input: String,
+        store_dir: PathBuf,
+        store_passphrase: SecretString,
+    },
+    CancelOAuthLogin,
+    Login {
+        homeserver_url: String,
+        username: String,
+        password: SecretString,
+        store_dir: PathBuf,
+        store_passphrase: SecretString,
+    },
+    RestoreSession {
+        store_dir: PathBuf,
+        store_passphrase: SecretString,
+    },
+    Logout,
+    CreateSpace {
+        name: String,
+        topic: Option<String>,
+    },
+    CreateRoom {
+        name: String,
+        topic: Option<String>,
+        parent_space_id: Option<String>,
+        kind: RoomKind,
+        encrypted: bool,
+        is_direct: bool,
+        invite_user_ids: Vec<String>,
+    },
+    JoinRoom {
+        room_id: String,
+    },
+    LeaveRoom {
+        room_id: String,
+    },
+    PaginateBack {
+        room_id: String,
+        limit: u16,
+    },
+    SendMessage {
+        room_id: String,
+        client_txn_id: String,
+        body: String,
+        formatted_html: Option<String>,
+        reply_to_event_id: Option<String>,
+        thread_root_event_id: Option<String>,
+    },
+    SendSticker {
+        room_id: String,
+        client_txn_id: String,
+        body: String,
+        mxc_uri: String,
+        mime_type: String,
+        width: Option<u32>,
+        height: Option<u32>,
+        thread_root_event_id: Option<String>,
+    },
+    FetchPublicMedia {
+        mxc_uri: String,
+    },
+    PutRoomImagePack {
+        target_id: String,
+        state_key: String,
+        pack: Option<ImagePack>,
+    },
+    UploadAndPutPackEntry {
+        target_id: String,
+        state_key: String,
+        base_pack: ImagePack,
+        shortcode: String,
+        mime_type: String,
+        bytes: Arc<[u8]>,
+        width: Option<u32>,
+        height: Option<u32>,
+        usage: ImagePackUsage,
+    },
+    PutRoomSoundboard {
+        target_id: String,
+        state_key: String,
+        pack: Option<SoundboardPack>,
+    },
+    UploadAndPutSoundboardClip {
+        target_id: String,
+        state_key: String,
+        base_pack: SoundboardPack,
+        shortcode: String,
+        body: Option<String>,
+        mime_type: String,
+        duration_ms: Option<u64>,
+        bytes: Arc<[u8]>,
+    },
+    ToggleReaction {
+        room_id: String,
+        target_event_id: String,
+        key: String,
+    },
+    SendAttachment {
+        room_id: String,
+        filename: String,
+        mime_type: String,
+        bytes: Arc<[u8]>,
+        thread_root_event_id: Option<String>,
+    },
+    DownloadAttachment {
+        room_id: String,
+        event_id: String,
+    },
+    EditMessage {
+        room_id: String,
+        target_event_id: String,
+        new_body: String,
+        formatted_html: Option<String>,
+    },
+    RedactMessage {
+        room_id: String,
+        target_event_id: String,
+        reason: Option<String>,
+    },
+    FetchPrivateImagePreview {
+        room_id: String,
+        event_id: String,
+    },
+    RecoverEncryption {
+        recovery_key: SecretString,
+        fix_backup: bool,
+    },
+    EnableRecovery {
+        passphrase: Option<SecretString>,
+    },
+    BootstrapCrossSigning {
+        password: Option<SecretString>,
+    },
+    StartUserVerification {
+        user_id: String,
+    },
+    StartDeviceVerification {
+        user_id: String,
+        device_id: String,
+    },
+    AcceptVerification {
+        flow_id: String,
+    },
+    ConfirmSas {
+        flow_id: String,
+    },
+    MismatchSas {
+        flow_id: String,
+    },
+    CancelVerification {
+        flow_id: String,
+    },
+    SetPrivateCacheMode(PrivateCacheMode),
+    SetPublicCacheMaxMb(u32),
+    ClearPublicCache,
+    WipePrivateCache,
+    WipePrivateRamCache,
+    ShutdownActor,
+}
+
+/// Events streamed over bounded `flume` channels from `ratrix-core` (Tokio) to `ratrix-ui` (GPUI).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreEvent {
+    /// Zero-copy shared immutable state snapshot for foreground GPUI rendering.
+    StateChanged(Arc<AppState>),
+    /// Ask the GPUI foreground window to open the OAuth authorization URL in the OS browser.
+    OpenBrowserUrl { url: String },
+    /// Newly generated E2EE recovery key returned once when enabling recovery.
+    RecoveryKeyGenerated { recovery_key: SecretString },
+    /// Decrypted private image attachment preview bytes fetched strictly via `SplitMediaCache`.
+    PrivateImagePreviewLoaded {
+        room_id: String,
+        event_id: String,
+        mime_type: String,
+        data: Arc<[u8]>,
+    },
+    /// Private image preview fetch failure surfaced for crisp placeholder rendering.
+    PrivateImagePreviewFailed {
+        room_id: String,
+        event_id: String,
+        reason: String,
+    },
+    /// Decrypted (or public) attachment bytes delivered out-of-band so `AppState` stays lean.
+    AttachmentDownloaded {
+        room_id: String,
+        event_id: String,
+        filename: String,
+        mime_type: String,
+        data: Arc<[u8]>,
+    },
+    /// Public custom emoji / sticker / soundboard asset bytes delivered out-of-band.
+    PublicMediaLoaded {
+        mxc_uri: String,
+        mime_type: String,
+        data: Arc<[u8]>,
+    },
+    /// Public asset fetch failure surfaced for UI fallback rendering.
+    PublicMediaFailed { mxc_uri: String, reason: String },
+    /// Emitted when `SystemSettings::desktop_notifications` is enabled and a remote message arrives.
+    DesktopNotification {
+        room_id: String,
+        room_name: String,
+        sender: String,
+        summary: String,
+    },
+    /// Surfaced non-fatal backend error.
+    ErrorOccurred { scope: String, message: String },
+}
+
+/// Pure output of a deterministic `AppState` reduction step.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReduceOutcome {
+    pub state_changed: bool,
+    pub effects: Vec<BackendEffect>,
+    pub edge_events: Vec<CoreEvent>,
+}
+
+impl ReduceOutcome {
+    #[inline]
+    pub fn noop() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn changed() -> Self {
+        Self {
+            state_changed: true,
+            effects: Vec::new(),
+            edge_events: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn with_effect(state_changed: bool, effect: BackendEffect) -> Self {
+        Self {
+            state_changed,
+            effects: vec![effect],
+            edge_events: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{BackendEffect, CoreCommand};
+    use crate::domain::SecretString;
+
+    #[test]
+    fn secret_bearing_commands_and_effects_redact_debug_output() {
+        let cmd_login = CoreCommand::Login {
+            homeserver_url: "https://matrix.org".to_owned(),
+            username: "alice".to_owned(),
+            password: SecretString::new("super-secret-pw-123"),
+            store_dir: PathBuf::from("/tmp/s"),
+            store_passphrase: SecretString::new("store-passphrase-xyz"),
+        };
+        let dbg_cmd_login = format!("{cmd_login:?}");
+        assert!(!dbg_cmd_login.contains("super-secret-pw-123"));
+        assert!(!dbg_cmd_login.contains("store-passphrase-xyz"));
+        assert!(dbg_cmd_login.contains("[REDACTED]"));
+
+        let cmd_restore = CoreCommand::RestoreSession {
+            store_dir: PathBuf::from("/tmp/s"),
+            store_passphrase: SecretString::new("restore-passphrase-xyz"),
+        };
+        let dbg_cmd_restore = format!("{cmd_restore:?}");
+        assert!(!dbg_cmd_restore.contains("restore-passphrase-xyz"));
+        assert!(dbg_cmd_restore.contains("[REDACTED]"));
+
+        let cmd_boot = CoreCommand::BootstrapCrossSigning {
+            password: Some(SecretString::new("uiaa-secret-pw")),
+        };
+        let dbg_cmd_boot = format!("{cmd_boot:?}");
+        assert!(!dbg_cmd_boot.contains("uiaa-secret-pw"));
+        assert!(dbg_cmd_boot.contains("[REDACTED]"));
+
+        let eff_login = BackendEffect::Login {
+            homeserver_url: "https://matrix.org".to_owned(),
+            username: "alice".to_owned(),
+            password: SecretString::new("eff-secret-pw-123"),
+            store_dir: PathBuf::from("/tmp/s"),
+            store_passphrase: SecretString::new("eff-store-passphrase-xyz"),
+        };
+        let dbg_eff_login = format!("{eff_login:?}");
+        assert!(!dbg_eff_login.contains("eff-secret-pw-123"));
+        assert!(!dbg_eff_login.contains("eff-store-passphrase-xyz"));
+        assert!(dbg_eff_login.contains("[REDACTED]"));
+
+        let eff_restore = BackendEffect::RestoreSession {
+            store_dir: PathBuf::from("/tmp/s"),
+            store_passphrase: SecretString::new("eff-restore-passphrase"),
+        };
+        let dbg_eff_restore = format!("{eff_restore:?}");
+        assert!(!dbg_eff_restore.contains("eff-restore-passphrase"));
+        assert!(dbg_eff_restore.contains("[REDACTED]"));
+
+        let eff_boot = BackendEffect::BootstrapCrossSigning {
+            password: Some(SecretString::new("eff-uiaa-pw")),
+        };
+        let dbg_eff_boot = format!("{eff_boot:?}");
+        assert!(!dbg_eff_boot.contains("eff-uiaa-pw"));
+        assert!(dbg_eff_boot.contains("[REDACTED]"));
+    }
+}

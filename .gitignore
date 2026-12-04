@@ -1,0 +1,28 @@
+# Build artifacts
+target/
+
+# Local runtime / test artifacts
+*.db*
+*.sqlite*
+*.enc
+ratrix_session.enc*
+*prefs.json*
+public_media/
+private_media/
+ratrix-session/
+*.log
+*.dmp
+core
+core.*
+.env*
+
+# Python cache
+__pycache__/
+*.pyc
+
+# OS / editor swap files
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/

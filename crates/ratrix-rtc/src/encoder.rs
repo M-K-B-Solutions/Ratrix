@@ -1,0 +1,498 @@
+//! Granular screenshare video presets, bitrate validation, and `HardwareProbe` encoder filtering.
+
+use ratrix_media::{
+    software_fallback_encoder, EncoderBackend, EncoderCapability, HardwareCapabilities, VideoCodec,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::error::RtcValidationError;
+
+/// Minimum allowed screenshare video max bitrate (`250 kbps`).
+pub const MIN_SCREENSHARE_BITRATE_BPS: u64 = 250_000;
+
+/// Maximum allowed screenshare video max bitrate (`25 Mbps`).
+pub const MAX_SCREENSHARE_BITRATE_BPS: u64 = 25_000_000;
+
+/// Selectable screenshare target resolution presets (`SPEC.md` §4.4).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResolutionPreset {
+    P720,
+    #[default]
+    P1080,
+    P1440,
+    Native,
+}
+
+impl ResolutionPreset {
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::P720 => "720p",
+            Self::P1080 => "1080p",
+            Self::P1440 => "1440p",
+            Self::Native => "Native",
+        }
+    }
+
+    #[inline]
+    pub const fn max_bounds(self) -> Option<(u32, u32)> {
+        match self {
+            Self::P720 => Some((1280, 720)),
+            Self::P1080 => Some((1920, 1080)),
+            Self::P1440 => Some((2560, 1440)),
+            Self::Native => None,
+        }
+    }
+
+    /// Computes aspect-preserving, even-aligned output dimensions without upscaling `src`.
+    pub fn compute_output_dimensions(self, src_width: u32, src_height: u32) -> (u32, u32) {
+        let src_w = round_down_even(src_width.max(2));
+        let src_h = round_down_even(src_height.max(2));
+
+        let Some((max_w, max_h)) = self.max_bounds() else {
+            return (src_w, src_h);
+        };
+
+        if src_w <= max_w && src_h <= max_h {
+            return (src_w, src_h);
+        }
+
+        // Preserve aspect ratio within (max_w, max_h) using exact integer comparison.
+        let lhs = u64::from(src_w) * u64::from(max_h);
+        let rhs = u64::from(max_w) * u64::from(src_h);
+
+        let (scaled_w, scaled_h) = if lhs >= rhs {
+            let h = ((u64::from(src_h) * u64::from(max_w)) / u64::from(src_w)) as u32;
+            (max_w, h)
+        } else {
+            let w = ((u64::from(src_w) * u64::from(max_h)) / u64::from(src_h)) as u32;
+            (w, max_h)
+        };
+
+        (
+            round_down_even(scaled_w.max(2)),
+            round_down_even(scaled_h.max(2)),
+        )
+    }
+}
+
+#[inline]
+const fn round_down_even(v: u32) -> u32 {
+    let even = v & !1;
+    if even < 2 {
+        2
+    } else {
+        even
+    }
+}
+
+/// Selectable screenshare frame rate presets (`SPEC.md` §4.4).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FrameRatePreset {
+    Fps15 = 15,
+    #[default]
+    Fps30 = 30,
+    Fps60 = 60,
+}
+
+impl FrameRatePreset {
+    #[inline]
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    #[inline]
+    pub const fn as_f64(self) -> f64 {
+        (self as u32) as f64
+    }
+}
+
+/// Recommended starting bitrate for a `(ResolutionPreset, FrameRatePreset)` pair.
+#[inline]
+pub const fn default_bitrate_bps(resolution: ResolutionPreset, fps: FrameRatePreset) -> u64 {
+    match (resolution, fps) {
+        (ResolutionPreset::P720, FrameRatePreset::Fps15) => 1_200_000,
+        (ResolutionPreset::P720, FrameRatePreset::Fps30) => 2_200_000,
+        (ResolutionPreset::P720, FrameRatePreset::Fps60) => 3_500_000,
+        (ResolutionPreset::P1080, FrameRatePreset::Fps15) => 2_500_000,
+        (ResolutionPreset::P1080, FrameRatePreset::Fps30) => 4_500_000,
+        (ResolutionPreset::P1080, FrameRatePreset::Fps60) => 6_500_000,
+        (ResolutionPreset::P1440, FrameRatePreset::Fps15) => 4_000_000,
+        (ResolutionPreset::P1440, FrameRatePreset::Fps30) => 7_000_000,
+        (ResolutionPreset::P1440, FrameRatePreset::Fps60) => 10_000_000,
+        (ResolutionPreset::Native, FrameRatePreset::Fps15) => 5_000_000,
+        (ResolutionPreset::Native, FrameRatePreset::Fps30) => 8_000_000,
+        (ResolutionPreset::Native, FrameRatePreset::Fps60) => 12_000_000,
+    }
+}
+
+/// User-selected screenshare encoding and audio capture options.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenshareConfig {
+    pub codec: VideoCodec,
+    pub resolution: ResolutionPreset,
+    pub fps: FrameRatePreset,
+    pub max_bitrate_bps: u64,
+    pub simulcast: bool,
+    pub preferred_backend: Option<EncoderBackend>,
+    pub include_system_audio: bool,
+}
+
+impl Default for ScreenshareConfig {
+    fn default() -> Self {
+        Self {
+            codec: VideoCodec::H264,
+            resolution: ResolutionPreset::P1080,
+            fps: FrameRatePreset::Fps30,
+            max_bitrate_bps: default_bitrate_bps(ResolutionPreset::P1080, FrameRatePreset::Fps30),
+            simulcast: false,
+            preferred_backend: None,
+            include_system_audio: true,
+        }
+    }
+}
+
+/// Validated screenshare configuration resolved against the host's [`HardwareCapabilities`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedScreensharePlan {
+    pub config: ScreenshareConfig,
+    pub selected_encoder: EncoderCapability,
+    pub fallback_reason: Option<String>,
+}
+
+/// Filters host [`HardwareCapabilities`] to encoders that actually support `codec`.
+#[inline]
+pub fn compatible_backends_for_codec(
+    caps: &HardwareCapabilities,
+    codec: VideoCodec,
+) -> Vec<&EncoderCapability> {
+    caps.available_encoders_for_codec(codec)
+}
+
+/// Reconciles OS hardware probe output against the active RTC runtime's compiled/available
+/// encoder backends (for example, marking NVENC unavailable when `libwebrtc` was built without
+/// CUDA headers, and intersecting Linux VA-API codecs to `H.264` only).
+pub fn reconcile_hardware_with_runtime_encoders(
+    mut caps: HardwareCapabilities,
+    runtime_backends: &[EncoderBackend],
+) -> HardwareCapabilities {
+    for enc in &mut caps.encoders {
+        if enc.is_hardware {
+            if !runtime_backends.contains(&enc.backend) {
+                enc.available = false;
+            } else if enc.backend == EncoderBackend::Vaapi {
+                enc.supported_codecs.retain(|c| *c == VideoCodec::H264);
+                if enc.supported_codecs.is_empty() {
+                    enc.available = false;
+                }
+            }
+        }
+    }
+
+    let has_software = caps
+        .encoders
+        .iter()
+        .any(|e| e.backend == EncoderBackend::Software && e.available);
+    if !has_software {
+        caps.encoders.push(software_fallback_encoder());
+    }
+    caps
+}
+
+/// Validates bitrate bounds and resolves the active hardware/software encoder backend for `config`.
+///
+/// Rejects codecs unsupported by the reconciled hardware/runtime (e.g. `AV1` on Turing GTX 1650 SUPER).
+/// If the user's `preferred_backend` is unavailable or does not support `config.codec`, falls back
+/// deterministically via `HardwareCapabilities::select_encoder` and records a human-readable
+/// `fallback_reason` for the telemetry/encoder rack UI.
+pub fn validate_screenshare_config(
+    config: &ScreenshareConfig,
+    caps: &HardwareCapabilities,
+) -> Result<ResolvedScreensharePlan, RtcValidationError> {
+    if !(MIN_SCREENSHARE_BITRATE_BPS..=MAX_SCREENSHARE_BITRATE_BPS)
+        .contains(&config.max_bitrate_bps)
+    {
+        return Err(RtcValidationError::InvalidBitrate {
+            bitrate_bps: config.max_bitrate_bps,
+            min_bps: MIN_SCREENSHARE_BITRATE_BPS,
+            max_bps: MAX_SCREENSHARE_BITRATE_BPS,
+        });
+    }
+
+    if !caps.is_codec_selectable(config.codec) {
+        return Err(RtcValidationError::NoCompatibleEncoder {
+            codec: config.codec.label().to_owned(),
+        });
+    }
+
+    let selected_encoder = caps.select_encoder(config.preferred_backend, config.codec);
+    if !selected_encoder.supported_codecs.contains(&config.codec) {
+        return Err(RtcValidationError::NoCompatibleEncoder {
+            codec: config.codec.label().to_owned(),
+        });
+    }
+
+    let fallback_reason = match config.preferred_backend {
+        Some(pref) if pref != selected_encoder.backend => Some(format!(
+            "{} is unavailable for {}; fell back to {}",
+            pref.display_label(),
+            config.codec.label(),
+            selected_encoder.display_name
+        )),
+        _ => None,
+    };
+
+    Ok(ResolvedScreensharePlan {
+        config: config.clone(),
+        selected_encoder,
+        fallback_reason,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use ratrix_media::{
+        encoder_tradeoff_description, software_fallback_encoder, GpuClass, GpuInfo, GpuVendor,
+    };
+
+    use super::*;
+
+    fn sample_caps() -> HardwareCapabilities {
+        HardwareCapabilities {
+            gpus: vec![
+                GpuInfo {
+                    id: "igpu".to_owned(),
+                    name: "Intel UHD".to_owned(),
+                    vendor: GpuVendor::Intel,
+                    vendor_id: 0x8086,
+                    device_id: 1,
+                    class: GpuClass::Integrated,
+                    dedicated_vram_mb: Some(0),
+                    driver_name: Some("i915".to_owned()),
+                    render_node: Some("/dev/dri/renderD128".to_owned()),
+                },
+                GpuInfo {
+                    id: "dgpu".to_owned(),
+                    name: "RTX 3070".to_owned(),
+                    vendor: GpuVendor::Nvidia,
+                    vendor_id: 0x10de,
+                    device_id: 2,
+                    class: GpuClass::Discrete,
+                    dedicated_vram_mb: Some(8192),
+                    driver_name: Some("nvidia".to_owned()),
+                    render_node: Some("/dev/dri/renderD129".to_owned()),
+                },
+            ],
+            encoders: vec![
+                EncoderCapability {
+                    backend: EncoderBackend::Nvenc,
+                    display_name: "NVIDIA NVENC".to_owned(),
+                    gpu_id: Some("dgpu".to_owned()),
+                    gpu_class: Some(GpuClass::Discrete),
+                    supported_codecs: vec![VideoCodec::H264],
+                    vram_fps_tradeoff: encoder_tradeoff_description(
+                        EncoderBackend::Nvenc,
+                        Some(GpuClass::Discrete),
+                    )
+                    .to_owned(),
+                    is_hardware: true,
+                    available: true,
+                },
+                EncoderCapability {
+                    backend: EncoderBackend::Vaapi,
+                    display_name: "Intel VA-API".to_owned(),
+                    gpu_id: Some("igpu".to_owned()),
+                    gpu_class: Some(GpuClass::Integrated),
+                    supported_codecs: vec![VideoCodec::H264, VideoCodec::Vp9],
+                    vram_fps_tradeoff: encoder_tradeoff_description(
+                        EncoderBackend::Vaapi,
+                        Some(GpuClass::Integrated),
+                    )
+                    .to_owned(),
+                    is_hardware: true,
+                    available: true,
+                },
+                software_fallback_encoder(),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn bitrate_bounds_and_codec_compatibility_filtering() {
+        let caps = sample_caps();
+
+        let low = ScreenshareConfig {
+            max_bitrate_bps: 100_000,
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_screenshare_config(&low, &caps),
+            Err(RtcValidationError::InvalidBitrate { .. })
+        ));
+
+        let high = ScreenshareConfig {
+            max_bitrate_bps: 40_000_000,
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_screenshare_config(&high, &caps),
+            Err(RtcValidationError::InvalidBitrate { .. })
+        ));
+
+        assert_eq!(
+            compatible_backends_for_codec(&caps, VideoCodec::H264).len(),
+            3
+        );
+        assert_eq!(
+            compatible_backends_for_codec(&caps, VideoCodec::Vp9).len(),
+            2
+        );
+        assert!(compatible_backends_for_codec(&caps, VideoCodec::Av1).is_empty());
+    }
+
+    #[test]
+    fn fallback_reason_recorded_when_preferred_encoder_lacks_codec() {
+        let caps = sample_caps();
+
+        // Guard 1: NVENC lacks VP9 -> clean fallback to available VA-API/Software with explanation.
+        let cfg = ScreenshareConfig {
+            codec: VideoCodec::Vp9,
+            preferred_backend: Some(EncoderBackend::Nvenc),
+            ..Default::default()
+        };
+        let plan = validate_screenshare_config(&cfg, &caps).expect("should fall back to vaapi");
+        assert_eq!(plan.selected_encoder.backend, EncoderBackend::Vaapi);
+        assert!(plan.fallback_reason.is_some());
+
+        // AV1 without AV1 hardware must be rejected instead of falling back to CPU.
+        let av1_cfg = ScreenshareConfig {
+            codec: VideoCodec::Av1,
+            preferred_backend: None,
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_screenshare_config(&av1_cfg, &caps),
+            Err(RtcValidationError::NoCompatibleEncoder { .. })
+        ));
+
+        // Preferred NVENC + H.264 matches directly with no fallback notice.
+        let ok_cfg = ScreenshareConfig {
+            codec: VideoCodec::H264,
+            preferred_backend: Some(EncoderBackend::Nvenc),
+            ..Default::default()
+        };
+        let ok_plan = validate_screenshare_config(&ok_cfg, &caps).expect("nvenc supports h264");
+        assert_eq!(ok_plan.selected_encoder.backend, EncoderBackend::Nvenc);
+        assert!(ok_plan.fallback_reason.is_none());
+    }
+
+    #[test]
+    fn gtx_1650_super_reconciliation_disables_unavailable_hw_and_rejects_av1() {
+        let raw_caps = HardwareCapabilities {
+            gpus: vec![GpuInfo {
+                id: "dgpu".to_owned(),
+                name: "NVIDIA GeForce GTX 1650 SUPER".to_owned(),
+                vendor: GpuVendor::Nvidia,
+                vendor_id: 0x10de,
+                device_id: 0x2187,
+                class: GpuClass::Discrete,
+                dedicated_vram_mb: Some(4096),
+                driver_name: Some("nvidia".to_owned()),
+                render_node: Some("/dev/dri/renderD128".to_owned()),
+            }],
+            encoders: vec![
+                EncoderCapability {
+                    backend: EncoderBackend::Nvenc,
+                    display_name: "NVIDIA NVENC (GeForce GTX 1650 SUPER)".to_owned(),
+                    gpu_id: Some("dgpu".to_owned()),
+                    gpu_class: Some(GpuClass::Discrete),
+                    supported_codecs: vec![VideoCodec::H264],
+                    vram_fps_tradeoff: encoder_tradeoff_description(
+                        EncoderBackend::Nvenc,
+                        Some(GpuClass::Discrete),
+                    )
+                    .to_owned(),
+                    is_hardware: true,
+                    available: true,
+                },
+                EncoderCapability {
+                    backend: EncoderBackend::Vaapi,
+                    display_name: "VA-API".to_owned(),
+                    gpu_id: Some("dgpu".to_owned()),
+                    gpu_class: Some(GpuClass::Discrete),
+                    supported_codecs: vec![VideoCodec::H264, VideoCodec::Vp9],
+                    vram_fps_tradeoff: encoder_tradeoff_description(
+                        EncoderBackend::Vaapi,
+                        Some(GpuClass::Discrete),
+                    )
+                    .to_owned(),
+                    is_hardware: true,
+                    available: true,
+                },
+                software_fallback_encoder(),
+            ],
+            ..Default::default()
+        };
+
+        // Runtime without CUDA/VAAPI exposes Software only -> HW encoders marked unavailable.
+        let sw_only =
+            reconcile_hardware_with_runtime_encoders(raw_caps.clone(), &[EncoderBackend::Software]);
+        assert!(!sw_only.has_hardware_codec(VideoCodec::H264));
+        assert!(!sw_only.is_codec_selectable(VideoCodec::Av1));
+        assert_eq!(
+            sw_only.selectable_screenshare_codecs(),
+            vec![VideoCodec::H264, VideoCodec::Vp8, VideoCodec::Vp9]
+        );
+        assert!(matches!(
+            validate_screenshare_config(
+                &ScreenshareConfig {
+                    codec: VideoCodec::Av1,
+                    ..Default::default()
+                },
+                &sw_only,
+            ),
+            Err(RtcValidationError::NoCompatibleEncoder { .. })
+        ));
+        let h264_plan = validate_screenshare_config(&ScreenshareConfig::default(), &sw_only)
+            .expect("h264 falls back to software");
+        assert_eq!(h264_plan.selected_encoder.backend, EncoderBackend::Software);
+
+        // Runtime advertising VA-API keeps VA-API H.264 only (no VA-API VP9/AV1).
+        let with_vaapi = reconcile_hardware_with_runtime_encoders(
+            raw_caps,
+            &[EncoderBackend::Vaapi, EncoderBackend::Software],
+        );
+        let vaapi_enc = with_vaapi
+            .available_encoders()
+            .into_iter()
+            .find(|e| e.backend == EncoderBackend::Vaapi)
+            .expect("vaapi enabled");
+        assert_eq!(vaapi_enc.supported_codecs, vec![VideoCodec::H264]);
+        assert!(!with_vaapi.is_codec_selectable(VideoCodec::Av1));
+    }
+
+    #[test]
+    fn resolution_presets_preserve_aspect_and_even_dimensions_without_upscale() {
+        // 4K 16:9 -> 1080p
+        assert_eq!(
+            ResolutionPreset::P1080.compute_output_dimensions(3840, 2160),
+            (1920, 1080)
+        );
+        // 3440x1440 ultrawide -> 1080p bounded width 1920
+        let (w, h) = ResolutionPreset::P1080.compute_output_dimensions(3440, 1440);
+        assert_eq!(w, 1920);
+        assert_eq!(h % 2, 0);
+        assert!(h <= 1080);
+
+        // Smaller source is never upscaled; odd dimensions rounded down to even.
+        assert_eq!(
+            ResolutionPreset::P1440.compute_output_dimensions(1281, 721),
+            (1280, 720)
+        );
+        assert_eq!(
+            ResolutionPreset::Native.compute_output_dimensions(2561, 1441),
+            (2560, 1440)
+        );
+    }
+}

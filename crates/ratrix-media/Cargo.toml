@@ -1,0 +1,49 @@
+[package]
+name = "ratrix-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "OS screen/audio capture, GPU/encoder probing, and local audio mixing for Ratrix"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[dependencies]
+claxon.workspace = true
+flume.workspace = true
+hound.workspace = true
+lewton.workspace = true
+nanomp3.workspace = true
+ogg.workspace = true
+opus-decoder.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded"] }
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast", "global_shortcuts"] }
+futures-util.workspace = true
+libloading = "0.8"
+pipewire = { version = "0.10", features = ["v0_3_44"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wasapi = "0.27"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-capture = "2.0"
