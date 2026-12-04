@@ -102,7 +102,7 @@ Install the native Linux system dependencies first:
 - **Ubuntu / Debian (`apt`):**
   ```bash
   sudo apt-get update && sudo apt-get install -y --no-install-recommends \
-    libpipewire-0.3-dev libdbus-1-dev libasound2-dev libsqlite3-dev \
+    libpipewire-0.3-dev libglib2.0-dev libdbus-1-dev libasound2-dev libsqlite3-dev \
     libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
     pkg-config libclang-dev binutils
   ```
