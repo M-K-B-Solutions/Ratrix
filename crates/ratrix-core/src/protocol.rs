@@ -12,8 +12,9 @@ use std::{
 use crate::{
     cache::{CacheStats, PrivateCacheMode},
     domain::{
-        HomeserverAuthDiscovery, LayoutMode, RecoveryState, RoomItem, RoomKind, SecretString,
-        SessionMeta, SpaceItem, SyncLifecycle, TimelineEventItem, VerificationSession,
+        HomeserverAuthDiscovery, LayoutMode, PendingInvite, RecoveryState, RoomItem, RoomKind,
+        SecretString, SessionMeta, SpaceChildPreview, SpaceItem, SyncLifecycle, TimelineEventItem,
+        UserSearchResult, VerificationSession,
     },
     image_pack::{ImagePack, ImagePackUsage},
     soundboard_pack::SoundboardPack,
@@ -42,6 +43,7 @@ pub enum CoreCommand {
     ToggleMicMute,
     ToggleDeafen,
     DismissError,
+    DismissLoadingToast,
 
     // --- Single-Account Auth & Encrypted SQLite Persistence ---
     DiscoverHomeserverAuth {
@@ -70,6 +72,30 @@ pub enum CoreCommand {
     CreateSpace {
         name: String,
         topic: Option<String>,
+        invite_user_ids: Vec<String>,
+    },
+    UpdateSpaceProfile {
+        space_id: String,
+        name: Option<String>,
+        topic: Option<String>,
+    },
+    SetSpaceAvatar {
+        space_id: String,
+        path: PathBuf,
+    },
+    AddRoomToSpace {
+        space_id: String,
+        room_id: String,
+    },
+    RemoveRoomFromSpace {
+        space_id: String,
+        room_id: String,
+    },
+    LeaveSpace {
+        space_id: String,
+    },
+    FetchSpaceHierarchy {
+        space_id: String,
     },
     CreateRoom {
         name: String,
@@ -83,7 +109,24 @@ pub enum CoreCommand {
     JoinRoom {
         room_id: String,
     },
+    JoinSpaceRoom {
+        room_id: String,
+        via: Vec<String>,
+    },
     LeaveRoom {
+        room_id: String,
+    },
+    SearchUsers {
+        query: String,
+        limit: u32,
+    },
+    StartDirectMessage {
+        user_id: String,
+    },
+    AcceptInvite {
+        room_id: String,
+    },
+    DeclineInvite {
         room_id: String,
     },
     PaginateBack {
@@ -259,8 +302,27 @@ pub enum BackendEvent {
     TopologyUpdated {
         spaces: Vec<SpaceItem>,
         rooms: Vec<RoomItem>,
+        space_topics: BTreeMap<String, String>,
+        space_unjoined_rooms: BTreeMap<String, Vec<SpaceChildPreview>>,
+    },
+    SpaceHierarchyUpdated {
+        space_id: String,
+        unjoined_rooms: Vec<SpaceChildPreview>,
+    },
+    SpaceReady {
+        space_id: String,
     },
     RoomEntered {
+        room_id: String,
+    },
+    UserSearchResults {
+        query: String,
+        results: Vec<UserSearchResult>,
+    },
+    PendingInvitesUpdated {
+        invites: Vec<PendingInvite>,
+    },
+    DirectMessageReady {
         room_id: String,
     },
     TimelineDiff {
@@ -390,6 +452,30 @@ pub enum BackendEffect {
     CreateSpace {
         name: String,
         topic: Option<String>,
+        invite_user_ids: Vec<String>,
+    },
+    UpdateSpaceProfile {
+        space_id: String,
+        name: Option<String>,
+        topic: Option<String>,
+    },
+    SetSpaceAvatar {
+        space_id: String,
+        path: PathBuf,
+    },
+    AddRoomToSpace {
+        space_id: String,
+        room_id: String,
+    },
+    RemoveRoomFromSpace {
+        space_id: String,
+        room_id: String,
+    },
+    LeaveSpace {
+        space_id: String,
+    },
+    FetchSpaceHierarchy {
+        space_id: String,
     },
     CreateRoom {
         name: String,
@@ -403,7 +489,24 @@ pub enum BackendEffect {
     JoinRoom {
         room_id: String,
     },
+    JoinSpaceRoom {
+        room_id: String,
+        via: Vec<String>,
+    },
     LeaveRoom {
+        room_id: String,
+    },
+    SearchUsers {
+        query: String,
+        limit: u32,
+    },
+    StartDirectMessage {
+        user_id: String,
+    },
+    AcceptInvite {
+        room_id: String,
+    },
+    DeclineInvite {
         room_id: String,
     },
     PaginateBack {

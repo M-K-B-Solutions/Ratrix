@@ -4,6 +4,27 @@ All notable changes to Ratrix are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-06
+
+Direct Messages, Spaces management, unjoined room discovery, and UI flow polish.
+
+### Added
+- **Direct Messages, User Search & Pending Invites:**
+  - Directory user search (`CoreCommand::SearchUsers`) and direct `@user:server` DM creation (`CoreCommand::StartDirectMessage`) that reuses existing joined 1:1 DMs before creating a new encrypted DM.
+  - Monochrome `New Direct Message · Add Friend` modal triggered from `+` next to `DIRECT MESSAGES`.
+  - `PENDING INVITES` sidebar section with `[ACCEPT]` / `[DECLINE]` controls and DM bucket attention-dot propagation.
+- **Spaces Creation, Customization & Unjoined Room Discovery:**
+  - Create Space modal (name, optional topic, optional `@user:server` invites) triggered from a bottom-pinned `+` tile in the scrollable Space rail.
+  - Customize Space modal (`[*]` next to real Space titles): edit name and topic, upload Space avatars via native OS file picker (`cx.prompt_for_paths`) with off-thread PNG/JPEG/WebP magic-byte & 8 MiB validation, manage Space child rooms (`m.space.child` `[ADD]` / `[REMOVE]`), and two-step `[LEAVE SPACE]` confirmation.
+  - Unjoined (including previously left) Space text and voice room discovery via zero-network local `m.space.child` / `RoomState::Left` previews and 30s-cached Matrix Space Hierarchy queries with silent fallback, rendered in Layout A and Layout B with one-click `[JOIN]` routing (`via`).
+
+### Changed
+- **Startup Flow, Leaving Rooms/DMs & UI Polish:**
+  - Default-to-DM startup (`SYNTHETIC_DM_SPACE_ID` always at index `0`) with a clean empty chat pane (`NO CONVERSATION SELECTED`, composer hidden) until a conversation is selected.
+  - Dismissible monochrome bottom-right loading toast anchored above the composer/call strip across Layouts A, B, and C, with `×` early dismiss, automatic re-trigger on new actions, and auto-hide on completion/error.
+  - Two-step `[LEAVE]` -> `[CONFIRM LEAVE]` / `[CANCEL]` controls for DMs and rooms in both the top-right room header and a root-level viewport-clamped sidebar right-click context menu (no inline row buttons), backed by optimistic removal and stale Sliding Sync suppression.
+  - Sidebar cleanup: moved room creation out of the top header to `+` on the `ROOMS` section header with Element-aligned `ROOMS` terminology.
+
 ## [0.1.0-beta] - 2026-12-04
 
 First public beta release of Ratrix — a pure-Rust, monochrome Matrix & MatrixRTC desktop client built with GPUI.

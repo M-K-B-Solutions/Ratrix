@@ -835,14 +835,96 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     }
                 }
             }
-            BackendEffect::CreateSpace { name, topic } => {
-                if let Err(err) = backend.create_space(name, topic).await {
+            BackendEffect::CreateSpace {
+                name,
+                topic,
+                invite_user_ids,
+            } => match backend.create_space(name, topic, invite_user_ids).await {
+                Ok(space_id) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::SpaceReady { space_id })
+                        .await;
+                }
+                Err(err) => {
                     let _ = evt_tx
                         .send_async(BackendEvent::Error {
                             scope: "create_space".to_owned(),
                             message: err.to_string(),
                         })
                         .await;
+                }
+            },
+            BackendEffect::UpdateSpaceProfile {
+                space_id,
+                name,
+                topic,
+            } => {
+                if let Err(err) = backend.update_space_profile(&space_id, name, topic).await {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "update_space_profile".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::SetSpaceAvatar { space_id, path } => {
+                if let Err(err) = backend.set_space_avatar(&space_id, path).await {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "set_space_avatar".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::AddRoomToSpace { space_id, room_id } => {
+                if let Err(err) = backend.add_room_to_space(&space_id, &room_id).await {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "add_room_to_space".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::RemoveRoomFromSpace { space_id, room_id } => {
+                if let Err(err) = backend.remove_room_from_space(&space_id, &room_id).await {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "remove_room_from_space".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::LeaveSpace { space_id } => {
+                if let Err(err) = backend.leave_space(&space_id).await {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "leave_space".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::FetchSpaceHierarchy { space_id } => {
+                match backend.fetch_space_hierarchy(&space_id).await {
+                    Ok(unjoined_rooms) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::SpaceHierarchyUpdated {
+                                space_id,
+                                unjoined_rooms,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            space_id = %space_id,
+                            %err,
+                            "Non-fatal Space hierarchy fetch failure"
+                        );
+                    }
                 }
             }
             BackendEffect::CreateRoom {
@@ -896,11 +978,93 @@ fn spawn_backend_effect<B: MatrixBackend>(
                         .await;
                 }
             },
+            BackendEffect::JoinSpaceRoom { room_id, via } => {
+                match backend.join_space_room(&room_id, &via).await {
+                    Ok(joined_room_id) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomEntered {
+                                room_id: joined_room_id,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "join_space_room".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
             BackendEffect::LeaveRoom { room_id } => {
                 if let Err(err) = backend.leave_room(&room_id).await {
                     let _ = evt_tx
                         .send_async(BackendEvent::Error {
                             scope: "leave_room".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::SearchUsers { query, limit } => {
+                match backend.search_users(&query, limit).await {
+                    Ok(results) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::UserSearchResults { query, results })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "search_users".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::StartDirectMessage { user_id } => {
+                match backend.start_direct_message(&user_id).await {
+                    Ok(room_id) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::DirectMessageReady { room_id })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "direct_message".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::AcceptInvite { room_id } => {
+                match backend.accept_invite(&room_id).await {
+                    Ok(joined_room_id) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomEntered {
+                                room_id: joined_room_id,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "invite".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::DeclineInvite { room_id } => {
+                if let Err(err) = backend.decline_invite(&room_id).await {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "invite".to_owned(),
                             message: err.to_string(),
                         })
                         .await;
@@ -1603,6 +1767,12 @@ mod tests {
         evt_tx: StdMutex<Option<flume::Sender<BackendEvent>>>,
         recorded_image_packs: StdMutex<Vec<Option<ImagePack>>>,
         recorded_soundboards: StdMutex<Vec<Option<SoundboardPack>>>,
+        recorded_space_ops: StdMutex<Vec<String>>,
+        recorded_left_rooms: StdMutex<Vec<String>>,
+        recorded_hierarchy_fetches: StdMutex<Vec<String>>,
+        mock_hierarchy_responses:
+            StdMutex<std::collections::HashMap<String, Vec<crate::domain::SpaceChildPreview>>>,
+        recorded_joined_space_rooms: StdMutex<Vec<(String, Vec<String>)>>,
     }
 
     impl MatrixBackend for MockMatrixBackend {
@@ -1682,10 +1852,97 @@ mod tests {
 
         async fn create_space(
             &self,
-            _name: String,
-            _topic: Option<String>,
+            name: String,
+            topic: Option<String>,
+            invite_user_ids: Vec<String>,
         ) -> Result<String, BackendError> {
+            self.recorded_space_ops
+                .lock()
+                .expect("lock recorded_space_ops")
+                .push(format!(
+                    "create:{name}:{}:{}",
+                    topic.as_deref().unwrap_or(""),
+                    invite_user_ids.join(",")
+                ));
             Ok("!space:localhost:8008".to_owned())
+        }
+
+        async fn update_space_profile(
+            &self,
+            space_id: &str,
+            name: Option<String>,
+            topic: Option<String>,
+        ) -> Result<(), BackendError> {
+            self.recorded_space_ops
+                .lock()
+                .expect("lock recorded_space_ops")
+                .push(format!(
+                    "update:{space_id}:{}:{}",
+                    name.as_deref().unwrap_or("<none>"),
+                    topic.as_deref().unwrap_or("<none>")
+                ));
+            Ok(())
+        }
+
+        async fn set_space_avatar(
+            &self,
+            space_id: &str,
+            path: PathBuf,
+        ) -> Result<(), BackendError> {
+            self.recorded_space_ops
+                .lock()
+                .expect("lock recorded_space_ops")
+                .push(format!("avatar:{space_id}:{}", path.display()));
+            Ok(())
+        }
+
+        async fn add_room_to_space(
+            &self,
+            space_id: &str,
+            room_id: &str,
+        ) -> Result<(), BackendError> {
+            self.recorded_space_ops
+                .lock()
+                .expect("lock recorded_space_ops")
+                .push(format!("add_room:{space_id}:{room_id}"));
+            Ok(())
+        }
+
+        async fn remove_room_from_space(
+            &self,
+            space_id: &str,
+            room_id: &str,
+        ) -> Result<(), BackendError> {
+            self.recorded_space_ops
+                .lock()
+                .expect("lock recorded_space_ops")
+                .push(format!("remove_room:{space_id}:{room_id}"));
+            Ok(())
+        }
+
+        async fn leave_space(&self, space_id: &str) -> Result<(), BackendError> {
+            self.recorded_space_ops
+                .lock()
+                .expect("lock recorded_space_ops")
+                .push(format!("leave:{space_id}"));
+            Ok(())
+        }
+
+        async fn fetch_space_hierarchy(
+            &self,
+            space_id: &str,
+        ) -> Result<Vec<crate::domain::SpaceChildPreview>, BackendError> {
+            self.recorded_hierarchy_fetches
+                .lock()
+                .expect("lock recorded_hierarchy_fetches")
+                .push(space_id.to_owned());
+            Ok(self
+                .mock_hierarchy_responses
+                .lock()
+                .expect("lock mock_hierarchy_responses")
+                .get(space_id)
+                .cloned()
+                .unwrap_or_default())
         }
 
         async fn create_room(&self, _req: CreateRoomRequest) -> Result<String, BackendError> {
@@ -1696,7 +1953,48 @@ mod tests {
             Ok(room_id_or_alias.to_owned())
         }
 
-        async fn leave_room(&self, _room_id: &str) -> Result<(), BackendError> {
+        async fn join_space_room(
+            &self,
+            room_id: &str,
+            via: &[String],
+        ) -> Result<String, BackendError> {
+            self.recorded_joined_space_rooms
+                .lock()
+                .expect("lock recorded_joined_space_rooms")
+                .push((room_id.to_owned(), via.to_vec()));
+            Ok(room_id.to_owned())
+        }
+
+        async fn leave_room(&self, room_id: &str) -> Result<(), BackendError> {
+            self.recorded_left_rooms
+                .lock()
+                .expect("lock recorded_left_rooms")
+                .push(room_id.to_owned());
+            Ok(())
+        }
+
+        async fn search_users(
+            &self,
+            query: &str,
+            _limit: u32,
+        ) -> Result<Vec<crate::domain::UserSearchResult>, BackendError> {
+            Ok(vec![crate::domain::UserSearchResult {
+                user_id: format!("@{query}:localhost:8008"),
+                display_name: Some(query.to_owned()),
+                avatar_url: None,
+            }])
+        }
+
+        async fn start_direct_message(&self, user_id: &str) -> Result<String, BackendError> {
+            let local = crate::domain::mxid_localpart(user_id);
+            Ok(format!("!dm-{local}:localhost:8008"))
+        }
+
+        async fn accept_invite(&self, room_id: &str) -> Result<String, BackendError> {
+            Ok(room_id.to_owned())
+        }
+
+        async fn decline_invite(&self, _room_id: &str) -> Result<(), BackendError> {
             Ok(())
         }
 
@@ -2590,5 +2888,323 @@ mod tests {
             bevt_rx.try_recv(),
             Ok(BackendEvent::Error { scope, .. }) if scope == "image_pack"
         ));
+    }
+
+    #[tokio::test]
+    async fn actor_handles_user_search_start_dm_and_invite_commands() {
+        let backend = Arc::new(MockMatrixBackend::default());
+        let (bridge, endpoints) = create_bridge();
+        let actor_handle = tokio::spawn(run_core_actor(
+            AppState::empty_logged_out(),
+            Arc::clone(&backend),
+            endpoints,
+        ));
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::SearchUsers {
+                query: "bob".to_owned(),
+                limit: 10,
+            })
+            .await
+            .expect("send SearchUsers");
+
+        let mut saw_results = false;
+        for _ in 0..8 {
+            let ev = tokio::time::timeout(Duration::from_secs(2), bridge.evt_rx.recv_async())
+                .await
+                .expect("recv timeout")
+                .expect("event");
+            if let CoreEvent::StateChanged(st) = ev {
+                if !st.user_search_loading && st.user_search_results.len() == 1 {
+                    assert_eq!(st.user_search_results[0].user_id, "@bob:localhost:8008");
+                    saw_results = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_results, "expected UserSearchResults snapshot");
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::StartDirectMessage {
+                user_id: "@bob:localhost:8008".to_owned(),
+            })
+            .await
+            .expect("send StartDirectMessage");
+
+        let mut saw_dm = false;
+        for _ in 0..8 {
+            let ev = tokio::time::timeout(Duration::from_secs(2), bridge.evt_rx.recv_async())
+                .await
+                .expect("recv timeout")
+                .expect("event");
+            if let CoreEvent::StateChanged(st) = ev {
+                if st.active_room_id == "!dm-bob:localhost:8008" {
+                    saw_dm = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_dm, "expected DirectMessageReady to select DM room");
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits cleanly");
+    }
+
+    #[tokio::test]
+    async fn actor_executes_space_lifecycle_commands() {
+        let backend = Arc::new(MockMatrixBackend::default());
+        let (bridge, endpoints) = create_bridge();
+        let actor_handle = tokio::spawn(run_core_actor(
+            AppState::empty_logged_out(),
+            Arc::clone(&backend),
+            endpoints,
+        ));
+
+        // 1. CreateSpace triggers SpaceReady -> active_space_id selected and pending toast cleared.
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::CreateSpace {
+                name: "Ops".to_owned(),
+                topic: Some("Infra".to_owned()),
+                invite_user_ids: vec!["@bob:localhost:8008".to_owned()],
+            })
+            .await
+            .expect("send CreateSpace");
+
+        let ready_snap = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.active_space_id == "!space:localhost:8008" && s.pending_action_status.is_none()
+        })
+        .await;
+        assert!(ready_snap.active_room_id.is_empty());
+
+        // 2. Dispatch profile, avatar, add/remove room, and leave Space commands.
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::UpdateSpaceProfile {
+                space_id: "!space:localhost:8008".to_owned(),
+                name: Some("Ops Core".to_owned()),
+                topic: Some("Updated".to_owned()),
+            })
+            .await
+            .expect("send UpdateSpaceProfile");
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::SetSpaceAvatar {
+                space_id: "!space:localhost:8008".to_owned(),
+                path: PathBuf::from("/tmp/ops.png"),
+            })
+            .await
+            .expect("send SetSpaceAvatar");
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::AddRoomToSpace {
+                space_id: "!space:localhost:8008".to_owned(),
+                room_id: "!room1:localhost:8008".to_owned(),
+            })
+            .await
+            .expect("send AddRoomToSpace");
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::RemoveRoomFromSpace {
+                space_id: "!space:localhost:8008".to_owned(),
+                room_id: "!room1:localhost:8008".to_owned(),
+            })
+            .await
+            .expect("send RemoveRoomFromSpace");
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::LeaveSpace {
+                space_id: "!space:localhost:8008".to_owned(),
+            })
+            .await
+            .expect("send LeaveSpace");
+
+        let _ = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.pending_action_status.as_deref() == Some("Leaving space...")
+        })
+        .await;
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits cleanly");
+
+        let ops = backend
+            .recorded_space_ops
+            .lock()
+            .expect("lock recorded_space_ops")
+            .clone();
+        assert!(ops.contains(&"create:Ops:Infra:@bob:localhost:8008".to_owned()));
+        assert!(ops.contains(&"update:!space:localhost:8008:Ops Core:Updated".to_owned()));
+        assert!(ops.contains(&"avatar:!space:localhost:8008:/tmp/ops.png".to_owned()));
+        assert!(ops.contains(&"add_room:!space:localhost:8008:!room1:localhost:8008".to_owned()));
+        assert!(ops.contains(&"remove_room:!space:localhost:8008:!room1:localhost:8008".to_owned()));
+        assert!(ops.contains(&"leave:!space:localhost:8008".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn actor_executes_leave_room_command() {
+        let backend = Arc::new(MockMatrixBackend::default());
+        let (bridge, endpoints) = create_bridge();
+        let actor_handle = tokio::spawn(run_core_actor(
+            AppState::empty_logged_out(),
+            Arc::clone(&backend),
+            endpoints,
+        ));
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::LeaveRoom {
+                room_id: "  !dm-bob:localhost:8008  ".to_owned(),
+            })
+            .await
+            .expect("send LeaveRoom");
+
+        let snap = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.pending_action_status.as_deref() == Some("Leaving room...")
+        })
+        .await;
+        assert_eq!(
+            snap.active_loading_toast().as_deref(),
+            Some("Leaving room...")
+        );
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits cleanly");
+
+        let left_rooms = backend
+            .recorded_left_rooms
+            .lock()
+            .expect("lock recorded_left_rooms")
+            .clone();
+        assert_eq!(left_rooms, vec!["!dm-bob:localhost:8008".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn actor_dispatches_fetch_space_hierarchy_and_join_space_room() {
+        let backend = Arc::new(MockMatrixBackend::default());
+        let space_id = "!ops:localhost:8008".to_owned();
+        let voice_room_id = "!voice:localhost:8008".to_owned();
+        let text_room_id = "!announcements:localhost:8008".to_owned();
+        let voice_via = vec!["voice.example.org".to_owned(), "localhost:8008".to_owned()];
+
+        backend
+            .mock_hierarchy_responses
+            .lock()
+            .expect("lock mock_hierarchy_responses")
+            .insert(
+                space_id.clone(),
+                vec![
+                    crate::domain::SpaceChildPreview {
+                        room_id: voice_room_id.clone(),
+                        space_id: space_id.clone(),
+                        name: "Studio Voice".to_owned(),
+                        topic: "48 kHz Opus".to_owned(),
+                        is_voice: true,
+                        via: voice_via.clone(),
+                        member_count: Some(4),
+                    },
+                    crate::domain::SpaceChildPreview {
+                        room_id: text_room_id.clone(),
+                        space_id: space_id.clone(),
+                        name: "Announcements".to_owned(),
+                        topic: "Release notes".to_owned(),
+                        is_voice: false,
+                        via: vec!["localhost:8008".to_owned()],
+                        member_count: Some(12),
+                    },
+                ],
+            );
+
+        let mut initial = AppState::empty_logged_out();
+        initial
+            .spaces
+            .push(crate::domain::SpaceItem::synthetic_dm_bucket(Vec::new()));
+        initial.spaces.push(crate::domain::SpaceItem {
+            id: space_id.clone(),
+            code: "OP".to_owned(),
+            name: "Ops".to_owned(),
+            child_room_ids: Vec::new(),
+            is_synthetic_dm_bucket: false,
+        });
+        initial.active_space_id = crate::domain::SYNTHETIC_DM_SPACE_ID.to_owned();
+
+        let (bridge, endpoints) = create_bridge();
+        let actor_handle = tokio::spawn(run_core_actor(initial, Arc::clone(&backend), endpoints));
+
+        // 1. FetchSpaceHierarchy populates space_unjoined_rooms via SpaceHierarchyUpdated.
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::FetchSpaceHierarchy {
+                space_id: space_id.clone(),
+            })
+            .await
+            .expect("send FetchSpaceHierarchy");
+
+        let after_fetch = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.unjoined_rooms_for_space(&space_id).len() == 2
+        })
+        .await;
+        let previews = after_fetch.unjoined_rooms_for_space(&space_id);
+        assert_eq!(previews[0].room_id, text_room_id);
+        assert!(!previews[0].is_voice);
+        assert_eq!(previews[1].room_id, voice_room_id);
+        assert!(previews[1].is_voice);
+        assert_eq!(previews[1].via, voice_via);
+
+        // 2. JoinSpaceRoom dispatches via servers and RoomEntered removes the joined room from previews.
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::JoinSpaceRoom {
+                room_id: voice_room_id.clone(),
+                via: voice_via.clone(),
+            })
+            .await
+            .expect("send JoinSpaceRoom");
+
+        let after_join = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.pending_action_status.is_none()
+                && s.unjoined_rooms_for_space(&space_id).len() == 1
+                && s.unjoined_rooms_for_space(&space_id)[0].room_id == text_room_id
+        })
+        .await;
+        assert_eq!(after_join.unjoined_rooms_for_space(&space_id).len(), 1);
+        assert_eq!(
+            after_join.unjoined_rooms_for_space(&space_id)[0].room_id,
+            text_room_id
+        );
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits cleanly");
+
+        let fetches = backend
+            .recorded_hierarchy_fetches
+            .lock()
+            .expect("lock recorded_hierarchy_fetches")
+            .clone();
+        assert_eq!(fetches, vec![space_id]);
+
+        let joins = backend
+            .recorded_joined_space_rooms
+            .lock()
+            .expect("lock recorded_joined_space_rooms")
+            .clone();
+        assert_eq!(joins, vec![(voice_room_id, voice_via)]);
     }
 }

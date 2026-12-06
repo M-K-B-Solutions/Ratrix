@@ -3,13 +3,19 @@
 //! Structure:
 //! `[Compact Left Room Rail] | [Dominant Central Call/Screenshare Stage + HUD] | [Collapsible Right Chat Drawer]`
 
-use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString, Window};
-use ratrix_core::{CoreCommand, RoomKind};
+use gpui::{
+    div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent,
+    SharedString, Window,
+};
+use ratrix_core::{CoreCommand, RoomKind, SYNTHETIC_DM_SPACE_ID};
 use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
-    layouts::shared::{
-        format_room_label, render_bottom_user_bar, render_room_chat_pane, CallUiVisibility,
+    layouts::{
+        layout_a::{partition_unjoined_space_previews, render_unjoined_space_room_row},
+        shared::{
+            format_room_label, render_bottom_user_bar, render_room_chat_pane, CallUiVisibility,
+        },
     },
     shell::RatrixShell,
     style::{mono_avatar_tile, mono_rgb, mono_toggle_button},
@@ -66,11 +72,15 @@ pub fn render_layout_b(
         .map(|room| {
             let is_active = room.id == active_room_id;
             let room_id = room.id.clone();
+            let room_id_ctx = room.id.clone();
+            let is_direct = room.is_direct;
+            let is_invited = room.is_invited;
             let label = if room.is_invited {
                 format!("+ {}", room.name)
             } else {
                 format_room_label(room)
             };
+            let label_ctx = label.clone();
             let (bg, fg, meta_fg) = if is_active {
                 (palette::BG_HOVER, palette::PURE_WHITE, palette::PURE_WHITE)
             } else {
@@ -125,6 +135,22 @@ pub fn render_layout_b(
                         this.composer_input.read(cx).focus(window);
                     }
                 }))
+                .when(!is_invited, |el| {
+                    el.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_sidebar_room_context_menu(
+                                room_id_ctx.clone(),
+                                label_ctx.clone(),
+                                is_direct,
+                                f32::from(ev.position.x),
+                                f32::from(ev.position.y),
+                                cx,
+                            );
+                        }),
+                    )
+                })
                 .child(
                     div()
                         .min_w_0()
@@ -157,6 +183,29 @@ pub fn render_layout_b(
                     )
                 })
                 .into_any_element()
+        })
+        .collect();
+
+    let is_dm_view = active_space_id == SYNTHETIC_DM_SPACE_ID
+        || state
+            .active_space()
+            .is_some_and(|s| s.is_synthetic_dm_bucket);
+    let (unjoined_text, unjoined_voice) = partition_unjoined_space_previews(
+        &active_space_id,
+        is_dm_view,
+        state.unjoined_rooms_for_space(&active_space_id),
+    );
+    let compact_unjoined_rooms: Vec<AnyElement> = unjoined_text
+        .into_iter()
+        .chain(unjoined_voice)
+        .map(|preview| {
+            render_unjoined_space_room_row(
+                preview,
+                "layout-b",
+                typography::TEXT_XS,
+                spacing::SPACE_1,
+                cx,
+            )
         })
         .collect();
 
@@ -263,7 +312,8 @@ pub fn render_layout_b(
                         .flex()
                         .flex_col()
                         .gap(px(spacing::SPACE_MICRO))
-                        .children(compact_rooms),
+                        .children(compact_rooms)
+                        .children(compact_unjoined_rooms),
                 )
                 .child(bottom_bar),
         )

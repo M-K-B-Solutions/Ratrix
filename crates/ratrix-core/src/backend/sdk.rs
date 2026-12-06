@@ -1,11 +1,12 @@
 //! `matrix-sdk` (`0.19`) + `vodozemac` + encrypted SQLite implementation of [`MatrixBackend`].
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    io::Read as _,
     path::{Path, PathBuf},
     pin::pin,
     sync::{Arc, Mutex as StdMutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures_util::StreamExt;
@@ -42,6 +43,7 @@ use matrix_sdk::{
                     RoomPowerLevelsContentOverride,
                 },
                 session::get_login_types::v3::LoginType,
+                space::get_hierarchy::v1 as space_hierarchy_v1,
                 sync::sync_events::v5 as sliding_sync_v5,
                 uiaa,
             },
@@ -75,7 +77,7 @@ use matrix_sdk::{
         room::RoomType,
         serde::Raw,
         EventId, MxcUri, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId,
-        RoomId, RoomOrAliasId, TransactionId, UInt, UserId,
+        RoomId, RoomOrAliasId, ServerName, TransactionId, UInt, UserId,
     },
     sliding_sync::{
         SlidingSyncList, SlidingSyncMode, Version as SlidingSyncVersion,
@@ -101,10 +103,13 @@ use crate::{
     },
     cache::MAX_PUBLIC_SINGLE_ASSET_BYTES,
     domain::{
-        format_display_label, AttachmentMeta, DeliveryState, HomeserverAuthDiscovery,
-        RecoveryState, ReplyPreview, RoomItem, RoomKind, SasEmoji, SecretString, SessionMeta,
-        SpaceItem, StickerMeta, SyncLifecycle, TimelineEventItem, TimelinePayload,
-        VerificationSession, VerificationStage, SYNTHETIC_DM_SPACE_ID,
+        format_display_label, normalize_user_search_query, validate_matrix_user_id,
+        validate_space_avatar_bytes, validate_space_invite_list, AttachmentMeta, DeliveryState,
+        HomeserverAuthDiscovery, PendingInvite, RecoveryState, ReplyPreview, RoomItem, RoomKind,
+        SasEmoji, SecretString, SessionMeta, SpaceChildPreview, SpaceItem, StickerMeta,
+        SyncLifecycle, TimelineEventItem, TimelinePayload, UserSearchResult, VerificationSession,
+        VerificationStage, DEFAULT_USER_SEARCH_LIMIT, MAX_SPACE_AVATAR_BYTES,
+        MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
         extract_html_inline_emotes, parse_account_pack_rooms_json, parse_image_pack_json,
@@ -135,6 +140,13 @@ const SYNC_SHUTDOWN_GRACE_SECS: u64 = 3;
 const MAX_CACHED_UTD_EVENTS: usize = 512;
 const OAUTH_LOGIN_TIMEOUT_SECS: u64 = 300;
 const PUBLIC_MEDIA_DOWNLOAD_TIMEOUT_SECS: u64 = 15;
+const SPACE_HIERARCHY_CACHE_TTL_SECS: u64 = 30;
+const SPACE_HIERARCHY_ERROR_COOLDOWN_SECS: u64 = 10;
+
+#[inline]
+fn is_voice_room_type(room_type: Option<&RoomType>) -> bool {
+    room_type.is_some_and(|rt| rt.as_str() == VOICE_ROOM_CUSTOM_TYPE)
+}
 
 #[inline]
 fn lock_maps(maps: &StdMutex<SdkRuntimeMaps>) -> std::sync::MutexGuard<'_, SdkRuntimeMaps> {
@@ -184,6 +196,8 @@ struct SdkRuntimeMaps {
     display_name_cache: HashMap<String, String>,
     synced_pack_rooms: HashSet<String>,
     synced_account_packs: bool,
+    /// Per-space cached hierarchy previews `(expires_at, previews)` for rate-limit-safe refreshes.
+    space_hierarchy_cache: HashMap<String, (Instant, Vec<SpaceChildPreview>)>,
     watcher_aborts: Vec<AbortHandle>,
 }
 
@@ -235,6 +249,40 @@ impl SdkRuntimeMaps {
             .into_iter()
             .filter_map(|r| RoomId::parse(&r).ok())
             .collect()
+    }
+
+    fn get_cached_space_hierarchy(
+        &self,
+        space_id: &str,
+        now: Instant,
+    ) -> Option<Vec<SpaceChildPreview>> {
+        self.space_hierarchy_cache
+            .get(space_id)
+            .and_then(|(expires_at, previews)| {
+                if now < *expires_at {
+                    Some(previews.clone())
+                } else {
+                    None
+                }
+            })
+    }
+
+    fn set_cached_space_hierarchy(
+        &mut self,
+        space_id: String,
+        previews: Vec<SpaceChildPreview>,
+        expires_at: Instant,
+    ) {
+        self.space_hierarchy_cache
+            .insert(space_id, (expires_at, previews));
+    }
+
+    fn invalidate_space_hierarchy(&mut self, space_id: &str) {
+        self.space_hierarchy_cache.remove(space_id);
+    }
+
+    fn invalidate_all_space_hierarchies(&mut self) {
+        self.space_hierarchy_cache.clear();
     }
 }
 
@@ -1227,31 +1275,399 @@ impl MatrixBackend for MatrixSdkBackend {
         &self,
         name: String,
         topic: Option<String>,
+        invite_user_ids: Vec<String>,
     ) -> Result<String, BackendError> {
+        let req = build_create_space_request(&name, topic.as_deref(), &invite_user_ids)?;
         self.with_client(|client, _maps, evt_tx, _hs| async move {
-            let mut creation = CreationContent::new();
-            creation.room_type = Some(RoomType::Space);
-
-            let mut req = CreateRoomApiRequest::new();
-            req.name = Some(name);
-            req.topic = topic;
-            req.preset = Some(RoomPreset::PrivateChat);
-            req.creation_content =
-                Some(Raw::new(&creation).map_err(|e| BackendError::Protocol(e.to_string()))?);
-
             let room = client
                 .create_room(req)
                 .await
                 .map_err(|e| BackendError::Protocol(e.to_string()))?;
 
+            let space_id = room.room_id().to_string();
             emit_topology_snapshot(&client, &evt_tx).await;
-            Ok(room.room_id().to_string())
+            let _ = evt_tx
+                .send_async(BackendEvent::SpaceReady {
+                    space_id: space_id.clone(),
+                })
+                .await;
+            Ok(space_id)
+        })
+        .await
+    }
+
+    async fn update_space_profile(
+        &self,
+        space_id: &str,
+        name: Option<String>,
+        topic: Option<String>,
+    ) -> Result<(), BackendError> {
+        let space_id_owned = space_id.trim().to_owned();
+        if space_id_owned.is_empty() || space_id_owned == SYNTHETIC_DM_SPACE_ID {
+            return Err(BackendError::InvalidInput(
+                "invalid space_id for profile update".to_owned(),
+            ));
+        }
+        if name.is_none() && topic.is_none() {
+            return Err(BackendError::InvalidInput(
+                "specify a new Space name or topic to update".to_owned(),
+            ));
+        }
+        let normalized_name = match name {
+            Some(raw) => {
+                let trimmed = raw.trim().to_owned();
+                if trimmed.is_empty() {
+                    return Err(BackendError::InvalidInput(
+                        "Space name cannot be empty".to_owned(),
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        let normalized_topic = topic.map(|t| t.trim().to_owned());
+
+        self.with_client(|client, _maps, evt_tx, _hs| async move {
+            let parsed = RoomId::parse(&space_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid space_id `{space_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed)
+                .filter(|r| r.state() == RoomState::Joined)
+                .ok_or_else(|| BackendError::RoomNotFound(space_id_owned.clone()))?;
+
+            if let Some(new_name) = normalized_name {
+                room.set_name(new_name)
+                    .await
+                    .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            }
+            if let Some(new_topic) = normalized_topic {
+                room.set_room_topic(&new_topic)
+                    .await
+                    .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            }
+
+            emit_topology_snapshot(&client, &evt_tx).await;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn set_space_avatar(&self, space_id: &str, path: PathBuf) -> Result<(), BackendError> {
+        let space_id_owned = space_id.trim().to_owned();
+        if space_id_owned.is_empty() || space_id_owned == SYNTHETIC_DM_SPACE_ID {
+            return Err(BackendError::InvalidInput(
+                "invalid space_id for avatar update".to_owned(),
+            ));
+        }
+        if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
+            return Err(BackendError::InvalidInput(
+                "avatar file path cannot be empty".to_owned(),
+            ));
+        }
+
+        let (bytes, mime_str) =
+            tokio::task::spawn_blocking(move || read_and_validate_space_avatar(&path))
+                .await
+                .map_err(|e| {
+                    BackendError::Protocol(format!("failed to join avatar read task: {e}"))
+                })??;
+        let mime: Mime = mime_str.parse().map_err(|e| {
+            BackendError::InvalidInput(format!("invalid avatar MIME `{mime_str}`: {e}"))
+        })?;
+
+        self.with_client(|client, _maps, evt_tx, _hs| async move {
+            let parsed = RoomId::parse(&space_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid space_id `{space_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed)
+                .filter(|r| r.state() == RoomState::Joined)
+                .ok_or_else(|| BackendError::RoomNotFound(space_id_owned.clone()))?;
+
+            room.upload_avatar(&mime, bytes, None)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            emit_topology_snapshot(&client, &evt_tx).await;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn add_room_to_space(&self, space_id: &str, room_id: &str) -> Result<(), BackendError> {
+        let space_id_owned = space_id.trim().to_owned();
+        let room_id_owned = room_id.trim().to_owned();
+        if space_id_owned.is_empty() || space_id_owned == SYNTHETIC_DM_SPACE_ID {
+            return Err(BackendError::InvalidInput(
+                "invalid space_id for m.space.child".to_owned(),
+            ));
+        }
+        if room_id_owned.is_empty() || room_id_owned == space_id_owned {
+            return Err(BackendError::InvalidInput(
+                "invalid child room_id for m.space.child".to_owned(),
+            ));
+        }
+
+        self.with_client(|client, maps, evt_tx, _hs| async move {
+            let parsed_space = RoomId::parse(&space_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid space_id `{space_id_owned}`: {e}"))
+            })?;
+            let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let space_room = client
+                .get_room(&parsed_space)
+                .filter(|r| r.state() == RoomState::Joined)
+                .ok_or_else(|| BackendError::RoomNotFound(space_id_owned.clone()))?;
+
+            let via = resolve_space_child_via(client.user_id(), &client.homeserver())?;
+            let content = build_space_child_content_add(via);
+            space_room
+                .send_state_event_for_key(&parsed_room, content)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            lock_maps(&maps).invalidate_space_hierarchy(&space_id_owned);
+            emit_topology_snapshot(&client, &evt_tx).await;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn remove_room_from_space(
+        &self,
+        space_id: &str,
+        room_id: &str,
+    ) -> Result<(), BackendError> {
+        let space_id_owned = space_id.trim().to_owned();
+        let room_id_owned = room_id.trim().to_owned();
+        if space_id_owned.is_empty() || space_id_owned == SYNTHETIC_DM_SPACE_ID {
+            return Err(BackendError::InvalidInput(
+                "invalid space_id for m.space.child removal".to_owned(),
+            ));
+        }
+        if room_id_owned.is_empty() {
+            return Err(BackendError::InvalidInput(
+                "invalid child room_id for m.space.child removal".to_owned(),
+            ));
+        }
+
+        self.with_client(|client, maps, evt_tx, _hs| async move {
+            let parsed_space = RoomId::parse(&space_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid space_id `{space_id_owned}`: {e}"))
+            })?;
+            let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let space_room = client
+                .get_room(&parsed_space)
+                .filter(|r| r.state() == RoomState::Joined)
+                .ok_or_else(|| BackendError::RoomNotFound(space_id_owned.clone()))?;
+
+            let content = build_space_child_content_remove();
+            space_room
+                .send_state_event_for_key(&parsed_room, content)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            lock_maps(&maps).invalidate_space_hierarchy(&space_id_owned);
+            emit_topology_snapshot(&client, &evt_tx).await;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn leave_space(&self, space_id: &str) -> Result<(), BackendError> {
+        let space_id_owned = space_id.trim().to_owned();
+        if space_id_owned.is_empty() || space_id_owned == SYNTHETIC_DM_SPACE_ID {
+            return Err(BackendError::InvalidInput(
+                "invalid space_id to leave".to_owned(),
+            ));
+        }
+        self.with_client(|client, maps, evt_tx, _hs| async move {
+            let parsed = RoomId::parse(&space_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid space_id `{space_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed)
+                .ok_or_else(|| BackendError::RoomNotFound(space_id_owned.clone()))?;
+            room.leave()
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            lock_maps(&maps).invalidate_space_hierarchy(&space_id_owned);
+            emit_topology_snapshot(&client, &evt_tx).await;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn fetch_space_hierarchy(
+        &self,
+        space_id: &str,
+    ) -> Result<Vec<SpaceChildPreview>, BackendError> {
+        let space_id_owned = space_id.trim().to_owned();
+        if space_id_owned.is_empty() || space_id_owned == SYNTHETIC_DM_SPACE_ID {
+            return Ok(Vec::new());
+        }
+        self.with_client(|client, maps, _evt_tx, _hs| async move {
+            let parsed_space = RoomId::parse(&space_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid space_id `{space_id_owned}`: {e}"))
+            })?;
+
+            let now = Instant::now();
+            if let Some(cached) = lock_maps(&maps).get_cached_space_hierarchy(&space_id_owned, now)
+            {
+                return Ok(cached);
+            }
+
+            let mut req = space_hierarchy_v1::Request::new(parsed_space.clone());
+            req.max_depth = Some(UInt::from(1u32));
+            req.suggested_only = false;
+
+            let local_space_room = client.get_room(&parsed_space);
+            match client.send(req).await {
+                Ok(resp) => {
+                    let mut child_via: HashMap<OwnedRoomId, Vec<String>> = HashMap::new();
+                    for chunk in &resp.rooms {
+                        if chunk.summary.room_id != parsed_space {
+                            continue;
+                        }
+                        for raw_child in &chunk.children_state {
+                            if let Ok(ev) = raw_child.deserialize() {
+                                if ev.content.via.is_empty() {
+                                    continue;
+                                }
+                                let entry = child_via.entry(ev.state_key).or_default();
+                                for server in ev.content.via {
+                                    let s = server.to_string();
+                                    if !entry.contains(&s) {
+                                        entry.push(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(ref space_room) = local_space_room {
+                        if let Ok(raw_children) = space_room
+                            .get_state_events_static::<SpaceChildEventContent>()
+                            .await
+                        {
+                            for raw_ev in raw_children {
+                                if let Ok(deserialized) = raw_ev.deserialize() {
+                                    if let Some(original) =
+                                        deserialized.as_sync().and_then(|s| s.as_original())
+                                    {
+                                        if original.content.via.is_empty() {
+                                            continue;
+                                        }
+                                        let entry = child_via
+                                            .entry(original.state_key.clone())
+                                            .or_default();
+                                        for server in &original.content.via {
+                                            let s = server.to_string();
+                                            if !entry.contains(&s) {
+                                                entry.push(s);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let space_server_fallback = parsed_space.server_name().map(ToString::to_string);
+                    let mut by_room_id: BTreeMap<String, SpaceChildPreview> = BTreeMap::new();
+                    for chunk in resp.rooms {
+                        let summary = chunk.summary;
+                        if summary.room_id == parsed_space {
+                            continue;
+                        }
+                        if matches!(summary.room_type, Some(RoomType::Space)) {
+                            continue;
+                        }
+                        if client.get_room(&summary.room_id).is_some_and(|r| {
+                            matches!(r.state(), RoomState::Joined | RoomState::Invited)
+                        }) {
+                            continue;
+                        }
+
+                        let room_id_str = summary.room_id.to_string();
+                        let name = summary
+                            .name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .or_else(|| summary.canonical_alias.as_ref().map(ToString::to_string))
+                            .unwrap_or_else(|| room_id_str.clone());
+                        let topic = summary.topic.unwrap_or_default();
+                        let is_voice = is_voice_room_type(summary.room_type.as_ref());
+                        let member_count = Some(u64::from(summary.num_joined_members));
+
+                        let mut via = child_via.remove(&summary.room_id).unwrap_or_default();
+                        if let Some(ref fallback) = space_server_fallback {
+                            if !via.contains(fallback) {
+                                via.push(fallback.clone());
+                            }
+                        }
+                        if via.is_empty() {
+                            if let Some(room_server) = summary.room_id.server_name() {
+                                via.push(room_server.to_string());
+                            }
+                        }
+
+                        by_room_id.insert(
+                            room_id_str.clone(),
+                            SpaceChildPreview {
+                                room_id: room_id_str,
+                                space_id: space_id_owned.clone(),
+                                name,
+                                topic,
+                                is_voice,
+                                via,
+                                member_count,
+                            },
+                        );
+                    }
+
+                    let mut previews: Vec<SpaceChildPreview> = by_room_id.into_values().collect();
+                    previews.sort_by(|a, b| {
+                        a.name.cmp(&b.name).then_with(|| a.room_id.cmp(&b.room_id))
+                    });
+                    lock_maps(&maps).set_cached_space_hierarchy(
+                        space_id_owned,
+                        previews.clone(),
+                        Instant::now() + Duration::from_secs(SPACE_HIERARCHY_CACHE_TTL_SECS),
+                    );
+                    Ok(previews)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        space_id = %space_id_owned,
+                        %err,
+                        "Space hierarchy query failed; falling back to local m.space.child snapshot"
+                    );
+                    let fallback = if let Some(ref space_room) = local_space_room {
+                        collect_local_space_unjoined_previews(&client, space_room).await
+                    } else {
+                        Vec::new()
+                    };
+                    lock_maps(&maps).set_cached_space_hierarchy(
+                        space_id_owned,
+                        fallback.clone(),
+                        Instant::now() + Duration::from_secs(SPACE_HIERARCHY_ERROR_COOLDOWN_SECS),
+                    );
+                    Ok(fallback)
+                }
+            }
         })
         .await
     }
 
     async fn create_room(&self, req: CreateRoomRequest) -> Result<String, BackendError> {
-        self.with_client(|client, _maps, evt_tx, _hs| async move {
+        self.with_client(|client, maps, evt_tx, _hs| async move {
             let mut invites: Vec<OwnedUserId> = Vec::with_capacity(req.invite_user_ids.len());
             for raw_uid in &req.invite_user_ids {
                 let parsed = UserId::parse(raw_uid).map_err(|e| {
@@ -1321,6 +1737,9 @@ impl MatrixBackend for MatrixSdkBackend {
                 }
             }
 
+            if req.parent_space_id.is_some() {
+                lock_maps(&maps).invalidate_all_space_hierarchies();
+            }
             emit_topology_snapshot(&client, &evt_tx).await;
             Ok(created_room.room_id().to_string())
         })
@@ -1329,7 +1748,7 @@ impl MatrixBackend for MatrixSdkBackend {
 
     async fn join_room(&self, room_id_or_alias: &str) -> Result<String, BackendError> {
         let target = room_id_or_alias.trim().to_owned();
-        self.with_client(|client, _maps, evt_tx, _hs| async move {
+        self.with_client(|client, maps, evt_tx, _hs| async move {
             let parsed = RoomOrAliasId::parse(&target).map_err(|e| {
                 BackendError::InvalidInput(format!("invalid room ID or alias `{target}`: {e}"))
             })?;
@@ -1392,6 +1811,54 @@ impl MatrixBackend for MatrixSdkBackend {
             };
 
             let joined_id = joined_room.room_id().to_string();
+            lock_maps(&maps).invalidate_all_space_hierarchies();
+            emit_topology_snapshot(&client, &evt_tx).await;
+            Ok(joined_id)
+        })
+        .await
+    }
+
+    async fn join_space_room(&self, room_id: &str, via: &[String]) -> Result<String, BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        if room_id_owned.is_empty() {
+            return Err(BackendError::InvalidInput(
+                "invalid room_id to join".to_owned(),
+            ));
+        }
+        let via_owned: Vec<String> = via.to_vec();
+        self.with_client(|client, maps, evt_tx, _hs| async move {
+            let parsed_room_id = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let mut via_servers: Vec<OwnedServerName> = Vec::with_capacity(via_owned.len());
+            let mut seen_via = HashSet::new();
+            for raw_server in &via_owned {
+                let trimmed = raw_server.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(server) = ServerName::parse(trimmed) {
+                    if seen_via.insert(server.to_string()) {
+                        via_servers.push(server);
+                    }
+                }
+            }
+
+            let joined_room = if via_servers.is_empty() {
+                client
+                    .join_room_by_id(&parsed_room_id)
+                    .await
+                    .map_err(|e| BackendError::Protocol(e.to_string()))?
+            } else {
+                let room_or_alias: &RoomOrAliasId = (&*parsed_room_id).into();
+                client
+                    .join_room_by_id_or_alias(room_or_alias, &via_servers)
+                    .await
+                    .map_err(|e| BackendError::Protocol(e.to_string()))?
+            };
+
+            let joined_id = joined_room.room_id().to_string();
+            lock_maps(&maps).invalidate_all_space_hierarchies();
             emit_topology_snapshot(&client, &evt_tx).await;
             Ok(joined_id)
         })
@@ -1399,6 +1866,132 @@ impl MatrixBackend for MatrixSdkBackend {
     }
 
     async fn leave_room(&self, room_id: &str) -> Result<(), BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        if room_id_owned.is_empty() {
+            return Err(BackendError::InvalidInput(
+                "invalid room_id to leave".to_owned(),
+            ));
+        }
+        self.with_client(|client, maps, evt_tx, _hs| async move {
+            let parsed = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+            tracing::info!(room_id = %room_id_owned, "Leaving Matrix room");
+            room.leave()
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            lock_maps(&maps).invalidate_all_space_hierarchies();
+            emit_topology_snapshot(&client, &evt_tx).await;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn search_users(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<UserSearchResult>, BackendError> {
+        let Some(normalized) = normalize_user_search_query(query) else {
+            return Ok(Vec::new());
+        };
+        let capped_limit = if limit == 0 {
+            DEFAULT_USER_SEARCH_LIMIT
+        } else {
+            limit.min(MAX_USER_SEARCH_LIMIT)
+        };
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let resp = client
+                .search_users(&normalized, u64::from(capped_limit))
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            let results = resp
+                .results
+                .into_iter()
+                .map(|u| UserSearchResult {
+                    user_id: u.user_id.to_string(),
+                    display_name: u
+                        .display_name
+                        .map(|n| n.trim().to_owned())
+                        .filter(|n| !n.is_empty()),
+                    avatar_url: u.avatar_url.map(|m| m.to_string()),
+                })
+                .collect();
+            Ok(results)
+        })
+        .await
+    }
+
+    async fn start_direct_message(&self, user_id: &str) -> Result<String, BackendError> {
+        let normalized = validate_matrix_user_id(user_id).map_err(BackendError::InvalidInput)?;
+        self.with_client(|client, _maps, evt_tx, _hs| async move {
+            let parsed_uid = UserId::parse(&normalized).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid user_id `{normalized}`: {e}"))
+            })?;
+
+            // Reuse an already-joined 1:1 DM room so we never create duplicate DMs or jump into a left room.
+            if let Some(existing) = client
+                .get_dm_rooms(&parsed_uid)
+                .find(|room| room.state() == RoomState::Joined && room.direct_targets().len() == 1)
+            {
+                let room_id = existing.room_id().to_string();
+                emit_topology_snapshot(&client, &evt_tx).await;
+                return Ok(room_id);
+            }
+
+            let created_room = client
+                .create_dm(&parsed_uid)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            let room_id = created_room.room_id().to_string();
+            emit_topology_snapshot(&client, &evt_tx).await;
+            Ok(room_id)
+        })
+        .await
+    }
+
+    async fn accept_invite(&self, room_id: &str) -> Result<String, BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        self.with_client(|client, _maps, evt_tx, _hs| async move {
+            let parsed = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+
+            if room.state() == RoomState::Invited {
+                if let Ok(details) = room.invite_details().await {
+                    if let Some(inviter) = details.inviter {
+                        if let Err(err) = client
+                            .encryption()
+                            .request_user_identity(inviter.user_id())
+                            .await
+                        {
+                            tracing::debug!(
+                                ?err,
+                                inviter = %inviter.user_id(),
+                                "Non-fatal error pre-fetching inviter device keys before accepting invite"
+                            );
+                        }
+                    }
+                }
+            }
+
+            room.join()
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            let joined_id = room.room_id().to_string();
+            emit_topology_snapshot(&client, &evt_tx).await;
+            Ok(joined_id)
+        })
+        .await
+    }
+
+    async fn decline_invite(&self, room_id: &str) -> Result<(), BackendError> {
         let room_id_owned = room_id.trim().to_owned();
         self.with_client(|client, _maps, evt_tx, _hs| async move {
             let parsed = RoomId::parse(&room_id_owned).map_err(|e| {
@@ -3269,9 +3862,84 @@ async fn build_native_sliding_sync(
         .await
 }
 
+/// Builds a [`SpaceChildPreview`] from a locally cached non-joined, non-invited room
+/// (e.g. `RoomState::Left` right after leaving a Space text/voice channel) with zero network I/O.
+fn build_local_space_child_preview(
+    space_id: &str,
+    child_room: &Room,
+    via_servers: Vec<String>,
+) -> Option<SpaceChildPreview> {
+    if child_room.is_space() || matches!(child_room.state(), RoomState::Joined | RoomState::Invited)
+    {
+        return None;
+    }
+    let room_id_str = child_room.room_id().to_string();
+    let name = child_room
+        .name()
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| child_room.canonical_alias().map(|a| a.to_string()))
+        .unwrap_or_else(|| room_id_str.clone());
+    let topic = child_room.topic().unwrap_or_default();
+    let is_voice = is_voice_room_type(child_room.room_type().as_ref());
+    Some(SpaceChildPreview {
+        room_id: room_id_str,
+        space_id: space_id.to_owned(),
+        name,
+        topic,
+        is_voice,
+        via: via_servers,
+        member_count: None,
+    })
+}
+
+/// Collects locally-known unjoined/left `m.space.child` previews for a single Space with zero network I/O.
+async fn collect_local_space_unjoined_previews(
+    client: &Client,
+    space_room: &Room,
+) -> Vec<SpaceChildPreview> {
+    let space_id_str = space_room.room_id().to_string();
+    let mut by_room_id: BTreeMap<String, SpaceChildPreview> = BTreeMap::new();
+    if let Ok(raw_children) = space_room
+        .get_state_events_static::<SpaceChildEventContent>()
+        .await
+    {
+        for raw_ev in raw_children {
+            if let Ok(deserialized) = raw_ev.deserialize() {
+                if let Some(original) = deserialized.as_sync().and_then(|s| s.as_original()) {
+                    if original.content.via.is_empty() || original.state_key == space_room.room_id()
+                    {
+                        continue;
+                    }
+                    let via_servers: Vec<String> = original
+                        .content
+                        .via
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect();
+                    if let Some(child_room) = client.get_room(&original.state_key) {
+                        if let Some(preview) =
+                            build_local_space_child_preview(&space_id_str, &child_room, via_servers)
+                        {
+                            by_room_id.insert(preview.room_id.clone(), preview);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut previews: Vec<SpaceChildPreview> = by_room_id.into_values().collect();
+    previews.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.room_id.cmp(&b.room_id)));
+    previews
+}
+
 async fn emit_topology_snapshot(client: &Client, evt_tx: &flume::Sender<BackendEvent>) {
     let all_rooms = client.rooms();
     let mut spaces = Vec::new();
+    let mut space_topics: BTreeMap<String, String> = BTreeMap::new();
+    let mut space_unjoined_rooms: BTreeMap<String, Vec<SpaceChildPreview>> = BTreeMap::new();
     let mut child_to_parent: HashMap<OwnedRoomId, String> = HashMap::new();
 
     // First pass: collect joined Spaces and their `m.space.child` links.
@@ -3282,8 +3950,15 @@ async fn emit_topology_snapshot(client: &Client, evt_tx: &flume::Sender<BackendE
                 .name()
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| space_id_str.clone());
+            if let Some(topic) = room.topic() {
+                let trimmed = topic.trim();
+                if !trimmed.is_empty() {
+                    space_topics.insert(space_id_str.clone(), trimmed.to_owned());
+                }
+            }
 
             let mut child_ids = Vec::new();
+            let mut local_unjoined: BTreeMap<String, SpaceChildPreview> = BTreeMap::new();
             if let Ok(raw_children) = room
                 .get_state_events_static::<SpaceChildEventContent>()
                 .await
@@ -3298,10 +3973,35 @@ async fn emit_topology_snapshot(client: &Client, evt_tx: &flume::Sender<BackendE
                                     .entry(original.state_key.clone())
                                     .or_insert_with(|| space_id_str.clone());
                                 child_ids.push(original.state_key.to_string());
+
+                                if original.state_key != room.room_id() {
+                                    if let Some(child_room) = client.get_room(&original.state_key) {
+                                        let via_servers: Vec<String> = original
+                                            .content
+                                            .via
+                                            .iter()
+                                            .map(ToString::to_string)
+                                            .collect();
+                                        if let Some(preview) = build_local_space_child_preview(
+                                            &space_id_str,
+                                            &child_room,
+                                            via_servers,
+                                        ) {
+                                            local_unjoined.insert(preview.room_id.clone(), preview);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
+            }
+
+            if !local_unjoined.is_empty() {
+                let mut previews: Vec<SpaceChildPreview> = local_unjoined.into_values().collect();
+                previews
+                    .sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.room_id.cmp(&b.room_id)));
+                space_unjoined_rooms.insert(space_id_str.clone(), previews);
             }
 
             child_ids.sort();
@@ -3356,9 +4056,7 @@ async fn emit_topology_snapshot(client: &Client, evt_tx: &flume::Sender<BackendE
             raw_display_name.unwrap_or_else(|| room_id_str.clone())
         };
         let is_encrypted = matches!(room.encryption_state(), EncryptionState::Encrypted);
-        let is_voice = room
-            .room_type()
-            .is_some_and(|rt| rt.as_str() == VOICE_ROOM_CUSTOM_TYPE);
+        let is_voice = is_voice_room_type(room.room_type().as_ref());
 
         let parent_space = child_to_parent
             .get(room.room_id())
@@ -3393,7 +4091,70 @@ async fn emit_topology_snapshot(client: &Client, evt_tx: &flume::Sender<BackendE
     rooms.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
 
     let _ = evt_tx
-        .send_async(BackendEvent::TopologyUpdated { spaces, rooms })
+        .send_async(BackendEvent::TopologyUpdated {
+            spaces,
+            rooms,
+            space_topics,
+            space_unjoined_rooms,
+        })
+        .await;
+    emit_pending_invites_snapshot(client, evt_tx).await;
+}
+
+async fn emit_pending_invites_snapshot(client: &Client, evt_tx: &flume::Sender<BackendEvent>) {
+    let mut invites = Vec::new();
+    for room in client.invited_rooms() {
+        let room_id = room.room_id().to_string();
+        let is_space = room.is_space();
+        let is_direct = room.is_direct().await.unwrap_or(false);
+        let (inviter, inviter_display_name) = match room.invite_details().await {
+            Ok(details) => match details.inviter {
+                Some(member) => (
+                    Some(member.user_id().to_string()),
+                    member
+                        .display_name()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                ),
+                None => (None, None),
+            },
+            Err(_) => (None, None),
+        };
+        let raw_display_name = room
+            .display_name()
+            .await
+            .ok()
+            .map(|d| d.to_string())
+            .map(|n| n.trim().to_owned())
+            .filter(|n| !n.is_empty());
+        let name = if is_direct {
+            format_display_label(
+                raw_display_name
+                    .as_deref()
+                    .or(inviter_display_name.as_deref()),
+                inviter.as_deref().unwrap_or(&room_id),
+            )
+        } else {
+            raw_display_name.unwrap_or_else(|| room_id.clone())
+        };
+        invites.push(PendingInvite {
+            room_id,
+            name,
+            inviter,
+            inviter_display_name,
+            is_direct,
+            is_space,
+        });
+    }
+    invites.sort_by(|a, b| {
+        b.is_direct
+            .cmp(&a.is_direct)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.room_id.cmp(&b.room_id))
+    });
+    let _ = evt_tx
+        .send_async(BackendEvent::PendingInvitesUpdated { invites })
         .await;
 }
 
@@ -4778,6 +5539,99 @@ fn build_matrix_rtc_power_level_override(
     Raw::from_json_string(raw_str).map_err(|e| BackendError::Protocol(e.to_string()))
 }
 
+fn build_create_space_request(
+    name: &str,
+    topic: Option<&str>,
+    invite_user_ids: &[String],
+) -> Result<CreateRoomApiRequest, BackendError> {
+    let trimmed_name = name.trim().to_owned();
+    if trimmed_name.is_empty() {
+        return Err(BackendError::InvalidInput(
+            "Space name cannot be empty.".to_owned(),
+        ));
+    }
+    let validated_invites =
+        validate_space_invite_list(invite_user_ids).map_err(BackendError::InvalidInput)?;
+    let mut invites: Vec<OwnedUserId> = Vec::with_capacity(validated_invites.len());
+    for uid in &validated_invites {
+        let parsed = UserId::parse(uid)
+            .map_err(|e| BackendError::InvalidInput(format!("invalid user_id `{uid}`: {e}")))?;
+        invites.push(parsed);
+    }
+
+    let mut creation = CreationContent::new();
+    creation.room_type = Some(RoomType::Space);
+
+    let mut req = CreateRoomApiRequest::new();
+    req.name = Some(trimmed_name);
+    req.topic = topic
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(ToOwned::to_owned);
+    req.invite = invites;
+    req.preset = Some(RoomPreset::PrivateChat);
+    req.creation_content =
+        Some(Raw::new(&creation).map_err(|e| BackendError::Protocol(e.to_string()))?);
+    Ok(req)
+}
+
+fn resolve_space_child_via(
+    user_id: Option<&UserId>,
+    homeserver_url: &Url,
+) -> Result<OwnedServerName, BackendError> {
+    if let Some(uid) = user_id {
+        return Ok(uid.server_name().to_owned());
+    }
+    let host = homeserver_url.host_str().ok_or_else(|| {
+        BackendError::Protocol("cannot derive `via` server name from homeserver URL".to_owned())
+    })?;
+    let server_str = match homeserver_url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    ServerName::parse(&server_str).map_err(|e| {
+        BackendError::Protocol(format!(
+            "invalid homeserver server name `{server_str}`: {e}"
+        ))
+    })
+}
+
+fn build_space_child_content_add(via: OwnedServerName) -> SpaceChildEventContent {
+    SpaceChildEventContent::new(vec![via])
+}
+
+fn build_space_child_content_remove() -> SpaceChildEventContent {
+    SpaceChildEventContent::new(Vec::new())
+}
+
+fn read_and_validate_space_avatar(path: &Path) -> Result<(Vec<u8>, &'static str), BackendError> {
+    let file = std::fs::File::open(path).map_err(|e| {
+        BackendError::InvalidInput(format!(
+            "Could not read Space avatar `{}`: {e}",
+            path.display()
+        ))
+    })?;
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > MAX_SPACE_AVATAR_BYTES as u64 {
+            return Err(BackendError::InvalidInput(format!(
+                "Space avatar image must be {} MiB or smaller.",
+                MAX_SPACE_AVATAR_BYTES / (1024 * 1024)
+            )));
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_SPACE_AVATAR_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            BackendError::InvalidInput(format!(
+                "Could not read Space avatar `{}`: {e}",
+                path.display()
+            ))
+        })?;
+    let mime_str = validate_space_avatar_bytes(&bytes).map_err(BackendError::InvalidInput)?;
+    Ok((bytes, mime_str))
+}
+
 #[cfg(test)]
 mod tests {
     use matrix_sdk::ruma::api::client::discovery::get_supported_versions;
@@ -5164,5 +6018,143 @@ mod tests {
             .await
             .expect("valid payload succeeds");
         assert_eq!(bytes, payload);
+    }
+
+    #[test]
+    fn create_space_request_sets_space_type_preset_topic_and_invites() {
+        let req = build_create_space_request(
+            "  Ops HQ  ",
+            Some("  Infra coordination  "),
+            &[
+                " @bob:example.org ".to_owned(),
+                "   ".to_owned(),
+                "@bob:example.org".to_owned(),
+                "@carol:matrix.org".to_owned(),
+            ],
+        )
+        .expect("valid create_space request");
+
+        assert_eq!(req.name.as_deref(), Some("Ops HQ"));
+        assert_eq!(req.topic.as_deref(), Some("Infra coordination"));
+        assert_eq!(req.preset, Some(RoomPreset::PrivateChat));
+        let invite_strs: Vec<String> = req.invite.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            invite_strs,
+            vec![
+                "@bob:example.org".to_owned(),
+                "@carol:matrix.org".to_owned()
+            ]
+        );
+        let raw_creation = req.creation_content.expect("creation_content set");
+        let creation_val: serde_json::Value =
+            serde_json::from_str(raw_creation.json().get()).expect("valid creation_content JSON");
+        assert_eq!(creation_val["type"], "m.space");
+
+        // Blank topic is omitted; empty name and invalid invites are rejected.
+        let req_no_topic =
+            build_create_space_request("Minimal", Some("   "), &[]).expect("minimal space");
+        assert!(req_no_topic.topic.is_none());
+        assert!(req_no_topic.invite.is_empty());
+
+        assert!(matches!(
+            build_create_space_request("   ", None, &[]),
+            Err(BackendError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            build_create_space_request("Ops", None, &["invalid-mxid".to_owned()]),
+            Err(BackendError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn space_child_content_and_via_resolution_serialize_add_and_remove() {
+        let hs = Url::parse("https://matrix.example.org:8448/").expect("hs url");
+        let uid = UserId::parse("@alice:user-domain.org").expect("uid");
+        let via_from_user = resolve_space_child_via(Some(&uid), &hs).expect("via from user");
+        assert_eq!(via_from_user.as_str(), "user-domain.org");
+
+        let via_from_hs = resolve_space_child_via(None, &hs).expect("via from hs");
+        assert_eq!(via_from_hs.as_str(), "matrix.example.org:8448");
+
+        let add_content = build_space_child_content_add(via_from_user);
+        let add_json = serde_json::to_value(&add_content).expect("serialize add");
+        assert_eq!(add_json["via"], serde_json::json!(["user-domain.org"]));
+
+        let remove_content = build_space_child_content_remove();
+        let remove_json = serde_json::to_value(&remove_content).expect("serialize remove");
+        assert_eq!(remove_json["via"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn read_and_validate_space_avatar_enforces_magic_bytes_ignoring_extension() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+
+        let png_path = dir.path().join("avatar.dat");
+        std::fs::write(&png_path, b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR").expect("write png");
+        let (bytes, mime) = read_and_validate_space_avatar(&png_path).expect("valid png");
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes.len(), 16);
+
+        let fake_png_path = dir.path().join("spoofed.png");
+        std::fs::write(&fake_png_path, b"<svg>not a png</svg>").expect("write spoof");
+        assert!(matches!(
+            read_and_validate_space_avatar(&fake_png_path),
+            Err(BackendError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn space_hierarchy_cache_respects_ttl_invalidation_and_voice_type_detection() {
+        assert!(is_voice_room_type(Some(&RoomType::from(
+            VOICE_ROOM_CUSTOM_TYPE
+        ))));
+        assert!(!is_voice_room_type(Some(&RoomType::Space)));
+        assert!(!is_voice_room_type(None));
+
+        let mut maps = SdkRuntimeMaps::default();
+        let now = Instant::now();
+        let preview = SpaceChildPreview {
+            room_id: "!voice:matrix.org".to_owned(),
+            space_id: "!ops:matrix.org".to_owned(),
+            name: "War Room".to_owned(),
+            topic: "48 kHz".to_owned(),
+            is_voice: true,
+            via: vec!["matrix.org".to_owned()],
+            member_count: Some(3),
+        };
+        maps.set_cached_space_hierarchy(
+            "!ops:matrix.org".to_owned(),
+            vec![preview.clone()],
+            now + Duration::from_secs(SPACE_HIERARCHY_CACHE_TTL_SECS),
+        );
+
+        assert_eq!(
+            maps.get_cached_space_hierarchy("!ops:matrix.org", now + Duration::from_secs(5)),
+            Some(vec![preview.clone()])
+        );
+        assert_eq!(
+            maps.get_cached_space_hierarchy(
+                "!ops:matrix.org",
+                now + Duration::from_secs(SPACE_HIERARCHY_CACHE_TTL_SECS)
+            ),
+            None
+        );
+
+        maps.invalidate_space_hierarchy("!ops:matrix.org");
+        assert_eq!(
+            maps.get_cached_space_hierarchy("!ops:matrix.org", now),
+            None
+        );
+
+        maps.set_cached_space_hierarchy(
+            "!ops:matrix.org".to_owned(),
+            vec![preview],
+            now + Duration::from_secs(SPACE_HIERARCHY_CACHE_TTL_SECS),
+        );
+        maps.invalidate_all_space_hierarchies();
+        assert_eq!(
+            maps.get_cached_space_hierarchy("!ops:matrix.org", now),
+            None
+        );
     }
 }

@@ -8,7 +8,10 @@ use std::{future::Future, path::PathBuf, sync::Arc};
 use thiserror::Error;
 
 use crate::{
-    domain::{HomeserverAuthDiscovery, RoomKind, SecretString, SessionMeta, TimelineEventItem},
+    domain::{
+        HomeserverAuthDiscovery, RoomKind, SecretString, SessionMeta, SpaceChildPreview,
+        TimelineEventItem, UserSearchResult,
+    },
     image_pack::ImagePack,
     protocol::BackendEvent,
     soundboard_pack::SoundboardPack,
@@ -167,7 +170,40 @@ pub trait MatrixBackend: Send + Sync + 'static {
         &self,
         name: String,
         topic: Option<String>,
+        invite_user_ids: Vec<String>,
     ) -> impl Future<Output = Result<String, BackendError>> + Send;
+
+    fn update_space_profile(
+        &self,
+        space_id: &str,
+        name: Option<String>,
+        topic: Option<String>,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn set_space_avatar(
+        &self,
+        space_id: &str,
+        path: PathBuf,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn add_room_to_space(
+        &self,
+        space_id: &str,
+        room_id: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn remove_room_from_space(
+        &self,
+        space_id: &str,
+        room_id: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn leave_space(&self, space_id: &str) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn fetch_space_hierarchy(
+        &self,
+        space_id: &str,
+    ) -> impl Future<Output = Result<Vec<SpaceChildPreview>, BackendError>> + Send;
 
     fn create_room(
         &self,
@@ -179,7 +215,34 @@ pub trait MatrixBackend: Send + Sync + 'static {
         room_id_or_alias: &str,
     ) -> impl Future<Output = Result<String, BackendError>> + Send;
 
+    fn join_space_room(
+        &self,
+        room_id: &str,
+        via: &[String],
+    ) -> impl Future<Output = Result<String, BackendError>> + Send;
+
     fn leave_room(&self, room_id: &str) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn search_users(
+        &self,
+        query: &str,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<UserSearchResult>, BackendError>> + Send;
+
+    fn start_direct_message(
+        &self,
+        user_id: &str,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send;
+
+    fn accept_invite(
+        &self,
+        room_id: &str,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send;
+
+    fn decline_invite(
+        &self,
+        room_id: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
 
     fn paginate_back(
         &self,
@@ -361,7 +424,44 @@ impl MatrixBackend for NoopMatrixBackend {
         &self,
         _name: String,
         _topic: Option<String>,
+        _invite_user_ids: Vec<String>,
     ) -> Result<String, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn update_space_profile(
+        &self,
+        _space_id: &str,
+        _name: Option<String>,
+        _topic: Option<String>,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn set_space_avatar(&self, _space_id: &str, _path: PathBuf) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn add_room_to_space(&self, _space_id: &str, _room_id: &str) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn remove_room_from_space(
+        &self,
+        _space_id: &str,
+        _room_id: &str,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn leave_space(&self, _space_id: &str) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn fetch_space_hierarchy(
+        &self,
+        _space_id: &str,
+    ) -> Result<Vec<SpaceChildPreview>, BackendError> {
         Err(BackendError::NotAuthenticated)
     }
 
@@ -373,7 +473,35 @@ impl MatrixBackend for NoopMatrixBackend {
         Err(BackendError::NotAuthenticated)
     }
 
+    async fn join_space_room(
+        &self,
+        _room_id: &str,
+        _via: &[String],
+    ) -> Result<String, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
     async fn leave_room(&self, _room_id: &str) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn search_users(
+        &self,
+        _query: &str,
+        _limit: u32,
+    ) -> Result<Vec<UserSearchResult>, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn start_direct_message(&self, _user_id: &str) -> Result<String, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn accept_invite(&self, _room_id: &str) -> Result<String, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn decline_invite(&self, _room_id: &str) -> Result<(), BackendError> {
         Err(BackendError::NotAuthenticated)
     }
 

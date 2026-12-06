@@ -2,7 +2,7 @@
 
 use gpui::{
     div, img, list, prelude::*, px, AnyElement, Context, ExternalPaths, FontWeight, ImageSource,
-    ObjectFit, SharedString, Window,
+    MouseButton, ObjectFit, SharedString, Window,
 };
 use ratrix_core::{
     AppState, CoreCommand, DeliveryState, LayoutMode, RecoveryState, RoomItem, RoomKind,
@@ -25,7 +25,7 @@ use crate::{
         derive_monogram_initials, format_byte_size, short_hhmm, TimelineRowGrouping,
     },
     views::{
-        call_stage::render_call_stage,
+        call_stage::{clamp_context_menu_position, render_call_stage},
         emoji_picker::{filter_standard_emojis, render_emoji_picker_popover, PickerTarget},
         soundboard_panel::render_soundboard_panel,
         thread_drawer::render_thread_drawer,
@@ -323,12 +323,12 @@ pub fn render_room_chat_pane(
             .filter(|_| call_active),
     );
 
-    let main_autocomplete_popup = if !main_picker_open {
+    let main_autocomplete_popup = if !active_room_id.is_empty() && !main_picker_open {
         render_shortcode_autocomplete_popup(shell, PickerTarget::Main, cx)
     } else {
         None
     };
-    let main_emoji_popover = if main_picker_open {
+    let main_emoji_popover = if !active_room_id.is_empty() && main_picker_open {
         Some(render_emoji_picker_popover(
             shell,
             PickerTarget::Main,
@@ -341,7 +341,8 @@ pub fn render_room_chat_pane(
 
     let soundboard_dock_open = !compact_drawer_mode && shell.soundboard_panel_open;
     let show_drop_overlay = !is_invited && !active_room_id.is_empty() && cx.has_active_drag();
-    let show_jump_pill = shell.main_timeline_scrolled_up && !main_items_empty;
+    let show_jump_pill =
+        !active_room_id.is_empty() && shell.main_timeline_scrolled_up && !main_items_empty;
     let unread_while_scrolled = shell.main_unread_while_scrolled;
 
     let soundboard_panel_el = if soundboard_dock_open {
@@ -360,6 +361,12 @@ pub fn render_room_chat_pane(
         None
     };
 
+    let show_header_call_btn =
+        is_authenticated && !compact_drawer_mode && !is_voice && !call_active && !stage_expanded;
+    let show_header_leave_control = is_authenticated && !is_invited;
+    let is_confirming_header_leave =
+        shell.confirm_leave_room_id.as_deref() == Some(active_room_id.as_str());
+
     let main_pane = div()
         .id("main-chat-pane")
         .group("chat-drop-zone")
@@ -375,137 +382,182 @@ pub fn render_room_chat_pane(
                 this.send_dropped_files(paths.paths().to_vec(), room_id_for_drop.clone(), None, cx);
             }))
         })
-        // Room header bar
-        .child(
-            div()
-                .h(px(spacing::ROOM_HEADER_HEIGHT))
-                .flex_shrink_0()
-                .px(px(spacing::SPACE_4))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(spacing::SPACE_3))
-                .bg(mono_rgb(palette::BG_BASE))
-                .border_b_1()
-                .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(spacing::SPACE_3))
-                        .min_w_0()
-                        .flex_1()
-                        .child({
-                            let dm_avatar_el = if is_direct {
-                                Some(mono_avatar_tile(derive_monogram_initials(&room_name), 28.0))
-                            } else {
-                                None
-                            };
-                            let dm_click_mxid = dm_peer_target_mxid.clone();
-                            let dm_click_name = room_name.clone();
-                            div()
-                                .id("room-hdr-identity")
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(spacing::SPACE_2))
-                                .when_some(dm_click_mxid, |el, peer_mxid| {
-                                    el.cursor_pointer().hover(|s| s.opacity(0.85)).on_click(
-                                        cx.listener(move |this, _, window, cx| {
+        // Room header bar (hidden when no conversation is selected)
+        .when(!active_room_id.is_empty(), |pane| {
+            pane.child(
+                div()
+                    .h(px(spacing::ROOM_HEADER_HEIGHT))
+                    .flex_shrink_0()
+                    .px(px(spacing::SPACE_4))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(spacing::SPACE_3))
+                    .bg(mono_rgb(palette::BG_BASE))
+                    .border_b_1()
+                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::SPACE_3))
+                            .min_w_0()
+                            .flex_1()
+                            .child({
+                                let dm_avatar_el = if is_direct {
+                                    Some(mono_avatar_tile(
+                                        derive_monogram_initials(&room_name),
+                                        28.0,
+                                    ))
+                                } else {
+                                    None
+                                };
+                                let dm_click_mxid = dm_peer_target_mxid.clone();
+                                let dm_click_name = room_name.clone();
+                                div()
+                                    .id("room-hdr-identity")
+                                    .when(!compact_drawer_mode, |el| el.flex_shrink_0())
+                                    .when(compact_drawer_mode, |el| el.min_w_0())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::SPACE_2))
+                                    .when_some(dm_click_mxid, |el, peer_mxid| {
+                                        el.cursor_pointer().hover(|s| s.opacity(0.85)).on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_user_profile(
+                                                    peer_mxid.clone(),
+                                                    Some(dm_click_name.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                    })
+                                    .children(dm_avatar_el)
+                                    .child(
+                                        div()
+                                            .when(compact_drawer_mode, |el| el.min_w_0().truncate())
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_MD))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(mono_rgb(palette::PURE_WHITE))
+                                            .child(SharedString::from(room_header_label.clone())),
+                                    )
+                            })
+                            .when_some(dm_peer_mxid, |row, mxid| {
+                                let click_mxid = mxid.clone();
+                                let click_name = room_name.clone();
+                                row.child(
+                                    div()
+                                        .id("room-hdr-dm-mxid")
+                                        .cursor_pointer()
+                                        .flex_shrink_0()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                                        .hover(|s| s.text_color(mono_rgb(palette::TEXT_PRIMARY)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
                                             this.open_user_profile(
-                                                peer_mxid.clone(),
-                                                Some(dm_click_name.clone()),
+                                                click_mxid.clone(),
+                                                Some(click_name.clone()),
                                                 window,
                                                 cx,
                                             );
-                                        }),
-                                    )
-                                })
-                                .children(dm_avatar_el)
-                                .child(
+                                        }))
+                                        .child(SharedString::from(mxid)),
+                                )
+                            })
+                            .when(!is_encrypted, |row| {
+                                row.child(
                                     div()
+                                        .flex_shrink_0()
+                                        .px(px(spacing::SPACE_1))
+                                        .border_1()
+                                        .border_color(mono_rgb(palette::BORDER_STRONG))
                                         .font_family(typography::FONT_TABULAR_MONO)
-                                        .text_size(px(typography::TEXT_MD))
+                                        .text_size(px(typography::TEXT_2XS))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(mono_rgb(palette::PURE_WHITE))
-                                        .child(SharedString::from(room_header_label.clone())),
+                                        .child("UNENCRYPTED"),
                                 )
-                        })
-                        .when_some(dm_peer_mxid, |row, mxid| {
-                            let click_mxid = mxid.clone();
-                            let click_name = room_name.clone();
-                            row.child(
-                                div()
-                                    .id("room-hdr-dm-mxid")
-                                    .cursor_pointer()
-                                    .flex_shrink_0()
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_XS))
-                                    .text_color(mono_rgb(palette::TEXT_MUTED))
-                                    .hover(|s| s.text_color(mono_rgb(palette::TEXT_PRIMARY)))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_user_profile(
-                                            click_mxid.clone(),
-                                            Some(click_name.clone()),
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .child(SharedString::from(mxid)),
-                            )
-                        })
-                        .when(!is_encrypted && !active_room_id.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(spacing::SPACE_1))
-                                    .border_1()
-                                    .border_color(mono_rgb(palette::BORDER_STRONG))
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_2XS))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(mono_rgb(palette::PURE_WHITE))
-                                    .child("UNENCRYPTED"),
-                            )
-                        })
-                        .when(!room_topic.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .font_family(typography::FONT_UI_SANS)
-                                    .text_size(px(typography::TEXT_SM))
-                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                    .child(SharedString::from(room_topic)),
-                            )
-                        }),
-                )
-                .when(
-                    is_authenticated
-                        && !active_room_id.is_empty()
-                        && !compact_drawer_mode
-                        && !is_voice
-                        && !call_active
-                        && !stage_expanded,
-                    |hdr| {
+                            })
+                            .when(!room_topic.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .font_family(typography::FONT_UI_SANS)
+                                        .text_size(px(typography::TEXT_SM))
+                                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                        .child(SharedString::from(room_topic)),
+                                )
+                            }),
+                    )
+                    .when(show_header_call_btn || show_header_leave_control, |hdr| {
                         let call_room_id = active_room_id.clone();
+                        let leave_room_id = active_room_id.clone();
+                        let confirm_room_id = active_room_id.clone();
                         hdr.child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(spacing::SPACE_2))
                                 .flex_shrink_0()
-                                .child(
-                                    mono_toggle_button("room-hdr-call-btn", "Call", false)
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            this.join_call_in_room(call_room_id.clone());
-                                        })),
+                                .when(show_header_call_btn, |actions| {
+                                    actions.child(
+                                        mono_toggle_button("room-hdr-call-btn", "Call", false)
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                this.join_call_in_room(call_room_id.clone());
+                                            })),
+                                    )
+                                })
+                                .when(
+                                    show_header_leave_control && !is_confirming_header_leave,
+                                    |actions| {
+                                        actions.child(
+                                            mono_ghost_button("room-hdr-leave-btn", "[LEAVE]")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.request_header_leave_confirmation(
+                                                        leave_room_id.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    },
+                                )
+                                .when(
+                                    show_header_leave_control && is_confirming_header_leave,
+                                    |actions| {
+                                        actions
+                                            .child(
+                                                mono_cta_button(
+                                                    "room-hdr-confirm-leave-btn",
+                                                    "[CONFIRM LEAVE]",
+                                                    true,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.confirm_header_leave_room_action(
+                                                        confirm_room_id.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                            .child(
+                                                mono_ghost_button(
+                                                    "room-hdr-cancel-leave-btn",
+                                                    "[CANCEL]",
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_header_leave_confirmation(cx);
+                                                })),
+                                            )
+                                    },
                                 ),
                         )
-                    },
-                ),
-        )
+                    }),
+            )
+        })
         // Compact single-line Voice Channel / Call bar (ONLY when Call Stage is collapsed)
         .when(
             !compact_drawer_mode && call_vis.show_top_voice_banner,
@@ -684,23 +736,56 @@ pub fn render_room_chat_pane(
                 .w_full()
                 .flex()
                 .flex_col()
-                .when(main_items_empty, |feed| {
+                .when(active_room_id.is_empty(), |feed| {
+                    feed.child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .p(px(spacing::SPACE_6))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_SM))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                    .child("NO CONVERSATION SELECTED"),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(360.0))
+                                    .text_center()
+                                    .font_family(typography::FONT_UI_SANS)
+                                    .text_size(px(typography::TEXT_SM))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child(
+                                        "Select a direct message or room from the sidebar, or press Ctrl+K.",
+                                    ),
+                            ),
+                    )
+                })
+                .when(!active_room_id.is_empty() && main_items_empty, |feed| {
                     feed.child(
                         div()
                             .p(px(spacing::SPACE_4))
                             .font_family(typography::FONT_TABULAR_MONO)
                             .text_size(px(typography::TEXT_SM))
                             .text_color(mono_rgb(palette::TEXT_MUTED))
-                            .child(if active_room_id.is_empty() {
-                                "Select a channel from the sidebar or press Ctrl+K."
-                            } else if is_invited {
+                            .child(if is_invited {
                                 "Pending room invitation — accept below to join and decrypt."
                             } else {
-                                "No messages in this channel yet."
+                                "No messages in this room yet."
                             }),
                     )
                 })
-                .when(!main_items_empty, |feed| feed.child(main_list_element))
+                .when(!active_room_id.is_empty() && !main_items_empty, |feed| {
+                    feed.child(main_list_element)
+                })
                 // Floating Jump-to-Latest pill when scrolled up
                 .when(show_jump_pill, |feed| {
                     let jump_label = if unread_while_scrolled > 0 {
@@ -740,210 +825,209 @@ pub fn render_room_chat_pane(
                     )
                 }),
         )
-        // Cohesive bottom multiline composer shell (or Join bar for invited rooms)
-        .child(
-            div()
-                .flex_shrink_0()
-                .px(px(spacing::SPACE_3))
-                .py(px(spacing::SPACE_2))
-                .bg(mono_rgb(palette::BG_BASE))
-                .border_t_1()
-                .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                .child(if active_room_id.is_empty() {
-                    div()
-                        .py(px(spacing::SPACE_1))
-                        .font_family(typography::FONT_TABULAR_MONO)
-                        .text_size(px(typography::TEXT_XS))
-                        .text_color(mono_rgb(palette::TEXT_MUTED))
-                        .child("No active channel")
-                        .into_any_element()
-                } else if is_invited {
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(spacing::SPACE_2))
-                        .child(
-                            div()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_XS))
-                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                .child(SharedString::from(if is_direct {
-                                    format!("Invited to {room_name}")
-                                } else {
-                                    format!("Invited to #{room_name}")
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(spacing::SPACE_2))
-                                .child(
-                                    mono_cta_button("composer-join-room-btn", "Accept", true)
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            this.dispatch(CoreCommand::JoinRoom {
-                                                room_id: room_id_for_join.clone(),
-                                            });
-                                        })),
-                                )
-                                .child(
-                                    mono_ghost_button("composer-decline-room-btn", "Decline")
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            this.dispatch(CoreCommand::LeaveRoom {
-                                                room_id: room_id_for_decline.clone(),
-                                            });
-                                        })),
-                                ),
-                        )
-                        .into_any_element()
-                } else {
-                    let shell_border = if composer_focused {
-                        palette::BORDER_BRIGHT
+        // Cohesive bottom multiline composer shell (or Join bar for invited rooms; omitted when no room selected)
+        .when(!active_room_id.is_empty(), |pane| {
+            pane.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(spacing::SPACE_3))
+                    .py(px(spacing::SPACE_2))
+                    .bg(mono_rgb(palette::BG_BASE))
+                    .border_t_1()
+                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                    .child(if is_invited {
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                    .child(SharedString::from(if is_direct {
+                                        format!("Invited to {room_name}")
+                                    } else {
+                                        format!("Invited to #{room_name}")
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::SPACE_2))
+                                    .child(
+                                        mono_cta_button("composer-join-room-btn", "Accept", true)
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                this.dispatch(CoreCommand::JoinRoom {
+                                                    room_id: room_id_for_join.clone(),
+                                                });
+                                            })),
+                                    )
+                                    .child(
+                                        mono_ghost_button("composer-decline-room-btn", "Decline")
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                this.dispatch(CoreCommand::LeaveRoom {
+                                                    room_id: room_id_for_decline.clone(),
+                                                });
+                                            })),
+                                    ),
+                            )
+                            .into_any_element()
                     } else {
-                        palette::BORDER_STRONG
-                    };
-                    let attach_label = if compact_drawer_mode { "+" } else { "+ Attach" };
-                    div()
-                        .w_full()
-                        .bg(mono_rgb(palette::BG_ELEVATED))
-                        .border_1()
-                        .border_color(mono_rgb(shell_border))
-                        .flex()
-                        .flex_col()
-                        .when_some(reply_banner, |shell_box, (target_sender, snippet)| {
-                            shell_box.child(
+                        let shell_border = if composer_focused {
+                            palette::BORDER_BRIGHT
+                        } else {
+                            palette::BORDER_STRONG
+                        };
+                        let attach_label = if compact_drawer_mode { "+" } else { "+ Attach" };
+                        div()
+                            .w_full()
+                            .bg(mono_rgb(palette::BG_ELEVATED))
+                            .border_1()
+                            .border_color(mono_rgb(shell_border))
+                            .flex()
+                            .flex_col()
+                            .when_some(reply_banner, |shell_box, (target_sender, snippet)| {
+                                shell_box.child(
+                                    div()
+                                        .w_full()
+                                        .px(px(spacing::SPACE_2))
+                                        .py(px(spacing::SPACE_1))
+                                        .bg(mono_rgb(palette::BG_BASE))
+                                        .border_b_1()
+                                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(spacing::SPACE_2))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(spacing::SPACE_2))
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(
+                                                    div()
+                                                        .w(px(borders::ACCENT_BAR_WIDTH))
+                                                        .h(px(14.0))
+                                                        .flex_shrink_0()
+                                                        .bg(mono_rgb(palette::BORDER_BRIGHT)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .font_family(typography::FONT_TABULAR_MONO)
+                                                        .text_size(px(typography::TEXT_XS))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                                        .child(SharedString::from(format!(
+                                                            "Replying to {target_sender}"
+                                                        ))),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .truncate()
+                                                        .font_family(typography::FONT_UI_SANS)
+                                                        .text_size(px(typography::TEXT_XS))
+                                                        .text_color(mono_rgb(
+                                                            palette::TEXT_SECONDARY,
+                                                        ))
+                                                        .child(SharedString::from(snippet)),
+                                                ),
+                                        )
+                                        .child(
+                                            mono_inline_action("composer-cancel-reply-btn", "×")
+                                                .flex_shrink_0()
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.dispatch(CoreCommand::SetReplyTarget(
+                                                        None,
+                                                    ));
+                                                    this.composer_input.read(cx).focus(window);
+                                                })),
+                                        ),
+                                )
+                            })
+                            .child(
                                 div()
                                     .w_full()
                                     .px(px(spacing::SPACE_2))
                                     .py(px(spacing::SPACE_1))
-                                    .bg(mono_rgb(palette::BG_BASE))
-                                    .border_b_1()
-                                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(spacing::SPACE_2))
+                                    .items_end()
+                                    .gap(px(spacing::SPACE_1))
                                     .child(
                                         div()
+                                            .min_h(px(28.0))
                                             .flex()
                                             .items_center()
-                                            .gap(px(spacing::SPACE_2))
-                                            .min_w_0()
-                                            .flex_1()
-                                            .child(
-                                                div()
-                                                    .w(px(borders::ACCENT_BAR_WIDTH))
-                                                    .h(px(14.0))
-                                                    .flex_shrink_0()
-                                                    .bg(mono_rgb(palette::BORDER_BRIGHT)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .font_family(typography::FONT_TABULAR_MONO)
-                                                    .text_size(px(typography::TEXT_XS))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(mono_rgb(palette::TEXT_PRIMARY))
-                                                    .child(SharedString::from(format!(
-                                                        "Replying to {target_sender}"
-                                                    ))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .truncate()
-                                                    .font_family(typography::FONT_UI_SANS)
-                                                    .text_size(px(typography::TEXT_XS))
-                                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                                    .child(SharedString::from(snippet)),
-                                            ),
-                                    )
-                                    .child(
-                                        mono_inline_action("composer-cancel-reply-btn", "×")
                                             .flex_shrink_0()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.dispatch(CoreCommand::SetReplyTarget(None));
-                                                this.composer_input.read(cx).focus(window);
-                                            })),
-                                    ),
-                            )
-                        })
-                        .child(
-                            div()
-                                .w_full()
-                                .px(px(spacing::SPACE_2))
-                                .py(px(spacing::SPACE_1))
-                                .flex()
-                                .items_end()
-                                .gap(px(spacing::SPACE_1))
-                                .child(
-                                    div()
-                                        .min_h(px(28.0))
-                                        .flex()
-                                        .items_center()
-                                        .flex_shrink_0()
-                                        .gap(px(spacing::SPACE_MICRO))
-                                        .child(
-                                            mono_composer_action(
-                                                "composer-attach-btn",
-                                                attach_label,
-                                                false,
-                                            )
-                                            .on_click(
-                                                cx.listener(move |this, _, _, cx| {
+                                            .gap(px(spacing::SPACE_MICRO))
+                                            .child(
+                                                mono_composer_action(
+                                                    "composer-attach-btn",
+                                                    attach_label,
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.pick_and_send_attachment(
                                                         room_id_for_attach.clone(),
                                                         None,
                                                         cx,
                                                     );
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            mono_composer_action(
-                                                "composer-emoji-btn",
-                                                "Emoji",
-                                                main_picker_open,
+                                                })),
                                             )
-                                            .on_click(
-                                                cx.listener(|this, _, window, cx| {
+                                            .child(
+                                                mono_composer_action(
+                                                    "composer-emoji-btn",
+                                                    "Emoji",
+                                                    main_picker_open,
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
                                                     this.toggle_emoji_picker(
                                                         PickerTarget::Main,
                                                         window,
                                                         cx,
                                                     );
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(borders::HAIRLINE_DIVIDER))
-                                                .h(px(spacing::SPACE_4))
-                                                .mx(px(spacing::SPACE_1))
-                                                .bg(mono_rgb(palette::BORDER_SUBTLE)),
-                                        ),
-                                )
-                                .child(div().flex_1().min_w_0().child(shell.composer_input.clone()))
-                                .child(
-                                    div()
-                                        .min_h(px(28.0))
-                                        .flex()
-                                        .items_center()
-                                        .flex_shrink_0()
-                                        .child(
-                                            mono_cta_button("composer-send-btn", "Send", true)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.send_main_message(cx);
                                                 })),
-                                        ),
-                                ),
-                        )
-                        .into_any_element()
-                }),
-        )
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(borders::HAIRLINE_DIVIDER))
+                                                    .h(px(spacing::SPACE_4))
+                                                    .mx(px(spacing::SPACE_1))
+                                                    .bg(mono_rgb(palette::BORDER_SUBTLE)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(shell.composer_input.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_h(px(28.0))
+                                            .flex()
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .child(
+                                                mono_cta_button("composer-send-btn", "Send", true)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.send_main_message(cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .into_any_element()
+                    }),
+            )
+        })
         // Sharp drag-and-drop overlay when dragging external files over the chat pane
         .when(show_drop_overlay, |pane| {
             pane.child(
@@ -2440,6 +2524,180 @@ pub fn render_shortcode_autocomplete_popup(
                     .text_size(px(typography::TEXT_2XS))
                     .text_color(mono_rgb(palette::TEXT_MUTED))
                     .child("↑↓ Select · Tab/Enter Insert · Esc Dismiss"),
+            )
+            .into_any_element(),
+    )
+}
+
+const SIDEBAR_ROOM_CONTEXT_MENU_WIDTH: f32 = 228.0;
+const SIDEBAR_ROOM_CONTEXT_MENU_HEIGHT: f32 = 112.0;
+
+/// Renders the root-level sharp monochrome right-click context menu for sidebar rooms & DMs.
+pub fn render_sidebar_room_context_menu(
+    shell: &RatrixShell,
+    window: &Window,
+    cx: &mut Context<RatrixShell>,
+) -> Option<AnyElement> {
+    let menu = shell.sidebar_room_context_menu.as_ref()?;
+    let (raw_x, raw_y) = menu.pos;
+    let viewport = window.viewport_size();
+    let (x, y) = clamp_context_menu_position(
+        raw_x,
+        raw_y,
+        SIDEBAR_ROOM_CONTEXT_MENU_WIDTH,
+        SIDEBAR_ROOM_CONTEXT_MENU_HEIGHT,
+        f32::from(viewport.width),
+        f32::from(viewport.height),
+    );
+    let room_label = menu.room_label.clone();
+    let is_direct = menu.is_direct;
+    let confirm_leave = menu.confirm_leave;
+    let leave_label = if is_direct {
+        "[LEAVE DM]"
+    } else {
+        "[LEAVE ROOM]"
+    };
+    let confirm_prompt = if is_direct {
+        "Leave this direct message?"
+    } else {
+        "Leave this room?"
+    };
+
+    Some(
+        div()
+            .id("sidebar-room-ctx-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_sidebar_room_context_menu(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.close_sidebar_room_context_menu(cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("sidebar-room-ctx-menu")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(SIDEBAR_ROOM_CONTEXT_MENU_WIDTH))
+                    .bg(mono_rgb(palette::BG_ELEVATED))
+                    .border_1()
+                    .border_color(mono_rgb(palette::BORDER_STRONG))
+                    .p(px(spacing::SPACE_1))
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::SPACE_1))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .px(px(spacing::SPACE_2))
+                            .py(px(spacing::SPACE_MICRO))
+                            .border_b_1()
+                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                            .truncate()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child(SharedString::from(room_label)),
+                    )
+                    .when(!confirm_leave, |panel| {
+                        panel.child(
+                            div()
+                                .id("sidebar-room-ctx-leave-btn")
+                                .cursor_pointer()
+                                .w_full()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_1))
+                                .bg(mono_rgb(palette::BG_ELEVATED))
+                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                .hover(|s| {
+                                    s.bg(mono_rgb(palette::BG_HOVER))
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                })
+                                .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request_sidebar_room_context_menu_leave(cx);
+                                }))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(leave_label),
+                                ),
+                        )
+                    })
+                    .when(confirm_leave, |panel| {
+                        panel.child(
+                            div()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_1))
+                                .bg(mono_rgb(palette::BG_BASE))
+                                .border_l_2()
+                                .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                                .flex()
+                                .flex_col()
+                                .gap(px(spacing::SPACE_2))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .child(confirm_prompt),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(spacing::SPACE_1))
+                                        .child(
+                                            mono_cta_button(
+                                                "sidebar-room-ctx-confirm-leave-btn",
+                                                "[CONFIRM LEAVE]",
+                                                true,
+                                            )
+                                            .shadow(Vec::new())
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.confirm_sidebar_room_context_menu_leave(
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            mono_ghost_button(
+                                                "sidebar-room-ctx-cancel-leave-btn",
+                                                "[CANCEL]",
+                                            )
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.close_sidebar_room_context_menu(cx);
+                                                }),
+                                            ),
+                                        ),
+                                ),
+                        )
+                    }),
             )
             .into_any_element(),
     )

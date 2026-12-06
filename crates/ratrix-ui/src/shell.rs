@@ -17,7 +17,7 @@ use gpui::{
 use ratrix_core::{
     sniff_audio_mime, validate_soundboard_audio_mime, AppState, AuthState, CoreCommand, CoreEvent,
     LayoutMode, RecoveryState, SecretString, SyncLifecycle, TimelineEventItem, UiBridge,
-    MAX_SOUNDBOARD_UPLOAD_BYTES,
+    MAX_SOUNDBOARD_UPLOAD_BYTES, SYNTHETIC_DM_SPACE_ID,
 };
 use ratrix_theme::{palette, spacing, typography};
 
@@ -27,9 +27,13 @@ use crate::{
         should_emit_desktop_notification, should_keep_alive_on_window_close, DesktopBridge,
         DesktopCommand, DesktopEvent, ForegroundTrayInit,
     },
-    layouts::{layout_a::render_layout_a, layout_b::render_layout_b, layout_c::render_layout_c},
+    layouts::{
+        layout_a::render_layout_a, layout_b::render_layout_b, layout_c::render_layout_c,
+        shared::render_sidebar_room_context_menu,
+    },
     media_assets::{decode_bytes_to_render_image, probe_image_dimensions, UiImageCache},
     modals::{
+        dm_modal::{render_dm_modal, DmModalFormState},
         gpu_setup_modal::{render_gpu_setup_modal, GpuSetupFormState},
         pack_manager_modal::{render_pack_manager_modal, PackManagerFormState, StagedPackImage},
         quick_jump_modal::render_quick_jump_modal,
@@ -38,6 +42,10 @@ use crate::{
             RoomModalFormState,
         },
         settings_modal::{render_settings_modal, SettingsTab},
+        space_modal::{
+            render_create_space_modal, render_customize_space_modal, validate_create_space_form,
+            CreateSpaceFormState, CustomizeSpaceFormState,
+        },
         user_profile_modal::{render_user_profile_modal, UserProfileTarget},
         verification_modal::{render_verification_modal, VerificationFormState},
     },
@@ -88,6 +96,9 @@ enum ActiveModal {
     PackManager,
     DualGpuSetup,
     RoomManager,
+    DirectMessage,
+    CreateSpace,
+    CustomizeSpace,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -165,9 +176,121 @@ impl LocalPreviewUiState {
     }
 }
 
+/// Transient state for the sharp monochrome right-click context menu on sidebar rooms and DMs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SidebarRoomContextMenuState {
+    pub room_id: String,
+    pub room_label: String,
+    pub is_direct: bool,
+    pub pos: (f32, f32),
+    pub confirm_leave: bool,
+}
+
+impl SidebarRoomContextMenuState {
+    pub fn open(
+        room_id: String,
+        room_label: String,
+        is_direct: bool,
+        x: f32,
+        y: f32,
+    ) -> Option<Self> {
+        let trimmed = room_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(Self {
+            room_id: trimmed.to_owned(),
+            room_label,
+            is_direct,
+            pos: (x, y),
+            confirm_leave: false,
+        })
+    }
+
+    pub fn request_leave_confirmation(&mut self) {
+        self.confirm_leave = true;
+    }
+
+    pub fn cancel_leave_confirmation(&mut self) {
+        self.confirm_leave = false;
+    }
+
+    pub fn confirm_leave_command(&mut self) -> Option<CoreCommand> {
+        if !self.confirm_leave || self.room_id.trim().is_empty() {
+            return None;
+        }
+        self.confirm_leave = false;
+        Some(CoreCommand::LeaveRoom {
+            room_id: self.room_id.clone(),
+        })
+    }
+}
+
+/// Pure two-step confirmation helper for the top-right active room header Leave control.
+///
+/// Clears `confirm_leave_room_id` and returns `Some(CoreCommand::LeaveRoom { room_id })`
+/// only when the second click matches the currently armed room ID.
+pub fn confirm_header_leave_room(
+    confirm_leave_room_id: &mut Option<String>,
+    room_id: &str,
+) -> Option<CoreCommand> {
+    let target = room_id.trim();
+    if target.is_empty() {
+        *confirm_leave_room_id = None;
+        return None;
+    }
+    if confirm_leave_room_id.as_deref() == Some(target) {
+        *confirm_leave_room_id = None;
+        Some(CoreCommand::LeaveRoom {
+            room_id: target.to_owned(),
+        })
+    } else {
+        None
+    }
+}
+
+/// Reconciles transient room header Leave confirmation and sidebar context menu state
+/// after an `AppState` snapshot update (room switch, room removal, or logout).
+pub fn reconcile_room_leave_ui_state(
+    confirm_leave_room_id: &mut Option<String>,
+    sidebar_room_context_menu: &mut Option<SidebarRoomContextMenuState>,
+    state: &AppState,
+    room_changed: bool,
+) {
+    if !matches!(state.auth, AuthState::LoggedIn(_)) {
+        *confirm_leave_room_id = None;
+        *sidebar_room_context_menu = None;
+        return;
+    }
+
+    if room_changed {
+        *confirm_leave_room_id = None;
+    } else if let Some(target_id) = confirm_leave_room_id.as_deref() {
+        let active_matches = state.active_room_id == target_id;
+        let room_present = state
+            .rooms
+            .iter()
+            .any(|r| r.id == target_id && !r.is_invited);
+        if !active_matches || !room_present {
+            *confirm_leave_room_id = None;
+        }
+    }
+
+    if let Some(menu) = sidebar_room_context_menu.as_ref() {
+        let room_present = state
+            .rooms
+            .iter()
+            .any(|r| r.id == menu.room_id && !r.is_invited);
+        if !room_present {
+            *sidebar_room_context_menu = None;
+        }
+    }
+}
+
 /// Snapshot of modal/popover/editing state used to resolve single-step `Esc` priority.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EscapeContext {
+    pub sidebar_room_context_menu_open: bool,
     pub preview_context_menu_open: bool,
     pub user_profile_open: bool,
     pub has_modal: bool,
@@ -177,6 +300,7 @@ pub struct EscapeContext {
     pub autocomplete_open: bool,
     pub inline_edit_open: bool,
     pub pending_redact_open: bool,
+    pub header_leave_confirm_open: bool,
     pub reply_target_open: bool,
     pub thread_drawer_open: bool,
 }
@@ -184,6 +308,7 @@ pub struct EscapeContext {
 /// Ordered action returned by [`resolve_escape_action`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscapeAction {
+    CloseSidebarRoomContextMenu,
     ClosePreviewContextMenu,
     CloseUserProfile,
     CloseModal,
@@ -193,13 +318,16 @@ pub enum EscapeAction {
     DismissAutocomplete,
     CancelInlineEdit,
     CancelPendingRedact,
+    CancelHeaderLeaveConfirm,
     ClearReplyTarget,
     CloseThreadDrawer,
 }
 
 /// Resolves the highest-priority single Escape action for the current UI state.
 pub const fn resolve_escape_action(ctx: &EscapeContext) -> Option<EscapeAction> {
-    if ctx.preview_context_menu_open {
+    if ctx.sidebar_room_context_menu_open {
+        Some(EscapeAction::CloseSidebarRoomContextMenu)
+    } else if ctx.preview_context_menu_open {
         Some(EscapeAction::ClosePreviewContextMenu)
     } else if ctx.user_profile_open {
         Some(EscapeAction::CloseUserProfile)
@@ -217,12 +345,37 @@ pub const fn resolve_escape_action(ctx: &EscapeContext) -> Option<EscapeAction> 
         Some(EscapeAction::CancelInlineEdit)
     } else if ctx.pending_redact_open {
         Some(EscapeAction::CancelPendingRedact)
+    } else if ctx.header_leave_confirm_open {
+        Some(EscapeAction::CancelHeaderLeaveConfirm)
     } else if ctx.reply_target_open {
         Some(EscapeAction::ClearReplyTarget)
     } else if ctx.thread_drawer_open {
         Some(EscapeAction::CloseThreadDrawer)
     } else {
         None
+    }
+}
+
+/// Computes the bottom pixel offset for the floating loading toast so it always sits safely
+/// above the bottom message composer (and optional reply banner) or Layout B call control strip.
+pub const fn compute_loading_toast_bottom_offset(
+    has_active_room: bool,
+    has_reply_banner: bool,
+    layout: LayoutMode,
+    right_drawer_open: bool,
+) -> f32 {
+    let composer_visible =
+        has_active_room && (!matches!(layout, LayoutMode::LayoutB) || right_drawer_open);
+    if composer_visible {
+        if has_reply_banner {
+            spacing::COMPOSER_MIN_HEIGHT + spacing::SPACE_8 + spacing::SPACE_6
+        } else {
+            spacing::COMPOSER_MIN_HEIGHT + spacing::SPACE_6
+        }
+    } else if matches!(layout, LayoutMode::LayoutB) {
+        spacing::CALL_CONTROL_BAR_HEIGHT + spacing::SPACE_6
+    } else {
+        spacing::SPACE_4
     }
 }
 
@@ -294,6 +447,9 @@ pub struct RatrixShell {
     pub verification_form: VerificationFormState,
     pub pack_manager_form: PackManagerFormState,
     pub room_modal_form: RoomModalFormState,
+    pub dm_modal_form: DmModalFormState,
+    pub create_space_form: CreateSpaceFormState,
+    pub customize_space_form: CustomizeSpaceFormState,
     pub emoji_picker: EmojiPickerState,
     pub encoder_rack_form: EncoderRackFormState,
     pub gpu_setup_form: GpuSetupFormState,
@@ -306,6 +462,8 @@ pub struct RatrixShell {
     pub inline_edit_target: Option<(String, String)>,
     pub inline_edit_input: Entity<MonoTextInput>,
     pub pending_redact_target: Option<(String, String)>,
+    pub confirm_leave_room_id: Option<String>,
+    pub sidebar_room_context_menu: Option<SidebarRoomContextMenuState>,
     pub reaction_picker_target: Option<(String, String)>,
     pub reaction_picker_filter: Entity<MonoTextInput>,
     pub video_viewport: Entity<VideoViewport>,
@@ -358,6 +516,9 @@ impl RatrixShell {
         let verification_form = VerificationFormState::new(cx);
         let pack_manager_form = PackManagerFormState::new(cx);
         let room_modal_form = RoomModalFormState::new(cx);
+        let dm_modal_form = DmModalFormState::new(cx);
+        let create_space_form = CreateSpaceFormState::new(cx);
+        let customize_space_form = CustomizeSpaceFormState::new(cx);
         let emoji_picker = EmojiPickerState::new(cx);
         let encoder_rack_form = EncoderRackFormState::new(
             initial_rtc_state.graphics_prefs.default_encoder_backend,
@@ -392,7 +553,7 @@ impl RatrixShell {
         let video_viewport = cx.new(|_| VideoViewport::new());
 
         let composer_input = cx.new(|cx| {
-            MonoTextInput::new_multiline("Message channel...", false, cx).with_border(false)
+            MonoTextInput::new_multiline("Message room...", false, cx).with_border(false)
         });
         let thread_composer_input = cx.new(|cx| {
             MonoTextInput::new_multiline("Reply in thread...", false, cx).with_border(false)
@@ -700,6 +861,70 @@ impl RatrixShell {
             },
         ));
 
+        // New Direct Message / User Search modal input subscription
+        let dm_query_ent = dm_modal_form.query_input.clone();
+        subscriptions.push(cx.subscribe_in(
+            &dm_query_ent,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if *event == InputEvent::Changed {
+                    this.dm_modal_form.handle_query_event(event);
+                    cx.notify();
+                } else if this.dm_modal_form.handle_query_event(event) {
+                    this.submit_dm_enter(window, cx);
+                }
+            },
+        ));
+
+        // Create Space modal field subscriptions (Tab cycling & Enter submission)
+        let create_space_entities = [
+            create_space_form.name_input.clone(),
+            create_space_form.topic_input.clone(),
+            create_space_form.invites_input.clone(),
+        ];
+        for (idx, ent) in create_space_entities.into_iter().enumerate() {
+            subscriptions.push(cx.subscribe_in(
+                &ent,
+                window,
+                move |this, _, event: &InputEvent, window, cx| {
+                    if *event == InputEvent::Changed {
+                        this.create_space_form
+                            .handle_field_event(idx, event, window, cx);
+                        cx.notify();
+                    } else if this
+                        .create_space_form
+                        .handle_field_event(idx, event, window, cx)
+                    {
+                        this.submit_create_space_form(window, cx);
+                    }
+                },
+            ));
+        }
+
+        // Customize Space modal field subscriptions (Tab cycling & Enter save)
+        let customize_space_entities = [
+            customize_space_form.name_input.clone(),
+            customize_space_form.topic_input.clone(),
+        ];
+        for (idx, ent) in customize_space_entities.into_iter().enumerate() {
+            subscriptions.push(cx.subscribe_in(
+                &ent,
+                window,
+                move |this, _, event: &InputEvent, window, cx| {
+                    if *event == InputEvent::Changed {
+                        this.customize_space_form
+                            .handle_field_event(idx, event, window, cx);
+                        cx.notify();
+                    } else if this
+                        .customize_space_form
+                        .handle_field_event(idx, event, window, cx)
+                    {
+                        this.submit_customize_space_profile(cx);
+                    }
+                },
+            ));
+        }
+
         // Quick-Jump search palette keyboard navigation & Enter selection
         subscriptions.push(cx.subscribe_in(
             &quick_jump_input,
@@ -849,6 +1074,9 @@ impl RatrixShell {
             verification_form,
             pack_manager_form,
             room_modal_form,
+            dm_modal_form,
+            create_space_form,
+            customize_space_form,
             emoji_picker,
             encoder_rack_form,
             gpu_setup_form,
@@ -861,6 +1089,8 @@ impl RatrixShell {
             inline_edit_target: None,
             inline_edit_input,
             pending_redact_target: None,
+            confirm_leave_room_id: None,
+            sidebar_room_context_menu: None,
             reaction_picker_target: None,
             reaction_picker_filter,
             video_viewport,
@@ -946,6 +1176,21 @@ impl RatrixShell {
     #[inline]
     pub fn is_room_modal_open(&self) -> bool {
         self.active_modal == Some(ActiveModal::RoomManager)
+    }
+
+    #[inline]
+    pub fn is_dm_modal_open(&self) -> bool {
+        self.active_modal == Some(ActiveModal::DirectMessage)
+    }
+
+    #[inline]
+    pub fn is_create_space_modal_open(&self) -> bool {
+        self.active_modal == Some(ActiveModal::CreateSpace)
+    }
+
+    #[inline]
+    pub fn is_customize_space_modal_open(&self) -> bool {
+        self.active_modal == Some(ActiveModal::CustomizeSpace)
     }
 
     /// Drops all decoded GPU `RenderImage`s (emoji/stickers + active video viewport textures)
@@ -1090,12 +1335,83 @@ impl RatrixShell {
     }
 
     pub fn open_local_preview_context_menu(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        self.sidebar_room_context_menu = None;
         self.local_preview.open_context_menu(x, y);
         cx.notify();
     }
 
     pub fn close_local_preview_context_menu(&mut self, cx: &mut Context<Self>) {
         if self.local_preview.close_context_menu() {
+            cx.notify();
+        }
+    }
+
+    pub fn request_header_leave_confirmation(&mut self, room_id: String, cx: &mut Context<Self>) {
+        let trimmed = room_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.confirm_leave_room_id = Some(trimmed.to_owned());
+        cx.notify();
+    }
+
+    pub fn cancel_header_leave_confirmation(&mut self, cx: &mut Context<Self>) {
+        if self.confirm_leave_room_id.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_header_leave_room_action(&mut self, room_id: String, cx: &mut Context<Self>) {
+        if let Some(cmd) = confirm_header_leave_room(&mut self.confirm_leave_room_id, &room_id) {
+            if self
+                .sidebar_room_context_menu
+                .as_ref()
+                .is_some_and(|menu| menu.room_id == room_id)
+            {
+                self.sidebar_room_context_menu = None;
+            }
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn open_sidebar_room_context_menu(
+        &mut self,
+        room_id: String,
+        room_label: String,
+        is_direct: bool,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.local_preview.close_context_menu();
+        self.sidebar_room_context_menu =
+            SidebarRoomContextMenuState::open(room_id, room_label, is_direct, x, y);
+        cx.notify();
+    }
+
+    pub fn request_sidebar_room_context_menu_leave(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = self.sidebar_room_context_menu.as_mut() {
+            menu.request_leave_confirmation();
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_sidebar_room_context_menu_leave(&mut self, cx: &mut Context<Self>) {
+        let Some(mut menu) = self.sidebar_room_context_menu.take() else {
+            return;
+        };
+        if let Some(cmd) = menu.confirm_leave_command() {
+            if self.confirm_leave_room_id.as_deref() == Some(menu.room_id.as_str()) {
+                self.confirm_leave_room_id = None;
+            }
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn close_sidebar_room_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_room_context_menu.take().is_some() {
             cx.notify();
         }
     }
@@ -1833,6 +2149,27 @@ impl RatrixShell {
         }
 
         self.state = next_state;
+        reconcile_room_leave_ui_state(
+            &mut self.confirm_leave_room_id,
+            &mut self.sidebar_room_context_menu,
+            &self.state,
+            room_changed,
+        );
+        if self.active_modal == Some(ActiveModal::CustomizeSpace) {
+            let target_space_id = self.customize_space_form.logic.space_id.as_str();
+            let space_still_exists = !target_space_id.is_empty()
+                && target_space_id != SYNTHETIC_DM_SPACE_ID
+                && self
+                    .state
+                    .spaces
+                    .iter()
+                    .any(|s| s.id == target_space_id && !s.is_synthetic_dm_bucket);
+            if !space_still_exists {
+                self.customize_space_form.reset(cx);
+                self.active_modal = None;
+                self.restore_workspace_focus(window, cx);
+            }
+        }
         if room_changed || layout_changed {
             self.sync_video_viewport_visibility(window, cx);
         }
@@ -1861,6 +2198,9 @@ impl RatrixShell {
             }
         } else if was_logged_in && !is_logged_in {
             self.active_modal = None;
+            self.dm_modal_form.reset(cx);
+            self.create_space_form.reset(cx);
+            self.customize_space_form.reset(cx);
             self.user_profile_target = None;
             self.pending_backup_reset_confirm = false;
             self.emoji_picker.open_target = None;
@@ -2085,6 +2425,225 @@ impl RatrixShell {
         self.close_modal(window, cx);
     }
 
+    pub fn open_dm_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
+            return;
+        }
+        self.user_profile_target = None;
+        self.emoji_picker.open_target = None;
+        self.dm_modal_form.logic.validation_error = None;
+        self.active_modal = Some(ActiveModal::DirectMessage);
+        self.dm_modal_form.focus_initial(window, cx);
+        cx.notify();
+    }
+
+    pub fn submit_dm_search(&mut self, cx: &mut Context<Self>) {
+        let raw = self.dm_modal_form.query_input.read(cx).text().to_owned();
+        if let Ok(cmd) = self.dm_modal_form.logic.prepare_search(&raw) {
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn submit_dm_direct_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.dm_modal_form.query_input.read(cx).text().to_owned();
+        match self.dm_modal_form.logic.prepare_start_dm(&raw) {
+            Ok(cmd) => {
+                self.dispatch(cmd);
+                self.dm_modal_form.reset(cx);
+                self.close_modal(window, cx);
+            }
+            Err(_) => {
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn submit_dm_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.dm_modal_form.query_input.read(cx).text().to_owned();
+        match self.dm_modal_form.logic.prepare_enter_submit(&raw) {
+            Ok(cmd) => {
+                let starts_dm = matches!(cmd, CoreCommand::StartDirectMessage { .. });
+                self.dispatch(cmd);
+                if starts_dm {
+                    self.dm_modal_form.reset(cx);
+                    self.close_modal(window, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            Err(_) => {
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn start_dm_with_user_id(
+        &mut self,
+        user_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.dm_modal_form.logic.prepare_start_dm(&user_id) {
+            Ok(cmd) => {
+                self.dispatch(cmd);
+                self.dm_modal_form.reset(cx);
+                self.close_modal(window, cx);
+            }
+            Err(_) => {
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn open_create_space_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
+            return;
+        }
+        self.user_profile_target = None;
+        self.emoji_picker.open_target = None;
+        self.create_space_form.reset(cx);
+        self.active_modal = Some(ActiveModal::CreateSpace);
+        self.create_space_form.focus_initial(window, cx);
+        cx.notify();
+    }
+
+    pub fn submit_create_space_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name_raw = self.create_space_form.name_input.read(cx).text().to_owned();
+        let topic_raw = self
+            .create_space_form
+            .topic_input
+            .read(cx)
+            .text()
+            .to_owned();
+        let invites_raw = self
+            .create_space_form
+            .invites_input
+            .read(cx)
+            .text()
+            .to_owned();
+        match validate_create_space_form(&name_raw, &topic_raw, &invites_raw) {
+            Ok(cmd) => {
+                self.dispatch(cmd);
+                self.close_modal(window, cx);
+            }
+            Err(err) => {
+                self.create_space_form.validation_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn open_customize_space_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
+            return;
+        }
+        let active_space_id = self.state.active_space_id.clone();
+        if active_space_id.is_empty() || active_space_id == SYNTHETIC_DM_SPACE_ID {
+            return;
+        }
+        let Some(space) = self
+            .state
+            .spaces
+            .iter()
+            .find(|s| s.id == active_space_id && !s.is_synthetic_dm_bucket)
+        else {
+            return;
+        };
+        let space_name = space.name.clone();
+        let space_topic = self
+            .state
+            .space_topic(&active_space_id)
+            .unwrap_or("")
+            .to_owned();
+        self.user_profile_target = None;
+        self.emoji_picker.open_target = None;
+        self.customize_space_form
+            .open_for_space(active_space_id, space_name, space_topic, cx);
+        self.active_modal = Some(ActiveModal::CustomizeSpace);
+        self.customize_space_form.focus_initial(window, cx);
+        cx.notify();
+    }
+
+    pub fn submit_customize_space_profile(&mut self, cx: &mut Context<Self>) {
+        let name_raw = self
+            .customize_space_form
+            .name_input
+            .read(cx)
+            .text()
+            .to_owned();
+        let topic_raw = self
+            .customize_space_form
+            .topic_input
+            .read(cx)
+            .text()
+            .to_owned();
+        if let Ok(cmd) = self
+            .customize_space_form
+            .logic
+            .prepare_save_profile(&name_raw, &topic_raw)
+        {
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn pick_space_avatar(&mut self, cx: &mut Context<Self>) {
+        let space_id = self.customize_space_form.logic.space_id.clone();
+        if space_id.is_empty() || space_id == SYNTHETIC_DM_SPACE_ID {
+            return;
+        }
+        let paths_rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Space avatar image (PNG, JPEG, or WebP)".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths_rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+
+            let _ = this.update(cx, |shell, cx| {
+                let space_still_exists = shell
+                    .state
+                    .spaces
+                    .iter()
+                    .any(|s| s.id == space_id && !s.is_synthetic_dm_bucket);
+                if !space_still_exists {
+                    return;
+                }
+                shell.dispatch(CoreCommand::SetSpaceAvatar {
+                    space_id: space_id.clone(),
+                    path,
+                });
+                if shell.customize_space_form.logic.space_id == space_id {
+                    shell.customize_space_form.logic.validation_error = None;
+                    shell.customize_space_form.logic.status_notice =
+                        Some("Space avatar update sent.".to_owned());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn confirm_leave_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.customize_space_form.logic.confirm_leave_command() {
+            Ok(cmd) => {
+                self.dispatch(cmd);
+                self.close_modal(window, cx);
+            }
+            Err(_) => {
+                cx.notify();
+            }
+        }
+    }
+
     pub fn toggle_emoji_picker(
         &mut self,
         target: PickerTarget,
@@ -2117,11 +2676,20 @@ impl RatrixShell {
     }
 
     pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_modal == Some(ActiveModal::Settings) {
-            if self.mic_meter.testing_idle_mic {
-                self.dispatch_rtc(RtcViewCommand::SetIdleMicTest(false));
+        match self.active_modal {
+            Some(ActiveModal::Settings) => {
+                if self.mic_meter.testing_idle_mic {
+                    self.dispatch_rtc(RtcViewCommand::SetIdleMicTest(false));
+                }
+                self.clear_sensitive_recovery_inputs(cx);
             }
-            self.clear_sensitive_recovery_inputs(cx);
+            Some(ActiveModal::CreateSpace) => {
+                self.create_space_form.reset(cx);
+            }
+            Some(ActiveModal::CustomizeSpace) => {
+                self.customize_space_form.reset(cx);
+            }
+            _ => {}
         }
         if self.active_modal.take().is_some() {
             self.restore_workspace_focus(window, cx);
@@ -2138,6 +2706,7 @@ impl RatrixShell {
                 .is_some_and(|(_, c)| !c.is_empty());
 
         let ctx = EscapeContext {
+            sidebar_room_context_menu_open: self.sidebar_room_context_menu.is_some(),
             preview_context_menu_open: self.local_preview.context_menu_pos.is_some(),
             user_profile_open: self.user_profile_target.is_some(),
             has_modal: self.active_modal.is_some(),
@@ -2147,6 +2716,7 @@ impl RatrixShell {
             autocomplete_open,
             inline_edit_open: self.inline_edit_target.is_some(),
             pending_redact_open: self.pending_redact_target.is_some(),
+            header_leave_confirm_open: self.confirm_leave_room_id.is_some(),
             reply_target_open: self.state.active_reply_to_id.is_some(),
             thread_drawer_open: self.state.active_thread_root_id.is_some(),
         };
@@ -2156,6 +2726,7 @@ impl RatrixShell {
         };
 
         match action {
+            EscapeAction::CloseSidebarRoomContextMenu => self.close_sidebar_room_context_menu(cx),
             EscapeAction::ClosePreviewContextMenu => self.close_local_preview_context_menu(cx),
             EscapeAction::CloseUserProfile => self.close_user_profile(window, cx),
             EscapeAction::CloseModal => self.close_modal(window, cx),
@@ -2188,6 +2759,7 @@ impl RatrixShell {
                 self.sync_timeline_lists();
                 cx.notify();
             }
+            EscapeAction::CancelHeaderLeaveConfirm => self.cancel_header_leave_confirmation(cx),
             EscapeAction::ClearReplyTarget => {
                 self.dispatch(CoreCommand::SetReplyTarget(None));
                 self.restore_workspace_focus(window, cx);
@@ -2788,6 +3360,8 @@ impl RatrixShell {
         self.dispatch_rtc(RtcViewCommand::SetIdleMicTest(false));
         self.dispatch_rtc(RtcViewCommand::LeaveCall);
         self.clear_gpu_resources(Some(window), cx);
+        self.confirm_leave_room_id = None;
+        self.sidebar_room_context_menu = None;
         self.room_modal_form.reset(cx);
         if cx.has_global::<ForegroundCoordinator>() {
             cx.global_mut::<ForegroundCoordinator>()
@@ -3418,6 +3992,9 @@ impl Render for RatrixShell {
             Some(ActiveModal::PackManager) => Some(render_pack_manager_modal(self, cx)),
             Some(ActiveModal::DualGpuSetup) => Some(render_gpu_setup_modal(self, cx)),
             Some(ActiveModal::RoomManager) => Some(render_room_modal(self, cx)),
+            Some(ActiveModal::DirectMessage) => Some(render_dm_modal(self, cx)),
+            Some(ActiveModal::CreateSpace) => Some(render_create_space_modal(self, cx)),
+            Some(ActiveModal::CustomizeSpace) => Some(render_customize_space_modal(self, cx)),
             None => None,
         };
         let encoder_rack_overlay =
@@ -3427,6 +4004,14 @@ impl Render for RatrixShell {
             .as_ref()
             .map(|profile| render_user_profile_modal(self, profile, cx));
         let local_preview_ctx_overlay = render_local_preview_context_menu(self, window, cx);
+        let sidebar_room_ctx_overlay = render_sidebar_room_context_menu(self, window, cx);
+        let loading_toast = self.state.active_loading_toast();
+        let toast_bottom = compute_loading_toast_bottom_offset(
+            !self.state.active_room_id.is_empty(),
+            self.state.active_reply_to_id.is_some(),
+            self.state.layout,
+            self.state.right_chat_drawer_open,
+        );
 
         div()
             .id("ratrix-root-shell")
@@ -3641,6 +4226,68 @@ impl Render for RatrixShell {
             })
             // Login view OR active switchable layout container
             .child(body_element)
+            // Dismissible monochrome loading toast anchored bottom-right above the composer
+            .when_some(loading_toast, |shell_div, status_text| {
+                shell_div.child(
+                    div()
+                        .id("loading-status-toast")
+                        .absolute()
+                        .bottom(px(toast_bottom))
+                        .right(px(spacing::SPACE_4))
+                        .max_w(px(320.0))
+                        .px(px(spacing::SPACE_3))
+                        .py(px(spacing::SPACE_2))
+                        .bg(mono_rgb(palette::BG_ELEVATED))
+                        .border_1()
+                        .border_color(mono_rgb(palette::BORDER_STRONG))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .pt(px(spacing::SPACE_MICRO))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .line_height(px(typography::LINE_HEIGHT_COMPACT))
+                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                .child(SharedString::from(status_text)),
+                        )
+                        .child(
+                            div()
+                                .id("loading-toast-dismiss-btn")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                .hover(|s| {
+                                    s.bg(mono_rgb(palette::BG_HOVER))
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                })
+                                .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.dispatch(CoreCommand::DismissLoadingToast);
+                                }))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .line_height(px(typography::TEXT_XS))
+                                        .child("×"),
+                                ),
+                        ),
+                )
+            })
             // Floating Encoder Rack / Audio Mixer / Soundboard overlay
             .children(encoder_rack_overlay)
             // Optional sharp Neo-Brutalist modal overlay
@@ -3649,6 +4296,8 @@ impl Render for RatrixShell {
             .children(user_profile_overlay)
             // Optional monochrome right-click context menu for local screenshare preview
             .children(local_preview_ctx_overlay)
+            // Optional monochrome right-click context menu for sidebar rooms & DMs
+            .children(sidebar_room_ctx_overlay)
     }
 }
 
@@ -4373,11 +5022,52 @@ pub fn run_app_with_options(
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_escape_action, EscapeAction, EscapeContext, LocalPreviewUiState};
+    use ratrix_core::{
+        AppState, AuthState, CoreCommand, LayoutMode, RoomItem, RoomKind, SessionMeta,
+    };
+    use ratrix_theme::spacing;
+
+    use super::{
+        compute_loading_toast_bottom_offset, confirm_header_leave_room,
+        reconcile_room_leave_ui_state, resolve_escape_action, EscapeAction, EscapeContext,
+        LocalPreviewUiState, SidebarRoomContextMenuState,
+    };
+
+    #[test]
+    fn loading_toast_bottom_offset_clears_composer_and_call_controls_across_layouts() {
+        // Active room in Layouts A & C clears the single-line composer (55px) with breathing room.
+        let a_active = compute_loading_toast_bottom_offset(true, false, LayoutMode::LayoutA, false);
+        let c_active = compute_loading_toast_bottom_offset(true, false, LayoutMode::LayoutC, false);
+        assert_eq!(a_active, spacing::COMPOSER_MIN_HEIGHT + spacing::SPACE_6);
+        assert_eq!(c_active, a_active);
+        assert!(a_active > 60.0);
+
+        // Reply banner lifts the toast further so it never overlaps the composer reply strip (~81px).
+        let a_reply = compute_loading_toast_bottom_offset(true, true, LayoutMode::LayoutA, false);
+        assert!(a_reply > a_active);
+        assert!(a_reply > 90.0);
+
+        // Layout B with right drawer open clears the drawer composer; with drawer closed clears Call Control Strip.
+        let b_drawer_open =
+            compute_loading_toast_bottom_offset(true, false, LayoutMode::LayoutB, true);
+        let b_drawer_closed =
+            compute_loading_toast_bottom_offset(true, false, LayoutMode::LayoutB, false);
+        assert_eq!(b_drawer_open, a_active);
+        assert_eq!(
+            b_drawer_closed,
+            spacing::CALL_CONTROL_BAR_HEIGHT + spacing::SPACE_6
+        );
+        assert!(b_drawer_closed > spacing::CALL_CONTROL_BAR_HEIGHT);
+
+        // Empty right pane in Layouts A & C (composer hidden) sits neatly in the bottom-right corner.
+        let a_empty = compute_loading_toast_bottom_offset(false, false, LayoutMode::LayoutA, false);
+        assert_eq!(a_empty, spacing::SPACE_4);
+    }
 
     #[test]
     fn escape_priority_unwinds_topmost_layer_in_order() {
         let mut ctx = EscapeContext {
+            sidebar_room_context_menu_open: true,
             preview_context_menu_open: true,
             user_profile_open: true,
             has_modal: true,
@@ -4387,9 +5077,16 @@ mod tests {
             autocomplete_open: true,
             inline_edit_open: true,
             pending_redact_open: true,
+            header_leave_confirm_open: true,
             reply_target_open: true,
             thread_drawer_open: true,
         };
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::CloseSidebarRoomContextMenu)
+        );
+        ctx.sidebar_room_context_menu_open = false;
 
         assert_eq!(
             resolve_escape_action(&ctx),
@@ -4444,6 +5141,12 @@ mod tests {
 
         assert_eq!(
             resolve_escape_action(&ctx),
+            Some(EscapeAction::CancelHeaderLeaveConfirm)
+        );
+        ctx.header_leave_confirm_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
             Some(EscapeAction::ClearReplyTarget)
         );
         ctx.reply_target_open = false;
@@ -4455,6 +5158,125 @@ mod tests {
         ctx.thread_drawer_open = false;
 
         assert_eq!(resolve_escape_action(&ctx), None);
+    }
+
+    #[test]
+    fn room_header_leave_confirm_and_sidebar_context_menu_transitions() {
+        // 1. Header Leave confirmation requires matching armed room ID and clears on confirm.
+        let mut armed: Option<String> = None;
+        assert_eq!(confirm_header_leave_room(&mut armed, "!dm:hs"), None);
+
+        armed = Some("!dm:hs".to_owned());
+        assert_eq!(confirm_header_leave_room(&mut armed, "!other:hs"), None);
+        assert_eq!(armed.as_deref(), Some("!dm:hs"));
+
+        let cmd = confirm_header_leave_room(&mut armed, "!dm:hs");
+        assert_eq!(
+            cmd,
+            Some(CoreCommand::LeaveRoom {
+                room_id: "!dm:hs".to_owned(),
+            })
+        );
+        assert_eq!(armed, None);
+
+        // 2. Sidebar right-click context menu rejects empty room ID and enforces two-step confirm.
+        assert_eq!(
+            SidebarRoomContextMenuState::open(
+                "   ".to_owned(),
+                "bad".to_owned(),
+                false,
+                10.0,
+                20.0
+            ),
+            None
+        );
+        let mut menu = SidebarRoomContextMenuState::open(
+            "!room:hs".to_owned(),
+            "# general".to_owned(),
+            false,
+            120.0,
+            240.0,
+        )
+        .expect("valid room menu");
+        assert!(!menu.confirm_leave);
+        assert_eq!(menu.confirm_leave_command(), None);
+
+        menu.request_leave_confirmation();
+        assert!(menu.confirm_leave);
+        menu.cancel_leave_confirmation();
+        assert!(!menu.confirm_leave);
+        assert_eq!(menu.confirm_leave_command(), None);
+
+        menu.request_leave_confirmation();
+        assert_eq!(
+            menu.confirm_leave_command(),
+            Some(CoreCommand::LeaveRoom {
+                room_id: "!room:hs".to_owned(),
+            })
+        );
+        assert!(!menu.confirm_leave);
+
+        // 3. Reconciliation clears header confirmation on room switch, room disappearance, and logout.
+        let mut state = AppState::empty_logged_out();
+        state.auth = AuthState::LoggedIn(SessionMeta {
+            homeserver_url: "https://hs".to_owned(),
+            user_id: "@alice:hs".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: true,
+        });
+        state.active_room_id = "!room:hs".to_owned();
+        state.rooms.push(RoomItem {
+            id: "!room:hs".to_owned(),
+            space_id: "!space:hs".to_owned(),
+            name: "general".to_owned(),
+            topic: String::new(),
+            kind: RoomKind::Text,
+            is_direct: false,
+            dm_peer_mxid: None,
+            is_encrypted: true,
+            is_invited: false,
+            unread_count: 0,
+            active_participants: 0,
+        });
+
+        let mut confirm_id = Some("!room:hs".to_owned());
+        let mut ctx_menu = SidebarRoomContextMenuState::open(
+            "!room:hs".to_owned(),
+            "# general".to_owned(),
+            false,
+            100.0,
+            120.0,
+        );
+        // Same room, still present -> preserved.
+        reconcile_room_leave_ui_state(&mut confirm_id, &mut ctx_menu, &state, false);
+        assert_eq!(confirm_id.as_deref(), Some("!room:hs"));
+        assert!(ctx_menu.is_some());
+
+        // Switching rooms resets header confirmation while keeping sidebar menu for an existing room.
+        reconcile_room_leave_ui_state(&mut confirm_id, &mut ctx_menu, &state, true);
+        assert_eq!(confirm_id, None);
+        assert!(ctx_menu.is_some());
+
+        // Room disappears from state -> clears both header confirmation and sidebar menu.
+        confirm_id = Some("!room:hs".to_owned());
+        state.rooms.clear();
+        reconcile_room_leave_ui_state(&mut confirm_id, &mut ctx_menu, &state, false);
+        assert_eq!(confirm_id, None);
+        assert_eq!(ctx_menu, None);
+
+        // Logout clears both unconditionally.
+        confirm_id = Some("!room:hs".to_owned());
+        ctx_menu = SidebarRoomContextMenuState::open(
+            "!room:hs".to_owned(),
+            "# general".to_owned(),
+            false,
+            100.0,
+            120.0,
+        );
+        state.auth = AuthState::LoggedOut;
+        reconcile_room_leave_ui_state(&mut confirm_id, &mut ctx_menu, &state, false);
+        assert_eq!(confirm_id, None);
+        assert_eq!(ctx_menu, None);
     }
 
     #[test]

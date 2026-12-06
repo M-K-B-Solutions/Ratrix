@@ -34,12 +34,15 @@ pub use cache::{
     DEFAULT_PRIVATE_RAM_MAX_BYTES, DEFAULT_PUBLIC_CACHE_MAX_MB, PUBLIC_CACHE_PRESETS_MB,
 };
 pub use domain::{
-    format_display_label, mxid_localpart, zeroize_string, AttachmentMeta, AuthState, DeliveryState,
-    E2eeBannerState, HomeserverAuthDiscovery, LayoutMode, PendingEdit, ReactionGroup,
-    RecoveryState, ReplyPreview, RoomItem, RoomKind, RoomTimelineState, SasEmoji, SecretString,
-    SessionMeta, SpaceItem, StickerMeta, SyncLifecycle, SystemSettings, ThreadSummary,
-    TimelineEventItem, TimelinePayload, VerificationSession, VerificationStage,
-    SYNTHETIC_DM_SPACE_ID,
+    format_display_label, mxid_localpart, normalize_user_search_query, parse_space_invite_input,
+    validate_matrix_user_id, validate_space_avatar_bytes, validate_space_invite_list,
+    zeroize_string, AttachmentMeta, AuthState, DeliveryState, E2eeBannerState,
+    HomeserverAuthDiscovery, LayoutMode, PendingEdit, PendingInvite, ReactionGroup, RecoveryState,
+    ReplyPreview, RoomItem, RoomKind, RoomTimelineState, SasEmoji, SecretString, SessionMeta,
+    SpaceChildPreview, SpaceItem, StickerMeta, SyncLifecycle, SystemSettings, ThreadSummary,
+    TimelineEventItem, TimelinePayload, UserSearchResult, VerificationSession, VerificationStage,
+    DEFAULT_USER_SEARCH_LIMIT, MAX_MXID_LEN, MAX_SPACE_AVATAR_BYTES, MAX_USER_SEARCH_LIMIT,
+    MAX_USER_SEARCH_QUERY_CHARS, SYNTHETIC_DM_SPACE_ID,
 };
 pub use image_pack::{
     build_formatted_emote_html, extract_html_inline_emotes, parse_account_pack_rooms_json,
