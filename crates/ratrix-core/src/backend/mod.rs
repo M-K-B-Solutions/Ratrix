@@ -10,8 +10,8 @@ use thiserror::Error;
 use crate::{
     domain::{
         HomeserverAuthDiscovery, RoomAliasAction, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot,
-        RoomSettingsSnapshot, SecretString, SessionMeta, SpaceChildPreview, TimelineEventItem,
-        UserSearchResult,
+        RoomPinnedSnapshot, RoomSearchResult, RoomSettingsSnapshot, SecretString, SessionMeta,
+        SpaceChildPreview, TimelineEventItem, UserSearchResult,
     },
     image_pack::ImagePack,
     protocol::BackendEvent,
@@ -451,6 +451,37 @@ pub trait MatrixBackend: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<String>, BackendError>> + Send {
         let resolved = event_id.map(str::to_owned);
         async move { Ok(resolved) }
+    }
+
+    fn search_room_messages(
+        &self,
+        _room_id: &str,
+        _query: &str,
+    ) -> impl Future<Output = Result<(Vec<RoomSearchResult>, bool), BackendError>> + Send {
+        async { Ok((Vec::new(), false)) }
+    }
+
+    fn fetch_pinned_messages(
+        &self,
+        _room_id: &str,
+    ) -> impl Future<Output = Result<RoomPinnedSnapshot, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn pin_message(
+        &self,
+        _room_id: &str,
+        _event_id: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn unpin_message(
+        &self,
+        _room_id: &str,
+        _event_id: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
     }
 }
 

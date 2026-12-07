@@ -33,6 +33,7 @@ use crate::{
         emoji_picker::{filter_standard_emojis, render_emoji_picker_popover, PickerTarget},
         encoder_rack::EncoderRackTab,
         members_panel::render_members_panel,
+        search_and_pins::{can_toggle_pin_for_message, render_search_panel},
         soundboard_panel::render_soundboard_panel,
         thread_drawer::render_thread_drawer,
     },
@@ -428,12 +429,23 @@ pub fn render_room_chat_pane(
         Some(snap) => format!("Members ({})", snap.members.len()),
         None => "Members".to_owned(),
     };
+    let pinned_count = state
+        .room_pinned_for(&active_room_id)
+        .map_or(0, |s| s.pinned_event_ids.len());
+    let pinned_button_label = if pinned_count > 0 {
+        format!("Pinned ({pinned_count})")
+    } else {
+        "Pinned".to_owned()
+    };
 
     if compact_drawer_mode && focused_thread.is_some() {
         return render_thread_drawer(shell, true, window, cx);
     }
     if compact_drawer_mode && shell.members_panel_open && !active_room_id.is_empty() {
         return render_members_panel(shell, true, window, cx);
+    }
+    if compact_drawer_mode && shell.search_panel_open && !active_room_id.is_empty() {
+        return render_search_panel(shell, true, window, cx);
     }
 
     let (
@@ -645,7 +657,14 @@ pub fn render_room_chat_pane(
         call_active && rtc_snapshot.active_room_id.as_deref() == Some(active_room_id.as_str());
     let show_header_call_btn = is_authenticated && !compact_drawer_mode && !is_invited;
     let show_header_members_btn = is_authenticated && !active_room_id.is_empty() && !is_invited;
+    let show_header_pinned_btn = is_authenticated && !active_room_id.is_empty() && !is_invited;
+    let show_header_search_btn = is_authenticated && !active_room_id.is_empty() && !is_invited;
     let members_panel_open = shell.members_panel_open;
+    let search_panel_open = shell.search_panel_open;
+    let pinned_popover_open = shell
+        .pinned_popover
+        .as_ref()
+        .is_some_and(|p| p.room_id == active_room_id);
     let show_header_actions_trigger = is_authenticated && !is_invited;
     let header_actions_open = shell
         .room_header_actions_menu
@@ -802,9 +821,14 @@ pub fn render_room_chat_pane(
                             }),
                     )
                     .when(
-                        show_header_call_btn || show_header_members_btn || show_header_actions_trigger,
+                        show_header_call_btn
+                            || show_header_pinned_btn
+                            || show_header_search_btn
+                            || show_header_members_btn
+                            || show_header_actions_trigger,
                         |hdr| {
                             let call_room_id = active_room_id.clone();
+                            let pinned_room_id = active_room_id.clone();
                             let actions_room_id = active_room_id.clone();
                             let actions_room_label = room_header_label.clone();
                             hdr.child(
@@ -828,6 +852,45 @@ pub fn render_room_chat_pane(
                                                     } else {
                                                         this.join_call_in_room(call_room_id.clone());
                                                     }
+                                                },
+                                            )),
+                                        )
+                                    })
+                                    .when(show_header_pinned_btn, |actions| {
+                                        actions.child(
+                                            mono_toggle_button(
+                                                "room-hdr-pinned-btn",
+                                                pinned_button_label.clone(),
+                                                pinned_popover_open,
+                                            )
+                                            .flex_shrink_0()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |this, ev: &MouseDownEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.toggle_pinned_popover(
+                                                            pinned_room_id.clone(),
+                                                            f32::from(ev.position.x),
+                                                            f32::from(ev.position.y),
+                                                            cx,
+                                                        );
+                                                    },
+                                                ),
+                                            ),
+                                        )
+                                    })
+                                    .when(show_header_search_btn, |actions| {
+                                        actions.child(
+                                            mono_toggle_button(
+                                                "room-hdr-search-btn",
+                                                "Search",
+                                                search_panel_open,
+                                            )
+                                            .flex_shrink_0()
+                                            .on_click(cx.listener(
+                                                |this, _, window, cx| {
+                                                    this.toggle_search_panel(window, cx);
                                                 },
                                             )),
                                         )
@@ -1493,6 +1556,16 @@ pub fn render_room_chat_pane(
             .child(main_pane)
             .child(render_members_panel(shell, false, window, cx))
             .into_any_element()
+    } else if !compact_drawer_mode && shell.search_panel_open && !active_room_id.is_empty() {
+        div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(main_pane)
+            .child(render_search_panel(shell, false, window, cx))
+            .into_any_element()
     } else {
         main_pane.into_any_element()
     }
@@ -1655,6 +1728,17 @@ fn render_timeline_event_row_inner(
     let is_inline_editing = shell.inline_edit_target.as_ref() == Some(&key_pair);
     let is_confirming_redact = shell.pending_redact_target.as_ref() == Some(&key_pair);
     let is_reaction_picker_open = shell.reaction_picker_target.as_ref() == Some(&key_pair);
+    let is_highlighted =
+        !in_thread_drawer && shell.highlighted_event_id.as_ref() == Some(&key_pair);
+    let pinned_snapshot = shell.state().room_pinned_for(&msg.room_id).cloned();
+    let is_pinned = pinned_snapshot
+        .as_ref()
+        .is_some_and(|snap| snap.is_pinned(&msg.event_id));
+    let pin_toggle_state = can_toggle_pin_for_message(
+        pinned_snapshot.as_ref(),
+        &msg.event_id,
+        matches!(msg.payload, TimelinePayload::Redacted),
+    );
     let recovery_incomplete = shell.state().recovery_state == RecoveryState::Incomplete;
 
     let body_el: AnyElement = match &msg.payload {
@@ -2289,6 +2373,8 @@ fn render_timeline_event_row_inner(
     let ev_for_redact_confirm = msg.event_id.clone();
     let room_for_react = msg.room_id.clone();
     let ev_for_react = msg.event_id.clone();
+    let room_for_pin = msg.room_id.clone();
+    let ev_for_pin = msg.event_id.clone();
 
     let is_continuation = grouping == TimelineRowGrouping::Continuation;
     let show_header = !is_continuation;
@@ -2313,7 +2399,16 @@ fn render_timeline_event_row_inner(
         .min_w_0()
         .min_h(px(24.0))
         .px(px(spacing::SPACE_2))
-        .hover(|s| s.bg(mono_rgb(palette::BG_ELEVATED)));
+        .when(is_highlighted, |el| {
+            el.bg(mono_rgb(palette::BG_HOVER))
+                .border_l_2()
+                .border_t_1()
+                .border_b_1()
+                .border_color(mono_rgb(palette::BORDER_BRIGHT))
+        })
+        .when(!is_highlighted, |el| {
+            el.hover(|s| s.bg(mono_rgb(palette::BG_ELEVATED)))
+        });
 
     row = match grouping {
         TimelineRowGrouping::FirstRow => row.pt(px(spacing::SPACE_1)).pb(px(spacing::SPACE_MICRO)),
@@ -2428,6 +2523,21 @@ fn render_timeline_event_row_inner(
                         )
                     },
                 )
+                .when(
+                    is_pinned && !matches!(msg.payload, TimelinePayload::Redacted),
+                    |hdr| {
+                        hdr.child(
+                            div()
+                                .px(px(spacing::SPACE_1))
+                                .border_1()
+                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                .child("PINNED"),
+                        )
+                    },
+                )
                 .when_some(delivery_suffix, |hdr, tag| {
                     hdr.child(render_delivery_status_with_actions(
                         tag,
@@ -2445,6 +2555,7 @@ fn render_timeline_event_row_inner(
 
     if is_continuation
         && ((msg.is_edited && !matches!(msg.payload, TimelinePayload::Redacted))
+            || (is_pinned && !matches!(msg.payload, TimelinePayload::Redacted))
             || delivery_suffix.is_some())
     {
         content_col = content_col.child(
@@ -2462,6 +2573,21 @@ fn render_timeline_event_row_inner(
                                 .text_size(px(typography::TEXT_2XS))
                                 .text_color(mono_rgb(palette::TEXT_MUTED))
                                 .child("(edited)"),
+                        )
+                    },
+                )
+                .when(
+                    is_pinned && !matches!(msg.payload, TimelinePayload::Redacted),
+                    |meta| {
+                        meta.child(
+                            div()
+                                .px(px(spacing::SPACE_1))
+                                .border_1()
+                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                .child("PINNED"),
                         )
                     },
                 )
@@ -2574,6 +2700,28 @@ fn render_timeline_event_row_inner(
                     );
                 })),
             )
+            .when_some(pin_toggle_state, |actions, currently_pinned| {
+                let label = if currently_pinned { "Unpin" } else { "Pin" };
+                let room_id = room_for_pin.clone();
+                let event_id = ev_for_pin.clone();
+                actions.child(
+                    mono_inline_action(format!("act-pin-{scope_prefix}-{}", msg.event_id), label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if currently_pinned {
+                                this.dispatch(CoreCommand::UnpinMessage {
+                                    room_id: room_id.clone(),
+                                    event_id: event_id.clone(),
+                                });
+                            } else {
+                                this.dispatch(CoreCommand::PinMessage {
+                                    room_id: room_id.clone(),
+                                    event_id: event_id.clone(),
+                                });
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
             .when(can_edit_own && !is_inline_editing, |actions| {
                 actions.child(
                     mono_inline_action(format!("act-edit-{scope_prefix}-{}", msg.event_id), "Edit")

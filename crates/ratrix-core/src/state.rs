@@ -11,14 +11,15 @@ use serde::{Deserialize, Serialize};
 use crate::{
     cache::{CacheSettings, CacheStats},
     domain::{
-        format_user_facing_error, normalize_user_search_query, parse_matrix_join_target,
-        validate_matrix_user_id, validate_room_alias, validate_room_id, validate_space_invite_list,
-        AuthState, DeliveryState, DmPeerStatus, E2eeBannerState, HomeserverAuthDiscovery,
-        LayoutMode, PendingEdit, PendingInvite, ReactionGroup, RecoveryState, ReplyPreview,
-        RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomReadState,
-        RoomSettingsSnapshot, RoomTimelineState, SpaceChildPreview, SpaceItem, StickerMeta,
-        SyncLifecycle, SystemSettings, ThreadSummary, TimelineEventItem, TimelinePayload,
-        TypingUser, UserSearchResult, VerificationSession, VerificationStage,
+        format_user_facing_error, merge_room_search_results, normalize_user_search_query,
+        parse_matrix_join_target, search_timeline_messages, validate_matrix_user_id,
+        validate_room_alias, validate_room_id, validate_space_invite_list, AuthState,
+        DeliveryState, DmPeerStatus, E2eeBannerState, HomeserverAuthDiscovery, LayoutMode,
+        PendingEdit, PendingInvite, ReactionGroup, RecoveryState, ReplyPreview, RoomAliasAction,
+        RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomPinnedSnapshot,
+        RoomReadState, RoomSearchState, RoomSettingsSnapshot, RoomTimelineState, SpaceChildPreview,
+        SpaceItem, StickerMeta, SyncLifecycle, SystemSettings, ThreadSummary, TimelineEventItem,
+        TimelinePayload, TypingUser, UserSearchResult, VerificationSession, VerificationStage,
         DEFAULT_USER_SEARCH_LIMIT, MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
@@ -87,6 +88,12 @@ pub struct AppState {
     pub typing_users: BTreeMap<String, Vec<TypingUser>>,
     #[serde(default)]
     pub room_read_states: BTreeMap<String, RoomReadState>,
+    #[serde(default)]
+    pub room_search: Option<RoomSearchState>,
+    #[serde(default)]
+    pub room_pinned_messages: BTreeMap<String, RoomPinnedSnapshot>,
+    #[serde(default)]
+    pub loading_pinned_room_id: Option<String>,
     pub active_space_id: String,
     pub active_room_id: String,
     pub active_thread_root_id: Option<String>,
@@ -157,6 +164,9 @@ impl AppState {
             account_soundboard_rooms: BTreeMap::new(),
             typing_users: BTreeMap::new(),
             room_read_states: BTreeMap::new(),
+            room_search: None,
+            room_pinned_messages: BTreeMap::new(),
+            loading_pinned_room_id: None,
             active_space_id: String::new(),
             active_room_id: String::new(),
             active_thread_root_id: None,
@@ -374,6 +384,9 @@ impl AppState {
             account_soundboard_rooms: BTreeMap::new(),
             typing_users: BTreeMap::new(),
             room_read_states: BTreeMap::new(),
+            room_search: None,
+            room_pinned_messages: BTreeMap::new(),
+            loading_pinned_room_id: None,
             active_space_id: "space-ratrix".to_owned(),
             active_room_id: "room-general".to_owned(),
             active_thread_root_id: None,
@@ -453,6 +466,10 @@ impl AppState {
 
     pub fn room_read_state_for(&self, room_id: &str) -> Option<&RoomReadState> {
         self.room_read_states.get(room_id)
+    }
+
+    pub fn room_pinned_for(&self, room_id: &str) -> Option<&RoomPinnedSnapshot> {
+        self.room_pinned_messages.get(room_id)
     }
 
     pub fn unjoined_rooms_for_space(&self, space_id: &str) -> &[SpaceChildPreview] {
@@ -789,6 +806,13 @@ impl AppState {
                 self.active_thread_root_id = None;
                 self.active_reply_to_id = None;
                 self.last_error = None;
+                if self
+                    .room_search
+                    .as_ref()
+                    .is_some_and(|s| s.room_id != room_id)
+                {
+                    self.room_search = None;
+                }
                 if self.timeline_loading_room_id.as_deref() != Some(room_id.as_str()) {
                     self.timeline_loading_room_id = None;
                 }
@@ -1231,6 +1255,17 @@ impl AppState {
                 }
                 self.typing_users.remove(&trimmed_room_id);
                 self.room_read_states.remove(&trimmed_room_id);
+                self.room_pinned_messages.remove(&trimmed_room_id);
+                if self.loading_pinned_room_id.as_deref() == Some(trimmed_room_id.as_str()) {
+                    self.loading_pinned_room_id = None;
+                }
+                if self
+                    .room_search
+                    .as_ref()
+                    .is_some_and(|s| s.room_id == trimmed_room_id)
+                {
+                    self.room_search = None;
+                }
                 if self.local_typing_room_id.as_deref() == Some(trimmed_room_id.as_str()) {
                     self.local_typing_room_id = None;
                 }
@@ -1946,6 +1981,101 @@ impl AppState {
                     },
                 )
             }
+            CoreCommand::SearchRoomMessages { room_id, query } => {
+                let trimmed_room_id = room_id.trim().to_owned();
+                let trimmed_query = query.trim().to_owned();
+                if trimmed_room_id.is_empty() || trimmed_query.is_empty() {
+                    let changed = self.room_search.take().is_some();
+                    return if changed {
+                        ReduceOutcome::changed()
+                    } else {
+                        ReduceOutcome::noop()
+                    };
+                }
+                let local_results = self
+                    .timelines
+                    .get(&trimmed_room_id)
+                    .map(|tl| {
+                        search_timeline_messages(&trimmed_room_id, &tl.items, &trimmed_query, 100)
+                    })
+                    .unwrap_or_default();
+                self.room_search = Some(RoomSearchState {
+                    room_id: trimmed_room_id.clone(),
+                    query: trimmed_query.clone(),
+                    results: local_results,
+                    is_loading: true,
+                    server_search_used: false,
+                });
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::SearchRoomMessages {
+                        room_id: trimmed_room_id,
+                        query: trimmed_query,
+                    },
+                )
+            }
+            CoreCommand::ClearRoomSearch => {
+                if self.room_search.take().is_some() {
+                    ReduceOutcome::changed()
+                } else {
+                    ReduceOutcome::noop()
+                }
+            }
+            CoreCommand::FetchPinnedMessages { room_id } => {
+                let trimmed = room_id.trim().to_owned();
+                if trimmed.is_empty() {
+                    return ReduceOutcome::noop();
+                }
+                self.loading_pinned_room_id = Some(trimmed.clone());
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::FetchPinnedMessages { room_id: trimmed },
+                )
+            }
+            CoreCommand::PinMessage { room_id, event_id } => {
+                let trimmed_room_id = room_id.trim().to_owned();
+                if trimmed_room_id.is_empty() {
+                    return self.reject_invalid_input("pin_message", "Room ID cannot be empty.");
+                }
+                let trimmed_event_id = event_id.trim().to_owned();
+                if trimmed_event_id.is_empty() || !trimmed_event_id.starts_with('$') {
+                    return self.reject_invalid_input(
+                        "pin_message",
+                        "Only delivered Matrix events (`$...`) can be pinned.",
+                    );
+                }
+                self.last_error = None;
+                self.set_pending_action_status("Pinning message...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::PinMessage {
+                        room_id: trimmed_room_id,
+                        event_id: trimmed_event_id,
+                    },
+                )
+            }
+            CoreCommand::UnpinMessage { room_id, event_id } => {
+                let trimmed_room_id = room_id.trim().to_owned();
+                if trimmed_room_id.is_empty() {
+                    return self.reject_invalid_input("unpin_message", "Room ID cannot be empty.");
+                }
+                let trimmed_event_id = event_id.trim().to_owned();
+                if trimmed_event_id.is_empty() || !trimmed_event_id.starts_with('$') {
+                    return self.reject_invalid_input(
+                        "unpin_message",
+                        "Only delivered Matrix events (`$...`) can be unpinned.",
+                    );
+                }
+                self.last_error = None;
+                self.set_pending_action_status("Unpinning message...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::UnpinMessage {
+                        room_id: trimmed_room_id,
+                        event_id: trimmed_event_id,
+                    },
+                )
+            }
             CoreCommand::FetchPublicMedia { mxc_uri } => {
                 ReduceOutcome::with_effect(false, BackendEffect::FetchPublicMedia { mxc_uri })
             }
@@ -2500,6 +2630,9 @@ impl AppState {
                 self.account_soundboard_rooms.clear();
                 self.typing_users.clear();
                 self.room_read_states.clear();
+                self.room_search = None;
+                self.room_pinned_messages.clear();
+                self.loading_pinned_room_id = None;
                 self.local_typing_room_id = None;
                 self.active_space_id.clear();
                 self.active_room_id.clear();
@@ -2588,6 +2721,9 @@ impl AppState {
                 self.loading_room_settings_id = None;
                 self.typing_users.clear();
                 self.room_read_states.clear();
+                self.room_search = None;
+                self.room_pinned_messages.clear();
+                self.loading_pinned_room_id = None;
                 self.local_typing_room_id = None;
                 self.last_error = Some(reason.clone());
                 self.recompute_e2ee_banner();
@@ -2725,6 +2861,25 @@ impl AppState {
                     .retain(|room_id, _| active_room_ids.contains(room_id.as_str()));
                 let read_states_pruned = self.room_read_states.len() != prev_read_len;
 
+                let prev_pinned_len = self.room_pinned_messages.len();
+                self.room_pinned_messages
+                    .retain(|room_id, _| active_room_ids.contains(room_id.as_str()));
+                let pinned_pruned = self.room_pinned_messages.len() != prev_pinned_len;
+                let loading_pinned_cleared = self
+                    .loading_pinned_room_id
+                    .as_deref()
+                    .is_some_and(|id| !active_room_ids.contains(id));
+                if loading_pinned_cleared {
+                    self.loading_pinned_room_id = None;
+                }
+                let search_cleared = self
+                    .room_search
+                    .as_ref()
+                    .is_some_and(|s| !active_room_ids.contains(s.room_id.as_str()));
+                if search_cleared {
+                    self.room_search = None;
+                }
+
                 if self
                     .local_typing_room_id
                     .as_deref()
@@ -2794,6 +2949,9 @@ impl AppState {
                     || loading_settings_cleared
                     || typing_pruned
                     || read_states_pruned
+                    || pinned_pruned
+                    || loading_pinned_cleared
+                    || search_cleared
                 {
                     changed = true;
                 }
@@ -3617,6 +3775,47 @@ impl AppState {
                     ReduceOutcome::noop()
                 }
             }
+            BackendEvent::RoomSearchResultsUpdated {
+                room_id,
+                query,
+                server_results,
+                server_search_used,
+            } => {
+                let Some(existing) = self.room_search.as_ref() else {
+                    return ReduceOutcome::noop();
+                };
+                if existing.room_id != room_id || existing.query != query {
+                    return ReduceOutcome::noop();
+                }
+                let local_results = self
+                    .timelines
+                    .get(&room_id)
+                    .map(|tl| search_timeline_messages(&room_id, &tl.items, &query, 100))
+                    .unwrap_or_default();
+                let merged = merge_room_search_results(local_results, server_results, 100);
+                self.room_search = Some(RoomSearchState {
+                    room_id,
+                    query,
+                    results: merged,
+                    is_loading: false,
+                    server_search_used,
+                });
+                ReduceOutcome::changed()
+            }
+            BackendEvent::RoomPinnedMessagesUpdated { room_id, snapshot } => {
+                self.room_pinned_messages.insert(room_id.clone(), snapshot);
+                if self.loading_pinned_room_id.as_deref() == Some(room_id.as_str()) {
+                    self.loading_pinned_room_id = None;
+                }
+                if matches!(
+                    self.pending_action_status.as_deref(),
+                    Some("Pinning message..." | "Unpinning message...")
+                ) {
+                    self.pending_action_status = None;
+                    self.reconcile_loading_toast();
+                }
+                ReduceOutcome::changed()
+            }
             BackendEvent::RoomImagePackUpdated {
                 room_id,
                 state_key,
@@ -3728,6 +3927,8 @@ impl AppState {
                     self.loading_members_room_id = None;
                 } else if scope == "fetch_room_settings" {
                     self.loading_room_settings_id = None;
+                } else if scope == "fetch_pinned_messages" {
+                    self.loading_pinned_room_id = None;
                 }
                 self.leaving_room_ids.clear();
                 self.pending_action_status = None;
@@ -7847,5 +8048,289 @@ mod tests {
         state.reduce_backend_event(BackendEvent::LoggedOut);
         assert!(state.room_read_states.is_empty());
         assert!(state.typing_users.is_empty());
+    }
+
+    #[test]
+    fn room_search_reducers_provide_instant_local_results_ignore_stale_and_clear() {
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            user_id: "@alice:hs".to_owned(),
+            homeserver_url: "https://hs".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: true,
+        }));
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: vec![
+                RoomItem {
+                    id: "!r1:hs".to_owned(),
+                    space_id: String::new(),
+                    name: "r1".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: false,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+                RoomItem {
+                    id: "!r2:hs".to_owned(),
+                    space_id: String::new(),
+                    name: "r2".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: false,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+            ],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        state.reduce_command(CoreCommand::SelectRoom("!r1:hs".to_owned()));
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!r1:hs".to_owned(),
+            items: vec![TimelineEventItem {
+                event_id: "$local1".to_owned(),
+                room_id: "!r1:hs".to_owned(),
+                sender: "@bob:hs".to_owned(),
+                sender_display_name: Some("Bob".to_owned()),
+                timestamp_ms: 200,
+                formatted_time: "00:00:00".to_owned(),
+                payload: TimelinePayload::Text {
+                    body: "hello search world".to_owned(),
+                    inline_emotes: BTreeMap::new(),
+                },
+                in_reply_to: None,
+                thread_root_id: None,
+                thread_summary: None,
+                reactions: Vec::new(),
+                is_encrypted: false,
+                delivery: DeliveryState::Sent,
+                is_edited: false,
+                latest_edit_ts_ms: None,
+            }],
+            prepend_history: false,
+            has_more_back: None,
+        });
+
+        let search_out = state.reduce_command(CoreCommand::SearchRoomMessages {
+            room_id: "!r1:hs".to_owned(),
+            query: "  search  ".to_owned(),
+        });
+        assert!(search_out.state_changed);
+        assert_eq!(
+            search_out.effects,
+            vec![BackendEffect::SearchRoomMessages {
+                room_id: "!r1:hs".to_owned(),
+                query: "search".to_owned(),
+            }]
+        );
+        let search_state = state.room_search.as_ref().expect("room_search");
+        assert!(search_state.is_loading);
+        assert_eq!(search_state.results.len(), 1);
+        assert_eq!(search_state.results[0].event_id, "$local1");
+
+        // Stale response for different query/room is ignored.
+        let stale_out = state.reduce_backend_event(BackendEvent::RoomSearchResultsUpdated {
+            room_id: "!r1:hs".to_owned(),
+            query: "other".to_owned(),
+            server_results: vec![],
+            server_search_used: true,
+        });
+        assert!(!stale_out.state_changed);
+        assert!(
+            state
+                .room_search
+                .as_ref()
+                .expect("still loading")
+                .is_loading
+        );
+
+        // Matching server response merges and clears is_loading.
+        let merge_out = state.reduce_backend_event(BackendEvent::RoomSearchResultsUpdated {
+            room_id: "!r1:hs".to_owned(),
+            query: "search".to_owned(),
+            server_results: vec![crate::domain::RoomSearchResult {
+                room_id: "!r1:hs".to_owned(),
+                event_id: "$srv1".to_owned(),
+                sender_id: "@carol:hs".to_owned(),
+                sender_display_name: "Carol".to_owned(),
+                body: "older search hit".to_owned(),
+                timestamp_ms: 100,
+                source: crate::domain::RoomSearchSource::Server,
+            }],
+            server_search_used: true,
+        });
+        assert!(merge_out.state_changed);
+        let merged = state.room_search.as_ref().expect("merged");
+        assert!(!merged.is_loading);
+        assert!(merged.server_search_used);
+        assert_eq!(merged.results.len(), 2);
+        assert_eq!(merged.results[0].event_id, "$local1");
+        assert_eq!(merged.results[1].event_id, "$srv1");
+
+        // ClearRoomSearch clears room_search.
+        assert!(
+            state
+                .reduce_command(CoreCommand::ClearRoomSearch)
+                .state_changed
+        );
+        assert!(state.room_search.is_none());
+
+        // Switching away from searched room clears room_search.
+        state.reduce_command(CoreCommand::SearchRoomMessages {
+            room_id: "!r1:hs".to_owned(),
+            query: "search".to_owned(),
+        });
+        assert!(state.room_search.is_some());
+        state.reduce_command(CoreCommand::SelectRoom("!r2:hs".to_owned()));
+        assert!(state.room_search.is_none());
+    }
+
+    #[test]
+    fn pinned_messages_reducers_validate_cache_prune_and_reset() {
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            user_id: "@alice:hs".to_owned(),
+            homeserver_url: "https://hs".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: true,
+        }));
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: vec![
+                RoomItem {
+                    id: "!r1:hs".to_owned(),
+                    space_id: String::new(),
+                    name: "r1".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: false,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+                RoomItem {
+                    id: "!r2:hs".to_owned(),
+                    space_id: String::new(),
+                    name: "r2".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: false,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+            ],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+
+        let fetch_out = state.reduce_command(CoreCommand::FetchPinnedMessages {
+            room_id: "!r1:hs".to_owned(),
+        });
+        assert_eq!(
+            fetch_out.effects,
+            vec![BackendEffect::FetchPinnedMessages {
+                room_id: "!r1:hs".to_owned(),
+            }]
+        );
+        assert_eq!(state.loading_pinned_room_id.as_deref(), Some("!r1:hs"));
+
+        // Rejects non-`$` event IDs.
+        let bad_pin = state.reduce_command(CoreCommand::PinMessage {
+            room_id: "!r1:hs".to_owned(),
+            event_id: "txn-123".to_owned(),
+        });
+        assert!(bad_pin.effects.is_empty());
+        assert!(state.last_error.is_some());
+
+        let bad_unpin = state.reduce_command(CoreCommand::UnpinMessage {
+            room_id: "!r1:hs".to_owned(),
+            event_id: "".to_owned(),
+        });
+        assert!(bad_unpin.effects.is_empty());
+        assert!(state.last_error.is_some());
+
+        // Valid PinMessage emits effect.
+        let pin_out = state.reduce_command(CoreCommand::PinMessage {
+            room_id: "!r1:hs".to_owned(),
+            event_id: "$e1".to_owned(),
+        });
+        assert_eq!(
+            pin_out.effects,
+            vec![BackendEffect::PinMessage {
+                room_id: "!r1:hs".to_owned(),
+                event_id: "$e1".to_owned(),
+            }]
+        );
+        assert_eq!(
+            state.pending_action_status.as_deref(),
+            Some("Pinning message...")
+        );
+
+        // RoomPinnedMessagesUpdated caches snapshot and clears loading/pending status.
+        state.reduce_backend_event(BackendEvent::RoomPinnedMessagesUpdated {
+            room_id: "!r1:hs".to_owned(),
+            snapshot: crate::domain::RoomPinnedSnapshot {
+                pinned_event_ids: vec!["$e1".to_owned()],
+                items: vec![crate::domain::PinnedMessageItem {
+                    event_id: "$e1".to_owned(),
+                    sender_id: "@bob:hs".to_owned(),
+                    sender_display_name: "Bob".to_owned(),
+                    body: "Pinned".to_owned(),
+                    timestamp_ms: 100,
+                    is_loaded: true,
+                }],
+                can_pin: true,
+            },
+        });
+        assert!(state.loading_pinned_room_id.is_none());
+        assert!(state.pending_action_status.is_none());
+        assert!(state
+            .room_pinned_for("!r1:hs")
+            .expect("pinned")
+            .is_pinned("$e1"));
+
+        // Cache second room, then prune via LeaveRoom and TopologyUpdated.
+        state.reduce_backend_event(BackendEvent::RoomPinnedMessagesUpdated {
+            room_id: "!r2:hs".to_owned(),
+            snapshot: crate::domain::RoomPinnedSnapshot::default(),
+        });
+        state.reduce_command(CoreCommand::LeaveRoom {
+            room_id: "!r1:hs".to_owned(),
+        });
+        assert!(state.room_pinned_for("!r1:hs").is_none());
+        assert!(state.room_pinned_for("!r2:hs").is_some());
+
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: Vec::new(),
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        assert!(state.room_pinned_messages.is_empty());
+
+        // Reset on LoggedOut.
+        state.reduce_backend_event(BackendEvent::RoomPinnedMessagesUpdated {
+            room_id: "!r2:hs".to_owned(),
+            snapshot: crate::domain::RoomPinnedSnapshot::default(),
+        });
+        state.reduce_backend_event(BackendEvent::LoggedOut);
+        assert!(state.room_pinned_messages.is_empty());
+        assert!(state.loading_pinned_room_id.is_none());
     }
 }

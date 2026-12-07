@@ -43,6 +43,7 @@ use matrix_sdk::{
                     v3::{CreationContent, Request as CreateRoomApiRequest, RoomPreset},
                     RoomPowerLevelsContentOverride,
                 },
+                search::search_events::v3 as search_events_v3,
                 session::get_login_types::v3::LoginType,
                 space::get_hierarchy::v1 as space_hierarchy_v1,
                 sync::sync_events::v5 as sliding_sync_v5,
@@ -66,9 +67,10 @@ use matrix_sdk::{
                 member::MembershipState,
                 message::{
                     AddMentions, MessageFormat, MessageType, OriginalSyncRoomMessageEvent,
-                    Relation, ReplyWithinThread, RoomMessageEventContent,
+                    Relation, ReplyWithinThread, RoomMessageEvent, RoomMessageEventContent,
                     RoomMessageEventContentWithoutRelation, SyncRoomMessageEvent,
                 },
+                pinned_events::{OriginalSyncRoomPinnedEventsEvent, RoomPinnedEventsEventContent},
                 power_levels::UserPowerLevel,
                 redaction::{OriginalSyncRoomRedactionEvent, SyncRoomRedactionEvent},
                 ImageInfo, MediaSource,
@@ -78,9 +80,10 @@ use matrix_sdk::{
                 OriginalSyncStickerEvent, StickerEventContent, StickerMediaSource, SyncStickerEvent,
             },
             typing::TypingEventContent,
-            AnyGlobalAccountDataEvent, AnyInitialStateEvent, AnySyncMessageLikeEvent,
-            AnySyncStateEvent, AnySyncTimelineEvent, GlobalAccountDataEventType, InitialStateEvent,
-            Mentions, StateEventType, SyncEphemeralRoomEvent,
+            AnyGlobalAccountDataEvent, AnyInitialStateEvent, AnyMessageLikeEvent,
+            AnySyncMessageLikeEvent, AnySyncStateEvent, AnySyncTimelineEvent, AnyTimelineEvent,
+            GlobalAccountDataEventType, InitialStateEvent, Mentions, StateEventType,
+            SyncEphemeralRoomEvent,
         },
         room::RoomType,
         serde::Raw,
@@ -112,13 +115,14 @@ use crate::{
     },
     cache::MAX_PUBLIC_SINGLE_ASSET_BYTES,
     domain::{
-        classify_member_role, compute_room_settings_permissions, extract_mentioned_user_ids,
-        format_display_label, normalize_user_search_query, parse_matrix_join_target,
-        sort_room_members, validate_matrix_user_id, validate_room_alias, validate_room_id,
-        validate_space_avatar_bytes, validate_space_invite_list, AttachmentMeta, DeliveryState,
-        DmPeerStatus, HomeserverAuthDiscovery, PendingInvite, RecoveryState, ReplyPreview,
-        RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind, RoomMemberItem,
-        RoomMemberMembership, RoomMembersSnapshot, RoomSettingsSnapshot, SasEmoji, SecretString,
+        can_user_pin_events, classify_member_role, compute_room_settings_permissions,
+        extract_mentioned_user_ids, format_display_label, normalize_user_search_query,
+        parse_matrix_join_target, sort_room_members, validate_matrix_user_id, validate_room_alias,
+        validate_room_id, validate_space_avatar_bytes, validate_space_invite_list, AttachmentMeta,
+        DeliveryState, DmPeerStatus, HomeserverAuthDiscovery, PendingInvite, PinnedMessageItem,
+        RecoveryState, ReplyPreview, RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind,
+        RoomMemberItem, RoomMemberMembership, RoomMembersSnapshot, RoomPinnedSnapshot,
+        RoomSearchResult, RoomSearchSource, RoomSettingsSnapshot, SasEmoji, SecretString,
         SessionMeta, SpaceChildPreview, SpaceItem, StickerMeta, SyncLifecycle, TimelineEventItem,
         TimelinePayload, TypingUser, UserSearchResult, VerificationSession, VerificationStage,
         DEFAULT_USER_SEARCH_LIMIT, MAX_SPACE_AVATAR_BYTES, MAX_USER_SEARCH_LIMIT,
@@ -3657,6 +3661,265 @@ impl MatrixBackend for MatrixSdkBackend {
         })
         .await
     }
+
+    async fn search_room_messages(
+        &self,
+        room_id: &str,
+        query: &str,
+    ) -> Result<(Vec<RoomSearchResult>, bool), BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        let query_owned = query.trim().to_owned();
+        if room_id_owned.is_empty() || query_owned.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+
+        self.with_client(|client, maps, _evt_tx, _hs| async move {
+            let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+
+            if matches!(room.encryption_state(), EncryptionState::Encrypted) {
+                return Ok((Vec::new(), false));
+            }
+
+            let mut filter = matrix_sdk::ruma::api::client::filter::RoomEventFilter::default();
+            filter.rooms = Some(vec![parsed_room]);
+            filter.limit = UInt::new(50);
+            let mut room_events = search_events_v3::Criteria::new(query_owned.clone());
+            room_events.filter = filter;
+            room_events.order_by = Some(search_events_v3::OrderBy::Recent);
+            let mut criteria = search_events_v3::Categories::new();
+            criteria.room_events = Some(room_events);
+            let request = search_events_v3::Request::new(criteria);
+
+            let response = match client.send(request).await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    tracing::debug!(
+                        room_id = %room_id_owned,
+                        query = %query_owned,
+                        %err,
+                        "Homeserver room search failed; keeping local timeline results"
+                    );
+                    return Ok((Vec::new(), false));
+                }
+            };
+
+            let room_events_res = response.search_categories.room_events;
+
+            let mut display_cache: HashMap<OwnedUserId, Option<String>> = HashMap::new();
+            let mut results = Vec::new();
+            for hit in room_events_res.results.into_iter().take(50) {
+                let Some(raw_ev) = hit.result else {
+                    continue;
+                };
+                let Ok(AnyTimelineEvent::MessageLike(AnyMessageLikeEvent::RoomMessage(
+                    RoomMessageEvent::Original(ev),
+                ))) = raw_ev.deserialize()
+                else {
+                    continue;
+                };
+                let Some(body) = extract_searchable_message_body(&ev.content.msgtype) else {
+                    continue;
+                };
+                let resolved_name = resolve_member_display_name_cached(
+                    Some(&room),
+                    &ev.sender,
+                    &mut display_cache,
+                    &maps,
+                )
+                .await;
+                let sender_display_name =
+                    format_display_label(resolved_name.as_deref(), ev.sender.as_str());
+                results.push(RoomSearchResult {
+                    room_id: room_id_owned.clone(),
+                    event_id: ev.event_id.to_string(),
+                    sender_id: ev.sender.to_string(),
+                    sender_display_name,
+                    body,
+                    timestamp_ms: i64::try_from(u64::from(ev.origin_server_ts.0))
+                        .unwrap_or(i64::MAX),
+                    source: RoomSearchSource::Server,
+                });
+            }
+
+            Ok((results, true))
+        })
+        .await
+    }
+
+    async fn fetch_pinned_messages(
+        &self,
+        room_id: &str,
+    ) -> Result<RoomPinnedSnapshot, BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        if room_id_owned.is_empty() {
+            return Err(BackendError::InvalidInput(
+                "room_id cannot be empty".to_owned(),
+            ));
+        }
+
+        self.with_client(|client, maps, _evt_tx, _hs| async move {
+            let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+
+            fetch_pinned_snapshot_for_room(&client, &room, &maps).await
+        })
+        .await
+    }
+
+    async fn pin_message(&self, room_id: &str, event_id: &str) -> Result<(), BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        let event_id_owned = event_id.trim().to_owned();
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let parsed_event = EventId::parse(&event_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid event_id `{event_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+
+            room.pin_event(&parsed_event)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn unpin_message(&self, room_id: &str, event_id: &str) -> Result<(), BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        let event_id_owned = event_id.trim().to_owned();
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let parsed_event = EventId::parse(&event_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid event_id `{event_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+
+            room.unpin_event(&parsed_event)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+fn extract_searchable_message_body(msgtype: &MessageType) -> Option<String> {
+    match msgtype {
+        MessageType::Text(t) => Some(t.body.clone()),
+        MessageType::Notice(n) => Some(n.body.clone()),
+        MessageType::Emote(e) => Some(format!("* {}", e.body)),
+        MessageType::File(f) => Some(f.filename().to_owned()),
+        MessageType::Image(i) => Some(i.filename().to_owned()),
+        MessageType::Video(v) => Some(v.filename().to_owned()),
+        MessageType::Audio(a) => Some(a.filename().to_owned()),
+        _ => None,
+    }
+}
+
+async fn fetch_pinned_snapshot_for_room(
+    client: &Client,
+    room: &Room,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+) -> Result<RoomPinnedSnapshot, BackendError> {
+    let mut raw_ids = room.pinned_event_ids().unwrap_or_default();
+    if raw_ids.is_empty() {
+        if let Ok(Some(state_ev)) = room
+            .get_state_event_static::<RoomPinnedEventsEventContent>()
+            .await
+        {
+            if let Ok(SyncOrStrippedState::Sync(sync_ev)) = state_ev.deserialize() {
+                if let Some(orig) = sync_ev.as_original() {
+                    raw_ids = orig.content.pinned.clone();
+                }
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut pinned_event_ids = Vec::new();
+    let mut ordered_eids = Vec::new();
+    for eid in raw_ids {
+        let s = eid.to_string();
+        if seen.insert(s.clone()) {
+            pinned_event_ids.push(s);
+            ordered_eids.push(eid);
+            if ordered_eids.len() >= 50 {
+                break;
+            }
+        }
+    }
+
+    let power_levels = room.power_levels_or_default().await;
+    let local_power_level = client
+        .user_id()
+        .map(|uid| user_power_level_to_i64(power_levels.for_user(uid)))
+        .unwrap_or_else(|| i64::from(power_levels.users_default));
+    let pinned_events_level = i64::from(power_levels.for_state(StateEventType::RoomPinnedEvents));
+    let can_pin = can_user_pin_events(local_power_level, pinned_events_level);
+
+    let mut display_cache: HashMap<OwnedUserId, Option<String>> = HashMap::new();
+    let mut items = Vec::with_capacity(ordered_eids.len());
+    for eid in ordered_eids {
+        let eid_str = eid.to_string();
+        let mut resolved = None;
+        if let Ok(tl_ev) = room.event(&eid, None).await {
+            if let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+                SyncRoomMessageEvent::Original(ev),
+            ))) = tl_ev.raw().deserialize()
+            {
+                let body = extract_searchable_message_body(&ev.content.msgtype)
+                    .unwrap_or_else(|| "[message]".to_owned());
+                let dn = resolve_member_display_name_cached(
+                    Some(room),
+                    &ev.sender,
+                    &mut display_cache,
+                    maps,
+                )
+                .await;
+                let sender_display_name = format_display_label(dn.as_deref(), ev.sender.as_str());
+                resolved = Some(PinnedMessageItem {
+                    event_id: eid_str.clone(),
+                    sender_id: ev.sender.to_string(),
+                    sender_display_name,
+                    body,
+                    timestamp_ms: i64::try_from(u64::from(ev.origin_server_ts.0))
+                        .unwrap_or(i64::MAX),
+                    is_loaded: true,
+                });
+            }
+        }
+        items.push(resolved.unwrap_or(PinnedMessageItem {
+            event_id: eid_str,
+            sender_id: String::new(),
+            sender_display_name: "Unknown".to_owned(),
+            body: "[Unable to load pinned message]".to_owned(),
+            timestamp_ms: 0,
+            is_loaded: false,
+        }));
+    }
+
+    Ok(RoomPinnedSnapshot {
+        pinned_event_ids,
+        items,
+        can_pin,
+    })
 }
 
 fn clean_session_store_files(store_dir: &Path) {
@@ -4121,6 +4384,33 @@ fn register_client_handlers(
                             })
                             .await;
                     }
+                }
+            },
+        );
+    }
+
+    // 10. Live pinned-events state updates (`m.room.pinned_events`)
+    {
+        let maps = Arc::clone(maps);
+        let evt_tx = evt_tx.clone();
+        client.add_event_handler(
+            move |_ev: OriginalSyncRoomPinnedEventsEvent, room: Room, client: Client| {
+                let maps = Arc::clone(&maps);
+                let evt_tx = evt_tx.clone();
+                async move {
+                    tokio::spawn(async move {
+                        let room_id = room.room_id().to_string();
+                        if let Ok(snapshot) =
+                            fetch_pinned_snapshot_for_room(&client, &room, &maps).await
+                        {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::RoomPinnedMessagesUpdated {
+                                    room_id,
+                                    snapshot,
+                                })
+                                .await;
+                        }
+                    });
                 }
             },
         );
@@ -4616,6 +4906,7 @@ async fn build_native_sliding_sync(
         .timeline_limit(30)
         .required_state(vec![
             (StateEventType::RoomEncryption, String::new()),
+            (StateEventType::RoomPinnedEvents, String::new()),
             (StateEventType::SpaceChild, "*".to_owned()),
             (StateEventType::RoomCreate, String::new()),
             (StateEventType::RoomName, String::new()),

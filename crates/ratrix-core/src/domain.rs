@@ -1420,6 +1420,161 @@ pub fn message_mentions_user(body: &str, user_id: &str, display_name: Option<&st
     false
 }
 
+/// Origin of an in-room message search hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoomSearchSource {
+    Local,
+    Server,
+}
+
+/// Normalized in-room search match ready for jump-to-event navigation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomSearchResult {
+    pub room_id: String,
+    pub event_id: String,
+    pub sender_id: String,
+    pub sender_display_name: String,
+    pub body: String,
+    pub timestamp_ms: i64,
+    pub source: RoomSearchSource,
+}
+
+/// Active in-room message search state for the current room.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RoomSearchState {
+    pub room_id: String,
+    pub query: String,
+    pub results: Vec<RoomSearchResult>,
+    pub is_loading: bool,
+    pub server_search_used: bool,
+}
+
+/// Resolved (or placeholder) pinned message entry from `m.room.pinned_events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedMessageItem {
+    pub event_id: String,
+    pub sender_id: String,
+    pub sender_display_name: String,
+    pub body: String,
+    pub timestamp_ms: i64,
+    pub is_loaded: bool,
+}
+
+/// Cached per-room pinned messages state and pin/unpin permission flag.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RoomPinnedSnapshot {
+    pub pinned_event_ids: Vec<String>,
+    pub items: Vec<PinnedMessageItem>,
+    pub can_pin: bool,
+}
+
+impl RoomPinnedSnapshot {
+    /// Returns `true` if `event_id` is currently pinned in this room.
+    pub fn is_pinned(&self, event_id: &str) -> bool {
+        self.pinned_event_ids.iter().any(|id| id == event_id)
+    }
+}
+
+/// Returns `true` if a user with `local_power_level` meets or exceeds `pinned_events_level`.
+pub fn can_user_pin_events(local_power_level: i64, pinned_events_level: i64) -> bool {
+    local_power_level >= pinned_events_level
+}
+
+/// Searches already-loaded timeline messages in `room_id` for all whitespace-separated
+/// case-insensitive tokens in `query`, ordered newest-first and capped at `limit`.
+pub fn search_timeline_messages(
+    room_id: &str,
+    messages: &[TimelineEventItem],
+    query: &str,
+    limit: usize,
+) -> Vec<RoomSearchResult> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matches = Vec::new();
+    for msg in messages {
+        if msg.event_id.trim().is_empty() || !matches!(msg.delivery, DeliveryState::Sent) {
+            continue;
+        }
+        let body = match &msg.payload {
+            TimelinePayload::Text { body, .. } => body.as_str(),
+            TimelinePayload::Sticker(meta) => meta.body.as_str(),
+            TimelinePayload::Attachment(meta) => meta.filename.as_str(),
+            TimelinePayload::UnableToDecrypt { .. } | TimelinePayload::Redacted => continue,
+        };
+
+        let sender_display_name = msg.display_sender();
+        let body_lower = body.to_lowercase();
+        let sender_display_lower = sender_display_name.to_lowercase();
+        let sender_id_lower = msg.sender.to_lowercase();
+
+        let all_match = tokens.iter().all(|tok| {
+            body_lower.contains(tok)
+                || sender_display_lower.contains(tok)
+                || sender_id_lower.contains(tok)
+        });
+        if !all_match {
+            continue;
+        }
+
+        matches.push(RoomSearchResult {
+            room_id: room_id.to_owned(),
+            event_id: msg.event_id.clone(),
+            sender_id: msg.sender.clone(),
+            sender_display_name,
+            body: body.to_owned(),
+            timestamp_ms: i64::try_from(msg.timestamp_ms).unwrap_or(i64::MAX),
+            source: RoomSearchSource::Local,
+        });
+    }
+
+    matches.sort_by(|a, b| {
+        b.timestamp_ms
+            .cmp(&a.timestamp_ms)
+            .then_with(|| a.event_id.cmp(&b.event_id))
+    });
+    matches.truncate(limit);
+    matches
+}
+
+/// Merges local and server room search results, deduplicating by `event_id`
+/// (preferring `RoomSearchSource::Local`), ordered newest-first and capped at `limit`.
+pub fn merge_room_search_results(
+    local: Vec<RoomSearchResult>,
+    server: Vec<RoomSearchResult>,
+    limit: usize,
+) -> Vec<RoomSearchResult> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut by_id: BTreeMap<String, RoomSearchResult> = BTreeMap::new();
+    for item in local {
+        by_id.entry(item.event_id.clone()).or_insert(item);
+    }
+    for item in server {
+        match by_id.get(&item.event_id) {
+            Some(existing) if existing.source == RoomSearchSource::Local => {}
+            _ => {
+                by_id.entry(item.event_id.clone()).or_insert(item);
+            }
+        }
+    }
+
+    let mut merged: Vec<RoomSearchResult> = by_id.into_values().collect();
+    merged.sort_by(|a, b| {
+        b.timestamp_ms
+            .cmp(&a.timestamp_ms)
+            .then_with(|| a.event_id.cmp(&b.event_id))
+    });
+    merged.truncate(limit);
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2137,5 +2292,176 @@ mod tests {
             "@alice:matrix.org",
             Some("")
         ));
+    }
+
+    fn make_timeline_item(
+        event_id: &str,
+        sender: &str,
+        sender_display_name: Option<&str>,
+        timestamp_ms: u64,
+        payload: TimelinePayload,
+        delivery: DeliveryState,
+    ) -> TimelineEventItem {
+        TimelineEventItem {
+            event_id: event_id.to_owned(),
+            room_id: "!r:hs".to_owned(),
+            sender: sender.to_owned(),
+            sender_display_name: sender_display_name.map(str::to_owned),
+            timestamp_ms,
+            formatted_time: "12:00:00".to_owned(),
+            payload,
+            in_reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: Vec::new(),
+            is_encrypted: false,
+            delivery,
+            is_edited: false,
+            latest_edit_ts_ms: None,
+        }
+    }
+
+    #[test]
+    fn search_timeline_messages_filters_orders_and_caps_matches() {
+        let messages = vec![
+            make_timeline_item(
+                "$e1",
+                "@alice:hs",
+                Some("Alice Smith"),
+                100,
+                TimelinePayload::Text {
+                    body: "Deploying Rust service today".to_owned(),
+                    inline_emotes: BTreeMap::new(),
+                },
+                DeliveryState::Sent,
+            ),
+            make_timeline_item(
+                "$e2",
+                "@bob:hs",
+                Some("Bob"),
+                200,
+                TimelinePayload::Text {
+                    body: "Rust service deployed".to_owned(),
+                    inline_emotes: BTreeMap::new(),
+                },
+                DeliveryState::Sent,
+            ),
+            make_timeline_item(
+                "$e3",
+                "@alice:hs",
+                Some("Alice Smith"),
+                300,
+                TimelinePayload::Redacted,
+                DeliveryState::Sent,
+            ),
+            make_timeline_item(
+                "txn-1",
+                "@alice:hs",
+                Some("Alice Smith"),
+                400,
+                TimelinePayload::Text {
+                    body: "Rust optimistic unsent".to_owned(),
+                    inline_emotes: BTreeMap::new(),
+                },
+                DeliveryState::Sending {
+                    client_txn_id: "txn-1".to_owned(),
+                },
+            ),
+            make_timeline_item(
+                "",
+                "@alice:hs",
+                Some("Alice Smith"),
+                500,
+                TimelinePayload::Text {
+                    body: "Rust empty id".to_owned(),
+                    inline_emotes: BTreeMap::new(),
+                },
+                DeliveryState::Sent,
+            ),
+        ];
+
+        assert!(search_timeline_messages("!r:hs", &messages, "   ", 10).is_empty());
+
+        let hits = search_timeline_messages("!r:hs", &messages, "  RUST  service ", 10);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].event_id, "$e2");
+        assert_eq!(hits[0].source, RoomSearchSource::Local);
+        assert_eq!(hits[1].event_id, "$e1");
+
+        // Multi-token across sender display name + body
+        let sender_hits = search_timeline_messages("!r:hs", &messages, "alice deploying", 10);
+        assert_eq!(sender_hits.len(), 1);
+        assert_eq!(sender_hits[0].event_id, "$e1");
+        assert_eq!(sender_hits[0].sender_display_name, "Alice Smith");
+
+        // Limit respected
+        let capped = search_timeline_messages("!r:hs", &messages, "rust", 1);
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].event_id, "$e2");
+    }
+
+    #[test]
+    fn merge_room_search_results_deduplicates_preferring_local_and_sorts() {
+        let local = vec![RoomSearchResult {
+            room_id: "!r:hs".to_owned(),
+            event_id: "$e2".to_owned(),
+            sender_id: "@bob:hs".to_owned(),
+            sender_display_name: "Bob".to_owned(),
+            body: "local copy".to_owned(),
+            timestamp_ms: 200,
+            source: RoomSearchSource::Local,
+        }];
+        let server = vec![
+            RoomSearchResult {
+                room_id: "!r:hs".to_owned(),
+                event_id: "$e2".to_owned(),
+                sender_id: "@bob:hs".to_owned(),
+                sender_display_name: "Bob".to_owned(),
+                body: "server copy".to_owned(),
+                timestamp_ms: 200,
+                source: RoomSearchSource::Server,
+            },
+            RoomSearchResult {
+                room_id: "!r:hs".to_owned(),
+                event_id: "$e3".to_owned(),
+                sender_id: "@carol:hs".to_owned(),
+                sender_display_name: "Carol".to_owned(),
+                body: "older or newer server".to_owned(),
+                timestamp_ms: 300,
+                source: RoomSearchSource::Server,
+            },
+            RoomSearchResult {
+                room_id: "!r:hs".to_owned(),
+                event_id: "$e1".to_owned(),
+                sender_id: "@alice:hs".to_owned(),
+                sender_display_name: "Alice".to_owned(),
+                body: "oldest server".to_owned(),
+                timestamp_ms: 100,
+                source: RoomSearchSource::Server,
+            },
+        ];
+
+        let merged = merge_room_search_results(local, server, 2);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].event_id, "$e3");
+        assert_eq!(merged[0].source, RoomSearchSource::Server);
+        assert_eq!(merged[1].event_id, "$e2");
+        assert_eq!(merged[1].source, RoomSearchSource::Local);
+        assert_eq!(merged[1].body, "local copy");
+    }
+
+    #[test]
+    fn pin_helpers_check_power_level_and_membership() {
+        assert!(!can_user_pin_events(0, 50));
+        assert!(can_user_pin_events(50, 50));
+        assert!(can_user_pin_events(100, 50));
+
+        let snap = RoomPinnedSnapshot {
+            pinned_event_ids: vec!["$e1".to_owned(), "$e2".to_owned()],
+            items: Vec::new(),
+            can_pin: true,
+        };
+        assert!(snap.is_pinned("$e1"));
+        assert!(!snap.is_pinned("$e999"));
     }
 }

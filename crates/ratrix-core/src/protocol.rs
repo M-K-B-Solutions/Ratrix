@@ -14,8 +14,9 @@ use crate::{
     domain::{
         DmPeerStatus, HomeserverAuthDiscovery, LayoutMode, PendingInvite, RecoveryState,
         RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot,
-        RoomSettingsSnapshot, SecretString, SessionMeta, SpaceChildPreview, SpaceItem,
-        SyncLifecycle, TimelineEventItem, TypingUser, UserSearchResult, VerificationSession,
+        RoomPinnedSnapshot, RoomSearchResult, RoomSettingsSnapshot, SecretString, SessionMeta,
+        SpaceChildPreview, SpaceItem, SyncLifecycle, TimelineEventItem, TypingUser,
+        UserSearchResult, VerificationSession,
     },
     image_pack::{ImagePack, ImagePackUsage},
     soundboard_pack::SoundboardPack,
@@ -226,6 +227,22 @@ pub enum CoreCommand {
     MarkRoomAsRead {
         room_id: String,
         event_id: Option<String>,
+    },
+    SearchRoomMessages {
+        room_id: String,
+        query: String,
+    },
+    ClearRoomSearch,
+    FetchPinnedMessages {
+        room_id: String,
+    },
+    PinMessage {
+        room_id: String,
+        event_id: String,
+    },
+    UnpinMessage {
+        room_id: String,
+        event_id: String,
     },
 
     // --- MSC2545 Custom Emojis, Stickers & Public Media Cache ---
@@ -494,6 +511,16 @@ pub enum BackendEvent {
         last_read_event_id: Option<String>,
         receipts_by_event: Option<BTreeMap<String, Vec<TypingUser>>>,
     },
+    RoomSearchResultsUpdated {
+        room_id: String,
+        query: String,
+        server_results: Vec<RoomSearchResult>,
+        server_search_used: bool,
+    },
+    RoomPinnedMessagesUpdated {
+        room_id: String,
+        snapshot: RoomPinnedSnapshot,
+    },
     Error {
         scope: String,
         message: String,
@@ -718,6 +745,21 @@ pub enum BackendEffect {
     MarkRoomAsRead {
         room_id: String,
         event_id: Option<String>,
+    },
+    SearchRoomMessages {
+        room_id: String,
+        query: String,
+    },
+    FetchPinnedMessages {
+        room_id: String,
+    },
+    PinMessage {
+        room_id: String,
+        event_id: String,
+    },
+    UnpinMessage {
+        room_id: String,
+        event_id: String,
     },
     RecoverEncryption {
         recovery_key: SecretString,

@@ -94,6 +94,10 @@ use crate::{
         members_panel::{
             render_member_action_popover, MemberActionPopoverState, ModerationActionKind,
         },
+        search_and_pins::{
+            find_timeline_event_index, render_pinned_messages_popover, PinnedPopoverState,
+            JUMP_HIGHLIGHT_DURATION,
+        },
         soundboard_panel::{
             sanitize_stem_to_shortcode, ActivePadFlash, SoundboardPanelState, StagedSoundboardAudio,
         },
@@ -103,7 +107,13 @@ use crate::{
 
 actions!(
     ratrix_shell,
-    [OpenSettings, CloseModal, ToggleQuickJump, QuitApp]
+    [
+        OpenSettings,
+        CloseModal,
+        ToggleQuickJump,
+        ToggleRoomSearch,
+        QuitApp
+    ]
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,10 +370,11 @@ pub struct VoiceDetailsPopoverState {
     pub anchor_pos: (f32, f32),
 }
 
-/// Pure state transition when toggling the Members panel against an optional open Thread root.
-/// Returns the `CoreCommand`s to dispatch (`SelectThread(None)` and/or `FetchRoomMembers`).
+/// Pure state transition when toggling the Members panel against an optional open Thread root
+/// and Search drawer. Returns the `CoreCommand`s to dispatch (`SelectThread(None)` and/or `FetchRoomMembers`).
 pub fn transition_toggle_members_panel(
     members_panel_open: &mut bool,
+    search_panel_open: &mut bool,
     members_invite_open: &mut bool,
     members_invite_error: &mut Option<String>,
     member_action_popover: &mut Option<MemberActionPopoverState>,
@@ -381,6 +392,7 @@ pub fn transition_toggle_members_panel(
         return Vec::new();
     }
     *members_panel_open = true;
+    *search_panel_open = false;
     let mut cmds = Vec::new();
     if active_thread_root_id.is_some() {
         cmds.push(CoreCommand::SelectThread(None));
@@ -391,17 +403,78 @@ pub fn transition_toggle_members_panel(
     cmds
 }
 
-/// Pure state transition when opening a Thread: closes the Members panel and any transient overlays.
+/// Pure state transition when toggling the In-Room Search drawer against Members and Thread.
+pub fn transition_toggle_search_panel(
+    search_panel_open: &mut bool,
+    members_panel_open: &mut bool,
+    members_invite_open: &mut bool,
+    members_invite_error: &mut Option<String>,
+    member_action_popover: &mut Option<MemberActionPopoverState>,
+    active_room_id: &str,
+    active_thread_root_id: Option<&str>,
+) -> Vec<CoreCommand> {
+    if active_room_id.trim().is_empty() {
+        return Vec::new();
+    }
+    if *search_panel_open {
+        *search_panel_open = false;
+        return Vec::new();
+    }
+    *search_panel_open = true;
+    *members_panel_open = false;
+    *members_invite_open = false;
+    *members_invite_error = None;
+    *member_action_popover = None;
+    if active_thread_root_id.is_some() {
+        vec![CoreCommand::SelectThread(None)]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Pure state transition when opening a Thread: closes the Members panel, Search drawer, and transient overlays.
 pub fn transition_open_thread_closes_members(
     members_panel_open: &mut bool,
+    search_panel_open: &mut bool,
     members_invite_open: &mut bool,
     members_invite_error: &mut Option<String>,
     member_action_popover: &mut Option<MemberActionPopoverState>,
 ) {
     *members_panel_open = false;
+    *search_panel_open = false;
     *members_invite_open = false;
     *members_invite_error = None;
     *member_action_popover = None;
+}
+
+/// Returns `true` when the timed jump-to-event highlight generation still matches.
+#[inline]
+pub const fn should_clear_highlight_for_generation(
+    current_generation: u64,
+    scheduled_generation: u64,
+) -> bool {
+    current_generation == scheduled_generation
+}
+
+/// Returns `Some(room_id)` when switching to a joined room should lazily fetch pinned messages.
+pub fn should_lazy_fetch_pinned_on_room_switch(
+    state: &AppState,
+    room_changed: bool,
+) -> Option<String> {
+    if !room_changed {
+        return None;
+    }
+    let room = state.active_room()?;
+    if room.is_invited || room.id.trim().is_empty() {
+        return None;
+    }
+    if state.room_pinned_for(&room.id).is_some() {
+        return None;
+    }
+    if state.loading_pinned_room_id.as_deref() == Some(room.id.as_str()) {
+        return None;
+    }
+    Some(room.id.clone())
 }
 
 /// Returns `true` when switching rooms should immediately dispatch `FetchRoomMembers`.
@@ -433,6 +506,7 @@ pub struct EscapeContext {
     pub preview_context_menu_open: bool,
     pub member_moderation_confirm_open: bool,
     pub member_action_popover_open: bool,
+    pub pinned_popover_open: bool,
     pub user_profile_open: bool,
     pub has_modal: bool,
     pub encoder_rack_open: bool,
@@ -445,6 +519,7 @@ pub struct EscapeContext {
     pub members_invite_bar_open: bool,
     pub thread_drawer_open: bool,
     pub members_panel_open: bool,
+    pub search_panel_open: bool,
 }
 
 /// Ordered action returned by [`resolve_escape_action`].
@@ -456,6 +531,7 @@ pub enum EscapeAction {
     ClosePreviewContextMenu,
     CancelMemberModeration,
     CloseMemberActionPopover,
+    ClosePinnedPopover,
     CloseUserProfile,
     CloseModal,
     CollapseCallRack,
@@ -468,6 +544,7 @@ pub enum EscapeAction {
     CloseMembersInviteBar,
     CloseThreadDrawer,
     CloseMembersPanel,
+    CloseSearchPanel,
 }
 
 /// Resolves the highest-priority single Escape action for the current UI state.
@@ -484,6 +561,8 @@ pub const fn resolve_escape_action(ctx: &EscapeContext) -> Option<EscapeAction> 
         Some(EscapeAction::CancelMemberModeration)
     } else if ctx.member_action_popover_open {
         Some(EscapeAction::CloseMemberActionPopover)
+    } else if ctx.pinned_popover_open {
+        Some(EscapeAction::ClosePinnedPopover)
     } else if ctx.user_profile_open {
         Some(EscapeAction::CloseUserProfile)
     } else if ctx.has_modal {
@@ -508,6 +587,8 @@ pub const fn resolve_escape_action(ctx: &EscapeContext) -> Option<EscapeAction> 
         Some(EscapeAction::CloseThreadDrawer)
     } else if ctx.members_panel_open {
         Some(EscapeAction::CloseMembersPanel)
+    } else if ctx.search_panel_open {
+        Some(EscapeAction::CloseSearchPanel)
     } else {
         None
     }
@@ -665,6 +746,13 @@ pub struct RatrixShell {
     pub members_invite_error: Option<String>,
     pub member_action_popover: Option<MemberActionPopoverState>,
     pub member_moderation_reason_input: Entity<MonoTextInput>,
+    pub search_panel_open: bool,
+    pub search_input: Entity<MonoTextInput>,
+    pub search_jump_notice: Option<String>,
+    search_debounce_generation: u64,
+    pub pinned_popover: Option<PinnedPopoverState>,
+    pub highlighted_event_id: Option<(String, String)>,
+    pub highlight_generation: u64,
     pub reaction_picker_target: Option<(String, String)>,
     pub reaction_picker_filter: Entity<MonoTextInput>,
     pub video_viewport: Entity<VideoViewport>,
@@ -789,6 +877,7 @@ impl RatrixShell {
             cx.new(|cx| MonoTextInput::new("@user:matrix.org", false, true, cx));
         let member_moderation_reason_input =
             cx.new(|cx| MonoTextInput::new("Reason (optional)", false, false, cx));
+        let search_input = cx.new(|cx| MonoTextInput::new("Search messages...", false, false, cx));
 
         let initial_main_items = initial_state.main_timeline_for_active_room();
         let initial_main_dividers = compute_row_date_dividers(&initial_main_items);
@@ -1282,6 +1371,21 @@ impl RatrixShell {
             },
         ));
 
+        // In-room Search drawer input subscription (debounced live search + Enter submit + clear)
+        subscriptions.push(cx.subscribe_in(
+            &search_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Changed => {
+                    this.on_search_input_changed(cx);
+                }
+                InputEvent::Submit => {
+                    this.submit_room_search(cx);
+                }
+                _ => {}
+            },
+        ));
+
         // Encoder rack bitrate field subscriptions
         let rack_br_input = encoder_rack_form.bitrate_input.clone();
         subscriptions.push(cx.subscribe_in(
@@ -1443,6 +1547,13 @@ impl RatrixShell {
             members_invite_error: None,
             member_action_popover: None,
             member_moderation_reason_input,
+            search_panel_open: false,
+            search_input,
+            search_jump_notice: None,
+            search_debounce_generation: 0,
+            pinned_popover: None,
+            highlighted_event_id: None,
+            highlight_generation: 0,
             reaction_picker_target: None,
             reaction_picker_filter,
             video_viewport,
@@ -1766,6 +1877,7 @@ impl RatrixShell {
         let was_open = self.members_panel_open;
         let cmds = transition_toggle_members_panel(
             &mut self.members_panel_open,
+            &mut self.search_panel_open,
             &mut self.members_invite_open,
             &mut self.members_invite_error,
             &mut self.member_action_popover,
@@ -1781,6 +1893,8 @@ impl RatrixShell {
             self.sidebar_room_context_menu = None;
             self.room_header_actions_menu = None;
             self.voice_details_popover = None;
+            self.pinned_popover = None;
+            self.search_jump_notice = None;
             self.local_preview.close_context_menu();
         }
         for cmd in cmds {
@@ -1873,6 +1987,7 @@ impl RatrixShell {
         self.sidebar_room_context_menu = None;
         self.room_header_actions_menu = None;
         self.voice_details_popover = None;
+        self.pinned_popover = None;
         self.local_preview.close_context_menu();
         self.member_moderation_reason_input
             .update(cx, |inp, cx| inp.clear(cx));
@@ -1946,12 +2061,222 @@ impl RatrixShell {
     pub fn open_thread(&mut self, root_id: String, cx: &mut Context<Self>) {
         transition_open_thread_closes_members(
             &mut self.members_panel_open,
+            &mut self.search_panel_open,
             &mut self.members_invite_open,
             &mut self.members_invite_error,
             &mut self.member_action_popover,
         );
+        self.search_jump_notice = None;
         self.dispatch(CoreCommand::SelectThread(Some(root_id)));
         cx.notify();
+    }
+
+    pub fn toggle_search_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_room_id = self.state.active_room_id.clone();
+        if active_room_id.trim().is_empty() {
+            return;
+        }
+        let cmds = transition_toggle_search_panel(
+            &mut self.search_panel_open,
+            &mut self.members_panel_open,
+            &mut self.members_invite_open,
+            &mut self.members_invite_error,
+            &mut self.member_action_popover,
+            &active_room_id,
+            self.state.active_thread_root_id.as_deref(),
+        );
+        if self.search_panel_open {
+            self.sidebar_room_context_menu = None;
+            self.room_header_actions_menu = None;
+            self.voice_details_popover = None;
+            self.pinned_popover = None;
+            self.local_preview.close_context_menu();
+            self.search_jump_notice = None;
+            self.search_input.read(cx).focus(window);
+        } else {
+            self.search_jump_notice = None;
+            self.restore_workspace_focus(window, cx);
+        }
+        for cmd in cmds {
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn handle_ctrl_f_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_some()
+            || self.state.auth.user_id().is_none()
+            || self.state.active_room_id.trim().is_empty()
+            || self.state.active_room().is_some_and(|r| r.is_invited)
+        {
+            return;
+        }
+        if !self.search_panel_open {
+            self.toggle_search_panel(window, cx);
+        } else {
+            self.search_input.read(cx).focus(window);
+            cx.notify();
+        }
+    }
+
+    pub fn close_search_panel(&mut self, cx: &mut Context<Self>) {
+        if self.search_panel_open || self.search_jump_notice.is_some() {
+            self.search_panel_open = false;
+            self.search_jump_notice = None;
+            cx.notify();
+        }
+    }
+
+    fn on_search_input_changed(&mut self, cx: &mut Context<Self>) {
+        self.search_jump_notice = None;
+        self.search_debounce_generation = self.search_debounce_generation.wrapping_add(1);
+        let query = self.search_input.read(cx).text().trim().to_owned();
+        if query.is_empty() {
+            if self.state.room_search.is_some() {
+                self.dispatch(CoreCommand::ClearRoomSearch);
+            }
+            cx.notify();
+            return;
+        }
+        if !self.search_panel_open {
+            return;
+        }
+        let room_id = self.state.active_room_id.clone();
+        if room_id.trim().is_empty() {
+            return;
+        }
+        let gen = self.search_debounce_generation;
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            bg.timer(std::time::Duration::from_millis(180)).await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.search_debounce_generation == gen
+                    && shell.search_panel_open
+                    && shell.state.active_room_id == room_id
+                {
+                    let current = shell.search_input.read(cx).text().trim().to_owned();
+                    if !current.is_empty() {
+                        shell.dispatch(CoreCommand::SearchRoomMessages {
+                            room_id,
+                            query: current,
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn submit_room_search(&mut self, cx: &mut Context<Self>) {
+        self.search_debounce_generation = self.search_debounce_generation.wrapping_add(1);
+        self.search_jump_notice = None;
+        let room_id = self.state.active_room_id.clone();
+        if room_id.trim().is_empty() {
+            return;
+        }
+        let query = self.search_input.read(cx).text().trim().to_owned();
+        if query.is_empty() {
+            self.dispatch(CoreCommand::ClearRoomSearch);
+        } else {
+            self.dispatch(CoreCommand::SearchRoomMessages { room_id, query });
+        }
+        cx.notify();
+    }
+
+    pub fn clear_room_search(&mut self, cx: &mut Context<Self>) {
+        self.search_debounce_generation = self.search_debounce_generation.wrapping_add(1);
+        self.search_jump_notice = None;
+        self.search_input.update(cx, |inp, cx| inp.clear(cx));
+        self.dispatch(CoreCommand::ClearRoomSearch);
+        cx.notify();
+    }
+
+    pub fn toggle_pinned_popover(
+        &mut self,
+        room_id: String,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .pinned_popover
+            .as_ref()
+            .is_some_and(|p| p.room_id == room_id)
+        {
+            self.pinned_popover = None;
+            cx.notify();
+            return;
+        }
+        self.sidebar_room_context_menu = None;
+        self.room_header_actions_menu = None;
+        self.voice_details_popover = None;
+        self.member_action_popover = None;
+        self.local_preview.close_context_menu();
+        self.pinned_popover = PinnedPopoverState::open(room_id.clone(), x, y);
+        if self.pinned_popover.is_some() {
+            self.dispatch(CoreCommand::FetchPinnedMessages { room_id });
+        }
+        cx.notify();
+    }
+
+    pub fn close_pinned_popover(&mut self, cx: &mut Context<Self>) {
+        if self.pinned_popover.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn jump_to_timeline_event(
+        &mut self,
+        room_id: &str,
+        event_id: &str,
+        close_pinned_on_found: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.active_room_id != room_id {
+            return;
+        }
+        let items = self.state.main_timeline_for_active_room();
+        if let Some(idx) = find_timeline_event_index(&items, event_id) {
+            self.main_timeline_list.scroll_to_reveal_item(idx);
+            self.highlighted_event_id = Some((room_id.to_owned(), event_id.to_owned()));
+            self.highlight_generation = self.highlight_generation.wrapping_add(1);
+            let generation = self.highlight_generation;
+            self.search_jump_notice = None;
+            if close_pinned_on_found {
+                self.pinned_popover = None;
+            } else if let Some(pop) = self.pinned_popover.as_mut() {
+                pop.jump_notice = None;
+            }
+            self.sync_timeline_lists();
+
+            let bg = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| {
+                bg.timer(JUMP_HIGHLIGHT_DURATION).await;
+                let _ = this.update(cx, |shell, cx| {
+                    if should_clear_highlight_for_generation(shell.highlight_generation, generation)
+                        && shell.highlighted_event_id.is_some()
+                    {
+                        shell.highlighted_event_id = None;
+                        shell.sync_timeline_lists();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            cx.notify();
+        } else {
+            let notice =
+                "Older message not in loaded history yet — load more history to jump.".to_owned();
+            if close_pinned_on_found {
+                if let Some(pop) = self.pinned_popover.as_mut() {
+                    pop.jump_notice = Some(notice);
+                }
+            } else {
+                self.search_jump_notice = Some(notice);
+            }
+            cx.notify();
+        }
     }
 
     pub fn toggle_room_header_actions_menu(
@@ -2657,11 +2982,17 @@ impl RatrixShell {
         let preview_tag = self
             .private_image_assets
             .state_tag(&private_asset_key(&item.room_id, &item.event_id));
+        let is_highlighted = self.highlighted_event_id.as_ref() == Some(&key);
+        let is_pinned = self
+            .state
+            .room_pinned_for(&item.room_id)
+            .is_some_and(|snap| snap.is_pinned(&item.event_id));
         TimelineRowFingerprint::from_item(item)
             .with_grouping(grouping)
             .with_date_divider(date_divider)
             .with_ui_flags(is_editing, is_confirming, is_picker, preview_tag)
             .with_read_state(show_unread_divider_before, receipt_summary)
+            .with_highlight_and_pin(is_highlighted, is_pinned)
     }
 
     pub fn scroll_main_timeline_to_bottom(&mut self, cx: &mut Context<Self>) {
@@ -2803,6 +3134,8 @@ impl RatrixShell {
         let layout_changed = self.state.layout != next_state.layout;
         if thread_opened {
             self.members_panel_open = false;
+            self.search_panel_open = false;
+            self.search_jump_notice = None;
             self.members_invite_open = false;
             self.members_invite_error = None;
             self.member_action_popover = None;
@@ -2816,12 +3149,22 @@ impl RatrixShell {
             self.pending_redact_target = None;
             self.reaction_picker_target = None;
             self.member_action_popover = None;
+            self.pinned_popover = None;
+            self.highlighted_event_id = None;
+            self.highlight_generation = self.highlight_generation.wrapping_add(1);
+            self.search_jump_notice = None;
+            self.search_debounce_generation = self.search_debounce_generation.wrapping_add(1);
+            self.search_input.update(cx, |inp, cx| inp.clear(cx));
+            if self.state.room_search.is_some() || next_state.room_search.is_some() {
+                self.dispatch(CoreCommand::ClearRoomSearch);
+            }
             self.members_invite_error = None;
             self.member_moderation_reason_input
                 .update(cx, |inp, cx| inp.clear(cx));
             if next_state.active_room_id.trim().is_empty() {
                 self.members_panel_open = false;
                 self.members_invite_open = false;
+                self.search_panel_open = false;
             }
             if self.rtc_state.connection.is_active()
                 && self.rtc_state.active_room_id.as_deref()
@@ -2904,6 +3247,13 @@ impl RatrixShell {
                 room_id: self.state.active_room_id.clone(),
             });
         }
+        if let Some(pinned_room_id) =
+            should_lazy_fetch_pinned_on_room_switch(&self.state, room_changed)
+        {
+            self.dispatch(CoreCommand::FetchPinnedMessages {
+                room_id: pinned_room_id,
+            });
+        }
         if room_changed || layout_changed {
             self.sync_video_viewport_visibility(window, cx);
         }
@@ -2953,6 +3303,13 @@ impl RatrixShell {
             self.soundboard_panel.active_pads.clear();
             self.soundboard_panel.upload.reset_and_close();
             self.soundboard_panel_open = false;
+            self.search_panel_open = false;
+            self.search_jump_notice = None;
+            self.search_debounce_generation = self.search_debounce_generation.wrapping_add(1);
+            self.pinned_popover = None;
+            self.highlighted_event_id = None;
+            self.highlight_generation = self.highlight_generation.wrapping_add(1);
+            self.search_input.update(cx, |inp, cx| inp.clear(cx));
             self.room_modal_form.reset(cx);
             self.clear_gpu_resources(Some(window), cx);
             self.login_form.focus_initial(window, cx);
@@ -3677,6 +4034,7 @@ impl RatrixShell {
                 .as_ref()
                 .is_some_and(|p| p.pending_moderation.is_some()),
             member_action_popover_open: self.member_action_popover.is_some(),
+            pinned_popover_open: self.pinned_popover.is_some(),
             user_profile_open: self.user_profile_target.is_some(),
             has_modal: self.active_modal.is_some(),
             encoder_rack_open: self.encoder_rack_open,
@@ -3689,6 +4047,7 @@ impl RatrixShell {
             members_invite_bar_open: self.members_invite_open,
             thread_drawer_open: self.state.active_thread_root_id.is_some(),
             members_panel_open: self.members_panel_open,
+            search_panel_open: self.search_panel_open,
         };
 
         let Some(action) = resolve_escape_action(&ctx) else {
@@ -3702,6 +4061,7 @@ impl RatrixShell {
             EscapeAction::ClosePreviewContextMenu => self.close_local_preview_context_menu(cx),
             EscapeAction::CancelMemberModeration => self.cancel_member_moderation(cx),
             EscapeAction::CloseMemberActionPopover => self.close_member_action_popover(cx),
+            EscapeAction::ClosePinnedPopover => self.close_pinned_popover(cx),
             EscapeAction::CloseUserProfile => self.close_user_profile(window, cx),
             EscapeAction::CloseModal => self.close_modal(window, cx),
             EscapeAction::CollapseCallRack => {
@@ -3748,6 +4108,10 @@ impl RatrixShell {
             }
             EscapeAction::CloseMembersPanel => {
                 self.close_members_panel(cx);
+                self.restore_workspace_focus(window, cx);
+            }
+            EscapeAction::CloseSearchPanel => {
+                self.close_search_panel(cx);
                 self.restore_workspace_focus(window, cx);
             }
         }
@@ -5206,6 +5570,7 @@ impl Render for RatrixShell {
         let room_header_actions_overlay = render_room_header_actions_popover(self, window, cx);
         let voice_details_overlay = render_voice_details_popover(self, window, cx);
         let member_action_overlay = render_member_action_popover(self, window, cx);
+        let pinned_popover_overlay = render_pinned_messages_popover(self, window, cx);
         let loading_toast = self.state.active_loading_toast();
         let toast_bottom = compute_loading_toast_bottom_offset(
             !self.state.active_room_id.is_empty(),
@@ -5225,6 +5590,10 @@ impl Render for RatrixShell {
             .on_action(cx.listener(|this, _: &ToggleQuickJump, window, cx| {
                 cx.stop_propagation();
                 this.toggle_quick_jump(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRoomSearch, window, cx| {
+                cx.stop_propagation();
+                this.handle_ctrl_f_shortcut(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseModal, window, cx| {
                 cx.stop_propagation();
@@ -5544,6 +5913,8 @@ impl Render for RatrixShell {
             .children(voice_details_overlay)
             // Optional monochrome Room Member Action popover
             .children(member_action_overlay)
+            // Optional monochrome Pinned Messages popover
+            .children(pinned_popover_overlay)
     }
 }
 
@@ -5720,6 +6091,7 @@ pub fn run_app_with_options(
     Application::new().run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("ctrl-k", ToggleQuickJump, None),
+            KeyBinding::new("ctrl-f", ToggleRoomSearch, None),
             KeyBinding::new("ctrl-,", OpenSettings, None),
             KeyBinding::new("escape", CloseModal, None),
             KeyBinding::new("ctrl-q", QuitApp, None),
@@ -5757,6 +6129,16 @@ pub fn run_app_with_options(
             {
                 let _ = handle.update(cx, |shell, window, cx| {
                     shell.toggle_quick_jump(window, cx);
+                });
+            }
+        });
+        cx.on_action(|_: &ToggleRoomSearch, cx| {
+            if let Some(handle) = cx
+                .try_global::<ForegroundCoordinator>()
+                .and_then(|c| c.active_window)
+            {
+                let _ = handle.update(cx, |shell, window, cx| {
+                    shell.handle_ctrl_f_shortcut(window, cx);
                 });
             }
         });
@@ -6319,6 +6701,7 @@ mod tests {
             preview_context_menu_open: true,
             member_moderation_confirm_open: true,
             member_action_popover_open: true,
+            pinned_popover_open: true,
             user_profile_open: true,
             has_modal: true,
             encoder_rack_open: true,
@@ -6331,6 +6714,7 @@ mod tests {
             members_invite_bar_open: true,
             thread_drawer_open: true,
             members_panel_open: true,
+            search_panel_open: true,
         };
 
         assert_eq!(
@@ -6368,6 +6752,12 @@ mod tests {
             Some(EscapeAction::CloseMemberActionPopover)
         );
         ctx.member_action_popover_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::ClosePinnedPopover)
+        );
+        ctx.pinned_popover_open = false;
 
         assert_eq!(
             resolve_escape_action(&ctx),
@@ -6437,6 +6827,12 @@ mod tests {
             Some(EscapeAction::CloseMembersPanel)
         );
         ctx.members_panel_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::CloseSearchPanel)
+        );
+        ctx.search_panel_open = false;
 
         assert_eq!(resolve_escape_action(&ctx), None);
     }
@@ -6810,11 +7206,13 @@ mod tests {
     #[test]
     fn members_panel_toggle_mutual_exclusion_and_room_switch_refetch() {
         use super::{
-            should_refetch_members_on_room_switch, transition_open_thread_closes_members,
-            transition_toggle_members_panel,
+            should_clear_highlight_for_generation, should_refetch_members_on_room_switch,
+            transition_open_thread_closes_members, transition_toggle_members_panel,
+            transition_toggle_search_panel,
         };
 
         let mut open = false;
+        let mut search_open = false;
         let mut invite_open = false;
         let mut invite_err = None;
         let mut popover = None;
@@ -6822,6 +7220,7 @@ mod tests {
         // Opening members while a thread is open closes the thread and fetches members.
         let cmds = transition_toggle_members_panel(
             &mut open,
+            &mut search_open,
             &mut invite_open,
             &mut invite_err,
             &mut popover,
@@ -6829,6 +7228,7 @@ mod tests {
             Some("$thread-root"),
         );
         assert!(open);
+        assert!(!search_open);
         assert_eq!(
             cmds,
             vec![
@@ -6839,18 +7239,58 @@ mod tests {
             ]
         );
 
-        // Opening a thread closes the members panel and clears invite/popover state.
+        // Opening Search closes Members and Thread (3-way mutual exclusion).
+        let search_cmds = transition_toggle_search_panel(
+            &mut search_open,
+            &mut open,
+            &mut invite_open,
+            &mut invite_err,
+            &mut popover,
+            "!room1:matrix.org",
+            Some("$thread-root"),
+        );
+        assert!(search_open);
+        assert!(!open);
+        assert_eq!(search_cmds, vec![CoreCommand::SelectThread(None)]);
+
+        // Opening Members while Search is open closes Search.
+        let member_cmds = transition_toggle_members_panel(
+            &mut open,
+            &mut search_open,
+            &mut invite_open,
+            &mut invite_err,
+            &mut popover,
+            "!room1:matrix.org",
+            None,
+        );
+        assert!(open);
+        assert!(!search_open);
+        assert_eq!(
+            member_cmds,
+            vec![CoreCommand::FetchRoomMembers {
+                room_id: "!room1:matrix.org".to_owned(),
+            }]
+        );
+
+        // Opening a thread closes both Members and Search and clears invite/popover state.
+        search_open = true;
         invite_open = true;
         invite_err = Some("invalid".to_owned());
         transition_open_thread_closes_members(
             &mut open,
+            &mut search_open,
             &mut invite_open,
             &mut invite_err,
             &mut popover,
         );
         assert!(!open);
+        assert!(!search_open);
         assert!(!invite_open);
         assert!(invite_err.is_none());
+
+        // Highlight generation guard only clears when generation matches.
+        assert!(should_clear_highlight_for_generation(3, 3));
+        assert!(!should_clear_highlight_for_generation(4, 3));
 
         // Room switch refetch helper.
         assert!(should_refetch_members_on_room_switch(

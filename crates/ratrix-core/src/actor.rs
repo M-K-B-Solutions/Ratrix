@@ -1910,6 +1910,69 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     }
                 }
             }
+            BackendEffect::SearchRoomMessages { room_id, query } => {
+                match backend.search_room_messages(&room_id, &query).await {
+                    Ok((server_results, server_search_used)) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomSearchResultsUpdated {
+                                room_id,
+                                query,
+                                server_results,
+                                server_search_used,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            room_id = %room_id,
+                            query = %query,
+                            %err,
+                            "Best-effort server room search failed; keeping local results"
+                        );
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomSearchResultsUpdated {
+                                room_id,
+                                query,
+                                server_results: Vec::new(),
+                                server_search_used: false,
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::FetchPinnedMessages { room_id } => {
+                refresh_and_emit_pinned_messages(backend.as_ref(), &evt_tx, room_id).await;
+            }
+            BackendEffect::PinMessage { room_id, event_id } => {
+                match backend.pin_message(&room_id, &event_id).await {
+                    Ok(()) => {
+                        refresh_and_emit_pinned_messages(backend.as_ref(), &evt_tx, room_id).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "pin_message".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::UnpinMessage { room_id, event_id } => {
+                match backend.unpin_message(&room_id, &event_id).await {
+                    Ok(()) => {
+                        refresh_and_emit_pinned_messages(backend.as_ref(), &evt_tx, room_id).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "unpin_message".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
             BackendEffect::ShutdownActor => {}
         }
     });
@@ -1959,6 +2022,28 @@ async fn refresh_and_emit_room_settings<B: MatrixBackend>(
     }
 }
 
+async fn refresh_and_emit_pinned_messages<B: MatrixBackend>(
+    backend: &B,
+    evt_tx: &flume::Sender<BackendEvent>,
+    room_id: String,
+) {
+    match backend.fetch_pinned_messages(&room_id).await {
+        Ok(snapshot) => {
+            let _ = evt_tx
+                .send_async(BackendEvent::RoomPinnedMessagesUpdated { room_id, snapshot })
+                .await;
+        }
+        Err(err) => {
+            let _ = evt_tx
+                .send_async(BackendEvent::Error {
+                    scope: "fetch_pinned_messages".to_owned(),
+                    message: err.to_string(),
+                })
+                .await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -1988,6 +2073,9 @@ mod tests {
         state::AppState,
     };
 
+    type MockSearchResultsMap =
+        std::collections::HashMap<(String, String), (Vec<crate::domain::RoomSearchResult>, bool)>;
+
     #[derive(Default)]
     struct MockMatrixBackend {
         logout_calls: AtomicUsize,
@@ -2011,6 +2099,8 @@ mod tests {
         fail_room_settings_op: StdMutex<Option<String>>,
         recorded_typing: StdMutex<Vec<(String, bool)>>,
         recorded_read_marks: StdMutex<Vec<(String, Option<String>)>>,
+        mock_search_results: StdMutex<MockSearchResultsMap>,
+        mock_pinned: StdMutex<std::collections::HashMap<String, Vec<String>>>,
     }
 
     impl MatrixBackend for MockMatrixBackend {
@@ -2721,6 +2811,67 @@ mod tests {
                 .expect("lock recorded_read_marks")
                 .push((room_id.to_owned(), resolved.clone()));
             Ok(resolved)
+        }
+
+        async fn search_room_messages(
+            &self,
+            room_id: &str,
+            query: &str,
+        ) -> Result<(Vec<crate::domain::RoomSearchResult>, bool), BackendError> {
+            Ok(self
+                .mock_search_results
+                .lock()
+                .expect("lock mock_search_results")
+                .get(&(room_id.to_owned(), query.to_owned()))
+                .cloned()
+                .unwrap_or_else(|| (Vec::new(), false)))
+        }
+
+        async fn fetch_pinned_messages(
+            &self,
+            room_id: &str,
+        ) -> Result<crate::domain::RoomPinnedSnapshot, BackendError> {
+            let ids = self
+                .mock_pinned
+                .lock()
+                .expect("lock mock_pinned")
+                .get(room_id)
+                .cloned()
+                .unwrap_or_default();
+            let items = ids
+                .iter()
+                .enumerate()
+                .map(|(idx, eid)| crate::domain::PinnedMessageItem {
+                    event_id: eid.clone(),
+                    sender_id: "@bob:hs".to_owned(),
+                    sender_display_name: "Bob".to_owned(),
+                    body: format!("Pinned {eid}"),
+                    timestamp_ms: (idx as i64 + 1) * 100,
+                    is_loaded: true,
+                })
+                .collect();
+            Ok(crate::domain::RoomPinnedSnapshot {
+                pinned_event_ids: ids,
+                items,
+                can_pin: true,
+            })
+        }
+
+        async fn pin_message(&self, room_id: &str, event_id: &str) -> Result<(), BackendError> {
+            let mut guard = self.mock_pinned.lock().expect("lock mock_pinned");
+            let list = guard.entry(room_id.to_owned()).or_default();
+            if !list.iter().any(|id| id == event_id) {
+                list.push(event_id.to_owned());
+            }
+            Ok(())
+        }
+
+        async fn unpin_message(&self, room_id: &str, event_id: &str) -> Result<(), BackendError> {
+            let mut guard = self.mock_pinned.lock().expect("lock mock_pinned");
+            if let Some(list) = guard.get_mut(room_id) {
+                list.retain(|id| id != event_id);
+            }
+            Ok(())
         }
     }
 
@@ -4103,5 +4254,153 @@ mod tests {
             backend.recorded_read_marks.lock().expect("lock").as_slice(),
             &[(room_id, Some("$ev-42".to_owned()))]
         );
+    }
+
+    #[tokio::test]
+    async fn actor_search_and_pinned_messages_round_trip() {
+        let mut initial = AppState::empty_logged_out();
+        let room_id = "!search:localhost".to_owned();
+        initial.rooms.push(crate::domain::RoomItem {
+            id: room_id.clone(),
+            space_id: String::new(),
+            name: "search".to_owned(),
+            topic: String::new(),
+            kind: crate::domain::RoomKind::Text,
+            is_direct: false,
+            dm_peer_mxid: None,
+            is_encrypted: false,
+            is_invited: false,
+            unread_count: 0,
+            active_participants: 0,
+        });
+        initial.timelines.insert(
+            room_id.clone(),
+            crate::domain::RoomTimelineState {
+                items: vec![crate::domain::TimelineEventItem {
+                    event_id: "$local-1".to_owned(),
+                    room_id: room_id.clone(),
+                    sender: "@alice:hs".to_owned(),
+                    sender_display_name: Some("Alice".to_owned()),
+                    timestamp_ms: 200,
+                    formatted_time: "00:00:00".to_owned(),
+                    payload: crate::domain::TimelinePayload::Text {
+                        body: "local needle".to_owned(),
+                        inline_emotes: std::collections::BTreeMap::new(),
+                    },
+                    in_reply_to: None,
+                    thread_root_id: None,
+                    thread_summary: None,
+                    reactions: Vec::new(),
+                    is_encrypted: false,
+                    delivery: crate::domain::DeliveryState::Sent,
+                    is_edited: false,
+                    latest_edit_ts_ms: None,
+                }],
+                has_more_back: false,
+                loading_back: false,
+                pending_edits: std::collections::BTreeMap::new(),
+            },
+        );
+
+        let backend = Arc::new(MockMatrixBackend::default());
+        backend.mock_search_results.lock().expect("lock").insert(
+            (room_id.clone(), "needle".to_owned()),
+            (
+                vec![crate::domain::RoomSearchResult {
+                    room_id: room_id.clone(),
+                    event_id: "$srv-1".to_owned(),
+                    sender_id: "@bob:hs".to_owned(),
+                    sender_display_name: "Bob".to_owned(),
+                    body: "server needle".to_owned(),
+                    timestamp_ms: 100,
+                    source: crate::domain::RoomSearchSource::Server,
+                }],
+                true,
+            ),
+        );
+
+        let (bridge, endpoints) = create_bridge();
+        let actor_handle = tokio::spawn(run_core_actor(initial, Arc::clone(&backend), endpoints));
+
+        // 1. SearchRoomMessages merges local + server results
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::SearchRoomMessages {
+                room_id: room_id.clone(),
+                query: "needle".to_owned(),
+            })
+            .await
+            .expect("send SearchRoomMessages");
+        let state = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_search
+                .as_ref()
+                .is_some_and(|rs| !rs.is_loading && rs.results.len() == 2)
+        })
+        .await;
+        let rs = state.room_search.as_ref().expect("room_search");
+        assert!(rs.server_search_used);
+        assert_eq!(rs.results[0].event_id, "$local-1");
+        assert_eq!(rs.results[1].event_id, "$srv-1");
+
+        // 2. FetchPinnedMessages -> empty initially
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::FetchPinnedMessages {
+                room_id: room_id.clone(),
+            })
+            .await
+            .expect("send FetchPinnedMessages");
+        let state = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_pinned_for(&room_id).is_some() && s.loading_pinned_room_id.is_none()
+        })
+        .await;
+        assert!(state
+            .room_pinned_for(&room_id)
+            .expect("pinned")
+            .pinned_event_ids
+            .is_empty());
+
+        // 3. PinMessage -> refreshes snapshot with $local-1
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::PinMessage {
+                room_id: room_id.clone(),
+                event_id: "$local-1".to_owned(),
+            })
+            .await
+            .expect("send PinMessage");
+        let state = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_pinned_for(&room_id)
+                .is_some_and(|p| p.is_pinned("$local-1"))
+        })
+        .await;
+        assert!(state.room_pinned_for(&room_id).expect("pinned").can_pin);
+
+        // 4. UnpinMessage -> refreshes snapshot without $local-1
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::UnpinMessage {
+                room_id: room_id.clone(),
+                event_id: "$local-1".to_owned(),
+            })
+            .await
+            .expect("send UnpinMessage");
+        let state = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_pinned_for(&room_id)
+                .is_some_and(|p| !p.is_pinned("$local-1"))
+        })
+        .await;
+        assert!(state
+            .room_pinned_for(&room_id)
+            .expect("pinned")
+            .pinned_event_ids
+            .is_empty());
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits cleanly");
     }
 }

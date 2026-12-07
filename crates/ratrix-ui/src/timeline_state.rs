@@ -541,6 +541,8 @@ pub struct TimelineRowFingerprint {
     pub preview_state_tag: u8,
     pub show_unread_divider_before: bool,
     pub receipt_summary: Option<String>,
+    pub is_highlighted: bool,
+    pub is_pinned: bool,
 }
 
 impl TimelineRowFingerprint {
@@ -566,6 +568,8 @@ impl TimelineRowFingerprint {
             preview_state_tag: 0,
             show_unread_divider_before: false,
             receipt_summary: None,
+            is_highlighted: false,
+            is_pinned: false,
         }
     }
 
@@ -600,6 +604,12 @@ impl TimelineRowFingerprint {
     ) -> Self {
         self.show_unread_divider_before = show_unread_divider_before;
         self.receipt_summary = receipt_summary;
+        self
+    }
+
+    pub fn with_highlight_and_pin(mut self, is_highlighted: bool, is_pinned: bool) -> Self {
+        self.is_highlighted = is_highlighted;
+        self.is_pinned = is_pinned;
         self
     }
 }
@@ -1094,6 +1104,52 @@ mod tests {
         let ops = compute_timeline_sync_ops("!r", "!r", &prev, &next);
         assert_eq!(
             ops,
+            vec![TimelineSyncOp::Splice {
+                range: 1..2,
+                new_count: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn fingerprint_highlight_and_pin_toggles_produce_targeted_splices() {
+        let e1 = item_at("$e1", "@alice:hs", 1_000, "one");
+        let e2 = item_at("$e2", "@bob:hs", 2_000, "two");
+
+        let base = vec![
+            TimelineRowFingerprint::from_item(&e1),
+            TimelineRowFingerprint::from_item(&e2),
+        ];
+        let highlighted = vec![
+            TimelineRowFingerprint::from_item(&e1),
+            TimelineRowFingerprint::from_item(&e2).with_highlight_and_pin(true, false),
+        ];
+        assert_eq!(
+            compute_timeline_sync_ops("!r", "!r", &base, &highlighted),
+            vec![TimelineSyncOp::Splice {
+                range: 1..2,
+                new_count: 1
+            }]
+        );
+
+        let pinned = vec![
+            TimelineRowFingerprint::from_item(&e1).with_highlight_and_pin(false, true),
+            TimelineRowFingerprint::from_item(&e2).with_highlight_and_pin(true, false),
+        ];
+        assert_eq!(
+            compute_timeline_sync_ops("!r", "!r", &highlighted, &pinned),
+            vec![TimelineSyncOp::Splice {
+                range: 0..1,
+                new_count: 1
+            }]
+        );
+
+        let cleared = vec![
+            TimelineRowFingerprint::from_item(&e1).with_highlight_and_pin(false, true),
+            TimelineRowFingerprint::from_item(&e2).with_highlight_and_pin(false, false),
+        ];
+        assert_eq!(
+            compute_timeline_sync_ops("!r", "!r", &pinned, &cleared),
             vec![TimelineSyncOp::Splice {
                 range: 1..2,
                 new_count: 1
