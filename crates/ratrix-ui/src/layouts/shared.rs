@@ -31,6 +31,7 @@ use crate::{
         },
         emoji_picker::{filter_standard_emojis, render_emoji_picker_popover, PickerTarget},
         encoder_rack::EncoderRackTab,
+        members_panel::render_members_panel,
         soundboard_panel::render_soundboard_panel,
         thread_drawer::render_thread_drawer,
     },
@@ -422,9 +423,16 @@ pub fn render_room_chat_pane(
     let state = shell.state();
     let active_room_id = state.active_room_id.clone();
     let focused_thread = state.active_thread_root_id.clone();
+    let members_button_label = match state.room_members_for(&active_room_id) {
+        Some(snap) => format!("Members ({})", snap.members.len()),
+        None => "Members".to_owned(),
+    };
 
     if compact_drawer_mode && focused_thread.is_some() {
         return render_thread_drawer(shell, true, window, cx);
+    }
+    if compact_drawer_mode && shell.members_panel_open && !active_room_id.is_empty() {
+        return render_members_panel(shell, true, window, cx);
     }
 
     let (
@@ -621,6 +629,8 @@ pub fn render_room_chat_pane(
     let viewing_call_room =
         call_active && rtc_snapshot.active_room_id.as_deref() == Some(active_room_id.as_str());
     let show_header_call_btn = is_authenticated && !compact_drawer_mode && !is_invited;
+    let show_header_members_btn = is_authenticated && !active_room_id.is_empty() && !is_invited;
+    let members_panel_open = shell.members_panel_open;
     let show_header_actions_trigger = is_authenticated && !is_invited;
     let header_actions_open = shell
         .room_header_actions_menu
@@ -776,59 +786,79 @@ pub fn render_room_chat_pane(
                                 )
                             }),
                     )
-                    .when(show_header_call_btn || show_header_actions_trigger, |hdr| {
-                        let call_room_id = active_room_id.clone();
-                        let actions_room_id = active_room_id.clone();
-                        let actions_room_label = room_header_label.clone();
-                        hdr.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(spacing::SPACE_2))
-                                .flex_shrink_0()
-                                .when(show_header_call_btn, |actions| {
-                                    actions.child(
-                                        mono_toggle_button(
-                                            "room-hdr-call-btn",
-                                            "Call",
-                                            viewing_call_room,
+                    .when(
+                        show_header_call_btn || show_header_members_btn || show_header_actions_trigger,
+                        |hdr| {
+                            let call_room_id = active_room_id.clone();
+                            let actions_room_id = active_room_id.clone();
+                            let actions_room_label = room_header_label.clone();
+                            hdr.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::SPACE_2))
+                                    .flex_shrink_0()
+                                    .when(show_header_call_btn, |actions| {
+                                        actions.child(
+                                            mono_toggle_button(
+                                                "room-hdr-call-btn",
+                                                "Call",
+                                                viewing_call_room,
+                                            )
+                                            .flex_shrink_0()
+                                            .on_click(cx.listener(
+                                                move |this, _, window, cx| {
+                                                    if viewing_call_room {
+                                                        this.focus_active_call_stage(window, cx);
+                                                    } else {
+                                                        this.join_call_in_room(call_room_id.clone());
+                                                    }
+                                                },
+                                            )),
                                         )
-                                        .on_click(cx.listener(
-                                            move |this, _, window, cx| {
-                                                if viewing_call_room {
-                                                    this.focus_active_call_stage(window, cx);
-                                                } else {
-                                                    this.join_call_in_room(call_room_id.clone());
-                                                }
-                                            },
-                                        )),
-                                    )
-                                })
-                                .when(show_header_actions_trigger, |actions| {
-                                    actions.child(
-                                        mono_toggle_button(
-                                            "room-header-actions-trigger",
-                                            "...",
-                                            header_actions_open,
+                                    })
+                                    .when(show_header_members_btn, |actions| {
+                                        actions.child(
+                                            mono_toggle_button(
+                                                "room-hdr-members-btn",
+                                                members_button_label.clone(),
+                                                members_panel_open,
+                                            )
+                                            .flex_shrink_0()
+                                            .on_click(cx.listener(
+                                                |this, _, window, cx| {
+                                                    this.toggle_members_panel(window, cx);
+                                                },
+                                            )),
                                         )
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                                cx.stop_propagation();
-                                                this.toggle_room_header_actions_menu(
-                                                    actions_room_id.clone(),
-                                                    actions_room_label.clone(),
-                                                    is_direct,
-                                                    f32::from(ev.position.x),
-                                                    f32::from(ev.position.y),
-                                                    cx,
-                                                );
-                                            }),
-                                        ),
-                                    )
-                                }),
-                        )
-                    }),
+                                    })
+                                    .when(show_header_actions_trigger, |actions| {
+                                        actions.child(
+                                            mono_toggle_button(
+                                                "room-header-actions-trigger",
+                                                "...",
+                                                header_actions_open,
+                                            )
+                                            .flex_shrink_0()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_room_header_actions_menu(
+                                                        actions_room_id.clone(),
+                                                        actions_room_label.clone(),
+                                                        is_direct,
+                                                        f32::from(ev.position.x),
+                                                        f32::from(ev.position.y),
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                    }),
+                            )
+                        },
+                    ),
             )
         })
         // Compact single-line Voice Channel / Call bar (ONLY when Call Stage is collapsed)
@@ -1418,6 +1448,16 @@ pub fn render_room_chat_pane(
             .min_h_0()
             .child(main_pane)
             .child(render_thread_drawer(shell, false, window, cx))
+            .into_any_element()
+    } else if !compact_drawer_mode && shell.members_panel_open && !active_room_id.is_empty() {
+        div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(main_pane)
+            .child(render_members_panel(shell, false, window, cx))
             .into_any_element()
     } else {
         main_pane.into_any_element()
@@ -2150,7 +2190,7 @@ pub fn render_timeline_event_row(
                 format!("Thread · {} {noun} →", summary.reply_count),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.dispatch(CoreCommand::SelectThread(Some(root_id.clone())));
+                this.open_thread(root_id.clone(), cx);
                 this.thread_composer_input.read(cx).focus(window);
             }))
         })
@@ -2427,9 +2467,7 @@ pub fn render_timeline_event_row(
                         )
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
-                                this.dispatch(CoreCommand::SelectThread(Some(
-                                    ev_for_thread.clone(),
-                                )));
+                                this.open_thread(ev_for_thread.clone(), cx);
                                 this.thread_composer_input.read(cx).focus(window);
                             },
                         )),
@@ -3053,7 +3091,7 @@ pub fn render_shortcode_autocomplete_popup(
 }
 
 const ROOM_HEADER_ACTIONS_POPOVER_WIDTH: f32 = 228.0;
-const ROOM_HEADER_ACTIONS_POPOVER_HEIGHT: f32 = 112.0;
+const ROOM_HEADER_ACTIONS_POPOVER_HEIGHT: f32 = 144.0;
 
 /// Renders the root-level `[...]` Room Actions popover anchored to the active room header.
 pub fn render_room_header_actions_popover(
@@ -3072,6 +3110,14 @@ pub fn render_room_header_actions_popover(
         f32::from(viewport.width),
         f32::from(viewport.height),
     );
+    let target_room_id = menu.room_id.clone();
+    let can_open_room_settings = !target_room_id.trim().is_empty()
+        && !shell.state().active_room_id.trim().is_empty()
+        && shell
+            .state()
+            .rooms
+            .iter()
+            .any(|r| r.id == target_room_id && !r.is_invited);
     let room_label = menu.room_label.clone();
     let is_direct = menu.is_direct;
     let confirm_leave = menu.confirm_leave;
@@ -3137,6 +3183,38 @@ pub fn render_room_header_actions_popover(
                             .text_color(mono_rgb(palette::TEXT_MUTED))
                             .child(SharedString::from(room_label)),
                     )
+                    .when(can_open_room_settings && !confirm_leave, |panel| {
+                        let room_id_for_settings = target_room_id.clone();
+                        panel.child(
+                            div()
+                                .id("room-header-actions-settings-btn")
+                                .cursor_pointer()
+                                .w_full()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_1))
+                                .bg(mono_rgb(palette::BG_ELEVATED))
+                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                .hover(|s| {
+                                    s.bg(mono_rgb(palette::BG_HOVER))
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                })
+                                .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_room_settings_modal(
+                                        room_id_for_settings.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("[ROOM SETTINGS]"),
+                                ),
+                        )
+                    })
                     .when(!confirm_leave, |panel| {
                         panel.child(
                             div()
@@ -3396,7 +3474,7 @@ pub fn render_voice_details_popover(
 }
 
 const SIDEBAR_ROOM_CONTEXT_MENU_WIDTH: f32 = 228.0;
-const SIDEBAR_ROOM_CONTEXT_MENU_HEIGHT: f32 = 112.0;
+const SIDEBAR_ROOM_CONTEXT_MENU_HEIGHT: f32 = 144.0;
 
 /// Renders the root-level sharp monochrome right-click context menu for sidebar rooms & DMs.
 pub fn render_sidebar_room_context_menu(
@@ -3415,6 +3493,12 @@ pub fn render_sidebar_room_context_menu(
         f32::from(viewport.width),
         f32::from(viewport.height),
     );
+    let target_room_id = menu.room_id.clone();
+    let is_joined = shell
+        .state()
+        .rooms
+        .iter()
+        .any(|r| r.id == target_room_id && !r.is_invited);
     let room_label = menu.room_label.clone();
     let is_direct = menu.is_direct;
     let confirm_leave = menu.confirm_leave;
@@ -3480,6 +3564,38 @@ pub fn render_sidebar_room_context_menu(
                             .text_color(mono_rgb(palette::TEXT_MUTED))
                             .child(SharedString::from(room_label)),
                     )
+                    .when(is_joined && !confirm_leave, |panel| {
+                        let room_id_for_settings = target_room_id.clone();
+                        panel.child(
+                            div()
+                                .id("sidebar-room-ctx-settings-btn")
+                                .cursor_pointer()
+                                .w_full()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_1))
+                                .bg(mono_rgb(palette::BG_ELEVATED))
+                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                .hover(|s| {
+                                    s.bg(mono_rgb(palette::BG_HOVER))
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                })
+                                .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_room_settings_modal(
+                                        room_id_for_settings.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("[ROOM SETTINGS]"),
+                                ),
+                        )
+                    })
                     .when(!confirm_leave, |panel| {
                         panel.child(
                             div()

@@ -9,8 +9,9 @@ use thiserror::Error;
 
 use crate::{
     domain::{
-        HomeserverAuthDiscovery, RoomKind, SecretString, SessionMeta, SpaceChildPreview,
-        TimelineEventItem, UserSearchResult,
+        HomeserverAuthDiscovery, RoomAliasAction, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot,
+        RoomSettingsSnapshot, SecretString, SessionMeta, SpaceChildPreview, TimelineEventItem,
+        UserSearchResult,
     },
     image_pack::ImagePack,
     protocol::BackendEvent,
@@ -240,6 +241,66 @@ pub trait MatrixBackend: Send + Sync + 'static {
     ) -> impl Future<Output = Result<String, BackendError>> + Send;
 
     fn decline_invite(
+        &self,
+        room_id: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn fetch_room_members(
+        &self,
+        room_id: &str,
+    ) -> impl Future<Output = Result<RoomMembersSnapshot, BackendError>> + Send;
+
+    fn invite_user_to_room(
+        &self,
+        room_id: &str,
+        user_id: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn kick_user(
+        &self,
+        room_id: &str,
+        user_id: &str,
+        reason: Option<String>,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn ban_user(
+        &self,
+        room_id: &str,
+        user_id: &str,
+        reason: Option<String>,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn fetch_room_settings(
+        &self,
+        room_id: &str,
+    ) -> impl Future<Output = Result<RoomSettingsSnapshot, BackendError>> + Send;
+
+    fn update_room_profile(
+        &self,
+        room_id: &str,
+        name: String,
+        topic: Option<String>,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn set_room_avatar(
+        &self,
+        room_id: &str,
+        file_path: PathBuf,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn update_room_join_rule(
+        &self,
+        room_id: &str,
+        join_rule: RoomJoinRuleMode,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn manage_room_alias(
+        &self,
+        room_id: &str,
+        action: RoomAliasAction,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn enable_room_encryption(
         &self,
         room_id: &str,
     ) -> impl Future<Output = Result<(), BackendError>> + Send;
@@ -502,6 +563,83 @@ impl MatrixBackend for NoopMatrixBackend {
     }
 
     async fn decline_invite(&self, _room_id: &str) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn fetch_room_members(
+        &self,
+        _room_id: &str,
+    ) -> Result<RoomMembersSnapshot, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn invite_user_to_room(
+        &self,
+        _room_id: &str,
+        _user_id: &str,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn kick_user(
+        &self,
+        _room_id: &str,
+        _user_id: &str,
+        _reason: Option<String>,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn ban_user(
+        &self,
+        _room_id: &str,
+        _user_id: &str,
+        _reason: Option<String>,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn fetch_room_settings(
+        &self,
+        _room_id: &str,
+    ) -> Result<RoomSettingsSnapshot, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn update_room_profile(
+        &self,
+        _room_id: &str,
+        _name: String,
+        _topic: Option<String>,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn set_room_avatar(
+        &self,
+        _room_id: &str,
+        _file_path: PathBuf,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn update_room_join_rule(
+        &self,
+        _room_id: &str,
+        _join_rule: RoomJoinRuleMode,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn manage_room_alias(
+        &self,
+        _room_id: &str,
+        _action: RoomAliasAction,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn enable_room_encryption(&self, _room_id: &str) -> Result<(), BackendError> {
         Err(BackendError::NotAuthenticated)
     }
 

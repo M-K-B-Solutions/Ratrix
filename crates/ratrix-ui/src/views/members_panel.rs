@@ -1,0 +1,1005 @@
+//! Collapsible right-hand Room Members panel and power-level-gated moderation popover.
+
+use gpui::{
+    div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent,
+    SharedString, Window,
+};
+use ratrix_core::{
+    CoreCommand, RoomMemberItem, RoomMemberMembership, RoomMemberRole, RoomMembersSnapshot,
+};
+use ratrix_theme::{palette, spacing, typography};
+
+use crate::{
+    shell::RatrixShell,
+    style::{
+        mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb, mono_section_overline,
+    },
+    timeline_state::derive_monogram_initials,
+    views::call_stage::clamp_context_menu_position,
+};
+
+pub const MEMBERS_PANEL_WIDTH: f32 = 240.0;
+pub const MEMBER_POPOVER_WIDTH: f32 = 256.0;
+pub const MEMBER_POPOVER_HEIGHT: f32 = 228.0;
+
+/// Partitioned room members for the four monochrome sections in the Members panel.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GroupedRoomMembers<'a> {
+    pub admins: Vec<&'a RoomMemberItem>,
+    pub moderators: Vec<&'a RoomMemberItem>,
+    pub members: Vec<&'a RoomMemberItem>,
+    pub invited: Vec<&'a RoomMemberItem>,
+}
+
+impl<'a> GroupedRoomMembers<'a> {
+    /// Total number of joined members across Admins, Moderators, and Members.
+    #[inline]
+    pub fn joined_count(&self) -> usize {
+        self.admins.len() + self.moderators.len() + self.members.len()
+    }
+}
+
+/// Partitions a slice of sorted `RoomMemberItem`s into Admins, Moderators, Members, and Invited,
+/// preserving the input order within each bucket.
+pub fn group_room_members(members: &[RoomMemberItem]) -> GroupedRoomMembers<'_> {
+    let mut grouped = GroupedRoomMembers::default();
+    for member in members {
+        match member.membership {
+            RoomMemberMembership::Invited => grouped.invited.push(member),
+            RoomMemberMembership::Joined => match member.role {
+                RoomMemberRole::Admin => grouped.admins.push(member),
+                RoomMemberRole::Moderator => grouped.moderators.push(member),
+                RoomMemberRole::Member => grouped.members.push(member),
+            },
+        }
+    }
+    grouped
+}
+
+/// Destructive moderation action requiring two-step confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModerationActionKind {
+    Kick,
+    Ban,
+}
+
+/// Action visibility flags for the Member Action Popover, computed strictly from
+/// `RoomMembersSnapshot` permission helpers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemberPopoverPermissions {
+    pub can_message: bool,
+    pub can_kick: bool,
+    pub can_ban: bool,
+}
+
+impl MemberPopoverPermissions {
+    /// Computes which actions are available for `target` in `snapshot` for `local_user_id`.
+    pub fn compute(
+        snapshot: &RoomMembersSnapshot,
+        local_user_id: Option<&str>,
+        target: &RoomMemberItem,
+    ) -> Self {
+        Self {
+            can_message: local_user_id != Some(target.user_id.as_str()),
+            can_kick: snapshot.can_kick(local_user_id, target),
+            can_ban: snapshot.can_ban(local_user_id, target),
+        }
+    }
+
+    /// Returns `true` if at least one action button should be shown.
+    #[inline]
+    pub const fn has_any(self) -> bool {
+        self.can_message || self.can_kick || self.can_ban
+    }
+}
+
+/// Transient state for the floating Member Action Popover and its inline Kick/Ban confirmation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemberActionPopoverState {
+    pub room_id: String,
+    pub member: RoomMemberItem,
+    pub anchor_pos: (f32, f32),
+    pub pending_moderation: Option<ModerationActionKind>,
+}
+
+impl MemberActionPopoverState {
+    /// Opens a popover for `member` in `room_id` anchored at `(x, y)`.
+    pub fn open(room_id: String, member: RoomMemberItem, x: f32, y: f32) -> Option<Self> {
+        let trimmed_room = room_id.trim();
+        if trimmed_room.is_empty() || member.user_id.trim().is_empty() {
+            return None;
+        }
+        Some(Self {
+            room_id: trimmed_room.to_owned(),
+            member,
+            anchor_pos: (x, y),
+            pending_moderation: None,
+        })
+    }
+
+    /// Enters the two-step inline confirmation for Kick or Ban.
+    pub fn request_moderation(&mut self, kind: ModerationActionKind) {
+        self.pending_moderation = Some(kind);
+    }
+
+    /// Cancels the two-step inline confirmation back to the action list.
+    pub fn cancel_moderation(&mut self) {
+        self.pending_moderation = None;
+    }
+
+    /// Builds `CoreCommand::KickUser` or `CoreCommand::BanUser` with an optional trimmed reason.
+    pub fn build_moderation_command(&self, raw_reason: &str) -> Option<CoreCommand> {
+        let kind = self.pending_moderation?;
+        let trimmed = raw_reason.trim();
+        let reason = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        match kind {
+            ModerationActionKind::Kick => Some(CoreCommand::KickUser {
+                room_id: self.room_id.clone(),
+                user_id: self.member.user_id.clone(),
+                reason,
+            }),
+            ModerationActionKind::Ban => Some(CoreCommand::BanUser {
+                room_id: self.room_id.clone(),
+                user_id: self.member.user_id.clone(),
+                reason,
+            }),
+        }
+    }
+}
+
+#[inline]
+fn extract_mxid_localpart(user_id: &str) -> &str {
+    user_id.split(':').next().unwrap_or(user_id)
+}
+
+#[inline]
+fn role_badge_label(member: &RoomMemberItem) -> &'static str {
+    match member.membership {
+        RoomMemberMembership::Invited => "INVITED",
+        RoomMemberMembership::Joined => match member.role {
+            RoomMemberRole::Admin => "ADMIN",
+            RoomMemberRole::Moderator => "MODERATOR",
+            RoomMemberRole::Member => "MEMBER",
+        },
+    }
+}
+
+/// Renders the collapsible right-hand Room Members panel (or full-width drawer in Layout B).
+pub fn render_members_panel(
+    shell: &RatrixShell,
+    full_width: bool,
+    _window: &Window,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let state = shell.state();
+    let active_room_id = state.active_room_id.clone();
+    let own_user_id = state.auth.user_id().map(str::to_owned);
+    let snapshot = state.room_members_for(&active_room_id).cloned();
+    let is_loading = state.loading_members_room_id.as_deref() == Some(active_room_id.as_str());
+    let can_invite = snapshot
+        .as_ref()
+        .is_some_and(RoomMembersSnapshot::can_invite);
+
+    let grouped = snapshot
+        .as_ref()
+        .map(|s| group_room_members(&s.members))
+        .unwrap_or_default();
+    let header_title = if snapshot.is_some() {
+        format!("MEMBERS ({})", grouped.joined_count())
+    } else {
+        "MEMBERS".to_owned()
+    };
+
+    let container = if full_width {
+        div()
+            .id("members-panel-pane")
+            .relative()
+            .flex_1()
+            .w_full()
+            .h_full()
+    } else {
+        div()
+            .id("members-panel-pane")
+            .relative()
+            .w(px(MEMBERS_PANEL_WIDTH))
+            .flex_shrink_0()
+            .h_full()
+            .border_l_1()
+            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+    };
+
+    container
+        .flex()
+        .flex_col()
+        .min_h_0()
+        .bg(mono_rgb(palette::BG_ELEVATED))
+        // Panel Header
+        .child(
+            div()
+                .h(px(spacing::ROOM_HEADER_HEIGHT))
+                .flex_shrink_0()
+                .px(px(spacing::SPACE_3))
+                .border_b_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_XS))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(mono_rgb(palette::PURE_WHITE))
+                        .child(SharedString::from(header_title)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_1))
+                        .flex_shrink_0()
+                        .child(
+                            mono_ghost_button("members-refresh-btn", "↻").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.refresh_room_members(cx);
+                                },
+                            )),
+                        )
+                        .when(can_invite, |actions| {
+                            actions.child(
+                                mono_ghost_button("members-invite-toggle-btn", "+ INVITE")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_members_invite_bar(window, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            mono_ghost_button("members-close-btn", "X").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.close_members_panel(cx);
+                                },
+                            )),
+                        ),
+                ),
+        )
+        // Inline Invite Bar
+        .when(shell.members_invite_open && can_invite, |panel| {
+            panel.child(
+                div()
+                    .flex_shrink_0()
+                    .p(px(spacing::SPACE_2))
+                    .bg(mono_rgb(palette::BG_BASE))
+                    .border_b_1()
+                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::SPACE_2))
+                    .child(shell.members_invite_input.clone())
+                    .when_some(shell.members_invite_error.clone(), |bar, err| {
+                        bar.child(
+                            div()
+                                .p(px(spacing::SPACE_1))
+                                .bg(mono_rgb(palette::BG_ELEVATED))
+                                .border_1()
+                                .border_color(mono_rgb(palette::BORDER_STRONG))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::PURE_WHITE))
+                                .child(SharedString::from(err)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(spacing::SPACE_1))
+                            .child(
+                                mono_ghost_button("members-invite-cancel-btn", "CANCEL").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.close_members_invite_bar(cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                mono_cta_button("members-invite-send-btn", "SEND", true).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.submit_member_invite(window, cx);
+                                    }),
+                                ),
+                            ),
+                    ),
+            )
+        })
+        // Scrollable Member List Body
+        .child(
+            div()
+                .id("members-panel-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p(px(spacing::SPACE_2))
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_3))
+                .when(snapshot.is_none(), |body| {
+                    let msg = if is_loading {
+                        "Loading members..."
+                    } else {
+                        "No members loaded."
+                    };
+                    body.child(
+                        div()
+                            .py(px(spacing::SPACE_4))
+                            .px(px(spacing::SPACE_2))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child(msg),
+                    )
+                })
+                .when(snapshot.is_some(), |body| {
+                    let mut list = body;
+                    if !grouped.admins.is_empty() {
+                        list = list.child(render_member_section(
+                            format!("ADMINS — {}", grouped.admins.len()),
+                            &grouped.admins,
+                            &active_room_id,
+                            own_user_id.as_deref(),
+                            cx,
+                        ));
+                    }
+                    if !grouped.moderators.is_empty() {
+                        list = list.child(render_member_section(
+                            format!("MODERATORS — {}", grouped.moderators.len()),
+                            &grouped.moderators,
+                            &active_room_id,
+                            own_user_id.as_deref(),
+                            cx,
+                        ));
+                    }
+                    if !grouped.members.is_empty() {
+                        list = list.child(render_member_section(
+                            format!("MEMBERS — {}", grouped.members.len()),
+                            &grouped.members,
+                            &active_room_id,
+                            own_user_id.as_deref(),
+                            cx,
+                        ));
+                    }
+                    if !grouped.invited.is_empty() {
+                        list = list.child(render_member_section(
+                            format!("INVITED — {}", grouped.invited.len()),
+                            &grouped.invited,
+                            &active_room_id,
+                            own_user_id.as_deref(),
+                            cx,
+                        ));
+                    }
+                    list
+                }),
+        )
+        .into_any_element()
+}
+
+fn render_member_section(
+    header: String,
+    members: &[&RoomMemberItem],
+    room_id: &str,
+    own_user_id: Option<&str>,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let mut section = div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_1))
+        .child(mono_section_overline(header).px(px(spacing::SPACE_1)));
+
+    for (ix, member) in members.iter().enumerate() {
+        let member_owned = (*member).clone();
+        let member_for_right = member_owned.clone();
+        let room_for_left = room_id.to_owned();
+        let room_for_right = room_id.to_owned();
+        let is_self = own_user_id == Some(member.user_id.as_str());
+
+        let secondary_label = if is_self {
+            "(you)".to_owned()
+        } else {
+            extract_mxid_localpart(&member.user_id).to_owned()
+        };
+
+        let right_tag = if member.membership == RoomMemberMembership::Invited {
+            Some("INVITED".to_owned())
+        } else if matches!(
+            member.role,
+            RoomMemberRole::Admin | RoomMemberRole::Moderator
+        ) {
+            Some(member.power_level.to_string())
+        } else {
+            None
+        };
+
+        let row_id = SharedString::from(format!("member-row-{}-{}", ix, member.user_id));
+
+        section = section.child(
+            div()
+                .id(row_id)
+                .cursor_pointer()
+                .px(px(spacing::SPACE_1))
+                .py(px(spacing::SPACE_1))
+                .bg(mono_rgb(palette::BG_ELEVATED))
+                .hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+                .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_2))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_member_action_popover(
+                            room_for_left.clone(),
+                            member_owned.clone(),
+                            f32::from(ev.position.x),
+                            f32::from(ev.position.y),
+                            cx,
+                        );
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_member_action_popover(
+                            room_for_right.clone(),
+                            member_for_right.clone(),
+                            f32::from(ev.position.x),
+                            f32::from(ev.position.y),
+                            cx,
+                        );
+                    }),
+                )
+                .child(mono_avatar_tile(
+                    derive_monogram_initials(&member.display_name),
+                    24.0,
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(typography::FONT_UI_SANS)
+                                .text_size(px(typography::TEXT_SM))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                .child(SharedString::from(member.display_name.clone())),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(SharedString::from(secondary_label)),
+                        ),
+                )
+                .when_some(right_tag, |row, tag| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(spacing::SPACE_1))
+                            .border_1()
+                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                            .child(SharedString::from(tag)),
+                    )
+                }),
+        );
+    }
+
+    section.into_any_element()
+}
+
+/// Renders the floating Member Action Popover anchored near the clicked member row.
+pub fn render_member_action_popover(
+    shell: &RatrixShell,
+    window: &Window,
+    cx: &mut Context<RatrixShell>,
+) -> Option<AnyElement> {
+    let popover = shell.member_action_popover.as_ref()?;
+    let state = shell.state();
+    let own_user_id = state.auth.user_id();
+    let snapshot = state.room_members_for(&popover.room_id)?;
+
+    let (raw_x, raw_y) = popover.anchor_pos;
+    let viewport = window.viewport_size();
+    let (x, y) = clamp_context_menu_position(
+        raw_x - MEMBER_POPOVER_WIDTH + 16.0,
+        raw_y + 10.0,
+        MEMBER_POPOVER_WIDTH,
+        MEMBER_POPOVER_HEIGHT,
+        f32::from(viewport.width),
+        f32::from(viewport.height),
+    );
+
+    let member = &popover.member;
+    let is_self = own_user_id == Some(member.user_id.as_str());
+    let perms = MemberPopoverPermissions::compute(snapshot, own_user_id, member);
+    let role_label = role_badge_label(member);
+    let pl_label = format!("PL {}", member.power_level);
+    let target_mxid = member.user_id.clone();
+
+    Some(
+        div()
+            .id("member-action-popover-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_member_action_popover(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.close_member_action_popover(cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("member-action-popover-card")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(MEMBER_POPOVER_WIDTH))
+                    .bg(mono_rgb(palette::BG_ELEVATED))
+                    .border_1()
+                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                    .p(px(spacing::SPACE_2))
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::SPACE_2))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    // Popover Header: display_name, full MXID, role + PL
+                    .child(
+                        div()
+                            .pb(px(spacing::SPACE_2))
+                            .border_b_1()
+                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                            .flex()
+                            .flex_col()
+                            .gap(px(spacing::SPACE_MICRO))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(typography::FONT_UI_SANS)
+                                    .text_size(px(typography::TEXT_SM))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                                    .child(SharedString::from(member.display_name.clone())),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child(SharedString::from(member.user_id.clone())),
+                            )
+                            .child(
+                                div()
+                                    .pt(px(spacing::SPACE_MICRO))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::SPACE_2))
+                                    .child(
+                                        div()
+                                            .px(px(spacing::SPACE_1))
+                                            .border_1()
+                                            .border_color(mono_rgb(palette::BORDER_STRONG))
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_2XS))
+                                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                            .child(role_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_2XS))
+                                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                                            .child(SharedString::from(pl_label)),
+                                    ),
+                            ),
+                    )
+                    // Body: either two-step Kick/Ban confirmation or action buttons
+                    .when_some(popover.pending_moderation, |card, kind| {
+                        let prompt = match kind {
+                            ModerationActionKind::Kick => {
+                                format!("Kick {}?", member.display_name)
+                            }
+                            ModerationActionKind::Ban => {
+                                format!("Ban {}?", member.display_name)
+                            }
+                        };
+                        let confirm_label = match kind {
+                            ModerationActionKind::Kick => "CONFIRM KICK",
+                            ModerationActionKind::Ban => "CONFIRM BAN",
+                        };
+                        card.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(spacing::SPACE_2))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .child(SharedString::from(prompt)),
+                                )
+                                .child(shell.member_moderation_reason_input.clone())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(spacing::SPACE_1))
+                                        .child(
+                                            mono_ghost_button(
+                                                "member-moderation-cancel-btn",
+                                                "CANCEL",
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.cancel_member_moderation(cx);
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            mono_cta_button(
+                                                "member-moderation-confirm-btn",
+                                                confirm_label,
+                                                true,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.confirm_member_moderation(window, cx);
+                                                }),
+                                            ),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(popover.pending_moderation.is_none(), |card| {
+                        card.when(perms.has_any(), |c| {
+                            c.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(spacing::SPACE_1))
+                                    .when(perms.can_message, |actions| {
+                                        let dm_user = target_mxid.clone();
+                                        actions.child(
+                                            render_popover_action_row(
+                                                "member-action-message-btn",
+                                                "[MESSAGE]",
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.start_dm_with_member(dm_user.clone(), cx);
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .when(perms.can_kick, |actions| {
+                                        actions.child(
+                                            render_popover_action_row(
+                                                "member-action-kick-btn",
+                                                "[KICK]",
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.request_member_moderation(
+                                                        ModerationActionKind::Kick,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .when(perms.can_ban, |actions| {
+                                        actions.child(
+                                            render_popover_action_row(
+                                                "member-action-ban-btn",
+                                                "[BAN]",
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.request_member_moderation(
+                                                        ModerationActionKind::Ban,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                    }),
+                            )
+                        })
+                        .when(!perms.has_any(), |c| {
+                            let footer = if is_self {
+                                "You"
+                            } else {
+                                "No moderation actions available"
+                            };
+                            c.child(
+                                div()
+                                    .px(px(spacing::SPACE_1))
+                                    .py(px(spacing::SPACE_MICRO))
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child(footer),
+                            )
+                        })
+                    }),
+            )
+            .into_any_element(),
+    )
+}
+
+fn render_popover_action_row(
+    id: impl Into<SharedString>,
+    label: &'static str,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id.into())
+        .cursor_pointer()
+        .w_full()
+        .px(px(spacing::SPACE_2))
+        .py(px(spacing::SPACE_1))
+        .bg(mono_rgb(palette::BG_ELEVATED))
+        .text_color(mono_rgb(palette::TEXT_PRIMARY))
+        .hover(|s| {
+            s.bg(mono_rgb(palette::BG_HOVER))
+                .text_color(mono_rgb(palette::PURE_WHITE))
+        })
+        .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
+        .child(
+            div()
+                .font_family(typography::FONT_TABULAR_MONO)
+                .text_size(px(typography::TEXT_XS))
+                .font_weight(FontWeight::BOLD)
+                .child(label),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_member(
+        user_id: &str,
+        display_name: &str,
+        membership: RoomMemberMembership,
+        power_level: i64,
+        role: RoomMemberRole,
+    ) -> RoomMemberItem {
+        RoomMemberItem {
+            user_id: user_id.to_owned(),
+            display_name: display_name.to_owned(),
+            avatar_url: None,
+            membership,
+            power_level,
+            role,
+        }
+    }
+
+    #[test]
+    fn group_room_members_partitions_buckets_and_preserves_order() {
+        let members = vec![
+            mk_member(
+                "@admin1:m.org",
+                "Admin One",
+                RoomMemberMembership::Joined,
+                100,
+                RoomMemberRole::Admin,
+            ),
+            mk_member(
+                "@admin2:m.org",
+                "Admin Two",
+                RoomMemberMembership::Joined,
+                100,
+                RoomMemberRole::Admin,
+            ),
+            mk_member(
+                "@mod1:m.org",
+                "Mod One",
+                RoomMemberMembership::Joined,
+                50,
+                RoomMemberRole::Moderator,
+            ),
+            mk_member(
+                "@user1:m.org",
+                "User One",
+                RoomMemberMembership::Joined,
+                0,
+                RoomMemberRole::Member,
+            ),
+            mk_member(
+                "@user2:m.org",
+                "User Two",
+                RoomMemberMembership::Joined,
+                0,
+                RoomMemberRole::Member,
+            ),
+            mk_member(
+                "@inv1:m.org",
+                "Inv One",
+                RoomMemberMembership::Invited,
+                0,
+                RoomMemberRole::Member,
+            ),
+            mk_member(
+                "@inv2:m.org",
+                "Inv Admin",
+                RoomMemberMembership::Invited,
+                100,
+                RoomMemberRole::Admin,
+            ),
+        ];
+
+        let grouped = group_room_members(&members);
+        assert_eq!(grouped.joined_count(), 5);
+        assert_eq!(
+            grouped
+                .admins
+                .iter()
+                .map(|m| m.user_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["@admin1:m.org", "@admin2:m.org"]
+        );
+        assert_eq!(
+            grouped
+                .moderators
+                .iter()
+                .map(|m| m.user_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["@mod1:m.org"]
+        );
+        assert_eq!(
+            grouped
+                .members
+                .iter()
+                .map(|m| m.user_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["@user1:m.org", "@user2:m.org"]
+        );
+        assert_eq!(
+            grouped
+                .invited
+                .iter()
+                .map(|m| m.user_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["@inv1:m.org", "@inv2:m.org"]
+        );
+    }
+
+    #[test]
+    fn member_popover_permissions_respect_self_and_snapshot_power_levels() {
+        let self_mod = mk_member(
+            "@me:m.org",
+            "Me",
+            RoomMemberMembership::Joined,
+            50,
+            RoomMemberRole::Moderator,
+        );
+        let peer_member = mk_member(
+            "@bob:m.org",
+            "Bob",
+            RoomMemberMembership::Joined,
+            0,
+            RoomMemberRole::Member,
+        );
+        let peer_admin = mk_member(
+            "@admin:m.org",
+            "Admin",
+            RoomMemberMembership::Joined,
+            100,
+            RoomMemberRole::Admin,
+        );
+
+        let snap = RoomMembersSnapshot {
+            members: vec![self_mod.clone(), peer_member.clone(), peer_admin.clone()],
+            local_power_level: 50,
+            invite_level: 50,
+            kick_level: 50,
+            ban_level: 75,
+        };
+
+        // Self: no message, kick, or ban
+        let self_perms = MemberPopoverPermissions::compute(&snap, Some("@me:m.org"), &self_mod);
+        assert!(!self_perms.can_message);
+        assert!(!self_perms.can_kick);
+        assert!(!self_perms.can_ban);
+        assert!(!self_perms.has_any());
+
+        // Lower-PL peer: can message and kick, cannot ban (ban_level = 75 > 50)
+        let bob_perms = MemberPopoverPermissions::compute(&snap, Some("@me:m.org"), &peer_member);
+        assert!(bob_perms.can_message);
+        assert!(bob_perms.can_kick);
+        assert!(!bob_perms.can_ban);
+        assert!(bob_perms.has_any());
+
+        // Higher-PL peer: can message only
+        let admin_perms = MemberPopoverPermissions::compute(&snap, Some("@me:m.org"), &peer_admin);
+        assert!(admin_perms.can_message);
+        assert!(!admin_perms.can_kick);
+        assert!(!admin_perms.can_ban);
+        assert!(admin_perms.has_any());
+    }
+
+    #[test]
+    fn member_action_popover_two_step_kick_ban_transitions_and_reason_trimming() {
+        let target = mk_member(
+            "@bob:m.org",
+            "Bob",
+            RoomMemberMembership::Joined,
+            0,
+            RoomMemberRole::Member,
+        );
+        assert!(
+            MemberActionPopoverState::open("  ".to_owned(), target.clone(), 10.0, 20.0).is_none()
+        );
+
+        let mut popover =
+            MemberActionPopoverState::open("!room:m.org".to_owned(), target, 100.0, 200.0)
+                .expect("valid popover");
+        assert_eq!(popover.pending_moderation, None);
+        assert_eq!(popover.build_moderation_command("spam"), None);
+
+        popover.request_moderation(ModerationActionKind::Kick);
+        assert_eq!(popover.pending_moderation, Some(ModerationActionKind::Kick));
+        assert_eq!(
+            popover.build_moderation_command("   "),
+            Some(CoreCommand::KickUser {
+                room_id: "!room:m.org".to_owned(),
+                user_id: "@bob:m.org".to_owned(),
+                reason: None,
+            })
+        );
+
+        popover.cancel_moderation();
+        assert_eq!(popover.pending_moderation, None);
+
+        popover.request_moderation(ModerationActionKind::Ban);
+        assert_eq!(
+            popover.build_moderation_command("  spamming links  "),
+            Some(CoreCommand::BanUser {
+                room_id: "!room:m.org".to_owned(),
+                user_id: "@bob:m.org".to_owned(),
+                reason: Some("spamming links".to_owned()),
+            })
+        );
+    }
+}

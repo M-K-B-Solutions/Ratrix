@@ -1049,6 +1049,217 @@ pub struct RoomTimelineState {
     pub pending_edits: BTreeMap<String, PendingEdit>,
 }
 
+/// Role derived from a Matrix room member's power level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RoomMemberRole {
+    Admin,
+    Moderator,
+    Member,
+}
+
+/// Membership state for a member entry in the room members panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RoomMemberMembership {
+    Joined,
+    Invited,
+}
+
+/// Cached room member entry with resolved display label and Matrix power level.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomMemberItem {
+    pub user_id: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub membership: RoomMemberMembership,
+    pub power_level: i64,
+    pub role: RoomMemberRole,
+}
+
+/// Cached room members list and power-level thresholds for permission gating.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RoomMembersSnapshot {
+    pub members: Vec<RoomMemberItem>,
+    pub local_power_level: i64,
+    pub invite_level: i64,
+    pub kick_level: i64,
+    pub ban_level: i64,
+}
+
+/// Classifies a Matrix power level into a coarse UI role (`Admin`, `Moderator`, `Member`).
+pub fn classify_member_role(power_level: i64) -> RoomMemberRole {
+    if power_level >= 100 {
+        RoomMemberRole::Admin
+    } else if power_level >= 50 {
+        RoomMemberRole::Moderator
+    } else {
+        RoomMemberRole::Member
+    }
+}
+
+/// Sorts room members deterministically:
+/// `Joined` before `Invited`, then `role` (`Admin`, `Moderator`, `Member`),
+/// then `power_level` descending, then case-insensitive `display_name` ascending,
+/// then `user_id` ascending.
+pub fn sort_room_members(members: &mut [RoomMemberItem]) {
+    members.sort_by(|a, b| {
+        a.membership
+            .cmp(&b.membership)
+            .then_with(|| a.role.cmp(&b.role))
+            .then_with(|| b.power_level.cmp(&a.power_level))
+            .then_with(|| {
+                a.display_name
+                    .to_lowercase()
+                    .cmp(&b.display_name.to_lowercase())
+            })
+            .then_with(|| a.user_id.cmp(&b.user_id))
+    });
+}
+
+impl RoomMembersSnapshot {
+    /// Returns `true` if the local user has sufficient power level to invite users.
+    pub fn can_invite(&self) -> bool {
+        self.local_power_level >= self.invite_level
+    }
+
+    fn can_moderate_target(
+        &self,
+        local_user_id: Option<&str>,
+        target: &RoomMemberItem,
+        required_level: i64,
+    ) -> bool {
+        if local_user_id == Some(target.user_id.as_str()) {
+            return false;
+        }
+        self.local_power_level >= required_level && self.local_power_level > target.power_level
+    }
+
+    /// Returns `true` if the local user can kick `target` (cannot kick self; requires
+    /// `local_power_level >= kick_level` and strictly higher power level than `target`).
+    pub fn can_kick(&self, local_user_id: Option<&str>, target: &RoomMemberItem) -> bool {
+        self.can_moderate_target(local_user_id, target, self.kick_level)
+    }
+
+    /// Returns `true` if the local user can ban `target` (cannot ban self; requires
+    /// `local_power_level >= ban_level` and strictly higher power level than `target`).
+    pub fn can_ban(&self, local_user_id: Option<&str>, target: &RoomMemberItem) -> bool {
+        self.can_moderate_target(local_user_id, target, self.ban_level)
+    }
+}
+
+/// Matrix room join rule mode exposed in the Room Settings modal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoomJoinRuleMode {
+    Invite,
+    Public,
+    Restricted { allow_space_id: String },
+    Knock,
+    Other(String),
+}
+
+/// Action requested against a room's directory aliases or `m.room.canonical_alias` state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoomAliasAction {
+    Add { alias: String },
+    Remove { alias: String },
+    SetCanonical { alias: Option<String> },
+}
+
+/// Power-level-derived edit permissions for the Room Settings modal.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RoomSettingsPermissions {
+    pub can_edit_name: bool,
+    pub can_edit_topic: bool,
+    pub can_edit_avatar: bool,
+    pub can_edit_join_rules: bool,
+    pub can_edit_aliases: bool,
+    pub can_enable_encryption: bool,
+}
+
+/// Cached per-room settings snapshot fetched from the Matrix SDK / homeserver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomSettingsSnapshot {
+    pub room_id: String,
+    pub name: String,
+    pub topic: String,
+    pub avatar_url: Option<String>,
+    pub join_rule: RoomJoinRuleMode,
+    pub canonical_alias: Option<String>,
+    pub alt_aliases: Vec<String>,
+    pub is_encrypted: bool,
+    pub permissions: RoomSettingsPermissions,
+}
+
+fn validate_sigil_matrix_id(
+    raw: &str,
+    sigil: char,
+    label: &str,
+    example: &str,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("Enter a {label} ({example})."));
+    }
+    if trimmed.len() > MAX_MXID_LEN {
+        return Err(format!("{label} must be {MAX_MXID_LEN} bytes or fewer."));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "{label} cannot contain spaces or control characters."
+        ));
+    }
+    let Some(rest) = trimmed.strip_prefix(sigil) else {
+        return Err(format!("Invalid {label} `{trimmed}` (expected {example})."));
+    };
+    let Some((localpart, server)) = rest.split_once(':') else {
+        return Err(format!(
+            "{label} `{trimmed}` must include `:server` (e.g. {example})."
+        ));
+    };
+    if localpart.is_empty() {
+        return Err(format!("{label} localpart cannot be empty."));
+    }
+    if !is_valid_server_name(server) {
+        return Err(format!(
+            "{label} `{trimmed}` has an invalid server name `{server}`."
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validates and normalizes a Matrix room alias (`#localpart:server[:port]`).
+pub fn validate_room_alias(raw: &str) -> Result<String, String> {
+    validate_sigil_matrix_id(raw, '#', "room alias", "#room:server")
+}
+
+/// Validates and normalizes a Matrix room or Space ID (`!id:server[:port]`).
+pub fn validate_room_id(raw: &str) -> Result<String, String> {
+    validate_sigil_matrix_id(raw, '!', "Space or room ID", "!id:server")
+}
+
+/// Computes Room Settings edit permissions from the local user's power level,
+/// the room's `state_default`, and per-state-event overrides.
+pub fn compute_room_settings_permissions(
+    local_power_level: i64,
+    state_default: i64,
+    event_levels: &BTreeMap<String, i64>,
+) -> RoomSettingsPermissions {
+    let can_send_state = |event_type: &str| {
+        let required = event_levels
+            .get(event_type)
+            .copied()
+            .unwrap_or(state_default);
+        local_power_level >= required
+    };
+    RoomSettingsPermissions {
+        can_edit_name: can_send_state("m.room.name"),
+        can_edit_topic: can_send_state("m.room.topic"),
+        can_edit_avatar: can_send_state("m.room.avatar"),
+        can_edit_join_rules: can_send_state("m.room.join_rules"),
+        can_edit_aliases: can_send_state("m.room.canonical_alias"),
+        can_enable_encryption: can_send_state("m.room.encryption"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1476,5 +1687,205 @@ mod tests {
                 "expected invalid target error for {bad}"
             );
         }
+    }
+
+    fn make_member(
+        user_id: &str,
+        display_name: &str,
+        membership: RoomMemberMembership,
+        power_level: i64,
+    ) -> RoomMemberItem {
+        RoomMemberItem {
+            user_id: user_id.to_owned(),
+            display_name: display_name.to_owned(),
+            avatar_url: None,
+            membership,
+            power_level,
+            role: classify_member_role(power_level),
+        }
+    }
+
+    #[test]
+    fn classify_member_role_boundaries() {
+        assert_eq!(classify_member_role(i64::MAX), RoomMemberRole::Admin);
+        assert_eq!(classify_member_role(150), RoomMemberRole::Admin);
+        assert_eq!(classify_member_role(100), RoomMemberRole::Admin);
+        assert_eq!(classify_member_role(99), RoomMemberRole::Moderator);
+        assert_eq!(classify_member_role(50), RoomMemberRole::Moderator);
+        assert_eq!(classify_member_role(49), RoomMemberRole::Member);
+        assert_eq!(classify_member_role(0), RoomMemberRole::Member);
+        assert_eq!(classify_member_role(-10), RoomMemberRole::Member);
+    }
+
+    #[test]
+    fn room_members_snapshot_permission_helpers_enforce_thresholds_and_self_guard() {
+        let local = "@mod:hs";
+        let self_member = make_member(local, "Mod", RoomMemberMembership::Joined, 50);
+        let peer_mod = make_member("@mod2:hs", "Mod 2", RoomMemberMembership::Joined, 50);
+        let admin = make_member("@admin:hs", "Admin", RoomMemberMembership::Joined, 100);
+        let regular = make_member("@alice:hs", "Alice", RoomMemberMembership::Joined, 0);
+
+        let snap = RoomMembersSnapshot {
+            members: vec![
+                self_member.clone(),
+                peer_mod.clone(),
+                admin.clone(),
+                regular.clone(),
+            ],
+            local_power_level: 50,
+            invite_level: 50,
+            kick_level: 50,
+            ban_level: 60,
+        };
+
+        assert!(snap.can_invite());
+        // Cannot kick self even when local_power_level >= kick_level
+        assert!(!snap.can_kick(Some(local), &self_member));
+        // Cannot kick equal or higher power level
+        assert!(!snap.can_kick(Some(local), &peer_mod));
+        assert!(!snap.can_kick(Some(local), &admin));
+        // Can kick strictly lower power level
+        assert!(snap.can_kick(Some(local), &regular));
+        // Cannot ban when local_power_level < ban_level
+        assert!(!snap.can_ban(Some(local), &regular));
+        assert!(!snap.can_ban(Some(local), &self_member));
+
+        let low_invite_snap = RoomMembersSnapshot {
+            local_power_level: 10,
+            invite_level: 50,
+            kick_level: 50,
+            ban_level: 50,
+            members: vec![regular.clone()],
+        };
+        assert!(!low_invite_snap.can_invite());
+        assert!(!low_invite_snap.can_kick(Some(local), &regular));
+        assert!(!low_invite_snap.can_ban(Some(local), &regular));
+
+        let admin_snap = RoomMembersSnapshot {
+            local_power_level: 100,
+            invite_level: 0,
+            kick_level: 50,
+            ban_level: 50,
+            members: vec![peer_mod.clone(), admin.clone(), regular.clone()],
+        };
+        assert!(admin_snap.can_invite());
+        assert!(admin_snap.can_kick(Some("@admin:hs"), &peer_mod));
+        assert!(admin_snap.can_ban(Some("@admin:hs"), &peer_mod));
+        assert!(admin_snap.can_ban(Some("@admin:hs"), &regular));
+        assert!(!admin_snap.can_ban(Some("@admin:hs"), &admin));
+    }
+
+    #[test]
+    fn sort_room_members_orders_deterministically() {
+        let mut members = vec![
+            make_member("@inv_admin:hs", "Zed", RoomMemberMembership::Invited, 100),
+            make_member("@mem_b:hs", "bob", RoomMemberMembership::Joined, 0),
+            make_member("@mem_a2:hs", "Alice", RoomMemberMembership::Joined, 0),
+            make_member("@mem_a1:hs", "alice", RoomMemberMembership::Joined, 0),
+            make_member("@mod_low:hs", "Charlie", RoomMemberMembership::Joined, 50),
+            make_member("@mod_high:hs", "Dave", RoomMemberMembership::Joined, 75),
+            make_member("@admin_b:hs", "Beta", RoomMemberMembership::Joined, 100),
+            make_member("@admin_a:hs", "Alpha", RoomMemberMembership::Joined, 120),
+            make_member("@inv_mem:hs", "Amy", RoomMemberMembership::Invited, 0),
+        ];
+
+        sort_room_members(&mut members);
+
+        let ids: Vec<&str> = members.iter().map(|m| m.user_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "@admin_a:hs",
+                "@admin_b:hs",
+                "@mod_high:hs",
+                "@mod_low:hs",
+                "@mem_a1:hs",
+                "@mem_a2:hs",
+                "@mem_b:hs",
+                "@inv_admin:hs",
+                "@inv_mem:hs",
+            ]
+        );
+    }
+
+    #[test]
+    fn validate_room_alias_and_room_id_enforce_matrix_format() {
+        assert_eq!(
+            validate_room_alias("  #general:matrix.org  ").unwrap(),
+            "#general:matrix.org"
+        );
+        assert_eq!(
+            validate_room_alias("#voice-1:hs.example.com:8448").unwrap(),
+            "#voice-1:hs.example.com:8448"
+        );
+        assert!(validate_room_alias("").is_err());
+        assert!(validate_room_alias("general:matrix.org").is_err());
+        assert!(validate_room_alias("#:matrix.org").is_err());
+        assert!(validate_room_alias("#general").is_err());
+        assert!(validate_room_alias("#bad alias:matrix.org").is_err());
+        assert!(validate_room_alias("#general:bad server").is_err());
+        let overlong = format!("#{}:matrix.org", "a".repeat(250));
+        assert!(validate_room_alias(&overlong).is_err());
+
+        assert_eq!(
+            validate_room_id("  !space123:matrix.org ").unwrap(),
+            "!space123:matrix.org"
+        );
+        assert!(validate_room_id("#alias:matrix.org").is_err());
+        assert!(validate_room_id("!space123").is_err());
+        assert!(validate_room_id("!:matrix.org").is_err());
+    }
+
+    #[test]
+    fn compute_room_settings_permissions_uses_state_default_and_overrides() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("m.room.topic".to_owned(), 10);
+        overrides.insert("m.room.encryption".to_owned(), 100);
+
+        let mod_perms = compute_room_settings_permissions(50, 50, &overrides);
+        assert!(mod_perms.can_edit_name);
+        assert!(mod_perms.can_edit_topic);
+        assert!(mod_perms.can_edit_avatar);
+        assert!(mod_perms.can_edit_join_rules);
+        assert!(mod_perms.can_edit_aliases);
+        assert!(!mod_perms.can_enable_encryption);
+
+        let member_perms = compute_room_settings_permissions(20, 50, &overrides);
+        assert!(!member_perms.can_edit_name);
+        assert!(member_perms.can_edit_topic);
+        assert!(!member_perms.can_edit_avatar);
+        assert!(!member_perms.can_edit_join_rules);
+        assert!(!member_perms.can_edit_aliases);
+        assert!(!member_perms.can_enable_encryption);
+
+        let admin_perms = compute_room_settings_permissions(100, 50, &overrides);
+        assert!(admin_perms.can_enable_encryption);
+    }
+
+    #[test]
+    fn room_settings_snapshot_serde_roundtrip() {
+        let snapshot = RoomSettingsSnapshot {
+            room_id: "!room:matrix.org".to_owned(),
+            name: "General".to_owned(),
+            topic: "Topic".to_owned(),
+            avatar_url: Some("mxc://matrix.org/abc".to_owned()),
+            join_rule: RoomJoinRuleMode::Restricted {
+                allow_space_id: "!space:matrix.org".to_owned(),
+            },
+            canonical_alias: Some("#general:matrix.org".to_owned()),
+            alt_aliases: vec!["#alt:matrix.org".to_owned()],
+            is_encrypted: true,
+            permissions: RoomSettingsPermissions {
+                can_edit_name: true,
+                can_edit_topic: true,
+                can_edit_avatar: false,
+                can_edit_join_rules: true,
+                can_edit_aliases: false,
+                can_enable_encryption: true,
+            },
+        };
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let decoded: RoomSettingsSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, snapshot);
     }
 }

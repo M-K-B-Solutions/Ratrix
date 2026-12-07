@@ -1070,6 +1070,141 @@ fn spawn_backend_effect<B: MatrixBackend>(
                         .await;
                 }
             }
+            BackendEffect::FetchRoomMembers { room_id } => {
+                refresh_and_emit_room_members(backend.as_ref(), &evt_tx, room_id).await;
+            }
+            BackendEffect::InviteUserToRoom { room_id, user_id } => {
+                match backend.invite_user_to_room(&room_id, &user_id).await {
+                    Ok(()) => {
+                        refresh_and_emit_room_members(backend.as_ref(), &evt_tx, room_id).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "invite_user".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::KickUser {
+                room_id,
+                user_id,
+                reason,
+            } => match backend.kick_user(&room_id, &user_id, reason).await {
+                Ok(()) => {
+                    refresh_and_emit_room_members(backend.as_ref(), &evt_tx, room_id).await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "kick_user".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
+            BackendEffect::BanUser {
+                room_id,
+                user_id,
+                reason,
+            } => match backend.ban_user(&room_id, &user_id, reason).await {
+                Ok(()) => {
+                    refresh_and_emit_room_members(backend.as_ref(), &evt_tx, room_id).await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "ban_user".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
+            BackendEffect::FetchRoomSettings { room_id } => {
+                refresh_and_emit_room_settings(backend.as_ref(), &evt_tx, room_id).await;
+            }
+            BackendEffect::UpdateRoomProfile {
+                room_id,
+                name,
+                topic,
+            } => match backend.update_room_profile(&room_id, name, topic).await {
+                Ok(()) => {
+                    refresh_and_emit_room_settings(backend.as_ref(), &evt_tx, room_id).await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "update_room_profile".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
+            BackendEffect::SetRoomAvatar { room_id, file_path } => {
+                match backend
+                    .set_room_avatar(&room_id, std::path::PathBuf::from(file_path))
+                    .await
+                {
+                    Ok(()) => {
+                        refresh_and_emit_room_settings(backend.as_ref(), &evt_tx, room_id).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "set_room_avatar".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::UpdateRoomJoinRule { room_id, join_rule } => {
+                match backend.update_room_join_rule(&room_id, join_rule).await {
+                    Ok(()) => {
+                        refresh_and_emit_room_settings(backend.as_ref(), &evt_tx, room_id).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "update_room_join_rule".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::ManageRoomAlias { room_id, action } => {
+                match backend.manage_room_alias(&room_id, action).await {
+                    Ok(()) => {
+                        refresh_and_emit_room_settings(backend.as_ref(), &evt_tx, room_id).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "manage_room_alias".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::EnableRoomEncryption { room_id } => {
+                match backend.enable_room_encryption(&room_id).await {
+                    Ok(()) => {
+                        refresh_and_emit_room_settings(backend.as_ref(), &evt_tx, room_id).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "enable_room_encryption".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
             BackendEffect::PaginateBack { room_id, limit } => {
                 match backend.paginate_back(&room_id, limit).await {
                     Ok(batch) => {
@@ -1729,6 +1864,50 @@ fn spawn_backend_effect<B: MatrixBackend>(
     });
 }
 
+async fn refresh_and_emit_room_members<B: MatrixBackend>(
+    backend: &B,
+    evt_tx: &flume::Sender<BackendEvent>,
+    room_id: String,
+) {
+    match backend.fetch_room_members(&room_id).await {
+        Ok(snapshot) => {
+            let _ = evt_tx
+                .send_async(BackendEvent::RoomMembersUpdated { room_id, snapshot })
+                .await;
+        }
+        Err(err) => {
+            let _ = evt_tx
+                .send_async(BackendEvent::Error {
+                    scope: "fetch_room_members".to_owned(),
+                    message: err.to_string(),
+                })
+                .await;
+        }
+    }
+}
+
+async fn refresh_and_emit_room_settings<B: MatrixBackend>(
+    backend: &B,
+    evt_tx: &flume::Sender<BackendEvent>,
+    room_id: String,
+) {
+    match backend.fetch_room_settings(&room_id).await {
+        Ok(snapshot) => {
+            let _ = evt_tx
+                .send_async(BackendEvent::RoomSettingsUpdated { room_id, snapshot })
+                .await;
+        }
+        Err(err) => {
+            let _ = evt_tx
+                .send_async(BackendEvent::Error {
+                    scope: "fetch_room_settings".to_owned(),
+                    message: err.to_string(),
+                })
+                .await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -1773,6 +1952,12 @@ mod tests {
         mock_hierarchy_responses:
             StdMutex<std::collections::HashMap<String, Vec<crate::domain::SpaceChildPreview>>>,
         recorded_joined_space_rooms: StdMutex<Vec<(String, Vec<String>)>>,
+        mock_room_members:
+            StdMutex<std::collections::HashMap<String, crate::domain::RoomMembersSnapshot>>,
+        recorded_moderation_ops: StdMutex<Vec<String>>,
+        mock_room_settings:
+            StdMutex<std::collections::HashMap<String, crate::domain::RoomSettingsSnapshot>>,
+        fail_room_settings_op: StdMutex<Option<String>>,
     }
 
     impl MatrixBackend for MockMatrixBackend {
@@ -1995,6 +2180,281 @@ mod tests {
         }
 
         async fn decline_invite(&self, _room_id: &str) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        async fn fetch_room_members(
+            &self,
+            room_id: &str,
+        ) -> Result<crate::domain::RoomMembersSnapshot, BackendError> {
+            Ok(self
+                .mock_room_members
+                .lock()
+                .expect("lock mock_room_members")
+                .get(room_id)
+                .cloned()
+                .unwrap_or_default())
+        }
+
+        async fn invite_user_to_room(
+            &self,
+            room_id: &str,
+            user_id: &str,
+        ) -> Result<(), BackendError> {
+            self.recorded_moderation_ops
+                .lock()
+                .expect("lock recorded_moderation_ops")
+                .push(format!("invite:{room_id}:{user_id}"));
+            let mut map = self
+                .mock_room_members
+                .lock()
+                .expect("lock mock_room_members");
+            let snap = map.entry(room_id.to_owned()).or_default();
+            snap.members.push(crate::domain::RoomMemberItem {
+                user_id: user_id.to_owned(),
+                display_name: crate::domain::format_display_label(None, user_id),
+                avatar_url: None,
+                membership: crate::domain::RoomMemberMembership::Invited,
+                power_level: 0,
+                role: crate::domain::classify_member_role(0),
+            });
+            crate::domain::sort_room_members(&mut snap.members);
+            Ok(())
+        }
+
+        async fn kick_user(
+            &self,
+            room_id: &str,
+            user_id: &str,
+            reason: Option<String>,
+        ) -> Result<(), BackendError> {
+            self.recorded_moderation_ops
+                .lock()
+                .expect("lock recorded_moderation_ops")
+                .push(format!(
+                    "kick:{room_id}:{user_id}:{}",
+                    reason.as_deref().unwrap_or("")
+                ));
+            let mut map = self
+                .mock_room_members
+                .lock()
+                .expect("lock mock_room_members");
+            if let Some(snap) = map.get_mut(room_id) {
+                snap.members.retain(|m| m.user_id != user_id);
+            }
+            Ok(())
+        }
+
+        async fn ban_user(
+            &self,
+            room_id: &str,
+            user_id: &str,
+            reason: Option<String>,
+        ) -> Result<(), BackendError> {
+            self.recorded_moderation_ops
+                .lock()
+                .expect("lock recorded_moderation_ops")
+                .push(format!(
+                    "ban:{room_id}:{user_id}:{}",
+                    reason.as_deref().unwrap_or("")
+                ));
+            let mut map = self
+                .mock_room_members
+                .lock()
+                .expect("lock mock_room_members");
+            if let Some(snap) = map.get_mut(room_id) {
+                snap.members.retain(|m| m.user_id != user_id);
+            }
+            Ok(())
+        }
+
+        async fn fetch_room_settings(
+            &self,
+            room_id: &str,
+        ) -> Result<crate::domain::RoomSettingsSnapshot, BackendError> {
+            if self
+                .fail_room_settings_op
+                .lock()
+                .expect("lock fail_room_settings_op")
+                .as_deref()
+                == Some("fetch_room_settings")
+            {
+                return Err(BackendError::RoomNotFound(room_id.to_owned()));
+            }
+            Ok(self
+                .mock_room_settings
+                .lock()
+                .expect("lock mock_room_settings")
+                .get(room_id)
+                .cloned()
+                .unwrap_or_else(|| crate::domain::RoomSettingsSnapshot {
+                    room_id: room_id.to_owned(),
+                    name: "Mock Room".to_owned(),
+                    topic: String::new(),
+                    avatar_url: None,
+                    join_rule: crate::domain::RoomJoinRuleMode::Invite,
+                    canonical_alias: None,
+                    alt_aliases: Vec::new(),
+                    is_encrypted: false,
+                    permissions: crate::domain::RoomSettingsPermissions::default(),
+                }))
+        }
+
+        async fn update_room_profile(
+            &self,
+            room_id: &str,
+            name: String,
+            topic: Option<String>,
+        ) -> Result<(), BackendError> {
+            if self
+                .fail_room_settings_op
+                .lock()
+                .expect("lock fail_room_settings_op")
+                .as_deref()
+                == Some("update_room_profile")
+            {
+                return Err(BackendError::Forbidden("cannot edit profile".to_owned()));
+            }
+            let mut map = self
+                .mock_room_settings
+                .lock()
+                .expect("lock mock_room_settings");
+            let entry = map.entry(room_id.to_owned()).or_insert_with(|| {
+                crate::domain::RoomSettingsSnapshot {
+                    room_id: room_id.to_owned(),
+                    name: String::new(),
+                    topic: String::new(),
+                    avatar_url: None,
+                    join_rule: crate::domain::RoomJoinRuleMode::Invite,
+                    canonical_alias: None,
+                    alt_aliases: Vec::new(),
+                    is_encrypted: false,
+                    permissions: crate::domain::RoomSettingsPermissions::default(),
+                }
+            });
+            entry.name = name;
+            entry.topic = topic.unwrap_or_default();
+            Ok(())
+        }
+
+        async fn set_room_avatar(
+            &self,
+            room_id: &str,
+            file_path: PathBuf,
+        ) -> Result<(), BackendError> {
+            if self
+                .fail_room_settings_op
+                .lock()
+                .expect("lock fail_room_settings_op")
+                .as_deref()
+                == Some("set_room_avatar")
+            {
+                return Err(BackendError::InvalidInput("bad avatar".to_owned()));
+            }
+            let mut map = self
+                .mock_room_settings
+                .lock()
+                .expect("lock mock_room_settings");
+            if let Some(entry) = map.get_mut(room_id) {
+                entry.avatar_url = Some(format!("mxc://mock/{}", file_path.display()));
+            }
+            Ok(())
+        }
+
+        async fn update_room_join_rule(
+            &self,
+            room_id: &str,
+            join_rule: crate::domain::RoomJoinRuleMode,
+        ) -> Result<(), BackendError> {
+            if self
+                .fail_room_settings_op
+                .lock()
+                .expect("lock fail_room_settings_op")
+                .as_deref()
+                == Some("update_room_join_rule")
+            {
+                return Err(BackendError::Forbidden(
+                    "cannot change join rule".to_owned(),
+                ));
+            }
+            let mut map = self
+                .mock_room_settings
+                .lock()
+                .expect("lock mock_room_settings");
+            if let Some(entry) = map.get_mut(room_id) {
+                entry.join_rule = join_rule;
+            }
+            Ok(())
+        }
+
+        async fn manage_room_alias(
+            &self,
+            room_id: &str,
+            action: crate::domain::RoomAliasAction,
+        ) -> Result<(), BackendError> {
+            if self
+                .fail_room_settings_op
+                .lock()
+                .expect("lock fail_room_settings_op")
+                .as_deref()
+                == Some("manage_room_alias")
+            {
+                return Err(BackendError::Forbidden("cannot manage alias".to_owned()));
+            }
+            let mut map = self
+                .mock_room_settings
+                .lock()
+                .expect("lock mock_room_settings");
+            if let Some(entry) = map.get_mut(room_id) {
+                match action {
+                    crate::domain::RoomAliasAction::Add { alias } => {
+                        if entry.canonical_alias.as_deref() != Some(alias.as_str())
+                            && !entry.alt_aliases.contains(&alias)
+                        {
+                            entry.alt_aliases.push(alias);
+                        }
+                    }
+                    crate::domain::RoomAliasAction::Remove { alias } => {
+                        if entry.canonical_alias.as_deref() == Some(alias.as_str()) {
+                            entry.canonical_alias = None;
+                        }
+                        entry.alt_aliases.retain(|a| a != &alias);
+                    }
+                    crate::domain::RoomAliasAction::SetCanonical { alias } => {
+                        if let Some(prev) = entry.canonical_alias.take() {
+                            if Some(prev.as_str()) != alias.as_deref()
+                                && !entry.alt_aliases.contains(&prev)
+                            {
+                                entry.alt_aliases.push(prev);
+                            }
+                        }
+                        if let Some(ref next) = alias {
+                            entry.alt_aliases.retain(|a| a != next);
+                        }
+                        entry.canonical_alias = alias;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        async fn enable_room_encryption(&self, room_id: &str) -> Result<(), BackendError> {
+            if self
+                .fail_room_settings_op
+                .lock()
+                .expect("lock fail_room_settings_op")
+                .as_deref()
+                == Some("enable_room_encryption")
+            {
+                return Err(BackendError::Forbidden("cannot enable e2ee".to_owned()));
+            }
+            let mut map = self
+                .mock_room_settings
+                .lock()
+                .expect("lock mock_room_settings");
+            if let Some(entry) = map.get_mut(room_id) {
+                entry.is_encrypted = true;
+            }
             Ok(())
         }
 
@@ -3206,5 +3666,307 @@ mod tests {
             .expect("lock recorded_joined_space_rooms")
             .clone();
         assert_eq!(joins, vec![(voice_room_id, voice_via)]);
+    }
+
+    #[tokio::test]
+    async fn actor_room_members_and_moderation_round_trip() {
+        use crate::domain::{
+            classify_member_role, RoomMemberItem, RoomMemberMembership, RoomMembersSnapshot,
+        };
+
+        let room_id = "!modroom:localhost:8008".to_owned();
+        let backend = Arc::new(MockMatrixBackend::default());
+        backend
+            .mock_room_members
+            .lock()
+            .expect("lock mock_room_members")
+            .insert(
+                room_id.clone(),
+                RoomMembersSnapshot {
+                    members: vec![
+                        RoomMemberItem {
+                            user_id: "@alice:localhost:8008".to_owned(),
+                            display_name: "Alice".to_owned(),
+                            avatar_url: None,
+                            membership: RoomMemberMembership::Joined,
+                            power_level: 100,
+                            role: classify_member_role(100),
+                        },
+                        RoomMemberItem {
+                            user_id: "@bob:localhost:8008".to_owned(),
+                            display_name: "Bob".to_owned(),
+                            avatar_url: None,
+                            membership: RoomMemberMembership::Joined,
+                            power_level: 0,
+                            role: classify_member_role(0),
+                        },
+                        RoomMemberItem {
+                            user_id: "@mallory:localhost:8008".to_owned(),
+                            display_name: "Mallory".to_owned(),
+                            avatar_url: None,
+                            membership: RoomMemberMembership::Joined,
+                            power_level: 0,
+                            role: classify_member_role(0),
+                        },
+                    ],
+                    local_power_level: 100,
+                    invite_level: 0,
+                    kick_level: 50,
+                    ban_level: 50,
+                },
+            );
+
+        let (bridge, endpoints) = create_bridge();
+        let actor_handle = tokio::spawn(run_core_actor(
+            AppState::empty_logged_out(),
+            Arc::clone(&backend),
+            endpoints,
+        ));
+
+        // 1. Fetch initial members
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::FetchRoomMembers {
+                room_id: room_id.clone(),
+            })
+            .await
+            .expect("send FetchRoomMembers");
+        let after_fetch = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_members_for(&room_id)
+                .is_some_and(|snap| snap.members.len() == 3)
+        })
+        .await;
+        assert!(after_fetch.loading_members_room_id.is_none());
+
+        // 2. Invite user -> refreshes snapshot with Invited member
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::InviteUserToRoom {
+                room_id: room_id.clone(),
+                user_id: "@carol:localhost:8008".to_owned(),
+            })
+            .await
+            .expect("send InviteUserToRoom");
+        let after_invite = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_members_for(&room_id).is_some_and(|snap| {
+                snap.members.iter().any(|m| {
+                    m.user_id == "@carol:localhost:8008"
+                        && m.membership == RoomMemberMembership::Invited
+                })
+            })
+        })
+        .await;
+        assert!(after_invite.pending_action_status.is_none());
+
+        // 3. Kick user -> refreshes snapshot without kicked member
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::KickUser {
+                room_id: room_id.clone(),
+                user_id: "@bob:localhost:8008".to_owned(),
+                reason: Some("off-topic".to_owned()),
+            })
+            .await
+            .expect("send KickUser");
+        let after_kick = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_members_for(&room_id).is_some_and(|snap| {
+                !snap
+                    .members
+                    .iter()
+                    .any(|m| m.user_id == "@bob:localhost:8008")
+            })
+        })
+        .await;
+        assert!(after_kick.pending_action_status.is_none());
+
+        // 4. Ban user -> refreshes snapshot without banned member
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::BanUser {
+                room_id: room_id.clone(),
+                user_id: "@mallory:localhost:8008".to_owned(),
+                reason: Some("spam".to_owned()),
+            })
+            .await
+            .expect("send BanUser");
+        let after_ban = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_members_for(&room_id).is_some_and(|snap| {
+                !snap
+                    .members
+                    .iter()
+                    .any(|m| m.user_id == "@mallory:localhost:8008")
+            })
+        })
+        .await;
+        assert!(after_ban.pending_action_status.is_none());
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits cleanly");
+
+        let ops = backend
+            .recorded_moderation_ops
+            .lock()
+            .expect("lock recorded_moderation_ops")
+            .clone();
+        assert_eq!(
+            ops,
+            vec![
+                format!("invite:{room_id}:@carol:localhost:8008"),
+                format!("kick:{room_id}:@bob:localhost:8008:off-topic"),
+                format!("ban:{room_id}:@mallory:localhost:8008:spam"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn actor_room_settings_mutations_refresh_snapshot_and_surface_scoped_errors() {
+        use crate::domain::{
+            RoomAliasAction, RoomJoinRuleMode, RoomSettingsPermissions, RoomSettingsSnapshot,
+        };
+
+        let room_id = "!settings-room:localhost:8008".to_owned();
+        let backend = Arc::new(MockMatrixBackend::default());
+        backend.mock_room_settings.lock().expect("lock").insert(
+            room_id.clone(),
+            RoomSettingsSnapshot {
+                room_id: room_id.clone(),
+                name: "Initial".to_owned(),
+                topic: String::new(),
+                avatar_url: None,
+                join_rule: RoomJoinRuleMode::Invite,
+                canonical_alias: None,
+                alt_aliases: Vec::new(),
+                is_encrypted: false,
+                permissions: RoomSettingsPermissions {
+                    can_edit_name: true,
+                    can_edit_topic: true,
+                    can_edit_avatar: true,
+                    can_edit_join_rules: true,
+                    can_edit_aliases: true,
+                    can_enable_encryption: true,
+                },
+            },
+        );
+
+        let (bridge, endpoints) = create_bridge();
+        let actor_handle = tokio::spawn(run_core_actor(
+            AppState::empty_logged_out(),
+            Arc::clone(&backend),
+            endpoints,
+        ));
+
+        // 1. FetchRoomSettings -> caches RoomSettingsUpdated
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::FetchRoomSettings {
+                room_id: room_id.clone(),
+            })
+            .await
+            .unwrap();
+        let fetched = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_settings_for(&room_id)
+                .is_some_and(|snap| snap.name == "Initial")
+        })
+        .await;
+        assert!(fetched.loading_room_settings_id.is_none());
+
+        // 2. UpdateRoomProfile -> refreshes snapshot
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::UpdateRoomProfile {
+                room_id: room_id.clone(),
+                name: "Renamed".to_owned(),
+                topic: Some("New topic".to_owned()),
+            })
+            .await
+            .unwrap();
+        let profiled = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_settings_for(&room_id)
+                .is_some_and(|snap| snap.name == "Renamed" && snap.topic == "New topic")
+        })
+        .await;
+        assert!(profiled.pending_action_status.is_none());
+
+        // 3. UpdateRoomJoinRule -> refreshes snapshot
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::UpdateRoomJoinRule {
+                room_id: room_id.clone(),
+                join_rule: RoomJoinRuleMode::Public,
+            })
+            .await
+            .unwrap();
+        wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_settings_for(&room_id)
+                .is_some_and(|snap| snap.join_rule == RoomJoinRuleMode::Public)
+        })
+        .await;
+
+        // 4. ManageRoomAlias -> refreshes snapshot
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::ManageRoomAlias {
+                room_id: room_id.clone(),
+                action: RoomAliasAction::SetCanonical {
+                    alias: Some("#renamed:localhost:8008".to_owned()),
+                },
+            })
+            .await
+            .unwrap();
+        wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_settings_for(&room_id).is_some_and(|snap| {
+                snap.canonical_alias.as_deref() == Some("#renamed:localhost:8008")
+            })
+        })
+        .await;
+
+        // 5. EnableRoomEncryption -> refreshes snapshot
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::EnableRoomEncryption {
+                room_id: room_id.clone(),
+            })
+            .await
+            .unwrap();
+        wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_settings_for(&room_id)
+                .is_some_and(|snap| snap.is_encrypted)
+        })
+        .await;
+
+        // 6. Scoped error propagation
+        *backend.fail_room_settings_op.lock().unwrap() = Some("set_room_avatar".to_owned());
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::SetRoomAvatar {
+                room_id: room_id.clone(),
+                file_path: "/tmp/bad.png".to_owned(),
+            })
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_scoped_error = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(CoreEvent::ErrorOccurred { scope, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), bridge.evt_rx.recv_async()).await
+            {
+                if scope == "set_room_avatar" {
+                    saw_scoped_error = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_scoped_error);
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .unwrap();
+        actor_handle.await.expect("actor exits cleanly");
     }
 }

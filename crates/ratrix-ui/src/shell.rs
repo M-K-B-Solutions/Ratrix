@@ -15,9 +15,10 @@ use gpui::{
     WindowHandle, WindowOptions,
 };
 use ratrix_core::{
-    sniff_audio_mime, validate_soundboard_audio_mime, AppState, AuthState, CoreCommand, CoreEvent,
-    LayoutMode, RecoveryState, SecretString, SyncLifecycle, TimelineEventItem, UiBridge,
-    MAX_SOUNDBOARD_UPLOAD_BYTES, SYNTHETIC_DM_SPACE_ID,
+    sniff_audio_mime, validate_matrix_user_id, validate_soundboard_audio_mime, AppState, AuthState,
+    CoreCommand, CoreEvent, LayoutMode, RecoveryState, RoomAliasAction, RoomMemberItem,
+    SecretString, SyncLifecycle, TimelineEventItem, UiBridge, MAX_SOUNDBOARD_UPLOAD_BYTES,
+    SYNTHETIC_DM_SPACE_ID,
 };
 use ratrix_theme::{palette, spacing, typography};
 
@@ -45,6 +46,9 @@ use crate::{
         room_modal::{
             render_room_modal, validate_create_room_form, validate_join_room_target,
             RoomModalFormState,
+        },
+        room_settings_modal::{
+            render_room_settings_modal, RoomSettingsFormState, RoomSettingsModalState,
         },
         settings_modal::{render_settings_modal, SettingsTab},
         space_modal::{
@@ -81,6 +85,9 @@ use crate::{
             render_login_screen, validate_homeserver_input, validate_login_form, LoginAuthMode,
             LoginFormState, SessionBootstrapInfo,
         },
+        members_panel::{
+            render_member_action_popover, MemberActionPopoverState, ModerationActionKind,
+        },
         soundboard_panel::{
             sanitize_stem_to_shortcode, ActivePadFlash, SoundboardPanelState, StagedSoundboardAudio,
         },
@@ -104,6 +111,7 @@ enum ActiveModal {
     DirectMessage,
     CreateSpace,
     CustomizeSpace,
+    RoomSettings,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -325,6 +333,60 @@ pub struct VoiceDetailsPopoverState {
     pub anchor_pos: (f32, f32),
 }
 
+/// Pure state transition when toggling the Members panel against an optional open Thread root.
+/// Returns the `CoreCommand`s to dispatch (`SelectThread(None)` and/or `FetchRoomMembers`).
+pub fn transition_toggle_members_panel(
+    members_panel_open: &mut bool,
+    members_invite_open: &mut bool,
+    members_invite_error: &mut Option<String>,
+    member_action_popover: &mut Option<MemberActionPopoverState>,
+    active_room_id: &str,
+    active_thread_root_id: Option<&str>,
+) -> Vec<CoreCommand> {
+    if active_room_id.trim().is_empty() {
+        return Vec::new();
+    }
+    if *members_panel_open {
+        *members_panel_open = false;
+        *members_invite_open = false;
+        *members_invite_error = None;
+        *member_action_popover = None;
+        return Vec::new();
+    }
+    *members_panel_open = true;
+    let mut cmds = Vec::new();
+    if active_thread_root_id.is_some() {
+        cmds.push(CoreCommand::SelectThread(None));
+    }
+    cmds.push(CoreCommand::FetchRoomMembers {
+        room_id: active_room_id.to_owned(),
+    });
+    cmds
+}
+
+/// Pure state transition when opening a Thread: closes the Members panel and any transient overlays.
+pub fn transition_open_thread_closes_members(
+    members_panel_open: &mut bool,
+    members_invite_open: &mut bool,
+    members_invite_error: &mut Option<String>,
+    member_action_popover: &mut Option<MemberActionPopoverState>,
+) {
+    *members_panel_open = false;
+    *members_invite_open = false;
+    *members_invite_error = None;
+    *member_action_popover = None;
+}
+
+/// Returns `true` when switching rooms should immediately dispatch `FetchRoomMembers`.
+#[inline]
+pub fn should_refetch_members_on_room_switch(
+    room_changed: bool,
+    members_panel_open: bool,
+    next_room_id: &str,
+) -> bool {
+    room_changed && members_panel_open && !next_room_id.trim().is_empty()
+}
+
 /// Returns `true` when screenshare transitions from inactive (`false`) to active (`true`)
 /// and the Encoder Rack / Encoder panel is currently open so it should auto-close.
 pub const fn should_auto_close_encoder_rack_on_screenshare_start(
@@ -342,6 +404,8 @@ pub struct EscapeContext {
     pub room_header_actions_menu_open: bool,
     pub voice_details_popover_open: bool,
     pub preview_context_menu_open: bool,
+    pub member_moderation_confirm_open: bool,
+    pub member_action_popover_open: bool,
     pub user_profile_open: bool,
     pub has_modal: bool,
     pub encoder_rack_open: bool,
@@ -351,7 +415,9 @@ pub struct EscapeContext {
     pub inline_edit_open: bool,
     pub pending_redact_open: bool,
     pub reply_target_open: bool,
+    pub members_invite_bar_open: bool,
     pub thread_drawer_open: bool,
+    pub members_panel_open: bool,
 }
 
 /// Ordered action returned by [`resolve_escape_action`].
@@ -361,6 +427,8 @@ pub enum EscapeAction {
     CloseRoomHeaderActionsMenu,
     CloseVoiceDetailsPopover,
     ClosePreviewContextMenu,
+    CancelMemberModeration,
+    CloseMemberActionPopover,
     CloseUserProfile,
     CloseModal,
     CollapseCallRack,
@@ -370,7 +438,9 @@ pub enum EscapeAction {
     CancelInlineEdit,
     CancelPendingRedact,
     ClearReplyTarget,
+    CloseMembersInviteBar,
     CloseThreadDrawer,
+    CloseMembersPanel,
 }
 
 /// Resolves the highest-priority single Escape action for the current UI state.
@@ -383,6 +453,10 @@ pub const fn resolve_escape_action(ctx: &EscapeContext) -> Option<EscapeAction> 
         Some(EscapeAction::CloseVoiceDetailsPopover)
     } else if ctx.preview_context_menu_open {
         Some(EscapeAction::ClosePreviewContextMenu)
+    } else if ctx.member_moderation_confirm_open {
+        Some(EscapeAction::CancelMemberModeration)
+    } else if ctx.member_action_popover_open {
+        Some(EscapeAction::CloseMemberActionPopover)
     } else if ctx.user_profile_open {
         Some(EscapeAction::CloseUserProfile)
     } else if ctx.has_modal {
@@ -401,8 +475,12 @@ pub const fn resolve_escape_action(ctx: &EscapeContext) -> Option<EscapeAction> 
         Some(EscapeAction::CancelPendingRedact)
     } else if ctx.reply_target_open {
         Some(EscapeAction::ClearReplyTarget)
+    } else if ctx.members_invite_bar_open {
+        Some(EscapeAction::CloseMembersInviteBar)
     } else if ctx.thread_drawer_open {
         Some(EscapeAction::CloseThreadDrawer)
+    } else if ctx.members_panel_open {
+        Some(EscapeAction::CloseMembersPanel)
     } else {
         None
     }
@@ -538,6 +616,7 @@ pub struct RatrixShell {
     pub dm_modal_form: DmModalFormState,
     pub create_space_form: CreateSpaceFormState,
     pub customize_space_form: CustomizeSpaceFormState,
+    pub room_settings_form: RoomSettingsModalState,
     pub emoji_picker: EmojiPickerState,
     pub encoder_rack_form: EncoderRackFormState,
     pub gpu_setup_form: GpuSetupFormState,
@@ -553,6 +632,12 @@ pub struct RatrixShell {
     pub room_header_actions_menu: Option<RoomHeaderActionsMenuState>,
     pub sidebar_room_context_menu: Option<SidebarRoomContextMenuState>,
     pub voice_details_popover: Option<VoiceDetailsPopoverState>,
+    pub members_panel_open: bool,
+    pub members_invite_open: bool,
+    pub members_invite_input: Entity<MonoTextInput>,
+    pub members_invite_error: Option<String>,
+    pub member_action_popover: Option<MemberActionPopoverState>,
+    pub member_moderation_reason_input: Entity<MonoTextInput>,
     pub reaction_picker_target: Option<(String, String)>,
     pub reaction_picker_filter: Entity<MonoTextInput>,
     pub video_viewport: Entity<VideoViewport>,
@@ -626,6 +711,7 @@ impl RatrixShell {
         let dm_modal_form = DmModalFormState::new(cx);
         let create_space_form = CreateSpaceFormState::new(cx);
         let customize_space_form = CustomizeSpaceFormState::new(cx);
+        let room_settings_form = RoomSettingsModalState::new(cx);
         let emoji_picker = EmojiPickerState::new(cx);
         let encoder_rack_form = EncoderRackFormState::new(
             initial_rtc_state.graphics_prefs.default_encoder_backend,
@@ -667,6 +753,10 @@ impl RatrixShell {
         });
         let quick_jump_input =
             cx.new(|cx| MonoTextInput::new("Filter rooms or spaces...", false, true, cx));
+        let members_invite_input =
+            cx.new(|cx| MonoTextInput::new("@user:matrix.org", false, true, cx));
+        let member_moderation_reason_input =
+            cx.new(|cx| MonoTextInput::new("Reason (optional)", false, false, cx));
 
         let initial_main_items = initial_state.main_timeline_for_active_room();
         let initial_main_dividers = compute_row_date_dividers(&initial_main_items);
@@ -1047,6 +1137,61 @@ impl RatrixShell {
             ));
         }
 
+        // Room Settings modal field subscriptions
+        let room_settings_profile_entities = [
+            room_settings_form.name_input.clone(),
+            room_settings_form.topic_input.clone(),
+        ];
+        for (idx, ent) in room_settings_profile_entities.into_iter().enumerate() {
+            subscriptions.push(cx.subscribe_in(
+                &ent,
+                window,
+                move |this, _, event: &InputEvent, window, cx| {
+                    if *event == InputEvent::Changed {
+                        this.room_settings_form
+                            .handle_profile_field_event(idx, event, window, cx);
+                        cx.notify();
+                    } else if this
+                        .room_settings_form
+                        .handle_profile_field_event(idx, event, window, cx)
+                    {
+                        this.submit_room_settings_profile(cx);
+                    }
+                },
+            ));
+        }
+        subscriptions.push(cx.subscribe_in(
+            &room_settings_form.restricted_space_input,
+            window,
+            |this, ent, event: &InputEvent, _window, cx| match event {
+                InputEvent::Changed => {
+                    let text = ent.read(cx).text().to_owned();
+                    this.room_settings_form
+                        .logic
+                        .on_restricted_space_input_changed(&text);
+                    cx.notify();
+                }
+                InputEvent::Submit => {
+                    this.submit_room_settings_join_rule(cx);
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &room_settings_form.alias_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Changed => {
+                    this.room_settings_form.logic.on_alias_field_changed();
+                    cx.notify();
+                }
+                InputEvent::Submit => {
+                    this.submit_room_settings_add_alias(cx);
+                }
+                _ => {}
+            },
+        ));
+
         // Quick-Jump search palette keyboard navigation & Enter selection
         subscriptions.push(cx.subscribe_in(
             &quick_jump_input,
@@ -1116,6 +1261,34 @@ impl RatrixShell {
                     if !trig.is_empty() {
                         this.dispatch_rtc(RtcViewCommand::SetPttShortcut(trig));
                     }
+                }
+            },
+        ));
+
+        // Members panel inline invite MXID input
+        subscriptions.push(cx.subscribe_in(
+            &members_invite_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Changed => {
+                    if this.members_invite_error.take().is_some() {
+                        cx.notify();
+                    }
+                }
+                InputEvent::Submit => {
+                    this.submit_member_invite(window, cx);
+                }
+                _ => {}
+            },
+        ));
+
+        // Member moderation reason input submission
+        subscriptions.push(cx.subscribe_in(
+            &member_moderation_reason_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if *event == InputEvent::Submit {
+                    this.confirm_member_moderation(window, cx);
                 }
             },
         ));
@@ -1199,6 +1372,7 @@ impl RatrixShell {
             dm_modal_form,
             create_space_form,
             customize_space_form,
+            room_settings_form,
             emoji_picker,
             encoder_rack_form,
             gpu_setup_form,
@@ -1214,6 +1388,12 @@ impl RatrixShell {
             room_header_actions_menu: None,
             sidebar_room_context_menu: None,
             voice_details_popover: None,
+            members_panel_open: false,
+            members_invite_open: false,
+            members_invite_input,
+            members_invite_error: None,
+            member_action_popover: None,
+            member_moderation_reason_input,
             reaction_picker_target: None,
             reaction_picker_filter,
             video_viewport,
@@ -1522,6 +1702,202 @@ impl RatrixShell {
         if self.voice_details_popover.take().is_some() {
             cx.notify();
         }
+    }
+
+    pub fn toggle_members_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let active_room_id = self.state.active_room_id.clone();
+        if active_room_id.trim().is_empty() {
+            return;
+        }
+        let was_open = self.members_panel_open;
+        let cmds = transition_toggle_members_panel(
+            &mut self.members_panel_open,
+            &mut self.members_invite_open,
+            &mut self.members_invite_error,
+            &mut self.member_action_popover,
+            &active_room_id,
+            self.state.active_thread_root_id.as_deref(),
+        );
+        if was_open {
+            self.members_invite_input
+                .update(cx, |inp, cx| inp.clear(cx));
+            self.member_moderation_reason_input
+                .update(cx, |inp, cx| inp.clear(cx));
+        } else {
+            self.sidebar_room_context_menu = None;
+            self.room_header_actions_menu = None;
+            self.voice_details_popover = None;
+            self.local_preview.close_context_menu();
+        }
+        for cmd in cmds {
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn close_members_panel(&mut self, cx: &mut Context<Self>) {
+        let changed = self.members_panel_open
+            || self.members_invite_open
+            || self.members_invite_error.is_some()
+            || self.member_action_popover.is_some();
+        self.members_panel_open = false;
+        self.members_invite_open = false;
+        self.members_invite_error = None;
+        self.member_action_popover = None;
+        self.members_invite_input
+            .update(cx, |inp, cx| inp.clear(cx));
+        self.member_moderation_reason_input
+            .update(cx, |inp, cx| inp.clear(cx));
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn refresh_room_members(&mut self, cx: &mut Context<Self>) {
+        let room_id = self.state.active_room_id.clone();
+        if room_id.trim().is_empty() {
+            return;
+        }
+        self.dispatch(CoreCommand::FetchRoomMembers { room_id });
+        cx.notify();
+    }
+
+    pub fn toggle_members_invite_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.members_invite_open {
+            self.close_members_invite_bar(cx);
+            return;
+        }
+        self.members_invite_open = true;
+        self.members_invite_error = None;
+        self.members_invite_input
+            .update(cx, |inp, cx| inp.clear(cx));
+        self.members_invite_input.read(cx).focus(window);
+        cx.notify();
+    }
+
+    pub fn close_members_invite_bar(&mut self, cx: &mut Context<Self>) {
+        if self.members_invite_open || self.members_invite_error.is_some() {
+            self.members_invite_open = false;
+            self.members_invite_error = None;
+            self.members_invite_input
+                .update(cx, |inp, cx| inp.clear(cx));
+            cx.notify();
+        }
+    }
+
+    pub fn submit_member_invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let room_id = self.state.active_room_id.clone();
+        if room_id.trim().is_empty() {
+            return;
+        }
+        let raw = self.members_invite_input.read(cx).text().to_owned();
+        match validate_matrix_user_id(&raw) {
+            Ok(user_id) => {
+                self.dispatch(CoreCommand::InviteUserToRoom { room_id, user_id });
+                self.members_invite_open = false;
+                self.members_invite_error = None;
+                self.members_invite_input
+                    .update(cx, |inp, cx| inp.clear(cx));
+                self.restore_workspace_focus(window, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.members_invite_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn open_member_action_popover(
+        &mut self,
+        room_id: String,
+        member: RoomMemberItem,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_room_context_menu = None;
+        self.room_header_actions_menu = None;
+        self.voice_details_popover = None;
+        self.local_preview.close_context_menu();
+        self.member_moderation_reason_input
+            .update(cx, |inp, cx| inp.clear(cx));
+        self.member_action_popover = MemberActionPopoverState::open(room_id, member, x, y);
+        cx.notify();
+    }
+
+    pub fn close_member_action_popover(&mut self, cx: &mut Context<Self>) {
+        if self.member_action_popover.take().is_some() {
+            self.member_moderation_reason_input
+                .update(cx, |inp, cx| inp.clear(cx));
+            cx.notify();
+        }
+    }
+
+    pub fn request_member_moderation(
+        &mut self,
+        kind: ModerationActionKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(popover) = self.member_action_popover.as_mut() {
+            popover.request_moderation(kind);
+            self.member_moderation_reason_input
+                .update(cx, |inp, cx| inp.clear(cx));
+            self.member_moderation_reason_input.read(cx).focus(window);
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_member_moderation(&mut self, cx: &mut Context<Self>) {
+        if let Some(popover) = self.member_action_popover.as_mut() {
+            if popover.pending_moderation.is_some() {
+                popover.cancel_moderation();
+                self.member_moderation_reason_input
+                    .update(cx, |inp, cx| inp.clear(cx));
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn confirm_member_moderation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw_reason = self
+            .member_moderation_reason_input
+            .read(cx)
+            .text()
+            .to_owned();
+        let Some(cmd) = self
+            .member_action_popover
+            .as_ref()
+            .and_then(|p| p.build_moderation_command(&raw_reason))
+        else {
+            return;
+        };
+        self.member_action_popover = None;
+        self.member_moderation_reason_input
+            .update(cx, |inp, cx| inp.clear(cx));
+        self.dispatch(cmd);
+        self.restore_workspace_focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn start_dm_with_member(&mut self, user_id: String, cx: &mut Context<Self>) {
+        self.member_action_popover = None;
+        self.member_moderation_reason_input
+            .update(cx, |inp, cx| inp.clear(cx));
+        self.dispatch(CoreCommand::StartDirectMessage { user_id });
+        cx.notify();
+    }
+
+    pub fn open_thread(&mut self, root_id: String, cx: &mut Context<Self>) {
+        transition_open_thread_closes_members(
+            &mut self.members_panel_open,
+            &mut self.members_invite_open,
+            &mut self.members_invite_error,
+            &mut self.member_action_popover,
+        );
+        self.dispatch(CoreCommand::SelectThread(Some(root_id)));
+        cx.notify();
     }
 
     pub fn toggle_room_header_actions_menu(
@@ -2343,11 +2719,27 @@ impl RatrixShell {
                 && next_state.cache_stats.private_disk_bytes_used == 0);
 
         let room_changed = self.state.active_room_id != next_state.active_room_id;
+        let thread_opened = next_state.active_thread_root_id.is_some()
+            && self.state.active_thread_root_id != next_state.active_thread_root_id;
         let layout_changed = self.state.layout != next_state.layout;
+        if thread_opened {
+            self.members_panel_open = false;
+            self.members_invite_open = false;
+            self.members_invite_error = None;
+            self.member_action_popover = None;
+        }
         if room_changed {
             self.inline_edit_target = None;
             self.pending_redact_target = None;
             self.reaction_picker_target = None;
+            self.member_action_popover = None;
+            self.members_invite_error = None;
+            self.member_moderation_reason_input
+                .update(cx, |inp, cx| inp.clear(cx));
+            if next_state.active_room_id.trim().is_empty() {
+                self.members_panel_open = false;
+                self.members_invite_open = false;
+            }
             if self.rtc_state.connection.is_active()
                 && self.rtc_state.active_room_id.as_deref()
                     != Some(next_state.active_room_id.as_str())
@@ -2400,6 +2792,35 @@ impl RatrixShell {
                 self.restore_workspace_focus(window, cx);
             }
         }
+        if self.active_modal == Some(ActiveModal::RoomSettings) {
+            let target_room_id = self.room_settings_form.logic.room_id.clone();
+            let room_still_joined = !target_room_id.is_empty()
+                && self
+                    .state
+                    .rooms
+                    .iter()
+                    .any(|r| r.id == target_room_id && !r.is_invited);
+            if !room_still_joined {
+                self.room_settings_form.reset(cx);
+                self.active_modal = None;
+                self.restore_workspace_focus(window, cx);
+            } else if let Some(snapshot) = self.state.room_settings_for(&target_room_id).cloned() {
+                let room = self.state.rooms.iter().find(|r| r.id == target_room_id);
+                let fallback_space_id =
+                    RoomSettingsFormState::default_parent_space_id(room, &self.state.spaces);
+                self.room_settings_form
+                    .hydrate_from_snapshot(&snapshot, &fallback_space_id, cx);
+            }
+        }
+        if should_refetch_members_on_room_switch(
+            room_changed,
+            self.members_panel_open,
+            &self.state.active_room_id,
+        ) {
+            self.dispatch(CoreCommand::FetchRoomMembers {
+                room_id: self.state.active_room_id.clone(),
+            });
+        }
         if room_changed || layout_changed {
             self.sync_video_viewport_visibility(window, cx);
         }
@@ -2431,6 +2852,7 @@ impl RatrixShell {
             self.dm_modal_form.reset(cx);
             self.create_space_form.reset(cx);
             self.customize_space_form.reset(cx);
+            self.room_settings_form.reset(cx);
             self.user_profile_target = None;
             self.pending_backup_reset_confirm = false;
             self.emoji_picker.open_target = None;
@@ -2895,6 +3317,201 @@ impl RatrixShell {
         }
     }
 
+    pub fn open_room_settings_modal(
+        &mut self,
+        room_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
+            return;
+        }
+        let trimmed = room_id.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(room) = self
+            .state
+            .rooms
+            .iter()
+            .find(|r| r.id == trimmed && !r.is_invited)
+            .cloned()
+        else {
+            return;
+        };
+
+        self.room_header_actions_menu = None;
+        self.sidebar_room_context_menu = None;
+        self.voice_details_popover = None;
+        self.local_preview.close_context_menu();
+        self.user_profile_target = None;
+        self.emoji_picker.open_target = None;
+
+        let snapshot = self.state.room_settings_for(&trimmed).cloned();
+        self.room_settings_form.open_for_room(
+            trimmed.clone(),
+            Some(&room),
+            snapshot.as_ref(),
+            &self.state.spaces,
+            cx,
+        );
+        self.active_modal = Some(ActiveModal::RoomSettings);
+        self.room_settings_form.focus_initial(window, cx);
+        self.dispatch(CoreCommand::FetchRoomSettings { room_id: trimmed });
+        cx.notify();
+    }
+
+    pub fn submit_room_settings_profile(&mut self, cx: &mut Context<Self>) {
+        let name_raw = self
+            .room_settings_form
+            .name_input
+            .read(cx)
+            .text()
+            .to_owned();
+        let topic_raw = self
+            .room_settings_form
+            .topic_input
+            .read(cx)
+            .text()
+            .to_owned();
+        if let Ok(cmd) = self
+            .room_settings_form
+            .logic
+            .prepare_save_profile(&name_raw, &topic_raw)
+        {
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn pick_room_avatar(&mut self, cx: &mut Context<Self>) {
+        let room_id = self.room_settings_form.logic.room_id.clone();
+        if room_id.trim().is_empty() {
+            return;
+        }
+        let paths_rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Room avatar image (PNG, JPEG, or WebP)".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths_rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let file_path = path.to_string_lossy().into_owned();
+
+            let _ = this.update(cx, |shell, cx| {
+                let room_still_exists = shell
+                    .state
+                    .rooms
+                    .iter()
+                    .any(|r| r.id == room_id && !r.is_invited);
+                if !room_still_exists {
+                    return;
+                }
+                shell.dispatch(CoreCommand::SetRoomAvatar {
+                    room_id: room_id.clone(),
+                    file_path,
+                });
+                if shell.room_settings_form.logic.room_id == room_id {
+                    shell.room_settings_form.logic.avatar_notice =
+                        Some("Room avatar update sent.".to_owned());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn submit_room_settings_join_rule(&mut self, cx: &mut Context<Self>) {
+        let fallback_raw = self
+            .room_settings_form
+            .restricted_space_input
+            .read(cx)
+            .text()
+            .to_owned();
+        if let Ok(cmd) = self
+            .room_settings_form
+            .logic
+            .prepare_apply_join_rule(&fallback_raw)
+        {
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn submit_room_settings_add_alias(&mut self, cx: &mut Context<Self>) {
+        let alias_raw = self
+            .room_settings_form
+            .alias_input
+            .read(cx)
+            .text()
+            .to_owned();
+        if let Ok(cmd) = self.room_settings_form.logic.prepare_add_alias(&alias_raw) {
+            self.room_settings_form
+                .alias_input
+                .update(cx, |inp, cx| inp.clear(cx));
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn dispatch_room_alias_action(&mut self, action: RoomAliasAction, cx: &mut Context<Self>) {
+        let room_id = self.room_settings_form.logic.room_id.clone();
+        if room_id.trim().is_empty() {
+            return;
+        }
+        self.room_settings_form.logic.alias_error = None;
+        self.room_settings_form.logic.alias_notice = Some("Room alias update sent.".to_owned());
+        self.dispatch(CoreCommand::ManageRoomAlias { room_id, action });
+        cx.notify();
+    }
+
+    pub fn request_room_settings_enable_e2ee(&mut self, cx: &mut Context<Self>) {
+        let room_id = self.room_settings_form.logic.room_id.clone();
+        let snapshot = self.state.room_settings_for(&room_id);
+        let is_encrypted = snapshot.is_some_and(|s| s.is_encrypted);
+        let can_enable = snapshot.is_some_and(|s| s.permissions.can_enable_encryption);
+        let _ = self
+            .room_settings_form
+            .logic
+            .request_enable_e2ee_confirmation(is_encrypted, can_enable);
+        cx.notify();
+    }
+
+    pub fn confirm_room_settings_enable_e2ee(&mut self, cx: &mut Context<Self>) {
+        let room_id = self.room_settings_form.logic.room_id.clone();
+        let snapshot = self.state.room_settings_for(&room_id);
+        let is_encrypted = snapshot.is_some_and(|s| s.is_encrypted);
+        let can_enable = snapshot.is_some_and(|s| s.permissions.can_enable_encryption);
+        if let Ok(cmd) = self
+            .room_settings_form
+            .logic
+            .confirm_enable_e2ee_command(is_encrypted, can_enable)
+        {
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn confirm_leave_room_from_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(cmd) = self.room_settings_form.logic.confirm_leave_command() {
+            self.dispatch(cmd);
+            self.close_modal(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     pub fn toggle_emoji_picker(
         &mut self,
         target: PickerTarget,
@@ -2940,6 +3557,9 @@ impl RatrixShell {
             Some(ActiveModal::CustomizeSpace) => {
                 self.customize_space_form.reset(cx);
             }
+            Some(ActiveModal::RoomSettings) => {
+                self.room_settings_form.reset(cx);
+            }
             _ => {}
         }
         if self.active_modal.take().is_some() {
@@ -2961,6 +3581,11 @@ impl RatrixShell {
             room_header_actions_menu_open: self.room_header_actions_menu.is_some(),
             voice_details_popover_open: self.voice_details_popover.is_some(),
             preview_context_menu_open: self.local_preview.context_menu_pos.is_some(),
+            member_moderation_confirm_open: self
+                .member_action_popover
+                .as_ref()
+                .is_some_and(|p| p.pending_moderation.is_some()),
+            member_action_popover_open: self.member_action_popover.is_some(),
             user_profile_open: self.user_profile_target.is_some(),
             has_modal: self.active_modal.is_some(),
             encoder_rack_open: self.encoder_rack_open,
@@ -2970,7 +3595,9 @@ impl RatrixShell {
             inline_edit_open: self.inline_edit_target.is_some(),
             pending_redact_open: self.pending_redact_target.is_some(),
             reply_target_open: self.state.active_reply_to_id.is_some(),
+            members_invite_bar_open: self.members_invite_open,
             thread_drawer_open: self.state.active_thread_root_id.is_some(),
+            members_panel_open: self.members_panel_open,
         };
 
         let Some(action) = resolve_escape_action(&ctx) else {
@@ -2982,6 +3609,8 @@ impl RatrixShell {
             EscapeAction::CloseRoomHeaderActionsMenu => self.close_room_header_actions_menu(cx),
             EscapeAction::CloseVoiceDetailsPopover => self.close_voice_details_popover(cx),
             EscapeAction::ClosePreviewContextMenu => self.close_local_preview_context_menu(cx),
+            EscapeAction::CancelMemberModeration => self.cancel_member_moderation(cx),
+            EscapeAction::CloseMemberActionPopover => self.close_member_action_popover(cx),
             EscapeAction::CloseUserProfile => self.close_user_profile(window, cx),
             EscapeAction::CloseModal => self.close_modal(window, cx),
             EscapeAction::CollapseCallRack => {
@@ -3017,9 +3646,17 @@ impl RatrixShell {
                 self.dispatch(CoreCommand::SetReplyTarget(None));
                 self.restore_workspace_focus(window, cx);
             }
+            EscapeAction::CloseMembersInviteBar => {
+                self.close_members_invite_bar(cx);
+                self.restore_workspace_focus(window, cx);
+            }
             EscapeAction::CloseThreadDrawer => {
                 self.dispatch(CoreCommand::SelectThread(None));
                 self.composer_input.read(cx).focus(window);
+            }
+            EscapeAction::CloseMembersPanel => {
+                self.close_members_panel(cx);
+                self.restore_workspace_focus(window, cx);
             }
         }
     }
@@ -4249,6 +4886,7 @@ impl Render for RatrixShell {
             Some(ActiveModal::DirectMessage) => Some(render_dm_modal(self, cx)),
             Some(ActiveModal::CreateSpace) => Some(render_create_space_modal(self, cx)),
             Some(ActiveModal::CustomizeSpace) => Some(render_customize_space_modal(self, cx)),
+            Some(ActiveModal::RoomSettings) => Some(render_room_settings_modal(self, cx)),
             None => None,
         };
         let encoder_rack_overlay =
@@ -4261,6 +4899,7 @@ impl Render for RatrixShell {
         let sidebar_room_ctx_overlay = render_sidebar_room_context_menu(self, window, cx);
         let room_header_actions_overlay = render_room_header_actions_popover(self, window, cx);
         let voice_details_overlay = render_voice_details_popover(self, window, cx);
+        let member_action_overlay = render_member_action_popover(self, window, cx);
         let loading_toast = self.state.active_loading_toast();
         let toast_bottom = compute_loading_toast_bottom_offset(
             !self.state.active_room_id.is_empty(),
@@ -4597,6 +5236,8 @@ impl Render for RatrixShell {
             .children(room_header_actions_overlay)
             // Optional monochrome Voice Connection Details popover
             .children(voice_details_overlay)
+            // Optional monochrome Room Member Action popover
+            .children(member_action_overlay)
     }
 }
 
@@ -5370,6 +6011,8 @@ mod tests {
             room_header_actions_menu_open: true,
             voice_details_popover_open: true,
             preview_context_menu_open: true,
+            member_moderation_confirm_open: true,
+            member_action_popover_open: true,
             user_profile_open: true,
             has_modal: true,
             encoder_rack_open: true,
@@ -5379,7 +6022,9 @@ mod tests {
             inline_edit_open: true,
             pending_redact_open: true,
             reply_target_open: true,
+            members_invite_bar_open: true,
             thread_drawer_open: true,
+            members_panel_open: true,
         };
 
         assert_eq!(
@@ -5405,6 +6050,18 @@ mod tests {
             Some(EscapeAction::ClosePreviewContextMenu)
         );
         ctx.preview_context_menu_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::CancelMemberModeration)
+        );
+        ctx.member_moderation_confirm_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::CloseMemberActionPopover)
+        );
+        ctx.member_action_popover_open = false;
 
         assert_eq!(
             resolve_escape_action(&ctx),
@@ -5459,9 +6116,21 @@ mod tests {
 
         assert_eq!(
             resolve_escape_action(&ctx),
+            Some(EscapeAction::CloseMembersInviteBar)
+        );
+        ctx.members_invite_bar_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
             Some(EscapeAction::CloseThreadDrawer)
         );
         ctx.thread_drawer_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::CloseMembersPanel)
+        );
+        ctx.members_panel_open = false;
 
         assert_eq!(resolve_escape_action(&ctx), None);
     }
@@ -5830,5 +6499,69 @@ mod tests {
             Some("!voice:example.org"),
             "!voice:example.org"
         ));
+    }
+
+    #[test]
+    fn members_panel_toggle_mutual_exclusion_and_room_switch_refetch() {
+        use super::{
+            should_refetch_members_on_room_switch, transition_open_thread_closes_members,
+            transition_toggle_members_panel,
+        };
+
+        let mut open = false;
+        let mut invite_open = false;
+        let mut invite_err = None;
+        let mut popover = None;
+
+        // Opening members while a thread is open closes the thread and fetches members.
+        let cmds = transition_toggle_members_panel(
+            &mut open,
+            &mut invite_open,
+            &mut invite_err,
+            &mut popover,
+            "!room1:matrix.org",
+            Some("$thread-root"),
+        );
+        assert!(open);
+        assert_eq!(
+            cmds,
+            vec![
+                CoreCommand::SelectThread(None),
+                CoreCommand::FetchRoomMembers {
+                    room_id: "!room1:matrix.org".to_owned(),
+                },
+            ]
+        );
+
+        // Opening a thread closes the members panel and clears invite/popover state.
+        invite_open = true;
+        invite_err = Some("invalid".to_owned());
+        transition_open_thread_closes_members(
+            &mut open,
+            &mut invite_open,
+            &mut invite_err,
+            &mut popover,
+        );
+        assert!(!open);
+        assert!(!invite_open);
+        assert!(invite_err.is_none());
+
+        // Room switch refetch helper.
+        assert!(should_refetch_members_on_room_switch(
+            true,
+            true,
+            "!room2:matrix.org"
+        ));
+        assert!(!should_refetch_members_on_room_switch(
+            false,
+            true,
+            "!room2:matrix.org"
+        ));
+        assert!(!should_refetch_members_on_room_switch(
+            true,
+            false,
+            "!room2:matrix.org"
+        ));
+        assert!(!should_refetch_members_on_room_switch(true, true, "  "));
     }
 }

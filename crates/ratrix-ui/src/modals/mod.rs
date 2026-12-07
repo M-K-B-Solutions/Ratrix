@@ -5,6 +5,7 @@ pub mod gpu_setup_modal;
 pub mod pack_manager_modal;
 pub mod quick_jump_modal;
 pub mod room_modal;
+pub mod room_settings_modal;
 pub mod settings_modal;
 pub mod space_modal;
 pub mod user_profile_modal;

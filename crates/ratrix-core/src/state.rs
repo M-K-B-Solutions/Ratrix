@@ -12,13 +12,14 @@ use crate::{
     cache::{CacheSettings, CacheStats},
     domain::{
         format_user_facing_error, normalize_user_search_query, parse_matrix_join_target,
-        validate_matrix_user_id, validate_space_invite_list, AuthState, DeliveryState,
-        DmPeerStatus, E2eeBannerState, HomeserverAuthDiscovery, LayoutMode, PendingEdit,
-        PendingInvite, ReactionGroup, RecoveryState, ReplyPreview, RoomItem, RoomKind,
-        RoomTimelineState, SpaceChildPreview, SpaceItem, StickerMeta, SyncLifecycle,
-        SystemSettings, ThreadSummary, TimelineEventItem, TimelinePayload, UserSearchResult,
-        VerificationSession, VerificationStage, DEFAULT_USER_SEARCH_LIMIT, MAX_USER_SEARCH_LIMIT,
-        SYNTHETIC_DM_SPACE_ID,
+        validate_matrix_user_id, validate_room_alias, validate_room_id, validate_space_invite_list,
+        AuthState, DeliveryState, DmPeerStatus, E2eeBannerState, HomeserverAuthDiscovery,
+        LayoutMode, PendingEdit, PendingInvite, ReactionGroup, RecoveryState, ReplyPreview,
+        RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot,
+        RoomSettingsSnapshot, RoomTimelineState, SpaceChildPreview, SpaceItem, StickerMeta,
+        SyncLifecycle, SystemSettings, ThreadSummary, TimelineEventItem, TimelinePayload,
+        UserSearchResult, VerificationSession, VerificationStage, DEFAULT_USER_SEARCH_LIMIT,
+        MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
         resolve_packs_for_room, validate_shortcode, ImagePack, ImagePackUsage, ResolvedRoomPacks,
@@ -58,6 +59,14 @@ pub struct AppState {
     pub rooms: Vec<RoomItem>,
     #[serde(default)]
     pub dm_peer_statuses: BTreeMap<String, DmPeerStatus>,
+    #[serde(default)]
+    pub room_members: BTreeMap<String, RoomMembersSnapshot>,
+    #[serde(default)]
+    pub loading_members_room_id: Option<String>,
+    #[serde(default)]
+    pub room_settings: BTreeMap<String, RoomSettingsSnapshot>,
+    #[serde(default)]
+    pub loading_room_settings_id: Option<String>,
     #[serde(default)]
     pub pending_invites: Vec<PendingInvite>,
     #[serde(default)]
@@ -126,6 +135,10 @@ impl AppState {
             space_unjoined_rooms: BTreeMap::new(),
             rooms: Vec::new(),
             dm_peer_statuses: BTreeMap::new(),
+            room_members: BTreeMap::new(),
+            loading_members_room_id: None,
+            room_settings: BTreeMap::new(),
+            loading_room_settings_id: None,
             pending_invites: Vec::new(),
             user_search_query: String::new(),
             user_search_results: Vec::new(),
@@ -336,6 +349,10 @@ impl AppState {
             space_unjoined_rooms: BTreeMap::new(),
             rooms,
             dm_peer_statuses: BTreeMap::new(),
+            room_members: BTreeMap::new(),
+            loading_members_room_id: None,
+            room_settings: BTreeMap::new(),
+            loading_room_settings_id: None,
             pending_invites: Vec::new(),
             user_search_query: String::new(),
             user_search_results: Vec::new(),
@@ -405,6 +422,14 @@ impl AppState {
 
     pub fn dm_peer_status(&self, room_id: &str) -> Option<DmPeerStatus> {
         self.dm_peer_statuses.get(room_id).copied()
+    }
+
+    pub fn room_members_for(&self, room_id: &str) -> Option<&RoomMembersSnapshot> {
+        self.room_members.get(room_id)
+    }
+
+    pub fn room_settings_for(&self, room_id: &str) -> Option<&RoomSettingsSnapshot> {
+        self.room_settings.get(room_id)
     }
 
     pub fn unjoined_rooms_for_space(&self, space_id: &str) -> &[SpaceChildPreview] {
@@ -574,6 +599,37 @@ impl AppState {
                 message,
             }],
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reduce_moderation_command(
+        &mut self,
+        scope: &str,
+        self_action_msg: &str,
+        pending_status: &'static str,
+        room_id: String,
+        user_id: String,
+        reason: Option<String>,
+        make_effect: impl FnOnce(String, String, Option<String>) -> BackendEffect,
+    ) -> ReduceOutcome {
+        let trimmed_room_id = room_id.trim().to_owned();
+        if trimmed_room_id.is_empty() {
+            return self.reject_invalid_input(scope, "Room ID cannot be empty.");
+        }
+        let normalized = match validate_matrix_user_id(&user_id) {
+            Ok(valid) => valid,
+            Err(err) => return self.reject_invalid_input(scope, err),
+        };
+        if self.auth.user_id() == Some(normalized.as_str()) {
+            return self.reject_invalid_input(scope, self_action_msg);
+        }
+        let clean_reason = reason.and_then(|r| {
+            let trimmed = r.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        self.last_error = None;
+        self.set_pending_action_status(pending_status);
+        ReduceOutcome::with_effect(true, make_effect(trimmed_room_id, normalized, clean_reason))
     }
 
     fn recompute_e2ee_banner(&mut self) {
@@ -1098,6 +1154,14 @@ impl AppState {
                 self.leaving_room_ids.insert(trimmed_room_id.clone());
                 self.rooms.retain(|r| r.id != trimmed_room_id);
                 self.dm_peer_statuses.remove(&trimmed_room_id);
+                self.room_members.remove(&trimmed_room_id);
+                if self.loading_members_room_id.as_deref() == Some(trimmed_room_id.as_str()) {
+                    self.loading_members_room_id = None;
+                }
+                self.room_settings.remove(&trimmed_room_id);
+                if self.loading_room_settings_id.as_deref() == Some(trimmed_room_id.as_str()) {
+                    self.loading_room_settings_id = None;
+                }
                 for space in &mut self.spaces {
                     space.child_room_ids.retain(|id| id != &trimmed_room_id);
                 }
@@ -1208,6 +1272,229 @@ impl AppState {
                 self.pending_invites.retain(|inv| inv.room_id != trimmed);
                 self.set_pending_action_status("Declining invite...");
                 ReduceOutcome::with_effect(true, BackendEffect::DeclineInvite { room_id: trimmed })
+            }
+            CoreCommand::FetchRoomMembers { room_id } => {
+                let trimmed = room_id.trim().to_owned();
+                if trimmed.is_empty() {
+                    return ReduceOutcome::noop();
+                }
+                self.loading_members_room_id = Some(trimmed.clone());
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::FetchRoomMembers { room_id: trimmed },
+                )
+            }
+            CoreCommand::InviteUserToRoom { room_id, user_id } => {
+                let trimmed_room_id = room_id.trim().to_owned();
+                if trimmed_room_id.is_empty() {
+                    return self.reject_invalid_input("invite_user", "Room ID cannot be empty.");
+                }
+                match validate_matrix_user_id(&user_id) {
+                    Ok(normalized) => {
+                        self.last_error = None;
+                        self.set_pending_action_status("Inviting user...");
+                        ReduceOutcome::with_effect(
+                            true,
+                            BackendEffect::InviteUserToRoom {
+                                room_id: trimmed_room_id,
+                                user_id: normalized,
+                            },
+                        )
+                    }
+                    Err(reason) => self.reject_invalid_input("invite_user", reason),
+                }
+            }
+            CoreCommand::KickUser {
+                room_id,
+                user_id,
+                reason,
+            } => self.reduce_moderation_command(
+                "kick_user",
+                "You cannot kick yourself from a room.",
+                "Kicking user...",
+                room_id,
+                user_id,
+                reason,
+                |room_id, user_id, reason| BackendEffect::KickUser {
+                    room_id,
+                    user_id,
+                    reason,
+                },
+            ),
+            CoreCommand::BanUser {
+                room_id,
+                user_id,
+                reason,
+            } => self.reduce_moderation_command(
+                "ban_user",
+                "You cannot ban yourself from a room.",
+                "Banning user...",
+                room_id,
+                user_id,
+                reason,
+                |room_id, user_id, reason| BackendEffect::BanUser {
+                    room_id,
+                    user_id,
+                    reason,
+                },
+            ),
+            CoreCommand::FetchRoomSettings { room_id } => {
+                let trimmed = room_id.trim().to_owned();
+                if trimmed.is_empty() {
+                    return ReduceOutcome::noop();
+                }
+                self.loading_room_settings_id = Some(trimmed.clone());
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::FetchRoomSettings { room_id: trimmed },
+                )
+            }
+            CoreCommand::UpdateRoomProfile {
+                room_id,
+                name,
+                topic,
+            } => {
+                let trimmed_room_id = room_id.trim().to_owned();
+                if trimmed_room_id.is_empty() {
+                    return self
+                        .reject_invalid_input("update_room_profile", "Room ID cannot be empty.");
+                }
+                let trimmed_name = name.trim().to_owned();
+                if trimmed_name.is_empty() {
+                    return self
+                        .reject_invalid_input("update_room_profile", "Room name cannot be empty.");
+                }
+                let normalized_topic = topic.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
+                self.last_error = None;
+                self.set_pending_action_status("Saving room settings...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::UpdateRoomProfile {
+                        room_id: trimmed_room_id,
+                        name: trimmed_name,
+                        topic: normalized_topic,
+                    },
+                )
+            }
+            CoreCommand::SetRoomAvatar { room_id, file_path } => {
+                let trimmed_room_id = room_id.trim().to_owned();
+                if trimmed_room_id.is_empty() {
+                    return self
+                        .reject_invalid_input("set_room_avatar", "Room ID cannot be empty.");
+                }
+                let trimmed_path = file_path.trim().to_owned();
+                if trimmed_path.is_empty() {
+                    return self.reject_invalid_input(
+                        "set_room_avatar",
+                        "Select an image file for the room avatar.",
+                    );
+                }
+                self.last_error = None;
+                self.set_pending_action_status("Updating room avatar...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::SetRoomAvatar {
+                        room_id: trimmed_room_id,
+                        file_path: trimmed_path,
+                    },
+                )
+            }
+            CoreCommand::UpdateRoomJoinRule { room_id, join_rule } => {
+                let trimmed_room_id = room_id.trim().to_owned();
+                if trimmed_room_id.is_empty() {
+                    return self
+                        .reject_invalid_input("update_room_join_rule", "Room ID cannot be empty.");
+                }
+                let normalized_rule = match join_rule {
+                    RoomJoinRuleMode::Invite => RoomJoinRuleMode::Invite,
+                    RoomJoinRuleMode::Public => RoomJoinRuleMode::Public,
+                    RoomJoinRuleMode::Restricted { allow_space_id } => {
+                        match validate_room_id(&allow_space_id) {
+                            Ok(valid_space_id) => RoomJoinRuleMode::Restricted {
+                                allow_space_id: valid_space_id,
+                            },
+                            Err(err) => {
+                                return self.reject_invalid_input("update_room_join_rule", err)
+                            }
+                        }
+                    }
+                    RoomJoinRuleMode::Knock | RoomJoinRuleMode::Other(_) => {
+                        return self.reject_invalid_input(
+                            "update_room_join_rule",
+                            "Unsupported join rule: choose Invite-only, Space-restricted, or Public.",
+                        );
+                    }
+                };
+                self.last_error = None;
+                self.set_pending_action_status("Updating join rules...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::UpdateRoomJoinRule {
+                        room_id: trimmed_room_id,
+                        join_rule: normalized_rule,
+                    },
+                )
+            }
+            CoreCommand::ManageRoomAlias { room_id, action } => {
+                let trimmed_room_id = room_id.trim().to_owned();
+                if trimmed_room_id.is_empty() {
+                    return self
+                        .reject_invalid_input("manage_room_alias", "Room ID cannot be empty.");
+                }
+                let normalized_action = match action {
+                    RoomAliasAction::Add { alias } => match validate_room_alias(&alias) {
+                        Ok(valid) => RoomAliasAction::Add { alias: valid },
+                        Err(err) => return self.reject_invalid_input("manage_room_alias", err),
+                    },
+                    RoomAliasAction::Remove { alias } => match validate_room_alias(&alias) {
+                        Ok(valid) => RoomAliasAction::Remove { alias: valid },
+                        Err(err) => return self.reject_invalid_input("manage_room_alias", err),
+                    },
+                    RoomAliasAction::SetCanonical { alias } => {
+                        let normalized = match alias {
+                            Some(raw) => match validate_room_alias(&raw) {
+                                Ok(valid) => Some(valid),
+                                Err(err) => {
+                                    return self.reject_invalid_input("manage_room_alias", err)
+                                }
+                            },
+                            None => None,
+                        };
+                        RoomAliasAction::SetCanonical { alias: normalized }
+                    }
+                };
+                self.last_error = None;
+                self.set_pending_action_status("Updating room aliases...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::ManageRoomAlias {
+                        room_id: trimmed_room_id,
+                        action: normalized_action,
+                    },
+                )
+            }
+            CoreCommand::EnableRoomEncryption { room_id } => {
+                let trimmed_room_id = room_id.trim().to_owned();
+                if trimmed_room_id.is_empty() {
+                    return self.reject_invalid_input(
+                        "enable_room_encryption",
+                        "Room ID cannot be empty.",
+                    );
+                }
+                if self
+                    .room_settings_for(&trimmed_room_id)
+                    .is_some_and(|snapshot| snapshot.is_encrypted)
+                {
+                    return ReduceOutcome::noop();
+                }
+                self.last_error = None;
+                self.set_pending_action_status("Enabling encryption...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::EnableRoomEncryption {
+                        room_id: trimmed_room_id,
+                    },
+                )
             }
             CoreCommand::PaginateBack { room_id, limit } => {
                 let tl = self.timelines.entry(room_id.clone()).or_default();
@@ -2061,6 +2348,10 @@ impl AppState {
                 self.space_unjoined_rooms.clear();
                 self.rooms.clear();
                 self.dm_peer_statuses.clear();
+                self.room_members.clear();
+                self.loading_members_room_id = None;
+                self.room_settings.clear();
+                self.loading_room_settings_id = None;
                 self.pending_invites.clear();
                 self.user_search_query.clear();
                 self.user_search_results.clear();
@@ -2152,6 +2443,10 @@ impl AppState {
                 self.leaving_room_ids.clear();
                 self.space_unjoined_rooms.clear();
                 self.dm_peer_statuses.clear();
+                self.room_members.clear();
+                self.loading_members_room_id = None;
+                self.room_settings.clear();
+                self.loading_room_settings_id = None;
                 self.last_error = Some(reason.clone());
                 self.recompute_e2ee_banner();
                 ReduceOutcome {
@@ -2254,6 +2549,30 @@ impl AppState {
                     .filter(|(room_id, _)| active_room_ids.contains(room_id.as_str()))
                     .collect();
 
+                let prev_members_len = self.room_members.len();
+                self.room_members
+                    .retain(|room_id, _| active_room_ids.contains(room_id.as_str()));
+                let members_pruned = self.room_members.len() != prev_members_len;
+                let loading_members_cleared = self
+                    .loading_members_room_id
+                    .as_deref()
+                    .is_some_and(|id| !active_room_ids.contains(id));
+                if loading_members_cleared {
+                    self.loading_members_room_id = None;
+                }
+
+                let prev_settings_len = self.room_settings.len();
+                self.room_settings
+                    .retain(|room_id, _| active_room_ids.contains(room_id.as_str()));
+                let settings_pruned = self.room_settings.len() != prev_settings_len;
+                let loading_settings_cleared = self
+                    .loading_room_settings_id
+                    .as_deref()
+                    .is_some_and(|id| !active_room_ids.contains(id));
+                if loading_settings_cleared {
+                    self.loading_room_settings_id = None;
+                }
+
                 let mut unparented_ids = Vec::new();
                 for room in &mut rooms {
                     if room.space_id.is_empty()
@@ -2307,6 +2626,13 @@ impl AppState {
                 }
                 if self.dm_peer_statuses != filtered_dm_peer_statuses {
                     self.dm_peer_statuses = filtered_dm_peer_statuses;
+                    changed = true;
+                }
+                if members_pruned
+                    || loading_members_cleared
+                    || settings_pruned
+                    || loading_settings_cleared
+                {
                     changed = true;
                 }
 
@@ -2469,6 +2795,30 @@ impl AppState {
                 } else {
                     ReduceOutcome::noop()
                 }
+            }
+            BackendEvent::RoomMembersUpdated { room_id, snapshot } => {
+                self.room_members.insert(room_id.clone(), snapshot);
+                if self.loading_members_room_id.as_deref() == Some(room_id.as_str()) {
+                    self.loading_members_room_id = None;
+                }
+                if matches!(
+                    self.pending_action_status.as_deref(),
+                    Some("Inviting user..." | "Kicking user..." | "Banning user...")
+                ) {
+                    self.pending_action_status = None;
+                    self.reconcile_loading_toast();
+                }
+                ReduceOutcome::changed()
+            }
+            BackendEvent::RoomSettingsUpdated { room_id, snapshot } => {
+                self.room_settings.insert(room_id.clone(), snapshot);
+                if self.loading_room_settings_id.as_deref() == Some(room_id.as_str()) {
+                    self.loading_room_settings_id = None;
+                }
+                self.pending_action_status = None;
+                self.last_error = None;
+                self.reconcile_loading_toast();
+                ReduceOutcome::changed()
             }
             BackendEvent::RoomEntered { room_id } => {
                 let trimmed = room_id.trim();
@@ -3117,6 +3467,10 @@ impl AppState {
                     self.recovery_busy = false;
                 } else if scope == "search_users" {
                     self.user_search_loading = false;
+                } else if scope == "fetch_room_members" {
+                    self.loading_members_room_id = None;
+                } else if scope == "fetch_room_settings" {
+                    self.loading_room_settings_id = None;
                 }
                 self.leaving_room_ids.clear();
                 self.pending_action_status = None;
@@ -6591,5 +6945,413 @@ mod tests {
         assert_eq!(state.active_space_id, "!new-space:matrix.org");
         assert!(state.active_room_id.is_empty());
         assert_ne!(state.active_room_id, "!new-space:matrix.org");
+    }
+
+    #[test]
+    fn room_members_and_moderation_reducers_validate_cache_prune_and_reset() {
+        use crate::domain::{
+            classify_member_role, RoomMemberItem, RoomMemberMembership, RoomMembersSnapshot,
+        };
+
+        let mut state = AppState::empty_logged_out();
+        let meta = SessionMeta {
+            homeserver_url: "https://matrix.org".to_owned(),
+            user_id: "@alice:matrix.org".to_owned(),
+            device_id: "DEV1".to_owned(),
+            cross_signing_ready: true,
+        };
+        state.reduce_backend_event(BackendEvent::SessionEstablished(meta.clone()));
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: vec![
+                RoomItem {
+                    id: "!r1:matrix.org".to_owned(),
+                    space_id: String::new(),
+                    name: "general".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+                RoomItem {
+                    id: "!r2:matrix.org".to_owned(),
+                    space_id: String::new(),
+                    name: "ops".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+            ],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+
+        // 1. Blank FetchRoomMembers is a no-op
+        assert!(
+            !state
+                .reduce_command(CoreCommand::FetchRoomMembers {
+                    room_id: "   ".to_owned(),
+                })
+                .state_changed
+        );
+        assert!(state.loading_members_room_id.is_none());
+
+        // 2. Valid FetchRoomMembers sets loading_members_room_id and emits effect
+        let fetch_out = state.reduce_command(CoreCommand::FetchRoomMembers {
+            room_id: " !r1:matrix.org ".to_owned(),
+        });
+        assert!(fetch_out.state_changed);
+        assert_eq!(
+            state.loading_members_room_id.as_deref(),
+            Some("!r1:matrix.org")
+        );
+        assert_eq!(
+            fetch_out.effects,
+            vec![BackendEffect::FetchRoomMembers {
+                room_id: "!r1:matrix.org".to_owned(),
+            }]
+        );
+
+        // 3. Error with scope "fetch_room_members" clears loading_members_room_id
+        state.reduce_backend_event(BackendEvent::Error {
+            scope: "fetch_room_members".to_owned(),
+            message: "timeout".to_owned(),
+        });
+        assert!(state.loading_members_room_id.is_none());
+
+        // 4. InviteUserToRoom rejects invalid MXID without effects
+        let bad_invite = state.reduce_command(CoreCommand::InviteUserToRoom {
+            room_id: "!r1:matrix.org".to_owned(),
+            user_id: "not-a-user".to_owned(),
+        });
+        assert!(bad_invite.effects.is_empty());
+        assert!(state.last_error.is_some());
+
+        // 5. KickUser / BanUser reject self-moderation
+        let self_kick = state.reduce_command(CoreCommand::KickUser {
+            room_id: "!r1:matrix.org".to_owned(),
+            user_id: " @alice:matrix.org ".to_owned(),
+            reason: None,
+        });
+        assert!(self_kick.effects.is_empty());
+        assert!(state
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("kick yourself")));
+
+        let self_ban = state.reduce_command(CoreCommand::BanUser {
+            room_id: "!r1:matrix.org".to_owned(),
+            user_id: "@alice:matrix.org".to_owned(),
+            reason: Some("spam".to_owned()),
+        });
+        assert!(self_ban.effects.is_empty());
+        assert!(state
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("ban yourself")));
+
+        // 6. Valid KickUser normalizes reason, sets pending_action_status, and emits effect
+        let kick_out = state.reduce_command(CoreCommand::KickUser {
+            room_id: "!r1:matrix.org".to_owned(),
+            user_id: " @bob:matrix.org ".to_owned(),
+            reason: Some("   ".to_owned()),
+        });
+        assert!(state.last_error.is_none());
+        assert_eq!(
+            state.pending_action_status.as_deref(),
+            Some("Kicking user...")
+        );
+        assert_eq!(
+            kick_out.effects,
+            vec![BackendEffect::KickUser {
+                room_id: "!r1:matrix.org".to_owned(),
+                user_id: "@bob:matrix.org".to_owned(),
+                reason: None,
+            }]
+        );
+
+        // 7. RoomMembersUpdated caches snapshot and clears loading + moderation toast
+        state.loading_members_room_id = Some("!r1:matrix.org".to_owned());
+        let snap = RoomMembersSnapshot {
+            members: vec![RoomMemberItem {
+                user_id: "@alice:matrix.org".to_owned(),
+                display_name: "Alice".to_owned(),
+                avatar_url: None,
+                membership: RoomMemberMembership::Joined,
+                power_level: 100,
+                role: classify_member_role(100),
+            }],
+            local_power_level: 100,
+            invite_level: 0,
+            kick_level: 50,
+            ban_level: 50,
+        };
+        state.reduce_backend_event(BackendEvent::RoomMembersUpdated {
+            room_id: "!r1:matrix.org".to_owned(),
+            snapshot: snap.clone(),
+        });
+        assert_eq!(state.room_members_for("!r1:matrix.org"), Some(&snap));
+        assert!(state.loading_members_room_id.is_none());
+        assert!(state.pending_action_status.is_none());
+
+        // 8. Cache second room, then prune via LeaveRoom and TopologyUpdated
+        state.reduce_backend_event(BackendEvent::RoomMembersUpdated {
+            room_id: "!r2:matrix.org".to_owned(),
+            snapshot: snap.clone(),
+        });
+        state.reduce_command(CoreCommand::LeaveRoom {
+            room_id: "!r1:matrix.org".to_owned(),
+        });
+        assert!(state.room_members_for("!r1:matrix.org").is_none());
+        assert!(state.room_members_for("!r2:matrix.org").is_some());
+
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: Vec::new(),
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        assert!(state.room_members.is_empty());
+
+        // 9. LoggedOut resets room_members and loading_members_room_id
+        state.reduce_backend_event(BackendEvent::RoomMembersUpdated {
+            room_id: "!r1:matrix.org".to_owned(),
+            snapshot: snap,
+        });
+        state.loading_members_room_id = Some("!r1:matrix.org".to_owned());
+        state.reduce_backend_event(BackendEvent::LoggedOut);
+        assert!(state.room_members.is_empty());
+        assert!(state.loading_members_room_id.is_none());
+    }
+
+    #[test]
+    fn room_settings_commands_validate_cache_and_prune_lifecycle() {
+        use crate::domain::{
+            RoomAliasAction, RoomJoinRuleMode, RoomSettingsPermissions, RoomSettingsSnapshot,
+        };
+        use crate::protocol::ReduceOutcome;
+
+        let mut state = AppState::empty_logged_out();
+
+        // 1. FetchRoomSettings ignores blank room_id and caches loading ID for valid room_id
+        let noop = state.reduce_command(CoreCommand::FetchRoomSettings {
+            room_id: "   ".to_owned(),
+        });
+        assert_eq!(noop, ReduceOutcome::noop());
+        assert!(state.loading_room_settings_id.is_none());
+
+        let fetch_out = state.reduce_command(CoreCommand::FetchRoomSettings {
+            room_id: " !r1:matrix.org ".to_owned(),
+        });
+        assert!(fetch_out.state_changed);
+        assert_eq!(
+            fetch_out.effects,
+            vec![BackendEffect::FetchRoomSettings {
+                room_id: "!r1:matrix.org".to_owned()
+            }]
+        );
+        assert_eq!(
+            state.loading_room_settings_id.as_deref(),
+            Some("!r1:matrix.org")
+        );
+
+        // Error with scope fetch_room_settings clears loading_room_settings_id
+        state.reduce_backend_event(BackendEvent::Error {
+            scope: "fetch_room_settings".to_owned(),
+            message: "boom".to_owned(),
+        });
+        assert!(state.loading_room_settings_id.is_none());
+
+        // 2. UpdateRoomProfile rejects empty name and normalizes empty topic to None
+        let bad_profile = state.reduce_command(CoreCommand::UpdateRoomProfile {
+            room_id: "!r1:matrix.org".to_owned(),
+            name: "   ".to_owned(),
+            topic: Some("hello".to_owned()),
+        });
+        assert!(bad_profile.effects.is_empty());
+        assert!(state.last_error.is_some());
+
+        let good_profile = state.reduce_command(CoreCommand::UpdateRoomProfile {
+            room_id: " !r1:matrix.org ".to_owned(),
+            name: "  General  ".to_owned(),
+            topic: Some("   ".to_owned()),
+        });
+        assert_eq!(
+            good_profile.effects,
+            vec![BackendEffect::UpdateRoomProfile {
+                room_id: "!r1:matrix.org".to_owned(),
+                name: "General".to_owned(),
+                topic: None,
+            }]
+        );
+        assert_eq!(
+            state.pending_action_status.as_deref(),
+            Some("Saving room settings...")
+        );
+        assert!(state.last_error.is_none());
+
+        // 3. SetRoomAvatar rejects blank path and emits effect for valid path
+        let bad_avatar = state.reduce_command(CoreCommand::SetRoomAvatar {
+            room_id: "!r1:matrix.org".to_owned(),
+            file_path: "  ".to_owned(),
+        });
+        assert!(bad_avatar.effects.is_empty());
+        assert!(state.last_error.is_some());
+
+        let good_avatar = state.reduce_command(CoreCommand::SetRoomAvatar {
+            room_id: "!r1:matrix.org".to_owned(),
+            file_path: " /tmp/avatar.png ".to_owned(),
+        });
+        assert_eq!(
+            good_avatar.effects,
+            vec![BackendEffect::SetRoomAvatar {
+                room_id: "!r1:matrix.org".to_owned(),
+                file_path: "/tmp/avatar.png".to_owned(),
+            }]
+        );
+        assert_eq!(
+            state.pending_action_status.as_deref(),
+            Some("Updating room avatar...")
+        );
+
+        // 4. UpdateRoomJoinRule rejects Knock, Other, and invalid Restricted space ID
+        let bad_knock = state.reduce_command(CoreCommand::UpdateRoomJoinRule {
+            room_id: "!r1:matrix.org".to_owned(),
+            join_rule: RoomJoinRuleMode::Knock,
+        });
+        assert!(bad_knock.effects.is_empty());
+        let bad_other = state.reduce_command(CoreCommand::UpdateRoomJoinRule {
+            room_id: "!r1:matrix.org".to_owned(),
+            join_rule: RoomJoinRuleMode::Other("custom".to_owned()),
+        });
+        assert!(bad_other.effects.is_empty());
+        let bad_restricted = state.reduce_command(CoreCommand::UpdateRoomJoinRule {
+            room_id: "!r1:matrix.org".to_owned(),
+            join_rule: RoomJoinRuleMode::Restricted {
+                allow_space_id: "#not-an-id:matrix.org".to_owned(),
+            },
+        });
+        assert!(bad_restricted.effects.is_empty());
+        assert!(state.last_error.is_some());
+
+        let good_restricted = state.reduce_command(CoreCommand::UpdateRoomJoinRule {
+            room_id: "!r1:matrix.org".to_owned(),
+            join_rule: RoomJoinRuleMode::Restricted {
+                allow_space_id: " !space:matrix.org ".to_owned(),
+            },
+        });
+        assert_eq!(
+            good_restricted.effects,
+            vec![BackendEffect::UpdateRoomJoinRule {
+                room_id: "!r1:matrix.org".to_owned(),
+                join_rule: RoomJoinRuleMode::Restricted {
+                    allow_space_id: "!space:matrix.org".to_owned(),
+                },
+            }]
+        );
+
+        // 5. ManageRoomAlias validates aliases
+        let bad_alias = state.reduce_command(CoreCommand::ManageRoomAlias {
+            room_id: "!r1:matrix.org".to_owned(),
+            action: RoomAliasAction::Add {
+                alias: "not-an-alias".to_owned(),
+            },
+        });
+        assert!(bad_alias.effects.is_empty());
+        assert!(state.last_error.is_some());
+
+        let good_alias = state.reduce_command(CoreCommand::ManageRoomAlias {
+            room_id: "!r1:matrix.org".to_owned(),
+            action: RoomAliasAction::SetCanonical {
+                alias: Some(" #gen:matrix.org ".to_owned()),
+            },
+        });
+        assert_eq!(
+            good_alias.effects,
+            vec![BackendEffect::ManageRoomAlias {
+                room_id: "!r1:matrix.org".to_owned(),
+                action: RoomAliasAction::SetCanonical {
+                    alias: Some("#gen:matrix.org".to_owned()),
+                },
+            }]
+        );
+
+        // 6. EnableRoomEncryption emits effect when unencrypted, then no-ops once cached encrypted
+        let enc_out = state.reduce_command(CoreCommand::EnableRoomEncryption {
+            room_id: "!r1:matrix.org".to_owned(),
+        });
+        assert_eq!(
+            enc_out.effects,
+            vec![BackendEffect::EnableRoomEncryption {
+                room_id: "!r1:matrix.org".to_owned(),
+            }]
+        );
+
+        let snap = RoomSettingsSnapshot {
+            room_id: "!r1:matrix.org".to_owned(),
+            name: "General".to_owned(),
+            topic: String::new(),
+            avatar_url: None,
+            join_rule: RoomJoinRuleMode::Invite,
+            canonical_alias: Some("#gen:matrix.org".to_owned()),
+            alt_aliases: Vec::new(),
+            is_encrypted: true,
+            permissions: RoomSettingsPermissions::default(),
+        };
+        state.loading_room_settings_id = Some("!r1:matrix.org".to_owned());
+        state.last_error = Some("stale".to_owned());
+        state.reduce_backend_event(BackendEvent::RoomSettingsUpdated {
+            room_id: "!r1:matrix.org".to_owned(),
+            snapshot: snap.clone(),
+        });
+        assert_eq!(state.room_settings_for("!r1:matrix.org"), Some(&snap));
+        assert!(state.loading_room_settings_id.is_none());
+        assert!(state.pending_action_status.is_none());
+        assert!(state.last_error.is_none());
+
+        let dup_enc = state.reduce_command(CoreCommand::EnableRoomEncryption {
+            room_id: "!r1:matrix.org".to_owned(),
+        });
+        assert_eq!(dup_enc, ReduceOutcome::noop());
+
+        // 7. Prune via LeaveRoom and TopologyUpdated, and reset on LoggedOut
+        state.reduce_backend_event(BackendEvent::RoomSettingsUpdated {
+            room_id: "!r2:matrix.org".to_owned(),
+            snapshot: snap.clone(),
+        });
+        state.reduce_command(CoreCommand::LeaveRoom {
+            room_id: "!r1:matrix.org".to_owned(),
+        });
+        assert!(state.room_settings_for("!r1:matrix.org").is_none());
+        assert!(state.room_settings_for("!r2:matrix.org").is_some());
+
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: Vec::new(),
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        assert!(state.room_settings.is_empty());
+
+        state.reduce_backend_event(BackendEvent::RoomSettingsUpdated {
+            room_id: "!r1:matrix.org".to_owned(),
+            snapshot: snap,
+        });
+        state.loading_room_settings_id = Some("!r1:matrix.org".to_owned());
+        state.reduce_backend_event(BackendEvent::LoggedOut);
+        assert!(state.room_settings.is_empty());
+        assert!(state.loading_room_settings_id.is_none());
     }
 }

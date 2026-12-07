@@ -12,9 +12,10 @@ use std::{
 use crate::{
     cache::{CacheStats, PrivateCacheMode},
     domain::{
-        DmPeerStatus, HomeserverAuthDiscovery, LayoutMode, PendingInvite, RecoveryState, RoomItem,
-        RoomKind, SecretString, SessionMeta, SpaceChildPreview, SpaceItem, SyncLifecycle,
-        TimelineEventItem, UserSearchResult, VerificationSession,
+        DmPeerStatus, HomeserverAuthDiscovery, LayoutMode, PendingInvite, RecoveryState,
+        RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot,
+        RoomSettingsSnapshot, SecretString, SessionMeta, SpaceChildPreview, SpaceItem,
+        SyncLifecycle, TimelineEventItem, UserSearchResult, VerificationSession,
     },
     image_pack::{ImagePack, ImagePackUsage},
     soundboard_pack::SoundboardPack,
@@ -127,6 +128,46 @@ pub enum CoreCommand {
         room_id: String,
     },
     DeclineInvite {
+        room_id: String,
+    },
+    FetchRoomMembers {
+        room_id: String,
+    },
+    InviteUserToRoom {
+        room_id: String,
+        user_id: String,
+    },
+    KickUser {
+        room_id: String,
+        user_id: String,
+        reason: Option<String>,
+    },
+    BanUser {
+        room_id: String,
+        user_id: String,
+        reason: Option<String>,
+    },
+    FetchRoomSettings {
+        room_id: String,
+    },
+    UpdateRoomProfile {
+        room_id: String,
+        name: String,
+        topic: Option<String>,
+    },
+    SetRoomAvatar {
+        room_id: String,
+        file_path: String,
+    },
+    UpdateRoomJoinRule {
+        room_id: String,
+        join_rule: RoomJoinRuleMode,
+    },
+    ManageRoomAlias {
+        room_id: String,
+        action: RoomAliasAction,
+    },
+    EnableRoomEncryption {
         room_id: String,
     },
     PaginateBack {
@@ -324,6 +365,14 @@ pub enum BackendEvent {
     RoomEntered {
         room_id: String,
     },
+    RoomMembersUpdated {
+        room_id: String,
+        snapshot: RoomMembersSnapshot,
+    },
+    RoomSettingsUpdated {
+        room_id: String,
+        snapshot: RoomSettingsSnapshot,
+    },
     UserSearchResults {
         query: String,
         results: Vec<UserSearchResult>,
@@ -516,6 +565,46 @@ pub enum BackendEffect {
         room_id: String,
     },
     DeclineInvite {
+        room_id: String,
+    },
+    FetchRoomMembers {
+        room_id: String,
+    },
+    InviteUserToRoom {
+        room_id: String,
+        user_id: String,
+    },
+    KickUser {
+        room_id: String,
+        user_id: String,
+        reason: Option<String>,
+    },
+    BanUser {
+        room_id: String,
+        user_id: String,
+        reason: Option<String>,
+    },
+    FetchRoomSettings {
+        room_id: String,
+    },
+    UpdateRoomProfile {
+        room_id: String,
+        name: String,
+        topic: Option<String>,
+    },
+    SetRoomAvatar {
+        room_id: String,
+        file_path: String,
+    },
+    UpdateRoomJoinRule {
+        room_id: String,
+        join_rule: RoomJoinRuleMode,
+    },
+    ManageRoomAlias {
+        room_id: String,
+        action: RoomAliasAction,
+    },
+    EnableRoomEncryption {
         room_id: String,
     },
     PaginateBack {
