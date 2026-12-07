@@ -2776,10 +2776,10 @@ mod tests {
 
         let err_snap =
             wait_for_actor_state(&ui_bridge.evt_rx, |s| s.last_error.as_deref().is_some()).await;
-        assert!(err_snap
-            .last_error
-            .as_deref()
-            .is_some_and(|e| e.contains("M_FORBIDDEN")));
+        assert_eq!(
+            err_snap.last_error.as_deref(),
+            Some("Permission denied by homeserver.")
+        );
         assert!(err_snap.room_image_packs.is_empty());
 
         // Re-allow puts and upload `:accepted:`; the rejected entry must not reappear.

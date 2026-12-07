@@ -17,8 +17,8 @@ use ratrix_theme::{palette, spacing, typography};
 use crate::{
     components::mono_slider::{render_mono_slider_bar, MonoSliderConfig},
     rtc_bridge::{
-        dbfs_to_meter_fraction, format_ui_gpu_display_name, RtcViewCommand, UiAudioDeviceInfo,
-        UiEncoderBackend, UiVoiceInputMode, UiVoiceProfile,
+        dbfs_to_meter_fraction, filter_visible_audio_devices, format_ui_gpu_display_name,
+        RtcViewCommand, UiAudioDeviceInfo, UiEncoderBackend, UiVoiceInputMode, UiVoiceProfile,
     },
     shell::RatrixShell,
     style::{
@@ -771,7 +771,7 @@ fn render_default_encoder_card(
 fn render_audio_device_selector(
     section_title: &'static str,
     id_prefix: &'static str,
-    devices: &[UiAudioDeviceInfo],
+    devices: &[&UiAudioDeviceInfo],
     selected_name: Option<&str>,
     is_input: bool,
     cx: &mut Context<RatrixShell>,
@@ -979,10 +979,32 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
     let is_in_call = rtc.connection.is_active();
     let current_profile = rtc.voice_profile;
     let current_mode = rtc.voice_input_mode;
+    let show_raw_alsa = shell.show_raw_alsa_plugins;
+    let visible_inputs = filter_visible_audio_devices(
+        &rtc.hardware.audio_inputs,
+        rtc.selected_audio_input.as_deref(),
+        show_raw_alsa,
+    );
+    let visible_outputs = filter_visible_audio_devices(
+        &rtc.hardware.audio_outputs,
+        rtc.selected_audio_output.as_deref(),
+        show_raw_alsa,
+    );
+    let hidden_alsa_count = rtc
+        .hardware
+        .audio_inputs
+        .len()
+        .saturating_sub(visible_inputs.len())
+        + rtc
+            .hardware
+            .audio_outputs
+            .len()
+            .saturating_sub(visible_outputs.len());
+
     let input_selector = render_audio_device_selector(
         "Input Device (Microphone)",
         "settings-audio-in",
-        &rtc.hardware.audio_inputs,
+        &visible_inputs,
         rtc.selected_audio_input.as_deref(),
         true,
         cx,
@@ -990,11 +1012,86 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
     let output_selector = render_audio_device_selector(
         "Output Device (Speakers / Headset)",
         "settings-audio-out",
-        &rtc.hardware.audio_outputs,
+        &visible_outputs,
         rtc.selected_audio_output.as_deref(),
         false,
         cx,
     );
+
+    let raw_alsa_label = if hidden_alsa_count > 0 {
+        format!("Show raw ALSA plugins ({hidden_alsa_count} hidden)")
+    } else {
+        "Show raw ALSA plugins".to_owned()
+    };
+    let raw_alsa_toggle = div()
+        .id("settings-audio-show-raw-alsa")
+        .cursor_pointer()
+        .px(px(spacing::SPACE_3))
+        .py(px(spacing::SPACE_2))
+        .bg(mono_rgb(palette::BG_ELEVATED))
+        .border_1()
+        .border_color(mono_rgb(if show_raw_alsa {
+            palette::BORDER_BRIGHT
+        } else {
+            palette::BORDER_SUBTLE
+        }))
+        .hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(spacing::SPACE_2))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.show_raw_alsa_plugins = !this.show_raw_alsa_plugins;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_1()
+                        .border_color(mono_rgb(if show_raw_alsa {
+                            palette::PURE_WHITE
+                        } else {
+                            palette::BORDER_STRONG
+                        }))
+                        .bg(mono_rgb(if show_raw_alsa {
+                            palette::PURE_WHITE
+                        } else {
+                            palette::BG_VOID
+                        }))
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(mono_rgb(palette::INVERT_FG))
+                        .when(show_raw_alsa, |box_el| box_el.child("x")),
+                )
+                .child(
+                    div()
+                        .font_family(typography::FONT_UI_SANS)
+                        .text_size(px(typography::TEXT_SM))
+                        .text_color(mono_rgb(if show_raw_alsa {
+                            palette::PURE_WHITE
+                        } else {
+                            palette::TEXT_SECONDARY
+                        }))
+                        .child(SharedString::from(raw_alsa_label)),
+                ),
+        )
+        .child(
+            div()
+                .font_family(typography::FONT_TABULAR_MONO)
+                .text_size(px(typography::TEXT_2XS))
+                .text_color(mono_rgb(palette::TEXT_MUTED))
+                .child(if show_raw_alsa { "Shown" } else { "Filtered" }),
+        );
 
     let profile_cards: Vec<AnyElement> = UiVoiceProfile::ALL
         .into_iter()
@@ -1382,6 +1479,7 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
         .gap(px(spacing::SPACE_4))
         .child(input_selector)
         .child(output_selector)
+        .child(raw_alsa_toggle)
         .child(
             div()
                 .flex()

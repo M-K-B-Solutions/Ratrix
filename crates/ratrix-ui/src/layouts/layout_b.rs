@@ -1,27 +1,43 @@
 //! Layout B — Voice-First Stage + Collapsible Chat Drawer (`SPEC.md` §5.4).
 //!
 //! Structure:
-//! `[Compact Left Room Rail] | [Dominant Central Call/Screenshare Stage + HUD] | [Collapsible Right Chat Drawer]`
+//! - Active call: `[Compact Left Room Rail] | [Dominant Central Call/Screenshare Stage + HUD] | [Collapsible Right Chat Drawer]`
+//! - Idle (no active call): `[Compact Left Room Rail] | [Full-Width Chat Pane]`
+
+use std::collections::HashSet;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent,
+    div, prelude::*, px, AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent,
     SharedString, Window,
 };
-use ratrix_core::{CoreCommand, RoomKind, SYNTHETIC_DM_SPACE_ID};
+use ratrix_core::{CoreCommand, RoomItem, RoomKind, SYNTHETIC_DM_SPACE_ID};
 use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
     layouts::{
-        layout_a::{partition_unjoined_space_previews, render_unjoined_space_room_row},
+        layout_a::{
+            partition_sidebar_sections_with_unjoined, render_empty_section_note,
+            render_unjoined_space_room_row, resolve_sidebar_space_title,
+            should_show_customize_space_button,
+        },
         shared::{
-            format_room_label, render_bottom_user_bar, render_room_chat_pane, CallUiVisibility,
+            format_room_label, render_bottom_user_bar, render_pending_invites_section,
+            render_room_chat_pane, render_sidebar_section, CallUiVisibility,
         },
     },
+    rtc_bridge::UiCallConnectionState,
     shell::RatrixShell,
     style::{mono_avatar_tile, mono_rgb, mono_toggle_button},
     timeline_state::derive_monogram_initials,
     views::call_stage::render_call_stage,
 };
+
+/// Returns `true` when Layout B should display the central Call Stage + collapsible drawer split,
+/// and `false` when idle so the chat pane expands to fill the full main workspace width.
+#[inline]
+pub const fn layout_b_shows_call_stage(connection: &UiCallConnectionState) -> bool {
+    connection.is_active()
+}
 
 pub fn render_layout_b(
     shell: &mut RatrixShell,
@@ -35,6 +51,15 @@ pub fn render_layout_b(
     let active_room_id = state.active_room_id.clone();
     let active_call_room_id = rtc.active_room_id.clone();
     let call_active = rtc.connection.is_active();
+    let show_call_stage = layout_b_shows_call_stage(&rtc.connection);
+
+    let active_space_title = resolve_sidebar_space_title(&active_space_id, state.active_space());
+    let show_customize_space =
+        should_show_customize_space_button(&active_space_id, state.active_space());
+    let create_space_modal_open = shell.is_create_space_modal_open();
+    let customize_space_modal_open = shell.is_customize_space_modal_open();
+    let dm_modal_open = shell.is_dm_modal_open();
+    let room_modal_open = shell.is_room_modal_open();
 
     let render_compact_space = |space: &ratrix_core::SpaceItem| -> AnyElement {
         let is_active = space.id == active_space_id;
@@ -67,145 +92,201 @@ pub fn render_layout_b(
     let has_dm_bucket = !dm_space_buttons.is_empty();
     let has_regular_spaces = !regular_space_buttons.is_empty();
 
-    let compact_rooms: Vec<AnyElement> = state
-        .rooms_for_active_space()
-        .map(|room| {
-            let is_active = room.id == active_room_id;
-            let room_id = room.id.clone();
-            let room_id_ctx = room.id.clone();
-            let is_direct = room.is_direct;
-            let is_invited = room.is_invited;
-            let label = if room.is_invited {
-                format!("+ {}", room.name)
-            } else {
-                format_room_label(room)
-            };
-            let label_ctx = label.clone();
-            let (bg, fg, meta_fg) = if is_active {
-                (palette::BG_HOVER, palette::PURE_WHITE, palette::PURE_WHITE)
-            } else {
-                (
-                    palette::BG_ELEVATED,
-                    palette::TEXT_SECONDARY,
-                    palette::TEXT_MUTED,
-                )
-            };
-
-            let is_live_call_room =
-                call_active && active_call_room_id.as_deref() == Some(room.id.as_str());
-            let right_tag = if is_live_call_room {
-                "LIVE".to_owned()
-            } else if room.is_invited {
-                "INV".to_owned()
-            } else if room.unread_count > 0 {
-                room.unread_count.to_string()
-            } else {
-                String::new()
-            };
-
-            div()
-                .id(SharedString::from(format!("layout-b-room-{}", room.id)))
-                .cursor_pointer()
-                .pr(px(spacing::SPACE_2))
-                .py(px(spacing::SPACE_1))
-                .pl(px(if is_active {
-                    spacing::SPACE_2 - 2.0
-                } else {
-                    spacing::SPACE_2
-                }))
-                .when(is_active, |el| {
-                    el.border_l_2()
-                        .border_color(mono_rgb(palette::BORDER_BRIGHT))
-                })
-                .when(!is_active, |el| {
-                    el.hover(|s| {
-                        s.bg(mono_rgb(palette::BG_HOVER))
-                            .text_color(mono_rgb(palette::PURE_WHITE))
-                    })
-                })
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(spacing::SPACE_1))
-                .bg(mono_rgb(bg))
-                .text_color(mono_rgb(fg))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.dispatch(CoreCommand::SelectRoom(room_id.clone()));
-                    if this.state().right_chat_drawer_open {
-                        this.composer_input.read(cx).focus(window);
-                    }
-                }))
-                .when(!is_invited, |el| {
-                    el.on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.open_sidebar_room_context_menu(
-                                room_id_ctx.clone(),
-                                label_ctx.clone(),
-                                is_direct,
-                                f32::from(ev.position.x),
-                                f32::from(ev.position.y),
-                                cx,
-                            );
-                        }),
-                    )
-                })
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .gap(px(spacing::SPACE_1))
-                        .when(room.is_direct && !room.is_invited, |row| {
-                            row.child(mono_avatar_tile(derive_monogram_initials(&room.name), 20.0))
-                        })
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_XS))
-                                .when(is_active, |el| el.font_weight(FontWeight::BOLD))
-                                .child(SharedString::from(label)),
-                        ),
-                )
-                .when(!right_tag.is_empty(), |row| {
-                    row.child(
-                        div()
-                            .flex_shrink_0()
-                            .font_family(typography::FONT_TABULAR_MONO)
-                            .text_size(px(typography::TEXT_2XS))
-                            .text_color(mono_rgb(meta_fg))
-                            .child(SharedString::from(right_tag)),
-                    )
-                })
-                .into_any_element()
-        })
-        .collect();
-
     let is_dm_view = active_space_id == SYNTHETIC_DM_SPACE_ID
         || state
             .active_space()
             .is_some_and(|s| s.is_synthetic_dm_bucket);
-    let (unjoined_text, unjoined_voice) = partition_unjoined_space_previews(
+
+    let pending_invites_section =
+        render_pending_invites_section(&state.pending_invites, "layout-b", cx);
+
+    let pending_invite_ids: HashSet<&str> = state
+        .pending_invites
+        .iter()
+        .map(|inv| inv.room_id.as_str())
+        .collect();
+    let active_space_rooms = state
+        .rooms_for_active_space()
+        .filter(|r| !(r.is_invited && pending_invite_ids.contains(r.id.as_str())));
+
+    let unjoined_previews = state.unjoined_rooms_for_space(&active_space_id);
+    let section_specs = partition_sidebar_sections_with_unjoined(
         &active_space_id,
         is_dm_view,
-        state.unjoined_rooms_for_space(&active_space_id),
+        active_space_rooms,
+        unjoined_previews,
     );
-    let compact_unjoined_rooms: Vec<AnyElement> = unjoined_text
-        .into_iter()
-        .chain(unjoined_voice)
-        .map(|preview| {
-            render_unjoined_space_room_row(
-                preview,
-                "layout-b",
-                typography::TEXT_XS,
-                spacing::SPACE_1,
-                cx,
+
+    let render_compact_room = |room: &RoomItem, cx: &mut Context<RatrixShell>| -> AnyElement {
+        let is_active = room.id == active_room_id;
+        let room_id = room.id.clone();
+        let room_id_ctx = room.id.clone();
+        let is_direct = room.is_direct;
+        let is_voice = room.kind == RoomKind::Voice;
+        let is_invited = room.is_invited;
+        let label = if room.is_invited {
+            format!("+ {}", room.name)
+        } else {
+            format_room_label(room)
+        };
+        let label_ctx = label.clone();
+        let (bg, fg, meta_fg) = if is_active {
+            (palette::BG_HOVER, palette::PURE_WHITE, palette::PURE_WHITE)
+        } else {
+            (
+                palette::BG_ELEVATED,
+                palette::TEXT_SECONDARY,
+                palette::TEXT_MUTED,
             )
+        };
+
+        let is_live_call_room =
+            call_active && active_call_room_id.as_deref() == Some(room.id.as_str());
+        let right_tag = if is_live_call_room {
+            "LIVE".to_owned()
+        } else if room.is_invited {
+            "INV".to_owned()
+        } else if room.unread_count > 0 {
+            room.unread_count.to_string()
+        } else {
+            String::new()
+        };
+
+        div()
+            .id(SharedString::from(format!("layout-b-room-{}", room.id)))
+            .cursor_pointer()
+            .pr(px(spacing::SPACE_2))
+            .py(px(spacing::SPACE_1))
+            .pl(px(if is_active {
+                spacing::SPACE_2 - 2.0
+            } else {
+                spacing::SPACE_2
+            }))
+            .when(is_active, |el| {
+                el.border_l_2()
+                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+            })
+            .when(!is_active, |el| {
+                el.hover(|s| {
+                    s.bg(mono_rgb(palette::BG_HOVER))
+                        .text_color(mono_rgb(palette::PURE_WHITE))
+                })
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(spacing::SPACE_1))
+            .bg(mono_rgb(bg))
+            .text_color(mono_rgb(fg))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                this.dispatch(CoreCommand::SelectRoom(room_id.clone()));
+                if !show_call_stage || this.state().right_chat_drawer_open {
+                    this.composer_input.read(cx).focus(window);
+                }
+                if !is_invited {
+                    this.maybe_join_voice_on_double_click(&room_id, is_voice, ev.click_count());
+                }
+            }))
+            .when(!is_invited, |el| {
+                el.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_sidebar_room_context_menu(
+                            room_id_ctx.clone(),
+                            label_ctx.clone(),
+                            is_direct,
+                            f32::from(ev.position.x),
+                            f32::from(ev.position.y),
+                            cx,
+                        );
+                    }),
+                )
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(spacing::SPACE_1))
+                    .when(room.is_direct && !room.is_invited, |row| {
+                        row.child(mono_avatar_tile(derive_monogram_initials(&room.name), 20.0))
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .when(is_active, |el| el.font_weight(FontWeight::BOLD))
+                            .child(SharedString::from(label)),
+                    ),
+            )
+            .when(!right_tag.is_empty(), |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .text_color(mono_rgb(meta_fg))
+                        .child(SharedString::from(right_tag)),
+                )
+            })
+            .into_any_element()
+    };
+
+    let section_elements: Vec<AnyElement> = section_specs
+        .into_iter()
+        .map(|section| {
+            let header = section.header;
+            let rows: Vec<AnyElement> = if section.is_empty() {
+                let empty_label = if header == "DIRECT MESSAGES" {
+                    "No direct messages yet"
+                } else {
+                    "No rooms yet"
+                };
+                vec![render_empty_section_note(empty_label)]
+            } else {
+                let mut rows: Vec<AnyElement> = section
+                    .joined
+                    .into_iter()
+                    .map(|room| render_compact_room(room, cx))
+                    .collect();
+                rows.extend(section.unjoined.into_iter().map(|preview| {
+                    render_unjoined_space_room_row(
+                        preview,
+                        "layout-b",
+                        typography::TEXT_XS,
+                        spacing::SPACE_1,
+                        cx,
+                    )
+                }));
+                rows
+            };
+            let trailing = match header {
+                "DIRECT MESSAGES" if is_dm_view => Some(
+                    mono_toggle_button("layout-b-new-dm-btn", "+", dm_modal_open)
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_dm_modal(window, cx);
+                        }))
+                        .into_any_element(),
+                ),
+                "ROOMS" => Some(
+                    mono_toggle_button("layout-b-add-room-btn", "+", room_modal_open)
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_room_modal(window, cx);
+                        }))
+                        .into_any_element(),
+                ),
+                _ => None,
+            };
+            render_sidebar_section(header, trailing, rows)
         })
         .collect();
 
@@ -221,31 +302,33 @@ pub fn render_layout_b(
         is_voice_room,
     );
     let bottom_bar = render_bottom_user_bar(shell, "layout-b", call_vis, cx);
-    let room_modal_open = shell.is_room_modal_open();
 
-    let right_drawer = if drawer_open {
-        Some(
-            div()
-                .w(px(spacing::CHAT_DRAWER_WIDTH))
-                .flex_shrink_0()
-                .h_full()
-                .border_l_1()
-                .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                .flex()
-                .flex_col()
-                .child(render_room_chat_pane(shell, true, window, cx)),
-        )
+    let main_workspace: Vec<AnyElement> = if show_call_stage {
+        let drawer_toggle_btn = mono_toggle_button("layout-b-toggle-drawer", "Chat", drawer_open)
+            .on_click(cx.listener(|this, _, _, _| {
+                this.dispatch(CoreCommand::ToggleRightChatDrawer);
+            }))
+            .into_any_element();
+        let call_stage = render_call_stage(shell, Some(drawer_toggle_btn), cx);
+        let mut panes = vec![call_stage];
+        if drawer_open {
+            panes.push(
+                div()
+                    .w(px(spacing::CHAT_DRAWER_WIDTH))
+                    .flex_shrink_0()
+                    .h_full()
+                    .border_l_1()
+                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                    .flex()
+                    .flex_col()
+                    .child(render_room_chat_pane(shell, true, window, cx))
+                    .into_any_element(),
+            );
+        }
+        panes
     } else {
-        None
+        vec![render_room_chat_pane(shell, false, window, cx)]
     };
-
-    let drawer_toggle_btn = mono_toggle_button("layout-b-toggle-drawer", "Chat", drawer_open)
-        .on_click(cx.listener(|this, _, _, _| {
-            this.dispatch(CoreCommand::ToggleRightChatDrawer);
-        }))
-        .into_any_element();
-
-    let call_stage = render_call_stage(shell, Some(drawer_toggle_btn), cx);
 
     div()
         .flex()
@@ -296,11 +379,57 @@ pub fn render_layout_b(
                                 .children(regular_space_buttons),
                         )
                         .child(
-                            mono_toggle_button("layout-b-add-room-btn", "+", room_modal_open)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_room_modal(window, cx);
-                                })),
+                            mono_toggle_button(
+                                "layout-b-create-space-btn",
+                                "+",
+                                create_space_modal_open,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.open_create_space_modal(window, cx);
+                                },
+                            )),
                         ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(spacing::SPACE_2))
+                        .py(px(spacing::SPACE_1))
+                        .border_b_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_1))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::PURE_WHITE))
+                                .child(SharedString::from(active_space_title)),
+                        )
+                        .when(show_customize_space, |hdr| {
+                            hdr.child(
+                                mono_toggle_button(
+                                    "layout-b-customize-space-btn",
+                                    "[*]",
+                                    customize_space_modal_open,
+                                )
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .flex_shrink_0()
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.open_customize_space_modal(window, cx);
+                                    },
+                                )),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -311,14 +440,65 @@ pub fn render_layout_b(
                         .py(px(spacing::SPACE_2))
                         .flex()
                         .flex_col()
-                        .gap(px(spacing::SPACE_MICRO))
-                        .children(compact_rooms)
-                        .children(compact_unjoined_rooms),
+                        .gap(px(spacing::SPACE_2))
+                        .children(pending_invites_section)
+                        .children(section_elements),
                 )
                 .child(bottom_bar),
         )
-        // Dominant central Call Stage + Telemetry HUD + Encoder Rack + Control Strip
-        .child(call_stage)
-        .children(right_drawer)
+        .children(main_workspace)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use ratrix_core::{SpaceItem, SYNTHETIC_DM_SPACE_ID};
+
+    use super::{layout_b_shows_call_stage, should_show_customize_space_button};
+    use crate::rtc_bridge::UiCallConnectionState;
+
+    #[test]
+    fn layout_b_shows_call_stage_only_when_call_active() {
+        assert!(!layout_b_shows_call_stage(&UiCallConnectionState::Idle));
+        assert!(!layout_b_shows_call_stage(&UiCallConnectionState::Failed(
+            "dropped".to_owned()
+        )));
+
+        assert!(layout_b_shows_call_stage(
+            &UiCallConnectionState::DiscoveringFocus
+        ));
+        assert!(layout_b_shows_call_stage(&UiCallConnectionState::Joining));
+        assert!(layout_b_shows_call_stage(&UiCallConnectionState::Connected));
+        assert!(layout_b_shows_call_stage(
+            &UiCallConnectionState::Reconnecting
+        ));
+    }
+
+    #[test]
+    fn layout_b_customize_space_parity_matches_real_spaces_only() {
+        let real_space = SpaceItem {
+            id: "!space:matrix.org".to_owned(),
+            name: "Engineering".to_owned(),
+            code: "ENG".to_owned(),
+            is_synthetic_dm_bucket: false,
+            child_room_ids: Vec::new(),
+        };
+        let dm_bucket = SpaceItem {
+            id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+            name: "Direct Messages".to_owned(),
+            code: "DM".to_owned(),
+            is_synthetic_dm_bucket: true,
+            child_room_ids: Vec::new(),
+        };
+
+        assert!(should_show_customize_space_button(
+            &real_space.id,
+            Some(&real_space)
+        ));
+        assert!(!should_show_customize_space_button(
+            SYNTHETIC_DM_SPACE_ID,
+            Some(&dm_bucket)
+        ));
+        assert!(!should_show_customize_space_button("", None));
+    }
 }

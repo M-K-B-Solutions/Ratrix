@@ -58,6 +58,7 @@ use matrix_sdk::{
             room::{
                 encrypted::OriginalSyncRoomEncryptedEvent,
                 encryption::RoomEncryptionEventContent,
+                member::MembershipState,
                 message::{
                     AddMentions, MessageFormat, MessageType, OriginalSyncRoomMessageEvent,
                     Relation, ReplyWithinThread, RoomMessageEventContent,
@@ -103,13 +104,14 @@ use crate::{
     },
     cache::MAX_PUBLIC_SINGLE_ASSET_BYTES,
     domain::{
-        format_display_label, normalize_user_search_query, validate_matrix_user_id,
-        validate_space_avatar_bytes, validate_space_invite_list, AttachmentMeta, DeliveryState,
-        HomeserverAuthDiscovery, PendingInvite, RecoveryState, ReplyPreview, RoomItem, RoomKind,
-        SasEmoji, SecretString, SessionMeta, SpaceChildPreview, SpaceItem, StickerMeta,
-        SyncLifecycle, TimelineEventItem, TimelinePayload, UserSearchResult, VerificationSession,
-        VerificationStage, DEFAULT_USER_SEARCH_LIMIT, MAX_SPACE_AVATAR_BYTES,
-        MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
+        format_display_label, normalize_user_search_query, parse_matrix_join_target,
+        validate_matrix_user_id, validate_space_avatar_bytes, validate_space_invite_list,
+        AttachmentMeta, DeliveryState, DmPeerStatus, HomeserverAuthDiscovery, PendingInvite,
+        RecoveryState, ReplyPreview, RoomItem, RoomKind, SasEmoji, SecretString, SessionMeta,
+        SpaceChildPreview, SpaceItem, StickerMeta, SyncLifecycle, TimelineEventItem,
+        TimelinePayload, UserSearchResult, VerificationSession, VerificationStage,
+        DEFAULT_USER_SEARCH_LIMIT, MAX_SPACE_AVATAR_BYTES, MAX_USER_SEARCH_LIMIT,
+        SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
         extract_html_inline_emotes, parse_account_pack_rooms_json, parse_image_pack_json,
@@ -1747,11 +1749,31 @@ impl MatrixBackend for MatrixSdkBackend {
     }
 
     async fn join_room(&self, room_id_or_alias: &str) -> Result<String, BackendError> {
-        let target = room_id_or_alias.trim().to_owned();
+        let parsed_target =
+            parse_matrix_join_target(room_id_or_alias).map_err(BackendError::InvalidInput)?;
         self.with_client(|client, maps, evt_tx, _hs| async move {
-            let parsed = RoomOrAliasId::parse(&target).map_err(|e| {
-                BackendError::InvalidInput(format!("invalid room ID or alias `{target}`: {e}"))
+            let parsed = RoomOrAliasId::parse(&parsed_target.room_id_or_alias).map_err(|e| {
+                BackendError::InvalidInput(format!(
+                    "invalid room ID or alias `{}`: {e}",
+                    parsed_target.room_id_or_alias
+                ))
             })?;
+
+            let mut via: Vec<OwnedServerName> =
+                Vec::with_capacity(parsed_target.via_servers.len() + 1);
+            let mut seen_via = HashSet::new();
+            for raw_server in &parsed_target.via_servers {
+                if let Ok(server) = ServerName::parse(raw_server.trim()) {
+                    if seen_via.insert(server.to_string()) {
+                        via.push(server);
+                    }
+                }
+            }
+            if let Some(server) = parsed.server_name() {
+                if seen_via.insert(server.to_string()) {
+                    via.push(server.to_owned());
+                }
+            }
 
             let joined_room = if let Ok(room_id) = RoomId::parse(parsed.as_str()) {
                 // Pre-fetch the inviter's device & cross-signing keys before joining so an in-room
@@ -1788,22 +1810,17 @@ impl MatrixBackend for MatrixSdkBackend {
                         .await
                         .map_err(|e| BackendError::Protocol(e.to_string()))?
                 } else {
-                    let via: Vec<OwnedServerName> = room_id
-                        .server_name()
-                        .map(ToOwned::to_owned)
-                        .into_iter()
-                        .collect();
+                    if let Some(server) = room_id.server_name() {
+                        if seen_via.insert(server.to_string()) {
+                            via.push(server.to_owned());
+                        }
+                    }
                     client
                         .join_room_by_id_or_alias(&parsed, &via)
                         .await
                         .map_err(|e| BackendError::Protocol(e.to_string()))?
                 }
             } else {
-                let via: Vec<OwnedServerName> = parsed
-                    .server_name()
-                    .map(ToOwned::to_owned)
-                    .into_iter()
-                    .collect();
                 client
                     .join_room_by_id_or_alias(&parsed, &via)
                     .await
@@ -3935,6 +3952,25 @@ async fn collect_local_space_unjoined_previews(
     previews
 }
 
+async fn resolve_dm_peer_status(room: &Room, peer_mxid: &str) -> DmPeerStatus {
+    if let Ok(peer_uid) = UserId::parse(peer_mxid) {
+        if let Ok(Some(member)) = room.get_member_no_sync(&peer_uid).await {
+            return match member.membership() {
+                MembershipState::Join => DmPeerStatus::Joined,
+                MembershipState::Invite => DmPeerStatus::Invited,
+                MembershipState::Leave | MembershipState::Ban | _ => DmPeerStatus::Left,
+            };
+        }
+    }
+    if room.joined_members_count() >= 2 {
+        DmPeerStatus::Joined
+    } else if room.invited_members_count() >= 1 {
+        DmPeerStatus::Invited
+    } else {
+        DmPeerStatus::Left
+    }
+}
+
 async fn emit_topology_snapshot(client: &Client, evt_tx: &flume::Sender<BackendEvent>) {
     let all_rooms = client.rooms();
     let mut spaces = Vec::new();
@@ -4017,14 +4053,14 @@ async fn emit_topology_snapshot(client: &Client, evt_tx: &flume::Sender<BackendE
 
     spaces.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
 
-    // Second pass: collect non-Space joined and invited rooms.
+    // Second pass: collect ONLY joined non-Space rooms (unaccepted invites stay in pending_invites).
     let mut rooms = Vec::new();
+    let mut dm_peer_statuses: BTreeMap<String, DmPeerStatus> = BTreeMap::new();
     for room in &all_rooms {
         if room.is_space() {
             continue;
         }
-        let state = room.state();
-        if state != RoomState::Joined && state != RoomState::Invited {
+        if room.state() != RoomState::Joined {
             continue;
         }
 
@@ -4041,6 +4077,14 @@ async fn emit_topology_snapshot(client: &Client, evt_tx: &flume::Sender<BackendE
         } else {
             None
         };
+        if is_direct {
+            if let Some(ref peer_mxid) = dm_peer_mxid {
+                dm_peer_statuses.insert(
+                    room_id_str.clone(),
+                    resolve_dm_peer_status(room, peer_mxid).await,
+                );
+            }
+        }
         let raw_display_name = room
             .display_name()
             .await
@@ -4078,7 +4122,7 @@ async fn emit_topology_snapshot(client: &Client, evt_tx: &flume::Sender<BackendE
             is_direct,
             dm_peer_mxid,
             is_encrypted,
-            is_invited: state == RoomState::Invited,
+            is_invited: false,
             unread_count: room
                 .unread_notification_counts()
                 .notification_count
@@ -4096,6 +4140,7 @@ async fn emit_topology_snapshot(client: &Client, evt_tx: &flume::Sender<BackendE
             rooms,
             space_topics,
             space_unjoined_rooms,
+            dm_peer_statuses,
         })
         .await;
     emit_pending_invites_snapshot(client, evt_tx).await;

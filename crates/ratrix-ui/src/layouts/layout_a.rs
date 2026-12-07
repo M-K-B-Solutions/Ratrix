@@ -6,25 +6,24 @@
 use std::collections::HashSet;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent,
+    div, prelude::*, px, AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent,
     SharedString, Window,
 };
 use ratrix_core::{
-    CoreCommand, PendingInvite, RoomItem, RoomKind, SpaceChildPreview, SpaceItem,
+    mxid_localpart, CoreCommand, RoomItem, RoomKind, SpaceChildPreview, SpaceItem,
     SYNTHETIC_DM_SPACE_ID,
 };
 use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
     layouts::shared::{
-        format_room_label, render_bottom_user_bar, render_room_chat_pane, CallUiVisibility,
+        format_room_label, render_bottom_user_bar, render_pending_invites_section,
+        render_room_chat_pane, render_sidebar_section, CallUiVisibility,
     },
     shell::RatrixShell,
-    style::{
-        mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb, mono_section_overline,
-        mono_toggle_button,
-    },
+    style::{mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb, mono_toggle_button},
     timeline_state::derive_monogram_initials,
+    views::call_stage::{collect_call_participants, CallParticipantBadge},
 };
 
 pub fn render_layout_a(
@@ -35,10 +34,7 @@ pub fn render_layout_a(
     let state = shell.state();
     let active_space_id = state.active_space_id.clone();
     let active_room_id = state.active_room_id.clone();
-    let active_space_title = state
-        .active_space()
-        .map(|s| s.name.clone())
-        .unwrap_or_else(|| "Spaces".to_owned());
+    let active_space_title = resolve_sidebar_space_title(&active_space_id, state.active_space());
 
     let has_pending_invites = !state.pending_invites.is_empty();
     let dm_modal_open = shell.is_dm_modal_open();
@@ -141,27 +137,20 @@ pub fn render_layout_a(
     let rtc = shell.rtc_state();
     let call_active = rtc.connection.is_active();
     let active_call_room_id = rtc.active_room_id.clone();
-    let live_participant_count = rtc.participants.len() + 1;
+    let own_user_id = state.auth.user_id().map(str::to_owned);
+    let local_display_name = own_user_id
+        .as_deref()
+        .and_then(|uid| {
+            state
+                .known_display_name_for_sender(&active_room_id, uid)
+                .or_else(|| Some(mxid_localpart(uid).to_owned()))
+        })
+        .unwrap_or_else(|| "You".to_owned());
+    let local_speaking = shell.mic_meter().gate_open;
     let room_modal_open = shell.is_room_modal_open();
 
-    let pending_invites_section = has_pending_invites.then(|| {
-        let rows: Vec<AnyElement> = state
-            .pending_invites
-            .iter()
-            .map(|invite| render_pending_invite_row(invite, cx))
-            .collect();
-        let count_badge = div()
-            .font_family(typography::FONT_TABULAR_MONO)
-            .text_size(px(typography::TEXT_2XS))
-            .font_weight(FontWeight::BOLD)
-            .text_color(mono_rgb(palette::PURE_WHITE))
-            .child(SharedString::from(format!(
-                "[{}]",
-                state.pending_invites.len()
-            )))
-            .into_any_element();
-        render_sidebar_section("PENDING INVITES", Some(count_badge), rows)
-    });
+    let pending_invites_section =
+        render_pending_invites_section(&state.pending_invites, "layout-a", cx);
 
     let pending_invite_ids: HashSet<&str> = state
         .pending_invites
@@ -198,12 +187,19 @@ pub fn render_layout_a(
                         if room.is_invited {
                             render_invited_room_row(room, room.id == active_room_id, cx)
                         } else if room.kind == RoomKind::Voice {
+                            let participants = collect_call_participants(
+                                &room.id,
+                                rtc,
+                                own_user_id.as_deref(),
+                                &local_display_name,
+                                local_speaking,
+                            );
                             render_voice_room_row(
                                 room,
                                 &active_room_id,
                                 call_active,
                                 active_call_room_id.as_deref(),
-                                live_participant_count,
+                                &participants,
                                 cx,
                             )
                         } else {
@@ -236,10 +232,11 @@ pub fn render_layout_a(
     let is_voice_room = state
         .active_room()
         .is_some_and(|r| r.kind == RoomKind::Voice);
-    let call_vis = CallUiVisibility::compute(
+    let call_vis = CallUiVisibility::compute_with_media(
         state.layout,
         call_active,
         shell.call_stage_expanded,
+        shell.has_active_call_video(),
         &active_room_id,
         active_call_room_id.as_deref(),
         is_voice_room,
@@ -442,6 +439,22 @@ fn render_invited_room_row(
         .into_any_element()
 }
 
+/// Resolves the sidebar header title, normalizing the synthetic DM bucket to `DIRECT MESSAGES`.
+pub fn resolve_sidebar_space_title(
+    active_space_id: &str,
+    active_space: Option<&SpaceItem>,
+) -> String {
+    if active_space_id == SYNTHETIC_DM_SPACE_ID
+        || active_space.is_some_and(|s| s.is_synthetic_dm_bucket)
+    {
+        "DIRECT MESSAGES".to_owned()
+    } else {
+        active_space
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Spaces".to_owned())
+    }
+}
+
 /// Returns `true` when the sidebar header should render the `[*]` Customize Space trigger.
 /// Shown only for real Matrix Spaces; hidden for `SYNTHETIC_DM_SPACE_ID` or an empty active Space.
 pub fn should_show_customize_space_button(
@@ -517,15 +530,15 @@ fn partition_space_rail(spaces: &[SpaceItem]) -> (Vec<&SpaceItem>, Vec<&SpaceIte
 
 /// Partitioned sidebar section pairing joined rooms with optional unjoined Space child previews.
 #[derive(Debug, PartialEq, Eq)]
-struct SidebarSection<'a> {
-    header: &'static str,
-    joined: Vec<&'a RoomItem>,
-    unjoined: Vec<&'a SpaceChildPreview>,
+pub(crate) struct SidebarSection<'a> {
+    pub(crate) header: &'static str,
+    pub(crate) joined: Vec<&'a RoomItem>,
+    pub(crate) unjoined: Vec<&'a SpaceChildPreview>,
 }
 
 impl SidebarSection<'_> {
     #[inline]
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.joined.is_empty() && self.unjoined.is_empty()
     }
 }
@@ -564,7 +577,7 @@ pub(crate) fn format_unjoined_preview_label(preview: &SpaceChildPreview) -> Stri
     }
 }
 
-fn partition_sidebar_sections_with_unjoined<'a>(
+pub(crate) fn partition_sidebar_sections_with_unjoined<'a>(
     active_space_id: &str,
     is_dm_view: bool,
     rooms: impl Iterator<Item = &'a RoomItem>,
@@ -648,7 +661,7 @@ fn partition_sidebar_sections<'a>(
         .collect()
 }
 
-fn render_empty_section_note(label: &'static str) -> AnyElement {
+pub(crate) fn render_empty_section_note(label: &'static str) -> AnyElement {
     div()
         .px(px(spacing::SPACE_3))
         .py(px(spacing::SPACE_1))
@@ -659,7 +672,10 @@ fn render_empty_section_note(label: &'static str) -> AnyElement {
         .into_any_element()
 }
 
-fn render_new_dm_plus_button(is_open: bool, cx: &mut Context<RatrixShell>) -> AnyElement {
+pub(crate) fn render_new_dm_plus_button(
+    is_open: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
     mono_toggle_button("layout-a-new-dm-btn", "+", is_open)
         .px(px(6.0))
         .py(px(1.0))
@@ -669,134 +685,16 @@ fn render_new_dm_plus_button(is_open: bool, cx: &mut Context<RatrixShell>) -> An
         .into_any_element()
 }
 
-fn render_add_room_plus_button(is_open: bool, cx: &mut Context<RatrixShell>) -> AnyElement {
+pub(crate) fn render_add_room_plus_button(
+    is_open: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
     mono_toggle_button("layout-a-add-room-btn", "+", is_open)
         .px(px(6.0))
         .py(px(1.0))
         .on_click(cx.listener(|this, _, window, cx| {
             this.open_room_modal(window, cx);
         }))
-        .into_any_element()
-}
-
-fn render_pending_invite_row(invite: &PendingInvite, cx: &mut Context<RatrixShell>) -> AnyElement {
-    let room_id_accept = invite.room_id.clone();
-    let room_id_decline = invite.room_id.clone();
-    let kind_tag = invite.kind_tag();
-    let inviter_label = invite.inviter_label();
-
-    div()
-        .id(SharedString::from(format!(
-            "layout-a-pending-inv-{}",
-            invite.room_id
-        )))
-        .mx(px(spacing::SPACE_2))
-        .px(px(spacing::SPACE_2))
-        .py(px(spacing::SPACE_2))
-        .bg(mono_rgb(palette::BG_BASE))
-        .border_l_2()
-        .border_color(mono_rgb(if invite.is_direct {
-            palette::BORDER_BRIGHT
-        } else {
-            palette::BORDER_STRONG
-        }))
-        .flex()
-        .flex_col()
-        .gap(px(spacing::SPACE_1))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(spacing::SPACE_1))
-                .min_w_0()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font_family(typography::FONT_TABULAR_MONO)
-                        .text_size(px(typography::TEXT_2XS))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                        .child(kind_tag),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .font_family(typography::FONT_TABULAR_MONO)
-                        .text_size(px(typography::TEXT_XS))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(mono_rgb(palette::PURE_WHITE))
-                        .child(SharedString::from(invite.name.clone())),
-                ),
-        )
-        .when_some(inviter_label, |col, inviter| {
-            col.child(
-                div()
-                    .truncate()
-                    .font_family(typography::FONT_TABULAR_MONO)
-                    .text_size(px(typography::TEXT_2XS))
-                    .text_color(mono_rgb(palette::TEXT_MUTED))
-                    .child(SharedString::from(format!("from {inviter}"))),
-            )
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(spacing::SPACE_1))
-                .child(
-                    mono_cta_button(
-                        SharedString::from(format!("layout-a-pending-accept-{}", invite.room_id)),
-                        "[ACCEPT]",
-                        true,
-                    )
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        this.dispatch(CoreCommand::AcceptInvite {
-                            room_id: room_id_accept.clone(),
-                        });
-                    })),
-                )
-                .child(
-                    mono_ghost_button(
-                        SharedString::from(format!("layout-a-pending-decline-{}", invite.room_id)),
-                        "[DECLINE]",
-                    )
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        this.dispatch(CoreCommand::DeclineInvite {
-                            room_id: room_id_decline.clone(),
-                        });
-                    })),
-                ),
-        )
-        .into_any_element()
-}
-
-fn render_sidebar_section(
-    header: &'static str,
-    trailing_action: Option<AnyElement>,
-    rows: Vec<AnyElement>,
-) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(spacing::SPACE_MICRO))
-        .child(
-            div()
-                .px(px(spacing::SPACE_3))
-                .pb(px(spacing::SPACE_1))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(spacing::SPACE_2))
-                .child(mono_section_overline(header))
-                .children(trailing_action),
-        )
-        .children(rows)
         .into_any_element()
 }
 
@@ -931,7 +829,7 @@ fn render_voice_room_row(
     active_room_id: &str,
     call_active: bool,
     active_call_room_id: Option<&str>,
-    live_participant_count: usize,
+    participants: &[CallParticipantBadge],
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let is_active = room.id == active_room_id;
@@ -939,11 +837,10 @@ fn render_voice_room_row(
     let room_id = room.id.clone();
     let room_id_ctx = room.id.clone();
     let is_direct = room.is_direct;
-    let glyph = if is_call_live { "●" } else { "◈" };
-    let label = format!("{glyph} {}", room.name);
+    let label = format!("◈ {}", room.name);
     let label_ctx = format_room_label(room);
     let peers_tag = if is_call_live {
-        format!("● {live_participant_count}")
+        format!("● {}", participants.len())
     } else if room.active_participants > 0 {
         format!("● {}", room.active_participants)
     } else {
@@ -952,11 +849,13 @@ fn render_voice_room_row(
 
     let (bg, fg) = if is_active {
         (palette::BG_HOVER, palette::PURE_WHITE)
+    } else if is_call_live {
+        (palette::BG_ELEVATED, palette::PURE_WHITE)
     } else {
         (palette::BG_ELEVATED, palette::TEXT_SECONDARY)
     };
 
-    div()
+    let channel_row = div()
         .id(SharedString::from(format!("layout-a-voice-{}", room.id)))
         .cursor_pointer()
         .pr(px(spacing::SPACE_2))
@@ -982,11 +881,9 @@ fn render_voice_room_row(
         .gap(px(spacing::SPACE_1))
         .bg(mono_rgb(bg))
         .text_color(mono_rgb(fg))
-        .on_click(cx.listener(move |this, _, window, cx| {
+        .on_click(cx.listener(move |this, ev: &ClickEvent, _, _| {
             this.dispatch(CoreCommand::SelectRoom(room_id.clone()));
-            if is_call_live {
-                this.set_call_stage_expanded(true, window, cx);
-            }
+            this.maybe_join_voice_on_double_click(&room_id, true, ev.click_count());
         }))
         .on_mouse_down(
             MouseButton::Right,
@@ -1009,7 +906,9 @@ fn render_voice_room_row(
                 .truncate()
                 .font_family(typography::FONT_TABULAR_MONO)
                 .text_size(px(typography::TEXT_SM))
-                .when(is_active, |el| el.font_weight(FontWeight::BOLD))
+                .when(is_active || is_call_live, |el| {
+                    el.font_weight(FontWeight::BOLD)
+                })
                 .child(SharedString::from(label)),
         )
         .when(!peers_tag.is_empty(), |row| {
@@ -1030,7 +929,107 @@ fn render_voice_room_row(
                     }))
                     .child(SharedString::from(peers_tag)),
             )
+        });
+
+    if participants.is_empty() {
+        return channel_row.into_any_element();
+    }
+
+    let participant_rows: Vec<AnyElement> = participants
+        .iter()
+        .map(|p| {
+            let dot = if p.is_speaking { "●" } else { "○" };
+            let text_col = if p.is_speaking {
+                palette::PURE_WHITE
+            } else {
+                palette::TEXT_SECONDARY
+            };
+            div()
+                .id(SharedString::from(format!(
+                    "layout-a-voice-peer-{}-{}",
+                    room.id, p.key
+                )))
+                .px(px(spacing::SPACE_1))
+                .py(px(2.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_1))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_1))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(text_col))
+                                .child(dot),
+                        )
+                        .child(mono_avatar_tile(p.initials.clone(), 18.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .when(p.is_speaking, |el| el.font_weight(FontWeight::BOLD))
+                                .text_color(mono_rgb(text_col))
+                                .child(SharedString::from(p.display_name.clone())),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_1))
+                        .flex_shrink_0()
+                        .when(p.is_muted, |badges| {
+                            badges.child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child("MUTED"),
+                            )
+                        })
+                        .when(p.is_sharing_screen, |badges| {
+                            badges.child(
+                                div()
+                                    .px(px(3.0))
+                                    .bg(mono_rgb(palette::PURE_WHITE))
+                                    .text_color(mono_rgb(palette::INVERT_FG))
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("LIVE"),
+                            )
+                        }),
+                )
+                .into_any_element()
         })
+        .collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(channel_row)
+        .child(
+            div()
+                .pl(px(spacing::SPACE_4))
+                .pr(px(spacing::SPACE_1))
+                .py(px(2.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .children(participant_rows),
+        )
         .into_any_element()
 }
 
@@ -1368,5 +1367,25 @@ mod tests {
         assert_eq!(sections[0].header, "DIRECT MESSAGES");
         assert_eq!(sections[0].joined.len(), 1);
         assert!(sections[0].unjoined.is_empty());
+    }
+
+    #[test]
+    fn sidebar_space_title_normalizes_synthetic_dm_bucket_to_direct_messages() {
+        let dm_space = make_space(SYNTHETIC_DM_SPACE_ID, "DIRECT & UNGROUPED", "DM", true);
+        let real_space = make_space("!space1:example.org", "Ratrix", "RX", false);
+
+        assert_eq!(
+            resolve_sidebar_space_title(SYNTHETIC_DM_SPACE_ID, Some(&dm_space)),
+            "DIRECT MESSAGES"
+        );
+        assert_eq!(
+            resolve_sidebar_space_title("!any:example.org", Some(&dm_space)),
+            "DIRECT MESSAGES"
+        );
+        assert_eq!(
+            resolve_sidebar_space_title("!space1:example.org", Some(&real_space)),
+            "Ratrix"
+        );
+        assert_eq!(resolve_sidebar_space_title("", None), "Spaces");
     }
 }

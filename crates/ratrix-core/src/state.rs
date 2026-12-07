@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     cache::{CacheSettings, CacheStats},
     domain::{
-        normalize_user_search_query, validate_matrix_user_id, validate_space_invite_list,
-        AuthState, DeliveryState, E2eeBannerState, HomeserverAuthDiscovery, LayoutMode,
-        PendingEdit, PendingInvite, ReactionGroup, RecoveryState, ReplyPreview, RoomItem, RoomKind,
+        format_user_facing_error, normalize_user_search_query, parse_matrix_join_target,
+        validate_matrix_user_id, validate_space_invite_list, AuthState, DeliveryState,
+        DmPeerStatus, E2eeBannerState, HomeserverAuthDiscovery, LayoutMode, PendingEdit,
+        PendingInvite, ReactionGroup, RecoveryState, ReplyPreview, RoomItem, RoomKind,
         RoomTimelineState, SpaceChildPreview, SpaceItem, StickerMeta, SyncLifecycle,
         SystemSettings, ThreadSummary, TimelineEventItem, TimelinePayload, UserSearchResult,
         VerificationSession, VerificationStage, DEFAULT_USER_SEARCH_LIMIT, MAX_USER_SEARCH_LIMIT,
@@ -55,6 +56,8 @@ pub struct AppState {
     #[serde(default)]
     pub space_unjoined_rooms: BTreeMap<String, Vec<SpaceChildPreview>>,
     pub rooms: Vec<RoomItem>,
+    #[serde(default)]
+    pub dm_peer_statuses: BTreeMap<String, DmPeerStatus>,
     #[serde(default)]
     pub pending_invites: Vec<PendingInvite>,
     #[serde(default)]
@@ -122,6 +125,7 @@ impl AppState {
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
             rooms: Vec::new(),
+            dm_peer_statuses: BTreeMap::new(),
             pending_invites: Vec::new(),
             user_search_query: String::new(),
             user_search_results: Vec::new(),
@@ -331,6 +335,7 @@ impl AppState {
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
             rooms,
+            dm_peer_statuses: BTreeMap::new(),
             pending_invites: Vec::new(),
             user_search_query: String::new(),
             user_search_results: Vec::new(),
@@ -396,6 +401,10 @@ impl AppState {
 
     pub fn space_topic(&self, space_id: &str) -> Option<&str> {
         self.space_topics.get(space_id).map(String::as_str)
+    }
+
+    pub fn dm_peer_status(&self, room_id: &str) -> Option<DmPeerStatus> {
+        self.dm_peer_statuses.get(room_id).copied()
     }
 
     pub fn unjoined_rooms_for_space(&self, space_id: &str) -> &[SpaceChildPreview] {
@@ -633,6 +642,7 @@ impl AppState {
                 }
                 self.pending_select_space_id = None;
                 self.active_space_id = space_id.clone();
+                self.last_error = None;
                 self.recompute_e2ee_banner();
                 if !space_id.is_empty() && space_id != SYNTHETIC_DM_SPACE_ID {
                     ReduceOutcome::with_effect(
@@ -660,6 +670,7 @@ impl AppState {
                 self.active_room_id = room_id.clone();
                 self.active_thread_root_id = None;
                 self.active_reply_to_id = None;
+                self.last_error = None;
                 if self.timeline_loading_room_id.as_deref() != Some(room_id.as_str()) {
                     self.timeline_loading_room_id = None;
                 }
@@ -1005,9 +1016,19 @@ impl AppState {
                 )
             }
             CoreCommand::JoinRoom { room_id } => {
-                self.leaving_room_ids.remove(room_id.trim());
+                let parsed = match parse_matrix_join_target(&room_id) {
+                    Ok(parsed) => parsed,
+                    Err(msg) => return self.reject_invalid_input("join_room", &msg),
+                };
+                self.leaving_room_ids.remove(&parsed.room_id_or_alias);
+                self.last_error = None;
                 self.set_pending_action_status("Joining room...");
-                ReduceOutcome::with_effect(true, BackendEffect::JoinRoom { room_id })
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::JoinRoom {
+                        room_id: room_id.trim().to_owned(),
+                    },
+                )
             }
             CoreCommand::JoinSpaceRoom { room_id, via } => {
                 let trimmed_room_id = room_id.trim().to_owned();
@@ -1076,6 +1097,7 @@ impl AppState {
                 }
                 self.leaving_room_ids.insert(trimmed_room_id.clone());
                 self.rooms.retain(|r| r.id != trimmed_room_id);
+                self.dm_peer_statuses.remove(&trimmed_room_id);
                 for space in &mut self.spaces {
                     space.child_room_ids.retain(|id| id != &trimmed_room_id);
                 }
@@ -1280,6 +1302,75 @@ impl AppState {
                         thread_root_event_id,
                     },
                 )
+            }
+            CoreCommand::RetryFailedMessage {
+                room_id,
+                message_id,
+            } => {
+                let Some(extracted) = self.timelines.get(&room_id).and_then(|tl| {
+                    tl.items.iter().find_map(|item| {
+                        if item.event_id == message_id
+                            && matches!(item.delivery, DeliveryState::Failed { .. })
+                        {
+                            if let TimelinePayload::Text { body, .. } = &item.payload {
+                                return Some((
+                                    body.clone(),
+                                    item.in_reply_to.as_ref().map(|r| r.target_event_id.clone()),
+                                    item.thread_root_id.clone(),
+                                    item.event_id.clone(),
+                                ));
+                            }
+                        }
+                        None
+                    })
+                }) else {
+                    return ReduceOutcome::noop();
+                };
+                let (body, reply_to_event_id, thread_root_event_id, client_txn_id) = extracted;
+                let formatted_html = {
+                    let resolved = self.resolved_packs_for_room(&room_id);
+                    render_safe_matrix_html(&body, &resolved.emoticons)
+                };
+                if let Some(tl) = self.timelines.get_mut(&room_id) {
+                    if let Some(item) = tl.items.iter_mut().find(|item| {
+                        item.event_id == message_id
+                            && matches!(item.delivery, DeliveryState::Failed { .. })
+                    }) {
+                        item.delivery = DeliveryState::Sending {
+                            client_txn_id: client_txn_id.clone(),
+                        };
+                    }
+                }
+                self.last_error = None;
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::SendMessage {
+                        room_id,
+                        client_txn_id,
+                        body,
+                        formatted_html,
+                        reply_to_event_id,
+                        thread_root_event_id,
+                    },
+                )
+            }
+            CoreCommand::DismissFailedMessage {
+                room_id,
+                message_id,
+            } => {
+                let Some(tl) = self.timelines.get_mut(&room_id) else {
+                    return ReduceOutcome::noop();
+                };
+                let before = tl.items.len();
+                tl.items.retain(|item| {
+                    !(item.event_id == message_id
+                        && matches!(item.delivery, DeliveryState::Failed { .. }))
+                });
+                if tl.items.len() == before {
+                    return ReduceOutcome::noop();
+                }
+                Self::rebuild_room_relations(&mut tl.items);
+                ReduceOutcome::changed()
             }
             CoreCommand::EditMessage {
                 room_id,
@@ -1969,6 +2060,7 @@ impl AppState {
                 self.space_topics.clear();
                 self.space_unjoined_rooms.clear();
                 self.rooms.clear();
+                self.dm_peer_statuses.clear();
                 self.pending_invites.clear();
                 self.user_search_query.clear();
                 self.user_search_results.clear();
@@ -2059,6 +2151,7 @@ impl AppState {
                 self.last_raw_loading_status = None;
                 self.leaving_room_ids.clear();
                 self.space_unjoined_rooms.clear();
+                self.dm_peer_statuses.clear();
                 self.last_error = Some(reason.clone());
                 self.recompute_e2ee_banner();
                 ReduceOutcome {
@@ -2097,6 +2190,7 @@ impl AppState {
                 mut rooms,
                 space_topics,
                 space_unjoined_rooms,
+                dm_peer_statuses,
             } => {
                 // Reconcile optimistic leaves: once the server omits a leaving room, drop it
                 // from `leaving_room_ids`; while it still appears in an in-flight sync, suppress it.
@@ -2155,6 +2249,11 @@ impl AppState {
                     }
                 }
 
+                let filtered_dm_peer_statuses: BTreeMap<String, DmPeerStatus> = dm_peer_statuses
+                    .into_iter()
+                    .filter(|(room_id, _)| active_room_ids.contains(room_id.as_str()))
+                    .collect();
+
                 let mut unparented_ids = Vec::new();
                 for room in &mut rooms {
                     if room.space_id.is_empty()
@@ -2206,20 +2305,62 @@ impl AppState {
                     self.rooms = rooms;
                     changed = true;
                 }
+                if self.dm_peer_statuses != filtered_dm_peer_statuses {
+                    self.dm_peer_statuses = filtered_dm_peer_statuses;
+                    changed = true;
+                }
 
-                // If SpaceReady arrived before TopologyUpdated, promote selection once the Space appears.
+                // If SpaceReady (or RoomEntered for a Space) arrived before TopologyUpdated, promote selection once the Space appears.
                 if let Some(pending_space) = self.pending_select_space_id.clone() {
-                    if self.spaces.iter().any(|s| s.id == pending_space) {
+                    if let Some(space) = self
+                        .spaces
+                        .iter()
+                        .find(|s| {
+                            s.id == pending_space
+                                && !s.is_synthetic_dm_bucket
+                                && s.id != SYNTHETIC_DM_SPACE_ID
+                        })
+                        .cloned()
+                    {
                         self.pending_select_space_id = None;
-                        if self.active_space_id != pending_space || !self.active_room_id.is_empty()
+                        let first_child_room_id = self
+                            .rooms
+                            .iter()
+                            .find(|r| r.space_id == pending_space)
+                            .map(|r| r.id.clone())
+                            .or_else(|| {
+                                space.child_room_ids.iter().find_map(|cid| {
+                                    self.rooms
+                                        .iter()
+                                        .find(|r| r.id == *cid)
+                                        .map(|r| r.id.clone())
+                                })
+                            });
+                        let next_room_id = first_child_room_id.unwrap_or_default();
+                        if self.active_space_id != pending_space
+                            || self.active_room_id != next_room_id
                         {
                             self.active_space_id = pending_space;
-                            self.active_room_id.clear();
+                            self.active_room_id = next_room_id.clone();
                             self.active_thread_root_id = None;
                             self.active_reply_to_id = None;
-                            self.timeline_loading_room_id = None;
+                            if next_room_id.is_empty()
+                                || self.timeline_loading_room_id.as_deref()
+                                    != Some(next_room_id.as_str())
+                            {
+                                self.timeline_loading_room_id = None;
+                            }
+                            if !next_room_id.is_empty() {
+                                if let Some(room) =
+                                    self.rooms.iter_mut().find(|r| r.id == next_room_id)
+                                {
+                                    room.unread_count = 0;
+                                }
+                            }
                             changed = true;
                         }
+                    } else if self.rooms.iter().any(|r| r.id == pending_space) {
+                        self.pending_select_space_id = None;
                     }
                 }
 
@@ -2333,6 +2474,9 @@ impl AppState {
                 let trimmed = room_id.trim();
                 self.leaving_room_ids.remove(trimmed);
                 let mut changed = self.pending_action_status.take().is_some();
+                if self.last_error.take().is_some() {
+                    changed = true;
+                }
                 let mut empty_spaces = Vec::new();
                 for (space_id, previews) in &mut self.space_unjoined_rooms {
                     let before = previews.len();
@@ -2368,6 +2512,60 @@ impl AppState {
                         self.recompute_e2ee_banner();
                         changed = true;
                     }
+                } else if let Some(space) = self
+                    .spaces
+                    .iter()
+                    .find(|s| {
+                        s.id == room_id
+                            && !s.is_synthetic_dm_bucket
+                            && s.id != SYNTHETIC_DM_SPACE_ID
+                    })
+                    .cloned()
+                {
+                    let first_child_room_id = self
+                        .rooms
+                        .iter()
+                        .find(|r| r.space_id == room_id)
+                        .map(|r| r.id.clone())
+                        .or_else(|| {
+                            space.child_room_ids.iter().find_map(|cid| {
+                                self.rooms
+                                    .iter()
+                                    .find(|r| r.id == *cid)
+                                    .map(|r| r.id.clone())
+                            })
+                        });
+                    let next_room_id = first_child_room_id.unwrap_or_default();
+                    if self.active_space_id != room_id || self.active_room_id != next_room_id {
+                        self.active_space_id = room_id.clone();
+                        self.active_room_id = next_room_id.clone();
+                        self.active_thread_root_id = None;
+                        self.active_reply_to_id = None;
+                        if next_room_id.is_empty()
+                            || self.timeline_loading_room_id.as_deref()
+                                != Some(next_room_id.as_str())
+                        {
+                            self.timeline_loading_room_id = None;
+                        }
+                        if !next_room_id.is_empty() {
+                            if let Some(room) = self.rooms.iter_mut().find(|r| r.id == next_room_id)
+                            {
+                                room.unread_count = 0;
+                            }
+                        }
+                        self.recompute_e2ee_banner();
+                        changed = true;
+                    }
+                    if self.reconcile_loading_toast() {
+                        changed = true;
+                    }
+                    return ReduceOutcome::with_effect(
+                        changed,
+                        BackendEffect::FetchSpaceHierarchy { space_id: room_id },
+                    );
+                } else if !trimmed.is_empty() {
+                    self.pending_select_space_id = Some(trimmed.to_owned());
+                    changed = true;
                 }
                 if self.reconcile_loading_toast() {
                     changed = true;
@@ -2549,6 +2747,7 @@ impl AppState {
                 client_txn_id,
                 error,
             } => {
+                let formatted = format_user_facing_error(&error);
                 let mut state_changed = false;
                 if let Some(tl) = self.timelines.get_mut(&room_id) {
                     if let Some(item) = tl.items.iter_mut().find(|i| {
@@ -2556,18 +2755,18 @@ impl AppState {
                             || matches!(&i.delivery, DeliveryState::Sending { client_txn_id: txn } if *txn == client_txn_id)
                     }) {
                         item.delivery = DeliveryState::Failed {
-                            error: error.clone(),
+                            error: formatted.clone(),
                         };
                         state_changed = true;
                     }
                 }
-                self.last_error = Some(error.clone());
+                self.last_error = Some(formatted.clone());
                 ReduceOutcome {
                     state_changed: true.max(state_changed),
                     effects: Vec::new(),
                     edge_events: vec![CoreEvent::ErrorOccurred {
                         scope: "send_message".to_owned(),
-                        message: error,
+                        message: formatted,
                     }],
                 }
             }
@@ -2927,11 +3126,15 @@ impl AppState {
                     }
                 }
                 self.reconcile_loading_toast();
-                self.last_error = Some(message.clone());
+                let formatted = format_user_facing_error(&message);
+                self.last_error = Some(formatted.clone());
                 ReduceOutcome {
                     state_changed: true,
                     effects: Vec::new(),
-                    edge_events: vec![CoreEvent::ErrorOccurred { scope, message }],
+                    edge_events: vec![CoreEvent::ErrorOccurred {
+                        scope,
+                        message: formatted,
+                    }],
                 }
             }
         }
@@ -3289,10 +3492,10 @@ mod tests {
 
     use crate::{
         domain::{
-            AttachmentMeta, AuthState, DeliveryState, E2eeBannerState, HomeserverAuthDiscovery,
-            LayoutMode, RecoveryState, ReplyPreview, RoomItem, RoomKind, SasEmoji, SessionMeta,
-            SpaceChildPreview, SpaceItem, SyncLifecycle, TimelineEventItem, TimelinePayload,
-            VerificationSession, VerificationStage, SYNTHETIC_DM_SPACE_ID,
+            AttachmentMeta, AuthState, DeliveryState, DmPeerStatus, E2eeBannerState,
+            HomeserverAuthDiscovery, LayoutMode, RecoveryState, ReplyPreview, RoomItem, RoomKind,
+            SasEmoji, SessionMeta, SpaceChildPreview, SpaceItem, SyncLifecycle, TimelineEventItem,
+            TimelinePayload, VerificationSession, VerificationStage, SYNTHETIC_DM_SPACE_ID,
         },
         protocol::{BackendEffect, BackendEvent, CoreCommand, CoreEvent},
         soundboard_pack::{SoundboardClipEntry, SoundboardPack},
@@ -3590,6 +3793,7 @@ mod tests {
             rooms: rooms.clone(),
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert_eq!(state.active_space_id, SYNTHETIC_DM_SPACE_ID);
         assert!(state.active_room_id.is_empty());
@@ -3648,6 +3852,7 @@ mod tests {
             rooms: downgraded_rooms,
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert_eq!(state.active_room_id, "!secret:localhost");
         assert_eq!(state.e2ee, E2eeBannerState::Unencrypted);
@@ -3698,6 +3903,7 @@ mod tests {
             rooms,
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert!(out.state_changed);
         assert_eq!(state.spaces.len(), 2);
@@ -4416,6 +4622,7 @@ mod tests {
             ],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert_eq!(state.active_space_id, SYNTHETIC_DM_SPACE_ID);
         assert!(state.active_room_id.is_empty());
@@ -4608,6 +4815,7 @@ mod tests {
             rooms: space_rooms.clone(),
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert!(out.state_changed);
         assert!(state.has_received_topology);
@@ -4653,6 +4861,7 @@ mod tests {
             rooms: mixed_rooms.clone(),
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert_eq!(state_with_dms.spaces[0].id, SYNTHETIC_DM_SPACE_ID);
         assert_eq!(
@@ -4673,6 +4882,7 @@ mod tests {
             rooms: mixed_rooms,
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert_eq!(state_with_dms.active_space_id, "!space-hq:matrix.org");
         assert_eq!(state_with_dms.active_room_id, "!general:matrix.org");
@@ -4696,6 +4906,7 @@ mod tests {
             rooms: dm_only_rooms.clone(),
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert!(removed_room_out.state_changed);
         assert_eq!(state_with_dms.active_space_id, "!space-hq:matrix.org");
@@ -4709,6 +4920,7 @@ mod tests {
                 rooms: dm_only_rooms,
                 space_topics: BTreeMap::new(),
                 space_unjoined_rooms: BTreeMap::new(),
+                dm_peer_statuses: BTreeMap::new(),
             });
         assert!(removed_space_out.state_changed);
         assert_eq!(state_with_dms.active_space_id, SYNTHETIC_DM_SPACE_ID);
@@ -4797,6 +5009,7 @@ mod tests {
             rooms: vec![room_a, room_b],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert!(state.has_received_topology);
         assert!(state.pending_action_status.is_none());
@@ -4960,6 +5173,7 @@ mod tests {
             rooms: Vec::new(),
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert!(state.pending_action_status.is_none());
 
@@ -5032,6 +5246,7 @@ mod tests {
             rooms: Vec::new(),
             space_topics: topics,
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert_eq!(state.active_space_id, "!ops:matrix.org");
         assert!(state.active_room_id.is_empty());
@@ -5095,6 +5310,7 @@ mod tests {
             rooms: Vec::new(),
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert!(state.pending_action_status.is_none());
         assert_eq!(state.space_topic("!ops:matrix.org"), None);
@@ -5217,6 +5433,7 @@ mod tests {
             rooms: Vec::new(),
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert!(state.pending_action_status.is_none());
         assert_eq!(state.active_space_id, SYNTHETIC_DM_SPACE_ID);
@@ -5236,6 +5453,7 @@ mod tests {
             rooms: Vec::new(),
             space_topics: t2,
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert_eq!(state.space_topic("!s2:matrix.org"), Some("Keep"));
         state.reduce_backend_event(BackendEvent::LoggedOut);
@@ -5290,6 +5508,7 @@ mod tests {
             rooms: vec![dm_room.clone(), regular_room.clone()],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         state.reduce_command(CoreCommand::SelectRoom("!dm-bob:matrix.org".to_owned()));
         state.reduce_command(CoreCommand::SelectThread(Some("$root1".to_owned())));
@@ -5343,6 +5562,7 @@ mod tests {
             rooms: vec![regular_room.clone()],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert!(topo_after_dm.state_changed);
         assert!(state.active_room_id.is_empty());
@@ -5369,7 +5589,10 @@ mod tests {
         assert!(err_out.state_changed);
         assert!(state.pending_action_status.is_none());
         assert_eq!(state.active_loading_toast(), None);
-        assert_eq!(state.last_error.as_deref(), Some("network timeout"));
+        assert_eq!(
+            state.last_error.as_deref(),
+            Some("Network error communicating with homeserver.")
+        );
         assert!(state.active_room_id.is_empty());
         assert!(state.leaving_room_ids.is_empty());
     }
@@ -5423,6 +5646,7 @@ mod tests {
             rooms: vec![dm_room.clone(), keep_room.clone()],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         state.reduce_command(CoreCommand::SelectRoom("!dm-bob:matrix.org".to_owned()));
         state.reduce_command(CoreCommand::SelectThread(Some("$root1".to_owned())));
@@ -5450,6 +5674,7 @@ mod tests {
             rooms: vec![dm_room, keep_room],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert!(state.rooms.iter().all(|r| r.id != "!dm-bob:matrix.org"));
         assert_eq!(state.rooms.len(), 1);
@@ -5493,6 +5718,7 @@ mod tests {
             rooms: vec![room.clone()],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         state.reduce_command(CoreCommand::LeaveRoom {
             room_id: "!general:matrix.org".to_owned(),
@@ -5508,6 +5734,7 @@ mod tests {
             rooms: Vec::new(),
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert!(state.leaving_room_ids.is_empty());
 
@@ -5517,6 +5744,7 @@ mod tests {
             rooms: vec![room],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         state.reduce_backend_event(BackendEvent::RoomEntered {
             room_id: "!general:matrix.org".to_owned(),
@@ -5562,6 +5790,7 @@ mod tests {
             rooms: vec![room.clone()],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         state.reduce_command(CoreCommand::LeaveRoom {
             room_id: "!general:matrix.org".to_owned(),
@@ -5582,6 +5811,7 @@ mod tests {
             rooms: vec![room],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert_eq!(state.rooms.len(), 1);
         assert_eq!(state.rooms[0].id, "!general:matrix.org");
@@ -5636,6 +5866,7 @@ mod tests {
             rooms: vec![voice_room.clone(), dm_room.clone()],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
 
         // 1. Leaving the DM does NOT insert anything into space_unjoined_rooms.
@@ -5668,6 +5899,7 @@ mod tests {
             rooms: vec![voice_room],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert!(state.rooms.is_empty());
         assert_eq!(state.unjoined_rooms_for_space("!ops:matrix.org").len(), 1);
@@ -5710,6 +5942,7 @@ mod tests {
             rooms: vec![joined_room],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
         assert_eq!(state.active_space_id, SYNTHETIC_DM_SPACE_ID);
 
@@ -5854,6 +6087,7 @@ mod tests {
             rooms: vec![voice_room],
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
         });
 
         // Leave the voice room first so it enters leaving_room_ids and space_unjoined_rooms.
@@ -5909,5 +6143,453 @@ mod tests {
         assert!(state.pending_action_status.is_none());
         assert!(state.unjoined_rooms_for_space("!ops:matrix.org").is_empty());
         assert!(state.space_unjoined_rooms.is_empty());
+    }
+
+    #[test]
+    fn select_room_and_space_clear_last_error_and_backend_error_formats_message() {
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            homeserver_url: "https://matrix.org".to_owned(),
+            user_id: "@alice:matrix.org".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: false,
+        }));
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![SpaceItem {
+                id: "!ops:matrix.org".to_owned(),
+                code: "OP".to_owned(),
+                name: "Ops".to_owned(),
+                child_room_ids: vec!["!general:matrix.org".to_owned()],
+                is_synthetic_dm_bucket: false,
+            }],
+            rooms: vec![RoomItem {
+                id: "!general:matrix.org".to_owned(),
+                space_id: "!ops:matrix.org".to_owned(),
+                name: "general".to_owned(),
+                topic: String::new(),
+                kind: RoomKind::Text,
+                is_direct: false,
+                dm_peer_mxid: None,
+                is_encrypted: false,
+                is_invited: false,
+                unread_count: 0,
+                active_participants: 0,
+            }],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+
+        let err_out = state.reduce_backend_event(BackendEvent::Error {
+            scope: "send_message".to_owned(),
+            message: "Matrix protocol error: the server returned an error: [403 / M_FORBIDDEN] User @alice:matrix.org not in room !bad:matrix.org".to_owned(),
+        });
+        assert!(err_out.state_changed);
+        assert_eq!(
+            state.last_error.as_deref(),
+            Some("Cannot send message: you are not a member of this room.")
+        );
+        assert!(matches!(
+            err_out.edge_events.as_slice(),
+            [CoreEvent::ErrorOccurred { scope, message }]
+                if scope == "send_message"
+                    && message == "Cannot send message: you are not a member of this room."
+        ));
+
+        let sel_space =
+            state.reduce_command(CoreCommand::SelectSpace("!ops:matrix.org".to_owned()));
+        assert!(sel_space.state_changed);
+        assert!(state.last_error.is_none());
+
+        state.reduce_backend_event(BackendEvent::Error {
+            scope: "room".to_owned(),
+            message: "429 M_LIMIT_EXCEEDED".to_owned(),
+        });
+        assert_eq!(
+            state.last_error.as_deref(),
+            Some("Rate limited by homeserver — please wait a moment and try again.")
+        );
+
+        let sel_room =
+            state.reduce_command(CoreCommand::SelectRoom("!general:matrix.org".to_owned()));
+        assert!(sel_room.state_changed);
+        assert!(state.last_error.is_none());
+    }
+
+    #[test]
+    fn dm_peer_statuses_update_prune_and_reset_on_lifecycle_events() {
+        let mut state = AppState::empty_logged_out();
+        let meta = SessionMeta {
+            homeserver_url: "https://matrix.org".to_owned(),
+            user_id: "@alice:matrix.org".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: false,
+        };
+        state.reduce_backend_event(BackendEvent::SessionEstablished(meta.clone()));
+
+        let dm_bob = RoomItem {
+            id: "!dm-bob:matrix.org".to_owned(),
+            space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+            name: "bob".to_owned(),
+            topic: String::new(),
+            kind: RoomKind::Text,
+            is_direct: true,
+            dm_peer_mxid: Some("@bob:matrix.org".to_owned()),
+            is_encrypted: true,
+            is_invited: false,
+            unread_count: 0,
+            active_participants: 0,
+        };
+        let dm_carol = RoomItem {
+            id: "!dm-carol:matrix.org".to_owned(),
+            space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+            name: "carol".to_owned(),
+            topic: String::new(),
+            kind: RoomKind::Text,
+            is_direct: true,
+            dm_peer_mxid: Some("@carol:matrix.org".to_owned()),
+            is_encrypted: true,
+            is_invited: false,
+            unread_count: 0,
+            active_participants: 0,
+        };
+
+        let mut statuses = BTreeMap::new();
+        statuses.insert("!dm-bob:matrix.org".to_owned(), DmPeerStatus::Invited);
+        statuses.insert("!dm-carol:matrix.org".to_owned(), DmPeerStatus::Joined);
+        statuses.insert("!stale-dm:matrix.org".to_owned(), DmPeerStatus::Left);
+
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: vec![dm_bob.clone(), dm_carol],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: statuses,
+        });
+
+        assert_eq!(
+            state.dm_peer_status("!dm-bob:matrix.org"),
+            Some(DmPeerStatus::Invited)
+        );
+        assert_eq!(
+            state.dm_peer_status("!dm-carol:matrix.org"),
+            Some(DmPeerStatus::Joined)
+        );
+        // Stale room not in `rooms` is pruned.
+        assert_eq!(state.dm_peer_status("!stale-dm:matrix.org"), None);
+
+        // Next TopologyUpdated drops !dm-carol -> its status is pruned.
+        let mut next_statuses = BTreeMap::new();
+        next_statuses.insert("!dm-bob:matrix.org".to_owned(), DmPeerStatus::Joined);
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: vec![dm_bob.clone()],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: next_statuses,
+        });
+        assert_eq!(
+            state.dm_peer_status("!dm-bob:matrix.org"),
+            Some(DmPeerStatus::Joined)
+        );
+        assert_eq!(state.dm_peer_status("!dm-carol:matrix.org"), None);
+
+        // Reset on SessionEstablished, SessionExpired, AuthFailed, LoggedOut.
+        state.reduce_backend_event(BackendEvent::SessionEstablished(meta.clone()));
+        assert!(state.dm_peer_statuses.is_empty());
+
+        let mut one_status = BTreeMap::new();
+        one_status.insert("!dm-bob:matrix.org".to_owned(), DmPeerStatus::Left);
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: vec![dm_bob.clone()],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: one_status.clone(),
+        });
+        assert_eq!(
+            state.dm_peer_status("!dm-bob:matrix.org"),
+            Some(DmPeerStatus::Left)
+        );
+
+        state.reduce_backend_event(BackendEvent::SessionExpired {
+            reason: "expired".to_owned(),
+            soft_logout: false,
+        });
+        assert!(state.dm_peer_statuses.is_empty());
+
+        state.reduce_backend_event(BackendEvent::SessionEstablished(meta));
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: vec![dm_bob.clone()],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: one_status.clone(),
+        });
+        state.reduce_backend_event(BackendEvent::AuthFailed {
+            homeserver_url: "https://matrix.org".to_owned(),
+            username: "@alice:matrix.org".to_owned(),
+            reason: "bad".to_owned(),
+        });
+        assert!(state.dm_peer_statuses.is_empty());
+
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: vec![dm_bob],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: one_status,
+        });
+        assert!(!state.dm_peer_statuses.is_empty());
+        state.reduce_backend_event(BackendEvent::LoggedOut);
+        assert!(state.dm_peer_statuses.is_empty());
+    }
+
+    #[test]
+    fn retry_and_dismiss_failed_message_handle_delivery_state_and_preserve_context() {
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            homeserver_url: "https://matrix.org".to_owned(),
+            user_id: "@alice:matrix.org".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: false,
+        }));
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: vec![RoomItem {
+                id: "!room:matrix.org".to_owned(),
+                space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                name: "room".to_owned(),
+                topic: String::new(),
+                kind: RoomKind::Text,
+                is_direct: false,
+                dm_peer_mxid: None,
+                is_encrypted: false,
+                is_invited: false,
+                unread_count: 0,
+                active_participants: 0,
+            }],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+
+        // Insert a sent message first so reply_to_event_id resolves cleanly.
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!room:matrix.org".to_owned(),
+            items: vec![TimelineEventItem {
+                event_id: "$parent".to_owned(),
+                room_id: "!room:matrix.org".to_owned(),
+                sender: "@bob:matrix.org".to_owned(),
+                sender_display_name: Some("Bob".to_owned()),
+                timestamp_ms: 100,
+                formatted_time: "12:00:00".to_owned(),
+                payload: TimelinePayload::Text {
+                    body: "hello".to_owned(),
+                    inline_emotes: BTreeMap::new(),
+                },
+                in_reply_to: None,
+                thread_root_id: None,
+                thread_summary: None,
+                reactions: Vec::new(),
+                is_encrypted: false,
+                delivery: DeliveryState::Sent,
+                is_edited: false,
+                latest_edit_ts_ms: None,
+            }],
+            prepend_history: false,
+            has_more_back: None,
+        });
+
+        // Send a message with reply + thread context, then fail it.
+        state.reduce_command(CoreCommand::SendMessage {
+            room_id: "!room:matrix.org".to_owned(),
+            client_txn_id: "txn-fail-1".to_owned(),
+            body: "**retry** me".to_owned(),
+            reply_to_event_id: Some("$parent".to_owned()),
+            thread_root_event_id: Some("$thread-root".to_owned()),
+        });
+        state.reduce_backend_event(BackendEvent::MessageDeliveryFailed {
+            room_id: "!room:matrix.org".to_owned(),
+            client_txn_id: "txn-fail-1".to_owned(),
+            error: "429 M_LIMIT_EXCEEDED".to_owned(),
+        });
+        assert!(state.last_error.is_some());
+
+        // Retry unknown or non-failed message is a no-op.
+        let noop_unknown = state.reduce_command(CoreCommand::RetryFailedMessage {
+            room_id: "!room:matrix.org".to_owned(),
+            message_id: "missing".to_owned(),
+        });
+        assert!(!noop_unknown.state_changed);
+        assert!(noop_unknown.effects.is_empty());
+
+        let noop_sent = state.reduce_command(CoreCommand::RetryFailedMessage {
+            room_id: "!room:matrix.org".to_owned(),
+            message_id: "$parent".to_owned(),
+        });
+        assert!(!noop_sent.state_changed);
+        assert!(noop_sent.effects.is_empty());
+
+        // Retry failed message transitions it back to Sending and re-emits SendMessage.
+        let retry_out = state.reduce_command(CoreCommand::RetryFailedMessage {
+            room_id: "!room:matrix.org".to_owned(),
+            message_id: "txn-fail-1".to_owned(),
+        });
+        assert!(retry_out.state_changed);
+        assert!(state.last_error.is_none());
+        assert_eq!(
+            retry_out.effects,
+            vec![BackendEffect::SendMessage {
+                room_id: "!room:matrix.org".to_owned(),
+                client_txn_id: "txn-fail-1".to_owned(),
+                body: "**retry** me".to_owned(),
+                formatted_html: Some("<strong>retry</strong> me".to_owned()),
+                reply_to_event_id: Some("$parent".to_owned()),
+                thread_root_event_id: Some("$thread-root".to_owned()),
+            }]
+        );
+        let retried_item = state.timelines["!room:matrix.org"]
+            .items
+            .iter()
+            .find(|i| i.event_id == "txn-fail-1")
+            .expect("retried item present");
+        assert_eq!(
+            retried_item.delivery,
+            DeliveryState::Sending {
+                client_txn_id: "txn-fail-1".to_owned()
+            }
+        );
+
+        // Fail again and dismiss.
+        state.reduce_backend_event(BackendEvent::MessageDeliveryFailed {
+            room_id: "!room:matrix.org".to_owned(),
+            client_txn_id: "txn-fail-1".to_owned(),
+            error: "request timed out".to_owned(),
+        });
+
+        // Dismissing a sent message is a no-op.
+        let dismiss_sent = state.reduce_command(CoreCommand::DismissFailedMessage {
+            room_id: "!room:matrix.org".to_owned(),
+            message_id: "$parent".to_owned(),
+        });
+        assert!(!dismiss_sent.state_changed);
+
+        // Dismissing the failed message removes it cleanly while preserving sent messages.
+        let dismiss_out = state.reduce_command(CoreCommand::DismissFailedMessage {
+            room_id: "!room:matrix.org".to_owned(),
+            message_id: "txn-fail-1".to_owned(),
+        });
+        assert!(dismiss_out.state_changed);
+        let items = &state.timelines["!room:matrix.org"].items;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].event_id, "$parent");
+    }
+
+    #[test]
+    fn room_entered_for_space_selects_space_and_first_child_never_space_as_room() {
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![SpaceItem {
+                id: "!space-empty:matrix.org".to_owned(),
+                code: "SE".to_owned(),
+                name: "Space Empty".to_owned(),
+                child_room_ids: Vec::new(),
+                is_synthetic_dm_bucket: false,
+            }],
+            rooms: Vec::new(),
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+
+        let join_cmd = state.reduce_command(CoreCommand::JoinRoom {
+            room_id: "https://matrix.to/#/#empty-space:matrix.org?via=matrix.org".to_owned(),
+        });
+        assert!(join_cmd.state_changed);
+        assert_eq!(
+            state.active_loading_toast().as_deref(),
+            Some("Joining room...")
+        );
+        state.last_error = Some("stale error".to_owned());
+
+        let entered = state.reduce_backend_event(BackendEvent::RoomEntered {
+            room_id: "!space-empty:matrix.org".to_owned(),
+        });
+        assert!(entered.state_changed);
+        assert_eq!(state.active_space_id, "!space-empty:matrix.org");
+        assert!(state.active_room_id.is_empty());
+        assert_ne!(state.active_room_id, "!space-empty:matrix.org");
+        assert_eq!(state.active_loading_toast(), None);
+        assert_eq!(state.last_error, None);
+        assert_eq!(
+            entered.effects,
+            vec![BackendEffect::FetchSpaceHierarchy {
+                space_id: "!space-empty:matrix.org".to_owned(),
+            }]
+        );
+
+        // When the Space has joined child rooms, RoomEntered selects the Space and its first child.
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![SpaceItem {
+                id: "!space-with-kids:matrix.org".to_owned(),
+                code: "SK".to_owned(),
+                name: "Space Kids".to_owned(),
+                child_room_ids: vec!["!child-a:matrix.org".to_owned()],
+                is_synthetic_dm_bucket: false,
+            }],
+            rooms: vec![RoomItem {
+                id: "!child-a:matrix.org".to_owned(),
+                space_id: "!space-with-kids:matrix.org".to_owned(),
+                name: "general".to_owned(),
+                topic: String::new(),
+                kind: RoomKind::Text,
+                is_direct: false,
+                dm_peer_mxid: None,
+                is_encrypted: true,
+                is_invited: false,
+                unread_count: 3,
+                active_participants: 0,
+            }],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+
+        let entered_with_kids = state.reduce_backend_event(BackendEvent::RoomEntered {
+            room_id: "!space-with-kids:matrix.org".to_owned(),
+        });
+        assert!(entered_with_kids.state_changed);
+        assert_eq!(state.active_space_id, "!space-with-kids:matrix.org");
+        assert_eq!(state.active_room_id, "!child-a:matrix.org");
+        assert_eq!(state.rooms[0].unread_count, 0);
+    }
+
+    #[test]
+    fn room_entered_before_topology_updated_promotes_space_cleanly() {
+        let mut state = AppState::empty_logged_out();
+        let entered = state.reduce_backend_event(BackendEvent::RoomEntered {
+            room_id: "!new-space:matrix.org".to_owned(),
+        });
+        assert!(entered.state_changed);
+        assert!(state.active_room_id.is_empty());
+
+        let topo = state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![SpaceItem {
+                id: "!new-space:matrix.org".to_owned(),
+                code: "NS".to_owned(),
+                name: "New Space".to_owned(),
+                child_room_ids: Vec::new(),
+                is_synthetic_dm_bucket: false,
+            }],
+            rooms: Vec::new(),
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        assert!(topo.state_changed);
+        assert_eq!(state.active_space_id, "!new-space:matrix.org");
+        assert!(state.active_room_id.is_empty());
+        assert_ne!(state.active_room_id, "!new-space:matrix.org");
     }
 }

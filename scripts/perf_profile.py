@@ -19,6 +19,7 @@ import re
 import select
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import threading
@@ -952,6 +953,18 @@ def _aggregate_phase_threads(
     return ranked[:5]
 
 
+def _phase_process_cpu_stats(
+    samples: List[Sample],
+    start_elapsed: float,
+    end_elapsed: float,
+) -> Optional[Tuple[float, float]]:
+    """Return (mean_cpu_pct, median_cpu_pct) for samples inside [start, end]."""
+    vals = [s.cpu_pct for s in samples if start_elapsed <= s.elapsed_s <= end_elapsed]
+    if not vals:
+        return None
+    return (statistics.mean(vals), statistics.median(vals))
+
+
 def write_report_md(
     path: Path,
     *,
@@ -1021,9 +1034,9 @@ def write_report_md(
     lines.append("## 2. Phase-by-Phase Delta Table")
     lines.append("")
     lines.append(
-        "| Time | Elapsed | Marker / Event | RSS MB | ΔRSS MB | Anon Heap MB | VRAM MB | Live CPU% | Threads | FDs | PW Nodes | Disk R/W KB |"
+        "| Time | Elapsed | Marker / Event | RSS MB | PSS MB | ΔRSS MB | Anon Heap MB | VRAM MB | Live CPU% | Threads | FDs | PW Nodes | Disk R/W KB |"
     )
-    lines.append("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    lines.append("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
 
     phase_events = [e for e in events if e.kind in ("auto", "interactive", "lifecycle") and e.sample is not None]
     prev_rss_kb: Optional[int] = None
@@ -1044,11 +1057,11 @@ def write_report_md(
         )
         lines.append(
             f"| {format_ts(ev.timestamp).split()[1]} | {ev.elapsed_s:.2f}s | `{ev.label}` | "
-            f"{_mb(s.rss_kb)} | {delta_str} | {anon_mb} | {_opt_num(s.vram_mb)} | "
+            f"{_mb(s.rss_kb)} | {_mb(s.pss_kb)} | {delta_str} | {anon_mb} | {_opt_num(s.vram_mb)} | "
             f"{s.cpu_pct:.1f}% | {s.threads} | {s.fds} | {_opt_int(s.pw_nodes)} | {rw_kb} |"
         )
     if not phase_events:
-        lines.append("| - | - | *(no phase markers recorded)* | - | - | - | - | - | - | - | - | - |")
+        lines.append("| - | - | *(no phase markers recorded)* | - | - | - | - | - | - | - | - | - | - |")
     lines.append("")
 
     # 3. Memory Composition Comparison (smaps Buckets)
@@ -1152,13 +1165,31 @@ def write_report_md(
     if t_share is not None:
         share_end = t_stop or t_end
         if share_end >= t_share:
-            phase_windows.append(("Active Screenshare", t_share, share_end))
+            t_preview_toggle = next(
+                (
+                    ev.elapsed_s
+                    for ev in events
+                    if ev.label == "preview_toggled" and t_share <= ev.elapsed_s <= share_end
+                ),
+                None,
+            )
+            if t_preview_toggle is not None:
+                phase_windows.append(("Active Screenshare (Preview ON)", t_share, t_preview_toggle))
+                phase_windows.append(("Active Screenshare (Preview HIDDEN)", t_preview_toggle, share_end))
+            else:
+                phase_windows.append(("Active Screenshare (Preview ON)", t_share, share_end))
     if t_stop is not None:
         phase_windows.append(("Post-Stop / Shutdown", t_stop, t_end))
 
     for pname, w0, w1 in phase_windows:
         ranked = _aggregate_phase_threads(samples, w0, w1)
-        lines.append(f"- **{pname} (`{w0:.2f}s`–`{w1:.2f}s`):**")
+        cpu_stats = _phase_process_cpu_stats(samples, w0, w1)
+        cpu_summary = (
+            f"proc CPU mean `{cpu_stats[0]:.1f}%` / median `{cpu_stats[1]:.1f}%`"
+            if cpu_stats is not None
+            else "proc CPU `N/A`"
+        )
+        lines.append(f"- **{pname} (`{w0:.2f}s`–`{w1:.2f}s`, {cpu_summary}):**")
         if not ranked:
             lines.append("  - *(No active thread CPU delta observed in this window)*")
         else:
@@ -1180,12 +1211,12 @@ def write_report_md(
     if t_stop_ui is not None and t_td_done is not None:
         lines.append(
             f"- **Teardown Timing:** `UI Stop Share` → `StopScreenshare teardown completed` = "
-            f"`{(t_td_done - t_stop_ui) * 1000.0:.0f} ms`"
+            f"`{max(0.0, (t_td_done - t_stop_ui) * 1000.0):.0f} ms`"
         )
-    if t_td_done is not None and t_portal is not None:
+    if t_stop_ui is not None and t_portal is not None:
         lines.append(
-            f"- **Portal Close Timing:** `StopScreenshare teardown completed` → `portal session.close()` = "
-            f"`{(t_portal - t_td_done) * 1000.0:.0f} ms`"
+            f"- **Portal Close Timing:** `UI Stop Share` → `portal session.close()` = "
+            f"`{max(0.0, (t_portal - t_stop_ui) * 1000.0):.0f} ms`"
         )
 
     # OpenH264 / encoder warnings
@@ -1198,19 +1229,145 @@ def write_report_md(
     else:
         lines.append("- **Encoder / Runtime Warnings:** None detected")
 
-    # Lingering FDs / PipeWire nodes check
+    # Idle-to-Idle leak delta (pre-call idle -> post-call idle) & PipeWire nodes check
     if samples:
-        baseline_s = samples[0]
-        final_s = samples[-1]
-        fd_delta = final_s.fds - baseline_s.fds
-        lines.append(
-            f"- **FD Delta (baseline → final):** `{baseline_s.fds}` → `{final_s.fds}` (`{fd_delta:+d}`)"
+        pre_idle_s: Sample = samples[0]
+        if t_call is not None:
+            pre_candidates = [s for s in samples if s.elapsed_s < t_call]
+            if pre_candidates:
+                pre_idle_s = pre_candidates[-1]
+        else:
+            t_sync = find_ev_time(("sync_start",))
+            if t_share is not None:
+                pre_candidates = [s for s in samples if s.elapsed_s < t_share]
+                if pre_candidates:
+                    pre_idle_s = pre_candidates[-1]
+            elif t_sync is not None:
+                pre_candidates = [s for s in samples if s.elapsed_s >= t_sync]
+                if pre_candidates:
+                    pre_idle_s = pre_candidates[0]
+
+        post_ev = next(
+            (ev for ev in reversed(events) if ev.label == "call_left"),
+            None,
+        ) or next(
+            (ev for ev in reversed(events) if ev.label == "screenshare_teardown_done"),
+            None,
         )
+        post_idle_s: Sample = samples[-1]
+        if post_ev is not None:
+            t_shutdown = next(
+                (ev.elapsed_s for ev in events if ev.label == "shutdown" and ev.elapsed_s >= post_ev.elapsed_s),
+                None,
+            )
+            post_candidates = [
+                s
+                for s in samples
+                if s.elapsed_s >= post_ev.elapsed_s
+                and (t_shutdown is None or s.elapsed_s <= t_shutdown)
+            ]
+            if post_candidates:
+                post_idle_s = post_candidates[-1]
+            elif post_ev.sample is not None:
+                post_idle_s = post_ev.sample
+
+        def _fmt_opt_delta(a: Optional[float], b: Optional[float], fmt: str = "+.1f", suffix: str = "") -> str:
+            if a is None or b is None:
+                return "N/A"
+            return f"{b - a:{fmt}}{suffix}"
+
+        def _fmt_opt_int_delta(a: Optional[int], b: Optional[int]) -> str:
+            if a is None or b is None:
+                return "N/A"
+            return f"{b - a:+d}"
+
+        vram_delta = _fmt_opt_delta(pre_idle_s.vram_mb, post_idle_s.vram_mb, "+.1f", " MB")
+        pw_delta = _fmt_opt_int_delta(pre_idle_s.pw_nodes, post_idle_s.pw_nodes)
+        lines.append(
+            f"- **Idle-to-Idle Delta (`pre-call idle` @ `{pre_idle_s.elapsed_s:.2f}s` → "
+            f"`post-call idle` @ `{post_idle_s.elapsed_s:.2f}s`):**"
+        )
+        lines.append(
+            f"  - `RSS MB`: `{_mb(pre_idle_s.rss_kb)}` → `{_mb(post_idle_s.rss_kb)}` "
+            f"(`{(post_idle_s.rss_kb - pre_idle_s.rss_kb) / 1024.0:+.2f} MB`)"
+        )
+        lines.append(
+            f"  - `PSS MB`: `{_mb(pre_idle_s.pss_kb)}` → `{_mb(post_idle_s.pss_kb)}` "
+            f"(`{(post_idle_s.pss_kb - pre_idle_s.pss_kb) / 1024.0:+.2f} MB`)"
+        )
+        lines.append(
+            f"  - `Anon MB`: `{_mb(pre_idle_s.anonymous_kb)}` → `{_mb(post_idle_s.anonymous_kb)}` "
+            f"(`{(post_idle_s.anonymous_kb - pre_idle_s.anonymous_kb) / 1024.0:+.2f} MB`)"
+        )
+        lines.append(
+            f"  - `VRAM MB`: `{_opt_num(pre_idle_s.vram_mb)}` → `{_opt_num(post_idle_s.vram_mb)}` (`{vram_delta}`)"
+        )
+        lines.append(
+            f"  - `Threads`: `{pre_idle_s.threads}` → `{post_idle_s.threads}` (`{post_idle_s.threads - pre_idle_s.threads:+d}`)"
+        )
+        lines.append(
+            f"  - `FDs`: `{pre_idle_s.fds}` → `{post_idle_s.fds}` (`{post_idle_s.fds - pre_idle_s.fds:+d}`)"
+        )
+        lines.append(
+            f"  - `PW Nodes`: `{_opt_int(pre_idle_s.pw_nodes)}` → `{_opt_int(post_idle_s.pw_nodes)}` (`{pw_delta}`)"
+        )
+        final_s = samples[-1]
         if final_s.pw_nodes is not None:
             node_desc = ", ".join(final_s.pw_node_names) if final_s.pw_node_names else "none"
             lines.append(
                 f"- **PipeWire Nodes Remaining at Final Sample:** `{final_s.pw_nodes}` ({node_desc})"
             )
+    lines.append("")
+
+    # 6. Multi-Cycle Leak Summary
+    lines.append("## 6. Multi-Cycle Leak Summary")
+    lines.append("")
+    share_td_events = [
+        ev for ev in events if ev.label == "screenshare_teardown_done" and ev.sample is not None
+    ]
+    call_left_events = [
+        ev for ev in events if ev.label == "call_left" and ev.sample is not None
+    ]
+    cycle_events = (
+        share_td_events
+        if len(share_td_events) >= 2
+        else (call_left_events if len(call_left_events) >= 2 else [])
+    )
+    if len(cycle_events) >= 2:
+        lines.append(
+            "| Cycle | Marker | Elapsed | RSS MB | PSS MB | Anon MB | VRAM MB | Threads | FDs | PW Nodes |"
+        )
+        lines.append("|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+        for idx, ev in enumerate(cycle_events, 1):
+            cs = ev.sample
+            assert cs is not None
+            lines.append(
+                f"| {idx} | `{ev.label}` | {ev.elapsed_s:.2f}s | {_mb(cs.rss_kb)} | {_mb(cs.pss_kb)} | "
+                f"{_mb(cs.anonymous_kb)} | {_opt_num(cs.vram_mb)} | {cs.threads} | {cs.fds} | {_opt_int(cs.pw_nodes)} |"
+            )
+        c1 = cycle_events[0].sample
+        cn = cycle_events[-1].sample
+        assert c1 is not None and cn is not None
+        vram_c_delta = (
+            f"{cn.vram_mb - c1.vram_mb:+.1f}"
+            if c1.vram_mb is not None and cn.vram_mb is not None
+            else "N/A"
+        )
+        pw_c_delta = (
+            f"{cn.pw_nodes - c1.pw_nodes:+d}"
+            if c1.pw_nodes is not None and cn.pw_nodes is not None
+            else "N/A"
+        )
+        lines.append(
+            f"| **Cycle 1 → {len(cycle_events)} Δ** | — | {cycle_events[-1].elapsed_s - cycle_events[0].elapsed_s:+.2f}s | "
+            f"{(cn.rss_kb - c1.rss_kb) / 1024.0:+.2f} | {(cn.pss_kb - c1.pss_kb) / 1024.0:+.2f} | "
+            f"{(cn.anonymous_kb - c1.anonymous_kb) / 1024.0:+.2f} | {vram_c_delta} | "
+            f"{cn.threads - c1.threads:+d} | {cn.fds - c1.fds:+d} | {pw_c_delta} |"
+        )
+    else:
+        lines.append(
+            "- *(Only 1 cycle observed; running 2+ `Screenshare → Stop Share` cycles enables per-cycle leak verification.)*"
+        )
     lines.append("")
 
     path.write_text("\n".join(lines), encoding="utf-8")

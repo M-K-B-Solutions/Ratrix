@@ -1,16 +1,103 @@
 //! Layout C — Minimal Zero-Sidebar Command-First (`SPEC.md` §5.4).
 //!
 //! Structure:
-//! `Razor-thin top monospace status bar + command strip + full-width active chat canvas`
+//! `Razor-thin top monospace status bar + command strip + optional pending invites strip + full-width active chat canvas`
 
-use gpui::{div, prelude::*, px, AnyElement, Context, SharedString, Window};
+use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString, Window};
+use ratrix_core::{CoreCommand, PendingInvite};
 use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
-    layouts::shared::{format_room_label, render_room_chat_pane, CallUiVisibility},
+    layouts::{
+        layout_a::should_show_customize_space_button,
+        shared::{
+            format_room_label, render_room_chat_pane, should_show_pending_invites, CallUiVisibility,
+        },
+    },
     shell::RatrixShell,
-    style::{mono_rgb, mono_toggle_button},
+    style::{mono_cta_button, mono_ghost_button, mono_rgb, mono_toggle_button},
 };
+
+fn render_layout_c_pending_invite_chip(
+    invite: &PendingInvite,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let room_id_accept = invite.room_id.clone();
+    let room_id_decline = invite.room_id.clone();
+    let kind_tag = invite.kind_tag();
+    let inviter_label = invite.inviter_label();
+
+    div()
+        .id(SharedString::from(format!(
+            "layout-c-pending-inv-{}",
+            invite.room_id
+        )))
+        .px(px(spacing::SPACE_2))
+        .py(px(spacing::SPACE_MICRO))
+        .bg(mono_rgb(palette::BG_BASE))
+        .border_1()
+        .border_color(mono_rgb(if invite.is_direct {
+            palette::BORDER_BRIGHT
+        } else {
+            palette::BORDER_STRONG
+        }))
+        .flex()
+        .items_center()
+        .gap(px(spacing::SPACE_2))
+        .child(
+            div()
+                .font_family(typography::FONT_TABULAR_MONO)
+                .text_size(px(typography::TEXT_2XS))
+                .font_weight(FontWeight::BOLD)
+                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                .child(kind_tag),
+        )
+        .child(
+            div()
+                .font_family(typography::FONT_TABULAR_MONO)
+                .text_size(px(typography::TEXT_XS))
+                .font_weight(FontWeight::BOLD)
+                .text_color(mono_rgb(palette::PURE_WHITE))
+                .child(SharedString::from(invite.name.clone())),
+        )
+        .when_some(inviter_label, |row, inviter| {
+            row.child(
+                div()
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_2XS))
+                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                    .child(SharedString::from(format!("from {inviter}"))),
+            )
+        })
+        .child(
+            mono_cta_button(
+                SharedString::from(format!("layout-c-pending-accept-{}", invite.room_id)),
+                "[ACCEPT]",
+                true,
+            )
+            .px(px(6.0))
+            .py(px(1.0))
+            .on_click(cx.listener(move |this, _, _, _| {
+                this.dispatch(CoreCommand::AcceptInvite {
+                    room_id: room_id_accept.clone(),
+                });
+            })),
+        )
+        .child(
+            mono_ghost_button(
+                SharedString::from(format!("layout-c-pending-decline-{}", invite.room_id)),
+                "[DECLINE]",
+            )
+            .px(px(6.0))
+            .py(px(1.0))
+            .on_click(cx.listener(move |this, _, _, _| {
+                this.dispatch(CoreCommand::DeclineInvite {
+                    room_id: room_id_decline.clone(),
+                });
+            })),
+        )
+        .into_any_element()
+}
 
 pub fn render_layout_c(
     shell: &mut RatrixShell,
@@ -18,6 +105,7 @@ pub fn render_layout_c(
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let state = shell.state();
+    let active_space_id = state.active_space_id.clone();
     let space_name = state
         .active_space()
         .map(|s| s.name.as_str())
@@ -32,11 +120,17 @@ pub fn render_layout_c(
         .iter()
         .map(|r| r.unread_count)
         .fold(0, u32::saturating_add);
-    let pending_invites = state.rooms.iter().filter(|r| r.is_invited).count();
+    let pending_invites_count = state.pending_invites.len();
+    let has_pending_invites = should_show_pending_invites(&state.pending_invites);
 
     let breadcrumb = format!("{space_name} / {room_label}");
-    let quick_jump_open = shell.is_quick_jump_open();
+    let dm_modal_open = shell.is_dm_modal_open();
     let room_modal_open = shell.is_room_modal_open();
+    let create_space_modal_open = shell.is_create_space_modal_open();
+    let customize_space_modal_open = shell.is_customize_space_modal_open();
+    let show_customize_space =
+        should_show_customize_space_button(&active_space_id, state.active_space());
+
     let rtc = shell.rtc_state();
     let call_active = rtc.connection.is_active();
     let is_voice_room = state
@@ -51,6 +145,16 @@ pub fn render_layout_c(
         is_voice_room,
     );
     let stage_expanded = call_vis.call_stage_visible;
+
+    let pending_invite_chips: Vec<AnyElement> = if has_pending_invites {
+        state
+            .pending_invites
+            .iter()
+            .map(|invite| render_layout_c_pending_invite_chip(invite, cx))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     div()
         .flex()
@@ -79,13 +183,14 @@ pub fn render_layout_c(
                         .min_w_0()
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(typography::FONT_TABULAR_MONO)
                                 .text_size(px(typography::TEXT_XS))
                                 .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                .overflow_hidden()
                                 .child(SharedString::from(breadcrumb)),
                         )
-                        .when(total_unread > 0 || pending_invites > 0, |row| {
+                        .when(total_unread > 0 || pending_invites_count > 0, |row| {
                             row.child(
                                 div()
                                     .flex_shrink_0()
@@ -93,7 +198,7 @@ pub fn render_layout_c(
                                     .text_size(px(typography::TEXT_2XS))
                                     .text_color(mono_rgb(palette::PURE_WHITE))
                                     .child(SharedString::from(format!(
-                                        "{total_unread} unread · {pending_invites} invites"
+                                        "{total_unread} unread · {pending_invites_count} invites"
                                     ))),
                             )
                         }),
@@ -127,25 +232,123 @@ pub fn render_layout_c(
                             )
                         })
                         .child(
-                            mono_toggle_button("layout-c-add-room-btn", "+ Room", room_modal_open)
+                            mono_toggle_button("layout-c-add-dm-btn", "[+ DM]", dm_modal_open)
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_room_modal(window, cx);
+                                    this.open_dm_modal(window, cx);
                                 })),
                         )
                         .child(
                             mono_toggle_button(
-                                "layout-c-quick-jump-btn",
-                                "Quick Jump Ctrl+K",
-                                quick_jump_open,
+                                "layout-c-add-room-btn",
+                                "[+ ROOM]",
+                                room_modal_open,
                             )
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
-                                    this.toggle_quick_jump(window, cx);
+                                    this.open_room_modal(window, cx);
                                 },
                             )),
-                        ),
+                        )
+                        .child(
+                            mono_toggle_button(
+                                "layout-c-add-space-btn",
+                                "[+ SPACE]",
+                                create_space_modal_open,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.open_create_space_modal(window, cx);
+                                },
+                            )),
+                        )
+                        .when(show_customize_space, |row| {
+                            row.child(
+                                mono_toggle_button(
+                                    "layout-c-customize-space-btn",
+                                    "[* SPACE]",
+                                    customize_space_modal_open,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.open_customize_space_modal(window, cx);
+                                    },
+                                )),
+                            )
+                        }),
                 ),
         )
+        .when(has_pending_invites, |col| {
+            col.child(
+                div()
+                    .id("layout-c-pending-invites-strip")
+                    .px(px(spacing::SPACE_4))
+                    .py(px(spacing::SPACE_1))
+                    .bg(mono_rgb(palette::BG_ELEVATED))
+                    .border_b_1()
+                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(spacing::SPACE_2))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(mono_rgb(palette::PURE_WHITE))
+                            .child(SharedString::from(format!(
+                                "PENDING INVITES [{pending_invites_count}]"
+                            ))),
+                    )
+                    .children(pending_invite_chips),
+            )
+        })
         .child(render_room_chat_pane(shell, false, window, cx))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use ratrix_core::{PendingInvite, SpaceItem, SYNTHETIC_DM_SPACE_ID};
+
+    use super::{should_show_customize_space_button, should_show_pending_invites};
+
+    #[test]
+    fn layout_c_customize_space_and_pending_invites_parity() {
+        let real_space = SpaceItem {
+            id: "!space:matrix.org".to_owned(),
+            name: "Engineering".to_owned(),
+            code: "ENG".to_owned(),
+            is_synthetic_dm_bucket: false,
+            child_room_ids: Vec::new(),
+        };
+        let dm_bucket = SpaceItem {
+            id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+            name: "Direct Messages".to_owned(),
+            code: "DM".to_owned(),
+            is_synthetic_dm_bucket: true,
+            child_room_ids: Vec::new(),
+        };
+
+        assert!(should_show_customize_space_button(
+            &real_space.id,
+            Some(&real_space)
+        ));
+        assert!(!should_show_customize_space_button(
+            SYNTHETIC_DM_SPACE_ID,
+            Some(&dm_bucket)
+        ));
+
+        assert!(!should_show_pending_invites(&[]));
+        let invite = PendingInvite {
+            room_id: "!inv:matrix.org".to_owned(),
+            name: "Alice".to_owned(),
+            inviter: Some("@alice:matrix.org".to_owned()),
+            inviter_display_name: Some("Alice".to_owned()),
+            is_direct: true,
+            is_space: false,
+        };
+        assert!(should_show_pending_invites(&[invite]));
+    }
 }

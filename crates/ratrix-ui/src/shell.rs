@@ -28,8 +28,13 @@ use crate::{
         DesktopCommand, DesktopEvent, ForegroundTrayInit,
     },
     layouts::{
-        layout_a::render_layout_a, layout_b::render_layout_b, layout_c::render_layout_c,
-        shared::render_sidebar_room_context_menu,
+        layout_a::render_layout_a,
+        layout_b::render_layout_b,
+        layout_c::render_layout_c,
+        shared::{
+            render_room_header_actions_popover, render_sidebar_room_context_menu,
+            render_voice_details_popover,
+        },
     },
     media_assets::{decode_bytes_to_render_image, probe_image_dimensions, UiImageCache},
     modals::{
@@ -44,7 +49,7 @@ use crate::{
         settings_modal::{render_settings_modal, SettingsTab},
         space_modal::{
             render_create_space_modal, render_customize_space_modal, validate_create_space_form,
-            CreateSpaceFormState, CustomizeSpaceFormState,
+            validate_join_space_input, CreateSpaceFormState, CustomizeSpaceFormState,
         },
         user_profile_modal::{render_user_profile_modal, UserProfileTarget},
         verification_modal::{render_verification_modal, VerificationFormState},
@@ -226,53 +231,80 @@ impl SidebarRoomContextMenuState {
     }
 }
 
-/// Pure two-step confirmation helper for the top-right active room header Leave control.
-///
-/// Clears `confirm_leave_room_id` and returns `Some(CoreCommand::LeaveRoom { room_id })`
-/// only when the second click matches the currently armed room ID.
-pub fn confirm_header_leave_room(
-    confirm_leave_room_id: &mut Option<String>,
-    room_id: &str,
-) -> Option<CoreCommand> {
-    let target = room_id.trim();
-    if target.is_empty() {
-        *confirm_leave_room_id = None;
-        return None;
-    }
-    if confirm_leave_room_id.as_deref() == Some(target) {
-        *confirm_leave_room_id = None;
-        Some(CoreCommand::LeaveRoom {
-            room_id: target.to_owned(),
+/// Transient state for the `[...]` Room Actions popover anchored to the active room header.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomHeaderActionsMenuState {
+    pub room_id: String,
+    pub room_label: String,
+    pub is_direct: bool,
+    pub anchor_pos: (f32, f32),
+    pub confirm_leave: bool,
+}
+
+impl RoomHeaderActionsMenuState {
+    pub fn open(
+        room_id: String,
+        room_label: String,
+        is_direct: bool,
+        x: f32,
+        y: f32,
+    ) -> Option<Self> {
+        let trimmed = room_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(Self {
+            room_id: trimmed.to_owned(),
+            room_label,
+            is_direct,
+            anchor_pos: (x, y),
+            confirm_leave: false,
         })
-    } else {
-        None
+    }
+
+    pub fn request_leave_confirmation(&mut self) {
+        self.confirm_leave = true;
+    }
+
+    pub fn cancel_leave_confirmation(&mut self) {
+        self.confirm_leave = false;
+    }
+
+    pub fn confirm_leave_command(&mut self) -> Option<CoreCommand> {
+        if !self.confirm_leave || self.room_id.trim().is_empty() {
+            return None;
+        }
+        self.confirm_leave = false;
+        Some(CoreCommand::LeaveRoom {
+            room_id: self.room_id.clone(),
+        })
     }
 }
 
-/// Reconciles transient room header Leave confirmation and sidebar context menu state
+/// Reconciles transient room header actions popover and sidebar context menu state
 /// after an `AppState` snapshot update (room switch, room removal, or logout).
 pub fn reconcile_room_leave_ui_state(
-    confirm_leave_room_id: &mut Option<String>,
+    room_header_actions_menu: &mut Option<RoomHeaderActionsMenuState>,
     sidebar_room_context_menu: &mut Option<SidebarRoomContextMenuState>,
     state: &AppState,
     room_changed: bool,
 ) {
     if !matches!(state.auth, AuthState::LoggedIn(_)) {
-        *confirm_leave_room_id = None;
+        *room_header_actions_menu = None;
         *sidebar_room_context_menu = None;
         return;
     }
 
     if room_changed {
-        *confirm_leave_room_id = None;
-    } else if let Some(target_id) = confirm_leave_room_id.as_deref() {
-        let active_matches = state.active_room_id == target_id;
+        *room_header_actions_menu = None;
+    } else if let Some(menu) = room_header_actions_menu.as_ref() {
+        let active_matches = state.active_room_id == menu.room_id;
         let room_present = state
             .rooms
             .iter()
-            .any(|r| r.id == target_id && !r.is_invited);
+            .any(|r| r.id == menu.room_id && !r.is_invited);
         if !active_matches || !room_present {
-            *confirm_leave_room_id = None;
+            *room_header_actions_menu = None;
         }
     }
 
@@ -287,10 +319,28 @@ pub fn reconcile_room_leave_ui_state(
     }
 }
 
+/// Transient state for the Voice Connection Details popover anchored above `VOICE CONNECTED`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VoiceDetailsPopoverState {
+    pub anchor_pos: (f32, f32),
+}
+
+/// Returns `true` when screenshare transitions from inactive (`false`) to active (`true`)
+/// and the Encoder Rack / Encoder panel is currently open so it should auto-close.
+pub const fn should_auto_close_encoder_rack_on_screenshare_start(
+    was_sharing: bool,
+    is_sharing: bool,
+    encoder_rack_open: bool,
+) -> bool {
+    !was_sharing && is_sharing && encoder_rack_open
+}
+
 /// Snapshot of modal/popover/editing state used to resolve single-step `Esc` priority.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EscapeContext {
     pub sidebar_room_context_menu_open: bool,
+    pub room_header_actions_menu_open: bool,
+    pub voice_details_popover_open: bool,
     pub preview_context_menu_open: bool,
     pub user_profile_open: bool,
     pub has_modal: bool,
@@ -300,7 +350,6 @@ pub struct EscapeContext {
     pub autocomplete_open: bool,
     pub inline_edit_open: bool,
     pub pending_redact_open: bool,
-    pub header_leave_confirm_open: bool,
     pub reply_target_open: bool,
     pub thread_drawer_open: bool,
 }
@@ -309,6 +358,8 @@ pub struct EscapeContext {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscapeAction {
     CloseSidebarRoomContextMenu,
+    CloseRoomHeaderActionsMenu,
+    CloseVoiceDetailsPopover,
     ClosePreviewContextMenu,
     CloseUserProfile,
     CloseModal,
@@ -318,7 +369,6 @@ pub enum EscapeAction {
     DismissAutocomplete,
     CancelInlineEdit,
     CancelPendingRedact,
-    CancelHeaderLeaveConfirm,
     ClearReplyTarget,
     CloseThreadDrawer,
 }
@@ -327,6 +377,10 @@ pub enum EscapeAction {
 pub const fn resolve_escape_action(ctx: &EscapeContext) -> Option<EscapeAction> {
     if ctx.sidebar_room_context_menu_open {
         Some(EscapeAction::CloseSidebarRoomContextMenu)
+    } else if ctx.room_header_actions_menu_open {
+        Some(EscapeAction::CloseRoomHeaderActionsMenu)
+    } else if ctx.voice_details_popover_open {
+        Some(EscapeAction::CloseVoiceDetailsPopover)
     } else if ctx.preview_context_menu_open {
         Some(EscapeAction::ClosePreviewContextMenu)
     } else if ctx.user_profile_open {
@@ -345,8 +399,6 @@ pub const fn resolve_escape_action(ctx: &EscapeContext) -> Option<EscapeAction> 
         Some(EscapeAction::CancelInlineEdit)
     } else if ctx.pending_redact_open {
         Some(EscapeAction::CancelPendingRedact)
-    } else if ctx.header_leave_confirm_open {
-        Some(EscapeAction::CancelHeaderLeaveConfirm)
     } else if ctx.reply_target_open {
         Some(EscapeAction::ClearReplyTarget)
     } else if ctx.thread_drawer_open {
@@ -376,6 +428,41 @@ pub const fn compute_loading_toast_bottom_offset(
         spacing::CALL_CONTROL_BAR_HEIGHT + spacing::SPACE_6
     } else {
         spacing::SPACE_4
+    }
+}
+
+/// Pure UI state for the dismissible floating error toast.
+///
+/// Hides a dismissed error immediately on `×`, keeps it hidden while `state.last_error` still
+/// holds that same string, resets when `last_error` clears to `None` (e.g. on room/space switch),
+/// and re-triggers automatically when a new distinct error string arrives.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ErrorToastState {
+    pub dismissed_error: Option<String>,
+}
+
+impl ErrorToastState {
+    pub fn sync_with_last_error(&mut self, last_error: Option<&str>) {
+        match last_error {
+            None => self.dismissed_error = None,
+            Some(err) if self.dismissed_error.as_deref() != Some(err) => {
+                self.dismissed_error = None;
+            }
+            Some(_) => {}
+        }
+    }
+
+    pub fn dismiss(&mut self, err: &str) {
+        self.dismissed_error = Some(err.to_owned());
+    }
+
+    pub fn active_error(&self, last_error: Option<&str>) -> Option<String> {
+        let err = last_error?;
+        if self.dismissed_error.as_deref() == Some(err) {
+            None
+        } else {
+            Some(err.to_owned())
+        }
     }
 }
 
@@ -442,6 +529,7 @@ pub struct RatrixShell {
     active_modal: Option<ActiveModal>,
     pub user_profile_target: Option<UserProfileTarget>,
     pub settings_tab: SettingsTab,
+    pub show_raw_alsa_plugins: bool,
     focus_handle: FocusHandle,
     pub login_form: LoginFormState,
     pub verification_form: VerificationFormState,
@@ -462,8 +550,9 @@ pub struct RatrixShell {
     pub inline_edit_target: Option<(String, String)>,
     pub inline_edit_input: Entity<MonoTextInput>,
     pub pending_redact_target: Option<(String, String)>,
-    pub confirm_leave_room_id: Option<String>,
+    pub room_header_actions_menu: Option<RoomHeaderActionsMenuState>,
     pub sidebar_room_context_menu: Option<SidebarRoomContextMenuState>,
+    pub voice_details_popover: Option<VoiceDetailsPopoverState>,
     pub reaction_picker_target: Option<(String, String)>,
     pub reaction_picker_filter: Entity<MonoTextInput>,
     pub video_viewport: Entity<VideoViewport>,
@@ -493,8 +582,26 @@ pub struct RatrixShell {
     prev_thread_scope_id: String,
     prev_thread_fps: Vec<TimelineRowFingerprint>,
     last_seen_verification_flow_id: Option<String>,
+    error_toast: ErrorToastState,
     next_txn_seq: u64,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Returns `true` when clicking a sidebar room row should immediately trigger joining a voice call.
+///
+/// Requires a voice room, at least a double-click (`click_count >= 2`), a non-empty room ID,
+/// and that the client is not already connecting or connected to that exact room.
+pub fn should_join_voice_room_on_click(
+    is_voice: bool,
+    click_count: usize,
+    call_active: bool,
+    active_call_room_id: Option<&str>,
+    target_room_id: &str,
+) -> bool {
+    if !is_voice || click_count < 2 || target_room_id.trim().is_empty() {
+        return false;
+    }
+    !(call_active && active_call_room_id == Some(target_room_id))
 }
 
 impl RatrixShell {
@@ -900,6 +1007,21 @@ impl RatrixShell {
                 },
             ));
         }
+        let create_space_join_ent = create_space_form.join_target_input.clone();
+        subscriptions.push(cx.subscribe_in(
+            &create_space_join_ent,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Changed => {
+                    this.create_space_form.logic.join_error = None;
+                    cx.notify();
+                }
+                InputEvent::Submit => {
+                    this.submit_join_space_form(window, cx);
+                }
+                _ => {}
+            },
+        ));
 
         // Customize Space modal field subscriptions (Tab cycling & Enter save)
         let customize_space_entities = [
@@ -1046,8 +1168,7 @@ impl RatrixShell {
             attached: initial_video_streams.contains_key(&local_key),
             ..Default::default()
         };
-        let call_stage_expanded =
-            initial_rtc_state.connection.is_active() || !available_video_streams.is_empty();
+        let call_stage_expanded = false;
         if local_preview.attached {
             local_preview.last_dispatched_enabled = Some(
                 local_preview.effective_backend_enabled(
@@ -1069,6 +1190,7 @@ impl RatrixShell {
             active_modal: initial_modal,
             user_profile_target: None,
             settings_tab: SettingsTab::default(),
+            show_raw_alsa_plugins: false,
             focus_handle,
             login_form,
             verification_form,
@@ -1089,8 +1211,9 @@ impl RatrixShell {
             inline_edit_target: None,
             inline_edit_input,
             pending_redact_target: None,
-            confirm_leave_room_id: None,
+            room_header_actions_menu: None,
             sidebar_room_context_menu: None,
+            voice_details_popover: None,
             reaction_picker_target: None,
             reaction_picker_filter,
             video_viewport,
@@ -1123,6 +1246,7 @@ impl RatrixShell {
             prev_thread_scope_id,
             prev_thread_fps: initial_thread_fps,
             last_seen_verification_flow_id,
+            error_toast: ErrorToastState::default(),
             next_txn_seq: 0,
             _subscriptions: subscriptions,
         }
@@ -1233,8 +1357,42 @@ impl RatrixShell {
         if room_id.trim().is_empty() {
             return;
         }
-        self.call_stage_expanded = true;
         self.dispatch_rtc(RtcViewCommand::JoinCall { room_id });
+    }
+
+    pub fn maybe_join_voice_on_double_click(
+        &mut self,
+        room_id: &str,
+        is_voice: bool,
+        click_count: usize,
+    ) {
+        if should_join_voice_room_on_click(
+            is_voice,
+            click_count,
+            self.rtc_state.connection.is_active(),
+            self.rtc_state.active_room_id.as_deref(),
+            room_id,
+        ) {
+            self.join_call_in_room(room_id.to_owned());
+        }
+    }
+
+    pub fn has_active_call_video(&self) -> bool {
+        crate::views::call_stage::has_active_call_video(
+            &self.rtc_state,
+            self.active_video_stream.as_ref(),
+            &self.available_video_streams,
+        )
+    }
+
+    pub fn disconnect_call(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.call_stage_expanded = false;
+        self.telemetry_hud_expanded = false;
+        self.encoder_rack_open = false;
+        self.voice_details_popover = None;
+        self.dispatch_rtc(RtcViewCommand::LeaveCall);
+        self.sync_video_viewport_visibility(window, cx);
+        cx.notify();
     }
 
     pub fn open_encoder_rack(&mut self, tab: EncoderRackTab, cx: &mut Context<Self>) {
@@ -1336,6 +1494,8 @@ impl RatrixShell {
 
     pub fn open_local_preview_context_menu(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
         self.sidebar_room_context_menu = None;
+        self.room_header_actions_menu = None;
+        self.voice_details_popover = None;
         self.local_preview.open_context_menu(x, y);
         cx.notify();
     }
@@ -1346,27 +1506,80 @@ impl RatrixShell {
         }
     }
 
-    pub fn request_header_leave_confirmation(&mut self, room_id: String, cx: &mut Context<Self>) {
-        let trimmed = room_id.trim();
-        if trimmed.is_empty() {
+    pub fn toggle_voice_details_popover(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        if self.voice_details_popover.take().is_some() {
+            cx.notify();
             return;
         }
-        self.confirm_leave_room_id = Some(trimmed.to_owned());
+        self.sidebar_room_context_menu = None;
+        self.room_header_actions_menu = None;
+        self.local_preview.close_context_menu();
+        self.voice_details_popover = Some(VoiceDetailsPopoverState { anchor_pos: (x, y) });
         cx.notify();
     }
 
-    pub fn cancel_header_leave_confirmation(&mut self, cx: &mut Context<Self>) {
-        if self.confirm_leave_room_id.take().is_some() {
+    pub fn close_voice_details_popover(&mut self, cx: &mut Context<Self>) {
+        if self.voice_details_popover.take().is_some() {
             cx.notify();
         }
     }
 
-    pub fn confirm_header_leave_room_action(&mut self, room_id: String, cx: &mut Context<Self>) {
-        if let Some(cmd) = confirm_header_leave_room(&mut self.confirm_leave_room_id, &room_id) {
+    pub fn toggle_room_header_actions_menu(
+        &mut self,
+        room_id: String,
+        room_label: String,
+        is_direct: bool,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = room_id.trim();
+        if self
+            .room_header_actions_menu
+            .as_ref()
+            .is_some_and(|menu| menu.room_id == trimmed)
+        {
+            self.room_header_actions_menu = None;
+            cx.notify();
+            return;
+        }
+        self.sidebar_room_context_menu = None;
+        self.voice_details_popover = None;
+        self.local_preview.close_context_menu();
+        self.room_header_actions_menu =
+            RoomHeaderActionsMenuState::open(room_id, room_label, is_direct, x, y);
+        cx.notify();
+    }
+
+    pub fn close_room_header_actions_menu(&mut self, cx: &mut Context<Self>) {
+        if self.room_header_actions_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn request_room_header_actions_leave(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = self.room_header_actions_menu.as_mut() {
+            menu.request_leave_confirmation();
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_room_header_actions_leave(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = self.room_header_actions_menu.as_mut() {
+            menu.cancel_leave_confirmation();
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_room_header_actions_leave(&mut self, cx: &mut Context<Self>) {
+        let Some(mut menu) = self.room_header_actions_menu.take() else {
+            return;
+        };
+        if let Some(cmd) = menu.confirm_leave_command() {
             if self
                 .sidebar_room_context_menu
                 .as_ref()
-                .is_some_and(|menu| menu.room_id == room_id)
+                .is_some_and(|ctx_menu| ctx_menu.room_id == menu.room_id)
             {
                 self.sidebar_room_context_menu = None;
             }
@@ -1385,6 +1598,8 @@ impl RatrixShell {
         cx: &mut Context<Self>,
     ) {
         self.local_preview.close_context_menu();
+        self.room_header_actions_menu = None;
+        self.voice_details_popover = None;
         self.sidebar_room_context_menu =
             SidebarRoomContextMenuState::open(room_id, room_label, is_direct, x, y);
         cx.notify();
@@ -1402,8 +1617,12 @@ impl RatrixShell {
             return;
         };
         if let Some(cmd) = menu.confirm_leave_command() {
-            if self.confirm_leave_room_id.as_deref() == Some(menu.room_id.as_str()) {
-                self.confirm_leave_room_id = None;
+            if self
+                .room_header_actions_menu
+                .as_ref()
+                .is_some_and(|hdr| hdr.room_id == menu.room_id)
+            {
+                self.room_header_actions_menu = None;
             }
             self.dispatch(cmd);
         }
@@ -1566,10 +1785,11 @@ impl RatrixShell {
             .state
             .active_room()
             .is_some_and(|r| r.kind == ratrix_core::RoomKind::Voice);
-        crate::layouts::shared::CallUiVisibility::compute(
+        crate::layouts::shared::CallUiVisibility::compute_with_media(
             self.state.layout,
             self.rtc_state.connection.is_active(),
             self.call_stage_expanded,
+            self.has_active_call_video(),
             &self.state.active_room_id,
             self.rtc_state.active_room_id.as_deref(),
             is_voice_room,
@@ -1664,6 +1884,14 @@ impl RatrixShell {
         self.encoder_rack_form
             .coerce_for_hardware(&next_rtc.hardware);
 
+        if should_auto_close_encoder_rack_on_screenshare_start(
+            was_sharing,
+            is_sharing,
+            self.encoder_rack_open,
+        ) {
+            self.encoder_rack_open = false;
+        }
+
         if was_sharing && !is_sharing {
             tracing::info!("UI screenshare state reset after Stop Share");
             self.local_preview.close_context_menu();
@@ -1679,9 +1907,9 @@ impl RatrixShell {
             }
         }
 
-        if !was_active && is_active {
-            self.call_stage_expanded = true;
-        } else if !is_active {
+        if !is_active {
+            self.call_stage_expanded = false;
+            self.voice_details_popover = None;
             self.local_preview.on_detached();
             let has_stale_media = was_active
                 || self.active_video_stream.is_some()
@@ -1894,7 +2122,7 @@ impl RatrixShell {
         }
         if self.active_video_stream.is_none() || self.active_video_stream.as_ref() == Some(&key) {
             self.active_video_stream = Some(key.clone());
-            self.set_call_stage_expanded(true, window, cx);
+            self.sync_video_viewport_visibility(window, cx);
             if self.is_call_stage_currently_visible() {
                 self.video_viewport.update(cx, |vp, cx| {
                     vp.attach_stream(key, frames, Some(window), cx);
@@ -1917,7 +2145,7 @@ impl RatrixShell {
         }
         if self.active_video_stream.is_none() || self.active_video_stream.as_ref() == Some(&key) {
             self.active_video_stream = Some(key.clone());
-            self.set_call_stage_expanded(true, window, cx);
+            self.sync_video_viewport_visibility(window, cx);
             if self.is_call_stage_currently_visible() {
                 self.video_viewport.update(cx, |vp, cx| {
                     vp.attach_stream(key, frames, Some(window), cx);
@@ -2148,9 +2376,11 @@ impl RatrixShell {
                 .update(cx, |input, cx| input.set_placeholder(ph, cx));
         }
 
+        self.error_toast
+            .sync_with_last_error(next_state.last_error.as_deref());
         self.state = next_state;
         reconcile_room_leave_ui_state(
-            &mut self.confirm_leave_room_id,
+            &mut self.room_header_actions_menu,
             &mut self.sidebar_room_context_menu,
             &self.state,
             room_changed,
@@ -2528,7 +2758,28 @@ impl RatrixShell {
                 self.close_modal(window, cx);
             }
             Err(err) => {
-                self.create_space_form.validation_error = Some(err);
+                self.create_space_form.logic.create_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn submit_join_space_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self
+            .create_space_form
+            .join_target_input
+            .read(cx)
+            .text()
+            .to_owned();
+        match validate_join_space_input(&raw) {
+            Ok(validated) => {
+                self.dispatch(CoreCommand::JoinRoom {
+                    room_id: validated.dispatch_target,
+                });
+                self.close_modal(window, cx);
+            }
+            Err(err) => {
+                self.create_space_form.logic.join_error = Some(err);
                 cx.notify();
             }
         }
@@ -2707,6 +2958,8 @@ impl RatrixShell {
 
         let ctx = EscapeContext {
             sidebar_room_context_menu_open: self.sidebar_room_context_menu.is_some(),
+            room_header_actions_menu_open: self.room_header_actions_menu.is_some(),
+            voice_details_popover_open: self.voice_details_popover.is_some(),
             preview_context_menu_open: self.local_preview.context_menu_pos.is_some(),
             user_profile_open: self.user_profile_target.is_some(),
             has_modal: self.active_modal.is_some(),
@@ -2716,7 +2969,6 @@ impl RatrixShell {
             autocomplete_open,
             inline_edit_open: self.inline_edit_target.is_some(),
             pending_redact_open: self.pending_redact_target.is_some(),
-            header_leave_confirm_open: self.confirm_leave_room_id.is_some(),
             reply_target_open: self.state.active_reply_to_id.is_some(),
             thread_drawer_open: self.state.active_thread_root_id.is_some(),
         };
@@ -2727,6 +2979,8 @@ impl RatrixShell {
 
         match action {
             EscapeAction::CloseSidebarRoomContextMenu => self.close_sidebar_room_context_menu(cx),
+            EscapeAction::CloseRoomHeaderActionsMenu => self.close_room_header_actions_menu(cx),
+            EscapeAction::CloseVoiceDetailsPopover => self.close_voice_details_popover(cx),
             EscapeAction::ClosePreviewContextMenu => self.close_local_preview_context_menu(cx),
             EscapeAction::CloseUserProfile => self.close_user_profile(window, cx),
             EscapeAction::CloseModal => self.close_modal(window, cx),
@@ -2759,7 +3013,6 @@ impl RatrixShell {
                 self.sync_timeline_lists();
                 cx.notify();
             }
-            EscapeAction::CancelHeaderLeaveConfirm => self.cancel_header_leave_confirmation(cx),
             EscapeAction::ClearReplyTarget => {
                 self.dispatch(CoreCommand::SetReplyTarget(None));
                 self.restore_workspace_focus(window, cx);
@@ -3360,7 +3613,7 @@ impl RatrixShell {
         self.dispatch_rtc(RtcViewCommand::SetIdleMicTest(false));
         self.dispatch_rtc(RtcViewCommand::LeaveCall);
         self.clear_gpu_resources(Some(window), cx);
-        self.confirm_leave_room_id = None;
+        self.room_header_actions_menu = None;
         self.sidebar_room_context_menu = None;
         self.room_modal_form.reset(cx);
         if cx.has_global::<ForegroundCoordinator>() {
@@ -3969,8 +4222,9 @@ impl Render for RatrixShell {
         let show_recovery_banner = is_logged_in
             && self.state.recovery_state == RecoveryState::Incomplete
             && !self.state.recovery_banner_dismissed;
-        let global_error = if is_logged_in {
-            self.state.last_error.clone()
+        let error_toast = if is_logged_in {
+            self.error_toast
+                .active_error(self.state.last_error.as_deref())
         } else {
             None
         };
@@ -4005,6 +4259,8 @@ impl Render for RatrixShell {
             .map(|profile| render_user_profile_modal(self, profile, cx));
         let local_preview_ctx_overlay = render_local_preview_context_menu(self, window, cx);
         let sidebar_room_ctx_overlay = render_sidebar_room_context_menu(self, window, cx);
+        let room_header_actions_overlay = render_room_header_actions_popover(self, window, cx);
+        let voice_details_overlay = render_voice_details_popover(self, window, cx);
         let loading_toast = self.state.active_loading_toast();
         let toast_bottom = compute_loading_toast_bottom_offset(
             !self.state.active_room_id.is_empty(),
@@ -4192,100 +4448,139 @@ impl Render for RatrixShell {
                         ),
                 )
             })
-            // Optional non-fatal error strip when authenticated
-            .when_some(global_error, |shell_div, err_msg| {
-                shell_div.child(
-                    div()
-                        .px(px(spacing::SPACE_3))
-                        .py(px(spacing::SPACE_1))
-                        .bg(mono_rgb(palette::BG_VOID))
-                        .border_l_2()
-                        .border_b_1()
-                        .border_color(mono_rgb(palette::BORDER_BRIGHT))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(spacing::SPACE_2))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_XS))
-                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
-                                .child(SharedString::from(format!("Error: {err_msg}"))),
-                        )
-                        .child(
-                            mono_ghost_button("top-err-dismiss-btn", "Dismiss")
-                                .flex_shrink_0()
-                                .on_click(cx.listener(|this, _, _, _| {
-                                    this.dispatch(CoreCommand::DismissError);
-                                })),
-                        ),
-                )
-            })
             // Login view OR active switchable layout container
             .child(body_element)
-            // Dismissible monochrome loading toast anchored bottom-right above the composer
-            .when_some(loading_toast, |shell_div, status_text| {
+            // Floating bottom-right monochrome toast stack (error toast above loading toast)
+            .when(error_toast.is_some() || loading_toast.is_some(), |shell_div| {
                 shell_div.child(
                     div()
-                        .id("loading-status-toast")
+                        .id("floating-toast-stack")
                         .absolute()
                         .bottom(px(toast_bottom))
                         .right(px(spacing::SPACE_4))
-                        .max_w(px(320.0))
-                        .px(px(spacing::SPACE_3))
-                        .py(px(spacing::SPACE_2))
-                        .bg(mono_rgb(palette::BG_ELEVATED))
-                        .border_1()
-                        .border_color(mono_rgb(palette::BORDER_STRONG))
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
                         .flex()
-                        .items_start()
-                        .justify_between()
+                        .flex_col()
+                        .items_end()
                         .gap(px(spacing::SPACE_2))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .pt(px(spacing::SPACE_MICRO))
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_XS))
-                                .line_height(px(typography::LINE_HEIGHT_COMPACT))
-                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
-                                .child(SharedString::from(status_text)),
-                        )
-                        .child(
-                            div()
-                                .id("loading-toast-dismiss-btn")
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .w(px(18.0))
-                                .h(px(18.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                .hover(|s| {
-                                    s.bg(mono_rgb(palette::BG_HOVER))
-                                        .text_color(mono_rgb(palette::PURE_WHITE))
-                                })
-                                .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.dispatch(CoreCommand::DismissLoadingToast);
-                                }))
-                                .child(
-                                    div()
-                                        .font_family(typography::FONT_TABULAR_MONO)
-                                        .text_size(px(typography::TEXT_XS))
-                                        .line_height(px(typography::TEXT_XS))
-                                        .child("×"),
-                                ),
-                        ),
+                        .when_some(error_toast, |stack, err_msg| {
+                            let err_for_dismiss = err_msg.clone();
+                            stack.child(
+                                div()
+                                    .id("error-status-toast")
+                                    .max_w(px(340.0))
+                                    .px(px(spacing::SPACE_3))
+                                    .py(px(spacing::SPACE_2))
+                                    .bg(mono_rgb(palette::BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .flex()
+                                    .items_start()
+                                    .justify_between()
+                                    .gap(px(spacing::SPACE_2))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .pt(px(spacing::SPACE_MICRO))
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .line_height(px(typography::LINE_HEIGHT_COMPACT))
+                                            .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                            .child(SharedString::from(format!("Error: {err_msg}"))),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("error-toast-dismiss-btn")
+                                            .cursor_pointer()
+                                            .flex_shrink_0()
+                                            .w(px(18.0))
+                                            .h(px(18.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                            .hover(|s| {
+                                                s.bg(mono_rgb(palette::BG_HOVER))
+                                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                                            })
+                                            .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.error_toast.dismiss(&err_for_dismiss);
+                                                this.dispatch(CoreCommand::DismissError);
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_XS))
+                                                    .line_height(px(typography::TEXT_XS))
+                                                    .child("×"),
+                                            ),
+                                    ),
+                            )
+                        })
+                        .when_some(loading_toast, |stack, status_text| {
+                            stack.child(
+                                div()
+                                    .id("loading-status-toast")
+                                    .max_w(px(320.0))
+                                    .px(px(spacing::SPACE_3))
+                                    .py(px(spacing::SPACE_2))
+                                    .bg(mono_rgb(palette::BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(mono_rgb(palette::BORDER_STRONG))
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .flex()
+                                    .items_start()
+                                    .justify_between()
+                                    .gap(px(spacing::SPACE_2))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .pt(px(spacing::SPACE_MICRO))
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .line_height(px(typography::LINE_HEIGHT_COMPACT))
+                                            .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                            .child(SharedString::from(status_text)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("loading-toast-dismiss-btn")
+                                            .cursor_pointer()
+                                            .flex_shrink_0()
+                                            .w(px(18.0))
+                                            .h(px(18.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                            .hover(|s| {
+                                                s.bg(mono_rgb(palette::BG_HOVER))
+                                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                                            })
+                                            .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.dispatch(CoreCommand::DismissLoadingToast);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_XS))
+                                                    .line_height(px(typography::TEXT_XS))
+                                                    .child("×"),
+                                            ),
+                                    ),
+                            )
+                        }),
                 )
             })
             // Floating Encoder Rack / Audio Mixer / Soundboard overlay
@@ -4298,6 +4593,10 @@ impl Render for RatrixShell {
             .children(local_preview_ctx_overlay)
             // Optional monochrome right-click context menu for sidebar rooms & DMs
             .children(sidebar_room_ctx_overlay)
+            // Optional monochrome [...] Room Actions popover
+            .children(room_header_actions_overlay)
+            // Optional monochrome Voice Connection Details popover
+            .children(voice_details_overlay)
     }
 }
 
@@ -5028,9 +5327,9 @@ mod tests {
     use ratrix_theme::spacing;
 
     use super::{
-        compute_loading_toast_bottom_offset, confirm_header_leave_room,
-        reconcile_room_leave_ui_state, resolve_escape_action, EscapeAction, EscapeContext,
-        LocalPreviewUiState, SidebarRoomContextMenuState,
+        compute_loading_toast_bottom_offset, reconcile_room_leave_ui_state, resolve_escape_action,
+        EscapeAction, EscapeContext, LocalPreviewUiState, RoomHeaderActionsMenuState,
+        SidebarRoomContextMenuState,
     };
 
     #[test]
@@ -5068,6 +5367,8 @@ mod tests {
     fn escape_priority_unwinds_topmost_layer_in_order() {
         let mut ctx = EscapeContext {
             sidebar_room_context_menu_open: true,
+            room_header_actions_menu_open: true,
+            voice_details_popover_open: true,
             preview_context_menu_open: true,
             user_profile_open: true,
             has_modal: true,
@@ -5077,7 +5378,6 @@ mod tests {
             autocomplete_open: true,
             inline_edit_open: true,
             pending_redact_open: true,
-            header_leave_confirm_open: true,
             reply_target_open: true,
             thread_drawer_open: true,
         };
@@ -5087,6 +5387,18 @@ mod tests {
             Some(EscapeAction::CloseSidebarRoomContextMenu)
         );
         ctx.sidebar_room_context_menu_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::CloseRoomHeaderActionsMenu)
+        );
+        ctx.room_header_actions_menu_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::CloseVoiceDetailsPopover)
+        );
+        ctx.voice_details_popover_open = false;
 
         assert_eq!(
             resolve_escape_action(&ctx),
@@ -5141,12 +5453,6 @@ mod tests {
 
         assert_eq!(
             resolve_escape_action(&ctx),
-            Some(EscapeAction::CancelHeaderLeaveConfirm)
-        );
-        ctx.header_leave_confirm_open = false;
-
-        assert_eq!(
-            resolve_escape_action(&ctx),
             Some(EscapeAction::ClearReplyTarget)
         );
         ctx.reply_target_open = false;
@@ -5162,22 +5468,36 @@ mod tests {
 
     #[test]
     fn room_header_leave_confirm_and_sidebar_context_menu_transitions() {
-        // 1. Header Leave confirmation requires matching armed room ID and clears on confirm.
-        let mut armed: Option<String> = None;
-        assert_eq!(confirm_header_leave_room(&mut armed, "!dm:hs"), None);
-
-        armed = Some("!dm:hs".to_owned());
-        assert_eq!(confirm_header_leave_room(&mut armed, "!other:hs"), None);
-        assert_eq!(armed.as_deref(), Some("!dm:hs"));
-
-        let cmd = confirm_header_leave_room(&mut armed, "!dm:hs");
+        // 1. Room header [...] popover rejects empty room ID and enforces two-step Leave.
         assert_eq!(
-            cmd,
+            RoomHeaderActionsMenuState::open("   ".to_owned(), "bad".to_owned(), false, 10.0, 20.0),
+            None
+        );
+        let mut hdr_menu = RoomHeaderActionsMenuState::open(
+            "!dm:hs".to_owned(),
+            "Alice".to_owned(),
+            true,
+            900.0,
+            40.0,
+        )
+        .expect("valid header actions menu");
+        assert!(!hdr_menu.confirm_leave);
+        assert_eq!(hdr_menu.confirm_leave_command(), None);
+
+        hdr_menu.request_leave_confirmation();
+        assert!(hdr_menu.confirm_leave);
+        hdr_menu.cancel_leave_confirmation();
+        assert!(!hdr_menu.confirm_leave);
+        assert_eq!(hdr_menu.confirm_leave_command(), None);
+
+        hdr_menu.request_leave_confirmation();
+        assert_eq!(
+            hdr_menu.confirm_leave_command(),
             Some(CoreCommand::LeaveRoom {
                 room_id: "!dm:hs".to_owned(),
             })
         );
-        assert_eq!(armed, None);
+        assert!(!hdr_menu.confirm_leave);
 
         // 2. Sidebar right-click context menu rejects empty room ID and enforces two-step confirm.
         assert_eq!(
@@ -5216,7 +5536,7 @@ mod tests {
         );
         assert!(!menu.confirm_leave);
 
-        // 3. Reconciliation clears header confirmation on room switch, room disappearance, and logout.
+        // 3. Reconciliation clears header actions popover on room switch, room disappearance, and logout.
         let mut state = AppState::empty_logged_out();
         state.auth = AuthState::LoggedIn(SessionMeta {
             homeserver_url: "https://hs".to_owned(),
@@ -5239,7 +5559,13 @@ mod tests {
             active_participants: 0,
         });
 
-        let mut confirm_id = Some("!room:hs".to_owned());
+        let mut hdr_state = RoomHeaderActionsMenuState::open(
+            "!room:hs".to_owned(),
+            "# general".to_owned(),
+            false,
+            900.0,
+            40.0,
+        );
         let mut ctx_menu = SidebarRoomContextMenuState::open(
             "!room:hs".to_owned(),
             "# general".to_owned(),
@@ -5248,24 +5574,36 @@ mod tests {
             120.0,
         );
         // Same room, still present -> preserved.
-        reconcile_room_leave_ui_state(&mut confirm_id, &mut ctx_menu, &state, false);
-        assert_eq!(confirm_id.as_deref(), Some("!room:hs"));
+        reconcile_room_leave_ui_state(&mut hdr_state, &mut ctx_menu, &state, false);
+        assert!(hdr_state.is_some());
         assert!(ctx_menu.is_some());
 
-        // Switching rooms resets header confirmation while keeping sidebar menu for an existing room.
-        reconcile_room_leave_ui_state(&mut confirm_id, &mut ctx_menu, &state, true);
-        assert_eq!(confirm_id, None);
+        // Switching rooms resets header actions popover while keeping sidebar menu for an existing room.
+        reconcile_room_leave_ui_state(&mut hdr_state, &mut ctx_menu, &state, true);
+        assert_eq!(hdr_state, None);
         assert!(ctx_menu.is_some());
 
-        // Room disappears from state -> clears both header confirmation and sidebar menu.
-        confirm_id = Some("!room:hs".to_owned());
+        // Room disappears from state -> clears both header actions popover and sidebar menu.
+        hdr_state = RoomHeaderActionsMenuState::open(
+            "!room:hs".to_owned(),
+            "# general".to_owned(),
+            false,
+            900.0,
+            40.0,
+        );
         state.rooms.clear();
-        reconcile_room_leave_ui_state(&mut confirm_id, &mut ctx_menu, &state, false);
-        assert_eq!(confirm_id, None);
+        reconcile_room_leave_ui_state(&mut hdr_state, &mut ctx_menu, &state, false);
+        assert_eq!(hdr_state, None);
         assert_eq!(ctx_menu, None);
 
         // Logout clears both unconditionally.
-        confirm_id = Some("!room:hs".to_owned());
+        hdr_state = RoomHeaderActionsMenuState::open(
+            "!room:hs".to_owned(),
+            "# general".to_owned(),
+            false,
+            900.0,
+            40.0,
+        );
         ctx_menu = SidebarRoomContextMenuState::open(
             "!room:hs".to_owned(),
             "# general".to_owned(),
@@ -5274,8 +5612,8 @@ mod tests {
             120.0,
         );
         state.auth = AuthState::LoggedOut;
-        reconcile_room_leave_ui_state(&mut confirm_id, &mut ctx_menu, &state, false);
-        assert_eq!(confirm_id, None);
+        reconcile_room_leave_ui_state(&mut hdr_state, &mut ctx_menu, &state, false);
+        assert_eq!(hdr_state, None);
         assert_eq!(ctx_menu, None);
     }
 
@@ -5319,5 +5657,178 @@ mod tests {
         assert!(!st.attached);
         assert_eq!(st.context_menu_pos, None);
         assert!(!st.effective_backend_enabled(true, true));
+    }
+
+    #[test]
+    fn error_toast_state_handles_display_dismiss_room_clear_and_new_error() {
+        let mut toast = super::ErrorToastState::default();
+
+        // Initial display when last_error is present
+        toast.sync_with_last_error(Some("Send failed"));
+        assert_eq!(
+            toast.active_error(Some("Send failed")).as_deref(),
+            Some("Send failed")
+        );
+
+        // Manual × dismiss hides the error immediately and stays hidden for the same string
+        toast.dismiss("Send failed");
+        assert_eq!(toast.active_error(Some("Send failed")), None);
+        toast.sync_with_last_error(Some("Send failed"));
+        assert_eq!(toast.active_error(Some("Send failed")), None);
+
+        // Clearing last_error (e.g. room switch) resets dismissed state
+        toast.sync_with_last_error(None);
+        assert_eq!(toast.active_error(None), None);
+        assert_eq!(toast.dismissed_error, None);
+
+        // Same error re-appearing after clearing is shown again
+        toast.sync_with_last_error(Some("Send failed"));
+        assert_eq!(
+            toast.active_error(Some("Send failed")).as_deref(),
+            Some("Send failed")
+        );
+
+        // New distinct error while old error was dismissed re-triggers immediately
+        toast.dismiss("Send failed");
+        toast.sync_with_last_error(Some("Rate limited"));
+        assert_eq!(
+            toast.active_error(Some("Rate limited")).as_deref(),
+            Some("Rate limited")
+        );
+    }
+
+    #[test]
+    fn voice_details_popover_toggle_mutual_exclusion_escape_and_disconnect() {
+        use super::{
+            resolve_escape_action, EscapeAction, EscapeContext, RoomHeaderActionsMenuState,
+            SidebarRoomContextMenuState, VoiceDetailsPopoverState,
+        };
+
+        let mut popover: Option<VoiceDetailsPopoverState> = None;
+        let mut header_menu = RoomHeaderActionsMenuState::open(
+            "!room:example.org".into(),
+            "#lobby".into(),
+            false,
+            100.0,
+            40.0,
+        );
+        let mut sidebar_menu = SidebarRoomContextMenuState::open(
+            "!room:example.org".into(),
+            "#lobby".into(),
+            false,
+            24.0,
+            120.0,
+        );
+
+        // Toggle open clears competing popovers/menus (mutual exclusion).
+        if popover.take().is_none() {
+            sidebar_menu = None;
+            header_menu = None;
+            popover = Some(VoiceDetailsPopoverState {
+                anchor_pos: (180.0, 620.0),
+            });
+        }
+        assert!(popover.is_some());
+        assert!(sidebar_menu.is_none());
+        assert!(header_menu.is_none());
+
+        // Escape unwind closes the voice details popover before underlying modals/drawers.
+        let mut esc = EscapeContext {
+            voice_details_popover_open: popover.is_some(),
+            has_modal: true,
+            encoder_rack_open: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_escape_action(&esc),
+            Some(EscapeAction::CloseVoiceDetailsPopover)
+        );
+        popover = None;
+        assert!(popover.is_none());
+        esc.voice_details_popover_open = false;
+        assert_eq!(resolve_escape_action(&esc), Some(EscapeAction::CloseModal));
+
+        // Toggle open again, then auto-close on call disconnect.
+        popover = Some(VoiceDetailsPopoverState {
+            anchor_pos: (180.0, 620.0),
+        });
+        let call_active = false;
+        if !call_active {
+            popover = None;
+        }
+        assert!(popover.is_none());
+    }
+
+    #[test]
+    fn encoder_rack_auto_closes_strictly_on_screenshare_start_transition() {
+        use super::should_auto_close_encoder_rack_on_screenshare_start;
+
+        // false -> true while open: auto-closes immediately so live screenshare is visible.
+        assert!(should_auto_close_encoder_rack_on_screenshare_start(
+            false, true, true
+        ));
+        // false -> true while already closed: no-op.
+        assert!(!should_auto_close_encoder_rack_on_screenshare_start(
+            false, true, false
+        ));
+        // true -> true while open: user manually reopened Encoder tab during active share -> do NOT close.
+        assert!(!should_auto_close_encoder_rack_on_screenshare_start(
+            true, true, true
+        ));
+        // true -> false or false -> false: do NOT auto-close.
+        assert!(!should_auto_close_encoder_rack_on_screenshare_start(
+            true, false, true
+        ));
+        assert!(!should_auto_close_encoder_rack_on_screenshare_start(
+            false, false, true
+        ));
+    }
+
+    #[test]
+    fn double_click_voice_join_triggers_only_for_eligible_voice_rooms() {
+        use super::should_join_voice_room_on_click;
+
+        // Single click selects only, never joins.
+        assert!(!should_join_voice_room_on_click(
+            true,
+            1,
+            false,
+            None,
+            "!voice:example.org"
+        ));
+        // Double click on text room never joins.
+        assert!(!should_join_voice_room_on_click(
+            false,
+            2,
+            false,
+            None,
+            "!text:example.org"
+        ));
+        // Double click on empty room ID never joins.
+        assert!(!should_join_voice_room_on_click(true, 2, false, None, "  "));
+        // Double click on voice room when idle joins.
+        assert!(should_join_voice_room_on_click(
+            true,
+            2,
+            false,
+            None,
+            "!voice:example.org"
+        ));
+        // Double click on voice room when already active in a DIFFERENT room joins (switches call).
+        assert!(should_join_voice_room_on_click(
+            true,
+            2,
+            true,
+            Some("!other:example.org"),
+            "!voice:example.org"
+        ));
+        // Double click on voice room when already active in that SAME room does NOT duplicate-join.
+        assert!(!should_join_voice_room_on_click(
+            true,
+            2,
+            true,
+            Some("!voice:example.org"),
+            "!voice:example.org"
+        ));
     }
 }

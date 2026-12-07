@@ -371,6 +371,14 @@ pub enum RoomKind {
     Voice,
 }
 
+/// Membership status of the remote peer in a joined 1:1 Direct Message room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DmPeerStatus {
+    Joined,
+    Invited,
+    Left,
+}
+
 /// Joined or invited Matrix room summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomItem {
@@ -431,6 +439,64 @@ pub fn format_display_label(display_name: Option<&str>, fallback: &str) -> Strin
 
 /// Maximum byte length of a fully-qualified Matrix User ID (Matrix spec: 255 bytes).
 pub const MAX_MXID_LEN: usize = 255;
+
+/// Translates raw Matrix/SDK protocol error strings into concise, human-readable messages.
+pub fn format_user_facing_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "An unexpected error occurred.".to_owned();
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("m_forbidden") {
+        if lower.contains("not in room") {
+            return "Cannot send message: you are not a member of this room.".to_owned();
+        }
+        return "Permission denied by homeserver.".to_owned();
+    }
+    if lower.contains("m_limit_exceeded") {
+        return "Rate limited by homeserver — please wait a moment and try again.".to_owned();
+    }
+    if lower.contains("m_not_found") {
+        return "Room or user could not be found on the homeserver.".to_owned();
+    }
+    if lower.contains("m_unknown_token") {
+        return "Session expired — please sign in again.".to_owned();
+    }
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("dns")
+        || lower.contains("error sending request")
+        || lower.contains("failed to lookup")
+        || lower.contains("network unreachable")
+        || lower.contains("connect error")
+    {
+        return "Network error communicating with homeserver.".to_owned();
+    }
+
+    let mut cleaned = trimmed;
+    for prefix in [
+        "Matrix protocol error: the server returned an error: ",
+        "Matrix protocol error: ",
+        "the server returned an error: ",
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            cleaned = rest.trim();
+            break;
+        }
+    }
+
+    const MAX_ERROR_CHARS: usize = 240;
+    if cleaned.chars().count() > MAX_ERROR_CHARS {
+        let mut out: String = cleaned.chars().take(MAX_ERROR_CHARS - 3).collect();
+        out.push_str("...");
+        out
+    } else {
+        cleaned.to_owned()
+    }
+}
 
 /// Maximum byte size allowed when uploading a Space avatar image (8 MiB).
 pub const MAX_SPACE_AVATAR_BYTES: usize = 8 * 1024 * 1024;
@@ -580,6 +646,188 @@ pub fn validate_space_invite_list<S: AsRef<str>>(raw_ids: &[S]) -> Result<Vec<St
 pub fn parse_space_invite_input(raw: &str) -> Result<Vec<String>, String> {
     let entries: Vec<&str> = raw.split([',', '\n', '\r', ';']).collect();
     validate_space_invite_list(&entries)
+}
+
+/// Canonicalized Matrix room or Space join target parsed from a raw ID/alias,
+/// `matrix.to` URL, or `matrix:` URI (MSC2312).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedMatrixJoinTarget {
+    pub room_id_or_alias: String,
+    pub via_servers: Vec<String>,
+}
+
+const ERR_EMPTY_JOIN_TARGET: &str = "Enter a Space link, #alias:server, or !id:server.";
+const ERR_USER_JOIN_TARGET: &str = "That looks like a user link — use New DM to message a user.";
+const ERR_INVALID_JOIN_TARGET: &str =
+    "Invalid Space or room target — use a matrix.to link, #alias:server, or !id:server.";
+
+fn percent_decode_utf8(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(ERR_INVALID_JOIN_TARGET.to_owned());
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            match (hi, lo) {
+                (Some(h), Some(l)) => {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                }
+                _ => return Err(ERR_INVALID_JOIN_TARGET.to_owned()),
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ERR_INVALID_JOIN_TARGET.to_owned())
+}
+
+fn parse_via_query_params(query: &str) -> Vec<String> {
+    let mut via_servers = Vec::new();
+    let mut seen = BTreeSet::new();
+    for pair in query.split('&') {
+        let Some((key, val)) = pair.split_once('=') else {
+            continue;
+        };
+        if !key.eq_ignore_ascii_case("via") {
+            continue;
+        }
+        let Ok(decoded) = percent_decode_utf8(val) else {
+            continue;
+        };
+        let server = decoded.trim();
+        if !server.is_empty() && is_valid_server_name(server) && seen.insert(server.to_owned()) {
+            via_servers.push(server.to_owned());
+        }
+    }
+    via_servers
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix_len = prefix.len();
+    if input.len() >= prefix_len && input.is_char_boundary(prefix_len) {
+        let (head, tail) = input.split_at(prefix_len);
+        if head.eq_ignore_ascii_case(prefix) {
+            return Some(tail);
+        }
+    }
+    None
+}
+
+/// Parses a Matrix room or Space join target from a raw `!id:server`, `#alias:server`,
+/// `matrix.to` URL, or `matrix:` URI (MSC2312), extracting canonical ID/alias and `?via=` servers.
+pub fn parse_matrix_join_target(raw: &str) -> Result<ParsedMatrixJoinTarget, String> {
+    let mut trimmed = raw.trim();
+    if trimmed.starts_with('<') && trimmed.ends_with('>') && trimmed.len() >= 2 {
+        trimmed = trimmed[1..trimmed.len() - 1].trim();
+    }
+    if trimmed.is_empty() {
+        return Err(ERR_EMPTY_JOIN_TARGET.to_owned());
+    }
+
+    let matrix_to_rest = strip_ascii_prefix_ignore_case(trimmed, "https://")
+        .or_else(|| strip_ascii_prefix_ignore_case(trimmed, "http://"))
+        .unwrap_or(trimmed);
+
+    let (candidate, via_servers) =
+        if let Some(after_host) = strip_ascii_prefix_ignore_case(matrix_to_rest, "matrix.to") {
+            if !after_host.starts_with('/') && !after_host.starts_with('#') {
+                return Err(ERR_INVALID_JOIN_TARGET.to_owned());
+            }
+            let Some((_, fragment)) = after_host.split_once('#') else {
+                return Err(ERR_INVALID_JOIN_TARGET.to_owned());
+            };
+            let fragment = fragment.trim_start_matches('/');
+            let (path_part, query_part) = match fragment.split_once('?') {
+                Some((p, q)) => (p, Some(q)),
+                None => (fragment, None),
+            };
+            let via_servers = query_part.map(parse_via_query_params).unwrap_or_default();
+            let first_seg = path_part.split('/').next().unwrap_or("");
+            if first_seg.is_empty() {
+                return Err(ERR_INVALID_JOIN_TARGET.to_owned());
+            }
+            (percent_decode_utf8(first_seg)?, via_servers)
+        } else if let Some(after_scheme) = strip_ascii_prefix_ignore_case(trimmed, "matrix:") {
+            let path_and_more = if let Some(after_slashes) = after_scheme.strip_prefix("//") {
+                let Some((_, rest)) = after_slashes.split_once('/') else {
+                    return Err(ERR_INVALID_JOIN_TARGET.to_owned());
+                };
+                rest
+            } else {
+                after_scheme.trim_start_matches('/')
+            };
+            let without_frag = path_and_more.split('#').next().unwrap_or("");
+            let (path_part, query_part) = match without_frag.split_once('?') {
+                Some((p, q)) => (p, Some(q)),
+                None => (without_frag, None),
+            };
+            let via_servers = query_part.map(parse_via_query_params).unwrap_or_default();
+            let mut segments = path_part.split('/');
+            let kind = segments.next().unwrap_or("");
+            let raw_target = segments.next().unwrap_or("");
+            if kind.eq_ignore_ascii_case("u") {
+                return Err(ERR_USER_JOIN_TARGET.to_owned());
+            } else if kind.eq_ignore_ascii_case("r") {
+                if raw_target.is_empty() {
+                    return Err(ERR_INVALID_JOIN_TARGET.to_owned());
+                }
+                let decoded = percent_decode_utf8(raw_target)?;
+                let target = if decoded.starts_with('#') {
+                    decoded
+                } else {
+                    format!("#{decoded}")
+                };
+                (target, via_servers)
+            } else if kind.eq_ignore_ascii_case("roomid") {
+                if raw_target.is_empty() {
+                    return Err(ERR_INVALID_JOIN_TARGET.to_owned());
+                }
+                let decoded = percent_decode_utf8(raw_target)?;
+                let target = if decoded.starts_with('!') {
+                    decoded
+                } else {
+                    format!("!{decoded}")
+                };
+                (target, via_servers)
+            } else {
+                return Err(ERR_INVALID_JOIN_TARGET.to_owned());
+            }
+        } else {
+            (trimmed.to_owned(), Vec::new())
+        };
+
+    let candidate = candidate.trim();
+    if candidate.starts_with('@') {
+        return Err(ERR_USER_JOIN_TARGET.to_owned());
+    }
+    if candidate.len() > MAX_MXID_LEN
+        || candidate
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ERR_INVALID_JOIN_TARGET.to_owned());
+    }
+    let Some(sigil) = candidate.chars().next().filter(|&c| c == '#' || c == '!') else {
+        return Err(ERR_INVALID_JOIN_TARGET.to_owned());
+    };
+    let rest = &candidate[sigil.len_utf8()..];
+    let Some((localpart, server)) = rest.split_once(':') else {
+        return Err(ERR_INVALID_JOIN_TARGET.to_owned());
+    };
+    if localpart.is_empty() || !is_valid_server_name(server) {
+        return Err(ERR_INVALID_JOIN_TARGET.to_owned());
+    }
+
+    Ok(ParsedMatrixJoinTarget {
+        room_id_or_alias: candidate.to_owned(),
+        via_servers,
+    })
 }
 
 /// Normalizes a free-form user directory search term (trimmed, non-empty, length-capped).
@@ -1083,5 +1331,150 @@ mod tests {
         ])
         .expect_err("must reject invalid mxid");
         assert!(err.contains("not-an-mxid"));
+    }
+
+    #[test]
+    fn format_user_facing_error_translates_matrix_and_network_errors() {
+        assert_eq!(
+            format_user_facing_error("   "),
+            "An unexpected error occurred."
+        );
+        assert_eq!(
+            format_user_facing_error(
+                "Matrix protocol error: the server returned an error: [403 / M_FORBIDDEN] User @alice:hs not in room !r:hs"
+            ),
+            "Cannot send message: you are not a member of this room."
+        );
+        assert_eq!(
+            format_user_facing_error("M_FORBIDDEN: You do not have permission to ban users"),
+            "Permission denied by homeserver."
+        );
+        assert_eq!(
+            format_user_facing_error("429 M_LIMIT_EXCEEDED: Too Many Requests"),
+            "Rate limited by homeserver — please wait a moment and try again."
+        );
+        assert_eq!(
+            format_user_facing_error("404 M_NOT_FOUND: Unknown room"),
+            "Room or user could not be found on the homeserver."
+        );
+        assert_eq!(
+            format_user_facing_error("401 M_UNKNOWN_TOKEN: Invalid access token passed."),
+            "Session expired — please sign in again."
+        );
+        assert_eq!(
+            format_user_facing_error("reqwest error sending request for url: dns error"),
+            "Network error communicating with homeserver."
+        );
+        assert_eq!(
+            format_user_facing_error("request timed out after 30s"),
+            "Network error communicating with homeserver."
+        );
+        assert_eq!(
+            format_user_facing_error(
+                "Matrix protocol error: the server returned an error: Room alias already taken"
+            ),
+            "Room alias already taken"
+        );
+        let giant = format!("Matrix protocol error: {}", "x".repeat(300));
+        let capped = format_user_facing_error(&giant);
+        assert_eq!(capped.chars().count(), 240);
+        assert!(capped.ends_with("..."));
+    }
+
+    #[test]
+    fn parse_matrix_join_target_accepts_raw_matrix_to_and_matrix_uris() {
+        assert_eq!(
+            parse_matrix_join_target("  !abc123:example.org  ").unwrap(),
+            ParsedMatrixJoinTarget {
+                room_id_or_alias: "!abc123:example.org".to_owned(),
+                via_servers: Vec::new(),
+            }
+        );
+        assert_eq!(
+            parse_matrix_join_target("#my-space:example.org").unwrap(),
+            ParsedMatrixJoinTarget {
+                room_id_or_alias: "#my-space:example.org".to_owned(),
+                via_servers: Vec::new(),
+            }
+        );
+        assert_eq!(
+            parse_matrix_join_target("<https://matrix.to/#/#space:matrix.org>").unwrap(),
+            ParsedMatrixJoinTarget {
+                room_id_or_alias: "#space:matrix.org".to_owned(),
+                via_servers: Vec::new(),
+            }
+        );
+        assert_eq!(
+            parse_matrix_join_target(
+                "https://matrix.to/#/%23space%3Amatrix.org?via=matrix.org&via=element.io&via=matrix.org"
+            )
+            .unwrap(),
+            ParsedMatrixJoinTarget {
+                room_id_or_alias: "#space:matrix.org".to_owned(),
+                via_servers: vec!["matrix.org".to_owned(), "element.io".to_owned()],
+            }
+        );
+        assert_eq!(
+            parse_matrix_join_target(
+                "https://matrix.to/#/!abc:example.org/$event123?via=example.org"
+            )
+            .unwrap(),
+            ParsedMatrixJoinTarget {
+                room_id_or_alias: "!abc:example.org".to_owned(),
+                via_servers: vec!["example.org".to_owned()],
+            }
+        );
+        assert_eq!(
+            parse_matrix_join_target("matrix:r/space:matrix.org?via=matrix.org").unwrap(),
+            ParsedMatrixJoinTarget {
+                room_id_or_alias: "#space:matrix.org".to_owned(),
+                via_servers: vec!["matrix.org".to_owned()],
+            }
+        );
+        assert_eq!(
+            parse_matrix_join_target("matrix:roomid/abc:matrix.org?via=a.org&via=b.org").unwrap(),
+            ParsedMatrixJoinTarget {
+                room_id_or_alias: "!abc:matrix.org".to_owned(),
+                via_servers: vec!["a.org".to_owned(), "b.org".to_owned()],
+            }
+        );
+    }
+
+    #[test]
+    fn parse_matrix_join_target_rejects_empty_user_links_and_malformed_inputs() {
+        for empty in ["", "   ", "<   >"] {
+            assert_eq!(
+                parse_matrix_join_target(empty).unwrap_err(),
+                "Enter a Space link, #alias:server, or !id:server."
+            );
+        }
+        for user_link in [
+            "@user:matrix.org",
+            "https://matrix.to/#/@user:matrix.org",
+            "https://matrix.to/#/%40user%3Amatrix.org",
+            "matrix:u/user:matrix.org",
+        ] {
+            assert_eq!(
+                parse_matrix_join_target(user_link).unwrap_err(),
+                "That looks like a user link — use New DM to message a user.",
+                "expected user link error for {user_link}"
+            );
+        }
+        for bad in [
+            "not-a-room",
+            "#missing-server",
+            "!missing-server:",
+            "https://matrix.to/",
+            "https://matrix.to/#/not-a-room",
+            "https://matrix.to/#/%ZZ",
+            "matrix:unknown/foo:matrix.org",
+            "matrix:r/",
+        ] {
+            assert_eq!(
+                parse_matrix_join_target(bad).unwrap_err(),
+                "Invalid Space or room target — use a matrix.to link, #alias:server, or !id:server.",
+                "expected invalid target error for {bad}"
+            );
+        }
     }
 }

@@ -269,6 +269,89 @@ pub struct UiAudioDeviceInfo {
     pub is_default: bool,
 }
 
+/// Returns `true` when `device_name` matches a known Linux ALSA virtual
+/// utility, resampler, or bridge plugin (e.g., `null`, `lavrate`, `speexrate`,
+/// `upmix`, `vdownmix`, `oss`, `jack`) while guarding against false positives
+/// on real hardware names such as `"Front Headphone Jack"` or `"Easy Effects Source"`.
+pub fn is_virtual_alsa_plugin(device_name: &str) -> bool {
+    let trimmed = device_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+
+    if lower == "null"
+        || lower.contains("discard all samples")
+        || lower.contains("generate zero samples")
+        || lower.contains("libav/ffmpeg")
+        || lower.contains("rate converter plugin")
+        || lower.contains("speex resampler")
+        || lower.contains("speex dsp")
+        || lower.contains("channel upmix")
+        || lower.contains("channel downmix")
+        || lower.contains("jack audio connection kit")
+        || lower.contains("open sound system")
+    {
+        return true;
+    }
+
+    const LEADING_PLUGIN_TOKENS: &[&str] = &[
+        "lavrate",
+        "samplerate",
+        "speexrate",
+        "speex",
+        "upmix",
+        "vdownmix",
+        "oss",
+        "jack",
+    ];
+
+    LEADING_PLUGIN_TOKENS
+        .iter()
+        .any(|token| starts_with_standalone_token(&lower, token))
+}
+
+fn starts_with_standalone_token(lower: &str, token: &str) -> bool {
+    let Some(rest) = lower.strip_prefix(token) else {
+        return false;
+    };
+    rest.chars()
+        .next()
+        .is_none_or(|c| !c.is_ascii_alphanumeric())
+}
+
+/// Filters `devices` for display in `Settings → Audio`.
+///
+/// - When `show_raw_alsa` is `true`, returns all devices unchanged.
+/// - When `show_raw_alsa` is `false`, hides entries classified by
+///   [`is_virtual_alsa_plugin`], except any device matching `selected_name` so
+///   the active selection is never orphaned.
+/// - If filtering would leave zero devices from a non-empty list, falls back
+///   to returning all `devices` so the picker is never empty.
+pub fn filter_visible_audio_devices<'a>(
+    devices: &'a [UiAudioDeviceInfo],
+    selected_name: Option<&str>,
+    show_raw_alsa: bool,
+) -> Vec<&'a UiAudioDeviceInfo> {
+    if show_raw_alsa {
+        return devices.iter().collect();
+    }
+
+    let filtered: Vec<&'a UiAudioDeviceInfo> = devices
+        .iter()
+        .filter(|dev| {
+            selected_name == Some(dev.name.as_str()) || !is_virtual_alsa_plugin(&dev.name)
+        })
+        .collect();
+
+    if filtered.is_empty() && !devices.is_empty() {
+        devices.iter().collect()
+    } else {
+        filtered
+    }
+}
+
 /// Aggregated GPU, encoder, and audio device capabilities probed at startup.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct UiHardwareCapabilities {
@@ -731,7 +814,17 @@ impl UiCallTelemetry {
             Some(ms) => format!("{ms}ms"),
             None => "--".to_owned(),
         };
-        let backend_str = if self.video_codec.is_some()
+        let backend_str = self.active_encoder_tag();
+
+        format!(
+            "CODEC: {codec_str} | RES: {res_str} | FPS: {fps_str} | RATE: {total_kbps} kbps | RTT: {rtt_str} | LOSS: {:.1}% | ENC: {backend_str}",
+            self.packet_loss_pct.clamp(0.0, 100.0)
+        )
+    }
+
+    /// Returns the short monochrome label for the active video/audio encoder backend.
+    pub fn active_encoder_tag(&self) -> &'static str {
+        if self.video_codec.is_some()
             && (is_software_impl_name(self.encoder_implementation.as_deref())
                 || matches!(self.encoder_backend, Some(UiEncoderBackend::Software)))
         {
@@ -740,12 +833,7 @@ impl UiCallTelemetry {
             self.encoder_backend
                 .map(UiEncoderBackend::short_tag)
                 .unwrap_or("OPUS")
-        };
-
-        format!(
-            "CODEC: {codec_str} | RES: {res_str} | FPS: {fps_str} | RATE: {total_kbps} kbps | RTT: {rtt_str} | LOSS: {:.1}% | ENC: {backend_str}",
-            self.packet_loss_pct.clamp(0.0, 100.0)
-        )
+        }
     }
 
     /// Formats a concise one-line telemetry summary for collapsed Call Stage headers.
@@ -1606,5 +1694,115 @@ mod tests {
             format_ui_gpu_display_name(UiGpuVendor::Amd, "Radeon RX 7800 XT"),
             "AMD Radeon RX 7800 XT"
         );
+    }
+
+    #[test]
+    fn virtual_alsa_plugin_classifier_matches_known_plugins() {
+        let virtual_plugins = [
+            "null",
+            "  null  ",
+            "Discard all samples (playback) or generate zero samples (capture)",
+            "lavrate",
+            "lavrate:CARD=PCH",
+            "Rate Converter Plugin Using Libav/FFmpeg Library",
+            "samplerate",
+            "Rate Converter Plugin Using Samplerate Library",
+            "speexrate",
+            "speex",
+            "Rate Converter Plugin Using Speex Resampler",
+            "Plugin using Speex DSP",
+            "upmix",
+            "Plugin for channel upmix (4,6,8)",
+            "vdownmix",
+            "Plugin for channel downmix (stereo) with a simple spacialization",
+            "oss",
+            "Open Sound System",
+            "jack",
+            "jack:CARD=Generic",
+            "JACK Audio Connection Kit",
+        ];
+
+        for name in virtual_plugins {
+            assert!(
+                is_virtual_alsa_plugin(name),
+                "expected `{name}` to be classified as a virtual ALSA plugin"
+            );
+        }
+    }
+
+    #[test]
+    fn virtual_alsa_plugin_classifier_preserves_hardware_and_routing_devices() {
+        let real_devices = [
+            "System Default",
+            "default",
+            "pipewire",
+            "pulse",
+            "Easy Effects Source",
+            "Easy Effects Sink",
+            "HD-Audio Generic Analog Stereo",
+            "Realtek ALC897 Analog",
+            "USB Audio Device",
+            "Scarlett 2i2 USB",
+            "Blue Yeti Stereo Microphone",
+            "Monitor of Built-in Audio Analog Stereo",
+            "Front Headphone Jack",
+            "Front Mic Jack",
+            "USB Mic Input (3.5mm Jack)",
+            "",
+        ];
+
+        for name in real_devices {
+            assert!(
+                !is_virtual_alsa_plugin(name),
+                "expected `{name}` NOT to be classified as a virtual ALSA plugin"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_visible_audio_devices_hides_virtual_plugins_with_selection_and_fallback_guards() {
+        let dev = |name: &str, is_default: bool| UiAudioDeviceInfo {
+            name: name.to_owned(),
+            is_default,
+        };
+
+        let devices = vec![
+            dev("pipewire", true),
+            dev("null", false),
+            dev("lavrate", false),
+            dev("Easy Effects Source", false),
+            dev("JACK Audio Connection Kit", false),
+            dev("Front Headphone Jack", false),
+        ];
+
+        // 1. Default (`show_raw_alsa == false`): hides virtual plugins, keeps real ones.
+        let visible = filter_visible_audio_devices(&devices, None, false);
+        let names: Vec<&str> = visible.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["pipewire", "Easy Effects Source", "Front Headphone Jack"]
+        );
+
+        // 2. Active selection guard: preserves selected device even if it is a virtual plugin.
+        let visible_selected = filter_visible_audio_devices(&devices, Some("lavrate"), false);
+        let selected_names: Vec<&str> = visible_selected.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            selected_names,
+            vec![
+                "pipewire",
+                "lavrate",
+                "Easy Effects Source",
+                "Front Headphone Jack"
+            ]
+        );
+
+        // 3. `show_raw_alsa == true`: returns all devices unchanged.
+        let visible_all = filter_visible_audio_devices(&devices, None, true);
+        assert_eq!(visible_all.len(), devices.len());
+
+        // 4. Defensive fallback: if all devices are virtual plugins, return full list.
+        let only_virtual = vec![dev("null", false), dev("oss", false)];
+        let fallback = filter_visible_audio_devices(&only_virtual, None, false);
+        assert_eq!(fallback.len(), only_virtual.len());
     }
 }

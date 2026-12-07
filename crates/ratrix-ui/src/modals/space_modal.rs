@@ -5,7 +5,8 @@ use gpui::{
     SharedString, Window,
 };
 use ratrix_core::{
-    parse_space_invite_input, CoreCommand, RoomItem, RoomKind, SpaceItem, SYNTHETIC_DM_SPACE_ID,
+    parse_matrix_join_target, parse_space_invite_input, CoreCommand, ParsedMatrixJoinTarget,
+    RoomItem, RoomKind, SpaceItem, SYNTHETIC_DM_SPACE_ID,
 };
 use ratrix_theme::{palette, spacing, typography};
 
@@ -55,6 +56,71 @@ pub fn validate_create_space_form(
         name: name.to_owned(),
         topic,
         invite_user_ids,
+    })
+}
+
+/// Active tab inside the `+` Add Space modal.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum AddSpaceModalTab {
+    #[default]
+    Create,
+    Join,
+}
+
+/// Pure, GPUI-free state transitions for the `+` Add Space (Create / Join) modal.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AddSpaceModalState {
+    pub tab: AddSpaceModalTab,
+    pub create_error: Option<String>,
+    pub join_error: Option<String>,
+}
+
+impl AddSpaceModalState {
+    /// Switches the active tab and clears transient validation errors.
+    pub fn switch_tab(&mut self, tab: AddSpaceModalTab) {
+        self.tab = tab;
+        self.create_error = None;
+        self.join_error = None;
+    }
+
+    /// Resets the modal back to `Create` and clears all stale validation errors.
+    pub fn reset(&mut self) {
+        self.tab = AddSpaceModalTab::Create;
+        self.create_error = None;
+        self.join_error = None;
+    }
+}
+
+/// Validated Join Space payload preserving the trimmed raw string for `CoreCommand::JoinRoom`
+/// alongside a concise monochrome preview string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedJoinSpaceTarget {
+    pub dispatch_target: String,
+    pub canonical_target: String,
+    pub via_servers: Vec<String>,
+    pub preview_text: String,
+}
+
+/// Formats a concise monochrome target preview from a parsed Matrix join target.
+pub fn format_join_space_preview(parsed: &ParsedMatrixJoinTarget) -> String {
+    match parsed.via_servers.len() {
+        0 => format!("Target: {}", parsed.room_id_or_alias),
+        1 => format!("Target: {} (via 1 server)", parsed.room_id_or_alias),
+        n => format!("Target: {} (via {n} servers)", parsed.room_id_or_alias),
+    }
+}
+
+/// Validates a Space link, `matrix:` URI, `#alias:server`, or `!id:server` via
+/// `ratrix_core::parse_matrix_join_target`, preserving the trimmed raw input for dispatch.
+pub fn validate_join_space_input(raw: &str) -> Result<ValidatedJoinSpaceTarget, String> {
+    let trimmed = raw.trim();
+    let parsed = parse_matrix_join_target(trimmed)?;
+    let preview_text = format_join_space_preview(&parsed);
+    Ok(ValidatedJoinSpaceTarget {
+        dispatch_target: trimmed.to_owned(),
+        canonical_target: parsed.room_id_or_alias,
+        via_servers: parsed.via_servers,
+        preview_text,
     })
 }
 
@@ -232,17 +298,19 @@ pub fn collect_manageable_space_channels(
     entries
 }
 
-/// Interactive GPUI form state for the Create Space modal.
+/// Interactive GPUI form state for the `+` Add Space (Create / Join) modal.
 pub struct CreateSpaceFormState {
+    pub logic: AddSpaceModalState,
     pub name_input: Entity<MonoTextInput>,
     pub topic_input: Entity<MonoTextInput>,
     pub invites_input: Entity<MonoTextInput>,
-    pub validation_error: Option<String>,
+    pub join_target_input: Entity<MonoTextInput>,
 }
 
 impl CreateSpaceFormState {
     pub fn new(cx: &mut Context<RatrixShell>) -> Self {
         Self {
+            logic: AddSpaceModalState::default(),
             name_input: cx
                 .new(|cx| MonoTextInput::new("Space name (e.g. Engineering)", false, true, cx)),
             topic_input: cx
@@ -254,20 +322,45 @@ impl CreateSpaceFormState {
                     cx,
                 )
             }),
-            validation_error: None,
+            join_target_input: cx.new(|cx| {
+                MonoTextInput::new(
+                    "https://matrix.to/#/#space:matrix.org or #alias:server",
+                    false,
+                    true,
+                    cx,
+                )
+            }),
         }
     }
 
     pub fn focus_initial(&self, window: &mut Window, cx: &App) {
-        let handle = self.name_input.read(cx).focus_handle(cx);
+        self.focus_active_tab(window, cx);
+    }
+
+    pub fn focus_active_tab(&self, window: &mut Window, cx: &App) {
+        let handle = match self.logic.tab {
+            AddSpaceModalTab::Create => self.name_input.read(cx).focus_handle(cx),
+            AddSpaceModalTab::Join => self.join_target_input.read(cx).focus_handle(cx),
+        };
         window.focus(&handle);
     }
 
+    pub fn switch_tab(
+        &mut self,
+        tab: AddSpaceModalTab,
+        window: &mut Window,
+        cx: &mut Context<RatrixShell>,
+    ) {
+        self.logic.switch_tab(tab);
+        self.focus_active_tab(window, cx);
+    }
+
     pub fn reset(&mut self, cx: &mut Context<RatrixShell>) {
-        self.validation_error = None;
+        self.logic.reset();
         self.name_input.update(cx, |inp, cx| inp.clear(cx));
         self.topic_input.update(cx, |inp, cx| inp.clear(cx));
         self.invites_input.update(cx, |inp, cx| inp.clear(cx));
+        self.join_target_input.update(cx, |inp, cx| inp.clear(cx));
     }
 
     pub fn handle_field_event(
@@ -279,7 +372,7 @@ impl CreateSpaceFormState {
     ) -> bool {
         match event {
             InputEvent::Changed => {
-                self.validation_error = None;
+                self.logic.create_error = None;
                 false
             }
             InputEvent::TabNext => {
@@ -378,7 +471,11 @@ impl CustomizeSpaceFormState {
 }
 
 pub fn render_create_space_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyElement {
-    let form = &shell.create_space_form;
+    let active_tab = shell.create_space_form.logic.tab;
+    let body = match active_tab {
+        AddSpaceModalTab::Create => render_create_space_tab(shell, cx),
+        AddSpaceModalTab::Join => render_join_space_tab(shell, cx),
+    };
 
     div()
         .id("space-create-modal-backdrop")
@@ -411,7 +508,7 @@ pub fn render_create_space_modal(shell: &RatrixShell, cx: &mut Context<RatrixShe
                 .flex()
                 .flex_col()
                 .child(mono_modal_header(
-                    "Create Space",
+                    "Space · Create or Join",
                     "space-create-modal-close-btn",
                     cx.listener(|this, _, window, cx| {
                         this.close_modal(window, cx);
@@ -419,71 +516,238 @@ pub fn render_create_space_modal(shell: &RatrixShell, cx: &mut Context<RatrixShe
                 ))
                 .child(
                     div()
-                        .p(px(spacing::SPACE_4))
-                        .flex()
-                        .flex_col()
-                        .gap(px(spacing::SPACE_3))
+                        .px(px(spacing::SPACE_4))
+                        .pt(px(spacing::SPACE_3))
+                        .pb(px(spacing::SPACE_1))
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(spacing::SPACE_1))
-                                .child(mono_section_overline("SPACE NAME (REQUIRED)"))
-                                .child(form.name_input.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(spacing::SPACE_1))
-                                .child(mono_section_overline("TOPIC (OPTIONAL)"))
-                                .child(form.topic_input.clone()),
-                        )
-                        .child(mono_hairline_h())
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(spacing::SPACE_1))
-                                .child(mono_section_overline("INVITE USERS (OPTIONAL)"))
-                                .child(form.invites_input.clone())
-                                .child(
-                                    div()
-                                        .font_family(typography::FONT_UI_SANS)
-                                        .text_size(px(typography::TEXT_XS))
-                                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                        .child("Comma-, space-, or newline-separated @user:server IDs (Shift+Enter for new line)."),
-                                ),
-                        )
-                        .when_some(form.validation_error.clone(), |col, err_msg| {
-                            col.child(render_validation_error_box(err_msg))
-                        })
-                        .child(
-                            div()
-                                .pt(px(spacing::SPACE_2))
-                                .border_t_1()
-                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                .w_full()
+                                .border_1()
+                                .border_color(mono_rgb(palette::BORDER_STRONG))
+                                .bg(mono_rgb(palette::BG_BASE))
                                 .flex()
                                 .items_center()
-                                .justify_end()
-                                .gap(px(spacing::SPACE_2))
                                 .child(
-                                    mono_ghost_button("space-create-cancel-btn", "[CANCEL]")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.close_modal(window, cx);
-                                        })),
+                                    div()
+                                        .flex_1()
+                                        .border_r_1()
+                                        .border_color(mono_rgb(palette::BORDER_STRONG))
+                                        .child(render_add_space_tab_button(
+                                            "space-modal-tab-create",
+                                            "CREATE SPACE",
+                                            active_tab == AddSpaceModalTab::Create,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.create_space_form.switch_tab(
+                                                    AddSpaceModalTab::Create,
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )),
                                 )
-                                .child(
-                                    mono_cta_button(
-                                        "space-create-submit-btn",
-                                        "[CREATE SPACE]",
-                                        true,
-                                    )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit_create_space_form(window, cx);
-                                    })),
-                                ),
+                                .child(render_add_space_tab_button(
+                                    "space-modal-tab-join",
+                                    "JOIN SPACE",
+                                    active_tab == AddSpaceModalTab::Join,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.create_space_form.switch_tab(
+                                            AddSpaceModalTab::Join,
+                                            window,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    }),
+                                )),
                         ),
+                )
+                .child(body),
+        )
+        .into_any_element()
+}
+
+fn render_add_space_tab_button(
+    id: &'static str,
+    label: &'static str,
+    is_active: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let base = div()
+        .id(id)
+        .flex_1()
+        .cursor_pointer()
+        .px(px(spacing::SPACE_3))
+        .py(px(spacing::SPACE_2))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_click(on_click);
+
+    if is_active {
+        base.bg(mono_rgb(palette::PURE_WHITE))
+            .text_color(mono_rgb(palette::INVERT_FG))
+            .hover(|s| s.bg(mono_rgb(palette::TEXT_PRIMARY)))
+            .active(|s| s.bg(mono_rgb(palette::TEXT_SECONDARY)))
+            .child(
+                div()
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_XS))
+                    .font_weight(FontWeight::BOLD)
+                    .child(label),
+            )
+            .into_any_element()
+    } else {
+        base.bg(mono_rgb(palette::BG_BASE))
+            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+            .hover(|s| {
+                s.bg(mono_rgb(palette::BG_HOVER))
+                    .text_color(mono_rgb(palette::PURE_WHITE))
+            })
+            .active(|s| s.bg(mono_rgb(palette::BG_ELEVATED)))
+            .child(
+                div()
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_XS))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(label),
+            )
+            .into_any_element()
+    }
+}
+
+fn render_create_space_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyElement {
+    let form = &shell.create_space_form;
+
+    div()
+        .p(px(spacing::SPACE_4))
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_3))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_1))
+                .child(mono_section_overline("SPACE NAME (REQUIRED)"))
+                .child(form.name_input.clone()),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_1))
+                .child(mono_section_overline("TOPIC (OPTIONAL)"))
+                .child(form.topic_input.clone()),
+        )
+        .child(mono_hairline_h())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_1))
+                .child(mono_section_overline("INVITE USERS (OPTIONAL)"))
+                .child(form.invites_input.clone())
+                .child(
+                    div()
+                        .font_family(typography::FONT_UI_SANS)
+                        .text_size(px(typography::TEXT_XS))
+                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                        .child("Comma-, space-, or newline-separated @user:server IDs (Shift+Enter for new line)."),
+                ),
+        )
+        .when_some(form.logic.create_error.clone(), |col, err_msg| {
+            col.child(render_validation_error_box(err_msg))
+        })
+        .child(
+            div()
+                .pt(px(spacing::SPACE_2))
+                .border_t_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    mono_ghost_button("space-create-cancel-btn", "[CANCEL]")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_modal(window, cx);
+                        })),
+                )
+                .child(
+                    mono_cta_button(
+                        "space-create-submit-btn",
+                        "[CREATE SPACE]",
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.submit_create_space_form(window, cx);
+                    })),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_join_space_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyElement {
+    let form = &shell.create_space_form;
+    let raw_input = form.join_target_input.read(cx).text().to_owned();
+    let live_preview = if !raw_input.trim().is_empty() {
+        validate_join_space_input(&raw_input)
+            .ok()
+            .map(|validated| validated.preview_text)
+    } else {
+        None
+    };
+
+    div()
+        .p(px(spacing::SPACE_4))
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_3))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_1))
+                .child(mono_section_overline("SPACE LINK, ALIAS, OR ID"))
+                .child(form.join_target_input.clone())
+                .child(
+                    div()
+                        .font_family(typography::FONT_UI_SANS)
+                        .text_size(px(typography::TEXT_XS))
+                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                        .child("Accepts matrix.to links, matrix: URIs, #alias:server, or !space_id:server."),
+                ),
+        )
+        .when_some(live_preview, |col, preview| {
+            col.child(render_status_notice_box(preview))
+        })
+        .when_some(form.logic.join_error.clone(), |col, err_msg| {
+            col.child(render_validation_error_box(err_msg))
+        })
+        .child(
+            div()
+                .pt(px(spacing::SPACE_2))
+                .border_t_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    mono_ghost_button("space-join-cancel-btn", "[CANCEL]")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_modal(window, cx);
+                        })),
+                )
+                .child(
+                    mono_cta_button(
+                        "space-join-submit-btn",
+                        "[JOIN SPACE]",
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.submit_join_space_form(window, cx);
+                    })),
                 ),
         )
         .into_any_element()
@@ -1188,5 +1452,82 @@ mod tests {
         assert!(!channels[2].in_space);
         assert_eq!(channels[3].room_id, "!orphan:hs");
         assert!(!channels[3].in_space);
+    }
+
+    #[test]
+    fn join_space_input_accepts_links_uris_aliases_and_ids_with_preview() {
+        let matrix_to = validate_join_space_input(
+            "  https://matrix.to/#/!space:matrix.org?via=matrix.org&via=example.org  ",
+        )
+        .unwrap();
+        assert_eq!(
+            matrix_to.dispatch_target,
+            "https://matrix.to/#/!space:matrix.org?via=matrix.org&via=example.org"
+        );
+        assert_eq!(matrix_to.canonical_target, "!space:matrix.org");
+        assert_eq!(matrix_to.via_servers, vec!["matrix.org", "example.org"]);
+        assert_eq!(
+            matrix_to.preview_text,
+            "Target: !space:matrix.org (via 2 servers)"
+        );
+
+        let matrix_uri = validate_join_space_input("matrix:r/engineering:example.org").unwrap();
+        assert_eq!(
+            matrix_uri.dispatch_target,
+            "matrix:r/engineering:example.org"
+        );
+        assert_eq!(matrix_uri.canonical_target, "#engineering:example.org");
+        assert!(matrix_uri.via_servers.is_empty());
+        assert_eq!(matrix_uri.preview_text, "Target: #engineering:example.org");
+
+        let alias = validate_join_space_input("  #ratrix:matrix.org ").unwrap();
+        assert_eq!(alias.dispatch_target, "#ratrix:matrix.org");
+        assert_eq!(alias.canonical_target, "#ratrix:matrix.org");
+        assert_eq!(alias.preview_text, "Target: #ratrix:matrix.org");
+
+        let room_id = validate_join_space_input("!abc123:hs.example").unwrap();
+        assert_eq!(room_id.dispatch_target, "!abc123:hs.example");
+        assert_eq!(room_id.canonical_target, "!abc123:hs.example");
+        assert_eq!(room_id.preview_text, "Target: !abc123:hs.example");
+    }
+
+    #[test]
+    fn join_space_input_rejects_empty_user_links_and_malformed_targets() {
+        for invalid in [
+            "",
+            "   \t\n ",
+            "@user:matrix.org",
+            "https://matrix.to/#/@user:matrix.org",
+            "matrix:u/alice:matrix.org",
+            "not-a-matrix-target",
+            "#missingserver",
+            "https://example.com/#/#space:matrix.org",
+        ] {
+            let err = validate_join_space_input(invalid).unwrap_err();
+            assert!(
+                !err.trim().is_empty(),
+                "expected non-empty error message for invalid target `{invalid}`"
+            );
+        }
+    }
+
+    #[test]
+    fn add_space_modal_state_switches_tabs_and_resets_stale_errors() {
+        let mut state = AddSpaceModalState::default();
+        assert_eq!(state.tab, AddSpaceModalTab::Create);
+        assert!(state.create_error.is_none());
+        assert!(state.join_error.is_none());
+
+        state.create_error = Some("Enter a Space name before creating.".to_owned());
+        state.switch_tab(AddSpaceModalTab::Join);
+        assert_eq!(state.tab, AddSpaceModalTab::Join);
+        assert!(state.create_error.is_none());
+        assert!(state.join_error.is_none());
+
+        state.join_error = Some("Invalid Space or room target".to_owned());
+        state.reset();
+        assert_eq!(state.tab, AddSpaceModalTab::Create);
+        assert!(state.create_error.is_none());
+        assert!(state.join_error.is_none());
     }
 }

@@ -12,9 +12,9 @@ use std::{
 use crate::{
     cache::{CacheStats, PrivateCacheMode},
     domain::{
-        HomeserverAuthDiscovery, LayoutMode, PendingInvite, RecoveryState, RoomItem, RoomKind,
-        SecretString, SessionMeta, SpaceChildPreview, SpaceItem, SyncLifecycle, TimelineEventItem,
-        UserSearchResult, VerificationSession,
+        DmPeerStatus, HomeserverAuthDiscovery, LayoutMode, PendingInvite, RecoveryState, RoomItem,
+        RoomKind, SecretString, SessionMeta, SpaceChildPreview, SpaceItem, SyncLifecycle,
+        TimelineEventItem, UserSearchResult, VerificationSession,
     },
     image_pack::{ImagePack, ImagePackUsage},
     soundboard_pack::SoundboardPack,
@@ -139,6 +139,14 @@ pub enum CoreCommand {
         body: String,
         reply_to_event_id: Option<String>,
         thread_root_event_id: Option<String>,
+    },
+    RetryFailedMessage {
+        room_id: String,
+        message_id: String,
+    },
+    DismissFailedMessage {
+        room_id: String,
+        message_id: String,
     },
     ToggleReaction {
         room_id: String,
@@ -304,6 +312,7 @@ pub enum BackendEvent {
         rooms: Vec<RoomItem>,
         space_topics: BTreeMap<String, String>,
         space_unjoined_rooms: BTreeMap<String, Vec<SpaceChildPreview>>,
+        dm_peer_statuses: BTreeMap<String, DmPeerStatus>,
     },
     SpaceHierarchyUpdated {
         space_id: String,
