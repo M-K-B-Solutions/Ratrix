@@ -2,10 +2,10 @@
 
 use std::{
     any::Any,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
@@ -38,6 +38,10 @@ use crate::{
         },
     },
     media_assets::{decode_bytes_to_render_image, probe_image_dimensions, UiImageCache},
+    mention_autocomplete::{
+        build_mention_replacement, collect_mention_candidates, extract_mention_trigger,
+        rank_mention_candidates, MentionCandidate, MentionTrigger, MAX_MENTION_CANDIDATES,
+    },
     modals::{
         dm_modal::{render_dm_modal, DmModalFormState},
         gpu_setup_modal::{render_gpu_setup_modal, GpuSetupFormState},
@@ -71,8 +75,10 @@ use crate::{
         mono_cta_button, mono_e2ee_clickable_badge, mono_ghost_button, mono_rgb, mono_toggle_button,
     },
     timeline_state::{
-        compute_row_date_dividers, compute_row_groupings_with_dividers, compute_timeline_sync_ops,
-        infer_mime_type, TimelineRowFingerprint, TimelineRowGrouping, TimelineSyncOp,
+        compute_row_date_dividers, compute_row_groupings_with_dividers,
+        compute_row_groupings_with_dividers_and_unread, compute_timeline_sync_ops,
+        format_read_receipts_summary, infer_mime_type, should_show_unread_divider_before,
+        TimelineRowFingerprint, TimelineRowGrouping, TimelineSyncOp,
     },
     views::{
         call_stage::render_local_preview_context_menu,
@@ -112,6 +118,27 @@ enum ActiveModal {
     CreateSpace,
     CustomizeSpace,
     RoomSettings,
+}
+
+const TYPING_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const TYPING_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Returns `true` when the main composer should dispatch an outbound `SetTyping { typing: true }`
+/// heartbeat for `active_room_id`.
+#[inline]
+pub fn should_send_typing_heartbeat(
+    currently_typing_room: Option<&str>,
+    active_room_id: &str,
+    last_sent_elapsed: Option<Duration>,
+    heartbeat_interval: Duration,
+) -> bool {
+    if active_room_id.trim().is_empty() {
+        return false;
+    }
+    if currently_typing_room != Some(active_room_id) {
+        return true;
+    }
+    last_sent_elapsed.is_none_or(|elapsed| elapsed >= heartbeat_interval)
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -650,7 +677,12 @@ pub struct RatrixShell {
     pub soundboard_panel: SoundboardPanelState,
     pub soundboard_panel_open: bool,
     pub main_autocomplete: AutocompleteState,
+    pub main_mention_autocomplete: AutocompleteState,
     pub thread_autocomplete: AutocompleteState,
+    mention_members_fetched_rooms: HashSet<String>,
+    local_typing_room_id: Option<String>,
+    last_typing_sent_at: Option<Instant>,
+    typing_idle_generation: u64,
     pub composer_input: Entity<MonoTextInput>,
     pub thread_composer_input: Entity<MonoTextInput>,
     pub quick_jump_input: Entity<MonoTextInput>,
@@ -760,18 +792,35 @@ impl RatrixShell {
 
         let initial_main_items = initial_state.main_timeline_for_active_room();
         let initial_main_dividers = compute_row_date_dividers(&initial_main_items);
-        let initial_main_groupings =
-            compute_row_groupings_with_dividers(&initial_main_items, &initial_main_dividers, false);
-        let initial_main_fps: Vec<TimelineRowFingerprint> = initial_main_items
+        let initial_read_state = initial_state.room_read_state_for(&initial_state.active_room_id);
+        let initial_unread_after =
+            initial_read_state.and_then(|rs| rs.unread_divider_after_event_id.as_deref());
+        let initial_main_groupings = compute_row_groupings_with_dividers_and_unread(
+            &initial_main_items,
+            &initial_main_dividers,
+            initial_unread_after,
+            false,
+        );
+        let mut initial_main_fps = Vec::with_capacity(initial_main_items.len());
+        let mut prev_main_event_id: Option<&str> = None;
+        for ((item, grouping), divider) in initial_main_items
             .into_iter()
             .zip(initial_main_groupings)
             .zip(initial_main_dividers)
-            .map(|((item, grouping), divider)| {
+        {
+            let show_unread =
+                should_show_unread_divider_before(prev_main_event_id, initial_unread_after);
+            let receipt_summary = initial_read_state
+                .and_then(|rs| rs.receipts_by_event.get(&item.event_id))
+                .and_then(|users| format_read_receipts_summary(users));
+            prev_main_event_id = Some(item.event_id.as_str());
+            initial_main_fps.push(
                 TimelineRowFingerprint::from_item(item)
                     .with_grouping(grouping)
                     .with_date_divider(divider)
-            })
-            .collect();
+                    .with_read_state(show_unread, receipt_summary),
+            );
+        }
         let initial_thread_items = initial_state.thread_timeline_for_active_room();
         let initial_thread_dividers = compute_row_date_dividers(&initial_thread_items);
         let initial_thread_groupings = compute_row_groupings_with_dividers(
@@ -1406,7 +1455,12 @@ impl RatrixShell {
             soundboard_panel,
             soundboard_panel_open: false,
             main_autocomplete: AutocompleteState::default(),
+            main_mention_autocomplete: AutocompleteState::default(),
             thread_autocomplete: AutocompleteState::default(),
+            mention_members_fetched_rooms: HashSet::new(),
+            local_typing_room_id: None,
+            last_typing_sent_at: None,
+            typing_idle_generation: 0,
             composer_input,
             thread_composer_input,
             quick_jump_input,
@@ -2593,6 +2647,8 @@ impl RatrixShell {
         item: &TimelineEventItem,
         grouping: TimelineRowGrouping,
         date_divider: Option<String>,
+        show_unread_divider_before: bool,
+        receipt_summary: Option<String>,
     ) -> TimelineRowFingerprint {
         let key = (item.room_id.clone(), item.event_id.clone());
         let is_editing = self.inline_edit_target.as_ref() == Some(&key);
@@ -2605,6 +2661,7 @@ impl RatrixShell {
             .with_grouping(grouping)
             .with_date_divider(date_divider)
             .with_ui_flags(is_editing, is_confirming, is_picker, preview_tag)
+            .with_read_state(show_unread_divider_before, receipt_summary)
     }
 
     pub fn scroll_main_timeline_to_bottom(&mut self, cx: &mut Context<Self>) {
@@ -2619,14 +2676,34 @@ impl RatrixShell {
         let next_room_id = self.state.active_room_id.clone();
         let main_items = self.state.main_timeline_for_active_room();
         let main_dividers = compute_row_date_dividers(&main_items);
-        let main_groupings =
-            compute_row_groupings_with_dividers(&main_items, &main_dividers, false);
-        let next_main_fps: Vec<TimelineRowFingerprint> = main_items
+        let read_state = self.state.room_read_state_for(&next_room_id);
+        let unread_after = read_state.and_then(|rs| rs.unread_divider_after_event_id.as_deref());
+        let main_groupings = compute_row_groupings_with_dividers_and_unread(
+            &main_items,
+            &main_dividers,
+            unread_after,
+            false,
+        );
+        let mut next_main_fps = Vec::with_capacity(main_items.len());
+        let mut prev_event_id: Option<&str> = None;
+        for ((item, grouping), divider) in main_items
             .into_iter()
             .zip(main_groupings)
             .zip(main_dividers)
-            .map(|((item, grouping), divider)| self.row_fingerprint_for(item, grouping, divider))
-            .collect();
+        {
+            let show_unread = should_show_unread_divider_before(prev_event_id, unread_after);
+            let receipt_summary = read_state
+                .and_then(|rs| rs.receipts_by_event.get(&item.event_id))
+                .and_then(|users| format_read_receipts_summary(users));
+            prev_event_id = Some(item.event_id.as_str());
+            next_main_fps.push(self.row_fingerprint_for(
+                item,
+                grouping,
+                divider,
+                show_unread,
+                receipt_summary,
+            ));
+        }
 
         if self.prev_main_room_id != next_room_id {
             self.main_timeline_scrolled_up = false;
@@ -2674,7 +2751,9 @@ impl RatrixShell {
             .into_iter()
             .zip(thread_groupings)
             .zip(thread_dividers)
-            .map(|((item, grouping), divider)| self.row_fingerprint_for(item, grouping, divider))
+            .map(|((item, grouping), divider)| {
+                self.row_fingerprint_for(item, grouping, divider, false, None)
+            })
             .collect();
         for op in compute_timeline_sync_ops(
             &self.prev_thread_scope_id,
@@ -2729,6 +2808,10 @@ impl RatrixShell {
             self.member_action_popover = None;
         }
         if room_changed {
+            self.local_typing_room_id = None;
+            self.last_typing_sent_at = None;
+            self.typing_idle_generation = self.typing_idle_generation.wrapping_add(1);
+            self.main_mention_autocomplete = AutocompleteState::default();
             self.inline_edit_target = None;
             self.pending_redact_target = None;
             self.reaction_picker_target = None;
@@ -2860,7 +2943,12 @@ impl RatrixShell {
             self.pending_redact_target = None;
             self.reaction_picker_target = None;
             self.main_autocomplete = AutocompleteState::default();
+            self.main_mention_autocomplete = AutocompleteState::default();
             self.thread_autocomplete = AutocompleteState::default();
+            self.mention_members_fetched_rooms.clear();
+            self.local_typing_room_id = None;
+            self.last_typing_sent_at = None;
+            self.typing_idle_generation = self.typing_idle_generation.wrapping_add(1);
             self.attachment_downloads.clear();
             self.soundboard_panel.active_pads.clear();
             self.soundboard_panel.upload.reset_and_close();
@@ -3574,6 +3662,9 @@ impl RatrixShell {
             .is_some_and(|(_, c)| !c.is_empty())
             || self
                 .active_autocomplete_candidates(PickerTarget::Thread, cx)
+                .is_some_and(|(_, c)| !c.is_empty())
+            || self
+                .active_mention_autocomplete_candidates(PickerTarget::Main, cx)
                 .is_some_and(|(_, c)| !c.is_empty());
 
         let ctx = EscapeContext {
@@ -3628,7 +3719,8 @@ impl RatrixShell {
             }
             EscapeAction::DismissAutocomplete => {
                 let _ = self.dismiss_active_autocomplete(PickerTarget::Main, cx)
-                    || self.dismiss_active_autocomplete(PickerTarget::Thread, cx);
+                    || self.dismiss_active_autocomplete(PickerTarget::Thread, cx)
+                    || self.dismiss_active_mention_autocomplete(cx);
             }
             EscapeAction::CancelInlineEdit => {
                 self.inline_edit_target = None;
@@ -3756,6 +3848,150 @@ impl RatrixShell {
         cx.notify();
     }
 
+    fn dismiss_active_mention_autocomplete(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((trigger, candidates)) =
+            self.active_mention_autocomplete_candidates(PickerTarget::Main, cx)
+        else {
+            return false;
+        };
+        if candidates.is_empty() {
+            return false;
+        }
+        self.main_mention_autocomplete.dismissed_trigger =
+            Some((trigger.replace_range.start, trigger.query));
+        cx.notify();
+        true
+    }
+
+    pub fn active_mention_autocomplete_candidates(
+        &self,
+        target: PickerTarget,
+        cx: &App,
+    ) -> Option<(MentionTrigger, Vec<MentionCandidate>)> {
+        if target != PickerTarget::Main {
+            return None;
+        }
+        if self.active_autocomplete_candidates(target, cx).is_some() {
+            return None;
+        }
+        let room_id = self.state.active_room_id.as_str();
+        if room_id.trim().is_empty() {
+            return None;
+        }
+        let input = self.composer_input.read(cx);
+        let trigger =
+            extract_mention_trigger(input.text(), input.cursor_offset(), input.has_selection())?;
+        if let Some((ref start, ref q)) = self.main_mention_autocomplete.dismissed_trigger {
+            if *start == trigger.replace_range.start && *q == trigger.query {
+                return None;
+            }
+        }
+        let timeline = self.state.main_timeline_for_active_room();
+        let collected = collect_mention_candidates(
+            self.state.room_members_for(room_id),
+            &timeline,
+            self.state.auth.user_id(),
+        );
+        let candidates =
+            rank_mention_candidates(&collected, &trigger.query, MAX_MENTION_CANDIDATES);
+        if candidates.is_empty() {
+            None
+        } else {
+            Some((trigger, candidates))
+        }
+    }
+
+    pub fn accept_mention_autocomplete_candidate(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((trigger, candidates)) =
+            self.active_mention_autocomplete_candidates(PickerTarget::Main, cx)
+        else {
+            return;
+        };
+        let Some(chosen) = candidates.get(idx).or_else(|| candidates.first()) else {
+            return;
+        };
+        let replacement = build_mention_replacement(&chosen.user_id);
+        self.composer_input.update(cx, |input, cx| {
+            input.replace_byte_range(trigger.replace_range, &replacement, cx);
+            input.focus(window);
+        });
+        self.main_mention_autocomplete.selected_idx = 0;
+        self.main_mention_autocomplete.dismissed_trigger = None;
+        cx.notify();
+    }
+
+    fn stop_local_typing(&mut self, _cx: &mut Context<Self>) {
+        self.typing_idle_generation = self.typing_idle_generation.wrapping_add(1);
+        self.last_typing_sent_at = None;
+        if let Some(room_id) = self.local_typing_room_id.take() {
+            self.dispatch(CoreCommand::SetTyping {
+                room_id,
+                typing: false,
+            });
+        }
+    }
+
+    fn on_main_composer_text_changed(&mut self, cx: &mut Context<Self>) {
+        if self.state.auth.user_id().is_none() {
+            return;
+        }
+        let room_id = self.state.active_room_id.clone();
+        if room_id.trim().is_empty() || self.state.active_room().is_some_and(|r| r.is_invited) {
+            return;
+        }
+        if self.composer_input.read(cx).text().trim().is_empty() {
+            self.stop_local_typing(cx);
+            return;
+        }
+
+        let elapsed = self.last_typing_sent_at.map(|t| t.elapsed());
+        if should_send_typing_heartbeat(
+            self.local_typing_room_id.as_deref(),
+            &room_id,
+            elapsed,
+            TYPING_HEARTBEAT_INTERVAL,
+        ) {
+            self.local_typing_room_id = Some(room_id.clone());
+            self.last_typing_sent_at = Some(Instant::now());
+            self.dispatch(CoreCommand::SetTyping {
+                room_id: room_id.clone(),
+                typing: true,
+            });
+        }
+
+        self.typing_idle_generation = self.typing_idle_generation.wrapping_add(1);
+        let generation = self.typing_idle_generation;
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            bg.timer(TYPING_IDLE_TIMEOUT).await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.typing_idle_generation == generation
+                    && shell.local_typing_room_id.as_deref() == Some(room_id.as_str())
+                {
+                    shell.stop_local_typing(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn mark_room_as_read(
+        &mut self,
+        room_id: String,
+        event_id: Option<String>,
+        _cx: &mut Context<Self>,
+    ) {
+        if room_id.trim().is_empty() {
+            return;
+        }
+        self.dispatch(CoreCommand::MarkRoomAsRead { room_id, event_id });
+    }
+
     fn handle_composer_input_event(
         &mut self,
         target: PickerTarget,
@@ -3765,23 +4001,60 @@ impl RatrixShell {
     ) {
         match event {
             InputEvent::Changed | InputEvent::CursorMoved => {
+                if matches!(event, InputEvent::Changed) && target == PickerTarget::Main {
+                    self.on_main_composer_text_changed(cx);
+                }
                 let (input_ent, ac) = match target {
                     PickerTarget::Main => (&self.composer_input, &mut self.main_autocomplete),
                     PickerTarget::Thread => {
                         (&self.thread_composer_input, &mut self.thread_autocomplete)
                     }
                 };
-                let input = input_ent.read(cx);
-                let current_trig = extract_shortcode_trigger(
-                    input.text(),
-                    input.cursor_offset(),
-                    input.has_selection(),
-                )
-                .map(|t| (t.replace_range.start, t.query));
+                let (current_trig, current_mention_trig) = {
+                    let input = input_ent.read(cx);
+                    let sc_trig = extract_shortcode_trigger(
+                        input.text(),
+                        input.cursor_offset(),
+                        input.has_selection(),
+                    )
+                    .map(|t| (t.replace_range.start, t.query));
+                    let m_trig = if target == PickerTarget::Main {
+                        extract_mention_trigger(
+                            input.text(),
+                            input.cursor_offset(),
+                            input.has_selection(),
+                        )
+                        .map(|t| (t.replace_range.start, t.query))
+                    } else {
+                        None
+                    };
+                    (sc_trig, m_trig)
+                };
                 if ac.dismissed_trigger != current_trig {
                     ac.dismissed_trigger = None;
                 }
                 ac.selected_idx = 0;
+
+                if target == PickerTarget::Main {
+                    if self.main_mention_autocomplete.dismissed_trigger != current_mention_trig {
+                        self.main_mention_autocomplete.dismissed_trigger = None;
+                    }
+                    self.main_mention_autocomplete.selected_idx = 0;
+                    if current_mention_trig.is_some()
+                        && !self.state.active_room_id.trim().is_empty()
+                        && self
+                            .state
+                            .room_members_for(&self.state.active_room_id)
+                            .is_none()
+                        && self
+                            .mention_members_fetched_rooms
+                            .insert(self.state.active_room_id.clone())
+                    {
+                        self.dispatch(CoreCommand::FetchRoomMembers {
+                            room_id: self.state.active_room_id.clone(),
+                        });
+                    }
+                }
                 cx.notify();
             }
             InputEvent::MoveUp => {
@@ -3791,6 +4064,15 @@ impl RatrixShell {
                         PickerTarget::Thread => &mut self.thread_autocomplete,
                     };
                     ac.selected_idx = ac.selected_idx.saturating_sub(1);
+                    cx.notify();
+                } else if self
+                    .active_mention_autocomplete_candidates(target, cx)
+                    .is_some()
+                {
+                    self.main_mention_autocomplete.selected_idx = self
+                        .main_mention_autocomplete
+                        .selected_idx
+                        .saturating_sub(1);
                     cx.notify();
                 } else {
                     let input_ent = match target {
@@ -3813,6 +4095,15 @@ impl RatrixShell {
                         ac.selected_idx = (ac.selected_idx + 1).min(count - 1);
                     }
                     cx.notify();
+                } else if let Some((_, candidates)) =
+                    self.active_mention_autocomplete_candidates(target, cx)
+                {
+                    let count = candidates.len();
+                    if count > 0 {
+                        self.main_mention_autocomplete.selected_idx =
+                            (self.main_mention_autocomplete.selected_idx + 1).min(count - 1);
+                    }
+                    cx.notify();
                 } else {
                     let input_ent = match target {
                         PickerTarget::Main => self.composer_input.clone(),
@@ -3830,6 +4121,12 @@ impl RatrixShell {
                         PickerTarget::Thread => self.thread_autocomplete.selected_idx,
                     };
                     self.accept_autocomplete_candidate(target, idx, window, cx);
+                } else if self
+                    .active_mention_autocomplete_candidates(target, cx)
+                    .is_some()
+                {
+                    let idx = self.main_mention_autocomplete.selected_idx;
+                    self.accept_mention_autocomplete_candidate(idx, window, cx);
                 }
             }
             InputEvent::Submit => {
@@ -3839,6 +4136,14 @@ impl RatrixShell {
                         PickerTarget::Thread => self.thread_autocomplete.selected_idx,
                     };
                     self.accept_autocomplete_candidate(target, idx, window, cx);
+                    return;
+                }
+                if self
+                    .active_mention_autocomplete_candidates(target, cx)
+                    .is_some()
+                {
+                    let idx = self.main_mention_autocomplete.selected_idx;
+                    self.accept_mention_autocomplete_candidate(idx, window, cx);
                     return;
                 }
                 match target {
@@ -4281,6 +4586,7 @@ impl RatrixShell {
         let client_txn_id = format!("ratrix-txn-{}", self.next_txn_seq);
         let reply_to_event_id = self.state.active_reply_to_id.clone();
 
+        self.stop_local_typing(cx);
         self.composer_input.update(cx, |input, cx| input.clear(cx));
         self.scroll_main_timeline_to_bottom(cx);
         self.dispatch(CoreCommand::SendMessage {
@@ -6563,5 +6869,34 @@ mod tests {
             "!room2:matrix.org"
         ));
         assert!(!should_refetch_members_on_room_switch(true, true, "  "));
+    }
+
+    #[test]
+    fn typing_heartbeat_throttles_within_interval_and_triggers_on_room_switch() {
+        let interval = std::time::Duration::from_secs(15);
+        assert!(!super::should_send_typing_heartbeat(
+            None, "   ", None, interval
+        ));
+        assert!(super::should_send_typing_heartbeat(
+            None, "!r1:hs", None, interval
+        ));
+        assert!(super::should_send_typing_heartbeat(
+            Some("!r1:hs"),
+            "!r2:hs",
+            Some(std::time::Duration::from_secs(2)),
+            interval
+        ));
+        assert!(!super::should_send_typing_heartbeat(
+            Some("!r1:hs"),
+            "!r1:hs",
+            Some(std::time::Duration::from_secs(5)),
+            interval
+        ));
+        assert!(super::should_send_typing_heartbeat(
+            Some("!r1:hs"),
+            "!r1:hs",
+            Some(std::time::Duration::from_secs(15)),
+            interval
+        ));
     }
 }

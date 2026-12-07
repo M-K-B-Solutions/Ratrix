@@ -8,7 +8,8 @@ use std::{
 };
 
 use ratrix_core::{
-    DeliveryState, ReactionGroup, ThreadSummary, TimelineEventItem, TimelinePayload,
+    mxid_localpart, DeliveryState, ReactionGroup, ThreadSummary, TimelineEventItem,
+    TimelinePayload, TypingUser,
 };
 
 /// Consecutive messages from the same sender within 5 minutes share a sender header.
@@ -411,6 +412,74 @@ pub fn classify_row_grouping(
     classify_row_grouping_with_divider(ix, prev, curr, separate_first_row, false)
 }
 
+/// Returns `true` when the `"NEW MESSAGES"` divider should render directly before a row whose
+/// immediate predecessor is `prev_event_id`.
+#[inline]
+pub fn should_show_unread_divider_before(
+    prev_event_id: Option<&str>,
+    unread_divider_after_event_id: Option<&str>,
+) -> bool {
+    match (prev_event_id, unread_divider_after_event_id) {
+        (Some(prev), Some(target)) if !target.is_empty() => prev == target,
+        _ => false,
+    }
+}
+
+/// Formats a compact monochrome read-receipt footer (`"Seen by ..."`).
+pub fn format_read_receipts_summary(users: &[TypingUser]) -> Option<String> {
+    let label = |u: &TypingUser| -> String {
+        let trimmed = u.display_name.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_owned()
+        } else {
+            mxid_localpart(&u.user_id).to_owned()
+        }
+    };
+
+    match users {
+        [] => None,
+        [a] => Some(format!("Seen by {}", label(a))),
+        [a, b] => Some(format!("Seen by {}, {}", label(a), label(b))),
+        [a, b, c] => Some(format!("Seen by {}, {}, {}", label(a), label(b), label(c))),
+        [a, b, c, rest @ ..] => Some(format!(
+            "Seen by {}, {}, {} +{}",
+            label(a),
+            label(b),
+            label(c),
+            rest.len()
+        )),
+    }
+}
+
+/// Computes [`TimelineRowGrouping`] for an ordered timeline slice, breaking continuation groups
+/// whenever a calendar date divider or `"NEW MESSAGES"` divider sits between adjacent messages.
+pub fn compute_row_groupings_with_dividers_and_unread(
+    items: &[&TimelineEventItem],
+    date_dividers: &[Option<String>],
+    unread_divider_after_event_id: Option<&str>,
+    separate_first_row: bool,
+) -> Vec<TimelineRowGrouping> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(ix, item)| {
+            let prev = ix.checked_sub(1).and_then(|p| items.get(p).copied());
+            let starts_new_date = ix > 0 && date_dividers.get(ix).is_some_and(Option::is_some);
+            let show_unread = should_show_unread_divider_before(
+                prev.map(|p| p.event_id.as_str()),
+                unread_divider_after_event_id,
+            );
+            classify_row_grouping_with_divider(
+                ix,
+                prev,
+                item,
+                separate_first_row,
+                starts_new_date || show_unread,
+            )
+        })
+        .collect()
+}
+
 /// Computes [`TimelineRowGrouping`] for an ordered timeline slice, breaking continuation groups
 /// whenever a calendar date divider sits between adjacent messages.
 pub fn compute_row_groupings_with_dividers(
@@ -470,6 +539,8 @@ pub struct TimelineRowFingerprint {
     pub is_confirming_redact: bool,
     pub is_reaction_picker_open: bool,
     pub preview_state_tag: u8,
+    pub show_unread_divider_before: bool,
+    pub receipt_summary: Option<String>,
 }
 
 impl TimelineRowFingerprint {
@@ -493,6 +564,8 @@ impl TimelineRowFingerprint {
             is_confirming_redact: false,
             is_reaction_picker_open: false,
             preview_state_tag: 0,
+            show_unread_divider_before: false,
+            receipt_summary: None,
         }
     }
 
@@ -517,6 +590,16 @@ impl TimelineRowFingerprint {
         self.is_confirming_redact = confirming_redact;
         self.is_reaction_picker_open = reaction_picker_open;
         self.preview_state_tag = preview_state_tag;
+        self
+    }
+
+    pub fn with_read_state(
+        mut self,
+        show_unread_divider_before: bool,
+        receipt_summary: Option<String>,
+    ) -> Self {
+        self.show_unread_divider_before = show_unread_divider_before;
+        self.receipt_summary = receipt_summary;
         self
     }
 }
@@ -631,13 +714,17 @@ pub fn format_byte_size(bytes: u64) -> String {
 mod tests {
     use std::path::Path;
 
-    use ratrix_core::{DeliveryState, ReplyPreview, TimelineEventItem, TimelinePayload};
+    use ratrix_core::{
+        DeliveryState, ReplyPreview, TimelineEventItem, TimelinePayload, TypingUser,
+    };
 
     use super::{
         civil_from_days, classify_row_grouping, compute_row_date_dividers_with_offset,
-        compute_row_groupings, compute_row_groupings_with_dividers, compute_timeline_sync_ops,
-        derive_monogram_initials, format_byte_size, infer_mime_type, short_hhmm,
-        TimelineRowFingerprint, TimelineRowGrouping, TimelineSyncOp, MESSAGE_GROUP_WINDOW_MS,
+        compute_row_groupings, compute_row_groupings_with_dividers,
+        compute_row_groupings_with_dividers_and_unread, compute_timeline_sync_ops,
+        derive_monogram_initials, format_byte_size, format_read_receipts_summary, infer_mime_type,
+        short_hhmm, should_show_unread_divider_before, TimelineRowFingerprint, TimelineRowGrouping,
+        TimelineSyncOp, MESSAGE_GROUP_WINDOW_MS,
     };
 
     fn item_at(id: &str, sender: &str, ts: u64, body: &str) -> TimelineEventItem {
@@ -945,6 +1032,72 @@ mod tests {
                     new_count: 1
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn read_receipts_summary_and_unread_divider_splices() {
+        let u = |id: &str, name: &str| TypingUser {
+            user_id: id.to_owned(),
+            display_name: name.to_owned(),
+        };
+        assert_eq!(format_read_receipts_summary(&[]), None);
+        assert_eq!(
+            format_read_receipts_summary(&[u("@alice:hs", "Alice")]),
+            Some("Seen by Alice".to_owned())
+        );
+        assert_eq!(
+            format_read_receipts_summary(&[u("@alice:hs", "  "), u("@bob:hs", "Bob")]),
+            Some("Seen by alice, Bob".to_owned())
+        );
+        assert_eq!(
+            format_read_receipts_summary(&[
+                u("@a:hs", "A"),
+                u("@b:hs", "B"),
+                u("@c:hs", "C"),
+                u("@d:hs", "D"),
+                u("@e:hs", "E"),
+            ]),
+            Some("Seen by A, B, C +2".to_owned())
+        );
+
+        assert!(!should_show_unread_divider_before(None, Some("$e1")));
+        assert!(!should_show_unread_divider_before(Some("$e1"), None));
+        assert!(!should_show_unread_divider_before(Some("$e1"), Some("")));
+        assert!(should_show_unread_divider_before(Some("$e1"), Some("$e1")));
+
+        let e1 = item_at("$e1", "@alice:hs", 1_000, "read");
+        let e2 = item_at("$e2", "@alice:hs", 2_000, "unread");
+        let refs = [&e1, &e2];
+        let divs = vec![None, None];
+        let grps = compute_row_groupings_with_dividers_and_unread(&refs, &divs, Some("$e1"), false);
+        assert_eq!(
+            grps,
+            vec![
+                TimelineRowGrouping::FirstRow,
+                TimelineRowGrouping::GroupStart
+            ]
+        );
+
+        let prev = vec![
+            TimelineRowFingerprint::from_item(&e1),
+            TimelineRowFingerprint::from_item(&e2)
+                .with_grouping(TimelineRowGrouping::GroupStart)
+                .with_read_state(true, None),
+        ];
+        let next = vec![
+            TimelineRowFingerprint::from_item(&e1),
+            TimelineRowFingerprint::from_item(&e2)
+                .with_grouping(TimelineRowGrouping::Continuation)
+                .with_read_state(false, Some("Seen by Bob".to_owned())),
+        ];
+        let ops = compute_timeline_sync_ops("!r", "!r", &prev, &next);
+        assert_eq!(
+            ops,
+            vec![TimelineSyncOp::Splice {
+                range: 1..2,
+                new_count: 1
+            }]
         );
     }
 }

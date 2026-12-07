@@ -1249,11 +1249,22 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     Ok(event_id) => {
                         let _ = evt_tx
                             .send_async(BackendEvent::MessageDelivered {
-                                room_id,
+                                room_id: room_id.clone(),
                                 client_txn_id,
-                                event_id,
+                                event_id: event_id.clone(),
                             })
                             .await;
+                        if let Ok(Some(confirmed)) =
+                            backend.mark_room_as_read(&room_id, Some(&event_id)).await
+                        {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::RoomReadStateUpdated {
+                                    room_id,
+                                    last_read_event_id: Some(confirmed),
+                                    receipts_by_event: None,
+                                })
+                                .await;
+                        }
                     }
                     Err(err) => {
                         let _ = evt_tx
@@ -1292,11 +1303,22 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     Ok(event_id) => {
                         let _ = evt_tx
                             .send_async(BackendEvent::MessageDelivered {
-                                room_id,
+                                room_id: room_id.clone(),
                                 client_txn_id,
-                                event_id,
+                                event_id: event_id.clone(),
                             })
                             .await;
+                        if let Ok(Some(confirmed)) =
+                            backend.mark_room_as_read(&room_id, Some(&event_id)).await
+                        {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::RoomReadStateUpdated {
+                                    room_id,
+                                    last_read_event_id: Some(confirmed),
+                                    receipts_by_event: None,
+                                })
+                                .await;
+                        }
                     }
                     Err(err) => {
                         let _ = evt_tx
@@ -1859,6 +1881,35 @@ fn spawn_backend_effect<B: MatrixBackend>(
                         .await;
                 }
             }
+            BackendEffect::SetTyping { room_id, typing } => {
+                if let Err(err) = backend.set_typing(&room_id, typing).await {
+                    tracing::debug!(room_id = %room_id, typing, %err, "Ignoring best-effort typing notice failure");
+                }
+            }
+            BackendEffect::MarkRoomAsRead { room_id, event_id } => {
+                match backend
+                    .mark_room_as_read(&room_id, event_id.as_deref())
+                    .await
+                {
+                    Ok(confirmed) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomReadStateUpdated {
+                                room_id,
+                                last_read_event_id: confirmed,
+                                receipts_by_event: None,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "mark_room_as_read".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
             BackendEffect::ShutdownActor => {}
         }
     });
@@ -1958,6 +2009,8 @@ mod tests {
         mock_room_settings:
             StdMutex<std::collections::HashMap<String, crate::domain::RoomSettingsSnapshot>>,
         fail_room_settings_op: StdMutex<Option<String>>,
+        recorded_typing: StdMutex<Vec<(String, bool)>>,
+        recorded_read_marks: StdMutex<Vec<(String, Option<String>)>>,
     }
 
     impl MatrixBackend for MockMatrixBackend {
@@ -2645,6 +2698,29 @@ mod tests {
                 .expect("lock recorded_soundboards")
                 .push(pack);
             Ok(())
+        }
+
+        async fn set_typing(&self, room_id: &str, typing: bool) -> Result<(), BackendError> {
+            self.recorded_typing
+                .lock()
+                .expect("lock recorded_typing")
+                .push((room_id.to_owned(), typing));
+            Ok(())
+        }
+
+        async fn mark_room_as_read(
+            &self,
+            room_id: &str,
+            event_id: Option<&str>,
+        ) -> Result<Option<String>, BackendError> {
+            let resolved = event_id
+                .map(str::to_owned)
+                .or_else(|| Some("$latest".to_owned()));
+            self.recorded_read_marks
+                .lock()
+                .expect("lock recorded_read_marks")
+                .push((room_id.to_owned(), resolved.clone()));
+            Ok(resolved)
         }
     }
 
@@ -3968,5 +4044,64 @@ mod tests {
             .await
             .unwrap();
         actor_handle.await.expect("actor exits cleanly");
+    }
+
+    #[tokio::test]
+    async fn actor_typing_and_mark_room_as_read_round_trip() {
+        let room_id = "!typing-read:localhost:8008".to_owned();
+        let backend = Arc::new(MockMatrixBackend::default());
+        let (bridge, endpoints) = create_bridge();
+        let actor_handle = tokio::spawn(run_core_actor(
+            AppState::empty_logged_out(),
+            Arc::clone(&backend),
+            endpoints,
+        ));
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::SetTyping {
+                room_id: room_id.clone(),
+                typing: true,
+            })
+            .await
+            .expect("send SetTyping");
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::MarkRoomAsRead {
+                room_id: room_id.clone(),
+                event_id: Some("$ev-42".to_owned()),
+            })
+            .await
+            .expect("send MarkRoomAsRead");
+
+        let state = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_read_state_for(&room_id)
+                .and_then(|rs| rs.last_read_event_id.as_deref())
+                == Some("$ev-42")
+        })
+        .await;
+        assert_eq!(
+            state
+                .room_read_state_for(&room_id)
+                .and_then(|rs| rs.unread_divider_after_event_id.as_deref()),
+            None
+        );
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits cleanly");
+
+        assert_eq!(
+            backend.recorded_typing.lock().expect("lock").as_slice(),
+            &[(room_id.clone(), true)]
+        );
+        assert_eq!(
+            backend.recorded_read_marks.lock().expect("lock").as_slice(),
+            &[(room_id, Some("$ev-42".to_owned()))]
+        );
     }
 }

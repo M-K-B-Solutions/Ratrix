@@ -435,6 +435,23 @@ pub trait MatrixBackend: Send + Sync + 'static {
         state_key: &str,
         pack: Option<SoundboardPack>,
     ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn set_typing(
+        &self,
+        _room_id: &str,
+        _typing: bool,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Ok(()) }
+    }
+
+    fn mark_room_as_read(
+        &self,
+        _room_id: &str,
+        event_id: Option<&str>,
+    ) -> impl Future<Output = Result<Option<String>, BackendError>> + Send {
+        let resolved = event_id.map(str::to_owned);
+        async move { Ok(resolved) }
+    }
 }
 
 /// Zero-network backend implementation used for offline UI tests or `--no-default-features` builds.

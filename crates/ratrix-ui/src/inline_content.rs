@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use gpui::{div, prelude::*, px, AnyElement, ClipboardItem, Context, FontWeight, SharedString};
 use ratrix_core::{
-    is_safe_https_url, parse_message_markdown, validate_shortcode, InlineSpan, MarkdownBlock,
-    ResolvedPackEntry,
+    is_safe_https_url, message_mentions_user, parse_message_markdown, validate_matrix_user_id,
+    validate_shortcode, InlineSpan, MarkdownBlock, ResolvedPackEntry,
 };
 use ratrix_theme::{palette, spacing, typography};
 
@@ -153,10 +153,137 @@ fn push_wrap_tokens(text: &str, out: &mut Vec<InlineSegment>) {
     }
 }
 
+/// Part of a plain-text span after splitting out `@user:server` or `@localpart` mentions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MentionTextPart {
+    Plain(String),
+    Mention { text: String, is_self: bool },
+}
+
+#[inline]
+fn is_mention_boundary_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '-'
+}
+
+#[inline]
+fn is_trailing_mention_punct(c: char) -> bool {
+    matches!(c, '.' | ',' | '!' | '?' | ')' | ']' | ';' | ':')
+}
+
+fn is_valid_mention_token(candidate: &str) -> bool {
+    if validate_matrix_user_id(candidate).is_ok() {
+        return true;
+    }
+    let Some(rest) = candidate.strip_prefix('@') else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains(':') {
+        return false;
+    }
+    let mut has_alnum = false;
+    for ch in rest.chars() {
+        if ch.is_ascii_alphanumeric() {
+            has_alnum = true;
+        } else if !matches!(ch, '_' | '-' | '.') {
+            return false;
+        }
+    }
+    has_alnum
+}
+
+/// Splits `text` into plain runs and `@mention` tokens, rejecting email addresses like `user@example.com`
+/// and preserving trailing sentence punctuation (`@alice:hs,`).
+pub fn split_text_with_mentions(
+    text: &str,
+    own_user_id: Option<&str>,
+    own_display_name: Option<&str>,
+) -> Vec<MentionTextPart> {
+    if !text.contains('@') {
+        return if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![MentionTextPart::Plain(text.to_owned())]
+        };
+    }
+
+    let mut out = Vec::new();
+    let mut plain_start = 0usize;
+    let mut cursor = 0usize;
+
+    while cursor < text.len() {
+        let ch = match text[cursor..].chars().next() {
+            Some(c) => c,
+            None => break,
+        };
+        if ch == '@' {
+            let prev_char = text[..cursor].chars().next_back();
+            if !prev_char.is_some_and(is_mention_boundary_word_char) {
+                let rest = &text[cursor..];
+                let end_offset = rest
+                    .char_indices()
+                    .find(|&(_, c)| {
+                        c.is_whitespace()
+                            || c.is_control()
+                            || matches!(c, '<' | '>' | '"' | '\'' | '`')
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap_or(rest.len());
+                let mut candidate = &rest[..end_offset];
+                while let Some(last) = candidate.chars().next_back() {
+                    if !is_trailing_mention_punct(last) {
+                        break;
+                    }
+                    if last == ']'
+                        && candidate.matches(']').count() <= candidate.matches('[').count()
+                    {
+                        break;
+                    }
+                    candidate = &candidate[..candidate.len() - last.len_utf8()];
+                }
+                if is_valid_mention_token(candidate) {
+                    if cursor > plain_start {
+                        out.push(MentionTextPart::Plain(text[plain_start..cursor].to_owned()));
+                    }
+                    let is_self = own_user_id
+                        .is_some_and(|uid| message_mentions_user(candidate, uid, own_display_name));
+                    out.push(MentionTextPart::Mention {
+                        text: candidate.to_owned(),
+                        is_self,
+                    });
+                    cursor += candidate.len();
+                    plain_start = cursor;
+                    continue;
+                }
+            }
+        }
+        cursor += ch.len_utf8();
+    }
+
+    if plain_start < text.len() {
+        out.push(MentionTextPart::Plain(text[plain_start..].to_owned()));
+    }
+
+    out
+}
+
+/// Returns `true` when `text` contains at least one `@mention` token.
+#[inline]
+pub fn text_contains_mention(text: &str) -> bool {
+    text.contains('@')
+        && split_text_with_mentions(text, None, None)
+            .iter()
+            .any(|p| matches!(p, MentionTextPart::Mention { .. }))
+}
+
 enum FlatInlineToken {
     Word {
         text: String,
         bold: bool,
+        italic: bool,
+    },
+    Mention {
+        text: String,
+        is_self: bool,
         italic: bool,
     },
     InlineCode(String),
@@ -170,36 +297,61 @@ enum FlatInlineToken {
     },
 }
 
+fn push_plain_word_chunks(
+    part: &str,
+    bold: bool,
+    italic: bool,
+    line_tokens: &mut Vec<FlatInlineToken>,
+) {
+    // Split into word chunks preserving trailing/leading single spaces so flex-wrap lines flow cleanly.
+    let mut start = 0usize;
+    for (idx, ch) in part.char_indices() {
+        if ch == ' ' {
+            let end = idx + 1;
+            if end > start {
+                line_tokens.push(FlatInlineToken::Word {
+                    text: part[start..end].to_owned(),
+                    bold,
+                    italic,
+                });
+            }
+            start = end;
+        }
+    }
+    if start < part.len() {
+        line_tokens.push(FlatInlineToken::Word {
+            text: part[start..].to_owned(),
+            bold,
+            italic,
+        });
+    }
+}
+
 fn push_text_with_newlines(
     s: &str,
     bold: bool,
     italic: bool,
+    own_user_id: Option<&str>,
+    own_display_name: Option<&str>,
     lines: &mut Vec<Vec<FlatInlineToken>>,
 ) {
     let mut parts = s.split('\n').peekable();
     while let Some(part) = parts.next() {
         if !part.is_empty() {
-            // Split into word chunks preserving trailing/leading single spaces so flex-wrap lines flow cleanly.
-            let mut start = 0usize;
-            for (idx, ch) in part.char_indices() {
-                if ch == ' ' {
-                    let end = idx + 1;
-                    if end > start {
-                        lines.last_mut().unwrap().push(FlatInlineToken::Word {
-                            text: part[start..end].to_owned(),
-                            bold,
+            let line_tokens = lines.last_mut().unwrap();
+            for seg in split_text_with_mentions(part, own_user_id, own_display_name) {
+                match seg {
+                    MentionTextPart::Plain(plain) => {
+                        push_plain_word_chunks(&plain, bold, italic, line_tokens);
+                    }
+                    MentionTextPart::Mention { text, is_self } => {
+                        line_tokens.push(FlatInlineToken::Mention {
+                            text,
+                            is_self,
                             italic,
                         });
                     }
-                    start = end;
                 }
-            }
-            if start < part.len() {
-                lines.last_mut().unwrap().push(FlatInlineToken::Word {
-                    text: part[start..].to_owned(),
-                    bold,
-                    italic,
-                });
             }
         }
         if parts.peek().is_some() {
@@ -212,13 +364,21 @@ fn flatten_inline_spans(
     spans: &[InlineSpan],
     bold: bool,
     italic: bool,
+    own_user_id: Option<&str>,
+    own_display_name: Option<&str>,
     lines: &mut Vec<Vec<FlatInlineToken>>,
 ) {
     for span in spans {
         match span {
-            InlineSpan::Text(t) => push_text_with_newlines(t, bold, italic, lines),
-            InlineSpan::Bold(inner) => flatten_inline_spans(inner, true, italic, lines),
-            InlineSpan::Italic(inner) => flatten_inline_spans(inner, bold, true, lines),
+            InlineSpan::Text(t) => {
+                push_text_with_newlines(t, bold, italic, own_user_id, own_display_name, lines)
+            }
+            InlineSpan::Bold(inner) => {
+                flatten_inline_spans(inner, true, italic, own_user_id, own_display_name, lines)
+            }
+            InlineSpan::Italic(inner) => {
+                flatten_inline_spans(inner, bold, true, own_user_id, own_display_name, lines)
+            }
             InlineSpan::InlineCode(code) => {
                 lines
                     .last_mut()
@@ -242,7 +402,8 @@ fn flatten_inline_spans(
 }
 
 /// Renders a Matrix message body with safe monochrome Markdown, clickable `https://` links,
-/// fenced code blocks (`[COPY]`), and inline / jumbo MSC2545 custom emojis.
+/// fenced code blocks (`[COPY]`), inline / jumbo MSC2545 custom emojis, and `@mention` highlights.
+#[allow(clippy::too_many_arguments)]
 pub fn render_markdown_message(
     shell: &mut RatrixShell,
     event_id: &str,
@@ -250,10 +411,13 @@ pub fn render_markdown_message(
     body: &str,
     inline_emotes: &BTreeMap<String, String>,
     room_emoticons: &BTreeMap<String, ResolvedPackEntry>,
+    own_user_id: Option<&str>,
+    own_display_name: Option<&str>,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let parsed = parse_message_markdown(body, inline_emotes, room_emoticons);
-    if !parsed.has_rich_formatting {
+    let has_mentions = text_contains_mention(body);
+    if !parsed.has_rich_formatting && !has_mentions {
         return div()
             .font_family(typography::FONT_UI_SANS)
             .text_size(px(typography::TEXT_BASE))
@@ -334,7 +498,14 @@ pub fn render_markdown_message(
             }
             MarkdownBlock::Paragraph(spans) => {
                 let mut lines = vec![Vec::new()];
-                flatten_inline_spans(&spans, false, false, &mut lines);
+                flatten_inline_spans(
+                    &spans,
+                    false,
+                    false,
+                    own_user_id,
+                    own_display_name,
+                    &mut lines,
+                );
                 for (line_idx, tokens) in lines.into_iter().enumerate() {
                     if tokens.is_empty() {
                         block_els.push(div().h(px(spacing::SPACE_1)).into_any_element());
@@ -355,6 +526,33 @@ pub fn render_markdown_message(
                                             palette::TEXT_PRIMARY
                                         }))
                                         .when(bold, |d| d.font_weight(FontWeight::BOLD))
+                                        .when(italic, |d| d.italic())
+                                        .child(SharedString::from(text))
+                                        .into_any_element(),
+                                );
+                            }
+                            FlatInlineToken::Mention {
+                                text,
+                                is_self,
+                                italic,
+                            } => {
+                                let chip = if is_self {
+                                    div()
+                                        .px(px(spacing::SPACE_1))
+                                        .bg(mono_rgb(palette::PURE_WHITE))
+                                        .text_color(mono_rgb(palette::INVERT_FG))
+                                } else {
+                                    div()
+                                        .px(px(spacing::SPACE_1))
+                                        .bg(mono_rgb(palette::BG_ELEVATED))
+                                        .border_1()
+                                        .border_color(mono_rgb(palette::BORDER_STRONG))
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                };
+                                row_els.push(
+                                    chip.font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_SM))
+                                        .font_weight(FontWeight::BOLD)
                                         .when(italic, |d| d.italic())
                                         .child(SharedString::from(text))
                                         .into_any_element(),
@@ -435,7 +633,10 @@ mod tests {
 
     use ratrix_core::{ImagePackEntry, ImagePackUsage, PackScope, ResolvedPackEntry};
 
-    use super::{tokenize_message_lines, InlineSegment};
+    use super::{
+        split_text_with_mentions, text_contains_mention, tokenize_message_lines, InlineSegment,
+        MentionTextPart,
+    };
 
     fn room_emote(sc: &str, mxc: &str) -> (String, ResolvedPackEntry) {
         (
@@ -500,6 +701,48 @@ mod tests {
         assert_eq!(
             mixed.lines[1],
             vec![InlineSegment::Text("std::io".to_owned())]
+        );
+    }
+
+    #[test]
+    fn split_text_with_mentions_highlights_mxids_and_localparts_and_ignores_emails() {
+        assert!(!text_contains_mention("mail user@example.com please"));
+        assert!(text_contains_mention("hey @alice:hs, check @bob!"));
+
+        let parts = split_text_with_mentions(
+            "hi @alice:hs, ping @bob and user@example.com!",
+            Some("@alice:hs"),
+            Some("Alice"),
+        );
+        assert_eq!(
+            parts,
+            vec![
+                MentionTextPart::Plain("hi ".to_owned()),
+                MentionTextPart::Mention {
+                    text: "@alice:hs".to_owned(),
+                    is_self: true,
+                },
+                MentionTextPart::Plain(", ping ".to_owned()),
+                MentionTextPart::Mention {
+                    text: "@bob".to_owned(),
+                    is_self: false,
+                },
+                MentionTextPart::Plain(" and user@example.com!".to_owned()),
+            ]
+        );
+
+        let local_self =
+            split_text_with_mentions("hello @alice!", Some("@alice:hs"), Some("Alice"));
+        assert_eq!(
+            local_self,
+            vec![
+                MentionTextPart::Plain("hello ".to_owned()),
+                MentionTextPart::Mention {
+                    text: "@alice".to_owned(),
+                    is_self: true,
+                },
+                MentionTextPart::Plain("!".to_owned()),
+            ]
         );
     }
 }

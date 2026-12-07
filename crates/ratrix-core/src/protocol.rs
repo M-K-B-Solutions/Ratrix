@@ -15,7 +15,7 @@ use crate::{
         DmPeerStatus, HomeserverAuthDiscovery, LayoutMode, PendingInvite, RecoveryState,
         RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot,
         RoomSettingsSnapshot, SecretString, SessionMeta, SpaceChildPreview, SpaceItem,
-        SyncLifecycle, TimelineEventItem, UserSearchResult, VerificationSession,
+        SyncLifecycle, TimelineEventItem, TypingUser, UserSearchResult, VerificationSession,
     },
     image_pack::{ImagePack, ImagePackUsage},
     soundboard_pack::SoundboardPack,
@@ -218,6 +218,14 @@ pub enum CoreCommand {
     FetchPrivateImagePreview {
         room_id: String,
         event_id: String,
+    },
+    SetTyping {
+        room_id: String,
+        typing: bool,
+    },
+    MarkRoomAsRead {
+        room_id: String,
+        event_id: Option<String>,
     },
 
     // --- MSC2545 Custom Emojis, Stickers & Public Media Cache ---
@@ -477,6 +485,15 @@ pub enum BackendEvent {
         reason: String,
     },
     CacheStatsUpdated(CacheStats),
+    TypingUsersUpdated {
+        room_id: String,
+        users: Vec<TypingUser>,
+    },
+    RoomReadStateUpdated {
+        room_id: String,
+        last_read_event_id: Option<String>,
+        receipts_by_event: Option<BTreeMap<String, Vec<TypingUser>>>,
+    },
     Error {
         scope: String,
         message: String,
@@ -693,6 +710,14 @@ pub enum BackendEffect {
     FetchPrivateImagePreview {
         room_id: String,
         event_id: String,
+    },
+    SetTyping {
+        room_id: String,
+        typing: bool,
+    },
+    MarkRoomAsRead {
+        room_id: String,
+        event_id: Option<String>,
     },
     RecoverEncryption {
         recovery_key: SecretString,

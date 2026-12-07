@@ -38,6 +38,7 @@ use matrix_sdk::{
     ruma::{
         api::{
             client::{
+                receipt::create_receipt::v3::ReceiptType as CreateReceiptType,
                 room::create_room::{
                     v3::{CreationContent, Request as CreateRoomApiRequest, RoomPreset},
                     RoomPowerLevelsContentOverride,
@@ -52,8 +53,10 @@ use matrix_sdk::{
         },
         events::{
             call::member::CallMemberEventContent,
+            fully_read::FullyReadEventContent,
             key::verification::{request::ToDeviceKeyVerificationRequestEvent, VerificationMethod},
             reaction::{OriginalSyncReactionEvent, ReactionEventContent, SyncReactionEvent},
+            receipt::{ReceiptEventContent, ReceiptThread, ReceiptType},
             relation::{Annotation, Thread},
             room::{
                 canonical_alias::RoomCanonicalAliasEventContent,
@@ -74,9 +77,10 @@ use matrix_sdk::{
             sticker::{
                 OriginalSyncStickerEvent, StickerEventContent, StickerMediaSource, SyncStickerEvent,
             },
+            typing::TypingEventContent,
             AnyGlobalAccountDataEvent, AnyInitialStateEvent, AnySyncMessageLikeEvent,
             AnySyncStateEvent, AnySyncTimelineEvent, GlobalAccountDataEventType, InitialStateEvent,
-            StateEventType,
+            Mentions, StateEventType, SyncEphemeralRoomEvent,
         },
         room::RoomType,
         serde::Raw,
@@ -108,15 +112,15 @@ use crate::{
     },
     cache::MAX_PUBLIC_SINGLE_ASSET_BYTES,
     domain::{
-        classify_member_role, compute_room_settings_permissions, format_display_label,
-        normalize_user_search_query, parse_matrix_join_target, sort_room_members,
-        validate_matrix_user_id, validate_room_alias, validate_room_id,
+        classify_member_role, compute_room_settings_permissions, extract_mentioned_user_ids,
+        format_display_label, normalize_user_search_query, parse_matrix_join_target,
+        sort_room_members, validate_matrix_user_id, validate_room_alias, validate_room_id,
         validate_space_avatar_bytes, validate_space_invite_list, AttachmentMeta, DeliveryState,
         DmPeerStatus, HomeserverAuthDiscovery, PendingInvite, RecoveryState, ReplyPreview,
         RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind, RoomMemberItem,
         RoomMemberMembership, RoomMembersSnapshot, RoomSettingsSnapshot, SasEmoji, SecretString,
         SessionMeta, SpaceChildPreview, SpaceItem, StickerMeta, SyncLifecycle, TimelineEventItem,
-        TimelinePayload, UserSearchResult, VerificationSession, VerificationStage,
+        TimelinePayload, TypingUser, UserSearchResult, VerificationSession, VerificationStage,
         DEFAULT_USER_SEARCH_LIMIT, MAX_SPACE_AVATAR_BYTES, MAX_USER_SEARCH_LIMIT,
         SYNTHETIC_DM_SPACE_ID,
     },
@@ -151,6 +155,8 @@ const OAUTH_LOGIN_TIMEOUT_SECS: u64 = 300;
 const PUBLIC_MEDIA_DOWNLOAD_TIMEOUT_SECS: u64 = 15;
 const SPACE_HIERARCHY_CACHE_TTL_SECS: u64 = 30;
 const SPACE_HIERARCHY_ERROR_COOLDOWN_SECS: u64 = 10;
+const TYPING_DEBOUNCE_WINDOW: Duration = Duration::from_secs(4);
+const MAX_RECEIPT_EVENTS_PER_ROOM: usize = 64;
 
 #[inline]
 fn is_voice_room_type(room_type: Option<&RoomType>) -> bool {
@@ -354,6 +360,7 @@ impl Drop for ActiveSdkSession {
 pub struct MatrixSdkBackend {
     active: Arc<RwLock<Option<ActiveSdkSession>>>,
     pending_oauth: Arc<RwLock<Option<PendingOAuthState>>>,
+    typing_debounce: Arc<StdMutex<HashMap<String, (bool, Instant)>>>,
 }
 
 fn map_sdk_recovery_state(state: SdkRecoveryState) -> RecoveryState {
@@ -1241,6 +1248,10 @@ impl MatrixBackend for MatrixSdkBackend {
 
     async fn logout(&self) -> Result<(), BackendError> {
         let _ = self.cancel_oauth_login().await;
+        self.typing_debounce
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         let prev = {
             let mut guard = self.active.write().await;
             guard.take()
@@ -1276,6 +1287,10 @@ impl MatrixBackend for MatrixSdkBackend {
     }
 
     async fn shutdown(&self) -> Result<(), BackendError> {
+        self.typing_debounce
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         self.stop_existing_session().await;
         Ok(())
     }
@@ -2734,6 +2749,38 @@ impl MatrixBackend for MatrixSdkBackend {
                 }
             }
 
+            let mut last_read_event_id = room
+                .account_data_static::<FullyReadEventContent>()
+                .await
+                .ok()
+                .flatten()
+                .and_then(|raw| raw.deserialize().ok())
+                .map(|ev| ev.content.event_id.to_string());
+            if last_read_event_id.is_none() {
+                if let Some(me) = client.user_id() {
+                    if let Ok(Some((eid, _))) = room
+                        .load_user_receipt(ReceiptType::Read, &ReceiptThread::Unthreaded, me)
+                        .await
+                    {
+                        last_read_event_id = Some(eid.to_string());
+                    } else if let Ok(Some((eid, _))) = room
+                        .load_user_receipt(ReceiptType::ReadPrivate, &ReceiptThread::Unthreaded, me)
+                        .await
+                    {
+                        last_read_event_id = Some(eid.to_string());
+                    }
+                }
+            }
+            if let Some(last_read) = last_read_event_id {
+                let _ = evt_tx
+                    .send_async(BackendEvent::RoomReadStateUpdated {
+                        room_id: room_id_owned.clone(),
+                        last_read_event_id: Some(last_read),
+                        receipts_by_event: None,
+                    })
+                    .await;
+            }
+
             Ok(PaginatedBatch {
                 items,
                 has_more_back: resp.end.is_some(),
@@ -2743,92 +2790,113 @@ impl MatrixBackend for MatrixSdkBackend {
     }
 
     async fn send_message(&self, req: SendMessageRequest) -> Result<String, BackendError> {
-        self.with_client(|client, _maps, _evt_tx, _hs| async move {
-            let parsed_room = RoomId::parse(&req.room_id).map_err(|e| {
-                BackendError::InvalidInput(format!("invalid room_id `{}`: {e}", req.room_id))
-            })?;
-            let room = client
-                .get_room(&parsed_room)
-                .ok_or_else(|| BackendError::RoomNotFound(req.room_id.clone()))?;
+        let room_id_for_debounce = req.room_id.clone();
+        let event_id = self
+            .with_client(|client, _maps, _evt_tx, _hs| async move {
+                let parsed_room = RoomId::parse(&req.room_id).map_err(|e| {
+                    BackendError::InvalidInput(format!("invalid room_id `{}`: {e}", req.room_id))
+                })?;
+                let room = client
+                    .get_room(&parsed_room)
+                    .ok_or_else(|| BackendError::RoomNotFound(req.room_id.clone()))?;
 
-            let base_content = match req.formatted_html.as_deref() {
-                Some(html) => RoomMessageEventContentWithoutRelation::text_html(&req.body, html),
-                None => RoomMessageEventContentWithoutRelation::text_plain(&req.body),
-            };
+                let base_content = match req.formatted_html.as_deref() {
+                    Some(html) => {
+                        RoomMessageEventContentWithoutRelation::text_html(&req.body, html)
+                    }
+                    None => RoomMessageEventContentWithoutRelation::text_plain(&req.body),
+                };
 
-            let content: RoomMessageEventContent = match (
-                req.thread_root_event_id.as_deref(),
-                req.reply_to_event_id.as_deref(),
-            ) {
-                (Some(root_str), maybe_reply_str) => {
-                    let target_str = maybe_reply_str.unwrap_or(root_str);
-                    let target_id = EventId::parse(target_str).map_err(|e| {
-                        BackendError::InvalidInput(format!("invalid event_id `{target_str}`: {e}"))
-                    })?;
-                    let is_reply = if maybe_reply_str.is_some() {
-                        ReplyWithinThread::Yes
-                    } else {
-                        ReplyWithinThread::No
-                    };
-                    match room
-                        .make_reply_event(
-                            base_content.clone(),
+                let mut content: RoomMessageEventContent = match (
+                    req.thread_root_event_id.as_deref(),
+                    req.reply_to_event_id.as_deref(),
+                ) {
+                    (Some(root_str), maybe_reply_str) => {
+                        let target_str = maybe_reply_str.unwrap_or(root_str);
+                        let target_id = EventId::parse(target_str).map_err(|e| {
+                            BackendError::InvalidInput(format!(
+                                "invalid event_id `{target_str}`: {e}"
+                            ))
+                        })?;
+                        let is_reply = if maybe_reply_str.is_some() {
+                            ReplyWithinThread::Yes
+                        } else {
+                            ReplyWithinThread::No
+                        };
+                        match room
+                            .make_reply_event(
+                                base_content.clone(),
+                                Reply {
+                                    event_id: target_id.clone(),
+                                    enforce_thread: EnforceThread::Threaded(is_reply),
+                                    add_mentions: AddMentions::Yes,
+                                },
+                            )
+                            .await
+                        {
+                            Ok(built) => built,
+                            Err(_) => {
+                                let root_id = EventId::parse(root_str).map_err(|e| {
+                                    BackendError::InvalidInput(format!(
+                                        "invalid root `{root_str}`: {e}"
+                                    ))
+                                })?;
+                                let mut fallback = match req.formatted_html.as_deref() {
+                                    Some(html) => {
+                                        RoomMessageEventContent::text_html(&req.body, html)
+                                    }
+                                    None => RoomMessageEventContent::text_plain(&req.body),
+                                };
+                                fallback.relates_to =
+                                    Some(Relation::Thread(Thread::plain(root_id, target_id)));
+                                fallback
+                            }
+                        }
+                    }
+                    (None, Some(reply_str)) => {
+                        let reply_id = EventId::parse(reply_str).map_err(|e| {
+                            BackendError::InvalidInput(format!("invalid reply `{reply_str}`: {e}"))
+                        })?;
+                        room.make_reply_event(
+                            base_content,
                             Reply {
-                                event_id: target_id.clone(),
-                                enforce_thread: EnforceThread::Threaded(is_reply),
+                                event_id: reply_id,
+                                enforce_thread: EnforceThread::MaybeThreaded,
                                 add_mentions: AddMentions::Yes,
                             },
                         )
                         .await
-                    {
-                        Ok(built) => built,
-                        Err(_) => {
-                            let root_id = EventId::parse(root_str).map_err(|e| {
-                                BackendError::InvalidInput(format!(
-                                    "invalid root `{root_str}`: {e}"
-                                ))
-                            })?;
-                            let mut fallback = match req.formatted_html.as_deref() {
-                                Some(html) => RoomMessageEventContent::text_html(&req.body, html),
-                                None => RoomMessageEventContent::text_plain(&req.body),
-                            };
-                            fallback.relates_to =
-                                Some(Relation::Thread(Thread::plain(root_id, target_id)));
-                            fallback
-                        }
+                        .map_err(|e| BackendError::Protocol(e.to_string()))?
                     }
+                    (None, None) => match req.formatted_html.as_deref() {
+                        Some(html) => RoomMessageEventContent::text_html(&req.body, html),
+                        None => RoomMessageEventContent::text_plain(&req.body),
+                    },
+                };
+
+                let mentioned_ids: Vec<OwnedUserId> = extract_mentioned_user_ids(&req.body)
+                    .into_iter()
+                    .filter_map(|id| UserId::parse(&id).ok())
+                    .collect();
+                if !mentioned_ids.is_empty() {
+                    content = content.add_mentions(Mentions::with_user_ids(mentioned_ids));
                 }
-                (None, Some(reply_str)) => {
-                    let reply_id = EventId::parse(reply_str).map_err(|e| {
-                        BackendError::InvalidInput(format!("invalid reply `{reply_str}`: {e}"))
-                    })?;
-                    room.make_reply_event(
-                        base_content,
-                        Reply {
-                            event_id: reply_id,
-                            enforce_thread: EnforceThread::MaybeThreaded,
-                            add_mentions: AddMentions::Yes,
-                        },
-                    )
+
+                let txn_id: &TransactionId = req.client_txn_id.as_str().into();
+                let resp = room
+                    .send(content)
+                    .with_transaction_id(txn_id.into())
                     .await
-                    .map_err(|e| BackendError::Protocol(e.to_string()))?
-                }
-                (None, None) => match req.formatted_html.as_deref() {
-                    Some(html) => RoomMessageEventContent::text_html(&req.body, html),
-                    None => RoomMessageEventContent::text_plain(&req.body),
-                },
-            };
+                    .map_err(|e| BackendError::Protocol(e.to_string()))?;
 
-            let txn_id: &TransactionId = req.client_txn_id.as_str().into();
-            let resp = room
-                .send(content)
-                .with_transaction_id(txn_id.into())
-                .await
-                .map_err(|e| BackendError::Protocol(e.to_string()))?;
-
-            Ok(resp.response.event_id.to_string())
-        })
-        .await
+                Ok(resp.response.event_id.to_string())
+            })
+            .await?;
+        self.typing_debounce
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&room_id_for_debounce);
+        Ok(event_id)
     }
 
     async fn toggle_reaction(
@@ -3493,6 +3561,102 @@ impl MatrixBackend for MatrixSdkBackend {
         })
         .await
     }
+
+    async fn set_typing(&self, room_id: &str, typing: bool) -> Result<(), BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        if room_id_owned.is_empty() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        {
+            let guard = self
+                .typing_debounce
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(&(prev_typing, prev_ts)) = guard.get(&room_id_owned) {
+                if typing && prev_typing && now.duration_since(prev_ts) < TYPING_DEBOUNCE_WINDOW {
+                    return Ok(());
+                }
+                if !typing && !prev_typing {
+                    return Ok(());
+                }
+            } else if !typing {
+                return Ok(());
+            }
+        }
+
+        let room_id_for_call = room_id_owned.clone();
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let parsed_room = RoomId::parse(&room_id_for_call).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_for_call}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_for_call.clone()))?;
+            room.typing_notice(typing)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            Ok(())
+        })
+        .await?;
+
+        self.typing_debounce
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(room_id_owned, (typing, Instant::now()));
+        Ok(())
+    }
+
+    async fn mark_room_as_read(
+        &self,
+        room_id: &str,
+        event_id: Option<&str>,
+    ) -> Result<Option<String>, BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        let event_id_owned = event_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.with_client(|client, _maps, evt_tx, _hs| async move {
+            let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+
+            let target_event_id: Option<OwnedEventId> = match event_id_owned {
+                Some(raw) => Some(EventId::parse(&raw).map_err(|e| {
+                    BackendError::InvalidInput(format!("invalid event_id `{raw}`: {e}"))
+                })?),
+                None => room.latest_event().event_id(),
+            };
+
+            let Some(eid) = target_event_id else {
+                return Ok(None);
+            };
+
+            room.send_single_receipt(
+                CreateReceiptType::Read,
+                ReceiptThread::Unthreaded,
+                eid.clone(),
+            )
+            .await
+            .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            let _ = room
+                .send_single_receipt(
+                    CreateReceiptType::FullyRead,
+                    ReceiptThread::Unthreaded,
+                    eid.clone(),
+                )
+                .await;
+
+            emit_topology_snapshot(&client, &evt_tx).await;
+            Ok(Some(eid.to_string()))
+        })
+        .await
+    }
 }
 
 fn clean_session_store_files(store_dir: &Path) {
@@ -3828,6 +3992,134 @@ fn register_client_handlers(
                         .await
                     {
                         track_verification_request(client, req, maps, evt_tx).await;
+                    }
+                }
+            },
+        );
+    }
+
+    // 8. Live ephemeral typing notices (`m.typing`)
+    {
+        let maps = Arc::clone(maps);
+        let evt_tx = evt_tx.clone();
+        client.add_event_handler(
+            move |ev: SyncEphemeralRoomEvent<TypingEventContent>, room: Room, client: Client| {
+                let maps = Arc::clone(&maps);
+                let evt_tx = evt_tx.clone();
+                async move {
+                    let own_user_id = client.user_id();
+                    let mut member_name_cache: HashMap<OwnedUserId, Option<String>> =
+                        HashMap::new();
+                    let mut users = Vec::new();
+                    for uid in &ev.content.user_ids {
+                        if own_user_id.is_some_and(|me| me == uid) {
+                            continue;
+                        }
+                        let resolved = resolve_member_display_name_cached(
+                            Some(&room),
+                            uid,
+                            &mut member_name_cache,
+                            &maps,
+                        )
+                        .await;
+                        let uid_str = uid.to_string();
+                        let display_name = format_display_label(resolved.as_deref(), &uid_str);
+                        users.push(TypingUser {
+                            user_id: uid_str,
+                            display_name,
+                        });
+                    }
+                    users.sort_by(|a, b| {
+                        a.display_name
+                            .to_ascii_lowercase()
+                            .cmp(&b.display_name.to_ascii_lowercase())
+                            .then_with(|| a.user_id.cmp(&b.user_id))
+                    });
+                    let _ = evt_tx
+                        .send_async(BackendEvent::TypingUsersUpdated {
+                            room_id: room.room_id().to_string(),
+                            users,
+                        })
+                        .await;
+                }
+            },
+        );
+    }
+
+    // 9. Live ephemeral read receipts (`m.receipt`)
+    {
+        let maps = Arc::clone(maps);
+        let evt_tx = evt_tx.clone();
+        client.add_event_handler(
+            move |ev: SyncEphemeralRoomEvent<ReceiptEventContent>, room: Room, client: Client| {
+                let maps = Arc::clone(&maps);
+                let evt_tx = evt_tx.clone();
+                async move {
+                    let own_user_id = client.user_id();
+                    let mut member_name_cache: HashMap<OwnedUserId, Option<String>> =
+                        HashMap::new();
+                    let mut last_read_event_id: Option<String> = None;
+                    let mut receipts_by_event: BTreeMap<String, Vec<TypingUser>> = BTreeMap::new();
+
+                    for (event_id, receipts) in &ev.content.0 {
+                        let eid_str = event_id.to_string();
+                        if let Some(me) = own_user_id {
+                            if receipts
+                                .get(&ReceiptType::Read)
+                                .is_some_and(|users| users.contains_key(me))
+                                || receipts
+                                    .get(&ReceiptType::ReadPrivate)
+                                    .is_some_and(|users| users.contains_key(me))
+                            {
+                                last_read_event_id = Some(eid_str.clone());
+                            }
+                        }
+
+                        if let Some(read_users) = receipts.get(&ReceiptType::Read) {
+                            let mut remote_users = Vec::new();
+                            for uid in read_users.keys() {
+                                if own_user_id.is_some_and(|me| me == uid) {
+                                    continue;
+                                }
+                                let resolved = resolve_member_display_name_cached(
+                                    Some(&room),
+                                    uid,
+                                    &mut member_name_cache,
+                                    &maps,
+                                )
+                                .await;
+                                let uid_str = uid.to_string();
+                                let display_name =
+                                    format_display_label(resolved.as_deref(), &uid_str);
+                                remote_users.push(TypingUser {
+                                    user_id: uid_str,
+                                    display_name,
+                                });
+                            }
+                            if !remote_users.is_empty() {
+                                remote_users.sort_by(|a, b| {
+                                    a.display_name
+                                        .to_ascii_lowercase()
+                                        .cmp(&b.display_name.to_ascii_lowercase())
+                                        .then_with(|| a.user_id.cmp(&b.user_id))
+                                });
+                                receipts_by_event.insert(eid_str, remote_users);
+                                while receipts_by_event.len() > MAX_RECEIPT_EVENTS_PER_ROOM {
+                                    receipts_by_event.pop_first();
+                                }
+                            }
+                        }
+                    }
+
+                    if last_read_event_id.is_some() || !receipts_by_event.is_empty() {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomReadStateUpdated {
+                                room_id: room.room_id().to_string(),
+                                last_read_event_id,
+                                receipts_by_event: (!receipts_by_event.is_empty())
+                                    .then_some(receipts_by_event),
+                            })
+                            .await;
                     }
                 }
             },
@@ -4342,6 +4634,10 @@ async fn build_native_sliding_sync(
         ]);
 
     let (e2ee, to_device, account_data) = build_native_sliding_sync_extensions();
+    let mut typing = sliding_sync_v5::request::Typing::default();
+    typing.enabled = Some(true);
+    let mut receipts = sliding_sync_v5::request::Receipts::default();
+    receipts.enabled = Some(true);
 
     client
         .sliding_sync("ratrix-main")?
@@ -4349,6 +4645,8 @@ async fn build_native_sliding_sync(
         .with_e2ee_extension(e2ee)
         .with_to_device_extension(to_device)
         .with_account_data_extension(account_data)
+        .with_typing_extension(typing)
+        .with_receipt_extension(receipts)
         .add_list(list)
         .build()
         .await

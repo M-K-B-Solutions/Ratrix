@@ -1260,6 +1260,166 @@ pub fn compute_room_settings_permissions(
     }
 }
 
+/// Active typing participant in a room (`m.typing`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypingUser {
+    pub user_id: String,
+    pub display_name: String,
+}
+
+/// Per-room read receipt and `"NEW MESSAGES"` divider tracking state.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RoomReadState {
+    /// Last event ID confirmed read by the local user (m.read / m.fully_read).
+    pub last_read_event_id: Option<String>,
+    /// Frozen event ID directly preceding unread messages when entering a room,
+    /// allowing the UI to render a `"NEW MESSAGES"` divider after this event
+    /// until marked read or dismissed.
+    pub unread_divider_after_event_id: Option<String>,
+    /// Bounded map of event_id -> remote users whose latest m.read receipt is on that event.
+    pub receipts_by_event: BTreeMap<String, Vec<TypingUser>>,
+}
+
+/// Formats a concise human-readable typing indicator summary for a room.
+pub fn format_typing_summary(users: &[TypingUser]) -> Option<String> {
+    let label = |u: &TypingUser| -> String {
+        let trimmed = u.display_name.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_owned()
+        } else {
+            mxid_localpart(&u.user_id).to_owned()
+        }
+    };
+
+    match users {
+        [] => None,
+        [first] => Some(format!("{} is typing...", label(first))),
+        [first, second] => Some(format!(
+            "{} and {} are typing...",
+            label(first),
+            label(second)
+        )),
+        [first, second, rest @ ..] => {
+            let n = rest.len();
+            let suffix = if n == 1 {
+                "1 other".to_owned()
+            } else {
+                format!("{n} others")
+            };
+            Some(format!(
+                "{}, {}, and {suffix} are typing...",
+                label(first),
+                label(second)
+            ))
+        }
+    }
+}
+
+const MAX_MENTIONED_USER_IDS: usize = 64;
+
+#[inline]
+fn is_mention_boundary_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '-'
+}
+
+#[inline]
+fn is_trailing_mention_punct(c: char) -> bool {
+    matches!(c, '.' | ',' | '!' | '?' | ')' | ']' | ';' | ':')
+}
+
+/// Scans `body` for well-formed Matrix user IDs (`@localpart:server`), respecting token
+/// boundaries, stripping trailing sentence punctuation, deduplicating in first-seen order,
+/// and capping at 64 entries.
+pub fn extract_mentioned_user_ids(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for (idx, ch) in body.char_indices() {
+        if ch != '@' {
+            continue;
+        }
+        let prev_char = body[..idx].chars().next_back();
+        if prev_char.is_some_and(is_mention_boundary_word_char) {
+            continue;
+        }
+        let rest = &body[idx..];
+        let end_offset = rest
+            .char_indices()
+            .find(|&(_, c)| {
+                c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'' | '`')
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(rest.len());
+        let mut candidate = &rest[..end_offset];
+        while let Some(last) = candidate.chars().next_back() {
+            if !is_trailing_mention_punct(last) {
+                break;
+            }
+            if last == ']' && candidate.matches(']').count() <= candidate.matches('[').count() {
+                break;
+            }
+            candidate = &candidate[..candidate.len() - last.len_utf8()];
+        }
+        if let Ok(valid) = validate_matrix_user_id(candidate) {
+            if seen.insert(valid.clone()) {
+                out.push(valid);
+                if out.len() >= MAX_MENTIONED_USER_IDS {
+                    break;
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn contains_at_mention_token(body_lower: &str, needle: &str) -> bool {
+    let needle_trimmed = needle.trim();
+    if needle_trimmed.is_empty() {
+        return false;
+    }
+    let needle_lower = needle_trimmed.to_lowercase();
+    for (idx, ch) in body_lower.char_indices() {
+        if ch != '@' {
+            continue;
+        }
+        let prev_char = body_lower[..idx].chars().next_back();
+        if prev_char.is_some_and(is_mention_boundary_word_char) {
+            continue;
+        }
+        let after_at = &body_lower[idx + '@'.len_utf8()..];
+        if let Some(after_needle) = after_at.strip_prefix(&needle_lower) {
+            let next_char = after_needle.chars().next();
+            if next_char.is_none_or(|c| !is_mention_boundary_word_char(c)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if `body` mentions `user_id` by full MXID, `@localpart`, or `@display_name`.
+pub fn message_mentions_user(body: &str, user_id: &str, display_name: Option<&str>) -> bool {
+    if extract_mentioned_user_ids(body)
+        .iter()
+        .any(|id| id == user_id)
+    {
+        return true;
+    }
+    let body_lower = body.to_lowercase();
+    let localpart = mxid_localpart(user_id);
+    if !localpart.is_empty() && contains_at_mention_token(&body_lower, localpart) {
+        return true;
+    }
+    if let Some(dn) = display_name {
+        let trimmed = dn.trim();
+        if !trimmed.is_empty() && contains_at_mention_token(&body_lower, trimmed) {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1887,5 +2047,95 @@ mod tests {
         let json = serde_json::to_string(&snapshot).unwrap();
         let decoded: RoomSettingsSnapshot = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, snapshot);
+    }
+
+    #[test]
+    fn format_typing_summary_handles_zero_one_two_and_many_users() {
+        let user = |id: &str, name: &str| TypingUser {
+            user_id: id.to_owned(),
+            display_name: name.to_owned(),
+        };
+
+        assert_eq!(format_typing_summary(&[]), None);
+        assert_eq!(
+            format_typing_summary(&[user("@alice:hs", "Alice")]),
+            Some("Alice is typing...".to_owned())
+        );
+        assert_eq!(
+            format_typing_summary(&[user("@alice:hs", "  ")]),
+            Some("alice is typing...".to_owned())
+        );
+        assert_eq!(
+            format_typing_summary(&[user("@alice:hs", "Alice"), user("@bob:hs", "Bob")]),
+            Some("Alice and Bob are typing...".to_owned())
+        );
+        assert_eq!(
+            format_typing_summary(&[
+                user("@alice:hs", "Alice"),
+                user("@bob:hs", "Bob"),
+                user("@carol:hs", "Carol"),
+            ]),
+            Some("Alice, Bob, and 1 other are typing...".to_owned())
+        );
+        assert_eq!(
+            format_typing_summary(&[
+                user("@alice:hs", "Alice"),
+                user("@bob:hs", "Bob"),
+                user("@carol:hs", "Carol"),
+                user("@dave:hs", "Dave"),
+            ]),
+            Some("Alice, Bob, and 2 others are typing...".to_owned())
+        );
+    }
+
+    #[test]
+    fn extract_mentioned_user_ids_parses_dedups_and_rejects_emails() {
+        let body = "Hey @alice:matrix.org, cc (@bob:localhost:8008)! Also @alice:matrix.org. \
+                    Ignore foo@bar:8080 and not_a_user@example.org:443 and [@carol:hs]. \
+                    IPv6 [@v6:[::1]:8448] works.";
+        assert_eq!(
+            extract_mentioned_user_ids(body),
+            vec![
+                "@alice:matrix.org".to_owned(),
+                "@bob:localhost:8008".to_owned(),
+                "@carol:hs".to_owned(),
+                "@v6:[::1]:8448".to_owned(),
+            ]
+        );
+
+        let many = (0..80)
+            .map(|i| format!("@u{i}:hs"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(extract_mentioned_user_ids(&many).len(), 64);
+    }
+
+    #[test]
+    fn message_mentions_user_matches_mxid_localpart_and_display_name() {
+        assert!(message_mentions_user(
+            "ping @alice:matrix.org!",
+            "@alice:matrix.org",
+            Some("Alice Smith")
+        ));
+        assert!(message_mentions_user(
+            "hey @ALICE, check this",
+            "@alice:matrix.org",
+            Some("Alice Smith")
+        ));
+        assert!(message_mentions_user(
+            "cc @alice smith?",
+            "@alice:matrix.org",
+            Some("Alice Smith")
+        ));
+        assert!(!message_mentions_user(
+            "email foo@alice:matrix.org or @alicia",
+            "@alice:matrix.org",
+            Some("Alice Smith")
+        ));
+        assert!(!message_mentions_user(
+            "hello @",
+            "@alice:matrix.org",
+            Some("")
+        ));
     }
 }

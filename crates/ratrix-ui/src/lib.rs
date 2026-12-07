@@ -13,6 +13,7 @@ pub mod desktop_bridge;
 pub mod inline_content;
 pub mod layouts;
 pub mod media_assets;
+pub mod mention_autocomplete;
 pub mod modals;
 pub mod quick_jump;
 pub mod rtc_bridge;

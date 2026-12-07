@@ -15,11 +15,11 @@ use crate::{
         validate_matrix_user_id, validate_room_alias, validate_room_id, validate_space_invite_list,
         AuthState, DeliveryState, DmPeerStatus, E2eeBannerState, HomeserverAuthDiscovery,
         LayoutMode, PendingEdit, PendingInvite, ReactionGroup, RecoveryState, ReplyPreview,
-        RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot,
+        RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomReadState,
         RoomSettingsSnapshot, RoomTimelineState, SpaceChildPreview, SpaceItem, StickerMeta,
         SyncLifecycle, SystemSettings, ThreadSummary, TimelineEventItem, TimelinePayload,
-        UserSearchResult, VerificationSession, VerificationStage, DEFAULT_USER_SEARCH_LIMIT,
-        MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
+        TypingUser, UserSearchResult, VerificationSession, VerificationStage,
+        DEFAULT_USER_SEARCH_LIMIT, MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
         resolve_packs_for_room, validate_shortcode, ImagePack, ImagePackUsage, ResolvedRoomPacks,
@@ -83,6 +83,10 @@ pub struct AppState {
     pub room_soundboards: BTreeMap<String, BTreeMap<String, SoundboardPack>>,
     #[serde(default)]
     pub account_soundboard_rooms: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    pub typing_users: BTreeMap<String, Vec<TypingUser>>,
+    #[serde(default)]
+    pub room_read_states: BTreeMap<String, RoomReadState>,
     pub active_space_id: String,
     pub active_room_id: String,
     pub active_thread_root_id: Option<String>,
@@ -106,6 +110,8 @@ pub struct AppState {
     pending_select_space_id: Option<String>,
     #[serde(default, skip)]
     leaving_room_ids: BTreeSet<String>,
+    #[serde(default, skip)]
+    local_typing_room_id: Option<String>,
 }
 
 impl Default for AppState {
@@ -149,6 +155,8 @@ impl AppState {
             account_pack_rooms: BTreeMap::new(),
             room_soundboards: BTreeMap::new(),
             account_soundboard_rooms: BTreeMap::new(),
+            typing_users: BTreeMap::new(),
+            room_read_states: BTreeMap::new(),
             active_space_id: String::new(),
             active_room_id: String::new(),
             active_thread_root_id: None,
@@ -165,6 +173,7 @@ impl AppState {
             last_raw_loading_status: None,
             pending_select_space_id: None,
             leaving_room_ids: BTreeSet::new(),
+            local_typing_room_id: None,
         }
     }
 
@@ -363,6 +372,8 @@ impl AppState {
             account_pack_rooms: BTreeMap::new(),
             room_soundboards: BTreeMap::new(),
             account_soundboard_rooms: BTreeMap::new(),
+            typing_users: BTreeMap::new(),
+            room_read_states: BTreeMap::new(),
             active_space_id: "space-ratrix".to_owned(),
             active_room_id: "room-general".to_owned(),
             active_thread_root_id: None,
@@ -379,6 +390,7 @@ impl AppState {
             last_raw_loading_status: None,
             pending_select_space_id: None,
             leaving_room_ids: BTreeSet::new(),
+            local_typing_room_id: None,
         }
     }
 
@@ -430,6 +442,17 @@ impl AppState {
 
     pub fn room_settings_for(&self, room_id: &str) -> Option<&RoomSettingsSnapshot> {
         self.room_settings.get(room_id)
+    }
+
+    pub fn typing_users_for(&self, room_id: &str) -> &[TypingUser] {
+        self.typing_users
+            .get(room_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn room_read_state_for(&self, room_id: &str) -> Option<&RoomReadState> {
+        self.room_read_states.get(room_id)
     }
 
     pub fn unjoined_rooms_for_space(&self, space_id: &str) -> &[SpaceChildPreview] {
@@ -643,6 +666,31 @@ impl AppState {
         };
     }
 
+    fn maybe_freeze_unread_divider(&mut self, room_id: &str, force_if_has_last_read: bool) -> bool {
+        let Some(rs) = self.room_read_states.get_mut(room_id) else {
+            return false;
+        };
+        if rs.unread_divider_after_event_id.is_some() {
+            return false;
+        }
+        let Some(ref last_read) = rs.last_read_event_id else {
+            return false;
+        };
+        let should_freeze = force_if_has_last_read
+            || self.timelines.get(room_id).is_some_and(|tl| {
+                tl.items
+                    .iter()
+                    .position(|item| item.event_id == *last_read)
+                    .is_some_and(|idx| idx + 1 < tl.items.len())
+            });
+        if should_freeze {
+            rs.unread_divider_after_event_id = Some(last_read.clone());
+            true
+        } else {
+            false
+        }
+    }
+
     /// Pure deterministic reducer for incoming foreground UI [`CoreCommand`]s.
     pub fn reduce_command(&mut self, cmd: CoreCommand) -> ReduceOutcome {
         match cmd {
@@ -710,16 +758,30 @@ impl AppState {
                 }
             }
             CoreCommand::SelectRoom(room_id) => {
-                let Some(room_space_id) = self
+                let Some((room_space_id, target_had_unread)) = self
                     .rooms
                     .iter()
                     .find(|r| r.id == room_id)
-                    .map(|r| r.space_id.clone())
+                    .map(|r| (r.space_id.clone(), r.unread_count > 0))
                 else {
                     return ReduceOutcome::noop();
                 };
                 if self.active_room_id == room_id && self.active_space_id == room_space_id {
                     return ReduceOutcome::noop();
+                }
+                let prev_room_id = self.active_room_id.clone();
+                let mut effects = Vec::new();
+                if !prev_room_id.is_empty() && prev_room_id != room_id {
+                    if let Some(prev_rs) = self.room_read_states.get_mut(&prev_room_id) {
+                        prev_rs.unread_divider_after_event_id = None;
+                    }
+                    if self.local_typing_room_id.as_deref() == Some(prev_room_id.as_str()) {
+                        self.local_typing_room_id = None;
+                        effects.push(BackendEffect::SetTyping {
+                            room_id: prev_room_id,
+                            typing: false,
+                        });
+                    }
                 }
                 self.pending_select_space_id = None;
                 self.active_space_id = room_space_id;
@@ -733,9 +795,14 @@ impl AppState {
                 if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id) {
                     room.unread_count = 0;
                 }
+                self.maybe_freeze_unread_divider(&room_id, target_had_unread);
                 self.recompute_e2ee_banner();
                 self.reconcile_loading_toast();
-                ReduceOutcome::changed()
+                ReduceOutcome {
+                    state_changed: true,
+                    effects,
+                    edge_events: Vec::new(),
+                }
             }
             CoreCommand::SelectThread(thread_root) => {
                 if self.active_thread_root_id == thread_root {
@@ -1162,6 +1229,11 @@ impl AppState {
                 if self.loading_room_settings_id.as_deref() == Some(trimmed_room_id.as_str()) {
                     self.loading_room_settings_id = None;
                 }
+                self.typing_users.remove(&trimmed_room_id);
+                self.room_read_states.remove(&trimmed_room_id);
+                if self.local_typing_room_id.as_deref() == Some(trimmed_room_id.as_str()) {
+                    self.local_typing_room_id = None;
+                }
                 for space in &mut self.spaces {
                     space.child_room_ids.retain(|id| id != &trimmed_room_id);
                 }
@@ -1577,6 +1649,12 @@ impl AppState {
                 if self.active_room_id == room_id {
                     self.active_reply_to_id = None;
                 }
+                if self.local_typing_room_id.as_deref() == Some(room_id.as_str()) {
+                    self.local_typing_room_id = None;
+                }
+                if let Some(rs) = self.room_read_states.get_mut(&room_id) {
+                    rs.unread_divider_after_event_id = None;
+                }
 
                 ReduceOutcome::with_effect(
                     true,
@@ -1808,6 +1886,64 @@ impl AppState {
                 ReduceOutcome::with_effect(
                     false,
                     BackendEffect::FetchPrivateImagePreview { room_id, event_id },
+                )
+            }
+            CoreCommand::SetTyping { room_id, typing } => {
+                let trimmed = room_id.trim().to_owned();
+                if trimmed.is_empty() {
+                    return ReduceOutcome::noop();
+                }
+                if typing {
+                    self.local_typing_room_id = Some(trimmed.clone());
+                } else if self.local_typing_room_id.as_deref() == Some(trimmed.as_str()) {
+                    self.local_typing_room_id = None;
+                }
+                ReduceOutcome::with_effect(
+                    false,
+                    BackendEffect::SetTyping {
+                        room_id: trimmed,
+                        typing,
+                    },
+                )
+            }
+            CoreCommand::MarkRoomAsRead { room_id, event_id } => {
+                let trimmed = room_id.trim().to_owned();
+                if trimmed.is_empty() {
+                    return ReduceOutcome::noop();
+                }
+                let effective_event_id = event_id
+                    .and_then(|e| {
+                        let t = e.trim();
+                        (!t.is_empty()).then(|| t.to_owned())
+                    })
+                    .or_else(|| {
+                        self.timelines.get(&trimmed).and_then(|tl| {
+                            tl.items
+                                .iter()
+                                .rev()
+                                .find(|i| {
+                                    i.event_id.starts_with('$')
+                                        || matches!(i.delivery, DeliveryState::Sent)
+                                })
+                                .or_else(|| tl.items.last())
+                                .map(|i| i.event_id.clone())
+                        })
+                    });
+
+                let entry = self.room_read_states.entry(trimmed.clone()).or_default();
+                entry.unread_divider_after_event_id = None;
+                if let Some(ref eid) = effective_event_id {
+                    entry.last_read_event_id = Some(eid.clone());
+                }
+                if let Some(room) = self.rooms.iter_mut().find(|r| r.id == trimmed) {
+                    room.unread_count = 0;
+                }
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::MarkRoomAsRead {
+                        room_id: trimmed,
+                        event_id: effective_event_id,
+                    },
                 )
             }
             CoreCommand::FetchPublicMedia { mxc_uri } => {
@@ -2362,6 +2498,9 @@ impl AppState {
                 self.account_pack_rooms.clear();
                 self.room_soundboards.clear();
                 self.account_soundboard_rooms.clear();
+                self.typing_users.clear();
+                self.room_read_states.clear();
+                self.local_typing_room_id = None;
                 self.active_space_id.clear();
                 self.active_room_id.clear();
                 self.active_thread_root_id = None;
@@ -2447,6 +2586,9 @@ impl AppState {
                 self.loading_members_room_id = None;
                 self.room_settings.clear();
                 self.loading_room_settings_id = None;
+                self.typing_users.clear();
+                self.room_read_states.clear();
+                self.local_typing_room_id = None;
                 self.last_error = Some(reason.clone());
                 self.recompute_e2ee_banner();
                 ReduceOutcome {
@@ -2573,6 +2715,24 @@ impl AppState {
                     self.loading_room_settings_id = None;
                 }
 
+                let prev_typing_len = self.typing_users.len();
+                self.typing_users
+                    .retain(|room_id, _| active_room_ids.contains(room_id.as_str()));
+                let typing_pruned = self.typing_users.len() != prev_typing_len;
+
+                let prev_read_len = self.room_read_states.len();
+                self.room_read_states
+                    .retain(|room_id, _| active_room_ids.contains(room_id.as_str()));
+                let read_states_pruned = self.room_read_states.len() != prev_read_len;
+
+                if self
+                    .local_typing_room_id
+                    .as_deref()
+                    .is_some_and(|id| !active_room_ids.contains(id))
+                {
+                    self.local_typing_room_id = None;
+                }
+
                 let mut unparented_ids = Vec::new();
                 for room in &mut rooms {
                     if room.space_id.is_empty()
@@ -2632,6 +2792,8 @@ impl AppState {
                     || loading_members_cleared
                     || settings_pruned
                     || loading_settings_cleared
+                    || typing_pruned
+                    || read_states_pruned
                 {
                     changed = true;
                 }
@@ -3041,6 +3203,11 @@ impl AppState {
 
                 let mut changed =
                     self.upsert_timeline_items(&room_id, items, prepend_history, has_more_back);
+                if self.active_room_id == room_id
+                    && self.maybe_freeze_unread_divider(&room_id, false)
+                {
+                    changed = true;
+                }
                 if self.timeline_loading_room_id.as_deref() == Some(room_id.as_str()) {
                     self.timeline_loading_room_id = None;
                     changed = true;
@@ -3359,6 +3526,96 @@ impl AppState {
                 }
                 self.cache_stats = stats;
                 ReduceOutcome::changed()
+            }
+            BackendEvent::TypingUsersUpdated { room_id, users } => {
+                let own_user = self.auth.user_id();
+                let filtered: Vec<TypingUser> = users
+                    .into_iter()
+                    .filter(|u| own_user.is_none_or(|me| me != u.user_id.as_str()))
+                    .collect();
+                if filtered.is_empty() {
+                    if self.typing_users.remove(&room_id).is_some() {
+                        ReduceOutcome::changed()
+                    } else {
+                        ReduceOutcome::noop()
+                    }
+                } else if self.typing_users.get(&room_id) == Some(&filtered) {
+                    ReduceOutcome::noop()
+                } else {
+                    self.typing_users.insert(room_id, filtered);
+                    ReduceOutcome::changed()
+                }
+            }
+            BackendEvent::RoomReadStateUpdated {
+                room_id,
+                last_read_event_id,
+                receipts_by_event,
+            } => {
+                const MAX_RECEIPT_EVENTS_PER_ROOM: usize = 64;
+                let own_user = self.auth.user_id().map(str::to_owned);
+                let entry = self.room_read_states.entry(room_id).or_default();
+                let mut changed = false;
+
+                if let Some(eid) = last_read_event_id {
+                    if entry.last_read_event_id.as_ref() != Some(&eid) {
+                        entry.last_read_event_id = Some(eid);
+                        changed = true;
+                    }
+                }
+
+                if let Some(incoming) = receipts_by_event {
+                    let mut filtered_incoming: Vec<(String, Vec<TypingUser>)> =
+                        Vec::with_capacity(incoming.len());
+                    let mut moved_users: BTreeSet<String> = BTreeSet::new();
+                    for (eid, users) in incoming {
+                        let remote_users: Vec<TypingUser> = users
+                            .into_iter()
+                            .filter(|u| {
+                                own_user
+                                    .as_deref()
+                                    .is_none_or(|me| me != u.user_id.as_str())
+                            })
+                            .collect();
+                        for u in &remote_users {
+                            moved_users.insert(u.user_id.clone());
+                        }
+                        if !remote_users.is_empty() {
+                            filtered_incoming.push((eid, remote_users));
+                        }
+                    }
+
+                    if !moved_users.is_empty() {
+                        for existing_users in entry.receipts_by_event.values_mut() {
+                            let before = existing_users.len();
+                            existing_users.retain(|u| !moved_users.contains(&u.user_id));
+                            if existing_users.len() != before {
+                                changed = true;
+                            }
+                        }
+                        entry.receipts_by_event.retain(|_, users| !users.is_empty());
+                    }
+
+                    for (eid, users) in filtered_incoming {
+                        let slot = entry.receipts_by_event.entry(eid).or_default();
+                        for user in users {
+                            if !slot.iter().any(|u| u.user_id == user.user_id) {
+                                slot.push(user);
+                                changed = true;
+                            }
+                        }
+                    }
+
+                    while entry.receipts_by_event.len() > MAX_RECEIPT_EVENTS_PER_ROOM {
+                        entry.receipts_by_event.pop_first();
+                        changed = true;
+                    }
+                }
+
+                if changed {
+                    ReduceOutcome::changed()
+                } else {
+                    ReduceOutcome::noop()
+                }
             }
             BackendEvent::RoomImagePackUpdated {
                 room_id,
@@ -3849,7 +4106,8 @@ mod tests {
             AttachmentMeta, AuthState, DeliveryState, DmPeerStatus, E2eeBannerState,
             HomeserverAuthDiscovery, LayoutMode, RecoveryState, ReplyPreview, RoomItem, RoomKind,
             SasEmoji, SessionMeta, SpaceChildPreview, SpaceItem, SyncLifecycle, TimelineEventItem,
-            TimelinePayload, VerificationSession, VerificationStage, SYNTHETIC_DM_SPACE_ID,
+            TimelinePayload, TypingUser, VerificationSession, VerificationStage,
+            SYNTHETIC_DM_SPACE_ID,
         },
         protocol::{BackendEffect, BackendEvent, CoreCommand, CoreEvent},
         soundboard_pack::{SoundboardClipEntry, SoundboardPack},
@@ -7353,5 +7611,241 @@ mod tests {
         state.reduce_backend_event(BackendEvent::LoggedOut);
         assert!(state.room_settings.is_empty());
         assert!(state.loading_room_settings_id.is_none());
+    }
+
+    #[test]
+    fn typing_state_and_stop_typing_on_room_switch_and_send() {
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            homeserver_url: "https://hs".to_owned(),
+            user_id: "@me:hs".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: true,
+        }));
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: vec![
+                RoomItem {
+                    id: "!r1:hs".to_owned(),
+                    space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                    name: "r1".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+                RoomItem {
+                    id: "!r2:hs".to_owned(),
+                    space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                    name: "r2".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+            ],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+
+        state.reduce_command(CoreCommand::SelectRoom("!r1:hs".to_owned()));
+
+        // Remote typing filters out self
+        let out = state.reduce_backend_event(BackendEvent::TypingUsersUpdated {
+            room_id: "!r1:hs".to_owned(),
+            users: vec![
+                TypingUser {
+                    user_id: "@me:hs".to_owned(),
+                    display_name: "Me".to_owned(),
+                },
+                TypingUser {
+                    user_id: "@bob:hs".to_owned(),
+                    display_name: "Bob".to_owned(),
+                },
+            ],
+        });
+        assert!(out.state_changed);
+        assert_eq!(state.typing_users_for("!r1:hs").len(), 1);
+        assert_eq!(state.typing_users_for("!r1:hs")[0].user_id, "@bob:hs");
+
+        // Local typing -> switching room emits SetTyping(false) for previous room
+        let typing_out = state.reduce_command(CoreCommand::SetTyping {
+            room_id: "!r1:hs".to_owned(),
+            typing: true,
+        });
+        assert_eq!(
+            typing_out.effects,
+            vec![BackendEffect::SetTyping {
+                room_id: "!r1:hs".to_owned(),
+                typing: true,
+            }]
+        );
+
+        let switch_out = state.reduce_command(CoreCommand::SelectRoom("!r2:hs".to_owned()));
+        assert_eq!(
+            switch_out.effects,
+            vec![BackendEffect::SetTyping {
+                room_id: "!r1:hs".to_owned(),
+                typing: false,
+            }]
+        );
+
+        // Switching again without local typing does NOT emit SetTyping(false)
+        let switch_back = state.reduce_command(CoreCommand::SelectRoom("!r1:hs".to_owned()));
+        assert!(switch_back.effects.is_empty());
+
+        // Sending a message clears local typing so subsequent room switch doesn't emit stop-typing
+        state.reduce_command(CoreCommand::SetTyping {
+            room_id: "!r1:hs".to_owned(),
+            typing: true,
+        });
+        state.reduce_command(CoreCommand::SendMessage {
+            room_id: "!r1:hs".to_owned(),
+            client_txn_id: "txn-1".to_owned(),
+            body: "hello".to_owned(),
+            reply_to_event_id: None,
+            thread_root_event_id: None,
+        });
+        let switch_after_send = state.reduce_command(CoreCommand::SelectRoom("!r2:hs".to_owned()));
+        assert!(switch_after_send.effects.is_empty());
+    }
+
+    #[test]
+    fn read_receipts_unread_divider_freeze_prune_and_logout_reset() {
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            homeserver_url: "https://hs".to_owned(),
+            user_id: "@me:hs".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: true,
+        }));
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: vec![
+                RoomItem {
+                    id: "!r1:hs".to_owned(),
+                    space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                    name: "r1".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 2,
+                    active_participants: 0,
+                },
+                RoomItem {
+                    id: "!r2:hs".to_owned(),
+                    space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                    name: "r2".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+            ],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+
+        // Known last_read_event_id for !r1:hs before entering
+        state.reduce_backend_event(BackendEvent::RoomReadStateUpdated {
+            room_id: "!r1:hs".to_owned(),
+            last_read_event_id: Some("$e1".to_owned()),
+            receipts_by_event: None,
+        });
+
+        // Entering unread room !r1:hs freezes the divider after $e1 and zeros unread_count
+        state.reduce_command(CoreCommand::SelectRoom("!r1:hs".to_owned()));
+        assert_eq!(
+            state
+                .room_read_state_for("!r1:hs")
+                .and_then(|s| s.unread_divider_after_event_id.as_deref()),
+            Some("$e1")
+        );
+        assert_eq!(
+            state
+                .rooms
+                .iter()
+                .find(|r| r.id == "!r1:hs")
+                .unwrap()
+                .unread_count,
+            0
+        );
+
+        // Load timeline for !r1:hs with $e1 and $e2
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!r1:hs".to_owned(),
+            items: vec![
+                AppState::seed_msg("$e1", "!r1:hs", 1, "00:00:01", "@bob:hs", "old"),
+                AppState::seed_msg("$e2", "!r1:hs", 2, "00:00:02", "@bob:hs", "new"),
+            ],
+            prepend_history: false,
+            has_more_back: Some(false),
+        });
+
+        // MarkRoomAsRead with None resolves to $e2 and clears divider
+        let mark_out = state.reduce_command(CoreCommand::MarkRoomAsRead {
+            room_id: "!r1:hs".to_owned(),
+            event_id: None,
+        });
+        assert_eq!(
+            mark_out.effects,
+            vec![BackendEffect::MarkRoomAsRead {
+                room_id: "!r1:hs".to_owned(),
+                event_id: Some("$e2".to_owned()),
+            }]
+        );
+        let rs = state.room_read_state_for("!r1:hs").unwrap();
+        assert_eq!(rs.last_read_event_id.as_deref(), Some("$e2"));
+        assert_eq!(rs.unread_divider_after_event_id, None);
+
+        // Prune on LeaveRoom and TopologyUpdated
+        state.reduce_backend_event(BackendEvent::TypingUsersUpdated {
+            room_id: "!r2:hs".to_owned(),
+            users: vec![TypingUser {
+                user_id: "@bob:hs".to_owned(),
+                display_name: "Bob".to_owned(),
+            }],
+        });
+        state.reduce_command(CoreCommand::LeaveRoom {
+            room_id: "!r1:hs".to_owned(),
+        });
+        assert!(state.room_read_state_for("!r1:hs").is_none());
+        assert_eq!(state.typing_users_for("!r2:hs").len(), 1);
+
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: Vec::new(),
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        assert!(state.typing_users.is_empty());
+
+        // Reset on LoggedOut
+        state.reduce_backend_event(BackendEvent::RoomReadStateUpdated {
+            room_id: "!r2:hs".to_owned(),
+            last_read_event_id: Some("$e9".to_owned()),
+            receipts_by_event: None,
+        });
+        state.reduce_backend_event(BackendEvent::LoggedOut);
+        assert!(state.room_read_states.is_empty());
+        assert!(state.typing_users.is_empty());
     }
 }

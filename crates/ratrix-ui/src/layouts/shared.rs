@@ -5,8 +5,8 @@ use gpui::{
     ImageSource, MouseButton, MouseDownEvent, ObjectFit, SharedString, Window,
 };
 use ratrix_core::{
-    AppState, CoreCommand, DeliveryState, DmPeerStatus, LayoutMode, PendingInvite, RecoveryState,
-    RoomItem, RoomKind, TimelineEventItem, TimelinePayload,
+    format_typing_summary, AppState, CoreCommand, DeliveryState, DmPeerStatus, LayoutMode,
+    PendingInvite, RecoveryState, RoomItem, RoomKind, TimelineEventItem, TimelinePayload,
 };
 use ratrix_theme::{borders, palette, spacing, typography};
 
@@ -22,7 +22,8 @@ use crate::{
     },
     timeline_state::{
         classify_row_date_divider_in_slice, classify_row_grouping_with_divider,
-        derive_monogram_initials, format_byte_size, short_hhmm, TimelineRowGrouping,
+        derive_monogram_initials, format_byte_size, format_read_receipts_summary, short_hhmm,
+        should_show_unread_divider_before, TimelineRowGrouping,
     },
     views::{
         call_stage::{
@@ -526,19 +527,26 @@ pub fn render_room_chat_pane(
             };
             let prev = ix.checked_sub(1).and_then(|p| items.get(p).copied());
             let date_divider = classify_row_date_divider_in_slice(&items, ix);
+            let unread_after = shell
+                .state()
+                .room_read_state_for(&item.room_id)
+                .and_then(|rs| rs.unread_divider_after_event_id.as_deref());
+            let show_unread_divider =
+                should_show_unread_divider_before(prev.map(|p| p.event_id.as_str()), unread_after);
             let grouping = classify_row_grouping_with_divider(
                 ix,
                 prev,
                 item,
                 false,
-                ix > 0 && date_divider.is_some(),
+                ix > 0 && (date_divider.is_some() || show_unread_divider),
             );
             let item_owned = item.clone();
-            render_timeline_event_row(
+            render_timeline_event_row_inner(
                 shell,
                 &item_owned,
                 grouping,
                 date_divider.as_deref(),
+                show_unread_divider,
                 own_user_id.as_deref(),
                 false,
                 compact_drawer_mode,
@@ -585,8 +593,15 @@ pub fn render_room_chat_pane(
             .filter(|_| call_active),
     );
 
+    let typing_summary = if !active_room_id.is_empty() && !is_invited {
+        format_typing_summary(state.typing_users_for(&active_room_id))
+    } else {
+        None
+    };
+    let has_typing_strip = typing_summary.is_some();
     let main_autocomplete_popup = if !active_room_id.is_empty() && !main_picker_open {
         render_shortcode_autocomplete_popup(shell, PickerTarget::Main, cx)
+            .or_else(|| render_mention_autocomplete_popup(shell, PickerTarget::Main, cx))
     } else {
         None
     };
@@ -1151,6 +1166,23 @@ pub fn render_room_chat_pane(
                         .child(SharedString::from(notice)),
                 )
             })
+            .when_some(typing_summary, |pane, summary| {
+                pane.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(spacing::SPACE_3))
+                        .py(px(spacing::SPACE_MICRO))
+                        .bg(mono_rgb(palette::BG_BASE))
+                        .border_t_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                        .truncate()
+                        .child(SharedString::from(summary)),
+                )
+            })
             .child(
                 div()
                     .flex_shrink_0()
@@ -1409,10 +1441,11 @@ pub fn render_room_chat_pane(
             )
         })
         .when_some(main_autocomplete_popup, |pane, popup| {
+            let typing_offset = if has_typing_strip { 22.0 } else { 0.0 };
             let popup_bottom = if has_reply_banner {
-                spacing::COMPOSER_MIN_HEIGHT + spacing::SPACE_8 + spacing::SPACE_1
+                spacing::COMPOSER_MIN_HEIGHT + spacing::SPACE_8 + spacing::SPACE_1 + typing_offset
             } else {
-                spacing::COMPOSER_MIN_HEIGHT + spacing::SPACE_3
+                spacing::COMPOSER_MIN_HEIGHT + spacing::SPACE_3 + typing_offset
             };
             pane.child(
                 div()
@@ -1424,10 +1457,11 @@ pub fn render_room_chat_pane(
             )
         })
         .when_some(main_emoji_popover, |pane, popover| {
+            let typing_offset = if has_typing_strip { 22.0 } else { 0.0 };
             let popover_bottom = if has_reply_banner {
-                spacing::COMPOSER_MIN_HEIGHT + spacing::SPACE_8 + spacing::SPACE_1
+                spacing::COMPOSER_MIN_HEIGHT + spacing::SPACE_8 + spacing::SPACE_1 + typing_offset
             } else {
-                spacing::COMPOSER_MIN_HEIGHT + spacing::SPACE_3
+                spacing::COMPOSER_MIN_HEIGHT + spacing::SPACE_3 + typing_offset
             };
             pane.child(
                 div()
@@ -1557,6 +1591,31 @@ pub fn render_timeline_event_row(
     compact_width: bool,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
+    render_timeline_event_row_inner(
+        shell,
+        msg,
+        grouping,
+        date_divider,
+        false,
+        own_user_id,
+        in_thread_drawer,
+        compact_width,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_timeline_event_row_inner(
+    shell: &mut RatrixShell,
+    msg: &TimelineEventItem,
+    grouping: TimelineRowGrouping,
+    date_divider: Option<&str>,
+    show_unread_divider: bool,
+    own_user_id: Option<&str>,
+    in_thread_drawer: bool,
+    compact_width: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
     let delivery_suffix = match &msg.delivery {
         DeliveryState::Sending { .. } => Some("Sending..."),
         DeliveryState::Sent => None,
@@ -1665,6 +1724,13 @@ pub fn render_timeline_event_row(
                     )
                     .into_any_element()
             } else {
+                let own_display_name = own_user_id.and_then(|uid| {
+                    shell
+                        .state()
+                        .room_members_for(&msg.room_id)
+                        .and_then(|snap| snap.members.iter().find(|m| m.user_id == uid))
+                        .map(|m| m.display_name.clone())
+                });
                 render_markdown_message(
                     shell,
                     &msg.event_id,
@@ -1672,6 +1738,8 @@ pub fn render_timeline_event_row(
                     body,
                     inline_emotes,
                     &resolved_packs.emoticons,
+                    own_user_id,
+                    own_display_name.as_deref(),
                     cx,
                 )
             }
@@ -2410,9 +2478,19 @@ pub fn render_timeline_event_row(
         );
     }
 
-    content_col = content_col.children(quick_picker_popover).when(
-        !reaction_pills.is_empty() || thread_chip.is_some(),
-        |col| {
+    let receipt_summary = if !in_thread_drawer {
+        shell
+            .state()
+            .room_read_state_for(&msg.room_id)
+            .and_then(|rs| rs.receipts_by_event.get(&msg.event_id))
+            .and_then(|users| format_read_receipts_summary(users))
+    } else {
+        None
+    };
+
+    content_col = content_col
+        .children(quick_picker_popover)
+        .when(!reaction_pills.is_empty() || thread_chip.is_some(), |col| {
             col.child(
                 div()
                     .pt(px(spacing::SPACE_MICRO))
@@ -2423,8 +2501,17 @@ pub fn render_timeline_event_row(
                     .children(reaction_pills)
                     .children(thread_chip),
             )
-        },
-    );
+        })
+        .when_some(receipt_summary, |col, summary| {
+            col.child(
+                div()
+                    .pt(px(spacing::SPACE_MICRO))
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_2XS))
+                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                    .child(SharedString::from(summary)),
+            )
+        });
 
     // Hide the top-right hover action bar completely while the row is in inline-edit mode.
     let action_bar = if can_interact && !is_inline_editing {
@@ -2557,6 +2644,60 @@ pub fn render_timeline_event_row(
         .children(action_bar)
         .into_any_element();
 
+    let mut wrapped = row_el;
+
+    if show_unread_divider && !in_thread_drawer {
+        let room_id_mark = msg.room_id.clone();
+        let unread_el = div()
+            .w_full()
+            .px(px(spacing::SPACE_2))
+            .py(px(spacing::SPACE_2))
+            .flex()
+            .items_center()
+            .gap(px(spacing::SPACE_2))
+            .child(
+                div()
+                    .flex_1()
+                    .h(px(borders::HAIRLINE_DIVIDER))
+                    .bg(mono_rgb(palette::BORDER_BRIGHT)),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(spacing::SPACE_2))
+                    .py(px(spacing::SPACE_MICRO))
+                    .bg(mono_rgb(palette::PURE_WHITE))
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_2XS))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(mono_rgb(palette::INVERT_FG))
+                    .child("NEW MESSAGES"),
+            )
+            .child(
+                mono_ghost_button(
+                    SharedString::from(format!("unread-mark-read-{}", msg.event_id)),
+                    "[MARK AS READ]",
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.mark_room_as_read(room_id_mark.clone(), None, cx);
+                })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h(px(borders::HAIRLINE_DIVIDER))
+                    .bg(mono_rgb(palette::BORDER_BRIGHT)),
+            );
+
+        wrapped = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(unread_el)
+            .child(wrapped)
+            .into_any_element();
+    }
+
     if let Some(divider_label) = date_divider {
         div()
             .w_full()
@@ -2593,10 +2734,10 @@ pub fn render_timeline_event_row(
                             .bg(mono_rgb(palette::BORDER_SUBTLE)),
                     ),
             )
-            .child(row_el)
+            .child(wrapped)
             .into_any_element()
     } else {
-        row_el
+        wrapped
     }
 }
 
@@ -3090,8 +3231,139 @@ pub fn render_shortcode_autocomplete_popup(
     )
 }
 
+/// Renders the sharp `0px` monochrome `@mention` inline autocomplete popup above the main composer.
+pub fn render_mention_autocomplete_popup(
+    shell: &RatrixShell,
+    target: PickerTarget,
+    cx: &mut Context<RatrixShell>,
+) -> Option<AnyElement> {
+    if target != PickerTarget::Main {
+        return None;
+    }
+    let (_trigger, candidates) = shell.active_mention_autocomplete_candidates(target, cx)?;
+    let selected_idx = shell
+        .main_mention_autocomplete
+        .selected_idx
+        .min(candidates.len().saturating_sub(1));
+
+    let mut rows = Vec::with_capacity(candidates.len());
+    for (idx, cand) in candidates.into_iter().enumerate() {
+        let is_selected = idx == selected_idx;
+        let (bg, fg, meta_fg, badge_bg, badge_fg, badge_border) = if is_selected {
+            (
+                palette::PURE_WHITE,
+                palette::INVERT_FG,
+                palette::INVERT_FG,
+                palette::INVERT_FG,
+                palette::PURE_WHITE,
+                palette::INVERT_FG,
+            )
+        } else {
+            (
+                palette::BG_BASE,
+                palette::TEXT_PRIMARY,
+                palette::TEXT_MUTED,
+                palette::BG_ELEVATED,
+                palette::PURE_WHITE,
+                palette::BORDER_STRONG,
+            )
+        };
+        let initials = derive_monogram_initials(&cand.display_name);
+
+        rows.push(
+            div()
+                .id(SharedString::from(format!("mention-ac-row-{idx}")))
+                .cursor_pointer()
+                .px(px(spacing::SPACE_2))
+                .py(px(spacing::SPACE_1))
+                .bg(mono_rgb(bg))
+                .text_color(mono_rgb(fg))
+                .when(!is_selected, |el| {
+                    el.hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+                })
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.accept_mention_autocomplete_candidate(idx, window, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .flex_shrink_0()
+                                .bg(mono_rgb(badge_bg))
+                                .border_1()
+                                .border_color(mono_rgb(badge_border))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(badge_fg))
+                                .child(SharedString::from(initials)),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .child(SharedString::from(cand.display_name)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .text_color(mono_rgb(meta_fg))
+                        .child(SharedString::from(cand.user_id)),
+                )
+                .into_any_element(),
+        );
+    }
+
+    Some(
+        div()
+            .id("mention-ac-popup-mn")
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .bg(mono_rgb(palette::BG_ELEVATED))
+            .border_2()
+            .border_color(mono_rgb(palette::BORDER_BRIGHT))
+            .shadow(tactile_hard_shadow(palette::BORDER_STRONG))
+            .p(px(spacing::SPACE_1))
+            .flex()
+            .flex_col()
+            .gap(px(spacing::SPACE_MICRO))
+            .children(rows)
+            .child(
+                div()
+                    .pt(px(spacing::SPACE_1))
+                    .px(px(spacing::SPACE_1))
+                    .border_t_1()
+                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_2XS))
+                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                    .child("↑↓ Select · Tab/Enter Mention · Esc Dismiss"),
+            )
+            .into_any_element(),
+    )
+}
+
 const ROOM_HEADER_ACTIONS_POPOVER_WIDTH: f32 = 228.0;
-const ROOM_HEADER_ACTIONS_POPOVER_HEIGHT: f32 = 144.0;
+const ROOM_HEADER_ACTIONS_POPOVER_HEIGHT: f32 = 176.0;
 
 /// Renders the root-level `[...]` Room Actions popover anchored to the active room header.
 pub fn render_room_header_actions_popover(
@@ -3184,36 +3456,64 @@ pub fn render_room_header_actions_popover(
                             .child(SharedString::from(room_label)),
                     )
                     .when(can_open_room_settings && !confirm_leave, |panel| {
+                        let room_id_for_read = target_room_id.clone();
                         let room_id_for_settings = target_room_id.clone();
-                        panel.child(
-                            div()
-                                .id("room-header-actions-settings-btn")
-                                .cursor_pointer()
-                                .w_full()
-                                .px(px(spacing::SPACE_2))
-                                .py(px(spacing::SPACE_1))
-                                .bg(mono_rgb(palette::BG_ELEVATED))
-                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
-                                .hover(|s| {
-                                    s.bg(mono_rgb(palette::BG_HOVER))
-                                        .text_color(mono_rgb(palette::PURE_WHITE))
-                                })
-                                .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_room_settings_modal(
-                                        room_id_for_settings.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                                .child(
-                                    div()
-                                        .font_family(typography::FONT_TABULAR_MONO)
-                                        .text_size(px(typography::TEXT_XS))
-                                        .font_weight(FontWeight::BOLD)
-                                        .child("[ROOM SETTINGS]"),
-                                ),
-                        )
+                        panel
+                            .child(
+                                div()
+                                    .id("room-header-actions-mark-read-btn")
+                                    .cursor_pointer()
+                                    .w_full()
+                                    .px(px(spacing::SPACE_2))
+                                    .py(px(spacing::SPACE_1))
+                                    .bg(mono_rgb(palette::BG_ELEVATED))
+                                    .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                    .hover(|s| {
+                                        s.bg(mono_rgb(palette::BG_HOVER))
+                                            .text_color(mono_rgb(palette::PURE_WHITE))
+                                    })
+                                    .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mark_room_as_read(room_id_for_read.clone(), None, cx);
+                                        this.close_room_header_actions_menu(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("[MARK AS READ]"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("room-header-actions-settings-btn")
+                                    .cursor_pointer()
+                                    .w_full()
+                                    .px(px(spacing::SPACE_2))
+                                    .py(px(spacing::SPACE_1))
+                                    .bg(mono_rgb(palette::BG_ELEVATED))
+                                    .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                    .hover(|s| {
+                                        s.bg(mono_rgb(palette::BG_HOVER))
+                                            .text_color(mono_rgb(palette::PURE_WHITE))
+                                    })
+                                    .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_room_settings_modal(
+                                            room_id_for_settings.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        div()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("[ROOM SETTINGS]"),
+                                    ),
+                            )
                     })
                     .when(!confirm_leave, |panel| {
                         panel.child(
@@ -3474,7 +3774,7 @@ pub fn render_voice_details_popover(
 }
 
 const SIDEBAR_ROOM_CONTEXT_MENU_WIDTH: f32 = 228.0;
-const SIDEBAR_ROOM_CONTEXT_MENU_HEIGHT: f32 = 144.0;
+const SIDEBAR_ROOM_CONTEXT_MENU_HEIGHT: f32 = 176.0;
 
 /// Renders the root-level sharp monochrome right-click context menu for sidebar rooms & DMs.
 pub fn render_sidebar_room_context_menu(
@@ -3565,36 +3865,64 @@ pub fn render_sidebar_room_context_menu(
                             .child(SharedString::from(room_label)),
                     )
                     .when(is_joined && !confirm_leave, |panel| {
+                        let room_id_for_read = target_room_id.clone();
                         let room_id_for_settings = target_room_id.clone();
-                        panel.child(
-                            div()
-                                .id("sidebar-room-ctx-settings-btn")
-                                .cursor_pointer()
-                                .w_full()
-                                .px(px(spacing::SPACE_2))
-                                .py(px(spacing::SPACE_1))
-                                .bg(mono_rgb(palette::BG_ELEVATED))
-                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
-                                .hover(|s| {
-                                    s.bg(mono_rgb(palette::BG_HOVER))
-                                        .text_color(mono_rgb(palette::PURE_WHITE))
-                                })
-                                .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_room_settings_modal(
-                                        room_id_for_settings.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                                .child(
-                                    div()
-                                        .font_family(typography::FONT_TABULAR_MONO)
-                                        .text_size(px(typography::TEXT_XS))
-                                        .font_weight(FontWeight::BOLD)
-                                        .child("[ROOM SETTINGS]"),
-                                ),
-                        )
+                        panel
+                            .child(
+                                div()
+                                    .id("sidebar-room-ctx-mark-read-btn")
+                                    .cursor_pointer()
+                                    .w_full()
+                                    .px(px(spacing::SPACE_2))
+                                    .py(px(spacing::SPACE_1))
+                                    .bg(mono_rgb(palette::BG_ELEVATED))
+                                    .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                    .hover(|s| {
+                                        s.bg(mono_rgb(palette::BG_HOVER))
+                                            .text_color(mono_rgb(palette::PURE_WHITE))
+                                    })
+                                    .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mark_room_as_read(room_id_for_read.clone(), None, cx);
+                                        this.close_sidebar_room_context_menu(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("[MARK AS READ]"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("sidebar-room-ctx-settings-btn")
+                                    .cursor_pointer()
+                                    .w_full()
+                                    .px(px(spacing::SPACE_2))
+                                    .py(px(spacing::SPACE_1))
+                                    .bg(mono_rgb(palette::BG_ELEVATED))
+                                    .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                    .hover(|s| {
+                                        s.bg(mono_rgb(palette::BG_HOVER))
+                                            .text_color(mono_rgb(palette::PURE_WHITE))
+                                    })
+                                    .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_room_settings_modal(
+                                            room_id_for_settings.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        div()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("[ROOM SETTINGS]"),
+                                    ),
+                            )
                     })
                     .when(!confirm_leave, |panel| {
                         panel.child(
