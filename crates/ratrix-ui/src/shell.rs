@@ -15,10 +15,10 @@ use gpui::{
     WindowHandle, WindowOptions,
 };
 use ratrix_core::{
-    sniff_audio_mime, validate_matrix_user_id, validate_soundboard_audio_mime, AppState, AuthState,
-    CoreCommand, CoreEvent, LayoutMode, RecoveryState, RoomAliasAction, RoomMemberItem,
-    SecretString, SyncLifecycle, TimelineEventItem, UiBridge, MAX_SOUNDBOARD_UPLOAD_BYTES,
-    SYNTHETIC_DM_SPACE_ID,
+    sniff_audio_mime, validate_matrix_user_id, validate_soundboard_audio_mime, AccountDeviceItem,
+    AppState, AuthState, CoreCommand, CoreEvent, LayoutMode, RecoveryState, RoomAliasAction,
+    RoomMemberItem, SecretString, SyncLifecycle, TimelineEventItem, UiBridge,
+    MAX_SOUNDBOARD_UPLOAD_BYTES, SYNTHETIC_DM_SPACE_ID,
 };
 use ratrix_theme::{palette, spacing, typography};
 
@@ -81,6 +81,7 @@ use crate::{
         TimelineRowFingerprint, TimelineRowGrouping, TimelineSyncOp,
     },
     views::{
+        account_settings::{validate_ignore_user_input, AccountSettingsState},
         call_stage::render_local_preview_context_menu,
         emoji_picker::{EmojiPickerState, PickerTarget},
         encoder_rack::{
@@ -508,6 +509,7 @@ pub struct EscapeContext {
     pub member_action_popover_open: bool,
     pub pinned_popover_open: bool,
     pub user_profile_open: bool,
+    pub account_device_revoke_confirm_open: bool,
     pub has_modal: bool,
     pub encoder_rack_open: bool,
     pub emoji_picker_open: bool,
@@ -533,6 +535,7 @@ pub enum EscapeAction {
     CloseMemberActionPopover,
     ClosePinnedPopover,
     CloseUserProfile,
+    CancelAccountDeviceRevoke,
     CloseModal,
     CollapseCallRack,
     CloseEmojiPicker,
@@ -565,6 +568,8 @@ pub const fn resolve_escape_action(ctx: &EscapeContext) -> Option<EscapeAction> 
         Some(EscapeAction::ClosePinnedPopover)
     } else if ctx.user_profile_open {
         Some(EscapeAction::CloseUserProfile)
+    } else if ctx.account_device_revoke_confirm_open {
+        Some(EscapeAction::CancelAccountDeviceRevoke)
     } else if ctx.has_modal {
         Some(EscapeAction::CloseModal)
     } else if ctx.encoder_rack_open {
@@ -725,6 +730,7 @@ pub struct RatrixShell {
     pub create_space_form: CreateSpaceFormState,
     pub customize_space_form: CustomizeSpaceFormState,
     pub room_settings_form: RoomSettingsModalState,
+    pub account_settings_form: AccountSettingsState,
     pub emoji_picker: EmojiPickerState,
     pub encoder_rack_form: EncoderRackFormState,
     pub gpu_setup_form: GpuSetupFormState,
@@ -832,6 +838,7 @@ impl RatrixShell {
         let create_space_form = CreateSpaceFormState::new(cx);
         let customize_space_form = CustomizeSpaceFormState::new(cx);
         let room_settings_form = RoomSettingsModalState::new(cx);
+        let account_settings_form = AccountSettingsState::new(cx);
         let emoji_picker = EmojiPickerState::new(cx);
         let encoder_rack_form = EncoderRackFormState::new(
             initial_rtc_state.graphics_prefs.default_encoder_backend,
@@ -1330,6 +1337,46 @@ impl RatrixShell {
             },
         ));
 
+        // Account Settings (Profile display name, Device-revoke password, Ignored users)
+        subscriptions.push(cx.subscribe_in(
+            &account_settings_form.display_name_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Changed => {
+                    this.account_settings_form.profile.on_display_name_changed();
+                    cx.notify();
+                }
+                InputEvent::Submit => {
+                    this.submit_own_display_name(cx);
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &account_settings_form.revoke_password_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if *event == InputEvent::Submit {
+                    this.confirm_device_revoke(cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &account_settings_form.ignore_user_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Changed => {
+                    this.account_settings_form.ignore_user_error = None;
+                    this.account_settings_form.ignore_user_notice = None;
+                    cx.notify();
+                }
+                InputEvent::Submit => {
+                    this.submit_ignore_user(cx);
+                }
+                _ => {}
+            },
+        ));
+
         // Quick-Jump search palette keyboard navigation & Enter selection
         subscriptions.push(cx.subscribe_in(
             &quick_jump_input,
@@ -1526,6 +1573,7 @@ impl RatrixShell {
             create_space_form,
             customize_space_form,
             room_settings_form,
+            account_settings_form,
             emoji_picker,
             encoder_rack_form,
             gpu_setup_form,
@@ -1677,6 +1725,7 @@ impl RatrixShell {
         self.recovery_key_input.update(cx, |inp, cx| inp.clear(cx));
         self.recovery_passphrase_input
             .update(cx, |inp, cx| inp.clear(cx));
+        self.account_settings_form.reset(cx);
         self.video_viewport.update(cx, |vp, cx| {
             vp.clear_stream(window, cx);
         });
@@ -2355,8 +2404,21 @@ impl RatrixShell {
         self.local_preview.close_context_menu();
         self.room_header_actions_menu = None;
         self.voice_details_popover = None;
+        let is_joined = self
+            .state
+            .rooms
+            .iter()
+            .any(|r| r.id == room_id && !r.is_invited);
+        let should_fetch_notif =
+            is_joined && !self.state.room_notification_modes.contains_key(&room_id);
+        let fetch_room_id = room_id.clone();
         self.sidebar_room_context_menu =
             SidebarRoomContextMenuState::open(room_id, room_label, is_direct, x, y);
+        if should_fetch_notif {
+            self.dispatch(CoreCommand::FetchRoomNotificationMode {
+                room_id: fetch_room_id,
+            });
+        }
         cx.notify();
     }
 
@@ -3238,6 +3300,14 @@ impl RatrixShell {
                     .hydrate_from_snapshot(&snapshot, &fallback_space_id, cx);
             }
         }
+        if self.active_modal == Some(ActiveModal::Settings)
+            && self.settings_tab == SettingsTab::Account
+        {
+            if let Some(profile) = self.state.account_profile.clone() {
+                self.account_settings_form
+                    .hydrate_from_profile(&profile, cx);
+            }
+        }
         if should_refetch_members_on_room_switch(
             room_changed,
             self.members_panel_open,
@@ -3388,6 +3458,9 @@ impl RatrixShell {
             self.user_profile_target = None;
             self.emoji_picker.open_target = None;
             self.active_modal = Some(ActiveModal::Settings);
+            if self.settings_tab == SettingsTab::Account {
+                self.on_enter_account_settings_tab(cx);
+            }
             window.focus(&self.focus_handle);
             cx.notify();
         }
@@ -3403,7 +3476,145 @@ impl RatrixShell {
         self.emoji_picker.open_target = None;
         self.settings_tab = tab;
         self.active_modal = Some(ActiveModal::Settings);
+        if tab == SettingsTab::Account {
+            self.on_enter_account_settings_tab(cx);
+        }
         window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn on_enter_account_settings_tab(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
+            return;
+        }
+        if let Some(profile) = self.state.account_profile.clone() {
+            self.account_settings_form
+                .hydrate_from_profile(&profile, cx);
+        }
+        self.dispatch(CoreCommand::FetchAccountProfile);
+        self.dispatch(CoreCommand::FetchAccountDevices);
+        self.dispatch(CoreCommand::FetchIgnoredUsers);
+    }
+
+    pub fn submit_own_display_name(&mut self, cx: &mut Context<Self>) {
+        let raw = self
+            .account_settings_form
+            .display_name_input
+            .read(cx)
+            .text()
+            .to_owned();
+        if let Ok(cmd) = self
+            .account_settings_form
+            .profile
+            .prepare_save_display_name(&raw)
+        {
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn pick_own_avatar(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
+            return;
+        }
+        let paths_rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select account avatar image (PNG, JPEG, or WebP)".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths_rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let file_path = path.to_string_lossy().into_owned();
+
+            let _ = this.update(cx, |shell, cx| {
+                if !matches!(shell.state.auth, AuthState::LoggedIn(_)) {
+                    return;
+                }
+                shell.dispatch(CoreCommand::UpdateOwnAvatar { file_path });
+                shell.account_settings_form.profile.avatar_notice =
+                    Some("Avatar update sent.".to_owned());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn arm_device_revoke(
+        &mut self,
+        device: AccountDeviceItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.account_settings_form.clear_revoke_password(cx);
+        if self
+            .account_settings_form
+            .device_revoke
+            .arm(&device)
+            .is_ok()
+        {
+            let focus = self
+                .account_settings_form
+                .revoke_password_input
+                .read(cx)
+                .focus_handle(cx);
+            window.focus(&focus);
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_device_revoke(&mut self, cx: &mut Context<Self>) {
+        self.account_settings_form.cancel_device_revoke(cx);
+        cx.notify();
+    }
+
+    pub fn confirm_device_revoke(&mut self, cx: &mut Context<Self>) {
+        let raw_password = self
+            .account_settings_form
+            .revoke_password_input
+            .read(cx)
+            .text()
+            .to_owned();
+        let res = self
+            .account_settings_form
+            .device_revoke
+            .confirm_command(&raw_password);
+        self.account_settings_form.clear_revoke_password(cx);
+        if let Ok(cmd) = res {
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn submit_ignore_user(&mut self, cx: &mut Context<Self>) {
+        let raw = self
+            .account_settings_form
+            .ignore_user_input
+            .read(cx)
+            .text()
+            .to_owned();
+        match validate_ignore_user_input(&raw, self.state.auth.user_id(), &self.state.ignored_users)
+        {
+            Ok(user_id) => {
+                self.account_settings_form
+                    .ignore_user_input
+                    .update(cx, |inp, cx| inp.clear(cx));
+                self.account_settings_form.ignore_user_error = None;
+                self.account_settings_form.ignore_user_notice =
+                    Some(format!("Ignoring {user_id}."));
+                self.dispatch(CoreCommand::IgnoreUser { user_id });
+            }
+            Err(err) => {
+                self.account_settings_form.ignore_user_error = Some(err);
+                self.account_settings_form.ignore_user_notice = None;
+            }
+        }
         cx.notify();
     }
 
@@ -3802,7 +4013,10 @@ impl RatrixShell {
         );
         self.active_modal = Some(ActiveModal::RoomSettings);
         self.room_settings_form.focus_initial(window, cx);
-        self.dispatch(CoreCommand::FetchRoomSettings { room_id: trimmed });
+        self.dispatch(CoreCommand::FetchRoomSettings {
+            room_id: trimmed.clone(),
+        });
+        self.dispatch(CoreCommand::FetchRoomNotificationMode { room_id: trimmed });
         cx.notify();
     }
 
@@ -3995,6 +4209,7 @@ impl RatrixShell {
                     self.dispatch_rtc(RtcViewCommand::SetIdleMicTest(false));
                 }
                 self.clear_sensitive_recovery_inputs(cx);
+                self.account_settings_form.reset(cx);
             }
             Some(ActiveModal::CreateSpace) => {
                 self.create_space_form.reset(cx);
@@ -4036,6 +4251,9 @@ impl RatrixShell {
             member_action_popover_open: self.member_action_popover.is_some(),
             pinned_popover_open: self.pinned_popover.is_some(),
             user_profile_open: self.user_profile_target.is_some(),
+            account_device_revoke_confirm_open: self.active_modal == Some(ActiveModal::Settings)
+                && self.settings_tab == SettingsTab::Account
+                && self.account_settings_form.device_revoke.is_armed(),
             has_modal: self.active_modal.is_some(),
             encoder_rack_open: self.encoder_rack_open,
             emoji_picker_open: self.emoji_picker.open_target.is_some(),
@@ -4063,6 +4281,7 @@ impl RatrixShell {
             EscapeAction::CloseMemberActionPopover => self.close_member_action_popover(cx),
             EscapeAction::ClosePinnedPopover => self.close_pinned_popover(cx),
             EscapeAction::CloseUserProfile => self.close_user_profile(window, cx),
+            EscapeAction::CancelAccountDeviceRevoke => self.cancel_device_revoke(cx),
             EscapeAction::CloseModal => self.close_modal(window, cx),
             EscapeAction::CollapseCallRack => {
                 self.encoder_rack_open = false;
@@ -5164,6 +5383,7 @@ impl RatrixShell {
     pub fn open_account_recovery_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_tab = SettingsTab::Account;
         self.active_modal = Some(ActiveModal::Settings);
+        self.on_enter_account_settings_tab(cx);
         let focus = self.recovery_key_input.read(cx).focus_handle(cx);
         window.focus(&focus);
         cx.notify();
@@ -5220,6 +5440,7 @@ impl RatrixShell {
         self.generated_recovery_key = Some(recovery_key);
         self.settings_tab = SettingsTab::Account;
         self.active_modal = Some(ActiveModal::Settings);
+        self.on_enter_account_settings_tab(cx);
         cx.notify();
     }
 
@@ -6703,6 +6924,7 @@ mod tests {
             member_action_popover_open: true,
             pinned_popover_open: true,
             user_profile_open: true,
+            account_device_revoke_confirm_open: true,
             has_modal: true,
             encoder_rack_open: true,
             emoji_picker_open: true,
@@ -6764,6 +6986,12 @@ mod tests {
             Some(EscapeAction::CloseUserProfile)
         );
         ctx.user_profile_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::CancelAccountDeviceRevoke)
+        );
+        ctx.account_device_revoke_confirm_open = false;
 
         assert_eq!(resolve_escape_action(&ctx), Some(EscapeAction::CloseModal));
         ctx.has_modal = false;

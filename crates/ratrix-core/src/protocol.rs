@@ -12,11 +12,11 @@ use std::{
 use crate::{
     cache::{CacheStats, PrivateCacheMode},
     domain::{
-        DmPeerStatus, HomeserverAuthDiscovery, LayoutMode, PendingInvite, RecoveryState,
-        RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot,
-        RoomPinnedSnapshot, RoomSearchResult, RoomSettingsSnapshot, SecretString, SessionMeta,
-        SpaceChildPreview, SpaceItem, SyncLifecycle, TimelineEventItem, TypingUser,
-        UserSearchResult, VerificationSession,
+        AccountDeviceItem, AccountProfileSnapshot, DmPeerStatus, HomeserverAuthDiscovery,
+        LayoutMode, PendingInvite, RecoveryState, RoomAliasAction, RoomItem, RoomJoinRuleMode,
+        RoomKind, RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomSearchResult,
+        RoomSettingsSnapshot, SecretString, SessionMeta, SpaceChildPreview, SpaceItem,
+        SyncLifecycle, TimelineEventItem, TypingUser, UserSearchResult, VerificationSession,
     },
     image_pack::{ImagePack, ImagePackUsage},
     soundboard_pack::SoundboardPack,
@@ -243,6 +243,34 @@ pub enum CoreCommand {
     UnpinMessage {
         room_id: String,
         event_id: String,
+    },
+
+    // --- Per-Room Notifications, Account Profile, Sessions & Ignored Users ---
+    FetchRoomNotificationMode {
+        room_id: String,
+    },
+    SetRoomNotificationMode {
+        room_id: String,
+        mode: RoomNotificationMode,
+    },
+    FetchAccountProfile,
+    UpdateOwnDisplayName {
+        display_name: String,
+    },
+    UpdateOwnAvatar {
+        file_path: String,
+    },
+    FetchAccountDevices,
+    DeleteAccountDevice {
+        device_id: String,
+        password: Option<SecretString>,
+    },
+    FetchIgnoredUsers,
+    IgnoreUser {
+        user_id: String,
+    },
+    UnignoreUser {
+        user_id: String,
     },
 
     // --- MSC2545 Custom Emojis, Stickers & Public Media Cache ---
@@ -521,6 +549,19 @@ pub enum BackendEvent {
         room_id: String,
         snapshot: RoomPinnedSnapshot,
     },
+    RoomNotificationModeUpdated {
+        room_id: String,
+        mode: RoomNotificationMode,
+    },
+    AccountProfileUpdated {
+        profile: AccountProfileSnapshot,
+    },
+    AccountDevicesUpdated {
+        devices: Vec<AccountDeviceItem>,
+    },
+    IgnoredUsersUpdated {
+        user_ids: Vec<String>,
+    },
     Error {
         scope: String,
         message: String,
@@ -761,6 +802,32 @@ pub enum BackendEffect {
         room_id: String,
         event_id: String,
     },
+    FetchRoomNotificationMode {
+        room_id: String,
+    },
+    SetRoomNotificationMode {
+        room_id: String,
+        mode: RoomNotificationMode,
+    },
+    FetchAccountProfile,
+    UpdateOwnDisplayName {
+        display_name: String,
+    },
+    UpdateOwnAvatar {
+        file_path: String,
+    },
+    FetchAccountDevices,
+    DeleteAccountDevice {
+        device_id: String,
+        password: Option<SecretString>,
+    },
+    FetchIgnoredUsers,
+    IgnoreUser {
+        user_id: String,
+    },
+    UnignoreUser {
+        user_id: String,
+    },
     RecoverEncryption {
         recovery_key: SecretString,
         fix_backup: bool,
@@ -942,5 +1009,21 @@ mod tests {
         let dbg_eff_boot = format!("{eff_boot:?}");
         assert!(!dbg_eff_boot.contains("eff-uiaa-pw"));
         assert!(dbg_eff_boot.contains("[REDACTED]"));
+
+        let cmd_del_dev = CoreCommand::DeleteAccountDevice {
+            device_id: "DEV_OTHER".to_owned(),
+            password: Some(SecretString::new("delete-device-secret-pw")),
+        };
+        let dbg_cmd_del_dev = format!("{cmd_del_dev:?}");
+        assert!(!dbg_cmd_del_dev.contains("delete-device-secret-pw"));
+        assert!(dbg_cmd_del_dev.contains("[REDACTED]"));
+
+        let eff_del_dev = BackendEffect::DeleteAccountDevice {
+            device_id: "DEV_OTHER".to_owned(),
+            password: Some(SecretString::new("eff-delete-device-secret-pw")),
+        };
+        let dbg_eff_del_dev = format!("{eff_del_dev:?}");
+        assert!(!dbg_eff_del_dev.contains("eff-delete-device-secret-pw"));
+        assert!(dbg_eff_del_dev.contains("[REDACTED]"));
     }
 }

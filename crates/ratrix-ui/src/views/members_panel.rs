@@ -20,7 +20,7 @@ use crate::{
 
 pub const MEMBERS_PANEL_WIDTH: f32 = 240.0;
 pub const MEMBER_POPOVER_WIDTH: f32 = 256.0;
-pub const MEMBER_POPOVER_HEIGHT: f32 = 228.0;
+pub const MEMBER_POPOVER_HEIGHT: f32 = 260.0;
 
 /// Partitioned room members for the four monochrome sections in the Members panel.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -535,6 +535,7 @@ pub fn render_member_action_popover(
 
     let member = &popover.member;
     let is_self = own_user_id == Some(member.user_id.as_str());
+    let is_ignored = state.is_user_ignored(&member.user_id);
     let perms = MemberPopoverPermissions::compute(snapshot, own_user_id, member);
     let role_label = role_badge_label(member);
     let pl_label = format!("PL {}", member.power_level);
@@ -690,7 +691,7 @@ pub fn render_member_action_popover(
                         )
                     })
                     .when(popover.pending_moderation.is_none(), |card| {
-                        card.when(perms.has_any(), |c| {
+                        card.when(perms.has_any() || !is_self, |c| {
                             c.child(
                                 div()
                                     .flex()
@@ -706,6 +707,32 @@ pub fn render_member_action_popover(
                                             .on_click(
                                                 cx.listener(move |this, _, _, cx| {
                                                     this.start_dm_with_member(dm_user.clone(), cx);
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .when(!is_self, |actions| {
+                                        let ignore_user = target_mxid.clone();
+                                        let label =
+                                            if is_ignored { "[UNIGNORE]" } else { "[IGNORE]" };
+                                        actions.child(
+                                            render_popover_action_row(
+                                                "member-action-ignore-toggle-btn",
+                                                label,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    let cmd = if is_ignored {
+                                                        CoreCommand::UnignoreUser {
+                                                            user_id: ignore_user.clone(),
+                                                        }
+                                                    } else {
+                                                        CoreCommand::IgnoreUser {
+                                                            user_id: ignore_user.clone(),
+                                                        }
+                                                    };
+                                                    this.dispatch(cmd);
+                                                    this.close_member_action_popover(cx);
                                                 }),
                                             ),
                                         )
@@ -746,7 +773,7 @@ pub fn render_member_action_popover(
                                     }),
                             )
                         })
-                        .when(!perms.has_any(), |c| {
+                        .when(!perms.has_any() && is_self, |c| {
                             let footer = if is_self {
                                 "You"
                             } else {

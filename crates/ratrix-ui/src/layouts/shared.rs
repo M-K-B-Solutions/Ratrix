@@ -6,7 +6,8 @@ use gpui::{
 };
 use ratrix_core::{
     format_typing_summary, AppState, CoreCommand, DeliveryState, DmPeerStatus, LayoutMode,
-    PendingInvite, RecoveryState, RoomItem, RoomKind, TimelineEventItem, TimelinePayload,
+    PendingInvite, RecoveryState, RoomItem, RoomKind, RoomNotificationMode, TimelineEventItem,
+    TimelinePayload,
 };
 use ratrix_theme::{borders, palette, spacing, typography};
 
@@ -26,6 +27,7 @@ use crate::{
         should_show_unread_divider_before, TimelineRowGrouping,
     },
     views::{
+        account_settings::format_room_notification_mode_short,
         call_stage::{
             clamp_context_menu_position, render_call_stage, render_compact_audio_call_bar,
             resolve_call_stage_presentation, CallStagePresentation,
@@ -1698,23 +1700,31 @@ fn render_timeline_event_row_inner(
         && matches!(msg.payload, TimelinePayload::Text { .. })
         && !msg.event_id.trim().is_empty();
 
-    let reply_banner = msg.in_reply_to.as_ref().map(|reply| {
-        let target_sender = reply.display_sender();
-        div()
-            .px(px(spacing::SPACE_2))
-            .py(px(spacing::SPACE_MICRO))
-            .mb(px(spacing::SPACE_MICRO))
-            .bg(mono_rgb(palette::BG_ELEVATED))
-            .border_l_2()
-            .border_color(mono_rgb(palette::BORDER_STRONG))
-            .font_family(typography::FONT_TABULAR_MONO)
-            .text_size(px(typography::TEXT_XS))
-            .text_color(mono_rgb(palette::TEXT_SECONDARY))
-            .child(SharedString::from(format!(
-                "↳ {target_sender}: {}",
-                reply.snippet
-            )))
-    });
+    let is_ignored_sender = shell.state().is_user_ignored(&msg.sender);
+    let is_redacted = matches!(msg.payload, TimelinePayload::Redacted);
+    let hide_ignored = is_ignored_sender && !is_redacted;
+
+    let reply_banner = (!hide_ignored)
+        .then(|| {
+            msg.in_reply_to.as_ref().map(|reply| {
+                let target_sender = reply.display_sender();
+                div()
+                    .px(px(spacing::SPACE_2))
+                    .py(px(spacing::SPACE_MICRO))
+                    .mb(px(spacing::SPACE_MICRO))
+                    .bg(mono_rgb(palette::BG_ELEVATED))
+                    .border_l_2()
+                    .border_color(mono_rgb(palette::BORDER_STRONG))
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_XS))
+                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                    .child(SharedString::from(format!(
+                        "↳ {target_sender}: {}",
+                        reply.snippet
+                    )))
+            })
+        })
+        .flatten();
 
     let dl_status = shell
         .attachment_downloads
@@ -1741,299 +1751,311 @@ fn render_timeline_event_row_inner(
     );
     let recovery_incomplete = shell.state().recovery_state == RecoveryState::Incomplete;
 
-    let body_el: AnyElement = match &msg.payload {
-        TimelinePayload::Text {
-            body,
-            inline_emotes,
-        } => {
-            if is_inline_editing {
-                div()
-                    .pl(px(spacing::SPACE_2))
-                    .py(px(spacing::SPACE_1))
-                    .bg(mono_rgb(palette::BG_ELEVATED))
-                    .border_l_2()
-                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
-                    .flex()
-                    .flex_col()
-                    .gap(px(spacing::SPACE_2))
-                    .child(shell.inline_edit_input.clone())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(spacing::SPACE_2))
-                            .child(
-                                div()
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_2XS))
-                                    .text_color(mono_rgb(palette::TEXT_MUTED))
-                                    .child("Enter Save · Shift+Enter Newline · Esc Cancel"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(spacing::SPACE_1))
-                                    .child(
-                                        mono_ghost_button(
-                                            SharedString::from(format!(
-                                                "edit-cancel-{scope_prefix}-{}",
-                                                msg.event_id
-                                            )),
-                                            "Cancel",
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.cancel_inline_edit(Some(window), cx);
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        mono_cta_button(
-                                            SharedString::from(format!(
-                                                "edit-save-{scope_prefix}-{}",
-                                                msg.event_id
-                                            )),
-                                            "Save",
-                                            true,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.save_inline_edit(window, cx);
-                                            }),
-                                        ),
-                                    ),
-                            ),
-                    )
-                    .into_any_element()
-            } else {
-                let own_display_name = own_user_id.and_then(|uid| {
-                    shell
-                        .state()
-                        .room_members_for(&msg.room_id)
-                        .and_then(|snap| snap.members.iter().find(|m| m.user_id == uid))
-                        .map(|m| m.display_name.clone())
-                });
-                render_markdown_message(
-                    shell,
-                    &msg.event_id,
-                    scope_prefix,
-                    body,
-                    inline_emotes,
-                    &resolved_packs.emoticons,
-                    own_user_id,
-                    own_display_name.as_deref(),
-                    cx,
-                )
-            }
-        }
-        TimelinePayload::Sticker(meta) => {
-            let (w, h) = clamp_sticker_box(meta.width, meta.height, 160.0, 128.0);
-            let el_id = SharedString::from(format!("stk-{scope_prefix}-{}", msg.event_id));
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(spacing::SPACE_MICRO))
-                .child(render_mxc_image_box(
-                    shell,
-                    el_id,
-                    &meta.mxc_uri,
-                    &meta.body,
-                    w,
-                    h,
-                    true,
-                ))
-                .child(
+    let body_el: AnyElement = if hide_ignored {
+        div()
+            .font_family(typography::FONT_TABULAR_MONO)
+            .text_size(px(typography::TEXT_XS))
+            .text_color(mono_rgb(palette::TEXT_MUTED))
+            .child("[Message from ignored user hidden]")
+            .into_any_element()
+    } else {
+        match &msg.payload {
+            TimelinePayload::Text {
+                body,
+                inline_emotes,
+            } => {
+                if is_inline_editing {
                     div()
-                        .font_family(typography::FONT_TABULAR_MONO)
-                        .text_size(px(typography::TEXT_2XS))
-                        .text_color(mono_rgb(palette::TEXT_MUTED))
-                        .child(SharedString::from(format!("Sticker · {}", meta.body))),
-                )
-                .into_any_element()
-        }
-        TimelinePayload::Attachment(meta) => {
-            let room_id_dl = msg.room_id.clone();
-            let event_id_dl = msg.event_id.clone();
-            let is_image = meta.mime_type.starts_with("image/");
-            let size_label = meta
-                .size_bytes
-                .map(|b| format!(" · {}", format_byte_size(b)))
-                .unwrap_or_default();
-            let dims_label = match (meta.width, meta.height) {
-                (Some(w), Some(h)) => format!(" · {w}×{h}"),
-                _ => String::new(),
-            };
-            let enc_tag = if meta.is_encrypted { "E2EE" } else { "Plain" };
-
-            let (btn_label, is_busy) = match &dl_status {
-                Some(AttachmentDownloadStatus::Downloading) => ("Decrypting...", true),
-                Some(AttachmentDownloadStatus::Saved(_)) => ("Save Again", false),
-                Some(AttachmentDownloadStatus::Failed(_)) => ("Retry Save", false),
-                None => ("Save", false),
-            };
-
-            let status_note = match &dl_status {
-                Some(AttachmentDownloadStatus::Saved(name)) => Some(format!("Saved: {name}")),
-                Some(AttachmentDownloadStatus::Failed(err)) => Some(format!("Error: {err}")),
-                _ => None,
-            };
-
-            let preview_el = if is_image {
-                shell.request_private_image_preview(&msg.room_id, &msg.event_id);
-                let cache_key = private_asset_key(&msg.room_id, &msg.event_id);
-                let (max_w, max_h) = if compact_width {
-                    (260.0, 200.0)
-                } else {
-                    (420.0, 320.0)
-                };
-                let (pw, ph) = clamp_preview_box(
-                    meta.width,
-                    meta.height,
-                    max_w,
-                    max_h,
-                    240.0_f32.min(max_w),
-                    160.0_f32.min(max_h),
-                );
-                let el = match shell.private_image_assets.lookup(&cache_key) {
-                    MediaAssetView::Ready(render_img) => div()
-                        .p(px(spacing::SPACE_MICRO))
-                        .bg(mono_rgb(palette::BG_VOID))
-                        .border_1()
-                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                        .hover(|s| s.border_color(mono_rgb(palette::BORDER_STRONG)))
-                        .child(
-                            img(ImageSource::Render(render_img.clone()))
-                                .id(SharedString::from(format!(
-                                    "priv-img-{scope_prefix}-{}",
-                                    msg.event_id
-                                )))
-                                .max_w(px(max_w))
-                                .max_h(px(max_h))
-                                .w(px(pw))
-                                .h(px(ph))
-                                .object_fit(ObjectFit::Contain),
-                        )
-                        .into_any_element(),
-                    MediaAssetView::Failed(reason) => div()
-                        .px(px(spacing::SPACE_2))
+                        .pl(px(spacing::SPACE_2))
                         .py(px(spacing::SPACE_1))
                         .bg(mono_rgb(palette::BG_ELEVATED))
-                        .border_1()
-                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                        .font_family(typography::FONT_TABULAR_MONO)
-                        .text_size(px(typography::TEXT_2XS))
-                        .text_color(mono_rgb(palette::TEXT_MUTED))
-                        .child(SharedString::from(format!("Preview unavailable: {reason}")))
-                        .into_any_element(),
-                    MediaAssetView::Absent | MediaAssetView::Loading => div()
-                        .w(px(pw.min(240.0)))
-                        .h(px(ph.min(120.0)))
-                        .bg(mono_rgb(palette::BG_VOID))
-                        .border_1()
-                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .border_l_2()
+                        .border_color(mono_rgb(palette::BORDER_BRIGHT))
                         .flex()
-                        .items_center()
-                        .justify_center()
-                        .font_family(typography::FONT_TABULAR_MONO)
-                        .text_size(px(typography::TEXT_2XS))
-                        .text_color(mono_rgb(palette::TEXT_MUTED))
-                        .child("Decrypting preview...")
-                        .into_any_element(),
-                };
-                Some(el)
-            } else {
-                None
-            };
-
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(spacing::SPACE_1))
-                .children(preview_el)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
+                        .flex_col()
                         .gap(px(spacing::SPACE_2))
+                        .child(shell.inline_edit_input.clone())
                         .child(
                             div()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_XS))
-                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                .child(SharedString::from(format!(
-                                    "{} · {enc_tag}{size_label}{dims_label}",
-                                    meta.filename
-                                ))),
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(spacing::SPACE_2))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                                        .child("Enter Save · Shift+Enter Newline · Esc Cancel"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(spacing::SPACE_1))
+                                        .child(
+                                            mono_ghost_button(
+                                                SharedString::from(format!(
+                                                    "edit-cancel-{scope_prefix}-{}",
+                                                    msg.event_id
+                                                )),
+                                                "Cancel",
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.cancel_inline_edit(Some(window), cx);
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            mono_cta_button(
+                                                SharedString::from(format!(
+                                                    "edit-save-{scope_prefix}-{}",
+                                                    msg.event_id
+                                                )),
+                                                "Save",
+                                                true,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.save_inline_edit(window, cx);
+                                                }),
+                                            ),
+                                        ),
+                                ),
                         )
-                        .child(
-                            mono_ghost_button(
-                                SharedString::from(format!(
-                                    "dl-att-{scope_prefix}-{}",
-                                    msg.event_id
-                                )),
-                                btn_label,
-                            )
-                            .when(!is_busy, |btn| {
-                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.request_attachment_download(
-                                        room_id_dl.clone(),
-                                        event_id_dl.clone(),
-                                        cx,
-                                    );
-                                }))
-                            }),
-                        ),
-                )
-                .when_some(status_note, |col, note| {
-                    col.child(
+                        .into_any_element()
+                } else {
+                    let own_display_name = own_user_id.and_then(|uid| {
+                        shell
+                            .state()
+                            .room_members_for(&msg.room_id)
+                            .and_then(|snap| snap.members.iter().find(|m| m.user_id == uid))
+                            .map(|m| m.display_name.clone())
+                    });
+                    render_markdown_message(
+                        shell,
+                        &msg.event_id,
+                        scope_prefix,
+                        body,
+                        inline_emotes,
+                        &resolved_packs.emoticons,
+                        own_user_id,
+                        own_display_name.as_deref(),
+                        cx,
+                    )
+                }
+            }
+            TimelinePayload::Sticker(meta) => {
+                let (w, h) = clamp_sticker_box(meta.width, meta.height, 160.0, 128.0);
+                let el_id = SharedString::from(format!("stk-{scope_prefix}-{}", msg.event_id));
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::SPACE_MICRO))
+                    .child(render_mxc_image_box(
+                        shell,
+                        el_id,
+                        &meta.mxc_uri,
+                        &meta.body,
+                        w,
+                        h,
+                        true,
+                    ))
+                    .child(
                         div()
                             .font_family(typography::FONT_TABULAR_MONO)
                             .text_size(px(typography::TEXT_2XS))
                             .text_color(mono_rgb(palette::TEXT_MUTED))
-                            .child(SharedString::from(note)),
+                            .child(SharedString::from(format!("Sticker · {}", meta.body))),
+                    )
+                    .into_any_element()
+            }
+            TimelinePayload::Attachment(meta) => {
+                let room_id_dl = msg.room_id.clone();
+                let event_id_dl = msg.event_id.clone();
+                let is_image = meta.mime_type.starts_with("image/");
+                let size_label = meta
+                    .size_bytes
+                    .map(|b| format!(" · {}", format_byte_size(b)))
+                    .unwrap_or_default();
+                let dims_label = match (meta.width, meta.height) {
+                    (Some(w), Some(h)) => format!(" · {w}×{h}"),
+                    _ => String::new(),
+                };
+                let enc_tag = if meta.is_encrypted { "E2EE" } else { "Plain" };
+
+                let (btn_label, is_busy) = match &dl_status {
+                    Some(AttachmentDownloadStatus::Downloading) => ("Decrypting...", true),
+                    Some(AttachmentDownloadStatus::Saved(_)) => ("Save Again", false),
+                    Some(AttachmentDownloadStatus::Failed(_)) => ("Retry Save", false),
+                    None => ("Save", false),
+                };
+
+                let status_note = match &dl_status {
+                    Some(AttachmentDownloadStatus::Saved(name)) => Some(format!("Saved: {name}")),
+                    Some(AttachmentDownloadStatus::Failed(err)) => Some(format!("Error: {err}")),
+                    _ => None,
+                };
+
+                let preview_el = if is_image {
+                    shell.request_private_image_preview(&msg.room_id, &msg.event_id);
+                    let cache_key = private_asset_key(&msg.room_id, &msg.event_id);
+                    let (max_w, max_h) = if compact_width {
+                        (260.0, 200.0)
+                    } else {
+                        (420.0, 320.0)
+                    };
+                    let (pw, ph) = clamp_preview_box(
+                        meta.width,
+                        meta.height,
+                        max_w,
+                        max_h,
+                        240.0_f32.min(max_w),
+                        160.0_f32.min(max_h),
+                    );
+                    let el = match shell.private_image_assets.lookup(&cache_key) {
+                        MediaAssetView::Ready(render_img) => div()
+                            .p(px(spacing::SPACE_MICRO))
+                            .bg(mono_rgb(palette::BG_VOID))
+                            .border_1()
+                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                            .hover(|s| s.border_color(mono_rgb(palette::BORDER_STRONG)))
+                            .child(
+                                img(ImageSource::Render(render_img.clone()))
+                                    .id(SharedString::from(format!(
+                                        "priv-img-{scope_prefix}-{}",
+                                        msg.event_id
+                                    )))
+                                    .max_w(px(max_w))
+                                    .max_h(px(max_h))
+                                    .w(px(pw))
+                                    .h(px(ph))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .into_any_element(),
+                        MediaAssetView::Failed(reason) => div()
+                            .px(px(spacing::SPACE_2))
+                            .py(px(spacing::SPACE_1))
+                            .bg(mono_rgb(palette::BG_ELEVATED))
+                            .border_1()
+                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child(SharedString::from(format!("Preview unavailable: {reason}")))
+                            .into_any_element(),
+                        MediaAssetView::Absent | MediaAssetView::Loading => div()
+                            .w(px(pw.min(240.0)))
+                            .h(px(ph.min(120.0)))
+                            .bg(mono_rgb(palette::BG_VOID))
+                            .border_1()
+                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child("Decrypting preview...")
+                            .into_any_element(),
+                    };
+                    Some(el)
+                } else {
+                    None
+                };
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::SPACE_1))
+                    .children(preview_el)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                    .child(SharedString::from(format!(
+                                        "{} · {enc_tag}{size_label}{dims_label}",
+                                        meta.filename
+                                    ))),
+                            )
+                            .child(
+                                mono_ghost_button(
+                                    SharedString::from(format!(
+                                        "dl-att-{scope_prefix}-{}",
+                                        msg.event_id
+                                    )),
+                                    btn_label,
+                                )
+                                .when(!is_busy, |btn| {
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.request_attachment_download(
+                                            room_id_dl.clone(),
+                                            event_id_dl.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                }),
+                            ),
+                    )
+                    .when_some(status_note, |col, note| {
+                        col.child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(SharedString::from(note)),
+                        )
+                    })
+                    .into_any_element()
+            }
+            TimelinePayload::UnableToDecrypt { .. } => div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(typography::FONT_UI_SANS)
+                        .text_size(px(typography::TEXT_XS))
+                        .italic()
+                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                        .child("Encrypted message — unlock with Recovery Key"),
+                )
+                .when(recovery_incomplete, |row| {
+                    row.child(
+                        mono_inline_action(
+                            SharedString::from(format!(
+                                "utd-unlock-{scope_prefix}-{}",
+                                msg.event_id
+                            )),
+                            "Unlock",
+                        )
+                        .flex_shrink_0()
+                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_account_recovery_settings(window, cx);
+                        })),
                     )
                 })
-                .into_any_element()
+                .into_any_element(),
+            TimelinePayload::Redacted => div()
+                .font_family(typography::FONT_TABULAR_MONO)
+                .text_size(px(typography::TEXT_XS))
+                .text_color(mono_rgb(palette::TEXT_MUTED))
+                .child("Message deleted")
+                .into_any_element(),
         }
-        TimelinePayload::UnableToDecrypt { .. } => div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap(px(spacing::SPACE_2))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .font_family(typography::FONT_UI_SANS)
-                    .text_size(px(typography::TEXT_XS))
-                    .italic()
-                    .text_color(mono_rgb(palette::TEXT_MUTED))
-                    .child("Encrypted message — unlock with Recovery Key"),
-            )
-            .when(recovery_incomplete, |row| {
-                row.child(
-                    mono_inline_action(
-                        SharedString::from(format!("utd-unlock-{scope_prefix}-{}", msg.event_id)),
-                        "Unlock",
-                    )
-                    .flex_shrink_0()
-                    .text_color(mono_rgb(palette::TEXT_MUTED))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_account_recovery_settings(window, cx);
-                    })),
-                )
-            })
-            .into_any_element(),
-        TimelinePayload::Redacted => div()
-            .font_family(typography::FONT_TABULAR_MONO)
-            .text_size(px(typography::TEXT_XS))
-            .text_color(mono_rgb(palette::TEXT_MUTED))
-            .child("Message deleted")
-            .into_any_element(),
     };
 
     let mut reaction_pills: Vec<AnyElement> = Vec::with_capacity(msg.reactions.len());
@@ -3921,8 +3943,8 @@ pub fn render_voice_details_popover(
     )
 }
 
-const SIDEBAR_ROOM_CONTEXT_MENU_WIDTH: f32 = 228.0;
-const SIDEBAR_ROOM_CONTEXT_MENU_HEIGHT: f32 = 176.0;
+const SIDEBAR_ROOM_CONTEXT_MENU_WIDTH: f32 = 244.0;
+const SIDEBAR_ROOM_CONTEXT_MENU_HEIGHT: f32 = 236.0;
 
 /// Renders the root-level sharp monochrome right-click context menu for sidebar rooms & DMs.
 pub fn render_sidebar_room_context_menu(
@@ -3947,6 +3969,7 @@ pub fn render_sidebar_room_context_menu(
         .rooms
         .iter()
         .any(|r| r.id == target_room_id && !r.is_invited);
+    let active_notif_mode = shell.state().room_notification_mode_for(&target_room_id);
     let room_label = menu.room_label.clone();
     let is_direct = menu.is_direct;
     let confirm_leave = menu.confirm_leave;
@@ -4015,7 +4038,91 @@ pub fn render_sidebar_room_context_menu(
                     .when(is_joined && !confirm_leave, |panel| {
                         let room_id_for_read = target_room_id.clone();
                         let room_id_for_settings = target_room_id.clone();
+                        let notif_modes = [
+                            RoomNotificationMode::All,
+                            RoomNotificationMode::MentionsOnly,
+                            RoomNotificationMode::Muted,
+                        ];
+                        let notif_buttons: Vec<AnyElement> = notif_modes
+                            .into_iter()
+                            .map(|mode| {
+                                let room_id_for_notif = target_room_id.clone();
+                                let is_active = mode == active_notif_mode;
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "sidebar-room-ctx-notif-{mode:?}"
+                                    )))
+                                    .cursor_pointer()
+                                    .flex_1()
+                                    .px(px(spacing::SPACE_1))
+                                    .py(px(spacing::SPACE_MICRO))
+                                    .bg(mono_rgb(if is_active {
+                                        palette::PURE_WHITE
+                                    } else {
+                                        palette::BG_BASE
+                                    }))
+                                    .text_color(mono_rgb(if is_active {
+                                        palette::INVERT_FG
+                                    } else {
+                                        palette::TEXT_SECONDARY
+                                    }))
+                                    .border_1()
+                                    .border_color(mono_rgb(if is_active {
+                                        palette::PURE_WHITE
+                                    } else {
+                                        palette::BORDER_SUBTLE
+                                    }))
+                                    .when(!is_active, |el| {
+                                        el.hover(|s| {
+                                            s.bg(mono_rgb(palette::BG_HOVER))
+                                                .text_color(mono_rgb(palette::PURE_WHITE))
+                                        })
+                                        .active(|s| s.bg(mono_rgb(palette::BG_ELEVATED)))
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .font_weight(FontWeight::BOLD)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.dispatch(CoreCommand::SetRoomNotificationMode {
+                                            room_id: room_id_for_notif.clone(),
+                                            mode,
+                                        });
+                                        this.close_sidebar_room_context_menu(cx);
+                                    }))
+                                    .child(format_room_notification_mode_short(mode))
+                                    .into_any_element()
+                            })
+                            .collect();
+
                         panel
+                            .child(
+                                div()
+                                    .px(px(spacing::SPACE_2))
+                                    .py(px(spacing::SPACE_1))
+                                    .border_b_1()
+                                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(spacing::SPACE_1))
+                                    .child(
+                                        div()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_2XS))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                                            .child("NOTIFICATIONS"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(spacing::SPACE_1))
+                                            .children(notif_buttons),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .id("sidebar-room-ctx-mark-read-btn")

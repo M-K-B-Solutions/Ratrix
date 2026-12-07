@@ -1,6 +1,6 @@
 //! Bounded `flume` channel bridge and background Tokio `CoreActor<B>`.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use tokio::{
     sync::mpsc,
@@ -1973,6 +1973,121 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     }
                 }
             }
+            BackendEffect::FetchRoomNotificationMode { room_id } => {
+                match backend.fetch_room_notification_mode(&room_id).await {
+                    Ok(mode) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomNotificationModeUpdated { room_id, mode })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "fetch_room_notification_mode".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::SetRoomNotificationMode { room_id, mode } => {
+                match backend.set_room_notification_mode(&room_id, mode).await {
+                    Ok(()) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomNotificationModeUpdated { room_id, mode })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "set_room_notification_mode".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::FetchAccountProfile => {
+                refresh_and_emit_account_profile(backend.as_ref(), &evt_tx).await;
+            }
+            BackendEffect::UpdateOwnDisplayName { display_name } => {
+                match backend.update_own_display_name(&display_name).await {
+                    Ok(()) => {
+                        refresh_and_emit_account_profile(backend.as_ref(), &evt_tx).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "update_own_display_name".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::UpdateOwnAvatar { file_path } => {
+                match backend.update_own_avatar(PathBuf::from(file_path)).await {
+                    Ok(()) => {
+                        refresh_and_emit_account_profile(backend.as_ref(), &evt_tx).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "update_own_avatar".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::FetchAccountDevices => {
+                refresh_and_emit_account_devices(backend.as_ref(), &evt_tx).await;
+            }
+            BackendEffect::DeleteAccountDevice {
+                device_id,
+                password,
+            } => match backend.delete_account_device(&device_id, password).await {
+                Ok(()) => {
+                    refresh_and_emit_account_devices(backend.as_ref(), &evt_tx).await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "delete_account_device".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
+            BackendEffect::FetchIgnoredUsers => {
+                refresh_and_emit_ignored_users(backend.as_ref(), &evt_tx).await;
+            }
+            BackendEffect::IgnoreUser { user_id } => match backend.ignore_user(&user_id).await {
+                Ok(()) => {
+                    refresh_and_emit_ignored_users(backend.as_ref(), &evt_tx).await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "ignore_user".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
+            BackendEffect::UnignoreUser { user_id } => match backend.unignore_user(&user_id).await {
+                Ok(()) => {
+                    refresh_and_emit_ignored_users(backend.as_ref(), &evt_tx).await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "unignore_user".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
             BackendEffect::ShutdownActor => {}
         }
     });
@@ -2044,6 +2159,69 @@ async fn refresh_and_emit_pinned_messages<B: MatrixBackend>(
     }
 }
 
+async fn refresh_and_emit_account_profile<B: MatrixBackend>(
+    backend: &B,
+    evt_tx: &flume::Sender<BackendEvent>,
+) {
+    match backend.fetch_account_profile().await {
+        Ok(profile) => {
+            let _ = evt_tx
+                .send_async(BackendEvent::AccountProfileUpdated { profile })
+                .await;
+        }
+        Err(err) => {
+            let _ = evt_tx
+                .send_async(BackendEvent::Error {
+                    scope: "fetch_account_profile".to_owned(),
+                    message: err.to_string(),
+                })
+                .await;
+        }
+    }
+}
+
+async fn refresh_and_emit_account_devices<B: MatrixBackend>(
+    backend: &B,
+    evt_tx: &flume::Sender<BackendEvent>,
+) {
+    match backend.fetch_account_devices().await {
+        Ok(devices) => {
+            let _ = evt_tx
+                .send_async(BackendEvent::AccountDevicesUpdated { devices })
+                .await;
+        }
+        Err(err) => {
+            let _ = evt_tx
+                .send_async(BackendEvent::Error {
+                    scope: "fetch_account_devices".to_owned(),
+                    message: err.to_string(),
+                })
+                .await;
+        }
+    }
+}
+
+async fn refresh_and_emit_ignored_users<B: MatrixBackend>(
+    backend: &B,
+    evt_tx: &flume::Sender<BackendEvent>,
+) {
+    match backend.fetch_ignored_users().await {
+        Ok(user_ids) => {
+            let _ = evt_tx
+                .send_async(BackendEvent::IgnoredUsersUpdated { user_ids })
+                .await;
+        }
+        Err(err) => {
+            let _ = evt_tx
+                .send_async(BackendEvent::Error {
+                    scope: "fetch_ignored_users".to_owned(),
+                    message: err.to_string(),
+                })
+                .await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -2101,6 +2279,11 @@ mod tests {
         recorded_read_marks: StdMutex<Vec<(String, Option<String>)>>,
         mock_search_results: StdMutex<MockSearchResultsMap>,
         mock_pinned: StdMutex<std::collections::HashMap<String, Vec<String>>>,
+        mock_notification_modes:
+            StdMutex<std::collections::HashMap<String, crate::domain::RoomNotificationMode>>,
+        mock_profile: StdMutex<Option<crate::domain::AccountProfileSnapshot>>,
+        mock_devices: StdMutex<Vec<crate::domain::AccountDeviceItem>>,
+        mock_ignored_users: StdMutex<Vec<String>>,
     }
 
     impl MatrixBackend for MockMatrixBackend {
@@ -2871,6 +3054,113 @@ mod tests {
             if let Some(list) = guard.get_mut(room_id) {
                 list.retain(|id| id != event_id);
             }
+            Ok(())
+        }
+
+        async fn fetch_room_notification_mode(
+            &self,
+            room_id: &str,
+        ) -> Result<crate::domain::RoomNotificationMode, BackendError> {
+            Ok(self
+                .mock_notification_modes
+                .lock()
+                .expect("lock mock_notification_modes")
+                .get(room_id)
+                .copied()
+                .unwrap_or(crate::domain::RoomNotificationMode::All))
+        }
+
+        async fn set_room_notification_mode(
+            &self,
+            room_id: &str,
+            mode: crate::domain::RoomNotificationMode,
+        ) -> Result<(), BackendError> {
+            self.mock_notification_modes
+                .lock()
+                .expect("lock mock_notification_modes")
+                .insert(room_id.to_owned(), mode);
+            Ok(())
+        }
+
+        async fn fetch_account_profile(
+            &self,
+        ) -> Result<crate::domain::AccountProfileSnapshot, BackendError> {
+            Ok(self
+                .mock_profile
+                .lock()
+                .expect("lock mock_profile")
+                .clone()
+                .unwrap_or_else(|| crate::domain::AccountProfileSnapshot {
+                    user_id: "@alice:hs".to_owned(),
+                    display_name: "alice".to_owned(),
+                    avatar_url: None,
+                }))
+        }
+
+        async fn update_own_display_name(&self, display_name: &str) -> Result<(), BackendError> {
+            let mut guard = self.mock_profile.lock().expect("lock mock_profile");
+            let entry = guard.get_or_insert_with(|| crate::domain::AccountProfileSnapshot {
+                user_id: "@alice:hs".to_owned(),
+                display_name: "alice".to_owned(),
+                avatar_url: None,
+            });
+            entry.display_name = display_name.to_owned();
+            Ok(())
+        }
+
+        async fn update_own_avatar(&self, _file_path: PathBuf) -> Result<(), BackendError> {
+            let mut guard = self.mock_profile.lock().expect("lock mock_profile");
+            let entry = guard.get_or_insert_with(|| crate::domain::AccountProfileSnapshot {
+                user_id: "@alice:hs".to_owned(),
+                display_name: "alice".to_owned(),
+                avatar_url: None,
+            });
+            entry.avatar_url = Some("mxc://hs/new-avatar".to_owned());
+            Ok(())
+        }
+
+        async fn fetch_account_devices(
+            &self,
+        ) -> Result<Vec<crate::domain::AccountDeviceItem>, BackendError> {
+            Ok(self.mock_devices.lock().expect("lock mock_devices").clone())
+        }
+
+        async fn delete_account_device(
+            &self,
+            device_id: &str,
+            _password: Option<crate::domain::SecretString>,
+        ) -> Result<(), BackendError> {
+            self.mock_devices
+                .lock()
+                .expect("lock mock_devices")
+                .retain(|d| d.device_id != device_id);
+            Ok(())
+        }
+
+        async fn fetch_ignored_users(&self) -> Result<Vec<String>, BackendError> {
+            Ok(self
+                .mock_ignored_users
+                .lock()
+                .expect("lock mock_ignored_users")
+                .clone())
+        }
+
+        async fn ignore_user(&self, user_id: &str) -> Result<(), BackendError> {
+            let mut guard = self
+                .mock_ignored_users
+                .lock()
+                .expect("lock mock_ignored_users");
+            if !guard.iter().any(|u| u == user_id) {
+                guard.push(user_id.to_owned());
+            }
+            Ok(())
+        }
+
+        async fn unignore_user(&self, user_id: &str) -> Result<(), BackendError> {
+            self.mock_ignored_users
+                .lock()
+                .expect("lock mock_ignored_users")
+                .retain(|u| u != user_id);
             Ok(())
         }
     }
@@ -4395,6 +4685,152 @@ mod tests {
             .expect("pinned")
             .pinned_event_ids
             .is_empty());
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits cleanly");
+    }
+
+    #[tokio::test]
+    async fn actor_handles_notifications_profile_devices_and_ignored_users_roundtrip() {
+        let mut initial = AppState::empty_logged_out();
+        initial.auth = AuthState::LoggedIn(SessionMeta {
+            homeserver_url: "https://hs".to_owned(),
+            user_id: "@alice:hs".to_owned(),
+            device_id: "DEV_CUR".to_owned(),
+            cross_signing_ready: true,
+        });
+
+        let backend = Arc::new(MockMatrixBackend::default());
+        *backend.mock_devices.lock().expect("lock mock_devices") = vec![
+            crate::domain::AccountDeviceItem {
+                device_id: "DEV_CUR".to_owned(),
+                display_name: Some("Desktop".to_owned()),
+                last_seen_ip: Some("127.0.0.1".to_owned()),
+                last_seen_ts_ms: Some(100),
+                is_current: true,
+                is_verified: true,
+            },
+            crate::domain::AccountDeviceItem {
+                device_id: "DEV_OLD".to_owned(),
+                display_name: Some("Laptop".to_owned()),
+                last_seen_ip: Some("127.0.0.2".to_owned()),
+                last_seen_ts_ms: Some(50),
+                is_current: false,
+                is_verified: false,
+            },
+        ];
+
+        let (bridge, endpoints) = create_bridge();
+        let actor_handle = tokio::spawn(run_core_actor(initial, Arc::clone(&backend), endpoints));
+
+        // 1. SetRoomNotificationMode & FetchRoomNotificationMode
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::SetRoomNotificationMode {
+                room_id: "!r1:hs".to_owned(),
+                mode: crate::domain::RoomNotificationMode::MentionsOnly,
+            })
+            .await
+            .expect("send SetRoomNotificationMode");
+        let state = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_notification_mode_for("!r1:hs")
+                == crate::domain::RoomNotificationMode::MentionsOnly
+                && s.pending_action_status.is_none()
+        })
+        .await;
+        assert_eq!(
+            state.room_notification_mode_for("!r1:hs"),
+            crate::domain::RoomNotificationMode::MentionsOnly
+        );
+
+        // 2. UpdateOwnDisplayName & UpdateOwnAvatar -> emits AccountProfileUpdated
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::UpdateOwnDisplayName {
+                display_name: "Alice Updated".to_owned(),
+            })
+            .await
+            .expect("send UpdateOwnDisplayName");
+        let _ = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.account_profile
+                .as_ref()
+                .is_some_and(|p| p.display_name == "Alice Updated")
+        })
+        .await;
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::UpdateOwnAvatar {
+                file_path: "/tmp/avatar.png".to_owned(),
+            })
+            .await
+            .expect("send UpdateOwnAvatar");
+        let state = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.account_profile
+                .as_ref()
+                .is_some_and(|p| p.avatar_url.as_deref() == Some("mxc://hs/new-avatar"))
+        })
+        .await;
+        assert_eq!(
+            state
+                .account_profile
+                .as_ref()
+                .map(|p| p.display_name.as_str()),
+            Some("Alice Updated")
+        );
+
+        // 3. FetchAccountDevices & DeleteAccountDevice
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::FetchAccountDevices)
+            .await
+            .expect("send FetchAccountDevices");
+        let state = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.account_devices.len() == 2 && !s.loading_account_devices
+        })
+        .await;
+        assert_eq!(state.account_devices[0].device_id, "DEV_CUR");
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::DeleteAccountDevice {
+                device_id: "DEV_OLD".to_owned(),
+                password: Some(crate::domain::SecretString::new("pw123")),
+            })
+            .await
+            .expect("send DeleteAccountDevice");
+        let state = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.account_devices.len() == 1 && s.pending_action_status.is_none()
+        })
+        .await;
+        assert_eq!(state.account_devices[0].device_id, "DEV_CUR");
+
+        // 4. IgnoreUser & UnignoreUser
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::IgnoreUser {
+                user_id: "@spammer:hs".to_owned(),
+            })
+            .await
+            .expect("send IgnoreUser");
+        let state =
+            wait_for_actor_state(&bridge.evt_rx, |s| s.is_user_ignored("@spammer:hs")).await;
+        assert_eq!(state.ignored_users, vec!["@spammer:hs".to_owned()]);
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::UnignoreUser {
+                user_id: "@spammer:hs".to_owned(),
+            })
+            .await
+            .expect("send UnignoreUser");
+        let state =
+            wait_for_actor_state(&bridge.evt_rx, |s| !s.is_user_ignored("@spammer:hs")).await;
+        assert!(state.ignored_users.is_empty());
 
         bridge
             .cmd_tx

@@ -26,6 +26,10 @@ use crate::{
         mono_rgb, mono_section_overline, mono_toggle_button,
     },
     timeline_state::format_byte_size,
+    views::account_settings::{
+        render_account_devices_section, render_account_profile_section,
+        render_ignored_users_section,
+    },
 };
 
 const SETTINGS_MODAL_WIDTH: f32 = 780.0;
@@ -86,8 +90,12 @@ pub fn render_settings_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>)
                     }
                     if this.settings_tab == SettingsTab::Account && tab != SettingsTab::Account {
                         this.pending_backup_reset_confirm = false;
+                        this.account_settings_form.cancel_device_revoke(cx);
                     }
                     this.settings_tab = tab;
+                    if tab == SettingsTab::Account {
+                        this.on_enter_account_settings_tab(cx);
+                    }
                     if tab == SettingsTab::Audio
                         && matches!(
                             this.rtc_state().voice_input_mode,
@@ -1563,6 +1571,8 @@ fn render_account_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> Any
         .flex()
         .flex_col()
         .gap(px(spacing::SPACE_4))
+        .child(render_account_profile_section(shell, cx))
+        .child(mono_hairline_h())
         .child(
             div()
                 .flex()
@@ -1610,6 +1620,10 @@ fn render_account_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> Any
                         ),
                 ),
         )
+        .child(mono_hairline_h())
+        .child(render_account_devices_section(shell, cx))
+        .child(mono_hairline_h())
+        .child(render_ignored_users_section(shell, cx))
         .child(mono_hairline_h())
         .child(
             div()

@@ -10,8 +10,8 @@ use gpui::{
     SharedString, Window,
 };
 use ratrix_core::{
-    mxid_localpart, CoreCommand, RoomItem, RoomKind, SpaceChildPreview, SpaceItem,
-    SYNTHETIC_DM_SPACE_ID,
+    mxid_localpart, CoreCommand, RoomItem, RoomKind, RoomNotificationMode, SpaceChildPreview,
+    SpaceItem, SYNTHETIC_DM_SPACE_ID,
 };
 use ratrix_theme::{palette, spacing, typography};
 
@@ -186,24 +186,29 @@ pub fn render_layout_a(
                     .map(|room| {
                         if room.is_invited {
                             render_invited_room_row(room, room.id == active_room_id, cx)
-                        } else if room.kind == RoomKind::Voice {
-                            let participants = collect_call_participants(
-                                &room.id,
-                                rtc,
-                                own_user_id.as_deref(),
-                                &local_display_name,
-                                local_speaking,
-                            );
-                            render_voice_room_row(
-                                room,
-                                &active_room_id,
-                                call_active,
-                                active_call_room_id.as_deref(),
-                                &participants,
-                                cx,
-                            )
                         } else {
-                            render_text_room_row(room, &active_room_id, cx)
+                            let is_muted = state.room_notification_mode_for(&room.id)
+                                == RoomNotificationMode::Muted;
+                            if room.kind == RoomKind::Voice {
+                                let participants = collect_call_participants(
+                                    &room.id,
+                                    rtc,
+                                    own_user_id.as_deref(),
+                                    &local_display_name,
+                                    local_speaking,
+                                );
+                                render_voice_room_row(
+                                    room,
+                                    &active_room_id,
+                                    is_muted,
+                                    call_active,
+                                    active_call_room_id.as_deref(),
+                                    &participants,
+                                    cx,
+                                )
+                            } else {
+                                render_text_room_row(room, &active_room_id, is_muted, cx)
+                            }
                         }
                     })
                     .collect();
@@ -701,6 +706,7 @@ pub(crate) fn render_add_room_plus_button(
 fn render_text_room_row(
     room: &RoomItem,
     active_room_id: &str,
+    is_muted: bool,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let is_active = room.id == active_room_id;
@@ -800,6 +806,15 @@ fn render_text_room_row(
                             .child("Plain"),
                     )
                 })
+                .when(is_muted, |meta| {
+                    meta.child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child("MUTED"),
+                    )
+                })
                 .when(room.unread_count > 0, |meta| {
                     meta.child(
                         div()
@@ -827,6 +842,7 @@ fn render_text_room_row(
 fn render_voice_room_row(
     room: &RoomItem,
     active_room_id: &str,
+    is_muted: bool,
     call_active: bool,
     active_call_room_id: Option<&str>,
     participants: &[CallParticipantBadge],
@@ -911,6 +927,16 @@ fn render_voice_room_row(
                 })
                 .child(SharedString::from(label)),
         )
+        .when(is_muted, |row| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_2XS))
+                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                    .child("MUTED"),
+            )
+        })
         .when(!peers_tag.is_empty(), |row| {
             row.child(
                 div()

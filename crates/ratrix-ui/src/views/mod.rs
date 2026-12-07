@@ -1,5 +1,6 @@
 //! Interactive GPUI feature views (`LoginView`, `ThreadDrawer`, `CallStage`, `EncoderRack`, `VideoViewport`).
 
+pub mod account_settings;
 pub mod call_stage;
 pub mod emoji_picker;
 pub mod encoder_rack;

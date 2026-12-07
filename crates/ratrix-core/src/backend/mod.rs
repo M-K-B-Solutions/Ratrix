@@ -9,9 +9,10 @@ use thiserror::Error;
 
 use crate::{
     domain::{
-        HomeserverAuthDiscovery, RoomAliasAction, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot,
-        RoomPinnedSnapshot, RoomSearchResult, RoomSettingsSnapshot, SecretString, SessionMeta,
-        SpaceChildPreview, TimelineEventItem, UserSearchResult,
+        AccountDeviceItem, AccountProfileSnapshot, HomeserverAuthDiscovery, RoomAliasAction,
+        RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot,
+        RoomSearchResult, RoomSettingsSnapshot, SecretString, SessionMeta, SpaceChildPreview,
+        TimelineEventItem, UserSearchResult,
     },
     image_pack::ImagePack,
     protocol::BackendEvent,
@@ -480,6 +481,72 @@ pub trait MatrixBackend: Send + Sync + 'static {
         &self,
         _room_id: &str,
         _event_id: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn fetch_room_notification_mode(
+        &self,
+        _room_id: &str,
+    ) -> impl Future<Output = Result<RoomNotificationMode, BackendError>> + Send {
+        async { Ok(RoomNotificationMode::All) }
+    }
+
+    fn set_room_notification_mode(
+        &self,
+        _room_id: &str,
+        _mode: RoomNotificationMode,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn fetch_account_profile(
+        &self,
+    ) -> impl Future<Output = Result<AccountProfileSnapshot, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn update_own_display_name(
+        &self,
+        _display_name: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn update_own_avatar(
+        &self,
+        _file_path: PathBuf,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn fetch_account_devices(
+        &self,
+    ) -> impl Future<Output = Result<Vec<AccountDeviceItem>, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn delete_account_device(
+        &self,
+        _device_id: &str,
+        _password: Option<SecretString>,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn fetch_ignored_users(
+        &self,
+    ) -> impl Future<Output = Result<Vec<String>, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn ignore_user(&self, _user_id: &str) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn unignore_user(
+        &self,
+        _user_id: &str,
     ) -> impl Future<Output = Result<(), BackendError>> + Send {
         async { Err(BackendError::NotAuthenticated) }
     }

@@ -12,15 +12,17 @@ use crate::{
     cache::{CacheSettings, CacheStats},
     domain::{
         format_user_facing_error, merge_room_search_results, normalize_user_search_query,
-        parse_matrix_join_target, search_timeline_messages, validate_matrix_user_id,
-        validate_room_alias, validate_room_id, validate_space_invite_list, AuthState,
+        parse_matrix_join_target, search_timeline_messages, should_emit_desktop_notification,
+        sort_account_devices, validate_matrix_user_id, validate_room_alias, validate_room_id,
+        validate_space_invite_list, AccountDeviceItem, AccountProfileSnapshot, AuthState,
         DeliveryState, DmPeerStatus, E2eeBannerState, HomeserverAuthDiscovery, LayoutMode,
         PendingEdit, PendingInvite, ReactionGroup, RecoveryState, ReplyPreview, RoomAliasAction,
-        RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomPinnedSnapshot,
-        RoomReadState, RoomSearchState, RoomSettingsSnapshot, RoomTimelineState, SpaceChildPreview,
-        SpaceItem, StickerMeta, SyncLifecycle, SystemSettings, ThreadSummary, TimelineEventItem,
-        TimelinePayload, TypingUser, UserSearchResult, VerificationSession, VerificationStage,
-        DEFAULT_USER_SEARCH_LIMIT, MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
+        RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomNotificationMode,
+        RoomPinnedSnapshot, RoomReadState, RoomSearchState, RoomSettingsSnapshot,
+        RoomTimelineState, SpaceChildPreview, SpaceItem, StickerMeta, SyncLifecycle,
+        SystemSettings, ThreadSummary, TimelineEventItem, TimelinePayload, TypingUser,
+        UserSearchResult, VerificationSession, VerificationStage, DEFAULT_USER_SEARCH_LIMIT,
+        MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
         resolve_packs_for_room, validate_shortcode, ImagePack, ImagePackUsage, ResolvedRoomPacks,
@@ -94,6 +96,16 @@ pub struct AppState {
     pub room_pinned_messages: BTreeMap<String, RoomPinnedSnapshot>,
     #[serde(default)]
     pub loading_pinned_room_id: Option<String>,
+    #[serde(default)]
+    pub room_notification_modes: BTreeMap<String, RoomNotificationMode>,
+    #[serde(default)]
+    pub account_profile: Option<AccountProfileSnapshot>,
+    #[serde(default)]
+    pub account_devices: Vec<AccountDeviceItem>,
+    #[serde(default)]
+    pub loading_account_devices: bool,
+    #[serde(default)]
+    pub ignored_users: Vec<String>,
     pub active_space_id: String,
     pub active_room_id: String,
     pub active_thread_root_id: Option<String>,
@@ -167,6 +179,11 @@ impl AppState {
             room_search: None,
             room_pinned_messages: BTreeMap::new(),
             loading_pinned_room_id: None,
+            room_notification_modes: BTreeMap::new(),
+            account_profile: None,
+            account_devices: Vec::new(),
+            loading_account_devices: false,
+            ignored_users: Vec::new(),
             active_space_id: String::new(),
             active_room_id: String::new(),
             active_thread_root_id: None,
@@ -387,6 +404,11 @@ impl AppState {
             room_search: None,
             room_pinned_messages: BTreeMap::new(),
             loading_pinned_room_id: None,
+            room_notification_modes: BTreeMap::new(),
+            account_profile: None,
+            account_devices: Vec::new(),
+            loading_account_devices: false,
+            ignored_users: Vec::new(),
             active_space_id: "space-ratrix".to_owned(),
             active_room_id: "room-general".to_owned(),
             active_thread_root_id: None,
@@ -470,6 +492,17 @@ impl AppState {
 
     pub fn room_pinned_for(&self, room_id: &str) -> Option<&RoomPinnedSnapshot> {
         self.room_pinned_messages.get(room_id)
+    }
+
+    pub fn room_notification_mode_for(&self, room_id: &str) -> RoomNotificationMode {
+        self.room_notification_modes
+            .get(room_id)
+            .copied()
+            .unwrap_or(RoomNotificationMode::All)
+    }
+
+    pub fn is_user_ignored(&self, user_id: &str) -> bool {
+        self.ignored_users.iter().any(|u| u == user_id)
     }
 
     pub fn unjoined_rooms_for_space(&self, space_id: &str) -> &[SpaceChildPreview] {
@@ -1256,6 +1289,7 @@ impl AppState {
                 self.typing_users.remove(&trimmed_room_id);
                 self.room_read_states.remove(&trimmed_room_id);
                 self.room_pinned_messages.remove(&trimmed_room_id);
+                self.room_notification_modes.remove(&trimmed_room_id);
                 if self.loading_pinned_room_id.as_deref() == Some(trimmed_room_id.as_str()) {
                     self.loading_pinned_room_id = None;
                 }
@@ -2076,6 +2110,137 @@ impl AppState {
                     },
                 )
             }
+            CoreCommand::FetchRoomNotificationMode { room_id } => {
+                let trimmed = room_id.trim().to_owned();
+                if trimmed.is_empty() {
+                    return ReduceOutcome::noop();
+                }
+                ReduceOutcome::with_effect(
+                    false,
+                    BackendEffect::FetchRoomNotificationMode { room_id: trimmed },
+                )
+            }
+            CoreCommand::SetRoomNotificationMode { room_id, mode } => {
+                let trimmed = room_id.trim().to_owned();
+                if trimmed.is_empty() {
+                    return ReduceOutcome::noop();
+                }
+                self.room_notification_modes.insert(trimmed.clone(), mode);
+                self.last_error = None;
+                self.set_pending_action_status("Updating room notifications...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::SetRoomNotificationMode {
+                        room_id: trimmed,
+                        mode,
+                    },
+                )
+            }
+            CoreCommand::FetchAccountProfile => {
+                ReduceOutcome::with_effect(false, BackendEffect::FetchAccountProfile)
+            }
+            CoreCommand::UpdateOwnDisplayName { display_name } => {
+                let trimmed = display_name.trim().to_owned();
+                if trimmed.is_empty() {
+                    return self.reject_invalid_input(
+                        "update_own_display_name",
+                        "Display name cannot be empty.",
+                    );
+                }
+                self.last_error = None;
+                self.set_pending_action_status("Updating display name...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::UpdateOwnDisplayName {
+                        display_name: trimmed,
+                    },
+                )
+            }
+            CoreCommand::UpdateOwnAvatar { file_path } => {
+                let trimmed = file_path.trim().to_owned();
+                if trimmed.is_empty() {
+                    return self.reject_invalid_input(
+                        "update_own_avatar",
+                        "Avatar file path cannot be empty.",
+                    );
+                }
+                self.last_error = None;
+                self.set_pending_action_status("Updating avatar...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::UpdateOwnAvatar { file_path: trimmed },
+                )
+            }
+            CoreCommand::FetchAccountDevices => {
+                self.loading_account_devices = true;
+                ReduceOutcome::with_effect(true, BackendEffect::FetchAccountDevices)
+            }
+            CoreCommand::DeleteAccountDevice {
+                device_id,
+                password,
+            } => {
+                let trimmed = device_id.trim().to_owned();
+                if trimmed.is_empty() {
+                    return self.reject_invalid_input(
+                        "delete_account_device",
+                        "Device ID cannot be empty.",
+                    );
+                }
+                let is_current = self.auth.session().is_some_and(|s| s.device_id == trimmed)
+                    || self
+                        .account_devices
+                        .iter()
+                        .any(|d| d.is_current && d.device_id == trimmed);
+                if is_current {
+                    return self.reject_invalid_input(
+                        "delete_account_device",
+                        "Use Sign Out to end your current session.",
+                    );
+                }
+                self.last_error = None;
+                self.set_pending_action_status("Revoking device...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::DeleteAccountDevice {
+                        device_id: trimmed,
+                        password,
+                    },
+                )
+            }
+            CoreCommand::FetchIgnoredUsers => {
+                ReduceOutcome::with_effect(false, BackendEffect::FetchIgnoredUsers)
+            }
+            CoreCommand::IgnoreUser { user_id } => {
+                let normalized = match validate_matrix_user_id(&user_id) {
+                    Ok(valid) => valid,
+                    Err(err) => return self.reject_invalid_input("ignore_user", err),
+                };
+                if self.auth.user_id() == Some(normalized.as_str()) {
+                    return self.reject_invalid_input("ignore_user", "You cannot ignore yourself.");
+                }
+                self.last_error = None;
+                self.set_pending_action_status("Ignoring user...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::IgnoreUser {
+                        user_id: normalized,
+                    },
+                )
+            }
+            CoreCommand::UnignoreUser { user_id } => {
+                let normalized = match validate_matrix_user_id(&user_id) {
+                    Ok(valid) => valid,
+                    Err(err) => return self.reject_invalid_input("unignore_user", err),
+                };
+                self.last_error = None;
+                self.set_pending_action_status("Unignoring user...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::UnignoreUser {
+                        user_id: normalized,
+                    },
+                )
+            }
             CoreCommand::FetchPublicMedia { mxc_uri } => {
                 ReduceOutcome::with_effect(false, BackendEffect::FetchPublicMedia { mxc_uri })
             }
@@ -2633,6 +2798,11 @@ impl AppState {
                 self.room_search = None;
                 self.room_pinned_messages.clear();
                 self.loading_pinned_room_id = None;
+                self.room_notification_modes.clear();
+                self.account_profile = None;
+                self.account_devices.clear();
+                self.loading_account_devices = false;
+                self.ignored_users.clear();
                 self.local_typing_room_id = None;
                 self.active_space_id.clear();
                 self.active_room_id.clear();
@@ -2724,6 +2894,11 @@ impl AppState {
                 self.room_search = None;
                 self.room_pinned_messages.clear();
                 self.loading_pinned_room_id = None;
+                self.room_notification_modes.clear();
+                self.account_profile = None;
+                self.account_devices.clear();
+                self.loading_account_devices = false;
+                self.ignored_users.clear();
                 self.local_typing_room_id = None;
                 self.last_error = Some(reason.clone());
                 self.recompute_e2ee_banner();
@@ -2865,6 +3040,11 @@ impl AppState {
                 self.room_pinned_messages
                     .retain(|room_id, _| active_room_ids.contains(room_id.as_str()));
                 let pinned_pruned = self.room_pinned_messages.len() != prev_pinned_len;
+                let prev_notif_len = self.room_notification_modes.len();
+                self.room_notification_modes
+                    .retain(|room_id, _| active_room_ids.contains(room_id.as_str()));
+                let notification_modes_pruned =
+                    self.room_notification_modes.len() != prev_notif_len;
                 let loading_pinned_cleared = self
                     .loading_pinned_room_id
                     .as_deref()
@@ -2950,6 +3130,7 @@ impl AppState {
                     || typing_pruned
                     || read_states_pruned
                     || pinned_pruned
+                    || notification_modes_pruned
                     || loading_pinned_cleared
                     || search_cleared
                 {
@@ -3339,6 +3520,13 @@ impl AppState {
                         .find(|r| r.id == room_id)
                         .map(|r| r.name.clone())
                         .unwrap_or_else(|| room_id.clone());
+                    let room_mode = self.room_notification_mode_for(&room_id);
+                    let local_user_id = own_user.as_deref().unwrap_or("");
+                    let local_display_name = self
+                        .account_profile
+                        .as_ref()
+                        .map(|p| p.display_name.as_str())
+                        .filter(|s| !s.trim().is_empty());
 
                     for item in &items {
                         let is_remote = own_user
@@ -3348,7 +3536,24 @@ impl AppState {
                             .timelines
                             .get(&room_id)
                             .is_some_and(|tl| tl.items.iter().any(|e| e.event_id == item.event_id));
-                        if is_remote && !already_present {
+                        let body = match &item.payload {
+                            TimelinePayload::Text { body, .. } => body.as_str(),
+                            TimelinePayload::Sticker(meta) => meta.body.as_str(),
+                            TimelinePayload::Attachment(meta) => meta.filename.as_str(),
+                            TimelinePayload::UnableToDecrypt { .. } | TimelinePayload::Redacted => {
+                                ""
+                            }
+                        };
+                        if is_remote
+                            && !already_present
+                            && !self.is_user_ignored(&item.sender)
+                            && should_emit_desktop_notification(
+                                room_mode,
+                                body,
+                                local_user_id,
+                                local_display_name,
+                            )
+                        {
                             notifications.push(CoreEvent::DesktopNotification {
                                 room_id: room_id.clone(),
                                 room_name: room_name.clone(),
@@ -3816,6 +4021,48 @@ impl AppState {
                 }
                 ReduceOutcome::changed()
             }
+            BackendEvent::RoomNotificationModeUpdated { room_id, mode } => {
+                self.room_notification_modes.insert(room_id, mode);
+                if self.pending_action_status.as_deref() == Some("Updating room notifications...") {
+                    self.pending_action_status = None;
+                    self.reconcile_loading_toast();
+                }
+                ReduceOutcome::changed()
+            }
+            BackendEvent::AccountProfileUpdated { profile } => {
+                self.account_profile = Some(profile);
+                if matches!(
+                    self.pending_action_status.as_deref(),
+                    Some("Updating display name..." | "Updating avatar...")
+                ) {
+                    self.pending_action_status = None;
+                    self.reconcile_loading_toast();
+                }
+                ReduceOutcome::changed()
+            }
+            BackendEvent::AccountDevicesUpdated { mut devices } => {
+                sort_account_devices(&mut devices);
+                self.account_devices = devices;
+                self.loading_account_devices = false;
+                if self.pending_action_status.as_deref() == Some("Revoking device...") {
+                    self.pending_action_status = None;
+                    self.reconcile_loading_toast();
+                }
+                ReduceOutcome::changed()
+            }
+            BackendEvent::IgnoredUsersUpdated { mut user_ids } => {
+                user_ids.sort();
+                user_ids.dedup();
+                self.ignored_users = user_ids;
+                if matches!(
+                    self.pending_action_status.as_deref(),
+                    Some("Ignoring user..." | "Unignoring user...")
+                ) {
+                    self.pending_action_status = None;
+                    self.reconcile_loading_toast();
+                }
+                ReduceOutcome::changed()
+            }
             BackendEvent::RoomImagePackUpdated {
                 room_id,
                 state_key,
@@ -3929,6 +4176,8 @@ impl AppState {
                     self.loading_room_settings_id = None;
                 } else if scope == "fetch_pinned_messages" {
                     self.loading_pinned_room_id = None;
+                } else if scope == "fetch_account_devices" {
+                    self.loading_account_devices = false;
                 }
                 self.leaving_room_ids.clear();
                 self.pending_action_status = None;
@@ -4304,11 +4553,11 @@ mod tests {
 
     use crate::{
         domain::{
-            AttachmentMeta, AuthState, DeliveryState, DmPeerStatus, E2eeBannerState,
-            HomeserverAuthDiscovery, LayoutMode, RecoveryState, ReplyPreview, RoomItem, RoomKind,
-            SasEmoji, SessionMeta, SpaceChildPreview, SpaceItem, SyncLifecycle, TimelineEventItem,
-            TimelinePayload, TypingUser, VerificationSession, VerificationStage,
-            SYNTHETIC_DM_SPACE_ID,
+            AccountDeviceItem, AccountProfileSnapshot, AttachmentMeta, AuthState, DeliveryState,
+            DmPeerStatus, E2eeBannerState, HomeserverAuthDiscovery, LayoutMode, RecoveryState,
+            ReplyPreview, RoomItem, RoomKind, RoomNotificationMode, SasEmoji, SessionMeta,
+            SpaceChildPreview, SpaceItem, SyncLifecycle, TimelineEventItem, TimelinePayload,
+            TypingUser, VerificationSession, VerificationStage, SYNTHETIC_DM_SPACE_ID,
         },
         protocol::{BackendEffect, BackendEvent, CoreCommand, CoreEvent},
         soundboard_pack::{SoundboardClipEntry, SoundboardPack},
@@ -8332,5 +8581,318 @@ mod tests {
         state.reduce_backend_event(BackendEvent::LoggedOut);
         assert!(state.room_pinned_messages.is_empty());
         assert!(state.loading_pinned_room_id.is_none());
+    }
+
+    #[test]
+    fn room_notification_modes_and_ignored_users_gate_desktop_notifications() {
+        let mut state = AppState::empty_logged_out();
+        let meta = SessionMeta {
+            homeserver_url: "https://hs".to_owned(),
+            user_id: "@alice:hs".to_owned(),
+            device_id: "DEV_ALICE".to_owned(),
+            cross_signing_ready: true,
+        };
+        state.reduce_backend_event(BackendEvent::SessionEstablished(meta));
+        state.reduce_backend_event(BackendEvent::SyncLifecycleChanged(SyncLifecycle::Syncing));
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: vec![RoomItem {
+                id: "!r1:hs".to_owned(),
+                space_id: String::new(),
+                name: "general".to_owned(),
+                topic: String::new(),
+                kind: RoomKind::Text,
+                is_direct: false,
+                dm_peer_mxid: None,
+                is_encrypted: true,
+                is_invited: false,
+                unread_count: 0,
+                active_participants: 0,
+            }],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        state.reduce_backend_event(BackendEvent::AccountProfileUpdated {
+            profile: AccountProfileSnapshot {
+                user_id: "@alice:hs".to_owned(),
+                display_name: "Alice".to_owned(),
+                avatar_url: None,
+            },
+        });
+
+        let make_msg = |event_id: &str, sender: &str, body: &str| TimelineEventItem {
+            event_id: event_id.to_owned(),
+            room_id: "!r1:hs".to_owned(),
+            sender: sender.to_owned(),
+            sender_display_name: None,
+            timestamp_ms: 1000,
+            formatted_time: "12:00".to_owned(),
+            payload: TimelinePayload::Text {
+                body: body.to_owned(),
+                inline_emotes: BTreeMap::new(),
+            },
+            in_reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: Vec::new(),
+            is_encrypted: true,
+            delivery: DeliveryState::Sent,
+            is_edited: false,
+            latest_edit_ts_ms: None,
+        };
+
+        // 1. Default mode is All -> emits notification for non-ignored sender.
+        assert_eq!(
+            state.room_notification_mode_for("!r1:hs"),
+            RoomNotificationMode::All
+        );
+        let out_all = state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!r1:hs".to_owned(),
+            items: vec![make_msg("$m1", "@bob:hs", "hello room")],
+            prepend_history: false,
+            has_more_back: None,
+        });
+        assert_eq!(out_all.edge_events.len(), 1);
+
+        // 2. Ignored sender -> suppressed even in All mode.
+        state.reduce_backend_event(BackendEvent::IgnoredUsersUpdated {
+            user_ids: vec!["@mallory:hs".to_owned()],
+        });
+        assert!(state.is_user_ignored("@mallory:hs"));
+        let out_ignored = state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!r1:hs".to_owned(),
+            items: vec![make_msg("$m2", "@mallory:hs", "hey @Alice")],
+            prepend_history: false,
+            has_more_back: None,
+        });
+        assert!(out_ignored.edge_events.is_empty());
+
+        // 3. MentionsOnly -> suppresses non-mentions, emits on mention.
+        let set_mentions = state.reduce_command(CoreCommand::SetRoomNotificationMode {
+            room_id: "!r1:hs".to_owned(),
+            mode: RoomNotificationMode::MentionsOnly,
+        });
+        assert_eq!(
+            set_mentions.effects,
+            vec![BackendEffect::SetRoomNotificationMode {
+                room_id: "!r1:hs".to_owned(),
+                mode: RoomNotificationMode::MentionsOnly,
+            }]
+        );
+        let out_no_mention = state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!r1:hs".to_owned(),
+            items: vec![make_msg("$m3", "@bob:hs", "no ping here")],
+            prepend_history: false,
+            has_more_back: None,
+        });
+        assert!(out_no_mention.edge_events.is_empty());
+
+        let out_with_mention = state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!r1:hs".to_owned(),
+            items: vec![make_msg("$m4", "@bob:hs", "hi @Alice check this")],
+            prepend_history: false,
+            has_more_back: None,
+        });
+        assert_eq!(out_with_mention.edge_events.len(), 1);
+
+        // 4. Muted -> suppresses even direct mentions.
+        state.reduce_backend_event(BackendEvent::RoomNotificationModeUpdated {
+            room_id: "!r1:hs".to_owned(),
+            mode: RoomNotificationMode::Muted,
+        });
+        let out_muted = state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!r1:hs".to_owned(),
+            items: vec![make_msg("$m5", "@bob:hs", "@alice:hs urgent!")],
+            prepend_history: false,
+            has_more_back: None,
+        });
+        assert!(out_muted.edge_events.is_empty());
+    }
+
+    #[test]
+    fn account_profile_devices_and_ignored_users_reducers_and_lifecycle() {
+        let mut state = AppState::empty_logged_out();
+        let meta = SessionMeta {
+            homeserver_url: "https://hs".to_owned(),
+            user_id: "@alice:hs".to_owned(),
+            device_id: "DEV_CUR".to_owned(),
+            cross_signing_ready: true,
+        };
+        state.reduce_backend_event(BackendEvent::SessionEstablished(meta.clone()));
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: vec![
+                RoomItem {
+                    id: "!r1:hs".to_owned(),
+                    space_id: String::new(),
+                    name: "r1".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: false,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+                RoomItem {
+                    id: "!r2:hs".to_owned(),
+                    space_id: String::new(),
+                    name: "r2".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: false,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+            ],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+
+        // Blank display name & blank avatar path rejected without effects.
+        let bad_dn = state.reduce_command(CoreCommand::UpdateOwnDisplayName {
+            display_name: "   ".to_owned(),
+        });
+        assert!(bad_dn.effects.is_empty());
+        assert!(state.last_error.is_some());
+
+        let bad_av = state.reduce_command(CoreCommand::UpdateOwnAvatar {
+            file_path: "  ".to_owned(),
+        });
+        assert!(bad_av.effects.is_empty());
+        assert!(state.last_error.is_some());
+
+        let ok_dn = state.reduce_command(CoreCommand::UpdateOwnDisplayName {
+            display_name: "  Alice B  ".to_owned(),
+        });
+        assert_eq!(
+            ok_dn.effects,
+            vec![BackendEffect::UpdateOwnDisplayName {
+                display_name: "Alice B".to_owned(),
+            }]
+        );
+        state.reduce_backend_event(BackendEvent::AccountProfileUpdated {
+            profile: AccountProfileSnapshot {
+                user_id: "@alice:hs".to_owned(),
+                display_name: "Alice B".to_owned(),
+                avatar_url: Some("mxc://hs/av1".to_owned()),
+            },
+        });
+        assert_eq!(
+            state
+                .account_profile
+                .as_ref()
+                .map(|p| p.display_name.as_str()),
+            Some("Alice B")
+        );
+
+        // FetchAccountDevices sets loading flag; error clears it.
+        let fetch_devs = state.reduce_command(CoreCommand::FetchAccountDevices);
+        assert!(state.loading_account_devices);
+        assert_eq!(fetch_devs.effects, vec![BackendEffect::FetchAccountDevices]);
+        state.reduce_backend_event(BackendEvent::Error {
+            scope: "fetch_account_devices".to_owned(),
+            message: "timeout".to_owned(),
+        });
+        assert!(!state.loading_account_devices);
+
+        // AccountDevicesUpdated sorts devices; DeleteAccountDevice rejects current device.
+        state.reduce_backend_event(BackendEvent::AccountDevicesUpdated {
+            devices: vec![
+                AccountDeviceItem {
+                    device_id: "DEV_OTHER".to_owned(),
+                    display_name: Some("Phone".to_owned()),
+                    last_seen_ip: None,
+                    last_seen_ts_ms: Some(100),
+                    is_current: false,
+                    is_verified: false,
+                },
+                AccountDeviceItem {
+                    device_id: "DEV_CUR".to_owned(),
+                    display_name: Some("Desktop".to_owned()),
+                    last_seen_ip: None,
+                    last_seen_ts_ms: Some(50),
+                    is_current: true,
+                    is_verified: true,
+                },
+            ],
+        });
+        assert_eq!(state.account_devices[0].device_id, "DEV_CUR");
+
+        let del_cur = state.reduce_command(CoreCommand::DeleteAccountDevice {
+            device_id: "DEV_CUR".to_owned(),
+            password: None,
+        });
+        assert!(del_cur.effects.is_empty());
+        assert_eq!(
+            state.last_error.as_deref(),
+            Some("Use Sign Out to end your current session.")
+        );
+
+        // Self-ignore rejected; valid ignore/unignore emits effects; IgnoredUsersUpdated dedups/sorts.
+        let self_ign = state.reduce_command(CoreCommand::IgnoreUser {
+            user_id: "@alice:hs".to_owned(),
+        });
+        assert!(self_ign.effects.is_empty());
+        assert_eq!(
+            state.last_error.as_deref(),
+            Some("You cannot ignore yourself.")
+        );
+
+        state.reduce_backend_event(BackendEvent::IgnoredUsersUpdated {
+            user_ids: vec![
+                "@zoe:hs".to_owned(),
+                "@bob:hs".to_owned(),
+                "@zoe:hs".to_owned(),
+            ],
+        });
+        assert_eq!(
+            state.ignored_users,
+            vec!["@bob:hs".to_owned(), "@zoe:hs".to_owned()]
+        );
+
+        // Prune room_notification_modes on LeaveRoom and TopologyUpdated.
+        state.reduce_backend_event(BackendEvent::RoomNotificationModeUpdated {
+            room_id: "!r1:hs".to_owned(),
+            mode: RoomNotificationMode::Muted,
+        });
+        state.reduce_backend_event(BackendEvent::RoomNotificationModeUpdated {
+            room_id: "!r2:hs".to_owned(),
+            mode: RoomNotificationMode::MentionsOnly,
+        });
+        state.reduce_command(CoreCommand::LeaveRoom {
+            room_id: "!r1:hs".to_owned(),
+        });
+        assert_eq!(
+            state.room_notification_mode_for("!r1:hs"),
+            RoomNotificationMode::All
+        );
+        assert_eq!(
+            state.room_notification_mode_for("!r2:hs"),
+            RoomNotificationMode::MentionsOnly
+        );
+
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: Vec::new(),
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        assert!(state.room_notification_modes.is_empty());
+
+        // Reset on LoggedOut (and SessionEstablished / AuthFailed).
+        state.reduce_backend_event(BackendEvent::LoggedOut);
+        assert!(state.account_profile.is_none());
+        assert!(state.account_devices.is_empty());
+        assert!(!state.loading_account_devices);
+        assert!(state.ignored_users.is_empty());
+        assert!(state.room_notification_modes.is_empty());
     }
 }

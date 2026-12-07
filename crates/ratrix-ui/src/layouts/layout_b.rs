@@ -10,7 +10,7 @@ use gpui::{
     div, prelude::*, px, AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent,
     SharedString, Window,
 };
-use ratrix_core::{CoreCommand, RoomItem, RoomKind, SYNTHETIC_DM_SPACE_ID};
+use ratrix_core::{CoreCommand, RoomItem, RoomKind, RoomNotificationMode, SYNTHETIC_DM_SPACE_ID};
 use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
@@ -142,6 +142,8 @@ pub fn render_layout_b(
 
         let is_live_call_room =
             call_active && active_call_room_id.as_deref() == Some(room.id.as_str());
+        let is_muted = !room.is_invited
+            && state.room_notification_mode_for(&room.id) == RoomNotificationMode::Muted;
         let right_tag = if is_live_call_room {
             "LIVE".to_owned()
         } else if room.is_invited {
@@ -224,14 +226,31 @@ pub fn render_layout_b(
                             .child(SharedString::from(label)),
                     ),
             )
-            .when(!right_tag.is_empty(), |row| {
+            .when(is_muted || !right_tag.is_empty(), |row| {
                 row.child(
                     div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_1))
                         .flex_shrink_0()
-                        .font_family(typography::FONT_TABULAR_MONO)
-                        .text_size(px(typography::TEXT_2XS))
-                        .text_color(mono_rgb(meta_fg))
-                        .child(SharedString::from(right_tag)),
+                        .when(is_muted, |meta| {
+                            meta.child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child("MUTED"),
+                            )
+                        })
+                        .when(!right_tag.is_empty(), |meta| {
+                            meta.child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(meta_fg))
+                                    .child(SharedString::from(right_tag)),
+                            )
+                        }),
                 )
             })
             .into_any_element()

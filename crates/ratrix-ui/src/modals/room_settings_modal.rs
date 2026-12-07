@@ -6,8 +6,8 @@ use gpui::{
 };
 use ratrix_core::{
     validate_room_alias, validate_room_id, CoreCommand, RoomAliasAction, RoomItem,
-    RoomJoinRuleMode, RoomKind, RoomSettingsPermissions, RoomSettingsSnapshot, SpaceItem,
-    SYNTHETIC_DM_SPACE_ID,
+    RoomJoinRuleMode, RoomKind, RoomNotificationMode, RoomSettingsPermissions,
+    RoomSettingsSnapshot, SpaceItem, SYNTHETIC_DM_SPACE_ID,
 };
 use ratrix_theme::{palette, spacing, typography};
 
@@ -19,6 +19,7 @@ use crate::{
         mono_ghost_button, mono_hairline_h, mono_modal_header, mono_rgb, mono_section_overline,
         mono_toggle_button,
     },
+    views::account_settings::format_room_notification_mode_long,
 };
 
 /// Selectable join rule mode in the Room Settings Access section.
@@ -606,6 +607,7 @@ pub fn render_room_settings_modal(
         .collect();
 
     let avatar_monogram = SpaceItem::derive_code(&display_name);
+    let notification_mode = state.room_notification_mode_for(&room_id);
 
     div()
         .id("room-settings-modal-backdrop")
@@ -675,6 +677,13 @@ pub fn render_room_settings_modal(
                             cx,
                         ))
                         .child(mono_hairline_h())
+                        // 2. Notifications Section (Available to all joined members)
+                        .child(render_notifications_section(
+                            &room_id,
+                            notification_mode,
+                            cx,
+                        ))
+                        .child(mono_hairline_h())
                         // 2. Access / Join Rules Section
                         .child(render_join_rules_section(
                             form,
@@ -704,6 +713,59 @@ pub fn render_room_settings_modal(
                         // 5. Danger Zone (Two-Step Leave Room)
                         .child(render_danger_zone_section(form, cx)),
                 ),
+        )
+        .into_any_element()
+}
+
+fn render_notifications_section(
+    room_id: &str,
+    active_mode: RoomNotificationMode,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let modes = [
+        RoomNotificationMode::All,
+        RoomNotificationMode::MentionsOnly,
+        RoomNotificationMode::Muted,
+    ];
+    let buttons: Vec<AnyElement> = modes
+        .into_iter()
+        .map(|mode| {
+            let rid = room_id.to_owned();
+            let active = mode == active_mode;
+            mono_toggle_button(
+                SharedString::from(format!("room-settings-notif-{mode:?}")),
+                format_room_notification_mode_long(mode),
+                active,
+            )
+            .on_click(cx.listener(move |this, _, _, _| {
+                this.dispatch(CoreCommand::SetRoomNotificationMode {
+                    room_id: rid.clone(),
+                    mode,
+                });
+            }))
+            .into_any_element()
+        })
+        .collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_2))
+        .child(mono_section_overline("NOTIFICATIONS"))
+        .child(
+            div()
+                .font_family(typography::FONT_UI_SANS)
+                .text_size(px(typography::TEXT_XS))
+                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                .child("Control desktop notifications and unread alerts for this room."),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(spacing::SPACE_1))
+                .children(buttons),
         )
         .into_any_element()
 }

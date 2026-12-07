@@ -29,6 +29,9 @@ use matrix_sdk::{
         BackupDownloadStrategy, EncryptionSettings,
     },
     media::{MediaEventContent, MediaFormat, MediaRequestParameters},
+    notification_settings::{
+        IsEncrypted, IsOneToOne, RoomNotificationMode as SdkRoomNotificationMode,
+    },
     reqwest::{Response as ReqwestResponse, Url},
     room::{
         edit::EditedContent,
@@ -55,6 +58,7 @@ use matrix_sdk::{
         events::{
             call::member::CallMemberEventContent,
             fully_read::FullyReadEventContent,
+            ignored_user_list::IgnoredUserListEventContent,
             key::verification::{request::ToDeviceKeyVerificationRequestEvent, VerificationMethod},
             reaction::{OriginalSyncReactionEvent, ReactionEventContent, SyncReactionEvent},
             receipt::{ReceiptEventContent, ReceiptThread, ReceiptType},
@@ -117,16 +121,17 @@ use crate::{
     domain::{
         can_user_pin_events, classify_member_role, compute_room_settings_permissions,
         extract_mentioned_user_ids, format_display_label, normalize_user_search_query,
-        parse_matrix_join_target, sort_room_members, validate_matrix_user_id, validate_room_alias,
-        validate_room_id, validate_space_avatar_bytes, validate_space_invite_list, AttachmentMeta,
+        parse_matrix_join_target, sort_account_devices, sort_room_members, validate_matrix_user_id,
+        validate_room_alias, validate_room_id, validate_space_avatar_bytes,
+        validate_space_invite_list, AccountDeviceItem, AccountProfileSnapshot, AttachmentMeta,
         DeliveryState, DmPeerStatus, HomeserverAuthDiscovery, PendingInvite, PinnedMessageItem,
         RecoveryState, ReplyPreview, RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind,
-        RoomMemberItem, RoomMemberMembership, RoomMembersSnapshot, RoomPinnedSnapshot,
-        RoomSearchResult, RoomSearchSource, RoomSettingsSnapshot, SasEmoji, SecretString,
-        SessionMeta, SpaceChildPreview, SpaceItem, StickerMeta, SyncLifecycle, TimelineEventItem,
-        TimelinePayload, TypingUser, UserSearchResult, VerificationSession, VerificationStage,
-        DEFAULT_USER_SEARCH_LIMIT, MAX_SPACE_AVATAR_BYTES, MAX_USER_SEARCH_LIMIT,
-        SYNTHETIC_DM_SPACE_ID,
+        RoomMemberItem, RoomMemberMembership, RoomMembersSnapshot, RoomNotificationMode,
+        RoomPinnedSnapshot, RoomSearchResult, RoomSearchSource, RoomSettingsSnapshot, SasEmoji,
+        SecretString, SessionMeta, SpaceChildPreview, SpaceItem, StickerMeta, SyncLifecycle,
+        TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult, VerificationSession,
+        VerificationStage, DEFAULT_USER_SEARCH_LIMIT, MAX_SPACE_AVATAR_BYTES,
+        MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
         extract_html_inline_emotes, parse_account_pack_rooms_json, parse_image_pack_json,
@@ -3817,6 +3822,316 @@ impl MatrixBackend for MatrixSdkBackend {
             Ok(())
         })
         .await
+    }
+
+    async fn fetch_room_notification_mode(
+        &self,
+        room_id: &str,
+    ) -> Result<RoomNotificationMode, BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        if room_id_owned.is_empty() {
+            return Err(BackendError::InvalidInput(
+                "room_id cannot be empty".to_owned(),
+            ));
+        }
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let settings = client.notification_settings().await;
+            let sdk_mode = match settings
+                .get_user_defined_room_notification_mode(&parsed_room)
+                .await
+            {
+                Some(mode) => mode,
+                None => {
+                    let (is_encrypted, is_one_to_one) =
+                        if let Some(room) = client.get_room(&parsed_room) {
+                            let enc = IsEncrypted::from(matches!(
+                                room.encryption_state(),
+                                EncryptionState::Encrypted
+                            ));
+                            let one_to_one = IsOneToOne::from(
+                                room.is_direct().await.unwrap_or(false)
+                                    || room.active_members_count() == 2,
+                            );
+                            (enc, one_to_one)
+                        } else {
+                            (IsEncrypted::No, IsOneToOne::No)
+                        };
+                    settings
+                        .get_default_room_notification_mode(is_encrypted, is_one_to_one)
+                        .await
+                }
+            };
+            Ok(map_sdk_notification_mode(sdk_mode))
+        })
+        .await
+    }
+
+    async fn set_room_notification_mode(
+        &self,
+        room_id: &str,
+        mode: RoomNotificationMode,
+    ) -> Result<(), BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        if room_id_owned.is_empty() {
+            return Err(BackendError::InvalidInput(
+                "room_id cannot be empty".to_owned(),
+            ));
+        }
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let sdk_mode = match mode {
+                RoomNotificationMode::All => SdkRoomNotificationMode::AllMessages,
+                RoomNotificationMode::MentionsOnly => {
+                    SdkRoomNotificationMode::MentionsAndKeywordsOnly
+                }
+                RoomNotificationMode::Muted => SdkRoomNotificationMode::Mute,
+            };
+            client
+                .notification_settings()
+                .await
+                .set_room_notification_mode(&parsed_room, sdk_mode)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn fetch_account_profile(&self) -> Result<AccountProfileSnapshot, BackendError> {
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let user_id = client
+                .user_id()
+                .ok_or(BackendError::NotAuthenticated)?
+                .to_string();
+            let raw_display_name = client.account().get_display_name().await.ok().flatten();
+            let avatar_url = client
+                .account()
+                .get_avatar_url()
+                .await
+                .ok()
+                .flatten()
+                .map(|uri| uri.to_string());
+            let display_name = format_display_label(raw_display_name.as_deref(), &user_id);
+            Ok(AccountProfileSnapshot {
+                user_id,
+                display_name,
+                avatar_url,
+            })
+        })
+        .await
+    }
+
+    async fn update_own_display_name(&self, display_name: &str) -> Result<(), BackendError> {
+        let trimmed = display_name.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(BackendError::InvalidInput(
+                "display name cannot be empty".to_owned(),
+            ));
+        }
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            client
+                .account()
+                .set_display_name(Some(&trimmed))
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn update_own_avatar(&self, file_path: PathBuf) -> Result<(), BackendError> {
+        if file_path.as_os_str().is_empty()
+            || file_path.to_str().is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(BackendError::InvalidInput(
+                "avatar file path cannot be empty".to_owned(),
+            ));
+        }
+        let (bytes, mime_str) =
+            tokio::task::spawn_blocking(move || read_and_validate_space_avatar(&file_path))
+                .await
+                .map_err(|e| {
+                    BackendError::Protocol(format!("failed to join avatar read task: {e}"))
+                })??;
+        let mime: Mime = mime_str.parse().map_err(|e| {
+            BackendError::InvalidInput(format!("invalid avatar MIME `{mime_str}`: {e}"))
+        })?;
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            client
+                .account()
+                .upload_avatar(&mime, bytes)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn fetch_account_devices(&self) -> Result<Vec<AccountDeviceItem>, BackendError> {
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let own_user_id = client
+                .user_id()
+                .ok_or(BackendError::NotAuthenticated)?
+                .to_owned();
+            let current_device_id = client.device_id().map(|d| d.as_str().to_owned());
+            let resp = client
+                .devices()
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            let mut items = Vec::with_capacity(resp.devices.len());
+            for dev in resp.devices {
+                let is_current = current_device_id.as_deref() == Some(dev.device_id.as_str());
+                let is_verified = client
+                    .encryption()
+                    .get_device(&own_user_id, &dev.device_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|d| d.is_verified());
+                let last_seen_ts_ms = dev.last_seen_ts.map(|ts| i64::from(ts.0));
+                items.push(AccountDeviceItem {
+                    device_id: dev.device_id.to_string(),
+                    display_name: dev.display_name,
+                    last_seen_ip: dev.last_seen_ip,
+                    last_seen_ts_ms,
+                    is_current,
+                    is_verified,
+                });
+            }
+            sort_account_devices(&mut items);
+            Ok(items)
+        })
+        .await
+    }
+
+    async fn delete_account_device(
+        &self,
+        device_id: &str,
+        password: Option<SecretString>,
+    ) -> Result<(), BackendError> {
+        let trimmed = device_id.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(BackendError::InvalidInput(
+                "device_id cannot be empty".to_owned(),
+            ));
+        }
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            if client.device_id().is_some_and(|d| d.as_str() == trimmed) {
+                return Err(BackendError::InvalidInput(
+                    "Use Sign Out to end your current session.".to_owned(),
+                ));
+            }
+            let parsed_device_id = OwnedDeviceId::from(trimmed.as_str());
+            if let Err(err) = client
+                .delete_devices(std::slice::from_ref(&parsed_device_id), None)
+                .await
+            {
+                if let Some(uiaa_info) = err.as_uiaa_response() {
+                    let supports_password = uiaa_info
+                        .flows
+                        .iter()
+                        .any(|flow| flow.stages.contains(&uiaa::AuthType::Password));
+                    if !supports_password {
+                        return Err(BackendError::Protocol(
+                            "This homeserver manages sessions via its OAuth account portal — revoke devices in your account web settings."
+                                .to_owned(),
+                        ));
+                    }
+                    let Some(pw) = password.filter(|p| !p.expose().is_empty()) else {
+                        return Err(BackendError::Protocol(
+                            "Password confirmation required to revoke this device.".to_owned(),
+                        ));
+                    };
+                    let uid = client
+                        .user_id()
+                        .ok_or(BackendError::NotAuthenticated)?
+                        .to_string();
+                    let mut auth_pw = uiaa::Password::new(
+                        uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(uid)),
+                        pw.expose().to_owned(),
+                    );
+                    drop(pw);
+                    auth_pw.session = uiaa_info.session.clone();
+                    client
+                        .delete_devices(&[parsed_device_id], Some(uiaa::AuthData::Password(auth_pw)))
+                        .await
+                        .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                } else {
+                    return Err(BackendError::Protocol(err.to_string()));
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn fetch_ignored_users(&self) -> Result<Vec<String>, BackendError> {
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let raw = client
+                .account()
+                .account_data::<IgnoredUserListEventContent>()
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            let Some(raw) = raw else {
+                return Ok(Vec::new());
+            };
+            let content = raw
+                .deserialize()
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            let mut user_ids: Vec<String> = content
+                .ignored_users
+                .into_keys()
+                .map(|uid| uid.to_string())
+                .collect();
+            user_ids.sort();
+            user_ids.dedup();
+            Ok(user_ids)
+        })
+        .await
+    }
+
+    async fn ignore_user(&self, user_id: &str) -> Result<(), BackendError> {
+        let trimmed = user_id.trim().to_owned();
+        let parsed = UserId::parse(&trimmed)
+            .map_err(|e| BackendError::InvalidInput(format!("invalid user_id `{trimmed}`: {e}")))?;
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            client
+                .account()
+                .ignore_user(&parsed)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn unignore_user(&self, user_id: &str) -> Result<(), BackendError> {
+        let trimmed = user_id.trim().to_owned();
+        let parsed = UserId::parse(&trimmed)
+            .map_err(|e| BackendError::InvalidInput(format!("invalid user_id `{trimmed}`: {e}")))?;
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            client
+                .account()
+                .unignore_user(&parsed)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+fn map_sdk_notification_mode(mode: SdkRoomNotificationMode) -> RoomNotificationMode {
+    match mode {
+        SdkRoomNotificationMode::AllMessages => RoomNotificationMode::All,
+        SdkRoomNotificationMode::MentionsAndKeywordsOnly => RoomNotificationMode::MentionsOnly,
+        SdkRoomNotificationMode::Mute => RoomNotificationMode::Muted,
     }
 }
 

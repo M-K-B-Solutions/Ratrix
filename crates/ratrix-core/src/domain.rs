@@ -4,6 +4,7 @@
 //! unit tests never couple to protocol internals.
 
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     fmt,
 };
@@ -1575,6 +1576,67 @@ pub fn merge_room_search_results(
     merged
 }
 
+/// Per-room notification mode backed by Matrix push rules and enforced locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RoomNotificationMode {
+    #[default]
+    All,
+    MentionsOnly,
+    Muted,
+}
+
+/// Snapshot of the local user's Matrix account profile.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AccountProfileSnapshot {
+    pub user_id: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+}
+
+/// Active Matrix session/device entry owned by the local account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountDeviceItem {
+    pub device_id: String,
+    pub display_name: Option<String>,
+    pub last_seen_ip: Option<String>,
+    pub last_seen_ts_ms: Option<i64>,
+    pub is_current: bool,
+    pub is_verified: bool,
+}
+
+/// Sorts account devices with the current device first, then `last_seen_ts_ms` descending
+/// (`Some` before `None`), then `device_id` ascending.
+pub fn sort_account_devices(devices: &mut [AccountDeviceItem]) {
+    devices.sort_by(|a, b| {
+        b.is_current
+            .cmp(&a.is_current)
+            .then_with(|| match (a.last_seen_ts_ms, b.last_seen_ts_ms) {
+                (Some(at), Some(bt)) => bt.cmp(&at),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            })
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+}
+
+/// Returns `true` if a desktop notification should be emitted for an incoming message body
+/// given the room's [`RoomNotificationMode`] and the local user's identity.
+pub fn should_emit_desktop_notification(
+    mode: RoomNotificationMode,
+    body: &str,
+    local_user_id: &str,
+    local_display_name: Option<&str>,
+) -> bool {
+    match mode {
+        RoomNotificationMode::Muted => false,
+        RoomNotificationMode::All => true,
+        RoomNotificationMode::MentionsOnly => {
+            message_mentions_user(body, local_user_id, local_display_name)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2463,5 +2525,99 @@ mod tests {
         };
         assert!(snap.is_pinned("$e1"));
         assert!(!snap.is_pinned("$e999"));
+    }
+
+    #[test]
+    fn sort_account_devices_orders_current_then_recent_then_id() {
+        let mut devices = vec![
+            AccountDeviceItem {
+                device_id: "DEV_NONE_B".to_owned(),
+                display_name: None,
+                last_seen_ip: None,
+                last_seen_ts_ms: None,
+                is_current: false,
+                is_verified: false,
+            },
+            AccountDeviceItem {
+                device_id: "DEV_OLD".to_owned(),
+                display_name: Some("Laptop".to_owned()),
+                last_seen_ip: Some("10.0.0.2".to_owned()),
+                last_seen_ts_ms: Some(1_000),
+                is_current: false,
+                is_verified: true,
+            },
+            AccountDeviceItem {
+                device_id: "DEV_CURRENT".to_owned(),
+                display_name: Some("Desktop".to_owned()),
+                last_seen_ip: Some("10.0.0.1".to_owned()),
+                last_seen_ts_ms: None,
+                is_current: true,
+                is_verified: true,
+            },
+            AccountDeviceItem {
+                device_id: "DEV_NEW".to_owned(),
+                display_name: Some("Phone".to_owned()),
+                last_seen_ip: Some("10.0.0.3".to_owned()),
+                last_seen_ts_ms: Some(5_000),
+                is_current: false,
+                is_verified: false,
+            },
+            AccountDeviceItem {
+                device_id: "DEV_NONE_A".to_owned(),
+                display_name: None,
+                last_seen_ip: None,
+                last_seen_ts_ms: None,
+                is_current: false,
+                is_verified: false,
+            },
+        ];
+
+        sort_account_devices(&mut devices);
+
+        let ordered_ids: Vec<&str> = devices.iter().map(|d| d.device_id.as_str()).collect();
+        assert_eq!(
+            ordered_ids,
+            vec![
+                "DEV_CURRENT",
+                "DEV_NEW",
+                "DEV_OLD",
+                "DEV_NONE_A",
+                "DEV_NONE_B",
+            ]
+        );
+    }
+
+    #[test]
+    fn should_emit_desktop_notification_enforces_mode_and_mentions() {
+        assert!(should_emit_desktop_notification(
+            RoomNotificationMode::All,
+            "hello everyone",
+            "@alice:hs",
+            Some("Alice"),
+        ));
+        assert!(!should_emit_desktop_notification(
+            RoomNotificationMode::Muted,
+            "hey @alice:hs!",
+            "@alice:hs",
+            Some("Alice"),
+        ));
+        assert!(should_emit_desktop_notification(
+            RoomNotificationMode::MentionsOnly,
+            "ping @Alice check this",
+            "@alice:hs",
+            Some("Alice"),
+        ));
+        assert!(should_emit_desktop_notification(
+            RoomNotificationMode::MentionsOnly,
+            "ping @alice:hs check this",
+            "@alice:hs",
+            Some("Alice"),
+        ));
+        assert!(!should_emit_desktop_notification(
+            RoomNotificationMode::MentionsOnly,
+            "general chatter without mention",
+            "@alice:hs",
+            Some("Alice"),
+        ));
     }
 }
