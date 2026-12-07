@@ -6,7 +6,7 @@ The workspace enforces zero `GPL`-only, `AGPL`-only, or `LGPL`-only crates in it
 
 ## Transitive `MPL-2.0` / `MPL-2.0+` Dependencies
 
-Under the Mozilla Public License 2.0, modifications to MPL-licensed files remain subject to `MPL-2.0` and their upstream source remains accessible. The following transitive `MPL-2.0` / `MPL-2.0+` crates are present in the locked `v0.1.0-beta` dependency graph (`1,076` resolved packages):
+Under the Mozilla Public License 2.0, modifications to MPL-licensed files remain subject to `MPL-2.0` and their upstream source remains accessible. The following transitive `MPL-2.0` / `MPL-2.0+` crates are present in the locked `v0.2.0` dependency graph (`1,076` resolved packages):
 
 | Crate | Version | SPDX License | Upstream Repository |
 | :--- | :--- | :--- | :--- |

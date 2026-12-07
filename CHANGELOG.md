@@ -4,6 +4,41 @@ All notable changes to Ratrix are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-07
+
+Discord-style spatial navigation shell, room moderation and settings, live presence and read state, in-room search and pins, notification modes, account management, media utilities, and Linux NVENC hardware encoding.
+
+### Added
+- **Layout & Navigation:**
+  - Discord-style Layout A spatial shell with a direct `DIRECT MESSAGES` section, nested voice channel participants, a docked `Voice Connected` bar, compact room header with overflow `[...]` menu, and auto-collapsing Call Stage.
+- **Room Members & Moderation:**
+  - Collapsible right-hand `Members` panel grouped into `ADMINS`, `MODERATORS`, `MEMBERS`, and `INVITED` sections.
+  - Inline `[+ INVITE]` action and power-level-gated `Message`, two-step `Kick`, and two-step `Ban` moderation controls.
+- **Room Settings Modal:**
+  - Room profile editing (name, topic, and off-thread validated avatar upload).
+  - Join rule configuration (`Invite Only`, `Space Restricted`, `Public`) and `#alias:server` management (add, remove, set canonical).
+  - One-way two-step E2EE activation and two-step Leave Room confirmation.
+- **Messaging, Presence & Read State:**
+  - Live inbound and debounced outbound typing indicators (`m.typing`).
+  - Read receipts (`m.read`) with `Seen by ...` footers, `"NEW MESSAGES"` timeline divider, and `[MARK AS READ]` actions.
+  - `@mention` autocomplete (`m.mentions`) with monochrome self-mention highlighting.
+- **In-Room Search & Pinned Messages:**
+  - Right-hand `Search` drawer (`Ctrl+F`) combining instant local timeline search and server-side fallback with jump-to-event scrolling and flash highlight.
+  - `Pinned Messages` (`m.room.pinned_events`) popover and hover `[Pin]` / `[Unpin]` actions.
+- **Notifications & Account Management:**
+  - Per-room notification modes (`All`, `Mentions Only`, `Muted`) wired to Matrix push rules and desktop notification filtering.
+  - `Settings -> Account` sections for Profile editing, Active Sessions/Devices (with masked UIAA password revocation), and Ignored/Blocked Users (`m.ignored_user_list`).
+- **Media & Message Utilities:**
+  - Native `[SAVE]` attachment export.
+  - Inline monochrome audio/voice-note player supporting `WAV`, `FLAC`, `Ogg Opus`, `Ogg Vorbis`, and `MP3`.
+  - Hover `Copy Text` and `Copy Permalink` (`https://matrix.to/#/...`) message actions.
+- **Hardware Video Encoding:**
+  - Linux NVIDIA NVENC hardware encoding support via `CUDA_HOME` `cuda_cudart` headers.
+
+### Fixed
+- **DM `403` & Reliability:** Separated pending invites from joined rooms, added outbound DM invite notices, `[RETRY]` / `[DISMISS]` controls on failed messages, and room-scoped error toasts.
+- **Audio Device Pickers:** Filtered ALSA virtual plugins from audio device pickers.
+
 ## [0.1.1] - 2026-12-06
 
 Direct Messages, Spaces management, unjoined room discovery, and UI flow polish.

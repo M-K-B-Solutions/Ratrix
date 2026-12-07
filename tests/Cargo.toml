@@ -13,8 +13,16 @@ workspace = true
 name = "pipewire_webrtc_link_regression"
 path = "pipewire_webrtc_link_regression.rs"
 
+[[test]]
+name = "v020_feature_matrix"
+path = "v020_feature_matrix.rs"
+
 [dependencies]
+flume.workspace = true
+ratrix = { path = "../crates/ratrix" }
 ratrix-core = { workspace = true, features = ["sdk"] }
 ratrix-media.workspace = true
 ratrix-rtc.workspace = true
+ratrix-ui.workspace = true
+tempfile.workspace = true
 tokio.workspace = true

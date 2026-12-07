@@ -248,5 +248,5 @@ jobs:
       - name: Verify dynamic PipeWire pw_init symbol
         run: nm -D target/debug/ratrix | grep -E '\bU pw_init\b'
 
-  # Windows CI job omitted for the Linux-scoped v0.1.0-beta release;
-  # Windows support is currently untested and planned post-v0.1.0-beta.
+  # Windows CI job omitted for the Linux-scoped v0.2.0 release;
+  # Windows support is currently untested and planned post-v0.2.0.

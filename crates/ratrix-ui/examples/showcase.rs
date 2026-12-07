@@ -169,7 +169,7 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
             id: "room-ratrix-core".to_owned(),
             space_id: "space-ratrix-hq".to_owned(),
             name: "ratrix-core".to_owned(),
-            topic: "Deterministic state reducers, E2EE session envelopes, and v0.1.0-beta prep"
+            topic: "Deterministic state reducers, E2EE session envelopes, and v0.2.0 prep"
                 .to_owned(),
             kind: RoomKind::Text,
             is_direct: false,
@@ -272,7 +272,7 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
                     "Mina",
                     yesterday_ms,
                     "17:42:10",
-                    "Completed the Linux **Wayland + PipeWire** soak test for `v0.1.0-beta` — zero frame drops across 45 minutes at `1080p60`.",
+                    "Completed the Linux **Wayland + PipeWire** soak test for `v0.2.0` — zero frame drops across 45 minutes at `1080p60`.",
                     None,
                     false,
                     vec![ReactionGroup {
@@ -323,7 +323,7 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
                     "Nora",
                     today_base_ms + 130_000,
                     "10:54:14",
-                    "Awesome numbers. Let's freeze **`v0.1.0-beta`** once `assets/linux/install.sh` and the 32x32 monochrome tray icon pass verification.",
+                    "Awesome numbers. Let's freeze **`v0.2.0`** once `assets/linux/install.sh` and the 32x32 monochrome tray icon pass verification.",
                     Some(ReplyPreview {
                         target_event_id: "$ev-rc-02".to_owned(),
                         sender: Some("@kai:example.org".to_owned()),
@@ -431,7 +431,7 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
                     "Kai",
                     today_base_ms + 190_000,
                     "10:51:10",
-                    "Release checklist for **`v0.1.0-beta`** is ready for final review.",
+                    "Release checklist for **`v0.2.0`** is ready for final review.",
                     None,
                     false,
                     Vec::new(),

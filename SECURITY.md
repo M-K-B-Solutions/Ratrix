@@ -2,7 +2,7 @@
 
 ## Beta Security Disclaimer
 
-Ratrix `v0.1.0-beta` is a solo open-source public beta release. **It has not yet undergone a formal third-party cryptographic or security audit.** While Ratrix delegates core Matrix cryptography and transport primitives to audited upstream libraries (`matrix-sdk`, `vodozemac`, `rustls`, `livekit`) and enforces strict validation boundaries in application code, please evaluate your threat model accordingly before relying on a beta release for high-risk communications.
+Ratrix `v0.2.0` is a solo open-source release. **It has not yet undergone a formal third-party cryptographic or security audit.** While Ratrix delegates core Matrix cryptography and transport primitives to audited upstream libraries (`matrix-sdk`, `vodozemac`, `rustls`, `livekit`) and enforces strict validation boundaries in application code, please evaluate your threat model accordingly before relying on it for high-risk communications.
 
 ---
 

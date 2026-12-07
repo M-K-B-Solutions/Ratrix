@@ -88,6 +88,26 @@ impl DesktopMediaHost {
         mime_type: String,
         data: Arc<[u8]>,
     ) {
+        self.handle_play_audio_with_device(
+            CpalAudioDevice::default(),
+            room_id,
+            event_id,
+            filename,
+            mime_type,
+            data,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_play_audio_with_device<D: LocalAudioDevice + 'static>(
+        &mut self,
+        device: D,
+        room_id: String,
+        event_id: String,
+        filename: String,
+        mime_type: String,
+        data: Arc<[u8]>,
+    ) {
         if let Some(prev) = self.active_audio.take() {
             prev.stop.store(true, Ordering::Release);
         }
@@ -95,7 +115,7 @@ impl DesktopMediaHost {
         let paused = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let join = tokio::spawn(play_audio_task_with_device(
-            CpalAudioDevice::default(),
+            device,
             room_id.clone(),
             event_id.clone(),
             filename,

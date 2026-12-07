@@ -7170,9 +7170,13 @@ dependencies = [
 name = "ratrix-integration-tests"
 version = "0.2.0"
 dependencies = [
+ "flume 0.12.0",
+ "ratrix",
  "ratrix-core",
  "ratrix-media",
  "ratrix-rtc",
+ "ratrix-ui",
+ "tempfile",
  "tokio",
 ]
 

@@ -12,7 +12,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Windows release packaging will be added once Windows testing completes post-v0.1.0-beta.
+  # Windows release packaging will be added once Windows testing completes post-v0.2.0.
   build-linux:
     name: Build Linux (x86_64)
     runs-on: ubuntu-latest
