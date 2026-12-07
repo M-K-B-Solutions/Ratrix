@@ -41,6 +41,14 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install CUDA headers for NVENC support
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/cuda-headers"
+          curl -fsSL "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.8.90-archive.tar.xz" \
+            | tar -xJ --strip-components=1 -C "${RUNNER_TEMP}/cuda-headers"
+          echo "CUDA_HOME=${RUNNER_TEMP}/cuda-headers" >> "${GITHUB_ENV}"
+
       - name: Build release binary
         run: cargo build --release -p ratrix --locked
 

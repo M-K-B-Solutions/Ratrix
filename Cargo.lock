@@ -7122,7 +7122,7 @@ checksum = "f2d43a8c8c74056248124068fde0df374d1ddf9039e747d190f01c36faeaab08"
 
 [[package]]
 name = "ratrix"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "dirs 5.0.1",
  "flume 0.12.0",
@@ -7148,7 +7148,7 @@ dependencies = [
 
 [[package]]
 name = "ratrix-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "flume 0.12.0",
  "futures-util",
@@ -7168,7 +7168,7 @@ dependencies = [
 
 [[package]]
 name = "ratrix-integration-tests"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "ratrix-core",
  "ratrix-media",
@@ -7178,7 +7178,7 @@ dependencies = [
 
 [[package]]
 name = "ratrix-media"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "ash",
  "ashpd 0.14.3",
@@ -7203,7 +7203,7 @@ dependencies = [
 
 [[package]]
 name = "ratrix-rtc"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "cpal",
@@ -7227,11 +7227,11 @@ dependencies = [
 
 [[package]]
 name = "ratrix-theme"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "ratrix-ui"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "flume 0.12.0",
  "gpui",
