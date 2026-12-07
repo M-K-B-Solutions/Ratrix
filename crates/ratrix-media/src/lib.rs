@@ -41,9 +41,11 @@ pub use hardware::{
     GpuVendor, HardwareCapabilities, VideoCodec,
 };
 pub use soundboard_decode::{
-    decode_soundboard_audio, parse_opus_head, DecodedSoundClip, ParsedOpusHead,
-    SoundboardDecodeError, MAX_FLAC_BLOCKS, MAX_MP3_FRAMES, MAX_OGG_PACKETS,
-    MAX_SOUNDBOARD_COMPRESSED_BYTES, MAX_SOUNDBOARD_DURATION_SECS,
+    decode_chat_audio_attachment, decode_soundboard_audio, parse_opus_head, DecodedSoundClip,
+    ParsedOpusHead, SoundboardDecodeError, MAX_CHAT_AUDIO_COMPRESSED_BYTES,
+    MAX_CHAT_AUDIO_DURATION_SECS, MAX_CHAT_AUDIO_FLAC_BLOCKS, MAX_CHAT_AUDIO_MP3_FRAMES,
+    MAX_CHAT_AUDIO_OGG_PACKETS, MAX_CHAT_AUDIO_OUTPUT_FRAMES_48K, MAX_FLAC_BLOCKS, MAX_MP3_FRAMES,
+    MAX_OGG_PACKETS, MAX_SOUNDBOARD_COMPRESSED_BYTES, MAX_SOUNDBOARD_DURATION_SECS,
     MAX_SOUNDBOARD_OUTPUT_FRAMES_48K,
 };
 pub use soundboard_mixer::{

@@ -9,8 +9,8 @@ use std::{
 };
 
 use gpui::{
-    actions, div, prelude::*, px, size, App, Application, AsyncApp, Bounds, Context, Entity,
-    FocusHandle, Focusable, FontWeight, Global, KeyBinding, ListAlignment, ListState,
+    actions, div, prelude::*, px, size, App, Application, AsyncApp, Bounds, ClipboardItem, Context,
+    Entity, FocusHandle, Focusable, FontWeight, Global, KeyBinding, ListAlignment, ListState,
     PathPromptOptions, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
     WindowHandle, WindowOptions,
 };
@@ -163,6 +163,15 @@ pub enum AttachmentDownloadStatus {
     Downloading,
     Saved(String),
     Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveAudioPlaybackState {
+    pub room_id: String,
+    pub event_id: String,
+    pub is_playing: bool,
+    pub position_ms: u64,
+    pub duration_ms: u64,
 }
 
 /// Pure UI state tracking whether the local screenshare preview is attached, actively watched,
@@ -715,6 +724,7 @@ pub struct RatrixShell {
     rtc_state: Arc<UiRtcState>,
     bridge: UiBridge,
     rtc_bridge: RtcViewBridge,
+    desktop_bridge: DesktopBridge,
     mic_meter: UiMicMeter,
     tray_available: bool,
     active_modal: Option<ActiveModal>,
@@ -786,6 +796,14 @@ pub struct RatrixShell {
     pub main_timeline_scrolled_up: bool,
     pub main_unread_while_scrolled: usize,
     pub attachment_downloads: HashMap<(String, String), AttachmentDownloadStatus>,
+    pub pending_attachment_saves: HashMap<(String, String), PathBuf>,
+    pub in_flight_attachment_saves: HashMap<String, (String, String)>,
+    pub pending_audio_play: Option<(String, String)>,
+    pub active_audio_playback: Option<ActiveAudioPlaybackState>,
+    pub audio_playback_error: Option<(String, String, String)>,
+    pub desktop_error_notice: Option<String>,
+    pub copied_feedback_key: Option<String>,
+    copied_feedback_generation: u64,
     pub media_assets: UiImageCache,
     pub private_image_assets: UiImageCache,
     prev_main_room_id: String,
@@ -824,6 +842,7 @@ impl RatrixShell {
         initial_video_streams: &BTreeMap<(String, String), UiVideoFrameReceiver>,
         bridge: UiBridge,
         rtc_bridge: RtcViewBridge,
+        desktop_bridge: DesktopBridge,
         tray_available: bool,
         session_bootstrap: SessionBootstrapInfo,
         window: &mut Window,
@@ -1558,6 +1577,7 @@ impl RatrixShell {
             rtc_state: initial_rtc_state,
             bridge,
             rtc_bridge,
+            desktop_bridge,
             mic_meter: initial_mic_meter,
             tray_available,
             active_modal: initial_modal,
@@ -1629,6 +1649,14 @@ impl RatrixShell {
             main_timeline_scrolled_up: false,
             main_unread_while_scrolled: 0,
             attachment_downloads: HashMap::new(),
+            pending_attachment_saves: HashMap::new(),
+            in_flight_attachment_saves: HashMap::new(),
+            pending_audio_play: None,
+            active_audio_playback: None,
+            audio_playback_error: None,
+            desktop_error_notice: None,
+            copied_feedback_key: None,
+            copied_feedback_generation: 0,
             media_assets: UiImageCache::new(),
             private_image_assets: UiImageCache::with_limits(
                 MAX_PRIVATE_PREVIEW_ASSETS,
@@ -1745,6 +1773,10 @@ impl RatrixShell {
 
     pub fn dispatch_rtc(&self, cmd: RtcViewCommand) {
         self.rtc_bridge.send(cmd);
+    }
+
+    pub fn dispatch_desktop(&self, cmd: DesktopCommand) {
+        self.desktop_bridge.send(cmd);
     }
 
     pub fn join_call_in_room(&mut self, room_id: String) {
@@ -3370,6 +3402,15 @@ impl RatrixShell {
             self.last_typing_sent_at = None;
             self.typing_idle_generation = self.typing_idle_generation.wrapping_add(1);
             self.attachment_downloads.clear();
+            self.pending_attachment_saves.clear();
+            self.in_flight_attachment_saves.clear();
+            self.pending_audio_play = None;
+            self.active_audio_playback = None;
+            self.audio_playback_error = None;
+            self.desktop_error_notice = None;
+            self.copied_feedback_key = None;
+            self.copied_feedback_generation = self.copied_feedback_generation.wrapping_add(1);
+            self.dispatch_desktop(DesktopCommand::StopAudioAttachment);
             self.soundboard_panel.active_pads.clear();
             self.soundboard_panel.upload.reset_and_close();
             self.soundboard_panel_open = false;
@@ -5260,26 +5301,11 @@ impl RatrixShell {
         .detach();
     }
 
-    pub fn request_attachment_download(
-        &mut self,
-        room_id: String,
-        event_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.attachment_downloads.insert(
-            (room_id.clone(), event_id.clone()),
-            AttachmentDownloadStatus::Downloading,
-        );
-        self.dispatch(CoreCommand::DownloadAttachment { room_id, event_id });
-        cx.notify();
-    }
-
-    pub fn handle_attachment_downloaded(
+    pub fn request_attachment_save(
         &mut self,
         room_id: String,
         event_id: String,
         filename: String,
-        data: Arc<[u8]>,
         cx: &mut Context<Self>,
     ) {
         let default_dir = std::env::var_os("HOME")
@@ -5287,46 +5313,127 @@ impl RatrixShell {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
         let save_rx = cx.prompt_for_new_path(&default_dir, Some(&filename));
-        let bg = cx.background_executor().clone();
 
         cx.spawn(async move |this, cx| {
-            let status = match save_rx.await {
+            match save_rx.await {
                 Ok(Ok(Some(dest_path))) => {
-                    let write_res = bg
-                        .spawn(async move {
-                            std::fs::write(&dest_path, &data).map_err(|e| e.to_string())?;
-                            let saved_name = dest_path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("saved")
-                                .to_owned();
-                            Ok::<_, String>(saved_name)
-                        })
-                        .await;
-                    match write_res {
-                        Ok(name) => AttachmentDownloadStatus::Saved(name),
-                        Err(err) => AttachmentDownloadStatus::Failed(err),
-                    }
+                    let _ = this.update(cx, |shell, cx| {
+                        shell
+                            .pending_attachment_saves
+                            .insert((room_id.clone(), event_id.clone()), dest_path);
+                        shell.attachment_downloads.insert(
+                            (room_id.clone(), event_id.clone()),
+                            AttachmentDownloadStatus::Downloading,
+                        );
+                        shell.dispatch(CoreCommand::DownloadAttachment { room_id, event_id });
+                        cx.notify();
+                    });
                 }
                 Ok(Ok(None)) => {
                     // User cancelled Save-As dialog cleanly.
+                }
+                _ => {
                     let _ = this.update(cx, |shell, cx| {
-                        shell.attachment_downloads.remove(&(room_id, event_id));
+                        shell.attachment_downloads.insert(
+                            (room_id, event_id),
+                            AttachmentDownloadStatus::Failed("Save dialog failed".to_owned()),
+                        );
+                        shell.desktop_error_notice = Some("Failed opening Save dialog".to_owned());
                         cx.notify();
                     });
-                    return;
                 }
-                _ => AttachmentDownloadStatus::Failed("Save dialog failed".to_owned()),
-            };
+            }
+        })
+        .detach();
+    }
 
-            let _ = this.update(cx, |shell, cx| {
-                shell
-                    .attachment_downloads
-                    .insert((room_id, event_id), status);
+    pub fn handle_attachment_downloaded(
+        &mut self,
+        room_id: String,
+        event_id: String,
+        filename: String,
+        mime_type: String,
+        data: Arc<[u8]>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (room_id.clone(), event_id.clone());
+        if let Some(path) = self.pending_attachment_saves.remove(&key) {
+            self.in_flight_attachment_saves
+                .insert(filename.clone(), key.clone());
+            self.dispatch_desktop(DesktopCommand::SaveAttachmentToFile {
+                path,
+                filename: filename.clone(),
+                data: Arc::clone(&data),
+            });
+        }
+
+        if self.pending_audio_play.as_ref() == Some(&key) {
+            self.pending_audio_play = None;
+            self.audio_playback_error = None;
+            self.dispatch_desktop(DesktopCommand::PlayAudioAttachment {
+                room_id,
+                event_id,
+                filename,
+                mime_type,
+                data,
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_audio_attachment_playback(
+        &mut self,
+        room_id: String,
+        event_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(active) = self.active_audio_playback.as_mut() {
+            if active.room_id == room_id && active.event_id == event_id {
+                active.is_playing = !active.is_playing;
+                self.dispatch_desktop(DesktopCommand::TogglePauseAudioAttachment);
                 cx.notify();
+                return;
+            }
+        }
+
+        self.audio_playback_error = None;
+        self.pending_audio_play = Some((room_id.clone(), event_id.clone()));
+        self.dispatch(CoreCommand::DownloadAttachment { room_id, event_id });
+        cx.notify();
+    }
+
+    pub fn stop_audio_attachment_playback(&mut self, cx: &mut Context<Self>) {
+        self.pending_audio_play = None;
+        self.active_audio_playback = None;
+        self.dispatch_desktop(DesktopCommand::StopAudioAttachment);
+        cx.notify();
+    }
+
+    pub fn copy_to_clipboard_with_feedback(
+        &mut self,
+        feedback_key: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied_feedback_key = Some(feedback_key.clone());
+        self.copied_feedback_generation = self.copied_feedback_generation.wrapping_add(1);
+        let gen = self.copied_feedback_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.copied_feedback_generation == gen
+                    && shell.copied_feedback_key.as_deref() == Some(feedback_key.as_str())
+                {
+                    shell.copied_feedback_key = None;
+                    cx.notify();
+                }
             });
         })
         .detach();
+        cx.notify();
     }
 
     pub fn ensure_media_requested(&mut self, mxc_uri: &str) {
@@ -5753,6 +5860,7 @@ impl Render for RatrixShell {
         let error_toast = if is_logged_in {
             self.error_toast
                 .active_error(self.state.last_error.as_deref())
+                .or_else(|| self.desktop_error_notice.clone())
         } else {
             None
         };
@@ -6045,6 +6153,7 @@ impl Render for RatrixShell {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.error_toast.dismiss(&err_for_dismiss);
+                                                this.desktop_error_notice = None;
                                                 this.dispatch(CoreCommand::DismissError);
                                                 cx.notify();
                                             }))
@@ -6211,6 +6320,7 @@ fn open_or_focus_main_window(cx: &mut App) {
                 &initial_video_streams,
                 ui_bridge,
                 rtc_bridge,
+                desktop_bridge.clone(),
                 tray_available,
                 session_bootstrap,
                 window,
@@ -6446,8 +6556,8 @@ pub fn run_app_with_options(
                         room_id,
                         event_id,
                         filename,
+                        mime_type,
                         data,
-                        ..
                     } => {
                         let _ = cx.update(|cx| {
                             let active_window = cx
@@ -6456,7 +6566,7 @@ pub fn run_app_with_options(
                             if let Some(handle) = active_window {
                                 let _ = handle.update(cx, |shell, _window, cx| {
                                     shell.handle_attachment_downloaded(
-                                        room_id, event_id, filename, data, cx,
+                                        room_id, event_id, filename, mime_type, data, cx,
                                     );
                                 });
                             }
@@ -6802,6 +6912,90 @@ pub fn run_app_with_options(
                         rtc_bridge.send(RtcViewCommand::Shutdown);
                         desktop_bridge.send(DesktopCommand::Shutdown);
                         cx.quit();
+                    }
+                    DesktopEvent::AttachmentSaved { filename, .. } => {
+                        let active_window = cx
+                            .try_global::<ForegroundCoordinator>()
+                            .and_then(|c| c.active_window);
+                        if let Some(handle) = active_window {
+                            let _ = handle.update(cx, |shell, _window, cx| {
+                                if let Some(key) =
+                                    shell.in_flight_attachment_saves.remove(&filename)
+                                {
+                                    shell
+                                        .attachment_downloads
+                                        .insert(key, AttachmentDownloadStatus::Saved(filename));
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }
+                    DesktopEvent::AttachmentSaveFailed { filename, reason } => {
+                        let active_window = cx
+                            .try_global::<ForegroundCoordinator>()
+                            .and_then(|c| c.active_window);
+                        if let Some(handle) = active_window {
+                            let _ = handle.update(cx, |shell, _window, cx| {
+                                if let Some(key) =
+                                    shell.in_flight_attachment_saves.remove(&filename)
+                                {
+                                    shell.attachment_downloads.insert(
+                                        key,
+                                        AttachmentDownloadStatus::Failed(reason.clone()),
+                                    );
+                                }
+                                shell.desktop_error_notice =
+                                    Some(format!("Save failed for {filename}: {reason}"));
+                                cx.notify();
+                            });
+                        }
+                    }
+                    DesktopEvent::AudioPlaybackProgress {
+                        room_id,
+                        event_id,
+                        is_playing,
+                        position_ms,
+                        duration_ms,
+                    } => {
+                        let active_window = cx
+                            .try_global::<ForegroundCoordinator>()
+                            .and_then(|c| c.active_window);
+                        if let Some(handle) = active_window {
+                            let _ = handle.update(cx, |shell, _window, cx| {
+                                shell.active_audio_playback = Some(ActiveAudioPlaybackState {
+                                    room_id,
+                                    event_id,
+                                    is_playing,
+                                    position_ms,
+                                    duration_ms,
+                                });
+                                cx.notify();
+                            });
+                        }
+                    }
+                    DesktopEvent::AudioPlaybackFinished {
+                        room_id,
+                        event_id,
+                        error,
+                    } => {
+                        let active_window = cx
+                            .try_global::<ForegroundCoordinator>()
+                            .and_then(|c| c.active_window);
+                        if let Some(handle) = active_window {
+                            let _ =
+                                handle.update(cx, |shell, _window, cx| {
+                                    if shell.active_audio_playback.as_ref().is_some_and(|a| {
+                                        a.room_id == room_id && a.event_id == event_id
+                                    }) {
+                                        shell.active_audio_playback = None;
+                                    }
+                                    if let Some(err) = error {
+                                        shell.desktop_error_notice = Some(err.clone());
+                                        shell.audio_playback_error = Some((room_id, event_id, err));
+                                    }
+                                    cx.notify();
+                                });
+                        }
                     }
                 });
                 if res.is_err() {

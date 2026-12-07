@@ -4,7 +4,7 @@
 //! The thin `ratrix` binary spawns platform backends on Linux (`ksni` + `notify-rust`) and
 //! Windows (`tray-icon` + `notify-rust`) and communicates exclusively via bounded `flume` channels.
 
-use std::any::Any;
+use std::{any::Any, path::PathBuf, sync::Arc};
 
 pub const DESKTOP_CHANNEL_CAPACITY: usize = 64;
 
@@ -27,15 +27,49 @@ pub enum DesktopCommand {
         sender: String,
         summary: String,
     },
+    SaveAttachmentToFile {
+        path: PathBuf,
+        filename: String,
+        data: Arc<[u8]>,
+    },
+    PlayAudioAttachment {
+        room_id: String,
+        event_id: String,
+        filename: String,
+        mime_type: String,
+        data: Arc<[u8]>,
+    },
+    TogglePauseAudioAttachment,
+    StopAudioAttachment,
     Shutdown,
 }
 
-/// Events emitted by the OS tray host back into GPUI's foreground coordinator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Events emitted by the OS tray & desktop media host back into GPUI's foreground coordinator.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesktopEvent {
     ShowWindow,
     ToggleWindow,
     QuitRequested,
+    AttachmentSaved {
+        filename: String,
+        path_display: String,
+    },
+    AttachmentSaveFailed {
+        filename: String,
+        reason: String,
+    },
+    AudioPlaybackProgress {
+        room_id: String,
+        event_id: String,
+        is_playing: bool,
+        position_ms: u64,
+        duration_ms: u64,
+    },
+    AudioPlaybackFinished {
+        room_id: String,
+        event_id: String,
+        error: Option<String>,
+    },
 }
 
 /// Foreground GPUI handle for communicating with the OS tray & notification host.

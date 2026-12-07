@@ -7,7 +7,10 @@ use ratrix_ui::{
     create_desktop_bridge, DesktopBridge, DesktopCommand, DesktopEvent, ForegroundTrayInit,
 };
 
-use crate::desktop::icon::{generate_argb32, TRAY_ICON_SIZE};
+use crate::desktop::{
+    icon::{generate_argb32, TRAY_ICON_SIZE},
+    media_host::DesktopMediaHost,
+};
 
 struct RatrixLinuxTray {
     evt_tx: flume::Sender<DesktopEvent>,
@@ -137,6 +140,8 @@ pub fn start_linux_host(
             None
         };
 
+        let mut media_host = DesktopMediaHost::new(endpoints.evt_tx.clone());
+
         while let Ok(cmd) = endpoints.cmd_rx.recv_async().await {
             match cmd {
                 DesktopCommand::UpdateTray {
@@ -175,7 +180,30 @@ pub fn start_linux_host(
                         }
                     });
                 }
+                DesktopCommand::SaveAttachmentToFile {
+                    path,
+                    filename,
+                    data,
+                } => {
+                    media_host.handle_save_attachment(path, filename, data);
+                }
+                DesktopCommand::PlayAudioAttachment {
+                    room_id,
+                    event_id,
+                    filename,
+                    mime_type,
+                    data,
+                } => {
+                    media_host.handle_play_audio(room_id, event_id, filename, mime_type, data);
+                }
+                DesktopCommand::TogglePauseAudioAttachment => {
+                    media_host.handle_toggle_pause_audio();
+                }
+                DesktopCommand::StopAudioAttachment => {
+                    media_host.handle_stop_audio();
+                }
                 DesktopCommand::Shutdown => {
+                    media_host.shutdown().await;
                     if let Some(ref h) = tray_handle {
                         let _ = h.shutdown().await;
                     }
@@ -183,6 +211,7 @@ pub fn start_linux_host(
                 }
             }
         }
+        media_host.shutdown().await;
     });
 
     (bridge, None, handle)

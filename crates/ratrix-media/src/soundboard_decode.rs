@@ -37,6 +37,50 @@ pub const MAX_MP3_FRAMES: usize = 4_096;
 /// Hard block cap for FLAC streams.
 pub const MAX_FLAC_BLOCKS: usize = 8_192;
 
+/// Maximum compressed chat audio attachment bytes accepted for decoding (`32 MiB`).
+pub const MAX_CHAT_AUDIO_COMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum decoded chat audio attachment duration (`15 minutes`).
+pub const MAX_CHAT_AUDIO_DURATION_SECS: usize = 15 * 60;
+
+/// Maximum decoded chat audio frames per channel at `48 kHz`.
+pub const MAX_CHAT_AUDIO_OUTPUT_FRAMES_48K: usize =
+    CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize * MAX_CHAT_AUDIO_DURATION_SECS;
+
+/// Hard packet cap for chat OGG (Opus/Vorbis) attachments.
+pub const MAX_CHAT_AUDIO_OGG_PACKETS: usize = 96_000;
+
+/// Hard frame cap for chat MP3 attachments.
+pub const MAX_CHAT_AUDIO_MP3_FRAMES: usize = 65_536;
+
+/// Hard block cap for chat FLAC attachments.
+pub const MAX_CHAT_AUDIO_FLAC_BLOCKS: usize = 131_072;
+
+#[derive(Clone, Copy)]
+struct DecodeLimits {
+    max_compressed_bytes: usize,
+    max_output_frames_48k: usize,
+    max_ogg_packets: usize,
+    max_mp3_frames: usize,
+    max_flac_blocks: usize,
+}
+
+const SOUNDBOARD_LIMITS: DecodeLimits = DecodeLimits {
+    max_compressed_bytes: MAX_SOUNDBOARD_COMPRESSED_BYTES,
+    max_output_frames_48k: MAX_SOUNDBOARD_OUTPUT_FRAMES_48K,
+    max_ogg_packets: MAX_OGG_PACKETS,
+    max_mp3_frames: MAX_MP3_FRAMES,
+    max_flac_blocks: MAX_FLAC_BLOCKS,
+};
+
+const CHAT_AUDIO_LIMITS: DecodeLimits = DecodeLimits {
+    max_compressed_bytes: MAX_CHAT_AUDIO_COMPRESSED_BYTES,
+    max_output_frames_48k: MAX_CHAT_AUDIO_OUTPUT_FRAMES_48K,
+    max_ogg_packets: MAX_CHAT_AUDIO_OGG_PACKETS,
+    max_mp3_frames: MAX_CHAT_AUDIO_MP3_FRAMES,
+    max_flac_blocks: MAX_CHAT_AUDIO_FLAC_BLOCKS,
+};
+
 /// Minimum supported source sample rate (`8 kHz`).
 pub const MIN_DECODE_SAMPLE_RATE_HZ: u32 = 8_000;
 
@@ -182,20 +226,39 @@ pub fn decode_soundboard_audio(
     bytes: &[u8],
     mime_hint: Option<&str>,
 ) -> Result<DecodedSoundClip, SoundboardDecodeError> {
+    decode_with_limits(bytes, mime_hint, SOUNDBOARD_LIMITS)
+}
+
+/// Decodes a chat audio / voice-note attachment into canonical `48 kHz` interleaved stereo `f32` PCM.
+///
+/// Enforces chat-appropriate safety caps (`32 MiB` compressed input, `15 minutes` decoded duration)
+/// and must ONLY be called off the real-time audio callback thread and off the GPUI foreground thread.
+pub fn decode_chat_audio_attachment(
+    bytes: &[u8],
+    mime_hint: Option<&str>,
+) -> Result<DecodedSoundClip, SoundboardDecodeError> {
+    decode_with_limits(bytes, mime_hint, CHAT_AUDIO_LIMITS)
+}
+
+fn decode_with_limits(
+    bytes: &[u8],
+    mime_hint: Option<&str>,
+    limits: DecodeLimits,
+) -> Result<DecodedSoundClip, SoundboardDecodeError> {
     if bytes.is_empty() {
         return Err(SoundboardDecodeError::EmptyInput);
     }
-    if bytes.len() > MAX_SOUNDBOARD_COMPRESSED_BYTES {
+    if bytes.len() > limits.max_compressed_bytes {
         return Err(SoundboardDecodeError::InputTooLarge);
     }
 
     let format = detect_format(bytes, mime_hint)?;
     let mut stereo_48k = match format {
-        AudioContainerFormat::Wav => decode_wav(bytes)?,
-        AudioContainerFormat::Flac => decode_flac(bytes)?,
-        AudioContainerFormat::OggOpus => decode_ogg_opus(bytes)?,
-        AudioContainerFormat::OggVorbis => decode_ogg_vorbis(bytes)?,
-        AudioContainerFormat::Mp3 => decode_mp3(bytes)?,
+        AudioContainerFormat::Wav => decode_wav(bytes, limits)?,
+        AudioContainerFormat::Flac => decode_flac(bytes, limits)?,
+        AudioContainerFormat::OggOpus => decode_ogg_opus(bytes, limits)?,
+        AudioContainerFormat::OggVorbis => decode_ogg_vorbis(bytes, limits)?,
+        AudioContainerFormat::Mp3 => decode_mp3(bytes, limits)?,
     };
 
     if stereo_48k.is_empty() {
@@ -208,7 +271,7 @@ pub fn decode_soundboard_audio(
     }
 
     let frames = stereo_48k.len() / 2;
-    if frames > MAX_SOUNDBOARD_OUTPUT_FRAMES_48K {
+    if frames > limits.max_output_frames_48k {
         return Err(SoundboardDecodeError::DurationExceeded);
     }
 
@@ -289,6 +352,7 @@ fn push_converted_chunk(
     src_channels: usize,
     resampler: &mut LinearResampler,
     out_stereo_48k: &mut Vec<f32>,
+    max_output_frames_48k: usize,
 ) -> Result<(), SoundboardDecodeError> {
     if chunk.is_empty() {
         return Ok(());
@@ -299,14 +363,14 @@ fn push_converted_chunk(
         .process(&stereo)
         .map_err(|e| SoundboardDecodeError::CorruptStream(e.to_string()))?;
     let projected_frames = (out_stereo_48k.len() + resampled.len()) / 2;
-    if projected_frames > MAX_SOUNDBOARD_OUTPUT_FRAMES_48K {
+    if projected_frames > max_output_frames_48k {
         return Err(SoundboardDecodeError::DurationExceeded);
     }
     out_stereo_48k.extend_from_slice(&resampled);
     Ok(())
 }
 
-fn decode_wav(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
+fn decode_wav(bytes: &[u8], limits: DecodeLimits) -> Result<Vec<f32>, SoundboardDecodeError> {
     let mut reader = hound::WavReader::new(Cursor::new(bytes))
         .map_err(|e| SoundboardDecodeError::CorruptStream(e.to_string()))?;
     let spec = reader.spec();
@@ -317,7 +381,7 @@ fn decode_wav(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
     if estimated_frames != usize::MAX {
         let out_est = (estimated_frames as u128 * u128::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ))
             / u128::from(spec.sample_rate);
-        if out_est > MAX_SOUNDBOARD_OUTPUT_FRAMES_48K as u128 {
+        if out_est > limits.max_output_frames_48k as u128 {
             return Err(SoundboardDecodeError::DurationExceeded);
         }
     }
@@ -341,7 +405,13 @@ fn decode_wav(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
                 let sample = s.map_err(|e| SoundboardDecodeError::CorruptStream(e.to_string()))?;
                 chunk.push(if sample.is_finite() { sample } else { 0.0 });
                 if chunk.len() >= chunk_cap {
-                    push_converted_chunk(&chunk, channels, &mut resampler, &mut out_stereo_48k)?;
+                    push_converted_chunk(
+                        &chunk,
+                        channels,
+                        &mut resampler,
+                        &mut out_stereo_48k,
+                        limits.max_output_frames_48k,
+                    )?;
                     chunk.clear();
                 }
             }
@@ -355,7 +425,13 @@ fn decode_wav(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
                 let sample = s.map_err(|e| SoundboardDecodeError::CorruptStream(e.to_string()))?;
                 chunk.push((f64::from(sample) * scale) as f32);
                 if chunk.len() >= chunk_cap {
-                    push_converted_chunk(&chunk, channels, &mut resampler, &mut out_stereo_48k)?;
+                    push_converted_chunk(
+                        &chunk,
+                        channels,
+                        &mut resampler,
+                        &mut out_stereo_48k,
+                        limits.max_output_frames_48k,
+                    )?;
                     chunk.clear();
                 }
             }
@@ -369,12 +445,13 @@ fn decode_wav(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
             channels,
             &mut resampler,
             &mut out_stereo_48k,
+            limits.max_output_frames_48k,
         )?;
     }
     Ok(out_stereo_48k)
 }
 
-fn decode_flac(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
+fn decode_flac(bytes: &[u8], limits: DecodeLimits) -> Result<Vec<f32>, SoundboardDecodeError> {
     let mut reader = claxon::FlacReader::new(Cursor::new(bytes))
         .map_err(|e| SoundboardDecodeError::CorruptStream(e.to_string()))?;
     let info = reader.streaminfo();
@@ -387,7 +464,7 @@ fn decode_flac(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
     if let Some(total_frames) = info.samples {
         let out_est = (u128::from(total_frames) * u128::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ))
             / u128::from(info.sample_rate);
-        if out_est > MAX_SOUNDBOARD_OUTPUT_FRAMES_48K as u128 {
+        if out_est > limits.max_output_frames_48k as u128 {
             return Err(SoundboardDecodeError::DurationExceeded);
         }
     }
@@ -407,7 +484,7 @@ fn decode_flac(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
     let mut block_count = 0usize;
 
     loop {
-        if block_count >= MAX_FLAC_BLOCKS {
+        if block_count >= limits.max_flac_blocks {
             return Err(SoundboardDecodeError::PacketLimitExceeded);
         }
         match blocks.read_next_or_eof(block_buf) {
@@ -422,7 +499,13 @@ fn decode_flac(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
                         interleaved.push((f64::from(s) * scale) as f32);
                     }
                 }
-                push_converted_chunk(&interleaved, channels, &mut resampler, &mut out_stereo_48k)?;
+                push_converted_chunk(
+                    &interleaved,
+                    channels,
+                    &mut resampler,
+                    &mut out_stereo_48k,
+                    limits.max_output_frames_48k,
+                )?;
                 block_buf = block.into_buffer();
             }
             Ok(None) => break,
@@ -455,12 +538,12 @@ impl OpusStreamKind {
     }
 }
 
-fn decode_ogg_opus(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
+fn decode_ogg_opus(bytes: &[u8], limits: DecodeLimits) -> Result<Vec<f32>, SoundboardDecodeError> {
     let mut reader = PacketReader::new(Cursor::new(bytes));
     let mut packets_read = 0usize;
 
     let head_pkt = loop {
-        if packets_read >= MAX_OGG_PACKETS {
+        if packets_read >= limits.max_ogg_packets {
             return Err(SoundboardDecodeError::PacketLimitExceeded);
         }
         let Some(pck) = reader
@@ -502,7 +585,7 @@ fn decode_ogg_opus(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
 
     // Expect mandatory RFC 7845 OpusTags packet before audio packets.
     loop {
-        if packets_read >= MAX_OGG_PACKETS {
+        if packets_read >= limits.max_ogg_packets {
             return Err(SoundboardDecodeError::PacketLimitExceeded);
         }
         let Some(pck) = reader
@@ -529,7 +612,7 @@ fn decode_ogg_opus(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
     let mut out_stereo_48k = Vec::new();
 
     loop {
-        if packets_read >= MAX_OGG_PACKETS {
+        if packets_read >= limits.max_ogg_packets {
             return Err(SoundboardDecodeError::PacketLimitExceeded);
         }
         let Some(pck) = reader
@@ -560,7 +643,7 @@ fn decode_ogg_opus(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
         let stereo = downmix_to_stereo(valid_slice, head.channels)
             .map_err(|e| SoundboardDecodeError::CorruptStream(e.to_string()))?;
         let projected_frames = (out_stereo_48k.len() + stereo.len()) / 2;
-        if projected_frames > MAX_SOUNDBOARD_OUTPUT_FRAMES_48K {
+        if projected_frames > limits.max_output_frames_48k {
             return Err(SoundboardDecodeError::DurationExceeded);
         }
         out_stereo_48k.extend_from_slice(&stereo);
@@ -569,7 +652,10 @@ fn decode_ogg_opus(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
     Ok(out_stereo_48k)
 }
 
-fn decode_ogg_vorbis(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
+fn decode_ogg_vorbis(
+    bytes: &[u8],
+    limits: DecodeLimits,
+) -> Result<Vec<f32>, SoundboardDecodeError> {
     let mut reader = lewton::inside_ogg::OggStreamReader::new(Cursor::new(bytes))
         .map_err(|e| SoundboardDecodeError::CorruptStream(e.to_string()))?;
     let channels = usize::from(reader.ident_hdr.audio_channels);
@@ -586,7 +672,7 @@ fn decode_ogg_vorbis(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
     let mut packets_read = 0usize;
 
     loop {
-        if packets_read >= MAX_OGG_PACKETS {
+        if packets_read >= limits.max_ogg_packets {
             return Err(SoundboardDecodeError::PacketLimitExceeded);
         }
         match reader.read_dec_packet_itl() {
@@ -596,7 +682,13 @@ fn decode_ogg_vorbis(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
                     continue;
                 }
                 let f32_samples = pcm_i16_to_f32(&pcm_i16);
-                push_converted_chunk(&f32_samples, channels, &mut resampler, &mut out_stereo_48k)?;
+                push_converted_chunk(
+                    &f32_samples,
+                    channels,
+                    &mut resampler,
+                    &mut out_stereo_48k,
+                    limits.max_output_frames_48k,
+                )?;
             }
             Ok(None) => break,
             Err(e) => return Err(SoundboardDecodeError::CorruptStream(e.to_string())),
@@ -606,7 +698,7 @@ fn decode_ogg_vorbis(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
     Ok(out_stereo_48k)
 }
 
-fn decode_mp3(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
+fn decode_mp3(bytes: &[u8], limits: DecodeLimits) -> Result<Vec<f32>, SoundboardDecodeError> {
     let mut reader = nanomp3::SliceReader::<f32>::new(bytes);
     let sample_rate = reader.sample_rate();
     let Some(ch_enum) = reader.channels() else {
@@ -631,13 +723,19 @@ fn decode_mp3(bytes: &[u8]) -> Result<Vec<f32>, SoundboardDecodeError> {
     let mut frame_count = 0usize;
 
     loop {
-        if frame_count >= MAX_MP3_FRAMES {
+        if frame_count >= limits.max_mp3_frames {
             return Err(SoundboardDecodeError::PacketLimitExceeded);
         }
         match reader.read_frame() {
             Ok(Some(samples)) => {
                 frame_count += 1;
-                push_converted_chunk(samples, channels, &mut resampler, &mut out_stereo_48k)?;
+                push_converted_chunk(
+                    samples,
+                    channels,
+                    &mut resampler,
+                    &mut out_stereo_48k,
+                    limits.max_output_frames_48k,
+                )?;
             }
             Ok(None) => break,
             Err(e) => return Err(SoundboardDecodeError::CorruptStream(e.to_string())),
@@ -788,5 +886,35 @@ mod tests {
         );
         assert!(decode_soundboard_audio(b"not an audio file", None).is_err());
         assert!(decode_soundboard_audio(b"OggS\x00\x02garbage", Some("audio/ogg")).is_err());
+    }
+
+    #[test]
+    fn decode_chat_audio_attachment_accepts_longer_voice_note_and_rejects_bombs() {
+        // 16 seconds of 8 kHz mono i16 WAV: rejected by soundboard (15s cap), accepted by chat audio (15m cap).
+        let samples = vec![1000i16; 8_000 * 16];
+        let long_wav = build_wav_i16(1, 8_000, &samples);
+        assert_eq!(
+            decode_soundboard_audio(&long_wav, Some("audio/wav")),
+            Err(SoundboardDecodeError::DurationExceeded)
+        );
+        let chat_clip =
+            decode_chat_audio_attachment(&long_wav, Some("audio/wav")).expect("decode 16s wav");
+        assert!(chat_clip.duration_ms >= 15_900 && chat_clip.duration_ms <= 16_100);
+
+        assert_eq!(
+            decode_chat_audio_attachment(&[], None),
+            Err(SoundboardDecodeError::EmptyInput)
+        );
+
+        // WAV header claiming > 15 minutes at 48 kHz must fail immediately with DurationExceeded.
+        let mut fake_long_wav = build_wav_i16(1, 48_000, &[0i16; 16]);
+        let over_limit_frames = (MAX_CHAT_AUDIO_OUTPUT_FRAMES_48K as u32) + 1000;
+        let data_bytes = over_limit_frames.saturating_mul(2);
+        let len = fake_long_wav.len();
+        fake_long_wav[len - 4 - 32..len - 32].copy_from_slice(&data_bytes.to_le_bytes());
+        assert_eq!(
+            decode_chat_audio_attachment(&fake_long_wav, Some("audio/wav")),
+            Err(SoundboardDecodeError::DurationExceeded)
+        );
     }
 }

@@ -13,7 +13,10 @@ use ratrix_theme::{borders, palette, spacing, typography};
 
 use crate::{
     inline_content::render_markdown_message,
-    media_assets::MediaAssetView,
+    media_assets::{
+        build_matrix_permalink, extract_copyable_message_text, format_media_duration_ms,
+        is_audio_attachment, MediaAssetView,
+    },
     rtc_bridge::{RtcViewCommand, UiCallConnectionState, UiVideoCodec},
     shell::{private_asset_key, AttachmentDownloadStatus, RatrixShell},
     style::{
@@ -1730,6 +1733,21 @@ fn render_timeline_event_row_inner(
         .attachment_downloads
         .get(&(msg.room_id.clone(), msg.event_id.clone()))
         .cloned();
+    let is_audio_pending = shell
+        .pending_audio_play
+        .as_ref()
+        .is_some_and(|(r, e)| r == &msg.room_id && e == &msg.event_id);
+    let active_audio = shell
+        .active_audio_playback
+        .as_ref()
+        .filter(|a| a.room_id == msg.room_id && a.event_id == msg.event_id)
+        .cloned();
+    let audio_err = shell
+        .audio_playback_error
+        .as_ref()
+        .filter(|(r, e, _)| r == &msg.room_id && e == &msg.event_id)
+        .map(|(_, _, err)| err.clone());
+    let copied_feedback_key = shell.copied_feedback_key.clone();
 
     let scope_prefix = if in_thread_drawer { "th" } else { "mn" };
     let resolved_packs = shell.state().resolved_packs_for_room(&msg.room_id);
@@ -1874,7 +1892,9 @@ fn render_timeline_event_row_inner(
             TimelinePayload::Attachment(meta) => {
                 let room_id_dl = msg.room_id.clone();
                 let event_id_dl = msg.event_id.clone();
+                let filename_dl = meta.filename.clone();
                 let is_image = meta.mime_type.starts_with("image/");
+                let is_audio = is_audio_attachment(meta);
                 let size_label = meta
                     .size_bytes
                     .map(|b| format!(" · {}", format_byte_size(b)))
@@ -1886,135 +1906,316 @@ fn render_timeline_event_row_inner(
                 let enc_tag = if meta.is_encrypted { "E2EE" } else { "Plain" };
 
                 let (btn_label, is_busy) = match &dl_status {
-                    Some(AttachmentDownloadStatus::Downloading) => ("Decrypting...", true),
-                    Some(AttachmentDownloadStatus::Saved(_)) => ("Save Again", false),
-                    Some(AttachmentDownloadStatus::Failed(_)) => ("Retry Save", false),
-                    None => ("Save", false),
+                    Some(AttachmentDownloadStatus::Downloading) => ("...", true),
+                    Some(AttachmentDownloadStatus::Saved(_)) => ("SAVE", false),
+                    Some(AttachmentDownloadStatus::Failed(_)) => ("RETRY", false),
+                    None => ("SAVE", false),
                 };
 
-                let status_note = match &dl_status {
-                    Some(AttachmentDownloadStatus::Saved(name)) => Some(format!("Saved: {name}")),
-                    Some(AttachmentDownloadStatus::Failed(err)) => Some(format!("Error: {err}")),
+                let status_note = match (&dl_status, &audio_err) {
+                    (_, Some(err)) => Some(format!("Audio error: {err}")),
+                    (Some(AttachmentDownloadStatus::Saved(name)), None) => {
+                        Some(format!("Saved: {name}"))
+                    }
+                    (Some(AttachmentDownloadStatus::Failed(err)), None) => {
+                        Some(format!("Error: {err}"))
+                    }
                     _ => None,
                 };
 
-                let preview_el = if is_image {
-                    shell.request_private_image_preview(&msg.room_id, &msg.event_id);
-                    let cache_key = private_asset_key(&msg.room_id, &msg.event_id);
-                    let (max_w, max_h) = if compact_width {
-                        (260.0, 200.0)
+                if is_audio {
+                    let room_id_play = msg.room_id.clone();
+                    let event_id_play = msg.event_id.clone();
+                    let is_active_audio = active_audio.is_some();
+                    let is_playing = active_audio.as_ref().is_some_and(|a| a.is_playing);
+                    let pos_ms = active_audio.as_ref().map_or(0, |a| a.position_ms);
+                    let dur_ms = active_audio.as_ref().map_or(0, |a| a.duration_ms);
+                    let progress_ratio = if dur_ms > 0 {
+                        (pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0)
                     } else {
-                        (420.0, 320.0)
+                        0.0
                     };
-                    let (pw, ph) = clamp_preview_box(
-                        meta.width,
-                        meta.height,
-                        max_w,
-                        max_h,
-                        240.0_f32.min(max_w),
-                        160.0_f32.min(max_h),
-                    );
-                    let el = match shell.private_image_assets.lookup(&cache_key) {
-                        MediaAssetView::Ready(render_img) => div()
-                            .p(px(spacing::SPACE_MICRO))
-                            .bg(mono_rgb(palette::BG_VOID))
-                            .border_1()
-                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                            .hover(|s| s.border_color(mono_rgb(palette::BORDER_STRONG)))
-                            .child(
-                                img(ImageSource::Render(render_img.clone()))
-                                    .id(SharedString::from(format!(
-                                        "priv-img-{scope_prefix}-{}",
-                                        msg.event_id
-                                    )))
-                                    .max_w(px(max_w))
-                                    .max_h(px(max_h))
-                                    .w(px(pw))
-                                    .h(px(ph))
-                                    .object_fit(ObjectFit::Contain),
-                            )
-                            .into_any_element(),
-                        MediaAssetView::Failed(reason) => div()
-                            .px(px(spacing::SPACE_2))
-                            .py(px(spacing::SPACE_1))
-                            .bg(mono_rgb(palette::BG_ELEVATED))
-                            .border_1()
-                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                            .font_family(typography::FONT_TABULAR_MONO)
-                            .text_size(px(typography::TEXT_2XS))
-                            .text_color(mono_rgb(palette::TEXT_MUTED))
-                            .child(SharedString::from(format!("Preview unavailable: {reason}")))
-                            .into_any_element(),
-                        MediaAssetView::Absent | MediaAssetView::Loading => div()
-                            .w(px(pw.min(240.0)))
-                            .h(px(ph.min(120.0)))
-                            .bg(mono_rgb(palette::BG_VOID))
-                            .border_1()
-                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .font_family(typography::FONT_TABULAR_MONO)
-                            .text_size(px(typography::TEXT_2XS))
-                            .text_color(mono_rgb(palette::TEXT_MUTED))
-                            .child("Decrypting preview...")
-                            .into_any_element(),
+                    let play_label = if is_audio_pending {
+                        "..."
+                    } else if is_playing {
+                        "PAUSE"
+                    } else {
+                        "PLAY"
                     };
-                    Some(el)
-                } else {
-                    None
-                };
 
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(spacing::SPACE_1))
-                    .children(preview_el)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(spacing::SPACE_2))
-                            .child(
+                    div()
+                        .w_full()
+                        .max_w(px(if compact_width { 300.0 } else { 440.0 }))
+                        .p(px(spacing::SPACE_2))
+                        .bg(mono_rgb(palette::BG_ELEVATED))
+                        .border_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .rounded(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "aud-play-{scope_prefix}-{}",
+                                            msg.event_id
+                                        )))
+                                        .px(px(spacing::SPACE_2))
+                                        .py(px(spacing::SPACE_MICRO))
+                                        .rounded(px(0.0))
+                                        .border_1()
+                                        .border_color(mono_rgb(palette::BORDER_STRONG))
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .cursor_pointer()
+                                        .when(is_playing, |btn| {
+                                            btn.bg(mono_rgb(palette::PURE_WHITE))
+                                                .text_color(mono_rgb(palette::INVERT_FG))
+                                        })
+                                        .when(!is_playing, |btn| {
+                                            btn.bg(mono_rgb(palette::BG_BASE))
+                                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                                .hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+                                        })
+                                        .when(!is_audio_pending, |btn| {
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_audio_attachment_playback(
+                                                    room_id_play.clone(),
+                                                    event_id_play.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                        })
+                                        .child(play_label),
+                                )
+                                .when(is_active_audio || is_audio_pending, |row| {
+                                    row.child(
+                                        mono_ghost_button(
+                                            SharedString::from(format!(
+                                                "aud-stop-{scope_prefix}-{}",
+                                                msg.event_id
+                                            )),
+                                            "STOP",
+                                        )
+                                        .border_color(mono_rgb(palette::BORDER_STRONG))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.stop_audio_attachment_playback(cx);
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                        .child(SharedString::from(meta.filename.clone())),
+                                )
+                                .child(
+                                    mono_ghost_button(
+                                        SharedString::from(format!(
+                                            "dl-att-{scope_prefix}-{}",
+                                            msg.event_id
+                                        )),
+                                        btn_label,
+                                    )
+                                    .border_color(mono_rgb(palette::BORDER_STRONG))
+                                    .when(!is_busy, |btn| {
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.request_attachment_save(
+                                                room_id_dl.clone(),
+                                                event_id_dl.clone(),
+                                                filename_dl.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(64.0))
+                                        .h(px(6.0))
+                                        .bg(mono_rgb(palette::BG_VOID))
+                                        .border_1()
+                                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                        .rounded(px(0.0))
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .bg(mono_rgb(palette::PURE_WHITE))
+                                                .w(gpui::relative(progress_ratio)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                        .child(SharedString::from(format!(
+                                            "{} / {}",
+                                            format_media_duration_ms(pos_ms),
+                                            format_media_duration_ms(dur_ms),
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                                        .child(SharedString::from(format!(
+                                            "{enc_tag}{size_label} · {}",
+                                            meta.mime_type
+                                        ))),
+                                ),
+                        )
+                        .when_some(status_note, |col, note| {
+                            col.child(
                                 div()
                                     .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_XS))
-                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                    .child(SharedString::from(format!(
-                                        "{} · {enc_tag}{size_label}{dims_label}",
-                                        meta.filename
-                                    ))),
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child(SharedString::from(note)),
                             )
-                            .child(
-                                mono_ghost_button(
-                                    SharedString::from(format!(
-                                        "dl-att-{scope_prefix}-{}",
-                                        msg.event_id
-                                    )),
-                                    btn_label,
+                        })
+                        .into_any_element()
+                } else {
+                    let preview_el = if is_image {
+                        shell.request_private_image_preview(&msg.room_id, &msg.event_id);
+                        let cache_key = private_asset_key(&msg.room_id, &msg.event_id);
+                        let (max_w, max_h) = if compact_width {
+                            (260.0, 200.0)
+                        } else {
+                            (420.0, 320.0)
+                        };
+                        let (pw, ph) = clamp_preview_box(
+                            meta.width,
+                            meta.height,
+                            max_w,
+                            max_h,
+                            240.0_f32.min(max_w),
+                            160.0_f32.min(max_h),
+                        );
+                        let el = match shell.private_image_assets.lookup(&cache_key) {
+                            MediaAssetView::Ready(render_img) => div()
+                                .p(px(spacing::SPACE_MICRO))
+                                .bg(mono_rgb(palette::BG_VOID))
+                                .border_1()
+                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                .hover(|s| s.border_color(mono_rgb(palette::BORDER_STRONG)))
+                                .child(
+                                    img(ImageSource::Render(render_img.clone()))
+                                        .id(SharedString::from(format!(
+                                            "priv-img-{scope_prefix}-{}",
+                                            msg.event_id
+                                        )))
+                                        .max_w(px(max_w))
+                                        .max_h(px(max_h))
+                                        .w(px(pw))
+                                        .h(px(ph))
+                                        .object_fit(ObjectFit::Contain),
                                 )
-                                .when(!is_busy, |btn| {
-                                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.request_attachment_download(
-                                            room_id_dl.clone(),
-                                            event_id_dl.clone(),
-                                            cx,
-                                        );
-                                    }))
-                                }),
-                            ),
-                    )
-                    .when_some(status_note, |col, note| {
-                        col.child(
-                            div()
+                                .into_any_element(),
+                            MediaAssetView::Failed(reason) => div()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_1))
+                                .bg(mono_rgb(palette::BG_ELEVATED))
+                                .border_1()
+                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
                                 .font_family(typography::FONT_TABULAR_MONO)
                                 .text_size(px(typography::TEXT_2XS))
                                 .text_color(mono_rgb(palette::TEXT_MUTED))
-                                .child(SharedString::from(note)),
+                                .child(SharedString::from(format!("Preview unavailable: {reason}")))
+                                .into_any_element(),
+                            MediaAssetView::Absent | MediaAssetView::Loading => div()
+                                .w(px(pw.min(240.0)))
+                                .h(px(ph.min(120.0)))
+                                .bg(mono_rgb(palette::BG_VOID))
+                                .border_1()
+                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child("Decrypting preview...")
+                                .into_any_element(),
+                        };
+                        Some(el)
+                    } else {
+                        None
+                    };
+
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(spacing::SPACE_1))
+                        .children(preview_el)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(spacing::SPACE_2))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                        .child(SharedString::from(format!(
+                                            "{} · {enc_tag}{size_label}{dims_label}",
+                                            meta.filename
+                                        ))),
+                                )
+                                .child(
+                                    mono_ghost_button(
+                                        SharedString::from(format!(
+                                            "dl-att-{scope_prefix}-{}",
+                                            msg.event_id
+                                        )),
+                                        btn_label,
+                                    )
+                                    .border_color(mono_rgb(palette::BORDER_STRONG))
+                                    .when(!is_busy, |btn| {
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.request_attachment_save(
+                                                room_id_dl.clone(),
+                                                event_id_dl.clone(),
+                                                filename_dl.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                    }),
+                                ),
                         )
-                    })
-                    .into_any_element()
+                        .when_some(status_note, |col, note| {
+                            col.child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child(SharedString::from(note)),
+                            )
+                        })
+                        .into_any_element()
+                }
             }
             TimelinePayload::UnableToDecrypt { .. } => div()
                 .w_full()
@@ -2397,6 +2598,12 @@ fn render_timeline_event_row_inner(
     let ev_for_react = msg.event_id.clone();
     let room_for_pin = msg.room_id.clone();
     let ev_for_pin = msg.event_id.clone();
+    let copyable_text = extract_copyable_message_text(msg);
+    let copy_text_key = format!("copy-txt-{scope_prefix}-{}", msg.event_id);
+    let copy_link_key = format!("copy-lnk-{scope_prefix}-{}", msg.event_id);
+    let can_copy_permalink = msg.event_id.starts_with('$');
+    let room_for_link = msg.room_id.clone();
+    let ev_for_link = msg.event_id.clone();
 
     let is_continuation = grouping == TimelineRowGrouping::Continuation;
     let show_header = !is_continuation;
@@ -2722,6 +2929,41 @@ fn render_timeline_event_row_inner(
                     );
                 })),
             )
+            .when_some(copyable_text, |actions, text_to_copy| {
+                let label = if copied_feedback_key.as_deref() == Some(copy_text_key.as_str()) {
+                    "Copied"
+                } else {
+                    "Copy"
+                };
+                let fb_key = copy_text_key.clone();
+                actions.child(
+                    mono_inline_action(format!("act-copy-{scope_prefix}-{}", msg.event_id), label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.copy_to_clipboard_with_feedback(
+                                fb_key.clone(),
+                                text_to_copy.clone(),
+                                cx,
+                            );
+                        })),
+                )
+            })
+            .when(can_copy_permalink, |actions| {
+                let label = if copied_feedback_key.as_deref() == Some(copy_link_key.as_str()) {
+                    "Copied"
+                } else {
+                    "Link"
+                };
+                let fb_key = copy_link_key.clone();
+                let room_id = room_for_link.clone();
+                let event_id = ev_for_link.clone();
+                actions.child(
+                    mono_inline_action(format!("act-link-{scope_prefix}-{}", msg.event_id), label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let url = build_matrix_permalink(&room_id, &event_id);
+                            this.copy_to_clipboard_with_feedback(fb_key.clone(), url, cx);
+                        })),
+                )
+            })
             .when_some(pin_toggle_state, |actions, currently_pinned| {
                 let label = if currently_pinned { "Unpin" } else { "Pin" };
                 let room_id = room_for_pin.clone();

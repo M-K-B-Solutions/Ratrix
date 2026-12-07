@@ -12,6 +12,7 @@ use image::{
     imageops::FilterType,
     AnimationDecoder, DynamicImage, Frame, ImageFormat, ImageReader, Rgba, RgbaImage,
 };
+use ratrix_core::{AttachmentMeta, TimelineEventItem, TimelinePayload};
 
 /// Maximum decoded pixel buffer budget retained in the foreground GPU atlas (`32 MB`).
 pub const MAX_DECODED_BYTES_BUDGET: usize = 32 * 1024 * 1024;
@@ -366,13 +367,77 @@ fn rgba_to_bgra(mut rgba: RgbaImage) -> RgbaImage {
     rgba
 }
 
+/// Returns `true` when `meta` represents an audio / voice-note attachment by MIME type or filename.
+pub fn is_audio_attachment(meta: &AttachmentMeta) -> bool {
+    let base_mime = meta
+        .mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if base_mime.starts_with("audio/") {
+        return true;
+    }
+
+    let lower_name = meta.filename.trim().to_ascii_lowercase();
+    [".ogg", ".opus", ".mp3", ".wav", ".flac"]
+        .iter()
+        .any(|ext| lower_name.ends_with(ext))
+}
+
+/// Formats millisecond durations as `MM:SS` (or `H:MM:SS` when `>= 1 hour`).
+pub fn format_media_duration_ms(ms: u64) -> String {
+    let total_secs = ms / 1_000;
+    let secs = total_secs % 60;
+    let mins = (total_secs / 60) % 60;
+    let hours = total_secs / 3_600;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+fn percent_encode_matrix_segment(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0F)]));
+        }
+    }
+    out
+}
+
+/// Builds a spec-valid `https://matrix.to/#/...` permalink for a room + event ID.
+pub fn build_matrix_permalink(room_id: &str, event_id: &str) -> String {
+    let encoded_room = percent_encode_matrix_segment(room_id.trim());
+    let encoded_event = percent_encode_matrix_segment(event_id.trim());
+    format!("https://matrix.to/#/{encoded_room}/{encoded_event}")
+}
+
+/// Extracts copyable text for a timeline message (`None` for redacted or UTD items).
+pub fn extract_copyable_message_text(msg: &TimelineEventItem) -> Option<String> {
+    match &msg.payload {
+        TimelinePayload::Text { body, .. } => Some(body.clone()),
+        TimelinePayload::Sticker(meta) => Some(meta.body.clone()),
+        TimelinePayload::Attachment(meta) => Some(meta.filename.clone()),
+        TimelinePayload::UnableToDecrypt { .. } | TimelinePayload::Redacted => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
 
     use image::{ImageFormat, Rgba, RgbaImage};
 
-    use super::{decode_bytes_to_render_image, probe_image_dimensions};
+    use super::*;
 
     fn encode_test_png(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
         let img = RgbaImage::from_pixel(w, h, Rgba([r, g, b, a]));
@@ -411,5 +476,126 @@ mod tests {
         assert!(decode_bytes_to_render_image(&[], 128).is_err());
         assert!(decode_bytes_to_render_image(b"not-an-image", 128).is_err());
         assert!(probe_image_dimensions(b"not-an-image").is_err());
+    }
+
+    #[test]
+    fn audio_attachment_detection_checks_mime_parameters_and_extensions() {
+        use ratrix_core::AttachmentMeta;
+        let mk = |filename: &str, mime_type: &str| AttachmentMeta {
+            filename: filename.to_owned(),
+            mime_type: mime_type.to_owned(),
+            size_bytes: None,
+            is_encrypted: false,
+            width: None,
+            height: None,
+        };
+
+        assert!(is_audio_attachment(&mk(
+            "voice.bin",
+            "audio/ogg; codecs=opus"
+        )));
+        assert!(is_audio_attachment(&mk(
+            "voice.OPUS",
+            "application/octet-stream"
+        )));
+        assert!(is_audio_attachment(&mk("track.flac", "")));
+        assert!(is_audio_attachment(&mk(
+            "clip.wav",
+            "application/octet-stream"
+        )));
+        assert!(is_audio_attachment(&mk(
+            "song.mp3",
+            "application/octet-stream"
+        )));
+        assert!(!is_audio_attachment(&mk("photo.png", "image/png")));
+        assert!(!is_audio_attachment(&mk(
+            "archive.tar.gz",
+            "application/gzip"
+        )));
+    }
+
+    #[test]
+    fn formats_media_durations_in_mm_ss_and_h_mm_ss() {
+        assert_eq!(format_media_duration_ms(0), "00:00");
+        assert_eq!(format_media_duration_ms(12_400), "00:12");
+        assert_eq!(format_media_duration_ms(64_000), "01:04");
+        assert_eq!(format_media_duration_ms(3_661_000), "1:01:01");
+    }
+
+    #[test]
+    fn builds_spec_valid_matrix_to_permalink_roundtripping_room_id() {
+        let url = build_matrix_permalink("!room_1:matrix.org", "$ev/1+2:matrix.org");
+        assert_eq!(
+            url,
+            "https://matrix.to/#/%21room_1%3Amatrix.org/%24ev%2F1%2B2%3Amatrix.org"
+        );
+        let parsed = ratrix_core::parse_matrix_join_target(&url).expect("parse matrix.to");
+        assert_eq!(parsed.room_id_or_alias, "!room_1:matrix.org");
+    }
+
+    #[test]
+    fn extracts_copyable_text_for_supported_payloads_only() {
+        use ratrix_core::{
+            AttachmentMeta, DeliveryState, StickerMeta, TimelineEventItem, TimelinePayload,
+        };
+        use std::collections::BTreeMap;
+        let mk_msg = |payload: TimelinePayload| TimelineEventItem {
+            event_id: "$ev1".to_owned(),
+            room_id: "!r1:matrix.org".to_owned(),
+            sender: "@alice:matrix.org".to_owned(),
+            sender_display_name: None,
+            timestamp_ms: 0,
+            formatted_time: "00:00".to_owned(),
+            payload,
+            in_reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: Vec::new(),
+            is_encrypted: false,
+            delivery: DeliveryState::Sent,
+            is_edited: false,
+            latest_edit_ts_ms: None,
+        };
+
+        assert_eq!(
+            super::extract_copyable_message_text(&mk_msg(TimelinePayload::Text {
+                body: "hello world".to_owned(),
+                inline_emotes: BTreeMap::new(),
+            })),
+            Some("hello world".to_owned())
+        );
+        assert_eq!(
+            super::extract_copyable_message_text(&mk_msg(TimelinePayload::Sticker(StickerMeta {
+                body: "cat_wave".to_owned(),
+                mxc_uri: "mxc://example.org/1".to_owned(),
+                mime_type: "image/png".to_owned(),
+                width: None,
+                height: None,
+            }))),
+            Some("cat_wave".to_owned())
+        );
+        assert_eq!(
+            super::extract_copyable_message_text(&mk_msg(TimelinePayload::Attachment(
+                AttachmentMeta {
+                    filename: "voice.ogg".to_owned(),
+                    mime_type: "audio/ogg".to_owned(),
+                    size_bytes: None,
+                    is_encrypted: true,
+                    width: None,
+                    height: None,
+                }
+            ))),
+            Some("voice.ogg".to_owned())
+        );
+        assert_eq!(
+            super::extract_copyable_message_text(&mk_msg(TimelinePayload::Redacted)),
+            None
+        );
+        assert_eq!(
+            super::extract_copyable_message_text(&mk_msg(TimelinePayload::UnableToDecrypt {
+                session_id: None
+            })),
+            None
+        );
     }
 }

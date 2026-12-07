@@ -18,7 +18,10 @@ use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 
-use crate::desktop::icon::{generate_rgba32, TRAY_ICON_SIZE};
+use crate::desktop::{
+    icon::{generate_rgba32, TRAY_ICON_SIZE},
+    media_host::DesktopMediaHost,
+};
 
 struct WindowsTrayGuard {
     _tray_icon: TrayIcon,
@@ -117,7 +120,9 @@ pub fn start_windows_host(
         }) as Box<dyn Any>)
     });
 
+    let evt_tx_media = endpoints.evt_tx.clone();
     let cmd_handle = bg_runtime.spawn(async move {
+        let mut media_host = DesktopMediaHost::new(evt_tx_media);
         while let Ok(cmd) = endpoints.cmd_rx.recv_async().await {
             match cmd {
                 DesktopCommand::UpdateTray {
@@ -156,7 +161,30 @@ pub fn start_windows_host(
                         }
                     });
                 }
+                DesktopCommand::SaveAttachmentToFile {
+                    path,
+                    filename,
+                    data,
+                } => {
+                    media_host.handle_save_attachment(path, filename, data);
+                }
+                DesktopCommand::PlayAudioAttachment {
+                    room_id,
+                    event_id,
+                    filename,
+                    mime_type,
+                    data,
+                } => {
+                    media_host.handle_play_audio(room_id, event_id, filename, mime_type, data);
+                }
+                DesktopCommand::TogglePauseAudioAttachment => {
+                    media_host.handle_toggle_pause_audio();
+                }
+                DesktopCommand::StopAudioAttachment => {
+                    media_host.handle_stop_audio();
+                }
                 DesktopCommand::Shutdown => {
+                    media_host.shutdown().await;
                     active_flag.store(false, Ordering::Release);
                     if let Ok(mut guard) = tray_slot.lock() {
                         guard.take();
@@ -165,6 +193,7 @@ pub fn start_windows_host(
                 }
             }
         }
+        media_host.shutdown().await;
         active_flag.store(false, Ordering::Release);
     });
 
