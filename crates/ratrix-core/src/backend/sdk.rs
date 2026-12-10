@@ -5023,6 +5023,7 @@ async fn run_native_sliding_sync_loop(
 
     let mut consecutive_unknown_pos: u32 = 0;
     let mut consecutive_transient_errors: u32 = 0;
+    let mut first_sync_logged = false;
 
     loop {
         if *shutdown_rx.borrow() || evt_tx.is_disconnected() {
@@ -5068,6 +5069,10 @@ async fn run_native_sliding_sync_loop(
                             return;
                         }
                         emit_topology_snapshot(client, evt_tx).await;
+                        if !first_sync_logged {
+                            first_sync_logged = true;
+                            tracing::info!("Initial Matrix sync topology ready");
+                        }
                         emit_initial_image_packs(client, maps, evt_tx).await;
                         emit_encryption_status(client, evt_tx).await;
                     }
@@ -5155,6 +5160,7 @@ async fn run_legacy_sync_v2_loop(
 ) {
     let mut settings = SyncSettings::default().timeout(Duration::from_secs(15));
     let mut consecutive_errors: u32 = 0;
+    let mut first_sync_logged = false;
     loop {
         if *shutdown_rx.borrow() || evt_tx.is_disconnected() {
             return;
@@ -5184,6 +5190,10 @@ async fn run_legacy_sync_v2_loop(
                     return;
                 }
                 emit_topology_snapshot(client, evt_tx).await;
+                if !first_sync_logged {
+                    first_sync_logged = true;
+                    tracing::info!("Initial Matrix sync topology ready");
+                }
                 emit_initial_image_packs(client, maps, evt_tx).await;
                 emit_encryption_status(client, evt_tx).await;
             }

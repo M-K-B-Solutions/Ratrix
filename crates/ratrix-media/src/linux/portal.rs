@@ -43,6 +43,7 @@ pub(crate) struct PortalScreenCastLease {
 pub(crate) async fn open_screencast_portal(
     req: &ScreenCaptureRequest,
 ) -> Result<PortalScreenCastLease, MediaError> {
+    tracing::info!(target = ?req.target, "ScreenCast portal session requested");
     let proxy = Screencast::new().await.map_err(map_portal_error)?;
     let session = proxy
         .create_session(Default::default())

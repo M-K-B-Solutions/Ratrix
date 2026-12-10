@@ -30,6 +30,18 @@ from typing import Any, Dict, List, Optional, Tuple
 CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
+INTERACTIVE_STATES: Tuple[str, ...] = (
+    "BOOTING",
+    "SYNCING",
+    "READY_WAIT_CALL",
+    "CONNECTING_CALL",
+    "IN_CALL_WAIT_SHARE",
+    "PORTAL_PICKING",
+    "SHARING_SAMPLING",
+    "TEARDOWN",
+)
+STATE_INDEX: Dict[str, int] = {name: idx for idx, name in enumerate(INTERACTIVE_STATES)}
+
 REDACT_PATTERNS: List[Tuple[re.Pattern[str], str]] = [
     (
         re.compile(
@@ -265,6 +277,36 @@ def sample_nvidia_smi() -> Tuple[Optional[float], Optional[float], Optional[floa
     return to_opt(parts[0]), to_opt(parts[1]), to_opt(parts[2]), to_opt(parts[3])
 
 
+def _extract_kv_str(line: str, key: str) -> Optional[str]:
+    m = re.search(rf'\b{re.escape(key)}=(?:"([^"]+)"|\'([^\']+)\'|([^\s,]+))', line)
+    if not m:
+        return None
+    return m.group(1) or m.group(2) or m.group(3)
+
+
+def _extract_kv_int(line: str, key: str) -> Optional[int]:
+    m = re.search(rf"\b{re.escape(key)}=(\d+)", line)
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except ValueError:
+        return None
+
+
+def parse_screenshare_publish_line(
+    clean: str, redacted: str, elapsed_s: float
+) -> Dict[str, Any]:
+    return {
+        "elapsed_s": round(elapsed_s, 3),
+        "codec": _extract_kv_str(clean, "codec"),
+        "fps": _extract_kv_int(clean, "fps"),
+        "bitrate_bps": _extract_kv_int(clean, "bitrate_bps"),
+        "backend": _extract_kv_str(clean, "backend"),
+        "line": redacted,
+    }
+
+
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Live runtime, Sliding Sync, NVENC & screenshare audit for Ratrix."
@@ -280,27 +322,59 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Run `cargo build --release -p ratrix --locked` before auditing",
     )
     p.add_argument(
+        "--mode",
+        choices=["idle", "interactive"],
+        default="idle",
+        help="Audit mode: 'idle' for quick headless/smoke check, 'interactive' for event-driven call/screenshare audit (default: idle)",
+    )
+    p.add_argument(
         "--idle-secs",
         type=float,
-        default=8.0,
-        help="Idle sampling duration in seconds (default: 8)",
+        default=5.0,
+        help="Idle sampling duration in seconds when --mode idle (default: 5)",
+    )
+    p.add_argument(
+        "--share-sample-secs",
+        type=float,
+        default=6.0,
+        help="Steady-state sampling duration in seconds once SHARING_SAMPLING begins (default: 6)",
+    )
+    p.add_argument(
+        "--max-wait-secs",
+        type=float,
+        default=300.0,
+        help="Overall safety ceiling in seconds for interactive mode (default: 300)",
     )
     p.add_argument(
         "--interactive-call-secs",
         type=float,
         default=0.0,
-        help="Optional interactive call/screenshare sampling window in seconds (default: 0)",
+        help="DEPRECATED alias: if > 0, activates --mode interactive",
     )
     p.add_argument(
         "--require-nvenc",
         action="store_true",
-        help="Assert Nvenc in runtime_backends and Nvenc[H264] in encoders",
+        help="Assert Nvenc in runtime_backends, Nvenc[H264] in encoders, and active NVENC in interactive mode",
     )
     return p.parse_args(argv)
 
 
+def _diff_opt(end_s: Optional[float], start_s: Optional[float]) -> Optional[float]:
+    if end_s is None or start_s is None:
+        return None
+    return round(max(0.0, end_s - start_s), 3)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
+
+    mode = args.mode
+    if args.interactive_call_secs > 0:
+        print(
+            "[audit] Notice: --interactive-call-secs is deprecated; activating --mode interactive.",
+            flush=True,
+        )
+        mode = "interactive"
 
     if args.build:
         env = os.environ.copy()
@@ -343,6 +417,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     state_lock = threading.Lock()
+    phase_timestamps: Dict[str, Optional[float]] = {name: None for name in INTERACTIVE_STATES}
+    if mode == "interactive":
+        phase_timestamps["BOOTING"] = 0.0
+
     parsed: Dict[str, Any] = {
         "t_hw_caps_s": None,
         "t_sliding_sync_start_s": None,
@@ -351,9 +429,34 @@ def main(argv: Optional[List[str]] = None) -> int:
         "gpus": [],
         "runtime_backends": [],
         "encoders": [],
+        "screenshare_publishes": [],
         "nvenc_screenshare_publish_lines": [],
     }
     log_lines: List[str] = []
+
+    current_state = "BOOTING" if mode == "interactive" else "idle"
+
+    def print_state_transition(state: str, elapsed_s: float, message: str) -> None:
+        print(f"[audit {elapsed_s:5.1f}s] STATE: {state} \u2014 {message}", flush=True)
+
+    def transition_state_locked(new_state: str, elapsed_s: float, message: str) -> None:
+        nonlocal current_state
+        if mode != "interactive":
+            return
+        if new_state == current_state:
+            return
+        if new_state != "TEARDOWN":
+            cur_idx = STATE_INDEX.get(current_state, -1)
+            new_idx = STATE_INDEX.get(new_state, -1)
+            if new_idx <= cur_idx:
+                return
+        current_state = new_state
+        if phase_timestamps.get(new_state) is None:
+            phase_timestamps[new_state] = round(elapsed_s, 3)
+        print_state_transition(new_state, elapsed_s, message)
+
+    if mode == "interactive":
+        print_state_transition("BOOTING", 0.0, "Launching Ratrix (RUST_LOG=info)...")
 
     def reader_loop() -> None:
         assert proc.stdout is not None
@@ -363,26 +466,74 @@ def main(argv: Optional[List[str]] = None) -> int:
             redacted = redact_line(clean)
             with state_lock:
                 log_lines.append(f"[{elapsed:8.3f}s] {redacted}")
+
                 if "Initialized reconciled RTC hardware capabilities" in clean:
                     if parsed["t_hw_caps_s"] is None:
                         parsed["t_hw_caps_s"] = round(elapsed, 3)
                     parsed["gpus"] = parse_bracket_list(clean, "gpus")
                     parsed["runtime_backends"] = parse_bracket_list(clean, "runtime_backends")
                     parsed["encoders"] = parse_bracket_list(clean, "encoders")
-                if "starting native Sliding Sync" in clean:
+
+                if (
+                    "starting native Sliding Sync" in clean
+                    or "falling back to /sync v2 exclusively" in clean
+                ):
                     if parsed["t_sliding_sync_start_s"] is None:
                         parsed["t_sliding_sync_start_s"] = round(elapsed, 3)
+                    transition_state_locked(
+                        "SYNCING",
+                        elapsed,
+                        "Matrix sync started...",
+                    )
+
                 if (
-                    "handle_response" in clean
-                    or "room list ready" in clean.lower()
+                    "Initial Matrix sync topology ready" in clean
                     or "initial sliding sync" in clean.lower()
                 ):
                     if parsed["t_first_sync_response_s"] is None:
                         parsed["t_first_sync_response_s"] = round(elapsed, 3)
+                    transition_state_locked(
+                        "READY_WAIT_CALL",
+                        elapsed,
+                        "Sync done. Join a voice channel in Ratrix...",
+                    )
+
+                if "LiveKit call join started" in clean:
+                    transition_state_locked(
+                        "CONNECTING_CALL",
+                        elapsed,
+                        "Joining LiveKit voice call...",
+                    )
+
+                if "LiveKit room connected" in clean:
+                    transition_state_locked(
+                        "IN_CALL_WAIT_SHARE",
+                        elapsed,
+                        "Call connected. Start screenshare in Ratrix...",
+                    )
+
+                if "ScreenCast portal session requested" in clean:
+                    transition_state_locked(
+                        "PORTAL_PICKING",
+                        elapsed,
+                        "Choose your monitor/window in KDE...",
+                    )
+
                 if "Failed to decrypt a room event" in clean:
                     parsed["decrypt_warning_count"] += 1
-                if "Publishing LiveKit screenshare video track" in clean and "backend=Nvenc" in clean:
-                    parsed["nvenc_screenshare_publish_lines"].append(redacted)
+
+                if "Publishing LiveKit screenshare video track" in clean:
+                    entry = parse_screenshare_publish_line(clean, redacted, elapsed)
+                    parsed["screenshare_publishes"].append(entry)
+                    if entry.get("backend") == "Nvenc" or "backend=Nvenc" in clean:
+                        parsed["nvenc_screenshare_publish_lines"].append(redacted)
+                    backend = entry.get("backend") or "unknown"
+                    codec = entry.get("codec") or "unknown"
+                    transition_state_locked(
+                        "SHARING_SAMPLING",
+                        elapsed,
+                        f"{backend} {codec} active, sampling for {args.share_sample_secs:.1f}s...",
+                    )
 
     reader = threading.Thread(target=reader_loop, daemon=True)
     reader.start()
@@ -426,22 +577,52 @@ def main(argv: Optional[List[str]] = None) -> int:
             }
         )
 
-    def sample_window(duration_s: float, phase: str) -> None:
-        end_at = time.monotonic() + max(0.0, duration_s)
-        while time.monotonic() < end_at:
-            if proc.poll() is not None:
-                break
-            collect_sample(phase)
-            time.sleep(0.5)
+    interrupted = False
+    ceiling_hit = False
 
-    sample_window(args.idle_secs, "idle")
+    try:
+        if mode == "idle":
+            end_at = time.monotonic() + max(0.0, args.idle_secs)
+            while time.monotonic() < end_at:
+                if proc.poll() is not None:
+                    break
+                collect_sample("idle")
+                time.sleep(0.5)
+        else:
+            max_wait_end = start_mono + max(1.0, args.max_wait_secs)
+            share_sample_end: Optional[float] = None
+            while proc.poll() is None:
+                now = time.monotonic()
+                with state_lock:
+                    phase = current_state
+                    t_share_start = phase_timestamps["SHARING_SAMPLING"]
 
-    if args.interactive_call_secs > 0 and proc.poll() is None:
-        print(
-            f"\n[audit] INTERACTIVE WINDOW ({args.interactive_call_secs:.0f}s): "
-            "Join a voice channel and toggle screenshare in Ratrix now..."
-        )
-        sample_window(args.interactive_call_secs, "interactive_call")
+                if phase == "SHARING_SAMPLING":
+                    if share_sample_end is None and t_share_start is not None:
+                        share_sample_end = start_mono + t_share_start + max(0.0, args.share_sample_secs)
+                    if share_sample_end is not None and now >= share_sample_end:
+                        break
+                elif now >= max_wait_end:
+                    ceiling_hit = True
+                    break
+
+                collect_sample(phase)
+                time.sleep(0.5)
+    except KeyboardInterrupt:
+        interrupted = True
+
+    teardown_elapsed = time.monotonic() - start_mono
+    if mode == "interactive":
+        with state_lock:
+            if interrupted:
+                teardown_msg = "Interrupted (Ctrl+C); shutting down Ratrix..."
+            elif ceiling_hit:
+                teardown_msg = f"Safety ceiling ({args.max_wait_secs:.0f}s) reached; shutting down..."
+            elif proc.poll() is not None:
+                teardown_msg = "Ratrix process exited; finalizing audit..."
+            else:
+                teardown_msg = "Sampling complete; sending SIGINT for graceful exit..."
+            transition_state_locked("TEARDOWN", teardown_elapsed, teardown_msg)
 
     # Clean teardown: SIGINT -> wait 5s -> SIGTERM fallback
     sent_signal: Optional[int] = None
@@ -474,6 +655,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     with state_lock:
         log_path.write_text("\n".join(log_lines) + ("\n" if log_lines else ""), encoding="utf-8")
         parsed_snapshot = dict(parsed)
+        phase_ts_snapshot = dict(phase_timestamps)
 
     csv_fields = [
         "elapsed_s",
@@ -493,13 +675,56 @@ def main(argv: Optional[List[str]] = None) -> int:
         writer.writeheader()
         writer.writerows(samples)
 
-    def max_metric(key: str) -> Optional[float]:
-        vals = [s[key] for s in samples if s[key] is not None]
+    def max_metric(key: str, phase_filter: Optional[str] = None) -> Optional[float]:
+        vals = [
+            s[key]
+            for s in samples
+            if s[key] is not None and (phase_filter is None or s["phase"] == phase_filter)
+        ]
         return round(max(vals), 2) if vals else None
 
-    def mean_metric(key: str) -> Optional[float]:
-        vals = [s[key] for s in samples if s[key] is not None]
+    def mean_metric(key: str, phase_filter: Optional[str] = None) -> Optional[float]:
+        vals = [
+            s[key]
+            for s in samples
+            if s[key] is not None and (phase_filter is None or s["phase"] == phase_filter)
+        ]
         return round(statistics.mean(vals), 2) if vals else None
+
+    boot_to_hw_s = parsed_snapshot["t_hw_caps_s"]
+    sync_duration_s = _diff_opt(
+        phase_ts_snapshot.get("READY_WAIT_CALL"),
+        phase_ts_snapshot.get("SYNCING"),
+    )
+    if sync_duration_s is None:
+        sync_duration_s = _diff_opt(
+            parsed_snapshot["t_first_sync_response_s"],
+            parsed_snapshot["t_sliding_sync_start_s"],
+        )
+    call_connect_duration_s = _diff_opt(
+        phase_ts_snapshot.get("IN_CALL_WAIT_SHARE"),
+        phase_ts_snapshot.get("CONNECTING_CALL"),
+    )
+    portal_pick_duration_s = _diff_opt(
+        phase_ts_snapshot.get("SHARING_SAMPLING"),
+        phase_ts_snapshot.get("PORTAL_PICKING"),
+    )
+    sharing_sample_duration_s = _diff_opt(
+        phase_ts_snapshot.get("TEARDOWN"),
+        phase_ts_snapshot.get("SHARING_SAMPLING"),
+    )
+
+    screenshare_publishes: List[Dict[str, Any]] = parsed_snapshot["screenshare_publishes"]
+    screenshare_backend: Optional[str] = (
+        screenshare_publishes[-1].get("backend") if screenshare_publishes else None
+    )
+
+    if mode == "interactive":
+        peak_gpu_enc_pct = max_metric("gpu_enc_pct", phase_filter="SHARING_SAMPLING")
+        peak_gpu_enc_overall_pct = max_metric("gpu_enc_pct")
+    else:
+        peak_gpu_enc_pct = max_metric("gpu_enc_pct")
+        peak_gpu_enc_overall_pct = peak_gpu_enc_pct
 
     checks: List[Dict[str, Any]] = []
 
@@ -531,6 +756,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             has_nvenc_h264,
             f"encoders={parsed_snapshot['encoders']}",
         )
+
     graceful_ok = (
         exit_code == 0
         if sent_signal is None
@@ -553,20 +779,76 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"post_exit_pw_ratrix_nodes={post_exit_pw_nodes} (baseline={baseline_pw_nodes})",
         )
 
+    if mode == "interactive":
+        if screenshare_publishes:
+            backends = [p.get("backend") for p in screenshare_publishes]
+            add_check(
+                "screenshare_published",
+                True,
+                f"count={len(screenshare_publishes)}, backends={backends}",
+            )
+        else:
+            add_check(
+                "screenshare_published",
+                False,
+                "No screenshare started during interactive session",
+            )
+        if args.require_nvenc:
+            backends = [p.get("backend") for p in screenshare_publishes]
+            add_check(
+                "screenshare_backend_nvenc",
+                any(b == "Nvenc" for b in backends),
+                f"backends={backends}",
+            )
+            if peak_gpu_enc_pct is None:
+                add_check(
+                    "gpu_nvenc_engine_active",
+                    False,
+                    "peak_enc=N/A during SHARING_SAMPLING (nvidia-smi unavailable or unsupported)",
+                )
+            else:
+                add_check(
+                    "gpu_nvenc_engine_active",
+                    peak_gpu_enc_pct > 0.0,
+                    f"peak_enc={peak_gpu_enc_pct}% during SHARING_SAMPLING",
+                )
+
+    phases_report = {
+        "timestamps_s": phase_ts_snapshot,
+        "durations_s": {
+            "boot_to_hw_s": boot_to_hw_s,
+            "sync_duration_s": sync_duration_s,
+            "call_connect_duration_s": call_connect_duration_s,
+            "portal_pick_duration_s": portal_pick_duration_s,
+            "sharing_sample_duration_s": sharing_sample_duration_s,
+        },
+    }
+
     report = {
         "timestamp": ts_label,
+        "mode": mode,
         "binary": str(bin_path),
         "out_dir": str(out_dir),
         "exit_code": exit_code,
+        "interrupted": interrupted,
+        "ceiling_hit": ceiling_hit,
         "milestones": parsed_snapshot,
+        "phases": phases_report,
+        "screenshare_publishes": screenshare_publishes,
         "summary": {
             "sample_count": len(samples),
+            "boot_to_hw_s": boot_to_hw_s,
+            "sync_duration_s": sync_duration_s,
+            "call_connect_duration_s": call_connect_duration_s,
+            "portal_pick_duration_s": portal_pick_duration_s,
+            "screenshare_backend": screenshare_backend,
             "peak_rss_mb": max_metric("rss_mb"),
             "avg_cpu_pct": mean_metric("cpu_pct"),
             "peak_cpu_pct": max_metric("cpu_pct"),
             "peak_threads": max_metric("threads"),
             "peak_open_fds": max_metric("open_fds"),
-            "peak_gpu_enc_pct": max_metric("gpu_enc_pct"),
+            "peak_gpu_enc_pct": peak_gpu_enc_pct,
+            "peak_gpu_enc_overall_pct": peak_gpu_enc_overall_pct,
             "peak_gpu_dec_pct": max_metric("gpu_dec_pct"),
             "baseline_vram_mb": baseline_vram_mb,
             "post_exit_vram_mb": post_exit_vram_mb,
@@ -581,8 +863,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         return f"{val}s" if val is not None else "N/A"
 
     print("\n=== Ratrix Live Audit Scorecard ===")
+    print(f"Mode      : {mode}")
     print(f"Artifacts : {out_dir}")
     print(f"Samples   : {len(samples)} (0.5s interval)")
+    print(
+        f"Phases    : boot_to_hw={fmt_secs(boot_to_hw_s)}, "
+        f"sync={fmt_secs(sync_duration_s)}, "
+        f"call_connect={fmt_secs(call_connect_duration_s)}, "
+        f"portal_pick={fmt_secs(portal_pick_duration_s)}"
+    )
     print(
         f"Sync      : start={fmt_secs(parsed_snapshot['t_sliding_sync_start_s'])}, "
         f"first_resp={fmt_secs(parsed_snapshot['t_first_sync_response_s'])}, "
@@ -592,13 +881,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         f"Resources : peak_rss={report['summary']['peak_rss_mb']} MB, "
         f"avg_cpu={report['summary']['avg_cpu_pct']}%, "
         f"peak_threads={report['summary']['peak_threads']}, "
-        f"peak_fds={report['summary']['peak_open_fds']}"
+        f"peak_fds={report['summary']['peak_open_fds']}, "
+        f"post_exit_pw={post_exit_pw_nodes}"
     )
     print(
-        f"GPU/VRAM  : peak_enc={report['summary']['peak_gpu_enc_pct']}%, "
-        f"peak_dec={report['summary']['peak_gpu_dec_pct']}%, "
+        f"GPU/VRAM  : peak_enc={peak_gpu_enc_pct}%"
+        + (" (SHARING_SAMPLING)" if mode == "interactive" else "")
+        + f", peak_dec={report['summary']['peak_gpu_dec_pct']}%, "
         f"vram_delta={vram_delta_mb} MB"
     )
+    if screenshare_publishes:
+        ss_summary = ", ".join(
+            f"{p.get('backend') or '?'}({p.get('codec') or '?'}@{p.get('fps') or '?'}fps/{p.get('bitrate_bps') or '?'}bps)"
+            for p in screenshare_publishes
+        )
+    else:
+        ss_summary = "none"
+    print(f"Screenshare: backend={screenshare_backend or 'none'}, count={len(screenshare_publishes)}, publishes={ss_summary}")
     print("-" * 72)
     all_ok = True
     for chk in checks:

@@ -273,6 +273,10 @@ impl RtcTransport for LiveKitTransport {
             }
         }
         let e2ee_key_lock = TokioMutex::new((i32::from(local_key_index), local_key));
+        tracing::info!(
+            participant_id = %actual_identity,
+            "LiveKit room connected"
+        );
 
         let (evt_tx, evt_rx) = flume::bounded::<TransportEvent>(256);
         let remote_stream_tasks: RemoteStreamTaskMap = Arc::new(StdMutex::new(HashMap::new()));

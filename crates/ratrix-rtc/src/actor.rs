@@ -312,6 +312,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                     should_exit = true;
                                 }
                                 RtcEffect::JoinRoomCall { room_id, voice_profile, voice_input_mode } => {
+                                    tracing::info!(room_id = %room_id, "LiveKit call join started");
                                     *lock_unpoisoned(&voice_gate) = VoiceGate::new(voice_input_mode);
                                     soundboard_limiter.clear();
                                     if let Err(err) = start_call(
