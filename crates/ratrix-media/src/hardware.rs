@@ -150,6 +150,110 @@ pub struct AudioDeviceInfo {
     pub is_default: bool,
 }
 
+/// Result of resolving a preferred audio device against enumerated host endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAudioDevice {
+    pub name: String,
+    pub fell_back: bool,
+}
+
+/// Returns `true` for blank, virtual, or noisy ALSA pseudo-device names that should not be
+/// selected as fallback physical endpoints.
+pub fn is_virtual_or_pseudo_audio_device(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "null"
+        || lower == "default"
+        || lower == "sysdefault"
+        || lower == "system default"
+        || lower == "oss"
+        || lower == "lavrate"
+        || lower == "samplerate"
+        || lower == "speexrate"
+        || lower == "upmix"
+        || lower == "vdownmix"
+        || lower == "jack"
+        || lower.starts_with("surround")
+        || lower.starts_with("front:")
+        || lower.starts_with("rear:")
+        || lower.starts_with("center_lfe:")
+        || lower.starts_with("side:")
+        || lower.starts_with("iec958")
+        || lower.starts_with("spdif")
+        || lower.starts_with("dmix:")
+        || lower.starts_with("dsnoop:")
+        || lower.starts_with("hw:")
+        || lower.starts_with("plughw:")
+}
+
+/// Resolves `preferred_name` against `devices` (exact match -> case-insensitive substring match ->
+/// system default / first valid non-virtual device).
+pub fn resolve_preferred_or_fallback_device(
+    devices: &[AudioDeviceInfo],
+    preferred_name: Option<&str>,
+) -> Option<ResolvedAudioDevice> {
+    let valid: Vec<(&str, bool)> = devices
+        .iter()
+        .filter_map(|dev| {
+            let trimmed = dev.name.trim();
+            if is_virtual_or_pseudo_audio_device(trimmed) {
+                None
+            } else {
+                Some((trimmed, dev.is_default))
+            }
+        })
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+
+    let target = preferred_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("System Default"));
+
+    let default_or_first = || -> ResolvedAudioDevice {
+        let chosen = valid
+            .iter()
+            .find(|(_, is_default)| *is_default)
+            .or_else(|| valid.first())
+            .map(|(name, _)| (*name).to_owned())
+            .unwrap_or_default();
+        ResolvedAudioDevice {
+            name: chosen,
+            fell_back: false,
+        }
+    };
+
+    let Some(target) = target else {
+        return Some(default_or_first());
+    };
+
+    if let Some((exact, _)) = valid
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(target))
+    {
+        return Some(ResolvedAudioDevice {
+            name: (*exact).to_owned(),
+            fell_back: false,
+        });
+    }
+
+    let target_lower = target.to_ascii_lowercase();
+    if let Some((partial, _)) = valid.iter().find(|(name, _)| {
+        let name_lower = name.to_ascii_lowercase();
+        name_lower.contains(&target_lower) || target_lower.contains(&name_lower)
+    }) {
+        return Some(ResolvedAudioDevice {
+            name: (*partial).to_owned(),
+            fell_back: false,
+        });
+    }
+
+    let mut fallback = default_or_first();
+    fallback.fell_back = true;
+    Some(fallback)
+}
+
 /// Deduplicates, trims, and filters host audio device names while preserving default priority.
 pub fn normalize_audio_devices(devices: Vec<AudioDeviceInfo>) -> Vec<AudioDeviceInfo> {
     let mut out: Vec<AudioDeviceInfo> = Vec::with_capacity(devices.len());
@@ -781,5 +885,102 @@ mod tests {
         assert!(normalized[0].is_default);
         assert_eq!(normalized[1].name, "Analog Mic");
         assert!(!normalized[1].is_default);
+    }
+
+    #[test]
+    fn resolve_preferred_or_fallback_device_handles_exact_fallback_and_empty() {
+        assert!(resolve_preferred_or_fallback_device(&[], Some("USB Headset")).is_none());
+
+        let virtual_only = vec![
+            AudioDeviceInfo {
+                name: "null".to_owned(),
+                direction: AudioDeviceDirection::Output,
+                is_default: true,
+            },
+            AudioDeviceInfo {
+                name: "  ".to_owned(),
+                direction: AudioDeviceDirection::Output,
+                is_default: false,
+            },
+        ];
+        assert!(resolve_preferred_or_fallback_device(&virtual_only, Some("USB Headset")).is_none());
+
+        let devices = vec![
+            AudioDeviceInfo {
+                name: "null".to_owned(),
+                direction: AudioDeviceDirection::Output,
+                is_default: false,
+            },
+            AudioDeviceInfo {
+                name: "USB Headset".to_owned(),
+                direction: AudioDeviceDirection::Output,
+                is_default: false,
+            },
+            AudioDeviceInfo {
+                name: "Built-in Speakers".to_owned(),
+                direction: AudioDeviceDirection::Output,
+                is_default: true,
+            },
+        ];
+
+        // Exact match selected without fallback.
+        assert_eq!(
+            resolve_preferred_or_fallback_device(&devices, Some("usb headset")),
+            Some(ResolvedAudioDevice {
+                name: "USB Headset".to_owned(),
+                fell_back: false,
+            })
+        );
+
+        // Missing preferred device falls back to default with fell_back == true.
+        assert_eq!(
+            resolve_preferred_or_fallback_device(&devices, Some("Bluetooth Earbuds")),
+            Some(ResolvedAudioDevice {
+                name: "Built-in Speakers".to_owned(),
+                fell_back: true,
+            })
+        );
+
+        // System Default / None selects default with fell_back == false.
+        assert_eq!(
+            resolve_preferred_or_fallback_device(&devices, None),
+            Some(ResolvedAudioDevice {
+                name: "Built-in Speakers".to_owned(),
+                fell_back: false,
+            })
+        );
+        assert_eq!(
+            resolve_preferred_or_fallback_device(&devices, Some("System Default")),
+            Some(ResolvedAudioDevice {
+                name: "Built-in Speakers".to_owned(),
+                fell_back: false,
+            })
+        );
+
+        // When no device is marked default, falls back to first valid non-virtual device.
+        let no_default = vec![
+            AudioDeviceInfo {
+                name: "null".to_owned(),
+                direction: AudioDeviceDirection::Input,
+                is_default: true,
+            },
+            AudioDeviceInfo {
+                name: "Analog Mic".to_owned(),
+                direction: AudioDeviceDirection::Input,
+                is_default: false,
+            },
+            AudioDeviceInfo {
+                name: "Webcam Mic".to_owned(),
+                direction: AudioDeviceDirection::Input,
+                is_default: false,
+            },
+        ];
+        assert_eq!(
+            resolve_preferred_or_fallback_device(&no_default, Some("Missing Mic")),
+            Some(ResolvedAudioDevice {
+                name: "Analog Mic".to_owned(),
+                fell_back: true,
+            })
+        );
     }
 }

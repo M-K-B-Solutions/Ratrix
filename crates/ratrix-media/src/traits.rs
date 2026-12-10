@@ -165,6 +165,7 @@ impl ScreenCaptureSession {
 
     /// Gracefully closes the capture stream/portal and awaits worker teardown.
     pub async fn stop(&mut self) -> Result<(), MediaError> {
+        self.receiver.take();
         if let Some(mut ctrl) = self.controller.take() {
             ctrl.stop_async().await
         } else {
@@ -271,6 +272,7 @@ impl AudioCaptureSession {
 
     /// Gracefully stops the audio capture thread.
     pub async fn stop(&mut self) -> Result<(), MediaError> {
+        self.receiver.take();
         if let Some(mut ctrl) = self.controller.take() {
             ctrl.stop_async().await
         } else {

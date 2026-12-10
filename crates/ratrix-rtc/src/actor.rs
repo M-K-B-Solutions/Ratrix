@@ -312,6 +312,14 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                     should_exit = true;
                                 }
                                 RtcEffect::JoinRoomCall { room_id, voice_profile, voice_input_mode } => {
+                                    if active.is_some() {
+                                        tracing::warn!(
+                                            new_room_id = %room_id,
+                                            "Tearing down lingering call runtime before JoinRoomCall"
+                                        );
+                                        teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg).await;
+                                        let _ = telemetry_tick.take();
+                                    }
                                     tracing::info!(room_id = %room_id, "LiveKit call join started");
                                     *lock_unpoisoned(&voice_gate) = VoiceGate::new(voice_input_mode);
                                     soundboard_limiter.clear();
@@ -338,7 +346,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                         });
                                         let _ = emit_state_and_errors(&endpoints.evt_tx, &state, out.state_changed, &out.edge_events).await;
                                         teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg).await;
-                                        telemetry_tick = None;
+                                        let _ = telemetry_tick.take();
                                     } else {
                                         let mut tick = tokio::time::interval(Duration::from_secs(TELEMETRY_INTERVAL_SECS));
                                         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -693,112 +701,166 @@ where
         )
         .await?;
 
-    let openid = signalling.request_openid_token().await?;
-    let sfu_req = SfuTokenRequest {
-        room: focus.alias.clone(),
-        device_id: local_device_id.clone(),
-        openid_token: openid,
-        member: SfuMemberClaim {
-            id: derive_sfu_identity(&local_user_id, &local_device_id),
-            claimed_user_id: local_user_id.clone(),
-            claimed_device_id: local_device_id.clone(),
-        },
-    };
-    let token_resp = jwt_exchanger
-        .exchange_openid_for_jwt(&focus.service_url, &sfu_req)
-        .await?;
+    let mut cleanup_heartbeat = heartbeat_task;
+    let mut cleanup_delayed_leave = delayed_leave_id;
+    let mut cleanup_sub = Some(signalling_sub);
+    let mut cleanup_session: Option<Box<dyn RtcTransportSession>> = None;
+    let mut cleanup_playback: Option<LocalPlaybackSession> = None;
+    let mut cleanup_mixer: Option<JoinHandle<()>> = None;
+    let mut cleanup_mic: Option<LocalMicSession> = None;
 
-    let local_sfu_identity = extract_jwt_subject(&token_resp.jwt)
-        .unwrap_or_else(|| derive_sfu_identity(&local_user_id, &local_device_id));
+    let setup_res: Result<ActiveCallRuntime, RtcError> = async {
+        let openid = signalling.request_openid_token().await?;
+        let sfu_req = SfuTokenRequest {
+            room: focus.alias.clone(),
+            device_id: local_device_id.clone(),
+            openid_token: openid,
+            member: SfuMemberClaim {
+                id: derive_sfu_identity(&local_user_id, &local_device_id),
+                claimed_user_id: local_user_id.clone(),
+                claimed_device_id: local_device_id.clone(),
+            },
+        };
+        let token_resp = jwt_exchanger
+            .exchange_openid_for_jwt(&focus.service_url, &sfu_req)
+            .await?;
 
-    let (mut session, transport_rx) = transport
-        .connect(ConnectRequest {
-            sfu_url: token_resp.url,
-            jwt: token_resp.jwt,
-            local_sfu_identity: local_sfu_identity.clone(),
-            local_key_index: key_ring.local_key_index(),
-            local_key: key_ring.local_key_bytes().to_vec(),
+        let local_sfu_identity = extract_jwt_subject(&token_resp.jwt)
+            .unwrap_or_else(|| derive_sfu_identity(&local_user_id, &local_device_id));
+
+        let (session, transport_rx) = transport
+            .connect(ConnectRequest {
+                sfu_url: token_resp.url,
+                jwt: token_resp.jwt,
+                local_sfu_identity: local_sfu_identity.clone(),
+                local_key_index: key_ring.local_key_index(),
+                local_key: key_ring.local_key_bytes().to_vec(),
+            })
+            .await?;
+        cleanup_session = Some(session);
+
+        let refreshed_members = signalling
+            .fetch_room_members(room_id)
+            .await
+            .unwrap_or(initial_members);
+        let peer_pairs: Vec<(String, String)> = refreshed_members
+            .iter()
+            .map(CallMemberRecord::peer_key)
+            .collect();
+        let _ = key_ring.reconcile_peers(&peer_pairs)?;
+
+        // Send our local key to all existing call peers immediately via Olm.
+        send_pending_local_keys(room_id, &mut key_ring, signalling).await;
+
+        *lock_unpoisoned(mute_deafen) = (state.mic_muted, state.deafened);
+        sync_mixer_gains(state, shared_mixer);
+        if state.deafened {
+            lock_unpoisoned(voice_gate).set_ptt_pressed(false, now_ms());
+        }
+
+        let playback_session = audio_device.start_playback_output().await?;
+        playback_session.set_output_muted(state.deafened);
+        let playback_tx = playback_session.frames.clone();
+        cleanup_playback = Some(playback_session);
+
+        let (mixer_cmd_tx, mixer_cmd_rx) = flume::bounded::<MixerTrackCmd>(64);
+        let mixer_task =
+            spawn_playback_mixer_task(Arc::clone(shared_mixer), mixer_cmd_rx, playback_tx);
+        cleanup_mixer = Some(mixer_task);
+
+        let (mic_rx, mic_session) = match override_mic_rx {
+            Some(rx) => (rx, None),
+            None => {
+                let mut sess = audio_device.start_mic_capture(AudioChannels::Mono).await?;
+                let rx = sess.take_receiver().ok_or_else(|| {
+                    RtcError::AudioDevice("mic session missing receiver".to_owned())
+                })?;
+                (rx, Some(sess))
+            }
+        };
+        cleanup_mic = mic_session;
+
+        let session_ref = cleanup_session.as_mut().ok_or(RtcError::NotConnected)?;
+        let mic_sfu_tx = session_ref.publish_microphone(voice_profile).await?;
+        if state.mic_muted || state.deafened {
+            let _ = session_ref.set_microphone_muted(true).await;
+        }
+        let mic_sfu_tx_slot = Arc::new(StdMutex::new(mic_sfu_tx));
+
+        let mic_pump_task = spawn_mic_gate_pump(
+            mic_rx,
+            Arc::clone(&mic_sfu_tx_slot),
+            Arc::clone(voice_gate),
+            Arc::clone(mute_deafen),
+            evt_tx.clone(),
+        );
+
+        Ok(ActiveCallRuntime {
+            room_id: room_id.to_owned(),
+            local_user_id,
+            local_device_id,
+            local_sfu_identity,
+            focus,
+            created_ts_ms: ts_ms,
+            delayed_leave_id: cleanup_delayed_leave.take(),
+            heartbeat_task: cleanup_heartbeat.take(),
+            mic_pump_task: Some(mic_pump_task),
+            mic_sfu_tx_slot,
+            mixer_task: cleanup_mixer.take(),
+            mixer_cmd_tx,
+            mic_session: cleanup_mic.take(),
+            playback_session: cleanup_playback.take(),
+            screenshare_stopper: None,
+            screenshare_generation: 0,
+            screenshare_tee_task: None,
+            local_preview_attached: false,
+            signalling_sub: cleanup_sub.take(),
+            transport_rx: Some(transport_rx),
+            session: cleanup_session.take(),
+            key_ring,
+            members: refreshed_members,
+            e2ee_track_errors: HashMap::new(),
+            e2ee_verified_tracks: 0,
         })
-        .await?;
-
-    let refreshed_members = signalling
-        .fetch_room_members(room_id)
-        .await
-        .unwrap_or(initial_members);
-    let peer_pairs: Vec<(String, String)> = refreshed_members
-        .iter()
-        .map(CallMemberRecord::peer_key)
-        .collect();
-    let _ = key_ring.reconcile_peers(&peer_pairs)?;
-
-    // Send our local key to all existing call peers immediately via Olm.
-    send_pending_local_keys(room_id, &mut key_ring, signalling).await;
-
-    *lock_unpoisoned(mute_deafen) = (state.mic_muted, state.deafened);
-    sync_mixer_gains(state, shared_mixer);
-    if state.deafened {
-        lock_unpoisoned(voice_gate).set_ptt_pressed(false, now_ms());
     }
+    .await;
 
-    let playback_session = audio_device.start_playback_output().await?;
-    playback_session.set_output_muted(state.deafened);
-    let playback_tx = playback_session.frames.clone();
-    let (mixer_cmd_tx, mixer_cmd_rx) = flume::bounded::<MixerTrackCmd>(64);
-    let mixer_task = spawn_playback_mixer_task(Arc::clone(shared_mixer), mixer_cmd_rx, playback_tx);
-
-    let (mic_rx, mic_session) = match override_mic_rx {
-        Some(rx) => (rx, None),
-        None => {
-            let mut sess = audio_device.start_mic_capture(AudioChannels::Mono).await?;
-            let rx = sess
-                .take_receiver()
-                .ok_or_else(|| RtcError::AudioDevice("mic session missing receiver".to_owned()))?;
-            (rx, Some(sess))
+    let rt = match setup_res {
+        Ok(rt) => rt,
+        Err(err) => {
+            if let Some(t) = cleanup_heartbeat.take() {
+                t.abort();
+                let _ = tokio::time::timeout(TASK_JOIN_TIMEOUT, t).await;
+            }
+            if let Some(t) = cleanup_mixer.take() {
+                t.abort();
+                let _ = tokio::time::timeout(TASK_JOIN_TIMEOUT, t).await;
+            }
+            if let Some(mut mic) = cleanup_mic.take() {
+                mic.stop().await;
+            }
+            if let Some(mut pb) = cleanup_playback.take() {
+                pb.stop().await;
+            }
+            if let Some(mut session) = cleanup_session.take() {
+                let _ = tokio::time::timeout(RTC_TEARDOWN_TIMEOUT, session.disconnect()).await;
+            }
+            if let Some(delay_id) = cleanup_delayed_leave.take() {
+                let _ = tokio::time::timeout(
+                    RTC_TEARDOWN_TIMEOUT,
+                    signalling.cancel_delayed_leave(&delay_id),
+                )
+                .await;
+            }
+            let _ =
+                tokio::time::timeout(RTC_TEARDOWN_TIMEOUT, signalling.clear_membership(room_id))
+                    .await;
+            drop(cleanup_sub.take());
+            return Err(err);
         }
     };
 
-    let mic_sfu_tx = session.publish_microphone(voice_profile).await?;
-    if state.mic_muted || state.deafened {
-        let _ = session.set_microphone_muted(true).await;
-    }
-    let mic_sfu_tx_slot = Arc::new(StdMutex::new(mic_sfu_tx));
-
-    let mic_pump_task = spawn_mic_gate_pump(
-        mic_rx,
-        Arc::clone(&mic_sfu_tx_slot),
-        Arc::clone(voice_gate),
-        Arc::clone(mute_deafen),
-        evt_tx.clone(),
-    );
-
-    let rt = ActiveCallRuntime {
-        room_id: room_id.to_owned(),
-        local_user_id,
-        local_device_id,
-        local_sfu_identity: local_sfu_identity.clone(),
-        focus,
-        created_ts_ms: ts_ms,
-        delayed_leave_id,
-        heartbeat_task,
-        mic_pump_task: Some(mic_pump_task),
-        mic_sfu_tx_slot,
-        mixer_task: Some(mixer_task),
-        mixer_cmd_tx,
-        mic_session,
-        playback_session: Some(playback_session),
-        screenshare_stopper: None,
-        screenshare_generation: 0,
-        screenshare_tee_task: None,
-        local_preview_attached: false,
-        signalling_sub: Some(signalling_sub),
-        transport_rx: Some(transport_rx),
-        session: Some(session),
-        key_ring,
-        members: refreshed_members,
-        e2ee_track_errors: HashMap::new(),
-        e2ee_verified_tracks: 0,
-    };
-
+    let local_sfu_identity = rt.local_sfu_identity.clone();
     let e2ee_status = rt
         .session
         .as_deref()
@@ -819,7 +881,7 @@ where
     }
     *active = Some(rt);
     for ev in initial_events {
-        let _ = handle_transport_event(
+        let disconnected = handle_transport_event(
             ev,
             state,
             active,
@@ -829,6 +891,11 @@ where
             evt_tx,
         )
         .await;
+        if disconnected {
+            return Err(RtcError::Transport(
+                "transport disconnected during call startup".to_owned(),
+            ));
+        }
     }
 
     Ok(())
@@ -1042,11 +1109,13 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
 
     match ev {
         TransportEvent::Reconnecting => {
+            tracing::info!(room_id = %rt.room_id, "LiveKit transport reconnecting");
             let out = state.reduce_internal_event(RtcInternalEvent::TransportReconnecting);
             let _ = emit_state_and_errors(evt_tx, state, out.state_changed, &out.edge_events).await;
             false
         }
         TransportEvent::Reconnected => {
+            tracing::info!(room_id = %rt.room_id, "LiveKit transport reconnected");
             let out = state.reduce_internal_event(RtcInternalEvent::TransportReconnected);
             let _ = emit_state_and_errors(evt_tx, state, out.state_changed, &out.edge_events).await;
             false
@@ -4406,6 +4475,664 @@ mod tests {
         })
         .await
         .expect("ratchet failure must surface ErrorOccurred and CallE2eeStatus::Error");
+
+        bridge.send(RtcCommand::LeaveCall);
+        bridge.send(RtcCommand::Shutdown);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn screenshare_stop_releases_handles_drains_channels_and_is_idempotent() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Default)]
+        struct ReleaseCounters {
+            stopper_calls: AtomicUsize,
+            unpub_video_calls: AtomicUsize,
+            unpub_audio_calls: AtomicUsize,
+            video_published: AtomicBool,
+            audio_published: AtomicBool,
+            video_tx: StdMutex<Option<FrameSender<RawVideoFrame>>>,
+            audio_tx: StdMutex<Option<FrameSender<RawAudioFrame>>>,
+        }
+
+        struct ReleaseStopper(Arc<ReleaseCounters>);
+        impl ScreenshareCaptureStopper for ReleaseStopper {
+            fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                let c = Arc::clone(&self.0);
+                Box::pin(async move {
+                    c.stopper_calls.fetch_add(1, Ordering::SeqCst);
+                })
+            }
+        }
+
+        struct ReleaseShareProvider(Arc<ReleaseCounters>);
+        impl ScreenshareCaptureProvider for ReleaseShareProvider {
+            async fn start_capture(
+                &self,
+                plan: &ResolvedScreensharePlan,
+            ) -> Result<CapturedScreenshareStreams, RtcError> {
+                let (vtx, vrx) = frame_channel(2);
+                let frame = RawVideoFrame::new(
+                    ratrix_media::PixelFormat::Bgra,
+                    4,
+                    4,
+                    [16, 0, 0],
+                    vec![0u8; 64],
+                    1,
+                )
+                .unwrap();
+                let _ = vtx.send_drop_oldest(frame);
+                *lock_unpoisoned(&self.0.video_tx) = Some(vtx);
+
+                let arx = if plan.config.include_system_audio {
+                    let (atx, arx) = frame_channel(8);
+                    let aframe =
+                        RawAudioFrame::new_48khz(AudioChannels::Stereo, vec![0.1f32; 960], 1)
+                            .unwrap();
+                    let _ = atx.send_drop_oldest(aframe);
+                    *lock_unpoisoned(&self.0.audio_tx) = Some(atx);
+                    Some(arx)
+                } else {
+                    None
+                };
+
+                Ok(CapturedScreenshareStreams::new(
+                    vrx,
+                    arx,
+                    Some(Box::new(ReleaseStopper(Arc::clone(&self.0)))),
+                ))
+            }
+        }
+
+        struct ReleaseSession {
+            counters: Arc<ReleaseCounters>,
+            video_rx: Option<FrameReceiver<RawVideoFrame>>,
+            audio_rx: Option<FrameReceiver<RawAudioFrame>>,
+        }
+        impl RtcTransportSession for ReleaseSession {
+            fn local_identity(&self) -> &str {
+                "@alice:localhost:8008:ADEV"
+            }
+            fn is_e2ee_enabled(&self) -> bool {
+                true
+            }
+            fn is_data_encryption_enabled(&self) -> bool {
+                true
+            }
+            fn set_participant_key<'a>(
+                &'a self,
+                _: &'a str,
+                _: u8,
+                _: &'a [u8],
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn ratchet_local_key<'a>(
+                &'a self,
+                _: u8,
+                _: &'a [u8],
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn publish_microphone(
+                &mut self,
+                _: VoiceProfile,
+            ) -> Pin<
+                Box<dyn Future<Output = Result<FrameSender<RawAudioFrame>, RtcError>> + Send + '_>,
+            > {
+                Box::pin(async {
+                    let (tx, rx) = frame_channel(4);
+                    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+                    Ok(tx)
+                })
+            }
+            fn set_microphone_muted(
+                &mut self,
+                _: bool,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn unpublish_microphone(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn publish_screenshare_video(
+                &mut self,
+                spec: ScreenshareVideoPublishSpec,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                self.video_rx = Some(spec.frames);
+                self.counters.video_published.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+            fn unpublish_screenshare_video(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                self.video_rx.take();
+                self.counters.video_published.store(false, Ordering::SeqCst);
+                self.counters
+                    .unpub_video_calls
+                    .fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+            fn publish_screenshare_audio(
+                &mut self,
+                spec: ScreenshareAudioPublishSpec,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                self.audio_rx = Some(spec.frames);
+                self.counters.audio_published.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+            fn unpublish_screenshare_audio(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                self.audio_rx.take();
+                self.counters.audio_published.store(false, Ordering::SeqCst);
+                self.counters
+                    .unpub_audio_calls
+                    .fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+            fn collect_stats(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = Result<RawTransportStats, RtcError>> + Send + '_>>
+            {
+                Box::pin(async { Ok(RawTransportStats::default()) })
+            }
+            fn send_encrypted_data(
+                &self,
+                _: String,
+                _: Vec<u8>,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn disconnect(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        struct ReleaseTransport(Arc<ReleaseCounters>);
+        impl RtcTransport for ReleaseTransport {
+            async fn connect(
+                &self,
+                _: ConnectRequest,
+            ) -> Result<
+                (
+                    Box<dyn RtcTransportSession>,
+                    flume::Receiver<TransportEvent>,
+                ),
+                RtcError,
+            > {
+                let (_tx, rx) = flume::bounded(8);
+                Ok((
+                    Box::new(ReleaseSession {
+                        counters: Arc::clone(&self.0),
+                        video_rx: None,
+                        audio_rx: None,
+                    }),
+                    rx,
+                ))
+            }
+        }
+
+        let counters = Arc::new(ReleaseCounters::default());
+        let (bridge, endpoints) = create_rtc_bridge();
+        let sig = Arc::new(MockSignalling {
+            user_id: "@alice:localhost:8008".to_owned(),
+            device_id: "ADEV".to_owned(),
+            ..Default::default()
+        });
+        let probe = Arc::new(StaticHardwareProbe(HardwareCapabilities {
+            gpus: vec![],
+            encoders: vec![software_fallback_encoder()],
+            ..Default::default()
+        }));
+
+        let task = tokio::spawn(run_rtc_actor(
+            endpoints,
+            sig,
+            Arc::new(MockJwt),
+            Arc::new(ReleaseTransport(Arc::clone(&counters))),
+            Arc::new(crate::traits::NullAudioDevice),
+            probe,
+            RtcActorOptions::with_screenshare(Arc::new(ReleaseShareProvider(Arc::clone(
+                &counters,
+            )))),
+        ));
+
+        bridge.send(RtcCommand::JoinCall {
+            room_id: "!r:localhost:8008".to_owned(),
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st.connection == CallConnectionState::Connected {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        bridge.send(RtcCommand::StartScreenshare(ScreenshareConfig {
+            include_system_audio: true,
+            ..Default::default()
+        }));
+        let mut preview_rx_opt = None;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut active_share = false;
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                match ev {
+                    RtcEvent::LocalScreensharePreviewAttached { frames } => {
+                        preview_rx_opt = Some(frames);
+                    }
+                    RtcEvent::StateChanged(st) if st.active_screenshare.is_some() => {
+                        active_share = true;
+                    }
+                    _ => {}
+                }
+                if preview_rx_opt.is_some() && active_share {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(counters.video_published.load(Ordering::SeqCst));
+        assert!(counters.audio_published.load(Ordering::SeqCst));
+        drop(preview_rx_opt);
+
+        // First StopScreenshare must immediately stop capture, drop receivers, and unpublish tracks.
+        bridge.send(RtcCommand::StopScreenshare);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut detached = false;
+            let mut cleared = false;
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                match ev {
+                    RtcEvent::LocalScreensharePreviewDetached => detached = true,
+                    RtcEvent::StateChanged(st) if st.active_screenshare.is_none() => cleared = true,
+                    _ => {}
+                }
+                if detached && cleared {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(counters.stopper_calls.load(Ordering::SeqCst), 1);
+        assert!(!counters.video_published.load(Ordering::SeqCst));
+        assert!(!counters.audio_published.load(Ordering::SeqCst));
+        assert!(counters.unpub_video_calls.load(Ordering::SeqCst) >= 1);
+        assert!(counters.unpub_audio_calls.load(Ordering::SeqCst) >= 1);
+        assert!(lock_unpoisoned(&counters.video_tx)
+            .as_ref()
+            .unwrap()
+            .is_closed());
+        assert!(lock_unpoisoned(&counters.audio_tx)
+            .as_ref()
+            .unwrap()
+            .is_closed());
+
+        // Second StopScreenshare + LeaveCall must be idempotent (no duplicate capture stopper calls).
+        bridge.send(RtcCommand::StopScreenshare);
+        bridge.send(RtcCommand::LeaveCall);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st.connection == CallConnectionState::Idle {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(counters.stopper_calls.load(Ordering::SeqCst), 1);
+
+        bridge.send(RtcCommand::Shutdown);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn unexpected_disconnect_and_rejoin_tears_down_prior_screenshare_and_audio_cleanly() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Default)]
+        struct ReconnectCounters {
+            stopper_calls: AtomicUsize,
+            unpub_video_calls: AtomicUsize,
+            unpub_audio_calls: AtomicUsize,
+            disconnect_calls: AtomicUsize,
+            mic_stops: AtomicUsize,
+            playback_stops: AtomicUsize,
+            transport_txs: StdMutex<Vec<flume::Sender<TransportEvent>>>,
+            share_video_tx: StdMutex<Option<FrameSender<RawVideoFrame>>>,
+            share_audio_tx: StdMutex<Option<FrameSender<RawAudioFrame>>>,
+        }
+
+        struct CountingAudioStopper {
+            counters: Arc<ReconnectCounters>,
+            is_mic: bool,
+        }
+        impl crate::traits::AudioDeviceStopper for CountingAudioStopper {
+            fn signal_stop(&self) {}
+            fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                let c = Arc::clone(&self.counters);
+                let is_mic = self.is_mic;
+                Box::pin(async move {
+                    if is_mic {
+                        c.mic_stops.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        c.playback_stops.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            }
+        }
+
+        struct CountingAudioDevice(Arc<ReconnectCounters>);
+        impl LocalAudioDevice for CountingAudioDevice {
+            async fn start_mic_capture(
+                &self,
+                _: AudioChannels,
+            ) -> Result<LocalMicSession, RtcError> {
+                let (_tx, rx) = frame_channel(4);
+                Ok(LocalMicSession::new(
+                    rx,
+                    Box::new(CountingAudioStopper {
+                        counters: Arc::clone(&self.0),
+                        is_mic: true,
+                    }),
+                ))
+            }
+            async fn start_playback_output(&self) -> Result<LocalPlaybackSession, RtcError> {
+                let (tx, _rx) = frame_channel(4);
+                Ok(LocalPlaybackSession::new(
+                    tx,
+                    Box::new(CountingAudioStopper {
+                        counters: Arc::clone(&self.0),
+                        is_mic: false,
+                    }),
+                ))
+            }
+        }
+
+        struct CountingShareStopper(Arc<ReconnectCounters>);
+        impl ScreenshareCaptureStopper for CountingShareStopper {
+            fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                let c = Arc::clone(&self.0);
+                Box::pin(async move {
+                    c.stopper_calls.fetch_add(1, Ordering::SeqCst);
+                })
+            }
+        }
+
+        struct ReconnectShareProvider(Arc<ReconnectCounters>);
+        impl ScreenshareCaptureProvider for ReconnectShareProvider {
+            async fn start_capture(
+                &self,
+                _: &ResolvedScreensharePlan,
+            ) -> Result<CapturedScreenshareStreams, RtcError> {
+                let (vtx, vrx) = frame_channel(2);
+                let (atx, arx) = frame_channel(8);
+                *lock_unpoisoned(&self.0.share_video_tx) = Some(vtx);
+                *lock_unpoisoned(&self.0.share_audio_tx) = Some(atx);
+                Ok(CapturedScreenshareStreams::new(
+                    vrx,
+                    Some(arx),
+                    Some(Box::new(CountingShareStopper(Arc::clone(&self.0)))),
+                ))
+            }
+        }
+
+        struct ReconnectSession(Arc<ReconnectCounters>);
+        impl RtcTransportSession for ReconnectSession {
+            fn local_identity(&self) -> &str {
+                "@alice:localhost:8008:ADEV"
+            }
+            fn is_e2ee_enabled(&self) -> bool {
+                true
+            }
+            fn is_data_encryption_enabled(&self) -> bool {
+                true
+            }
+            fn set_participant_key<'a>(
+                &'a self,
+                _: &'a str,
+                _: u8,
+                _: &'a [u8],
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn ratchet_local_key<'a>(
+                &'a self,
+                _: u8,
+                _: &'a [u8],
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn publish_microphone(
+                &mut self,
+                _: VoiceProfile,
+            ) -> Pin<
+                Box<dyn Future<Output = Result<FrameSender<RawAudioFrame>, RtcError>> + Send + '_>,
+            > {
+                Box::pin(async {
+                    let (tx, rx) = frame_channel(4);
+                    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+                    Ok(tx)
+                })
+            }
+            fn set_microphone_muted(
+                &mut self,
+                _: bool,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn unpublish_microphone(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn publish_screenshare_video(
+                &mut self,
+                _: ScreenshareVideoPublishSpec,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn unpublish_screenshare_video(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                self.0.unpub_video_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+            fn publish_screenshare_audio(
+                &mut self,
+                _: ScreenshareAudioPublishSpec,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn unpublish_screenshare_audio(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                self.0.unpub_audio_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+            fn collect_stats(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = Result<RawTransportStats, RtcError>> + Send + '_>>
+            {
+                Box::pin(async { Ok(RawTransportStats::default()) })
+            }
+            fn send_encrypted_data(
+                &self,
+                _: String,
+                _: Vec<u8>,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn disconnect(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                self.0.disconnect_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        struct ReconnectTransport(Arc<ReconnectCounters>);
+        impl RtcTransport for ReconnectTransport {
+            async fn connect(
+                &self,
+                _: ConnectRequest,
+            ) -> Result<
+                (
+                    Box<dyn RtcTransportSession>,
+                    flume::Receiver<TransportEvent>,
+                ),
+                RtcError,
+            > {
+                let (tx, rx) = flume::bounded(16);
+                lock_unpoisoned(&self.0.transport_txs).push(tx);
+                Ok((Box::new(ReconnectSession(Arc::clone(&self.0))), rx))
+            }
+        }
+
+        let counters = Arc::new(ReconnectCounters::default());
+        let (bridge, endpoints) = create_rtc_bridge();
+        let sig = Arc::new(MockSignalling {
+            user_id: "@alice:localhost:8008".to_owned(),
+            device_id: "ADEV".to_owned(),
+            ..Default::default()
+        });
+        let probe = Arc::new(StaticHardwareProbe(HardwareCapabilities {
+            gpus: vec![],
+            encoders: vec![software_fallback_encoder()],
+            ..Default::default()
+        }));
+
+        let task = tokio::spawn(run_rtc_actor(
+            endpoints,
+            sig,
+            Arc::new(MockJwt),
+            Arc::new(ReconnectTransport(Arc::clone(&counters))),
+            Arc::new(CountingAudioDevice(Arc::clone(&counters))),
+            probe,
+            RtcActorOptions::with_screenshare(Arc::new(ReconnectShareProvider(Arc::clone(
+                &counters,
+            )))),
+        ));
+
+        bridge.send(RtcCommand::JoinCall {
+            room_id: "!r1:localhost:8008".to_owned(),
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st.connection == CallConnectionState::Connected {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        bridge.send(RtcCommand::StartScreenshare(ScreenshareConfig {
+            include_system_audio: true,
+            ..Default::default()
+        }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st.active_screenshare.is_some() {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let tx1 = lock_unpoisoned(&counters.transport_txs)[0].clone();
+        tx1.send_async(TransportEvent::Reconnecting).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st.connection == CallConnectionState::Reconnecting {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        tx1.send_async(TransportEvent::Reconnected).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st.connection == CallConnectionState::Connected
+                        && st.active_screenshare.is_some()
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Unexpected disconnect must tear down screenshare, audio, and session cleanly.
+        tx1.send_async(TransportEvent::Disconnected {
+            reason: Some("network lost".to_owned()),
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if matches!(st.connection, CallConnectionState::Failed(_))
+                        && st.active_screenshare.is_none()
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(counters.stopper_calls.load(Ordering::SeqCst), 1);
+        assert!(counters.unpub_video_calls.load(Ordering::SeqCst) >= 1);
+        assert!(counters.unpub_audio_calls.load(Ordering::SeqCst) >= 1);
+        assert_eq!(counters.disconnect_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.mic_stops.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.playback_stops.load(Ordering::SeqCst), 1);
+
+        // Re-joining a new call must succeed cleanly with zero leftover state.
+        bridge.send(RtcCommand::JoinCall {
+            room_id: "!r2:localhost:8008".to_owned(),
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st.connection == CallConnectionState::Connected
+                        && st.active_room_id.as_deref() == Some("!r2:localhost:8008")
+                    {
+                        assert!(st.active_screenshare.is_none());
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(lock_unpoisoned(&counters.transport_txs).len(), 2);
 
         bridge.send(RtcCommand::LeaveCall);
         bridge.send(RtcCommand::Shutdown);

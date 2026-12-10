@@ -303,6 +303,7 @@ impl RtcTransport for LiveKitTransport {
 
         let remote_stream_tasks_ev = Arc::clone(&remote_stream_tasks);
         let event_task = tokio::spawn(async move {
+            let mut sent_disconnected = false;
             while let Some(ev) = lk_events.recv().await {
                 match ev {
                     RoomEvent::ParticipantConnected(p) => {
@@ -443,15 +444,25 @@ impl RtcTransport for LiveKitTransport {
                         let _ = evt_tx.send_async(TransportEvent::Reconnected).await;
                     }
                     RoomEvent::Disconnected { reason } => {
+                        abort_all_remote_streams(&remote_stream_tasks_ev);
                         let _ = evt_tx
                             .send_async(TransportEvent::Disconnected {
                                 reason: Some(format!("{reason:?}")),
                             })
                             .await;
+                        sent_disconnected = true;
                         break;
                     }
                     _ => {}
                 }
+            }
+            if !sent_disconnected {
+                abort_all_remote_streams(&remote_stream_tasks_ev);
+                let _ = evt_tx
+                    .send_async(TransportEvent::Disconnected {
+                        reason: Some("LiveKit event stream closed".to_owned()),
+                    })
+                    .await;
             }
         });
 
@@ -769,6 +780,7 @@ impl RtcTransportSession for LiveKitSession {
                             buffer: i420,
                         };
                         let _ = source.capture_frame(&vf);
+                        drop(vf);
                         pacer.advance_after_send(tokio::time::Instant::now());
                     }
                 }
@@ -802,7 +814,8 @@ impl RtcTransportSession for LiveKitSession {
             }
             if let Some(track) = self.screen_video_track.take() {
                 track.disable();
-                tracing::info!("LiveKit local screenshare video track disabled");
+                drop(track);
+                tracing::info!("LiveKit local screenshare video track disabled and dropped");
             }
             if let Some(sid) = self.screen_video_pub_sid.take() {
                 match tokio::time::timeout(
@@ -811,7 +824,8 @@ impl RtcTransportSession for LiveKitSession {
                 )
                 .await
                 {
-                    Ok(Ok(_)) => {
+                    Ok(Ok(pub_handle)) => {
+                        drop(pub_handle);
                         tracing::info!(
                             elapsed_ms = started.elapsed().as_millis() as u64,
                             "LiveKit unpublish_screenshare_video completed"
@@ -903,7 +917,8 @@ impl RtcTransportSession for LiveKitSession {
             }
             if let Some(track) = self.screen_audio_track.take() {
                 track.disable();
-                tracing::info!("LiveKit local screenshare audio track disabled");
+                drop(track);
+                tracing::info!("LiveKit local screenshare audio track disabled and dropped");
             }
             if let Some(sid) = self.screen_audio_pub_sid.take() {
                 match tokio::time::timeout(
@@ -912,7 +927,8 @@ impl RtcTransportSession for LiveKitSession {
                 )
                 .await
                 {
-                    Ok(Ok(_)) => {
+                    Ok(Ok(pub_handle)) => {
+                        drop(pub_handle);
                         tracing::info!(
                             elapsed_ms = started.elapsed().as_millis() as u64,
                             "LiveKit unpublish_screenshare_audio completed"
@@ -1129,6 +1145,16 @@ fn spawn_audio_frame_pump(
             }
         }
     })
+}
+
+fn abort_all_remote_streams(tasks: &RemoteStreamTaskMap) {
+    let drained: Vec<JoinHandle<()>> = {
+        let mut guard = tasks.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain().map(|(_, h)| h).collect()
+    };
+    for handle in drained {
+        handle.abort();
+    }
 }
 
 fn abort_remote_stream_task(tasks: &RemoteStreamTaskMap, participant_id: &str, track_id: &str) {

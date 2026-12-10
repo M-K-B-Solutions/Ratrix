@@ -14,7 +14,7 @@ use std::{
 };
 
 use cpal::{
-    traits::{DeviceTrait, StreamTrait},
+    traits::{DeviceTrait, HostTrait, StreamTrait},
     FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
 };
 use ratrix_media::{DecodedSoundClip, FixedStereoOutputResampler, SoundboardMixerEngine};
@@ -24,6 +24,9 @@ use crate::{audio_io::resolve_cpal_output_device, error::RtcError};
 const CMD_RING_CAPACITY: usize = 64;
 const RECYCLE_RING_CAPACITY: usize = 256;
 const FEEDER_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const STREAM_REOPEN_MAX_ATTEMPTS: usize = 4;
+const STREAM_REOPEN_DELAY_MS: u64 = 250;
+const STREAM_REOPEN_POLL_MS: u64 = 25;
 
 enum SoundboardWorkerCmd {
     Play {
@@ -167,6 +170,106 @@ impl Drop for SoundboardPlaybackHandle {
     }
 }
 
+struct OpenedSoundboardStream {
+    stream: Stream,
+    cmd_prod: rtrb::Producer<SoundboardRtCmd>,
+    recycle_cons: rtrb::Consumer<Arc<DecodedSoundClip>>,
+}
+
+fn sleep_interruptible(stop_flag: &AtomicBool, total_ms: u64) -> bool {
+    let mut waited = 0u64;
+    while waited < total_ms {
+        if stop_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        let step = STREAM_REOPEN_POLL_MS.min(total_ms - waited);
+        thread::sleep(Duration::from_millis(step));
+        waited += step;
+    }
+    !stop_flag.load(Ordering::Acquire)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_open_soundboard_device(
+    device: &cpal::Device,
+    volume_bits: &Arc<AtomicU32>,
+    deafened: &Arc<AtomicBool>,
+    stream_errored: &Arc<AtomicBool>,
+) -> Result<OpenedSoundboardStream, String> {
+    let supported = device
+        .default_output_config()
+        .map_err(|e| format!("soundboard output config failed: {e}"))?;
+    let dst_channels = usize::from(supported.channels()).max(1);
+    let dst_rate = supported.sample_rate().max(1);
+    let sample_format = supported.sample_format();
+    let stream_cfg = supported.config();
+
+    let (cmd_prod, cmd_cons) = rtrb::RingBuffer::<SoundboardRtCmd>::new(CMD_RING_CAPACITY);
+    let (recycle_prod, recycle_cons) =
+        rtrb::RingBuffer::<Arc<DecodedSoundClip>>::new(RECYCLE_RING_CAPACITY);
+
+    let stream = build_typed_soundboard_stream(
+        device,
+        stream_cfg,
+        sample_format,
+        dst_rate,
+        dst_channels,
+        cmd_cons,
+        recycle_prod,
+        Arc::clone(volume_bits),
+        Arc::clone(deafened),
+        Arc::clone(stream_errored),
+    )?;
+    stream
+        .play()
+        .map_err(|e| format!("failed starting soundboard stream: {e}"))?;
+    Ok(OpenedSoundboardStream {
+        stream,
+        cmd_prod,
+        recycle_cons,
+    })
+}
+
+fn open_soundboard_stream_with_fallback(
+    host: &cpal::Host,
+    preferred_output: Option<&str>,
+    volume_bits: &Arc<AtomicU32>,
+    deafened: &Arc<AtomicBool>,
+    stream_errored: &Arc<AtomicBool>,
+) -> Result<OpenedSoundboardStream, String> {
+    if let Some(preferred_dev) = resolve_cpal_output_device(host, preferred_output) {
+        match try_open_soundboard_device(&preferred_dev, volume_bits, deafened, stream_errored) {
+            Ok(opened) => return Ok(opened),
+            Err(err) => {
+                let dev_name = preferred_dev
+                    .description()
+                    .ok()
+                    .map(|d| d.name().to_owned())
+                    .unwrap_or_else(|| "<unknown>".to_owned());
+                tracing::warn!(
+                    device = %dev_name,
+                    %err,
+                    "Failed opening selected soundboard output device; falling back to System Default"
+                );
+            }
+        }
+    }
+
+    if let Some(default_dev) = host.default_output_device() {
+        if let Ok(opened) =
+            try_open_soundboard_device(&default_dev, volume_bits, deafened, stream_errored)
+        {
+            return Ok(opened);
+        }
+    }
+
+    if let Some(first_valid) = resolve_cpal_output_device(host, None) {
+        return try_open_soundboard_device(&first_valid, volume_bits, deafened, stream_errored);
+    }
+
+    Err("no default output device for soundboard".to_owned())
+}
+
 fn run_soundboard_io_thread(
     worker_rx: flume::Receiver<SoundboardWorkerCmd>,
     preferred_output: Option<String>,
@@ -176,52 +279,75 @@ fn run_soundboard_io_thread(
     init_tx: flume::Sender<Result<(), String>>,
 ) {
     let host = cpal::default_host();
-    let Some(device) = resolve_cpal_output_device(&host, preferred_output.as_deref()) else {
-        let _ = init_tx.send(Err("no default output device for soundboard".to_owned()));
-        return;
-    };
-    let supported = match device.default_output_config() {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            let _ = init_tx.send(Err(format!("soundboard output config failed: {e}")));
-            return;
-        }
-    };
-
-    let dst_channels = usize::from(supported.channels()).max(1);
-    let dst_rate = supported.sample_rate().max(1);
-    let sample_format = supported.sample_format();
-    let stream_cfg = supported.config();
-
-    let (mut cmd_prod, cmd_cons) = rtrb::RingBuffer::<SoundboardRtCmd>::new(CMD_RING_CAPACITY);
-    let (recycle_prod, mut recycle_cons) =
-        rtrb::RingBuffer::<Arc<DecodedSoundClip>>::new(RECYCLE_RING_CAPACITY);
-
-    let stream = match build_typed_soundboard_stream(
-        &device,
-        stream_cfg,
-        sample_format,
-        dst_rate,
-        dst_channels,
-        cmd_cons,
-        recycle_prod,
-        Arc::clone(&volume_bits),
-        Arc::clone(&deafened),
+    let stream_errored = Arc::new(AtomicBool::new(false));
+    let opened = match open_soundboard_stream_with_fallback(
+        &host,
+        preferred_output.as_deref(),
+        &volume_bits,
+        &deafened,
+        &stream_errored,
     ) {
-        Ok(s) => s,
+        Ok(o) => o,
         Err(msg) => {
             let _ = init_tx.send(Err(msg));
             return;
         }
     };
-
-    if let Err(e) = stream.play() {
-        let _ = init_tx.send(Err(format!("failed starting soundboard stream: {e}")));
-        return;
-    }
     let _ = init_tx.send(Ok(()));
 
+    let mut stream = Some(opened.stream);
+    let mut cmd_prod = opened.cmd_prod;
+    let mut recycle_cons = opened.recycle_cons;
+
     while !stop_flag.load(Ordering::Acquire) {
+        if stream_errored.swap(false, Ordering::AcqRel) {
+            drop(stream.take());
+            drain_recycle_ring(&mut recycle_cons);
+
+            let mut reopened = None;
+            for attempt in 1..=STREAM_REOPEN_MAX_ATTEMPTS {
+                if !sleep_interruptible(&stop_flag, STREAM_REOPEN_DELAY_MS) {
+                    break;
+                }
+                match open_soundboard_stream_with_fallback(
+                    &host,
+                    preferred_output.as_deref(),
+                    &volume_bits,
+                    &deafened,
+                    &stream_errored,
+                ) {
+                    Ok(o) => {
+                        tracing::warn!(
+                            attempt,
+                            "Recovered soundboard output stream onto fallback device after stream error"
+                        );
+                        reopened = Some(o);
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            attempt,
+                            %err,
+                            "Soundboard output stream reopen attempt failed"
+                        );
+                    }
+                }
+            }
+            match reopened {
+                Some(o) => {
+                    stream = Some(o.stream);
+                    cmd_prod = o.cmd_prod;
+                    recycle_cons = o.recycle_cons;
+                }
+                None => {
+                    tracing::warn!(
+                        "Soundboard output stream could not recover; exiting soundboard thread"
+                    );
+                    break;
+                }
+            }
+        }
+
         // Guard #2: Always drain RecycleRing before waiting or pushing any new command so the
         // real-time callback never encounters a full recycle ring.
         drain_recycle_ring(&mut recycle_cons);
@@ -248,7 +374,7 @@ fn run_soundboard_io_thread(
         }
     }
 
-    drop(stream);
+    drop(stream.take());
     drain_recycle_ring(&mut recycle_cons);
 }
 
@@ -270,6 +396,7 @@ fn build_typed_soundboard_stream(
     recycle_prod: rtrb::Producer<Arc<DecodedSoundClip>>,
     volume_bits: Arc<AtomicU32>,
     deafened: Arc<AtomicBool>,
+    stream_errored: Arc<AtomicBool>,
 ) -> Result<Stream, String> {
     match sample_format {
         SampleFormat::F32 => build_output_for::<f32>(
@@ -281,6 +408,7 @@ fn build_typed_soundboard_stream(
             recycle_prod,
             volume_bits,
             deafened,
+            stream_errored,
         ),
         SampleFormat::I16 => build_output_for::<i16>(
             device,
@@ -291,6 +419,7 @@ fn build_typed_soundboard_stream(
             recycle_prod,
             volume_bits,
             deafened,
+            stream_errored,
         ),
         SampleFormat::I32 => build_output_for::<i32>(
             device,
@@ -301,6 +430,7 @@ fn build_typed_soundboard_stream(
             recycle_prod,
             volume_bits,
             deafened,
+            stream_errored,
         ),
         SampleFormat::U16 => build_output_for::<u16>(
             device,
@@ -311,6 +441,7 @@ fn build_typed_soundboard_stream(
             recycle_prod,
             volume_bits,
             deafened,
+            stream_errored,
         ),
         other => Err(format!(
             "unsupported cpal soundboard output sample format: {other:?}"
@@ -328,6 +459,7 @@ fn build_output_for<T>(
     mut recycle_prod: rtrb::Producer<Arc<DecodedSoundClip>>,
     volume_bits: Arc<AtomicU32>,
     deafened: Arc<AtomicBool>,
+    stream_errored: Arc<AtomicBool>,
 ) -> Result<Stream, String>
 where
     T: SizedSample + FromSample<f32>,
@@ -383,8 +515,12 @@ where
                     *slot = T::EQUILIBRIUM;
                 }
             },
-            |err| {
-                tracing::warn!(?err, "cpal soundboard output audio stream error");
+            move |err| {
+                stream_errored.store(true, Ordering::Release);
+                tracing::warn!(
+                    ?err,
+                    "cpal soundboard output audio stream error; scheduling fallback reopen"
+                );
             },
             None,
         )

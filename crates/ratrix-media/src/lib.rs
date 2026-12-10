@@ -36,9 +36,10 @@ pub use error::{MediaError, MediaValidationError};
 pub use frame::{PixelFormat, RawVideoFrame, ValidatedFrameLayout, MAX_VIDEO_DIMENSION};
 pub use hardware::{
     encoder_tradeoff_description, format_gpu_display_name, format_nvenc_display_name,
-    normalize_audio_devices, software_fallback_encoder, ui_gpu_tradeoff_description,
+    is_virtual_or_pseudo_audio_device, normalize_audio_devices,
+    resolve_preferred_or_fallback_device, software_fallback_encoder, ui_gpu_tradeoff_description,
     AudioDeviceDirection, AudioDeviceInfo, EncoderBackend, EncoderCapability, GpuClass, GpuInfo,
-    GpuVendor, HardwareCapabilities, VideoCodec,
+    GpuVendor, HardwareCapabilities, ResolvedAudioDevice, VideoCodec,
 };
 pub use soundboard_decode::{
     decode_chat_audio_attachment, decode_soundboard_audio, parse_opus_head, DecodedSoundClip,

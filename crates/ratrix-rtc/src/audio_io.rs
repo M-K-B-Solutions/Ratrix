@@ -23,7 +23,8 @@ use cpal::{
     FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
 };
 use ratrix_media::{
-    convert_interleaved_channels, frame_channel, normalize_audio_devices, AudioChannels,
+    convert_interleaved_channels, frame_channel, is_virtual_or_pseudo_audio_device,
+    normalize_audio_devices, resolve_preferred_or_fallback_device, AudioChannels,
     AudioDeviceDirection, AudioDeviceInfo, FrameReceiver, FrameSender, LinearResampler,
     RawAudioFrame, CANONICAL_AUDIO_SAMPLE_RATE_HZ, DEFAULT_AUDIO_QUEUE_CAPACITY,
 };
@@ -36,6 +37,9 @@ use crate::{
 const RING_CAPACITY_FRAMES_48K: usize = CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize / 2; // 500 ms
 const IO_POLL_SLEEP: Duration = Duration::from_millis(4);
 const CAPTURE_CHUNK_FRAMES_48K: usize = CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize / 100; // 10 ms
+const STREAM_REOPEN_MAX_ATTEMPTS: usize = 4;
+const STREAM_REOPEN_DELAY_MS: u64 = 250;
+const STREAM_REOPEN_POLL_MS: u64 = 25;
 
 /// Shared audio input/output device preference (`None` = `"System Default"`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -92,7 +96,7 @@ pub fn enumerate_cpal_audio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceI
         for dev in devs {
             if let Ok(desc) = dev.description() {
                 let name = desc.name().trim().to_owned();
-                if is_noisy_alsa_pseudo_device(&name) {
+                if is_virtual_or_pseudo_audio_device(&name) {
                     continue;
                 }
                 let is_default = default_in
@@ -116,7 +120,7 @@ pub fn enumerate_cpal_audio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceI
         for dev in devs {
             if let Ok(desc) = dev.description() {
                 let name = desc.name().trim().to_owned();
-                if is_noisy_alsa_pseudo_device(&name) {
+                if is_virtual_or_pseudo_audio_device(&name) {
                     continue;
                 }
                 let is_default = default_out
@@ -137,106 +141,88 @@ pub fn enumerate_cpal_audio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceI
     )
 }
 
-fn is_noisy_alsa_pseudo_device(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    lower.is_empty()
-        || lower == "null"
-        || lower == "oss"
-        || lower == "lavrate"
-        || lower == "samplerate"
-        || lower == "speexrate"
-        || lower == "upmix"
-        || lower == "vdownmix"
-        || lower == "jack"
-        || lower.starts_with("surround")
-        || lower.starts_with("front:")
-        || lower.starts_with("rear:")
-        || lower.starts_with("center_lfe:")
-        || lower.starts_with("side:")
-        || lower.starts_with("iec958")
-        || lower.starts_with("spdif")
-        || lower.starts_with("dmix:")
-        || lower.starts_with("dsnoop:")
-        || lower.starts_with("hw:")
-        || lower.starts_with("plughw:")
-}
-
 /// Resolves a requested `cpal` input device name with exact match -> case-insensitive substring
-/// match -> host default input device fallback.
+/// match -> host default input device fallback -> first valid non-virtual device.
 pub(crate) fn resolve_cpal_input_device(
     host: &cpal::Host,
     preferred_name: Option<&str>,
 ) -> Option<cpal::Device> {
-    let target = preferred_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("System Default"));
-    if let Some(target) = target {
+    let (inputs, _) = enumerate_cpal_audio_devices();
+    let resolved = resolve_preferred_or_fallback_device(&inputs, preferred_name);
+    if let Some(ref res) = resolved {
+        if res.fell_back {
+            if let Some(req) = preferred_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("System Default"))
+            {
+                tracing::warn!(
+                    requested_device = %req,
+                    fallback_device = %res.name,
+                    "Requested audio input device missing; falling back to available input device"
+                );
+            }
+        }
         if let Ok(devs) = host.input_devices() {
-            let mut partial_match = None;
-            let target_lower = target.to_ascii_lowercase();
             for dev in devs {
                 if let Ok(desc) = dev.description() {
-                    let name = desc.name().trim();
-                    if name.eq_ignore_ascii_case(target) {
+                    if desc.name().trim().eq_ignore_ascii_case(&res.name) {
                         return Some(dev);
-                    }
-                    if partial_match.is_none() {
-                        let name_lower = name.to_ascii_lowercase();
-                        if name_lower.contains(&target_lower) || target_lower.contains(&name_lower)
-                        {
-                            partial_match = Some(dev);
-                        }
                     }
                 }
             }
-            if let Some(found) = partial_match {
-                return Some(found);
-            }
-            tracing::warn!(
-                device = %target,
-                "Requested audio input device not found in cpal host; falling back to System Default"
-            );
         }
+    }
+    if let Some(req) = preferred_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("System Default"))
+    {
+        tracing::warn!(
+            device = %req,
+            "Requested audio input device not found in cpal host; falling back to System Default"
+        );
     }
     host.default_input_device()
 }
 
 /// Resolves a requested `cpal` output device name with exact match -> case-insensitive substring
-/// match -> host default output device fallback.
+/// match -> host default output device fallback -> first valid non-virtual device.
 pub(crate) fn resolve_cpal_output_device(
     host: &cpal::Host,
     preferred_name: Option<&str>,
 ) -> Option<cpal::Device> {
-    let target = preferred_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("System Default"));
-    if let Some(target) = target {
+    let (_, outputs) = enumerate_cpal_audio_devices();
+    let resolved = resolve_preferred_or_fallback_device(&outputs, preferred_name);
+    if let Some(ref res) = resolved {
+        if res.fell_back {
+            if let Some(req) = preferred_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("System Default"))
+            {
+                tracing::warn!(
+                    requested_device = %req,
+                    fallback_device = %res.name,
+                    "Requested audio output device missing; falling back to available output device"
+                );
+            }
+        }
         if let Ok(devs) = host.output_devices() {
-            let mut partial_match = None;
-            let target_lower = target.to_ascii_lowercase();
             for dev in devs {
                 if let Ok(desc) = dev.description() {
-                    let name = desc.name().trim();
-                    if name.eq_ignore_ascii_case(target) {
+                    if desc.name().trim().eq_ignore_ascii_case(&res.name) {
                         return Some(dev);
-                    }
-                    if partial_match.is_none() {
-                        let name_lower = name.to_ascii_lowercase();
-                        if name_lower.contains(&target_lower) || target_lower.contains(&name_lower)
-                        {
-                            partial_match = Some(dev);
-                        }
                     }
                 }
             }
-            if let Some(found) = partial_match {
-                return Some(found);
-            }
-            tracing::warn!(
-                device = %target,
-                "Requested audio output device not found in cpal host; falling back to System Default"
-            );
         }
+    }
+    if let Some(req) = preferred_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("System Default"))
+    {
+        tracing::warn!(
+            device = %req,
+            "Requested audio output device not found in cpal host; falling back to System Default"
+        );
     }
     host.default_output_device()
 }
@@ -417,6 +403,169 @@ impl LocalAudioDevice for CpalAudioDevice {
     }
 }
 
+struct OpenedInputStream {
+    stream: Stream,
+    src_channels: usize,
+    src_rate: u32,
+}
+
+struct OpenedOutputStream {
+    stream: Stream,
+    dst_channels: usize,
+    dst_rate: u32,
+}
+
+fn sleep_interruptible(stop_flag: &AtomicBool, total_ms: u64) -> bool {
+    let mut waited = 0u64;
+    while waited < total_ms {
+        if stop_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        let step = STREAM_REOPEN_POLL_MS.min(total_ms - waited);
+        thread::sleep(Duration::from_millis(step));
+        waited += step;
+    }
+    !stop_flag.load(Ordering::Acquire)
+}
+
+fn try_open_input_device(
+    device: &cpal::Device,
+    ring: &Arc<Mutex<FixedAudioRing>>,
+    stream_errored: &Arc<AtomicBool>,
+) -> Result<OpenedInputStream, String> {
+    let supported = device
+        .default_input_config()
+        .map_err(|e| format!("default_input_config failed: {e}"))?;
+    let src_channels = usize::from(supported.channels()).max(1);
+    let src_rate = supported.sample_rate().max(1);
+    let sample_format = supported.sample_format();
+    let stream_cfg = supported.config();
+
+    let stream = build_typed_input_stream(
+        device,
+        stream_cfg,
+        sample_format,
+        Arc::clone(ring),
+        Arc::clone(stream_errored),
+    )?;
+    stream
+        .play()
+        .map_err(|e| format!("failed starting input stream: {e}"))?;
+    Ok(OpenedInputStream {
+        stream,
+        src_channels,
+        src_rate,
+    })
+}
+
+fn open_input_stream_with_fallback(
+    host: &cpal::Host,
+    preferred_input: Option<&str>,
+    ring: &Arc<Mutex<FixedAudioRing>>,
+    stream_errored: &Arc<AtomicBool>,
+) -> Result<OpenedInputStream, String> {
+    if let Some(preferred_dev) = resolve_cpal_input_device(host, preferred_input) {
+        match try_open_input_device(&preferred_dev, ring, stream_errored) {
+            Ok(opened) => return Ok(opened),
+            Err(err) => {
+                let dev_name = preferred_dev
+                    .description()
+                    .ok()
+                    .map(|d| d.name().to_owned())
+                    .unwrap_or_else(|| "<unknown>".to_owned());
+                tracing::warn!(
+                    device = %dev_name,
+                    %err,
+                    "Failed opening selected input audio device; falling back to System Default"
+                );
+            }
+        }
+    }
+
+    if let Some(default_dev) = host.default_input_device() {
+        if let Ok(opened) = try_open_input_device(&default_dev, ring, stream_errored) {
+            return Ok(opened);
+        }
+    }
+
+    if let Some(first_valid) = resolve_cpal_input_device(host, None) {
+        return try_open_input_device(&first_valid, ring, stream_errored);
+    }
+
+    Err("no default input audio device available".to_owned())
+}
+
+fn try_open_output_device(
+    device: &cpal::Device,
+    ring: &Arc<Mutex<FixedAudioRing>>,
+    output_muted: &Arc<AtomicBool>,
+    stream_errored: &Arc<AtomicBool>,
+) -> Result<OpenedOutputStream, String> {
+    let supported = device
+        .default_output_config()
+        .map_err(|e| format!("default_output_config failed: {e}"))?;
+    let dst_channels = usize::from(supported.channels()).max(1);
+    let dst_rate = supported.sample_rate().max(1);
+    let sample_format = supported.sample_format();
+    let stream_cfg = supported.config();
+
+    let stream = build_typed_output_stream(
+        device,
+        stream_cfg,
+        sample_format,
+        Arc::clone(ring),
+        Arc::clone(output_muted),
+        Arc::clone(stream_errored),
+    )?;
+    stream
+        .play()
+        .map_err(|e| format!("failed starting output stream: {e}"))?;
+    Ok(OpenedOutputStream {
+        stream,
+        dst_channels,
+        dst_rate,
+    })
+}
+
+fn open_output_stream_with_fallback(
+    host: &cpal::Host,
+    preferred_output: Option<&str>,
+    ring: &Arc<Mutex<FixedAudioRing>>,
+    output_muted: &Arc<AtomicBool>,
+    stream_errored: &Arc<AtomicBool>,
+) -> Result<OpenedOutputStream, String> {
+    if let Some(preferred_dev) = resolve_cpal_output_device(host, preferred_output) {
+        match try_open_output_device(&preferred_dev, ring, output_muted, stream_errored) {
+            Ok(opened) => return Ok(opened),
+            Err(err) => {
+                let dev_name = preferred_dev
+                    .description()
+                    .ok()
+                    .map(|d| d.name().to_owned())
+                    .unwrap_or_else(|| "<unknown>".to_owned());
+                tracing::warn!(
+                    device = %dev_name,
+                    %err,
+                    "Failed opening selected output audio device; falling back to System Default"
+                );
+            }
+        }
+    }
+
+    if let Some(default_dev) = host.default_output_device() {
+        if let Ok(opened) = try_open_output_device(&default_dev, ring, output_muted, stream_errored)
+        {
+            return Ok(opened);
+        }
+    }
+
+    if let Some(first_valid) = resolve_cpal_output_device(host, None) {
+        return try_open_output_device(&first_valid, ring, output_muted, stream_errored);
+    }
+
+    Err("no default output audio device available".to_owned())
+}
+
 fn run_mic_thread(
     tx: FrameSender<RawAudioFrame>,
     target_channels: AudioChannels,
@@ -425,42 +574,28 @@ fn run_mic_thread(
     init_tx: flume::Sender<Result<(), String>>,
 ) {
     let host = cpal::default_host();
-    let Some(device) = resolve_cpal_input_device(&host, preferred_input.as_deref()) else {
-        let _ = init_tx.send(Err("no default input audio device available".to_owned()));
-        return;
-    };
-    let supported = match device.default_input_config() {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            let _ = init_tx.send(Err(format!("default_input_config failed: {e}")));
+    let ring = Arc::new(Mutex::new(FixedAudioRing::new(
+        RING_CAPACITY_FRAMES_48K * 2,
+    )));
+    let stream_errored = Arc::new(AtomicBool::new(false));
+
+    let opened = match open_input_stream_with_fallback(
+        &host,
+        preferred_input.as_deref(),
+        &ring,
+        &stream_errored,
+    ) {
+        Ok(o) => o,
+        Err(msg) => {
+            let _ = init_tx.send(Err(msg));
             return;
         }
     };
-
-    let src_channels = usize::from(supported.channels());
-    let src_rate = supported.sample_rate();
-    let sample_format = supported.sample_format();
-    let stream_cfg = supported.config();
-
-    let ring = Arc::new(Mutex::new(FixedAudioRing::new(
-        RING_CAPACITY_FRAMES_48K * src_channels.max(1),
-    )));
-
-    let stream =
-        match build_typed_input_stream(&device, stream_cfg, sample_format, Arc::clone(&ring)) {
-            Ok(s) => s,
-            Err(msg) => {
-                let _ = init_tx.send(Err(msg));
-                return;
-            }
-        };
-
-    if let Err(e) = stream.play() {
-        let _ = init_tx.send(Err(format!("failed starting input stream: {e}")));
-        return;
-    }
     let _ = init_tx.send(Ok(()));
 
+    let mut stream = Some(opened.stream);
+    let mut src_channels = opened.src_channels;
+    let mut src_rate = opened.src_rate;
     let mut resampler =
         LinearResampler::new(target_channels, src_rate, CANONICAL_AUDIO_SAMPLE_RATE_HZ).ok();
     let pop_samples = ((src_rate as usize / 100).max(64)) * src_channels;
@@ -471,6 +606,65 @@ fn run_mic_thread(
     let mut ts_us = 0u64;
 
     while !stop_flag.load(Ordering::Acquire) && !tx.is_closed() {
+        if stream_errored.swap(false, Ordering::AcqRel) {
+            drop(stream.take());
+            if let Ok(mut guard) = ring.lock() {
+                guard.clear();
+            }
+            accum_48k.clear();
+
+            let mut reopened = None;
+            for attempt in 1..=STREAM_REOPEN_MAX_ATTEMPTS {
+                if !sleep_interruptible(&stop_flag, STREAM_REOPEN_DELAY_MS) || tx.is_closed() {
+                    break;
+                }
+                match open_input_stream_with_fallback(
+                    &host,
+                    preferred_input.as_deref(),
+                    &ring,
+                    &stream_errored,
+                ) {
+                    Ok(o) => {
+                        tracing::warn!(
+                            attempt,
+                            src_channels = o.src_channels,
+                            src_rate = o.src_rate,
+                            "Recovered input audio stream onto fallback device after stream error"
+                        );
+                        reopened = Some(o);
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            attempt,
+                            %err,
+                            "Input audio stream reopen attempt failed"
+                        );
+                    }
+                }
+            }
+            match reopened {
+                Some(o) => {
+                    src_channels = o.src_channels;
+                    src_rate = o.src_rate;
+                    resampler = LinearResampler::new(
+                        target_channels,
+                        src_rate,
+                        CANONICAL_AUDIO_SAMPLE_RATE_HZ,
+                    )
+                    .ok();
+                    raw_scratch.resize(((src_rate as usize / 100).max(64)) * src_channels, 0.0);
+                    stream = Some(o.stream);
+                }
+                None => {
+                    tracing::warn!(
+                        "Input audio stream could not recover; exiting mic capture thread"
+                    );
+                    break;
+                }
+            }
+        }
+
         let popped = {
             if let Ok(mut guard) = ring.try_lock() {
                 if guard.available_len() >= src_channels {
@@ -513,7 +707,7 @@ fn run_mic_thread(
         }
     }
 
-    drop(stream);
+    drop(stream.take());
 }
 
 fn run_playback_thread(
@@ -524,48 +718,30 @@ fn run_playback_thread(
     init_tx: flume::Sender<Result<(), String>>,
 ) {
     let host = cpal::default_host();
-    let Some(device) = resolve_cpal_output_device(&host, preferred_output.as_deref()) else {
-        let _ = init_tx.send(Err("no default output audio device available".to_owned()));
-        return;
-    };
-    let supported = match device.default_output_config() {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            let _ = init_tx.send(Err(format!("default_output_config failed: {e}")));
-            return;
-        }
-    };
-
-    let dst_channels_usize = usize::from(supported.channels());
-    let dst_rate = supported.sample_rate();
-    let sample_format = supported.sample_format();
-    let stream_cfg = supported.config();
-
     let ring = Arc::new(Mutex::new(FixedAudioRing::new(
-        RING_CAPACITY_FRAMES_48K * dst_channels_usize.max(1),
+        RING_CAPACITY_FRAMES_48K * 2,
     )));
+    let stream_errored = Arc::new(AtomicBool::new(false));
 
-    let stream = match build_typed_output_stream(
-        &device,
-        stream_cfg,
-        sample_format,
-        Arc::clone(&ring),
-        Arc::clone(&output_muted),
+    let opened = match open_output_stream_with_fallback(
+        &host,
+        preferred_output.as_deref(),
+        &ring,
+        &output_muted,
+        &stream_errored,
     ) {
-        Ok(s) => s,
+        Ok(o) => o,
         Err(msg) => {
             let _ = init_tx.send(Err(msg));
             return;
         }
     };
-
-    if let Err(e) = stream.play() {
-        let _ = init_tx.send(Err(format!("failed starting output stream: {e}")));
-        return;
-    }
     let _ = init_tx.send(Ok(()));
 
-    let dst_layout = if dst_channels_usize == 1 {
+    let mut stream = Some(opened.stream);
+    let mut dst_channels_usize = opened.dst_channels;
+    let mut dst_rate = opened.dst_rate;
+    let mut dst_layout = if dst_channels_usize == 1 {
         AudioChannels::Mono
     } else {
         AudioChannels::Stereo
@@ -574,6 +750,66 @@ fn run_playback_thread(
         LinearResampler::new(dst_layout, CANONICAL_AUDIO_SAMPLE_RATE_HZ, dst_rate).ok();
 
     while !stop_flag.load(Ordering::Acquire) {
+        if stream_errored.swap(false, Ordering::AcqRel) {
+            drop(stream.take());
+            if let Ok(mut guard) = ring.lock() {
+                guard.clear();
+            }
+
+            let mut reopened = None;
+            for attempt in 1..=STREAM_REOPEN_MAX_ATTEMPTS {
+                if !sleep_interruptible(&stop_flag, STREAM_REOPEN_DELAY_MS) {
+                    break;
+                }
+                match open_output_stream_with_fallback(
+                    &host,
+                    preferred_output.as_deref(),
+                    &ring,
+                    &output_muted,
+                    &stream_errored,
+                ) {
+                    Ok(o) => {
+                        tracing::warn!(
+                            attempt,
+                            dst_channels = o.dst_channels,
+                            dst_rate = o.dst_rate,
+                            "Recovered output audio stream onto fallback device after stream error"
+                        );
+                        reopened = Some(o);
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            attempt,
+                            %err,
+                            "Output audio stream reopen attempt failed"
+                        );
+                    }
+                }
+            }
+            match reopened {
+                Some(o) => {
+                    dst_channels_usize = o.dst_channels;
+                    dst_rate = o.dst_rate;
+                    dst_layout = if dst_channels_usize == 1 {
+                        AudioChannels::Mono
+                    } else {
+                        AudioChannels::Stereo
+                    };
+                    resampler =
+                        LinearResampler::new(dst_layout, CANONICAL_AUDIO_SAMPLE_RATE_HZ, dst_rate)
+                            .ok();
+                    stream = Some(o.stream);
+                }
+                None => {
+                    tracing::warn!(
+                        "Output audio stream could not recover; exiting playback thread"
+                    );
+                    break;
+                }
+            }
+        }
+
         match rx.try_recv() {
             Ok(frame) => {
                 if output_muted.load(Ordering::Acquire) {
@@ -625,7 +861,7 @@ fn run_playback_thread(
         }
     }
 
-    drop(stream);
+    drop(stream.take());
 }
 
 fn build_typed_input_stream(
@@ -633,12 +869,13 @@ fn build_typed_input_stream(
     config: StreamConfig,
     sample_format: SampleFormat,
     ring: Arc<Mutex<FixedAudioRing>>,
+    stream_errored: Arc<AtomicBool>,
 ) -> Result<Stream, String> {
     match sample_format {
-        SampleFormat::F32 => build_input_for::<f32>(device, config, ring),
-        SampleFormat::I16 => build_input_for::<i16>(device, config, ring),
-        SampleFormat::I32 => build_input_for::<i32>(device, config, ring),
-        SampleFormat::U16 => build_input_for::<u16>(device, config, ring),
+        SampleFormat::F32 => build_input_for::<f32>(device, config, ring, stream_errored),
+        SampleFormat::I16 => build_input_for::<i16>(device, config, ring, stream_errored),
+        SampleFormat::I32 => build_input_for::<i32>(device, config, ring, stream_errored),
+        SampleFormat::U16 => build_input_for::<u16>(device, config, ring, stream_errored),
         other => Err(format!("unsupported cpal input sample format: {other:?}")),
     }
 }
@@ -647,6 +884,7 @@ fn build_input_for<T>(
     device: &cpal::Device,
     config: StreamConfig,
     ring: Arc<Mutex<FixedAudioRing>>,
+    stream_errored: Arc<AtomicBool>,
 ) -> Result<Stream, String>
 where
     T: SizedSample,
@@ -667,8 +905,12 @@ where
                     }
                 }
             },
-            |err| {
-                tracing::warn!(?err, "cpal input audio stream error");
+            move |err| {
+                stream_errored.store(true, Ordering::Release);
+                tracing::warn!(
+                    ?err,
+                    "cpal input audio stream error; scheduling fallback reopen"
+                );
             },
             None,
         )
@@ -681,12 +923,21 @@ fn build_typed_output_stream(
     sample_format: SampleFormat,
     ring: Arc<Mutex<FixedAudioRing>>,
     output_muted: Arc<AtomicBool>,
+    stream_errored: Arc<AtomicBool>,
 ) -> Result<Stream, String> {
     match sample_format {
-        SampleFormat::F32 => build_output_for::<f32>(device, config, ring, output_muted),
-        SampleFormat::I16 => build_output_for::<i16>(device, config, ring, output_muted),
-        SampleFormat::I32 => build_output_for::<i32>(device, config, ring, output_muted),
-        SampleFormat::U16 => build_output_for::<u16>(device, config, ring, output_muted),
+        SampleFormat::F32 => {
+            build_output_for::<f32>(device, config, ring, output_muted, stream_errored)
+        }
+        SampleFormat::I16 => {
+            build_output_for::<i16>(device, config, ring, output_muted, stream_errored)
+        }
+        SampleFormat::I32 => {
+            build_output_for::<i32>(device, config, ring, output_muted, stream_errored)
+        }
+        SampleFormat::U16 => {
+            build_output_for::<u16>(device, config, ring, output_muted, stream_errored)
+        }
         other => Err(format!("unsupported cpal output sample format: {other:?}")),
     }
 }
@@ -696,6 +947,7 @@ fn build_output_for<T>(
     config: StreamConfig,
     ring: Arc<Mutex<FixedAudioRing>>,
     output_muted: Arc<AtomicBool>,
+    stream_errored: Arc<AtomicBool>,
 ) -> Result<Stream, String>
 where
     T: SizedSample + FromSample<f32>,
@@ -733,8 +985,12 @@ where
                     data.fill(T::EQUILIBRIUM);
                 }
             },
-            |err| {
-                tracing::warn!(?err, "cpal output audio stream error");
+            move |err| {
+                stream_errored.store(true, Ordering::Release);
+                tracing::warn!(
+                    ?err,
+                    "cpal output audio stream error; scheduling fallback reopen"
+                );
             },
             None,
         )
