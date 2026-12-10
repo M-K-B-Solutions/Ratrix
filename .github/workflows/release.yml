@@ -145,66 +145,19 @@ jobs:
           sha256sum ratrix-*.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Extract release notes from CHANGELOG.md
-        id: changelog
+      - name: Generate release notes
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          NOTES_FILE="${RUNNER_TEMP}/release_notes.md"
           PREV_TAG="$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
-
-          python3 - "$VERSION" "$NOTES_FILE" "$PREV_TAG" <<'PY'
-          import os
-          import re
-          import sys
-
-          version, notes_file, prev_tag = sys.argv[1:4]
-          pattern = re.compile(rf"^## \[{re.escape(version)}\](?:$|\s)")
-
-          lines = []
-          if os.path.isfile("CHANGELOG.md"):
-              with open("CHANGELOG.md", encoding="utf-8") as f:
-                  lines = f.readlines()
-
-          in_section = False
-          section_lines = []
-          for line in lines:
-              if not in_section:
-                  if pattern.match(line):
-                      in_section = True
-                  continue
-              if line.startswith("## "):
-                  break
-              section_lines.append(line)
-
-          body = "".join(section_lines).strip()
-          if not body:
-              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-                  out.write("has_notes=false\n")
-                  out.write("body_path=\n")
-              sys.exit(0)
-
-          server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
-          repo = os.environ["GITHUB_REPOSITORY"]
-          ref_name = os.environ["GITHUB_REF_NAME"]
-
-          footer_lines = [
-              "",
-              "---",
-              f"Full changelog: [{ref_name} in CHANGELOG.md]({server_url}/{repo}/blob/{ref_name}/CHANGELOG.md)",
-          ]
-          if prev_tag:
-              footer_lines.append(
-                  f"Compare changes: [{prev_tag}...{ref_name}]({server_url}/{repo}/compare/{prev_tag}...{ref_name})"
-              )
-
-          with open(notes_file, "w", encoding="utf-8") as f:
-              f.write(body + "\n" + "\n".join(footer_lines) + "\n")
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write("has_notes=true\n")
-              out.write(f"body_path={notes_file}\n")
-          PY
+          if [ -n "${PREV_TAG}" ]; then
+            printf '**Full Changelog:** [CHANGELOG.md](https://github.com/%s/blob/main/CHANGELOG.md) · [%s...%s](https://github.com/%s/compare/%s...%s)\n' \
+              "${GITHUB_REPOSITORY}" "${PREV_TAG}" "${GITHUB_REF_NAME}" "${GITHUB_REPOSITORY}" "${PREV_TAG}" "${GITHUB_REF_NAME}" \
+              > "${RUNNER_TEMP}/release_notes.md"
+          else
+            printf '**Full Changelog:** [CHANGELOG.md](https://github.com/%s/blob/main/CHANGELOG.md)\n' \
+              "${GITHUB_REPOSITORY}" \
+              > "${RUNNER_TEMP}/release_notes.md"
+          fi
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
@@ -212,7 +165,7 @@ jobs:
           files: |
             dist/ratrix-*.tar.gz
             dist/SHA256SUMS.txt
-          body_path: ${{ steps.changelog.outputs.body_path }}
+          body_path: ${{ runner.temp }}/release_notes.md
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
-          generate_release_notes: ${{ steps.changelog.outputs.has_notes != 'true' }}
+          generate_release_notes: false
