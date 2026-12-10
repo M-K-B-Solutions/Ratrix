@@ -166,6 +166,17 @@ const SPACE_HIERARCHY_CACHE_TTL_SECS: u64 = 30;
 const SPACE_HIERARCHY_ERROR_COOLDOWN_SECS: u64 = 10;
 const TYPING_DEBOUNCE_WINDOW: Duration = Duration::from_secs(4);
 const MAX_RECEIPT_EVENTS_PER_ROOM: usize = 64;
+const TOPOLOGY_BURST_MIN_INTERVAL: Duration = Duration::from_millis(150);
+const MAX_MEMBER_DISPLAY_NAME_CACHE_ENTRIES: usize = 2048;
+const POSITIVE_DISPLAY_NAME_TTL: Duration = Duration::from_secs(300);
+const NEGATIVE_DISPLAY_NAME_TTL: Duration = Duration::from_secs(60);
+const UTD_RETRY_MAX_ATTEMPTS: u8 = 3;
+const UTD_RETRY_BACKOFFS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(8),
+    Duration::from_secs(30),
+];
+const UTD_RETRY_TRACKER_MAX_ENTRIES: usize = 512;
 
 #[inline]
 fn is_voice_room_type(room_type: Option<&RoomType>) -> bool {
@@ -205,6 +216,148 @@ struct CachedUtdEvent {
     raw: Raw<OriginalSyncRoomEncryptedEvent>,
 }
 
+/// Pure, unit-testable throttle that emits the first topology snapshot immediately and
+/// coalesces rapid follow-up bursts within `min_interval`.
+#[derive(Debug, Clone)]
+struct TopologyBurstThrottle {
+    min_interval: Duration,
+    last_emitted: Option<Instant>,
+    pending: bool,
+}
+
+impl TopologyBurstThrottle {
+    fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_emitted: None,
+            pending: false,
+        }
+    }
+
+    fn should_emit(&mut self, now: Instant) -> bool {
+        match self.last_emitted {
+            None => {
+                self.last_emitted = Some(now);
+                self.pending = false;
+                true
+            }
+            Some(last) if now.saturating_duration_since(last) >= self.min_interval => {
+                self.last_emitted = Some(now);
+                self.pending = false;
+                true
+            }
+            Some(_) => {
+                self.pending = true;
+                false
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn has_pending(&self) -> bool {
+        self.pending
+    }
+
+    fn remaining_cooldown(&self, now: Instant) -> Option<Duration> {
+        if !self.pending {
+            return None;
+        }
+        Some(match self.last_emitted {
+            None => Duration::ZERO,
+            Some(last) => self
+                .min_interval
+                .saturating_sub(now.saturating_duration_since(last)),
+        })
+    }
+
+    fn mark_emitted(&mut self, now: Instant) {
+        self.last_emitted = Some(now);
+        self.pending = false;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UtdRetryEntry {
+    attempts: u8,
+    next_allowed_at: Instant,
+}
+
+/// Bounded exponential-backoff tracker (`2s -> 8s -> 30s`, max 3 attempts) preventing tight-loop
+/// UTD retries on permanently undecryptable historical events.
+#[derive(Debug)]
+struct UtdRetryTracker {
+    entries: HashMap<(String, String), UtdRetryEntry>,
+    order: VecDeque<(String, String)>,
+    max_entries: usize,
+}
+
+impl Default for UtdRetryTracker {
+    fn default() -> Self {
+        Self::new(UTD_RETRY_TRACKER_MAX_ENTRIES)
+    }
+}
+
+impl UtdRetryTracker {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn can_attempt(&self, key: &(String, String), now: Instant) -> bool {
+        match self.entries.get(key) {
+            None => true,
+            Some(entry) => entry.attempts < UTD_RETRY_MAX_ATTEMPTS && now >= entry.next_allowed_at,
+        }
+    }
+
+    fn record_attempt(&mut self, key: (String, String), now: Instant) -> Option<Duration> {
+        let current_attempts = self.entries.get(&key).map(|e| e.attempts).unwrap_or(0);
+        if current_attempts >= UTD_RETRY_MAX_ATTEMPTS {
+            return None;
+        }
+        let next_attempts = current_attempts.saturating_add(1);
+        let backoff_idx =
+            usize::from(next_attempts.saturating_sub(1)).min(UTD_RETRY_BACKOFFS.len() - 1);
+        let backoff = UTD_RETRY_BACKOFFS[backoff_idx];
+
+        if !self.entries.contains_key(&key) {
+            while self.order.len() >= self.max_entries {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.entries.remove(&evicted);
+                }
+            }
+            self.order.push_back(key.clone());
+        }
+        self.entries.insert(
+            key,
+            UtdRetryEntry {
+                attempts: next_attempts,
+                next_allowed_at: now + backoff,
+            },
+        );
+        Some(backoff)
+    }
+
+    fn record_success(&mut self, key: &(String, String)) {
+        if self.entries.remove(key).is_some() {
+            self.order.retain(|k| k != key);
+        }
+    }
+
+    #[cfg(test)]
+    fn attempts(&self, key: &(String, String)) -> u8 {
+        self.entries.get(key).map(|e| e.attempts).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 #[derive(Default)]
 struct SdkRuntimeMaps {
     ver_requests: HashMap<String, VerificationRequest>,
@@ -212,12 +365,16 @@ struct SdkRuntimeMaps {
     media_sources: HashMap<(String, String), CachedMediaEntry>,
     utd_events: HashMap<(String, String), CachedUtdEvent>,
     utd_order: VecDeque<(String, String)>,
+    utd_retry_tracker: UtdRetryTracker,
     /// `(room_id, target_event_id, key) -> own reaction OwnedEventId`
     own_reactions: HashMap<(String, String, String), OwnedEventId>,
     /// `(room_id, reaction_event_id) -> (target_event_id, sender, key)`
     reaction_by_event_id: HashMap<(String, String), (String, String, String)>,
     /// Cached resolved display names (`@user:server` -> display name) across rooms/heroes.
     display_name_cache: HashMap<String, String>,
+    /// Bounded TTL cache for per-room member display-name lookups (including negative `None` hits).
+    member_display_name_cache: HashMap<(String, String), (Option<String>, Instant)>,
+    member_display_name_order: VecDeque<(String, String)>,
     synced_pack_rooms: HashSet<String>,
     synced_account_packs: bool,
     /// Per-space cached hierarchy previews `(expires_at, previews)` for rate-limit-safe refreshes.
@@ -273,6 +430,72 @@ impl SdkRuntimeMaps {
             .into_iter()
             .filter_map(|r| RoomId::parse(&r).ok())
             .collect()
+    }
+
+    fn get_utd(&self, room_id: &str, event_id: &str) -> Option<CachedUtdEvent> {
+        self.utd_events
+            .get(&(room_id.to_owned(), event_id.to_owned()))
+            .cloned()
+    }
+
+    fn remove_utd(&mut self, room_id: &str, event_id: &str) {
+        let key = (room_id.to_owned(), event_id.to_owned());
+        if self.utd_events.remove(&key).is_some() {
+            self.utd_order.retain(|k| k != &key);
+        }
+    }
+
+    fn get_cached_member_display_name(
+        &mut self,
+        room_id: &str,
+        sender: &str,
+        now: Instant,
+    ) -> Option<Option<String>> {
+        let key = (room_id.to_owned(), sender.to_owned());
+        if let Some((value, expires_at)) = self.member_display_name_cache.get(&key) {
+            if now < *expires_at {
+                return Some(value.clone());
+            }
+            self.member_display_name_cache.remove(&key);
+            self.member_display_name_order.retain(|k| k != &key);
+        }
+        None
+    }
+
+    fn record_member_display_name(
+        &mut self,
+        room_id: &str,
+        sender: &str,
+        name: Option<String>,
+        now: Instant,
+    ) {
+        let ttl = if name.is_some() {
+            POSITIVE_DISPLAY_NAME_TTL
+        } else {
+            NEGATIVE_DISPLAY_NAME_TTL
+        };
+        let key = (room_id.to_owned(), sender.to_owned());
+        if !self.member_display_name_cache.contains_key(&key) {
+            while self.member_display_name_order.len() >= MAX_MEMBER_DISPLAY_NAME_CACHE_ENTRIES {
+                if let Some(evicted) = self.member_display_name_order.pop_front() {
+                    self.member_display_name_cache.remove(&evicted);
+                }
+            }
+            self.member_display_name_order.push_back(key.clone());
+        }
+        if let Some(ref resolved) = name {
+            if self.display_name_cache.len() >= MAX_MEMBER_DISPLAY_NAME_CACHE_ENTRIES
+                && !self.display_name_cache.contains_key(sender)
+            {
+                if let Some(oldest_sender) = self.display_name_cache.keys().next().cloned() {
+                    self.display_name_cache.remove(&oldest_sender);
+                }
+            }
+            self.display_name_cache
+                .insert(sender.to_owned(), resolved.clone());
+        }
+        self.member_display_name_cache
+            .insert(key, (name, now + ttl));
     }
 
     fn get_cached_space_hierarchy(
@@ -722,7 +945,7 @@ fn spawn_room_keys_watcher(
                 let is_encrypted = matches!(room.encryption_state(), EncryptionState::Encrypted);
                 for utd in candidates {
                     if let Ok(tl_ev) = room.decrypt_event(&utd.raw, None).await {
-                        if !dispatch_decrypted_timeline_event(
+                        if dispatch_decrypted_timeline_event(
                             &client,
                             &room_id_str,
                             &tl_ev,
@@ -732,6 +955,15 @@ fn spawn_room_keys_watcher(
                         )
                         .await
                         {
+                            let mut guard = lock_maps(&maps);
+                            guard.utd_retry_tracker.record_success(&(
+                                room_id_str.clone(),
+                                key_info.session_id.clone(),
+                            ));
+                            guard
+                                .utd_retry_tracker
+                                .record_success(&(room_id_str.clone(), utd.event_id.clone()));
+                        } else {
                             lock_maps(&maps).record_utd(utd);
                         }
                     } else {
@@ -4125,6 +4357,147 @@ impl MatrixBackend for MatrixSdkBackend {
         })
         .await
     }
+
+    async fn retry_message_decryption(
+        &self,
+        room_id: &str,
+        event_id: &str,
+    ) -> Result<bool, BackendError> {
+        let rid_str = room_id.trim().to_owned();
+        let eid_str = event_id.trim().to_owned();
+        let rid = RoomId::parse(&rid_str)
+            .map_err(|e| BackendError::InvalidInput(format!("invalid room_id `{rid_str}`: {e}")))?;
+        let eid = EventId::parse(&eid_str).map_err(|e| {
+            BackendError::InvalidInput(format!("invalid event_id `{eid_str}`: {e}"))
+        })?;
+
+        self.with_client(|client, maps, evt_tx, _hs| async move {
+            let room = client
+                .get_room(&rid)
+                .ok_or_else(|| BackendError::RoomNotFound(rid_str.clone()))?;
+            let is_encrypted = matches!(room.encryption_state(), EncryptionState::Encrypted);
+            let cached_utd = lock_maps(&maps).get_utd(&rid_str, &eid_str);
+
+            if let Some(ref sid) = cached_utd.as_ref().and_then(|u| u.session_id.clone()) {
+                let _ = client
+                    .encryption()
+                    .backups()
+                    .download_room_key(&rid, sid)
+                    .await;
+            } else {
+                let _ = client
+                    .encryption()
+                    .backups()
+                    .download_room_keys_for_room(&rid)
+                    .await;
+            }
+
+            if let Some(ref utd) = cached_utd {
+                if let Ok(tl_ev) = room.decrypt_event(&utd.raw, None).await {
+                    if dispatch_decrypted_timeline_event(
+                        &client,
+                        &rid_str,
+                        &tl_ev,
+                        is_encrypted,
+                        &maps,
+                        &evt_tx,
+                    )
+                    .await
+                    {
+                        let mut guard = lock_maps(&maps);
+                        guard.remove_utd(&rid_str, &eid_str);
+                        if let Some(ref sid) = utd.session_id {
+                            guard
+                                .utd_retry_tracker
+                                .record_success(&(rid_str.clone(), sid.clone()));
+                        }
+                        guard
+                            .utd_retry_tracker
+                            .record_success(&(rid_str.clone(), eid_str.clone()));
+                        return Ok(true);
+                    }
+                }
+            }
+
+            let fetched = room
+                .event(&eid, None)
+                .await
+                .map_err(|e| BackendError::Protocol(format!("failed to fetch event: {e}")))?;
+            if dispatch_decrypted_timeline_event(
+                &client,
+                &rid_str,
+                &fetched,
+                is_encrypted,
+                &maps,
+                &evt_tx,
+            )
+            .await
+            {
+                let mut guard = lock_maps(&maps);
+                guard.remove_utd(&rid_str, &eid_str);
+                if let Some(ref sid) = cached_utd.as_ref().and_then(|u| u.session_id.clone()) {
+                    guard
+                        .utd_retry_tracker
+                        .record_success(&(rid_str.clone(), sid.clone()));
+                }
+                guard
+                    .utd_retry_tracker
+                    .record_success(&(rid_str.clone(), eid_str.clone()));
+                return Ok(true);
+            }
+
+            let extracted_sid = serde_json::from_str::<serde_json::Value>(fetched.raw().json().get())
+                .ok()
+                .and_then(|v| {
+                    v.get("content")
+                        .and_then(|c| c.get("session_id"))
+                        .and_then(|s| s.as_str())
+                        .map(str::to_owned)
+                });
+            if let Some(ref sid) = extracted_sid {
+                if cached_utd
+                    .as_ref()
+                    .and_then(|u| u.session_id.as_ref())
+                    != Some(sid)
+                {
+                    let _ = client
+                        .encryption()
+                        .backups()
+                        .download_room_key(&rid, sid)
+                        .await;
+                    if let Ok(raw_enc) = serde_json::from_str::<Raw<OriginalSyncRoomEncryptedEvent>>(
+                        fetched.raw().json().get(),
+                    ) {
+                        if let Ok(tl_ev) = room.decrypt_event(&raw_enc, None).await {
+                            if dispatch_decrypted_timeline_event(
+                                &client,
+                                &rid_str,
+                                &tl_ev,
+                                is_encrypted,
+                                &maps,
+                                &evt_tx,
+                            )
+                            .await
+                            {
+                                let mut guard = lock_maps(&maps);
+                                guard.remove_utd(&rid_str, &eid_str);
+                                guard
+                                    .utd_retry_tracker
+                                    .record_success(&(rid_str.clone(), sid.clone()));
+                                guard
+                                    .utd_retry_tracker
+                                    .record_success(&(rid_str.clone(), eid_str.clone()));
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+            }
+
+            Ok(false)
+        })
+        .await
+    }
 }
 
 fn map_sdk_notification_mode(mode: SdkRoomNotificationMode) -> RoomNotificationMode {
@@ -4468,28 +4841,86 @@ fn register_client_handlers(
     {
         let maps = Arc::clone(maps);
         let evt_tx = evt_tx.clone();
-        client.add_event_handler(move |ev: Raw<OriginalSyncRoomEncryptedEvent>, room: Room| {
-            let maps = Arc::clone(&maps);
-            let evt_tx = evt_tx.clone();
-            async move {
-                let room_id = room.room_id().to_string();
-                let sender_display_name =
-                    match extract_raw_encrypted_sender(&ev).and_then(|s| UserId::parse(&s).ok()) {
+        client.add_event_handler(
+            move |ev: Raw<OriginalSyncRoomEncryptedEvent>, room: Room, client: Client| {
+                let maps = Arc::clone(&maps);
+                let evt_tx = evt_tx.clone();
+                async move {
+                    let room_id = room.room_id().to_string();
+                    let sender_display_name = match extract_raw_encrypted_sender(&ev)
+                        .and_then(|s| UserId::parse(&s).ok())
+                    {
                         Some(uid) => resolve_member_display_name(Some(&room), &uid, &maps).await,
                         None => None,
                     };
-                if let Some(item) = utd_from_raw(&room_id, ev, sender_display_name, &maps) {
-                    let _ = evt_tx
-                        .send_async(BackendEvent::TimelineDiff {
-                            room_id,
-                            items: vec![item],
-                            prepend_history: false,
-                            has_more_back: None,
-                        })
-                        .await;
+                    if let Some(item) =
+                        utd_from_raw(&room_id, ev.clone(), sender_display_name, &maps)
+                    {
+                        let event_id = item.event_id.clone();
+                        let session_id = match &item.payload {
+                            TimelinePayload::UnableToDecrypt { session_id } => session_id.clone(),
+                            _ => None,
+                        };
+                        let _ = evt_tx
+                            .send_async(BackendEvent::TimelineDiff {
+                                room_id: room_id.clone(),
+                                items: vec![item],
+                                prepend_history: false,
+                                has_more_back: None,
+                            })
+                            .await;
+
+                        let retry_key = (
+                            room_id.clone(),
+                            session_id.clone().unwrap_or_else(|| event_id.clone()),
+                        );
+                        let should_retry = {
+                            let mut guard = lock_maps(&maps);
+                            let now = Instant::now();
+                            if guard.utd_retry_tracker.can_attempt(&retry_key, now) {
+                                guard
+                                    .utd_retry_tracker
+                                    .record_attempt(retry_key.clone(), now)
+                                    .is_some()
+                            } else {
+                                false
+                            }
+                        };
+                        if should_retry {
+                            let maps_bg = Arc::clone(&maps);
+                            let evt_tx_bg = evt_tx.clone();
+                            tokio::spawn(async move {
+                                if let Some(ref sid) = session_id {
+                                    let _ = client
+                                        .encryption()
+                                        .backups()
+                                        .download_room_key(room.room_id(), sid)
+                                        .await;
+                                }
+                                let is_encrypted =
+                                    matches!(room.encryption_state(), EncryptionState::Encrypted);
+                                if let Ok(tl_ev) = room.decrypt_event(&ev, None).await {
+                                    if dispatch_decrypted_timeline_event(
+                                        &client,
+                                        &room_id,
+                                        &tl_ev,
+                                        is_encrypted,
+                                        &maps_bg,
+                                        &evt_tx_bg,
+                                    )
+                                    .await
+                                    {
+                                        let mut guard = lock_maps(&maps_bg);
+                                        guard.remove_utd(&room_id, &event_id);
+                                        guard.utd_retry_tracker.record_success(&retry_key);
+                                    }
+                                }
+                            });
+                        }
+                    }
                 }
-            }
-        });
+            },
+        );
     }
 
     // 5. Live MSC2545 room/Space image pack updates (`m.room.image_pack`, `im.ponies.room_emotes`)
@@ -5024,6 +5455,7 @@ async fn run_native_sliding_sync_loop(
     let mut consecutive_unknown_pos: u32 = 0;
     let mut consecutive_transient_errors: u32 = 0;
     let mut first_sync_logged = false;
+    let mut topology_throttle = TopologyBurstThrottle::new(TOPOLOGY_BURST_MIN_INTERVAL);
 
     loop {
         if *shutdown_rx.borrow() || evt_tx.is_disconnected() {
@@ -5041,12 +5473,22 @@ async fn run_native_sliding_sync_loop(
                 if *shutdown_rx.borrow() || evt_tx.is_disconnected() {
                     return;
                 }
+                let pending_delay = topology_throttle.remaining_cooldown(Instant::now());
                 let maybe_step = tokio::select! {
                     biased;
                     res = shutdown_rx.changed() => {
                         if res.is_err() || *shutdown_rx.borrow() {
                             return;
                         }
+                        continue;
+                    }
+                    _ = async {
+                        if let Some(delay) = pending_delay {
+                            tokio::time::sleep(delay).await;
+                        }
+                    }, if pending_delay.is_some() => {
+                        emit_topology_snapshot(client, evt_tx).await;
+                        topology_throttle.mark_emitted(Instant::now());
                         continue;
                     }
                     step = stream.next() => step,
@@ -5068,7 +5510,9 @@ async fn run_native_sliding_sync_loop(
                         {
                             return;
                         }
-                        emit_topology_snapshot(client, evt_tx).await;
+                        if topology_throttle.should_emit(Instant::now()) {
+                            emit_topology_snapshot(client, evt_tx).await;
+                        }
                         if !first_sync_logged {
                             first_sync_logged = true;
                             tracing::info!("Initial Matrix sync topology ready");
@@ -5227,11 +5671,10 @@ async fn build_native_sliding_sync(
     client: &Client,
 ) -> Result<matrix_sdk::SlidingSync, matrix_sdk::Error> {
     let list = SlidingSyncList::builder("all_rooms")
-        .sync_mode(SlidingSyncMode::new_growing(50))
-        .timeline_limit(30)
+        .sync_mode(SlidingSyncMode::new_growing(20))
+        .timeline_limit(15)
         .required_state(vec![
             (StateEventType::RoomEncryption, String::new()),
-            (StateEventType::RoomPinnedEvents, String::new()),
             (StateEventType::SpaceChild, "*".to_owned()),
             (StateEventType::RoomCreate, String::new()),
             (StateEventType::RoomName, String::new()),
@@ -6260,6 +6703,14 @@ async fn resolve_member_display_name(
     sender: &UserId,
     maps: &Arc<StdMutex<SdkRuntimeMaps>>,
 ) -> Option<String> {
+    let room_key = room.map(|r| r.room_id().as_str()).unwrap_or("").to_owned();
+    let now = Instant::now();
+    if let Some(cached) =
+        lock_maps(maps).get_cached_member_display_name(&room_key, sender.as_str(), now)
+    {
+        return cached;
+    }
+
     let member_name = if let Some(room) = room {
         room.get_member_no_sync(sender)
             .await
@@ -6309,11 +6760,7 @@ async fn resolve_member_display_name(
         cached_name.as_deref(),
     );
 
-    if let Some(ref name) = resolved {
-        lock_maps(maps)
-            .display_name_cache
-            .insert(sender.as_str().to_owned(), name.clone());
-    }
+    lock_maps(maps).record_member_display_name(&room_key, sender.as_str(), resolved.clone(), now);
 
     resolved
 }
@@ -7772,5 +8219,143 @@ mod tests {
         assert!(changed);
         assert_eq!(canon, None);
         assert_eq!(alt, vec![a1]);
+    }
+
+    #[test]
+    fn utd_retry_tracker_enforces_backoff_max_attempts_reset_and_capacity() {
+        let mut tracker = UtdRetryTracker::new(3);
+        let t0 = Instant::now();
+        let k1 = ("!r1:hs".to_owned(), "sess-1".to_owned());
+        let k2 = ("!r1:hs".to_owned(), "sess-2".to_owned());
+        let k3 = ("!r1:hs".to_owned(), "sess-3".to_owned());
+        let k4 = ("!r1:hs".to_owned(), "sess-4".to_owned());
+
+        // Attempt 1 -> 2s backoff
+        assert!(tracker.can_attempt(&k1, t0));
+        assert_eq!(
+            tracker.record_attempt(k1.clone(), t0),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(tracker.attempts(&k1), 1);
+        assert!(!tracker.can_attempt(&k1, t0 + Duration::from_secs(1)));
+        assert!(tracker.can_attempt(&k1, t0 + Duration::from_secs(2)));
+
+        // Attempt 2 -> 8s backoff
+        let t2 = t0 + Duration::from_secs(2);
+        assert_eq!(
+            tracker.record_attempt(k1.clone(), t2),
+            Some(Duration::from_secs(8))
+        );
+        assert_eq!(tracker.attempts(&k1), 2);
+        assert!(!tracker.can_attempt(&k1, t2 + Duration::from_secs(7)));
+        assert!(tracker.can_attempt(&k1, t2 + Duration::from_secs(8)));
+
+        // Attempt 3 -> 30s backoff (max attempts = 3)
+        let t3 = t2 + Duration::from_secs(8);
+        assert_eq!(
+            tracker.record_attempt(k1.clone(), t3),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(tracker.attempts(&k1), 3);
+        assert!(!tracker.can_attempt(&k1, t3 + Duration::from_secs(60)));
+        assert_eq!(
+            tracker.record_attempt(k1.clone(), t3 + Duration::from_secs(60)),
+            None
+        );
+
+        // Reset on success allows retries again
+        tracker.record_success(&k1);
+        assert_eq!(tracker.attempts(&k1), 0);
+        assert!(tracker.can_attempt(&k1, t3 + Duration::from_secs(60)));
+
+        // Bounded capacity evicts oldest entry
+        assert!(tracker.record_attempt(k1.clone(), t0).is_some());
+        assert!(tracker.record_attempt(k2.clone(), t0).is_some());
+        assert!(tracker.record_attempt(k3.clone(), t0).is_some());
+        assert_eq!(tracker.len(), 3);
+        assert!(tracker.record_attempt(k4.clone(), t0).is_some());
+        assert_eq!(tracker.len(), 3);
+        assert_eq!(tracker.attempts(&k1), 0);
+        assert_eq!(tracker.attempts(&k4), 1);
+    }
+
+    #[test]
+    fn topology_burst_throttle_emits_immediately_then_coalesces_until_cooldown() {
+        let mut throttle = TopologyBurstThrottle::new(Duration::from_millis(150));
+        let t0 = Instant::now();
+
+        // First emission fires immediately with zero delay
+        assert!(throttle.should_emit(t0));
+        assert!(!throttle.has_pending());
+        assert_eq!(throttle.remaining_cooldown(t0), None);
+
+        // Rapid burst within 150ms cooldown coalesces
+        assert!(!throttle.should_emit(t0 + Duration::from_millis(10)));
+        assert!(throttle.has_pending());
+        assert_eq!(
+            throttle.remaining_cooldown(t0 + Duration::from_millis(10)),
+            Some(Duration::from_millis(140))
+        );
+        assert!(!throttle.should_emit(t0 + Duration::from_millis(100)));
+        assert!(throttle.has_pending());
+
+        // Post-cooldown emission fires cleanly
+        assert!(throttle.should_emit(t0 + Duration::from_millis(150)));
+        assert!(!throttle.has_pending());
+        assert_eq!(
+            throttle.remaining_cooldown(t0 + Duration::from_millis(150)),
+            None
+        );
+    }
+
+    #[test]
+    fn member_display_name_cache_stores_negative_hits_and_enforces_cap() {
+        let mut maps = SdkRuntimeMaps::default();
+        let t0 = Instant::now();
+
+        // Positive hit
+        maps.record_member_display_name("!r1:hs", "@alice:hs", Some("Alice".to_owned()), t0);
+        assert_eq!(
+            maps.get_cached_member_display_name(
+                "!r1:hs",
+                "@alice:hs",
+                t0 + Duration::from_secs(10)
+            ),
+            Some(Some("Alice".to_owned()))
+        );
+
+        // Negative hit cached within NEGATIVE_DISPLAY_NAME_TTL, expires after
+        maps.record_member_display_name("!r1:hs", "@ghost:hs", None, t0);
+        assert_eq!(
+            maps.get_cached_member_display_name(
+                "!r1:hs",
+                "@ghost:hs",
+                t0 + Duration::from_secs(10)
+            ),
+            Some(None)
+        );
+        assert_eq!(
+            maps.get_cached_member_display_name(
+                "!r1:hs",
+                "@ghost:hs",
+                t0 + NEGATIVE_DISPLAY_NAME_TTL
+            ),
+            None
+        );
+
+        // Bounded capacity
+        for idx in 0..(MAX_MEMBER_DISPLAY_NAME_CACHE_ENTRIES + 16) {
+            maps.record_member_display_name(
+                "!r1:hs",
+                &format!("@u{idx}:hs"),
+                Some(format!("User {idx}")),
+                t0,
+            );
+        }
+        assert_eq!(
+            maps.member_display_name_cache.len(),
+            MAX_MEMBER_DISPLAY_NAME_CACHE_ENTRIES
+        );
+        assert!(maps.display_name_cache.len() <= MAX_MEMBER_DISPLAY_NAME_CACHE_ENTRIES);
     }
 }

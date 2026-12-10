@@ -186,6 +186,10 @@ pub enum CoreCommand {
         room_id: String,
         message_id: String,
     },
+    RetryMessageDecryption {
+        room_id: String,
+        event_id: String,
+    },
     DismissFailedMessage {
         room_id: String,
         message_id: String,
@@ -799,6 +803,10 @@ pub enum BackendEffect {
         event_id: String,
     },
     UnpinMessage {
+        room_id: String,
+        event_id: String,
+    },
+    RetryMessageDecryption {
         room_id: String,
         event_id: String,
     },

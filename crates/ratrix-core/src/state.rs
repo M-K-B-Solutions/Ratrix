@@ -2110,6 +2110,29 @@ impl AppState {
                     },
                 )
             }
+            CoreCommand::RetryMessageDecryption { room_id, event_id } => {
+                let trimmed_room_id = room_id.trim().to_owned();
+                if trimmed_room_id.is_empty() {
+                    return self
+                        .reject_invalid_input("retry_decryption", "Room ID cannot be empty.");
+                }
+                let trimmed_event_id = event_id.trim().to_owned();
+                if trimmed_event_id.is_empty() || !trimmed_event_id.starts_with('$') {
+                    return self.reject_invalid_input(
+                        "retry_decryption",
+                        "Only delivered Matrix events (`$...`) can retry decryption.",
+                    );
+                }
+                self.last_error = None;
+                self.set_pending_action_status("Retrying decryption...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::RetryMessageDecryption {
+                        room_id: trimmed_room_id,
+                        event_id: trimmed_event_id,
+                    },
+                )
+            }
             CoreCommand::FetchRoomNotificationMode { room_id } => {
                 let trimmed = room_id.trim().to_owned();
                 if trimmed.is_empty() {
@@ -3573,6 +3596,10 @@ impl AppState {
                 }
                 if self.timeline_loading_room_id.as_deref() == Some(room_id.as_str()) {
                     self.timeline_loading_room_id = None;
+                    changed = true;
+                }
+                if self.pending_action_status.as_deref() == Some("Retrying decryption...") {
+                    self.pending_action_status = None;
                     changed = true;
                 }
                 if self.reconcile_loading_toast() {
@@ -8894,5 +8921,105 @@ mod tests {
         assert!(!state.loading_account_devices);
         assert!(state.ignored_users.is_empty());
         assert!(state.room_notification_modes.is_empty());
+    }
+
+    #[test]
+    fn retry_message_decryption_validates_inputs_and_clears_status_on_timeline_diff() {
+        let mut state = AppState::empty_logged_out();
+        let room_id = "!r1:hs".to_owned();
+        state.timelines.insert(
+            room_id.clone(),
+            crate::domain::RoomTimelineState {
+                items: vec![TimelineEventItem {
+                    event_id: "$utd-1".to_owned(),
+                    room_id: room_id.clone(),
+                    sender: "@bob:hs".to_owned(),
+                    sender_display_name: Some("Bob".to_owned()),
+                    timestamp_ms: 100,
+                    formatted_time: "00:00:00".to_owned(),
+                    payload: TimelinePayload::UnableToDecrypt {
+                        session_id: Some("sess-1".to_owned()),
+                    },
+                    in_reply_to: None,
+                    thread_root_id: None,
+                    thread_summary: None,
+                    reactions: Vec::new(),
+                    is_encrypted: true,
+                    delivery: DeliveryState::Sent,
+                    is_edited: false,
+                    latest_edit_ts_ms: None,
+                }],
+                has_more_back: false,
+                loading_back: false,
+                pending_edits: BTreeMap::new(),
+            },
+        );
+
+        // Blank room_id rejected
+        let bad_room = state.reduce_command(CoreCommand::RetryMessageDecryption {
+            room_id: "   ".to_owned(),
+            event_id: "$utd-1".to_owned(),
+        });
+        assert!(bad_room.effects.is_empty());
+        assert!(state.last_error.is_some());
+
+        // Non-$ event_id rejected
+        let bad_ev = state.reduce_command(CoreCommand::RetryMessageDecryption {
+            room_id: room_id.clone(),
+            event_id: "local-1".to_owned(),
+        });
+        assert!(bad_ev.effects.is_empty());
+        assert!(state.last_error.is_some());
+
+        // Valid command sets pending_action_status and emits BackendEffect::RetryMessageDecryption
+        let ok_out = state.reduce_command(CoreCommand::RetryMessageDecryption {
+            room_id: format!(" {room_id} "),
+            event_id: " $utd-1 ".to_owned(),
+        });
+        assert!(state.last_error.is_none());
+        assert_eq!(
+            state.pending_action_status.as_deref(),
+            Some("Retrying decryption...")
+        );
+        assert_eq!(
+            ok_out.effects,
+            vec![BackendEffect::RetryMessageDecryption {
+                room_id: room_id.clone(),
+                event_id: "$utd-1".to_owned(),
+            }]
+        );
+
+        // Decrypted TimelineDiff replaces UTD row and clears pending_action_status
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: room_id.clone(),
+            items: vec![TimelineEventItem {
+                event_id: "$utd-1".to_owned(),
+                room_id: room_id.clone(),
+                sender: "@bob:hs".to_owned(),
+                sender_display_name: Some("Bob".to_owned()),
+                timestamp_ms: 100,
+                formatted_time: "00:00:00".to_owned(),
+                payload: TimelinePayload::Text {
+                    body: "hello decrypted".to_owned(),
+                    inline_emotes: BTreeMap::new(),
+                },
+                in_reply_to: None,
+                thread_root_id: None,
+                thread_summary: None,
+                reactions: Vec::new(),
+                is_encrypted: true,
+                delivery: DeliveryState::Sent,
+                is_edited: false,
+                latest_edit_ts_ms: None,
+            }],
+            prepend_history: false,
+            has_more_back: None,
+        });
+        assert!(state.pending_action_status.is_none());
+        let item = &state.timelines.get(&room_id).expect("tl").items[0];
+        assert!(matches!(
+            &item.payload,
+            TimelinePayload::Text { body, .. } if body == "hello decrypted"
+        ));
     }
 }
