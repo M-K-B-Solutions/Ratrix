@@ -1631,11 +1631,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     interval_s = args.interval_ms / 1000.0
     next_sample_mono = start_mono
     log_eof = False
-    interrupted = False
 
     def handle_sigint(_signum: int, _frame: object) -> None:
-        nonlocal interrupted
-        interrupted = True
         if proc.poll() is None:
             try:
                 proc.send_signal(signal.SIGINT)
@@ -1782,11 +1779,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
                 if proc.poll() is not None and log_eof:
                     break
-
-                if interrupted and proc.poll() is None:
-                    # Wait briefly after SIGINT before SIGTERM
-                    if (time.monotonic() - start_mono) > 0:
-                        pass
 
                 time.sleep(0.03)
     finally:

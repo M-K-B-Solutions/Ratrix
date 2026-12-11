@@ -429,6 +429,52 @@ def parse_screenshare_publish_line(
     }
 
 
+def evaluate_post_share_rss_recovery(
+    in_call_baseline_rss_mb: Optional[float],
+    stop_1_rss_mb: Optional[float],
+    tolerance_mb: float,
+) -> Tuple[bool, Optional[float], str]:
+    if in_call_baseline_rss_mb is not None and stop_1_rss_mb is not None:
+        cold_init_delta_mb = round(stop_1_rss_mb - in_call_baseline_rss_mb, 2)
+        recovered = cold_init_delta_mb <= tolerance_mb
+        cmp_op = "<=" if recovered else ">"
+        detail = (
+            f"stop_1={stop_1_rss_mb} MB, baseline={in_call_baseline_rss_mb} MB, "
+            f"cold_init_delta={cold_init_delta_mb} MB {cmp_op} tolerance={tolerance_mb} MB"
+        )
+        return recovered, cold_init_delta_mb, detail
+    detail = f"stop_1={stop_1_rss_mb} MB, baseline={in_call_baseline_rss_mb} MB (missing samples)"
+    return False, None, detail
+
+
+def evaluate_per_cycle_rss_leak(
+    cycle_records: List[Dict[str, Any]],
+    configured_share_cycles: int,
+    tolerance_mb: float,
+) -> Tuple[bool, Optional[float], str]:
+    cycles_complete = len(cycle_records) >= configured_share_cycles
+    per_cycle_delta: Optional[float] = None
+    if len(cycle_records) >= 2:
+        c1_rss = cycle_records[0].get("post_share_rss_mb")
+        cn_rss = cycle_records[-1].get("post_share_rss_mb")
+        if c1_rss is not None and cn_rss is not None:
+            per_cycle_delta = round((cn_rss - c1_rss) / (len(cycle_records) - 1), 2)
+    if per_cycle_delta is not None and cycles_complete:
+        ok = per_cycle_delta <= tolerance_mb
+        cmp_op = "<=" if ok else ">"
+        detail = (
+            f"per_cycle_rss_delta={per_cycle_delta} MB {cmp_op} "
+            f"tolerance={tolerance_mb} MB "
+            f"(cycles={len(cycle_records)}/{configured_share_cycles})"
+        )
+        return ok, per_cycle_delta, detail
+    detail = (
+        f"completed_cycles={len(cycle_records)}/{configured_share_cycles}, "
+        f"per_cycle_rss_delta={per_cycle_delta}"
+    )
+    return False, per_cycle_delta, detail
+
+
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Live runtime, Sliding Sync, NVENC & screenshare audit for Ratrix."
@@ -494,7 +540,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--post-share-rss-tolerance-mb",
         type=float,
         default=85.0,
-        help="Allowed RSS delta in MB above in-call baseline after stopping screenshare (default: 85.0)",
+        help="Allowed Cycle 1 cold-init RSS delta in MB above in-call baseline after stopping screenshare (default: 85.0)",
     )
     p.add_argument(
         "--share-cycles",
@@ -1034,22 +1080,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         if cycle_records and cycle_records[-1]["post_share_rss_mb"] is not None
         else mean_metric("rss_mb", phase_filter="POST_SHARE_SAMPLING")
     )
-
-    cold_init_rss_delta_mb: Optional[float] = None
-    if (
-        in_call_baseline_rss_mb is not None
-        and cycle_records
-        and cycle_records[0]["post_share_rss_mb"] is not None
-    ):
-        cold_init_rss_delta_mb = round(
-            cycle_records[0]["post_share_rss_mb"] - in_call_baseline_rss_mb, 2
+    stop_1_rss_mb: Optional[float] = (
+        cycle_records[0]["post_share_rss_mb"]
+        if cycle_records and cycle_records[0]["post_share_rss_mb"] is not None
+        else (
+            post_share_rss_mb
+            if check_post_share_rss and not cycle_records
+            else None
         )
-    elif (
-        check_post_share_rss
-        and in_call_baseline_rss_mb is not None
-        and post_share_rss_mb is not None
-    ):
-        cold_init_rss_delta_mb = round(post_share_rss_mb - in_call_baseline_rss_mb, 2)
+    )
+    cold_init_rss_delta_mb: Optional[float] = (
+        round(stop_1_rss_mb - in_call_baseline_rss_mb, 2)
+        if in_call_baseline_rss_mb is not None and stop_1_rss_mb is not None
+        else None
+    )
 
     per_cycle_rss_delta_mb: Optional[float] = None
     per_cycle_fd_delta: Optional[float] = None
@@ -1220,19 +1264,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     f"t_first_stop={parsed_snapshot['t_screenshare_stop_completed_s']}s"
                 ),
             )
-            if in_call_baseline_rss_mb is not None and post_share_rss_mb is not None:
-                rss_delta_mb = round(post_share_rss_mb - in_call_baseline_rss_mb, 2)
-                rss_recovered = rss_delta_mb <= args.post_share_rss_tolerance_mb
-                rss_detail = (
-                    f"post_share={post_share_rss_mb} MB, baseline={in_call_baseline_rss_mb} MB, "
-                    f"delta={rss_delta_mb} MB <= tolerance={args.post_share_rss_tolerance_mb} MB"
-                )
-            else:
-                rss_recovered = False
-                rss_detail = (
-                    f"post_share={post_share_rss_mb} MB, baseline={in_call_baseline_rss_mb} MB "
-                    f"(missing samples)"
-                )
+            rss_recovered, _, rss_detail = evaluate_post_share_rss_recovery(
+                in_call_baseline_rss_mb,
+                stop_1_rss_mb,
+                args.post_share_rss_tolerance_mb,
+            )
             add_check(
                 "post_share_rss_recovered",
                 rss_recovered,
@@ -1241,19 +1277,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if args.share_cycles >= 2:
             cycles_complete = len(cycle_records) >= args.share_cycles
-            if per_cycle_rss_delta_mb is not None and cycles_complete:
-                rss_leak_ok = per_cycle_rss_delta_mb <= args.per_cycle_rss_tolerance_mb
-                rss_leak_detail = (
-                    f"per_cycle_rss_delta={per_cycle_rss_delta_mb} MB <= "
-                    f"tolerance={args.per_cycle_rss_tolerance_mb} MB "
-                    f"(cycles={len(cycle_records)}/{args.share_cycles})"
-                )
-            else:
-                rss_leak_ok = False
-                rss_leak_detail = (
-                    f"completed_cycles={len(cycle_records)}/{args.share_cycles}, "
-                    f"per_cycle_rss_delta={per_cycle_rss_delta_mb}"
-                )
+            rss_leak_ok, _, rss_leak_detail = evaluate_per_cycle_rss_leak(
+                cycle_records,
+                args.share_cycles,
+                args.per_cycle_rss_tolerance_mb,
+            )
             add_check(
                 "per_cycle_rss_leak_within_limit",
                 rss_leak_ok,
@@ -1374,6 +1402,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "peak_rss_mb": max_metric("rss_mb"),
             "in_call_baseline_rss_mb": in_call_baseline_rss_mb,
             "sharing_peak_rss_mb": sharing_peak_rss_mb,
+            "stop_1_rss_mb": stop_1_rss_mb,
             "post_share_rss_mb": post_share_rss_mb,
             "cold_init_rss_delta_mb": cold_init_rss_delta_mb,
             "avg_cpu_pct": mean_metric("cpu_pct"),
@@ -1419,10 +1448,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     if mode == "interactive" and check_post_share_rss:
         print(
-            f"RSS Recov : in_call_baseline={in_call_baseline_rss_mb} MB, "
+            f"RSS Recov : stop_1={stop_1_rss_mb} MB, "
+            f"baseline={in_call_baseline_rss_mb} MB, "
+            f"cold_init_delta={cold_init_rss_delta_mb} MB "
+            f"(tolerance={args.post_share_rss_tolerance_mb} MB), "
             f"sharing_peak={sharing_peak_rss_mb} MB, "
-            f"post_share={post_share_rss_mb} MB, "
-            f"cold_init_delta={cold_init_rss_delta_mb} MB"
+            f"post_share={post_share_rss_mb} MB"
         )
     if mode == "interactive" and args.share_cycles >= 2:
         print(

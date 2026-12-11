@@ -1,5 +1,27 @@
-# Build artifacts
-target/
+# Rust / Cargo build outputs (Cargo.lock remains tracked)
+/target/
+**/*.rs.bk
+*.profraw
+*.profdata
+cargo-timing*.html
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Local release archives & scratch outputs
+dist/
+*.tar.gz
+*.zip
+*.AppImage
+*.deb
+*.rpm
+*.exe
+*.msi
+ratrix-audit-*
+*.log
 
 # Local runtime / test artifacts
 *.db*
@@ -10,19 +32,21 @@ ratrix_session.enc*
 public_media/
 private_media/
 ratrix-session/
-*.log
 *.dmp
 core
 core.*
-.env*
 
-# Python cache
-__pycache__/
-*.pyc
+# Local secrets / env files
+.env
+.env.local
+.env.*
+!.env.example
 
-# OS / editor swap files
-.DS_Store
-*.swp
-*~
+# Editor / OS junk
 .vscode/
 .idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
