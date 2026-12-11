@@ -1,4 +1,4 @@
-//! `matrix-sdk` (`0.19`) implementation of [`MatrixRtcSignalling`] (MSC4143 + MSC4140 + OpenID +
+//! `matrix-sdk` (`0.20`) implementation of [`MatrixRtcSignalling`] (MSC4143 + MSC4140 + OpenID +
 //! `vodozemac` Olm-encrypted `to_device` E2EE key distribution).
 
 use std::{
@@ -164,6 +164,22 @@ struct Msc4140DelayedEventBody {
 #[derive(Debug, Deserialize)]
 struct Msc4140DelayedEventResponse {
     delay_id: String,
+}
+
+fn extract_livekit_focus_from_transport(transport: &RtcTransport) -> Option<LivekitFocusSpec> {
+    #[allow(deprecated)]
+    let (service_url, url) = match transport {
+        RtcTransport::LiveKit(lk) => (lk.service_url.as_deref(), Some(lk.url.as_str())),
+        RtcTransport::LegacyLiveKit(lk) => (lk.service_url.as_deref(), lk.url.as_deref()),
+        _ => return None,
+    };
+    let valid_url = service_url
+        .filter(|u| is_valid_livekit_service_url(u))
+        .or_else(|| url.filter(|u| is_valid_livekit_service_url(u)))?;
+    Some(LivekitFocusSpec {
+        alias: String::new(),
+        service_url: valid_url.trim().to_owned(),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,14 +378,10 @@ impl MatrixRtcSignalling for MatrixSdkSignalling {
                     FocusDiscoveryStage::SdkCachedWellKnown => {
                         let mut foci = Vec::new();
                         if let Ok(transports) = client.well_known_rtc_transports().await {
-                            for transport in transports {
-                                if let RtcTransport::LiveKit(lk) = transport {
-                                    if is_valid_livekit_service_url(&lk.service_url) {
-                                        foci.push(LivekitFocusSpec {
-                                            alias: String::new(),
-                                            service_url: lk.service_url.trim().to_owned(),
-                                        });
-                                    }
+                            for transport in &transports {
+                                if let Some(spec) = extract_livekit_focus_from_transport(transport)
+                                {
+                                    foci.push(spec);
                                 }
                             }
                         }
@@ -378,14 +390,10 @@ impl MatrixRtcSignalling for MatrixSdkSignalling {
                     FocusDiscoveryStage::RtcTransportsV1 => {
                         let mut foci = Vec::new();
                         if let Ok(resp) = client.send(transports::v1::Request::new()).await {
-                            for transport in resp.rtc_transports {
-                                if let RtcTransport::LiveKit(lk) = transport {
-                                    if is_valid_livekit_service_url(&lk.service_url) {
-                                        foci.push(LivekitFocusSpec {
-                                            alias: String::new(),
-                                            service_url: lk.service_url.trim().to_owned(),
-                                        });
-                                    }
+                            for transport in &resp.transports {
+                                if let Some(spec) = extract_livekit_focus_from_transport(transport)
+                                {
+                                    foci.push(spec);
                                 }
                             }
                         }
@@ -826,7 +834,14 @@ fn build_call_member_content(
 ) -> CallMemberEventContent {
     let ruma_foci: Vec<Focus> = foci_preferred
         .into_iter()
-        .map(|f| Focus::Livekit(LivekitFocus::new(f.alias, f.service_url)))
+        .map(|f| {
+            #[allow(deprecated)]
+            {
+                let mut lk = LivekitFocus::with_service_url(f.service_url);
+                lk.alias = Some(f.alias);
+                Focus::LegacyLivekit(lk)
+            }
+        })
         .collect();
 
     let created_ts = created_ts_ms.and_then(|ms| {
@@ -958,14 +973,20 @@ fn push_active_call_memberships(
 
         let mut foci = Vec::new();
         for focus in m.foci_preferred() {
-            #[allow(unreachable_patterns)]
-            if let Focus::Livekit(lk) = focus {
-                if is_valid_livekit_service_url(&lk.service_url) {
-                    foci.push(LivekitFocusSpec {
-                        alias: lk.alias.clone(),
-                        service_url: lk.service_url.trim().to_owned(),
-                    });
-                }
+            #[allow(deprecated, unreachable_patterns)]
+            let lk = match focus {
+                Focus::Livekit(lk) | Focus::LegacyLivekit(lk) => lk,
+                _ => continue,
+            };
+            #[allow(deprecated)]
+            let candidate_url = lk.service_url.as_deref().or(lk.url.as_deref());
+            if let Some(raw_url) = candidate_url.filter(|u| is_valid_livekit_service_url(u)) {
+                #[allow(deprecated)]
+                let alias = lk.alias.clone().unwrap_or_default();
+                foci.push(LivekitFocusSpec {
+                    alias,
+                    service_url: raw_url.trim().to_owned(),
+                });
             }
         }
 

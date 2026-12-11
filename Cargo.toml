@@ -53,13 +53,13 @@ cpal = "0.18"
 hound = "3.5"
 lewton = { version = "0.10", default-features = false, features = ["ogg"] }
 livekit = { version = "0.13", default-features = false, features = ["native", "rustls-tls-webpki-roots"] }
-matrix-sdk = { version = "0.19", default-features = false, features = [
+matrix-sdk = { version = "0.20", default-features = false, features = [
     "e2e-encryption",
     "experimental-send-custom-to-device",
     "sqlite",
     "rustls-aws-lc-rs",
 ] }
-matrix-sdk-store-encryption = { version = "0.19", default-features = false }
+matrix-sdk-store-encryption = { version = "0.20", default-features = false }
 mime = "0.3"
 mime_guess = "2"
 nanomp3 = "0.2"
