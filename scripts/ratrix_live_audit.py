@@ -38,6 +38,8 @@ INTERACTIVE_STATES: Tuple[str, ...] = (
     "IN_CALL_WAIT_SHARE",
     "PORTAL_PICKING",
     "SHARING_SAMPLING",
+    "WAIT_STOP_SHARE",
+    "POST_SHARE_SAMPLING",
     "TEARDOWN",
 )
 STATE_INDEX: Dict[str, int] = {name: idx for idx, name in enumerate(INTERACTIVE_STATES)}
@@ -356,6 +358,24 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Assert Nvenc in runtime_backends, Nvenc[H264] in encoders, and active NVENC in interactive mode",
     )
+    p.add_argument(
+        "--max-sync-secs",
+        type=float,
+        default=None,
+        help="Optional maximum allowed Matrix initial sync duration in seconds",
+    )
+    p.add_argument(
+        "--check-post-share-rss",
+        action="store_true",
+        default=False,
+        help="In --mode interactive, prompt to stop screenshare (staying in call) and sample 3.0s post-stop RSS",
+    )
+    p.add_argument(
+        "--post-share-rss-tolerance-mb",
+        type=float,
+        default=45.0,
+        help="Allowed RSS delta in MB above in-call baseline after stopping screenshare (default: 45.0)",
+    )
     return p.parse_args(argv)
 
 
@@ -425,12 +445,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         "t_hw_caps_s": None,
         "t_sliding_sync_start_s": None,
         "t_first_sync_response_s": None,
+        "t_screenshare_stop_completed_s": None,
         "decrypt_warning_count": 0,
         "gpus": [],
         "runtime_backends": [],
         "encoders": [],
         "screenshare_publishes": [],
         "nvenc_screenshare_publish_lines": [],
+        "screenshare_stop_lines": [],
     }
     log_lines: List[str] = []
 
@@ -535,6 +557,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                         f"{backend} {codec} active, sampling for {args.share_sample_secs:.1f}s...",
                     )
 
+                if "StopScreenshare teardown completed" in clean:
+                    if parsed["t_screenshare_stop_completed_s"] is None:
+                        parsed["t_screenshare_stop_completed_s"] = round(elapsed, 3)
+                    parsed["screenshare_stop_lines"].append(redacted)
+                    if args.check_post_share_rss and current_state in (
+                        "SHARING_SAMPLING",
+                        "WAIT_STOP_SHARE",
+                    ):
+                        transition_state_locked(
+                            "POST_SHARE_SAMPLING",
+                            elapsed,
+                            "Screenshare stopped; sampling post-stop RSS for 3.0s...",
+                        )
+
     reader = threading.Thread(target=reader_loop, daemon=True)
     reader.start()
 
@@ -591,16 +627,31 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             max_wait_end = start_mono + max(1.0, args.max_wait_secs)
             share_sample_end: Optional[float] = None
+            post_share_sample_end: Optional[float] = None
             while proc.poll() is None:
                 now = time.monotonic()
                 with state_lock:
                     phase = current_state
                     t_share_start = phase_timestamps["SHARING_SAMPLING"]
+                    t_post_share_start = phase_timestamps["POST_SHARE_SAMPLING"]
 
                 if phase == "SHARING_SAMPLING":
                     if share_sample_end is None and t_share_start is not None:
                         share_sample_end = start_mono + t_share_start + max(0.0, args.share_sample_secs)
                     if share_sample_end is not None and now >= share_sample_end:
+                        if args.check_post_share_rss:
+                            with state_lock:
+                                transition_state_locked(
+                                    "WAIT_STOP_SHARE",
+                                    now - start_mono,
+                                    "Active screenshare sampled. Click Stop Screenshare in Ratrix (staying in voice call)...",
+                                )
+                        else:
+                            break
+                elif phase == "POST_SHARE_SAMPLING":
+                    if post_share_sample_end is None and t_post_share_start is not None:
+                        post_share_sample_end = start_mono + t_post_share_start + 3.0
+                    if post_share_sample_end is not None and now >= post_share_sample_end:
                         break
                 elif now >= max_wait_end:
                     ceiling_hit = True
@@ -710,9 +761,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         phase_ts_snapshot.get("PORTAL_PICKING"),
     )
     sharing_sample_duration_s = _diff_opt(
-        phase_ts_snapshot.get("TEARDOWN"),
+        phase_ts_snapshot.get("WAIT_STOP_SHARE") or phase_ts_snapshot.get("TEARDOWN"),
         phase_ts_snapshot.get("SHARING_SAMPLING"),
     )
+    post_share_sample_duration_s = _diff_opt(
+        phase_ts_snapshot.get("TEARDOWN"),
+        phase_ts_snapshot.get("POST_SHARE_SAMPLING"),
+    )
+
+    in_call_baseline_rss_mb = mean_metric("rss_mb", phase_filter="IN_CALL_WAIT_SHARE")
+    if in_call_baseline_rss_mb is None:
+        in_call_baseline_rss_mb = mean_metric("rss_mb", phase_filter="CONNECTING_CALL")
+    sharing_peak_rss_mb = max_metric("rss_mb", phase_filter="SHARING_SAMPLING")
+    post_share_rss_mb = mean_metric("rss_mb", phase_filter="POST_SHARE_SAMPLING")
 
     screenshare_publishes: List[Dict[str, Any]] = parsed_snapshot["screenshare_publishes"]
     screenshare_backend: Optional[str] = (
@@ -743,6 +804,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         parsed_snapshot["t_hw_caps_s"] is not None,
         f"t={parsed_snapshot['t_hw_caps_s']}s, gpus={parsed_snapshot['gpus']}",
     )
+    if args.max_sync_secs is not None:
+        sync_ok = sync_duration_s is not None and sync_duration_s <= args.max_sync_secs
+        add_check(
+            "sync_duration_within_limit",
+            sync_ok,
+            f"sync_duration_s={sync_duration_s} <= max_sync_secs={args.max_sync_secs}",
+        )
     if args.require_nvenc:
         has_nvenc_backend = any("Nvenc" in b for b in parsed_snapshot["runtime_backends"])
         has_nvenc_h264 = any("Nvenc" in e and "H264" in e for e in parsed_snapshot["encoders"])
@@ -812,6 +880,31 @@ def main(argv: Optional[List[str]] = None) -> int:
                     peak_gpu_enc_pct > 0.0,
                     f"peak_enc={peak_gpu_enc_pct}% during SHARING_SAMPLING",
                 )
+        if args.check_post_share_rss:
+            stopped_ok = parsed_snapshot["t_screenshare_stop_completed_s"] is not None
+            add_check(
+                "screenshare_stopped",
+                stopped_ok,
+                f"t_stop_completed={parsed_snapshot['t_screenshare_stop_completed_s']}s",
+            )
+            if in_call_baseline_rss_mb is not None and post_share_rss_mb is not None:
+                rss_delta_mb = round(post_share_rss_mb - in_call_baseline_rss_mb, 2)
+                rss_recovered = rss_delta_mb <= args.post_share_rss_tolerance_mb
+                rss_detail = (
+                    f"post_share={post_share_rss_mb} MB, baseline={in_call_baseline_rss_mb} MB, "
+                    f"delta={rss_delta_mb} MB <= tolerance={args.post_share_rss_tolerance_mb} MB"
+                )
+            else:
+                rss_recovered = False
+                rss_detail = (
+                    f"post_share={post_share_rss_mb} MB, baseline={in_call_baseline_rss_mb} MB "
+                    f"(missing samples)"
+                )
+            add_check(
+                "post_share_rss_recovered",
+                rss_recovered,
+                rss_detail,
+            )
 
     phases_report = {
         "timestamps_s": phase_ts_snapshot,
@@ -821,6 +914,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "call_connect_duration_s": call_connect_duration_s,
             "portal_pick_duration_s": portal_pick_duration_s,
             "sharing_sample_duration_s": sharing_sample_duration_s,
+            "post_share_sample_duration_s": post_share_sample_duration_s,
         },
     }
 
@@ -843,6 +937,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             "portal_pick_duration_s": portal_pick_duration_s,
             "screenshare_backend": screenshare_backend,
             "peak_rss_mb": max_metric("rss_mb"),
+            "in_call_baseline_rss_mb": in_call_baseline_rss_mb,
+            "sharing_peak_rss_mb": sharing_peak_rss_mb,
+            "post_share_rss_mb": post_share_rss_mb,
             "avg_cpu_pct": mean_metric("cpu_pct"),
             "peak_cpu_pct": max_metric("cpu_pct"),
             "peak_threads": max_metric("threads"),
@@ -884,6 +981,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         f"peak_fds={report['summary']['peak_open_fds']}, "
         f"post_exit_pw={post_exit_pw_nodes}"
     )
+    if mode == "interactive" and args.check_post_share_rss:
+        print(
+            f"RSS Recov : in_call_baseline={in_call_baseline_rss_mb} MB, "
+            f"sharing_peak={sharing_peak_rss_mb} MB, "
+            f"post_share={post_share_rss_mb} MB"
+        )
     print(
         f"GPU/VRAM  : peak_enc={peak_gpu_enc_pct}%"
         + (" (SHARING_SAMPLING)" if mode == "interactive" else "")

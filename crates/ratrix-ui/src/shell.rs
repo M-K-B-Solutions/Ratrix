@@ -15,10 +15,10 @@ use gpui::{
     WindowHandle, WindowOptions,
 };
 use ratrix_core::{
-    sniff_audio_mime, validate_matrix_user_id, validate_soundboard_audio_mime, AccountDeviceItem,
-    AppState, AuthState, CoreCommand, CoreEvent, LayoutMode, RecoveryState, RoomAliasAction,
-    RoomMemberItem, SecretString, SyncLifecycle, TimelineEventItem, UiBridge,
-    MAX_SOUNDBOARD_UPLOAD_BYTES, SYNTHETIC_DM_SPACE_ID,
+    format_typing_summary, sniff_audio_mime, validate_matrix_user_id,
+    validate_soundboard_audio_mime, AccountDeviceItem, AppState, AuthState, CoreCommand, CoreEvent,
+    LayoutMode, RecoveryState, RoomAliasAction, RoomMemberItem, SecretString, SyncLifecycle,
+    TimelineEventItem, UiBridge, MAX_SOUNDBOARD_UPLOAD_BYTES, SYNTHETIC_DM_SPACE_ID,
 };
 use ratrix_theme::{palette, spacing, typography};
 
@@ -77,8 +77,10 @@ use crate::{
     timeline_state::{
         compute_row_date_dividers, compute_row_groupings_with_dividers,
         compute_row_groupings_with_dividers_and_unread, compute_timeline_sync_ops,
-        format_read_receipts_summary, infer_mime_type, should_show_unread_divider_before,
-        TimelineRowFingerprint, TimelineRowGrouping, TimelineSyncOp,
+        format_read_receipts_summary, infer_mime_type, reconcile_timeline_scroll_anchor,
+        resolve_timeline_jump_target_index, resolve_unread_divider_target_index,
+        should_show_unread_divider_before, TimelineRowFingerprint, TimelineRowGrouping,
+        TimelineScrollAnchorAction, TimelineSyncOp,
     },
     views::{
         account_settings::{validate_ignore_user_input, AccountSettingsState},
@@ -96,8 +98,7 @@ use crate::{
             render_member_action_popover, MemberActionPopoverState, ModerationActionKind,
         },
         search_and_pins::{
-            find_timeline_event_index, render_pinned_messages_popover, PinnedPopoverState,
-            JUMP_HIGHLIGHT_DURATION,
+            render_pinned_messages_popover, PinnedPopoverState, JUMP_HIGHLIGHT_DURATION,
         },
         soundboard_panel::{
             sanitize_stem_to_shortcode, ActivePadFlash, SoundboardPanelState, StagedSoundboardAudio,
@@ -808,6 +809,7 @@ pub struct RatrixShell {
     pub private_image_assets: UiImageCache,
     prev_main_room_id: String,
     prev_main_fps: Vec<TimelineRowFingerprint>,
+    prev_main_has_typing_strip: bool,
     prev_thread_scope_id: String,
     prev_thread_fps: Vec<TimelineRowFingerprint>,
     last_seen_verification_flow_id: Option<String>,
@@ -1664,6 +1666,7 @@ impl RatrixShell {
             ),
             prev_main_room_id,
             prev_main_fps: initial_main_fps,
+            prev_main_has_typing_strip: false,
             prev_thread_scope_id,
             prev_thread_fps: initial_thread_fps,
             last_seen_verification_flow_id,
@@ -2318,8 +2321,7 @@ impl RatrixShell {
             return;
         }
         let items = self.state.main_timeline_for_active_room();
-        if let Some(idx) = find_timeline_event_index(&items, event_id) {
-            self.main_timeline_list.scroll_to_reveal_item(idx);
+        if resolve_timeline_jump_target_index(&items, event_id).is_some() {
             self.highlighted_event_id = Some((room_id.to_owned(), event_id.to_owned()));
             self.highlight_generation = self.highlight_generation.wrapping_add(1);
             let generation = self.highlight_generation;
@@ -2330,6 +2332,12 @@ impl RatrixShell {
                 pop.jump_notice = None;
             }
             self.sync_timeline_lists();
+            if let Some(idx) = resolve_timeline_jump_target_index(
+                &self.state.main_timeline_for_active_room(),
+                event_id,
+            ) {
+                self.main_timeline_list.scroll_to_reveal_item(idx);
+            }
 
             let bg = cx.background_executor().clone();
             cx.spawn(async move |this, cx| {
@@ -3097,6 +3105,23 @@ impl RatrixShell {
         cx.notify();
     }
 
+    pub fn jump_to_unread_divider(&mut self, cx: &mut Context<Self>) -> bool {
+        self.sync_timeline_lists();
+        let active_room_id = self.state.active_room_id.clone();
+        let unread_after = self
+            .state
+            .room_read_state_for(&active_room_id)
+            .and_then(|rs| rs.unread_divider_after_event_id.as_deref());
+        let items = self.state.main_timeline_for_active_room();
+        if let Some(idx) = resolve_unread_divider_target_index(&items, unread_after) {
+            self.main_timeline_list.scroll_to_reveal_item(idx);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn sync_timeline_lists(&mut self) {
         let next_room_id = self.state.active_room_id.clone();
         let main_items = self.state.main_timeline_for_active_room();
@@ -3130,22 +3155,21 @@ impl RatrixShell {
             ));
         }
 
-        if self.prev_main_room_id != next_room_id {
-            self.main_timeline_scrolled_up = false;
-            self.main_unread_while_scrolled = 0;
-        } else if self.main_timeline_scrolled_up && next_main_fps.len() > self.prev_main_fps.len() {
-            // Only count tail appends (not backward history prepends) as new unread messages.
-            let was_tail_append = self
-                .prev_main_fps
-                .first()
-                .zip(next_main_fps.first())
-                .is_some_and(|(a, b)| a.event_id == b.event_id);
-            if was_tail_append {
-                self.main_unread_while_scrolled = self
-                    .main_unread_while_scrolled
-                    .saturating_add(next_main_fps.len() - self.prev_main_fps.len());
-            }
-        }
+        let room_changed = self.prev_main_room_id != next_room_id;
+        let next_has_typing_strip = !next_room_id.is_empty()
+            && !self.state.active_room().is_some_and(|r| r.is_invited)
+            && format_typing_summary(self.state.typing_users_for(&next_room_id)).is_some();
+        let anchor = reconcile_timeline_scroll_anchor(
+            room_changed,
+            self.main_timeline_scrolled_up,
+            self.main_unread_while_scrolled,
+            &self.prev_main_fps,
+            &next_main_fps,
+            self.prev_main_has_typing_strip,
+            next_has_typing_strip,
+        );
+        self.main_timeline_scrolled_up = anchor.scrolled_up;
+        self.main_unread_while_scrolled = anchor.unread_while_scrolled;
 
         for op in compute_timeline_sync_ops(
             &self.prev_main_room_id,
@@ -3160,8 +3184,16 @@ impl RatrixShell {
                 }
             }
         }
+        if !room_changed
+            && anchor.action == TimelineScrollAnchorAction::PinToBottom
+            && !next_main_fps.is_empty()
+        {
+            self.main_timeline_list
+                .scroll_to_reveal_item(next_main_fps.len() - 1);
+        }
         self.prev_main_room_id = next_room_id.clone();
         self.prev_main_fps = next_main_fps;
+        self.prev_main_has_typing_strip = next_has_typing_strip;
 
         let next_thread_scope_id = format!(
             "{}::{}",

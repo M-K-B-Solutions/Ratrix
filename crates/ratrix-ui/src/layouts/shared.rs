@@ -25,9 +25,10 @@ use crate::{
         mono_rgb, mono_section_overline, mono_toggle_button, tactile_hard_shadow,
     },
     timeline_state::{
-        classify_row_date_divider_in_slice, classify_row_grouping_with_divider,
-        derive_monogram_initials, format_byte_size, format_read_receipts_summary, short_hhmm,
-        should_show_unread_divider_before, TimelineRowGrouping,
+        can_retry_decryption_for_message, classify_row_date_divider_in_slice,
+        classify_row_grouping_with_divider, derive_monogram_initials, format_byte_size,
+        format_read_receipts_summary, short_hhmm, should_show_unread_divider_before,
+        TimelineRowGrouping,
     },
     views::{
         account_settings::format_room_notification_mode_short,
@@ -2217,39 +2218,69 @@ fn render_timeline_event_row_inner(
                         .into_any_element()
                 }
             }
-            TimelinePayload::UnableToDecrypt { .. } => div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(spacing::SPACE_2))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .font_family(typography::FONT_UI_SANS)
-                        .text_size(px(typography::TEXT_XS))
-                        .italic()
-                        .text_color(mono_rgb(palette::TEXT_MUTED))
-                        .child("Encrypted message — unlock with Recovery Key"),
-                )
-                .when(recovery_incomplete, |row| {
-                    row.child(
-                        mono_inline_action(
-                            SharedString::from(format!(
-                                "utd-unlock-{scope_prefix}-{}",
-                                msg.event_id
-                            )),
-                            "Unlock",
-                        )
-                        .flex_shrink_0()
-                        .text_color(mono_rgb(palette::TEXT_MUTED))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_account_recovery_settings(window, cx);
-                        })),
+            TimelinePayload::UnableToDecrypt { .. } => {
+                let can_retry = can_retry_decryption_for_message(msg);
+                let retry_room_id = msg.room_id.clone();
+                let retry_event_id = msg.event_id.clone();
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(spacing::SPACE_2))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(typography::FONT_UI_SANS)
+                            .text_size(px(typography::TEXT_XS))
+                            .italic()
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child("Encrypted message — unlock with Recovery Key"),
                     )
-                })
-                .into_any_element(),
+                    .when(can_retry, |row| {
+                        let room_id = retry_room_id.clone();
+                        let event_id = retry_event_id.clone();
+                        row.child(
+                            mono_ghost_button(
+                                SharedString::from(format!(
+                                    "utd-retry-{scope_prefix}-{}",
+                                    msg.event_id
+                                )),
+                                "[RETRY DECRYPTION]",
+                            )
+                            .flex_shrink_0()
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.dispatch(CoreCommand::RetryMessageDecryption {
+                                        room_id: room_id.clone(),
+                                        event_id: event_id.clone(),
+                                    });
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    })
+                    .when(recovery_incomplete, |row| {
+                        row.child(
+                            mono_inline_action(
+                                SharedString::from(format!(
+                                    "utd-unlock-{scope_prefix}-{}",
+                                    msg.event_id
+                                )),
+                                "Unlock",
+                            )
+                            .flex_shrink_0()
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.open_account_recovery_settings(window, cx);
+                                },
+                            )),
+                        )
+                    })
+                    .into_any_element()
+            }
             TimelinePayload::Redacted => div()
                 .font_family(typography::FONT_TABULAR_MONO)
                 .text_size(px(typography::TEXT_XS))
