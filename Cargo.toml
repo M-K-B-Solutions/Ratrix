@@ -52,7 +52,7 @@ claxon = "0.4"
 cpal = "0.18"
 hound = "3.5"
 lewton = { version = "0.10", default-features = false, features = ["ogg"] }
-livekit = { version = "0.12", default-features = false, features = ["native", "rustls-tls-webpki-roots"] }
+livekit = { version = "0.13", default-features = false, features = ["native", "rustls-tls-webpki-roots"] }
 matrix-sdk = { version = "0.19", default-features = false, features = [
     "e2e-encryption",
     "experimental-send-custom-to-device",

@@ -33,7 +33,7 @@ pub const ROOM_CALL_ID: &str = "";
 /// Default MatrixRTC slot ID for room-scoped calls (`m.call#ROOM`) expected by MSC4195 `/sfu/get`.
 pub const DEFAULT_MATRIX_RTC_SLOT_ID: &str = "m.call#ROOM";
 
-/// Maximum LiveKit `KeyProviderOptions::key_ring_size` accepted by `livekit 0.12` / `libwebrtc`
+/// Maximum LiveKit `KeyProviderOptions::key_ring_size` accepted by `livekit 0.13` / `libwebrtc`
 /// (accepts remote peer key indices `0..=254`).
 pub const LIVEKIT_KEY_RING_SIZE: u8 = 255;
 

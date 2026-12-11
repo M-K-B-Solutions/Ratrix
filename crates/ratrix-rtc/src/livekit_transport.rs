@@ -1,4 +1,4 @@
-//! `livekit` (`0.12`) implementation of [`RtcTransport`] and [`RtcTransportSession`] with
+//! `livekit` (`0.13`) implementation of [`RtcTransport`] and [`RtcTransportSession`] with
 //! per-participant AES-GCM frame + data-channel E2EE (`KeyProvider`).
 
 use std::{
@@ -200,7 +200,7 @@ impl FrameDeadlinePacer {
 
 type RemoteStreamTaskMap = Arc<StdMutex<HashMap<(String, String), JoinHandle<()>>>>;
 
-/// Production [`RtcTransport`] backed by `livekit` (`0.12`, Apache-2.0).
+/// Production [`RtcTransport`] backed by `livekit` (`0.13`, Apache-2.0).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LiveKitTransport;
 
