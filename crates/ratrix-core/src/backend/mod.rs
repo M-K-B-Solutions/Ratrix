@@ -22,6 +22,42 @@ use crate::{
 #[cfg(feature = "sdk")]
 pub use sdk::MatrixSdkBackend;
 
+/// Computes whether the current/own Matrix device is genuinely verified.
+///
+/// `matrix-sdk-crypto`'s `Device::is_verified()` returns `true` for our own local device via
+/// `is_locally_trusted()` even when cross-signing is missing/incomplete or the device has not
+/// been signed by our self-signing key. For the current session, only cross-signing trust counts,
+/// and only when cross-signing keys are complete locally.
+#[inline]
+#[cfg_attr(not(feature = "sdk"), allow(dead_code))]
+pub(crate) fn compute_own_device_verified(
+    cross_signing_ready: bool,
+    verified_with_cross_signing: bool,
+) -> bool {
+    cross_signing_ready && verified_with_cross_signing
+}
+
+/// Computes the `AccountDeviceItem::is_verified` flag for either the current session or a remote
+/// device on the same account.
+///
+/// - Current device: requires `cross_signing_ready && verified_with_cross_signing` (ignoring
+///   `Device::is_verified()`'s local-only self-trust).
+/// - Remote device: uses `is_verified` (cross-signed or locally trusted by this session).
+#[inline]
+#[cfg_attr(not(feature = "sdk"), allow(dead_code))]
+pub(crate) fn compute_account_device_verified(
+    is_current: bool,
+    cross_signing_ready: bool,
+    verified_with_cross_signing: bool,
+    is_verified: bool,
+) -> bool {
+    if is_current {
+        compute_own_device_verified(cross_signing_ready, verified_with_cross_signing)
+    } else {
+        is_verified
+    }
+}
+
 /// Errors surfaced by [`MatrixBackend`] operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum BackendError {
@@ -940,8 +976,30 @@ impl MatrixBackend for NoopMatrixBackend {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{LoginConfig, RestoreConfig};
+    use super::{
+        compute_account_device_verified, compute_own_device_verified, LoginConfig, RestoreConfig,
+    };
     use crate::domain::SecretString;
+
+    #[test]
+    fn own_device_verified_requires_cross_signing_and_rejects_local_only_trust() {
+        // Local-only trust (device.is_verified() == true) without cross-signing must be false.
+        assert!(!compute_own_device_verified(false, false));
+        assert!(!compute_own_device_verified(false, true));
+        assert!(!compute_own_device_verified(true, false));
+        assert!(compute_own_device_verified(true, true));
+
+        // Account device list: current device ignores local-only trust (`is_verified = true`).
+        assert!(!compute_account_device_verified(true, false, false, true));
+        assert!(!compute_account_device_verified(true, false, true, true));
+        assert!(!compute_account_device_verified(true, true, false, true));
+        assert!(compute_account_device_verified(true, true, true, true));
+
+        // Remote devices trust `is_verified` (e.g. false before cross-signing, true once trusted).
+        assert!(!compute_account_device_verified(false, false, false, false));
+        assert!(compute_account_device_verified(false, false, false, true));
+        assert!(compute_account_device_verified(false, true, true, true));
+    }
 
     #[test]
     fn login_and_restore_configs_redact_debug_output() {

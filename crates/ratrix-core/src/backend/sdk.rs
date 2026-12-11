@@ -117,9 +117,10 @@ use tokio::{
 
 use crate::{
     backend::{
-        BackendError, CreateRoomRequest, DownloadedAttachment, EditMessageRequest, LoginConfig,
-        MatrixBackend, OAuthLoginConfig, PaginatedBatch, RestoreConfig, SendAttachmentRequest,
-        SendMessageRequest, SendStickerRequest,
+        compute_account_device_verified, compute_own_device_verified, BackendError,
+        CreateRoomRequest, DownloadedAttachment, EditMessageRequest, LoginConfig, MatrixBackend,
+        OAuthLoginConfig, PaginatedBatch, RestoreConfig, SendAttachmentRequest, SendMessageRequest,
+        SendStickerRequest,
     },
     cache::MAX_PUBLIC_SINGLE_ASSET_BYTES,
     domain::{
@@ -619,6 +620,12 @@ fn map_sdk_recovery_state_kind(state: SdkRecoveryState) -> RecoveryStateKind {
     }
 }
 
+async fn refresh_own_crypto_identity(client: &Client) {
+    if let Some(uid) = client.user_id() {
+        let _ = client.encryption().request_user_identity(uid).await;
+    }
+}
+
 async fn build_recovery_status_snapshot(
     client: &Client,
     state_override: Option<RecoveryStateKind>,
@@ -638,7 +645,12 @@ async fn build_recovery_status_snapshot(
         .await
         .ok()
         .flatten()
-        .is_some_and(|dev| dev.is_verified());
+        .is_some_and(|dev| {
+            compute_own_device_verified(
+                is_cross_signing_ready,
+                dev.is_verified_with_cross_signing(),
+            )
+        });
 
     RecoveryStatusSnapshot {
         state,
@@ -675,6 +687,13 @@ async fn collect_account_devices(client: &Client) -> Result<Vec<AccountDeviceIte
         .await
         .map_err(|e| BackendError::Protocol(e.to_string()))?;
 
+    refresh_own_crypto_identity(client).await;
+    let is_cross_signing_ready = client
+        .encryption()
+        .cross_signing_status()
+        .await
+        .is_some_and(|st| st.is_complete());
+
     let mut items = Vec::with_capacity(resp.devices.len());
     for dev in resp.devices {
         let is_current = current_device_id.as_deref() == Some(dev.device_id.as_str());
@@ -684,7 +703,14 @@ async fn collect_account_devices(client: &Client) -> Result<Vec<AccountDeviceIte
             .await
             .ok()
             .flatten()
-            .is_some_and(|d| d.is_verified());
+            .is_some_and(|d| {
+                compute_account_device_verified(
+                    is_current,
+                    is_cross_signing_ready,
+                    d.is_verified_with_cross_signing(),
+                    d.is_verified(),
+                )
+            });
         let last_seen_ts_ms = dev.last_seen_ts.map(|ts| i64::from(ts.0));
         items.push(AccountDeviceItem {
             device_id: dev.device_id.to_string(),
@@ -699,14 +725,35 @@ async fn collect_account_devices(client: &Client) -> Result<Vec<AccountDeviceIte
     Ok(items)
 }
 
+async fn emit_account_devices_refresh(client: &Client, evt_tx: &flume::Sender<BackendEvent>) {
+    if let Ok(devices) = collect_account_devices(client).await {
+        let _ = evt_tx
+            .send_async(BackendEvent::AccountDevicesUpdated { devices })
+            .await;
+    }
+}
+
 fn spawn_account_devices_refresh(client: Client, evt_tx: flume::Sender<BackendEvent>) {
     tokio::spawn(async move {
-        if let Ok(devices) = collect_account_devices(&client).await {
-            let _ = evt_tx
-                .send_async(BackendEvent::AccountDevicesUpdated { devices })
-                .await;
-        }
+        emit_account_devices_refresh(&client, &evt_tx).await;
     });
+}
+
+async fn refresh_e2ee_status_and_devices(
+    client: &Client,
+    evt_tx: &flume::Sender<BackendEvent>,
+    state_override: Option<RecoveryStateKind>,
+    generated_recovery_key: Option<RedactedSecret>,
+) -> RecoveryStatusSnapshot {
+    refresh_own_crypto_identity(client).await;
+    emit_encryption_status(client, evt_tx).await;
+    let snapshot =
+        build_recovery_status_snapshot(client, state_override, generated_recovery_key).await;
+    let _ = evt_tx
+        .send_async(BackendEvent::RecoveryStatusUpdated(snapshot.clone()))
+        .await;
+    emit_account_devices_refresh(client, evt_tx).await;
+    snapshot
 }
 
 async fn download_room_keys_for_known_rooms(client: &Client, maps: &Arc<StdMutex<SdkRuntimeMaps>>) {
@@ -1186,6 +1233,7 @@ impl MatrixSdkBackend {
                     .wait_for_e2ee_initialization_tasks()
                     .await;
                 let _ = e2ee_init_tx.send(true);
+                emit_encryption_status(&client_e2ee, &evt_tx_e2ee).await;
                 emit_recovery_status_snapshot(&client_e2ee, &evt_tx_e2ee, None, None).await;
             })
             .abort_handle()
@@ -3546,7 +3594,6 @@ impl MatrixBackend for MatrixSdkBackend {
             drop(recovery_key);
             res.map_err(|e| BackendError::Auth(format!("encryption recovery failed: {e}")))?;
 
-            emit_encryption_status(&client, &evt_tx).await;
             let current_state = recovery.state();
             let _ = evt_tx
                 .send_async(BackendEvent::RecoveryStateChanged(map_sdk_recovery_state(
@@ -3555,16 +3602,13 @@ impl MatrixBackend for MatrixSdkBackend {
                 .await;
 
             download_room_keys_for_known_rooms(&client, &maps).await;
-            emit_recovery_status_snapshot(
+            let _ = refresh_e2ee_status_and_devices(
                 &client,
                 &evt_tx,
                 Some(map_sdk_recovery_state_kind(current_state)),
                 None,
             )
             .await;
-            if matches!(current_state, SdkRecoveryState::Enabled) {
-                spawn_account_devices_refresh(client.clone(), evt_tx.clone());
-            }
             Ok(())
         })
         .await
@@ -3599,21 +3643,19 @@ impl MatrixBackend for MatrixSdkBackend {
                 .map_err(|e| BackendError::Protocol(format!("enable recovery failed: {e}")))?;
             drop(passphrase);
 
-            emit_encryption_status(&client, &evt_tx).await;
             let current_state = recovery.state();
             let _ = evt_tx
                 .send_async(BackendEvent::RecoveryStateChanged(map_sdk_recovery_state(
                     current_state,
                 )))
                 .await;
-            emit_recovery_status_snapshot(
+            let _ = refresh_e2ee_status_and_devices(
                 &client,
                 &evt_tx,
                 Some(map_sdk_recovery_state_kind(current_state)),
                 None,
             )
             .await;
-            spawn_account_devices_refresh(client.clone(), evt_tx.clone());
 
             Ok(SecretString::new(generated))
         })
@@ -3647,7 +3689,6 @@ impl MatrixBackend for MatrixSdkBackend {
             drop(recovery_key);
             res.map_err(|e| BackendError::Auth(format!("encryption recovery failed: {e}")))?;
 
-            emit_encryption_status(&client, &evt_tx).await;
             let current_state = recovery.state();
             let _ = evt_tx
                 .send_async(BackendEvent::RecoveryStateChanged(map_sdk_recovery_state(
@@ -3656,16 +3697,15 @@ impl MatrixBackend for MatrixSdkBackend {
                 .await;
 
             download_room_keys_for_known_rooms(&client, &maps).await;
-            if matches!(current_state, SdkRecoveryState::Enabled) {
-                spawn_account_devices_refresh(client.clone(), evt_tx.clone());
-            }
-
-            Ok(build_recovery_status_snapshot(
+            let snapshot = refresh_e2ee_status_and_devices(
                 &client,
+                &evt_tx,
                 Some(map_sdk_recovery_state_kind(current_state)),
                 None,
             )
-            .await)
+            .await;
+
+            Ok(snapshot)
         })
         .await
     }
@@ -3697,21 +3737,21 @@ impl MatrixBackend for MatrixSdkBackend {
             };
 
             let redacted = RedactedSecret::new(generated);
-            emit_encryption_status(&client, &evt_tx).await;
             let current_state = recovery.state();
             let _ = evt_tx
                 .send_async(BackendEvent::RecoveryStateChanged(map_sdk_recovery_state(
                     current_state,
                 )))
                 .await;
-            spawn_account_devices_refresh(client.clone(), evt_tx.clone());
-
-            Ok(build_recovery_status_snapshot(
+            let snapshot = refresh_e2ee_status_and_devices(
                 &client,
+                &evt_tx,
                 Some(map_sdk_recovery_state_kind(current_state)),
                 Some(redacted),
             )
-            .await)
+            .await;
+
+            Ok(snapshot)
         })
         .await
     }
@@ -3743,7 +3783,7 @@ impl MatrixBackend for MatrixSdkBackend {
                 }
             }
 
-            emit_encryption_status(&client, &evt_tx).await;
+            let _ = refresh_e2ee_status_and_devices(&client, &evt_tx, None, None).await;
             Ok(())
         })
         .await
@@ -6367,21 +6407,20 @@ async fn emit_encryption_status(client: &Client, evt_tx: &flume::Sender<BackendE
         .await
         .is_some_and(|st| st.is_complete());
 
-    let own_device_verified = match (client.user_id(), client.device_id()) {
-        (Some(uid), Some(did)) => client
-            .encryption()
-            .get_device(uid, did)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|dev| dev.is_verified()),
-        _ => false,
-    };
+    let own_device_verified = client
+        .encryption()
+        .get_own_device()
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|dev| {
+            compute_own_device_verified(cross_signing_ready, dev.is_verified_with_cross_signing())
+        });
 
     let _ = evt_tx
         .send_async(BackendEvent::EncryptionStatusChanged {
             cross_signing_ready,
-            verified: cross_signing_ready && own_device_verified,
+            verified: own_device_verified,
         })
         .await;
 }
@@ -6554,11 +6593,7 @@ async fn handle_ver_req_state(
                     initiated_by_us,
                 })
                 .await;
-            emit_encryption_status(client, evt_tx).await;
-            emit_recovery_status_snapshot(client, evt_tx, None, None).await;
-            if is_self_verification {
-                spawn_account_devices_refresh(client.clone(), evt_tx.clone());
-            }
+            let _ = refresh_e2ee_status_and_devices(client, evt_tx, None, None).await;
         }
         VerificationRequestState::Cancelled(info) => {
             {
@@ -6754,17 +6789,7 @@ async fn handle_sas_state(
                     initiated_by_us,
                 })
                 .await;
-            if is_self_verification {
-                let _ = evt_tx
-                    .send_async(BackendEvent::EncryptionStatusChanged {
-                        cross_signing_ready: true,
-                        verified: true,
-                    })
-                    .await;
-                spawn_account_devices_refresh(client.clone(), evt_tx.clone());
-            }
-            emit_encryption_status(client, evt_tx).await;
-            emit_recovery_status_snapshot(client, evt_tx, None, None).await;
+            let _ = refresh_e2ee_status_and_devices(client, evt_tx, None, None).await;
         }
         SasState::Cancelled(info) => {
             {

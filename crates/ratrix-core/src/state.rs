@@ -2824,6 +2824,33 @@ impl AppState {
             CoreCommand::CancelVerification { flow_id } => {
                 ReduceOutcome::with_effect(false, BackendEffect::CancelVerification { flow_id })
             }
+            CoreCommand::ClearActiveVerification => {
+                let is_terminal = self.active_verification.as_ref().is_some_and(|v| {
+                    matches!(
+                        v.phase,
+                        VerificationPhase::Done | VerificationPhase::Cancelled { .. }
+                    )
+                }) || self.verification.as_ref().is_some_and(|v| {
+                    matches!(
+                        v.stage,
+                        VerificationStage::Done | VerificationStage::Cancelled { .. }
+                    )
+                });
+                if is_terminal {
+                    self.active_verification = None;
+                    self.verification = None;
+                    ReduceOutcome::changed()
+                } else {
+                    ReduceOutcome::noop()
+                }
+            }
+            CoreCommand::ClearGeneratedRecoveryKey => {
+                if self.recovery_status.generated_recovery_key.take().is_some() {
+                    ReduceOutcome::changed()
+                } else {
+                    ReduceOutcome::noop()
+                }
+            }
             CoreCommand::Shutdown => {
                 ReduceOutcome::with_effect(false, BackendEffect::ShutdownActor)
             }
@@ -2873,7 +2900,7 @@ impl AppState {
             }
             BackendEvent::SessionEstablished(meta) => {
                 let cross_signing_ready = meta.cross_signing_ready;
-                self.session_verified = cross_signing_ready && self.session_verified;
+                self.session_verified = false;
                 self.auth = AuthState::LoggedIn(meta);
                 self.auth_discovery = None;
                 self.recovery_state = RecoveryState::Unknown;
@@ -4012,16 +4039,24 @@ impl AppState {
                 }
                 self.verification = Some(state.to_verification_session(initiated_by_us));
                 if matches!(state.phase, VerificationPhase::Done) && state.is_self_verification {
-                    self.session_verified = true;
-                    self.recovery_status.is_current_device_verified = true;
-                    for dev in &mut self.account_devices {
-                        if dev.is_current
-                            || state
-                                .other_device_id
-                                .as_deref()
-                                .is_some_and(|did| did == dev.device_id)
-                        {
-                            dev.is_verified = true;
+                    if self.recovery_status.is_cross_signing_ready {
+                        self.session_verified = true;
+                        self.recovery_status.is_current_device_verified = true;
+                        for dev in &mut self.account_devices {
+                            if dev.is_current
+                                || state
+                                    .other_device_id
+                                    .as_deref()
+                                    .is_some_and(|did| did == dev.device_id)
+                            {
+                                dev.is_verified = true;
+                            }
+                        }
+                    } else if let Some(other_did) = state.other_device_id.as_deref() {
+                        for dev in &mut self.account_devices {
+                            if !dev.is_current && dev.device_id == other_did {
+                                dev.is_verified = true;
+                            }
                         }
                     }
                     self.recompute_e2ee_banner();
@@ -4044,18 +4079,20 @@ impl AppState {
                     self.recovery_status.is_cross_signing_ready = cross_signing_ready;
                     changed = true;
                 }
-                let device_verified = if cross_signing_ready {
-                    verified
-                } else {
-                    self.recovery_status.is_current_device_verified
-                };
-                if self.recovery_status.is_current_device_verified != device_verified {
-                    self.recovery_status.is_current_device_verified = device_verified;
+                let effective_verified = cross_signing_ready && verified;
+                if self.recovery_status.is_current_device_verified != effective_verified {
+                    self.recovery_status.is_current_device_verified = effective_verified;
                     changed = true;
                 }
-                if self.session_verified != verified {
-                    self.session_verified = verified;
+                if self.session_verified != effective_verified {
+                    self.session_verified = effective_verified;
                     changed = true;
+                }
+                for dev in &mut self.account_devices {
+                    if dev.is_current && dev.is_verified != effective_verified {
+                        dev.is_verified = effective_verified;
+                        changed = true;
+                    }
                 }
                 let prev_banner = self.e2ee;
                 self.recompute_e2ee_banner();
@@ -4092,6 +4129,7 @@ impl AppState {
                 }
             }
             BackendEvent::RecoveryStatusUpdated(mut snapshot) => {
+                snapshot.is_current_device_verified &= snapshot.is_cross_signing_ready;
                 if snapshot.generated_recovery_key.is_none() {
                     snapshot.generated_recovery_key =
                         self.recovery_status.generated_recovery_key.clone();
@@ -4338,6 +4376,17 @@ impl AppState {
                 ReduceOutcome::changed()
             }
             BackendEvent::AccountDevicesUpdated { mut devices } => {
+                let cross_signing_ready = self
+                    .auth
+                    .session()
+                    .map_or(self.recovery_status.is_cross_signing_ready, |m| {
+                        m.cross_signing_ready
+                    });
+                for dev in &mut devices {
+                    if dev.is_current && !cross_signing_ready {
+                        dev.is_verified = false;
+                    }
+                }
                 sort_account_devices(&mut devices);
                 self.account_devices = devices;
                 self.loading_account_devices = false;
@@ -9605,5 +9654,223 @@ mod tests {
         state.reduce_backend_event(BackendEvent::LoggedOut);
         assert!(state.recovery_status.generated_recovery_key.is_none());
         assert_eq!(state.recovery_status.state, RecoveryStateKind::Unknown);
+    }
+
+    #[test]
+    fn clear_active_verification_and_clear_generated_recovery_key_commands() {
+        let mut state = AppState::empty_logged_out();
+        let non_terminal_phases = [
+            VerificationPhase::Requested,
+            VerificationPhase::Ready,
+            VerificationPhase::Started,
+            VerificationPhase::Confirmed,
+        ];
+        for phase in non_terminal_phases {
+            let active = ActiveVerificationState {
+                flow_id: "flow-1".to_owned(),
+                other_user_id: "@peer:example.org".to_owned(),
+                other_device_id: Some("DEV1".to_owned()),
+                is_self_verification: false,
+                phase,
+                emojis: Vec::new(),
+                decimals: None,
+            };
+            state.verification = Some(active.to_verification_session(false));
+            state.active_verification = Some(active);
+
+            let out = state.reduce_command(CoreCommand::ClearActiveVerification);
+            assert!(!out.state_changed);
+            assert!(out.effects.is_empty());
+            assert!(state.active_verification.is_some());
+            assert!(state.verification.is_some());
+        }
+
+        for terminal in [
+            VerificationPhase::Done,
+            VerificationPhase::Cancelled {
+                reason: "user".to_owned(),
+            },
+        ] {
+            let active = ActiveVerificationState {
+                flow_id: "flow-term".to_owned(),
+                other_user_id: "@peer:example.org".to_owned(),
+                other_device_id: Some("DEV1".to_owned()),
+                is_self_verification: true,
+                phase: terminal,
+                emojis: Vec::new(),
+                decimals: None,
+            };
+            state.verification = Some(active.to_verification_session(true));
+            state.active_verification = Some(active);
+
+            let out = state.reduce_command(CoreCommand::ClearActiveVerification);
+            assert!(out.state_changed);
+            assert!(out.effects.is_empty());
+            assert!(state.active_verification.is_none());
+            assert!(state.verification.is_none());
+        }
+
+        // ClearGeneratedRecoveryKey clears surfaced key and stays cleared on follow-up updates.
+        assert!(
+            !state
+                .reduce_command(CoreCommand::ClearGeneratedRecoveryKey)
+                .state_changed
+        );
+
+        state.reduce_backend_event(BackendEvent::RecoveryStatusUpdated(
+            RecoveryStatusSnapshot {
+                state: RecoveryStateKind::Enabled,
+                is_cross_signing_ready: true,
+                is_backup_enabled: true,
+                is_current_device_verified: true,
+                busy: false,
+                last_error: None,
+                generated_recovery_key: Some(crate::domain::RedactedSecret::new("EsTc-clear-me")),
+            },
+        ));
+        assert!(state.recovery_status.generated_recovery_key.is_some());
+
+        let clear_key = state.reduce_command(CoreCommand::ClearGeneratedRecoveryKey);
+        assert!(clear_key.state_changed);
+        assert!(clear_key.effects.is_empty());
+        assert!(state.recovery_status.generated_recovery_key.is_none());
+
+        state.reduce_backend_event(BackendEvent::RecoveryStatusUpdated(
+            RecoveryStatusSnapshot {
+                state: RecoveryStateKind::Enabled,
+                is_cross_signing_ready: true,
+                is_backup_enabled: true,
+                is_current_device_verified: true,
+                busy: false,
+                last_error: None,
+                generated_recovery_key: None,
+            },
+        ));
+        assert!(state.recovery_status.generated_recovery_key.is_none());
+    }
+
+    #[test]
+    fn current_device_verification_consistency_forbids_verified_when_cross_signing_missing() {
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            homeserver_url: "https://matrix.org".to_owned(),
+            user_id: "@alice:matrix.org".to_owned(),
+            device_id: "DEV_CUR".to_owned(),
+            cross_signing_ready: false,
+        }));
+        state.reduce_backend_event(BackendEvent::AccountDevicesUpdated {
+            devices: vec![
+                AccountDeviceItem {
+                    device_id: "DEV_CUR".to_owned(),
+                    display_name: Some("Ratrix".to_owned()),
+                    last_seen_ip: None,
+                    last_seen_ts_ms: Some(100),
+                    is_current: true,
+                    is_verified: true,
+                },
+                AccountDeviceItem {
+                    device_id: "DEV_ZAM".to_owned(),
+                    display_name: Some("Zam".to_owned()),
+                    last_seen_ip: None,
+                    last_seen_ts_ms: Some(50),
+                    is_current: false,
+                    is_verified: false,
+                },
+            ],
+        });
+
+        // Cross-Signing Missing: current device MUST NOT be marked verified anywhere.
+        assert!(!state.session_verified);
+        assert!(!state.recovery_status.is_current_device_verified);
+        assert!(
+            !state
+                .account_devices
+                .iter()
+                .find(|d| d.is_current)
+                .expect("current device")
+                .is_verified
+        );
+
+        // Even if EncryptionStatusChanged or RecoveryStatusUpdated or SAS Done reports verified
+        // while cross-signing is missing, all three flags stay false.
+        state.reduce_backend_event(BackendEvent::EncryptionStatusChanged {
+            cross_signing_ready: false,
+            verified: true,
+        });
+        assert!(!state.session_verified);
+        assert!(!state.recovery_status.is_current_device_verified);
+
+        state.reduce_backend_event(BackendEvent::RecoveryStatusUpdated(
+            RecoveryStatusSnapshot {
+                state: RecoveryStateKind::Incomplete,
+                is_cross_signing_ready: false,
+                is_backup_enabled: false,
+                is_current_device_verified: true,
+                busy: false,
+                last_error: None,
+                generated_recovery_key: None,
+            },
+        ));
+        assert!(!state.session_verified);
+        assert!(!state.recovery_status.is_current_device_verified);
+
+        state.reduce_backend_event(BackendEvent::ActiveVerificationUpdated {
+            state: ActiveVerificationState {
+                flow_id: "flow-no-cs".to_owned(),
+                other_user_id: "@alice:matrix.org".to_owned(),
+                other_device_id: Some("DEV_ZAM".to_owned()),
+                is_self_verification: true,
+                phase: VerificationPhase::Done,
+                emojis: Vec::new(),
+                decimals: None,
+            },
+            initiated_by_us: true,
+        });
+        assert!(!state.session_verified);
+        assert!(!state.recovery_status.is_current_device_verified);
+        assert!(
+            !state
+                .account_devices
+                .iter()
+                .find(|d| d.is_current)
+                .expect("current device")
+                .is_verified
+        );
+
+        // Once recovery/cross-signing completes and fresh devices arrive, all agree 100%.
+        state.reduce_backend_event(BackendEvent::RecoveryStatusUpdated(
+            RecoveryStatusSnapshot {
+                state: RecoveryStateKind::Enabled,
+                is_cross_signing_ready: true,
+                is_backup_enabled: true,
+                is_current_device_verified: true,
+                busy: false,
+                last_error: None,
+                generated_recovery_key: None,
+            },
+        ));
+        state.reduce_backend_event(BackendEvent::AccountDevicesUpdated {
+            devices: vec![
+                AccountDeviceItem {
+                    device_id: "DEV_CUR".to_owned(),
+                    display_name: Some("Ratrix".to_owned()),
+                    last_seen_ip: None,
+                    last_seen_ts_ms: Some(100),
+                    is_current: true,
+                    is_verified: true,
+                },
+                AccountDeviceItem {
+                    device_id: "DEV_ZAM".to_owned(),
+                    display_name: Some("Zam".to_owned()),
+                    last_seen_ip: None,
+                    last_seen_ts_ms: Some(50),
+                    is_current: false,
+                    is_verified: true,
+                },
+            ],
+        });
+        assert!(state.session_verified);
+        assert!(state.recovery_status.is_current_device_verified);
+        assert!(state.account_devices.iter().all(|d| d.is_verified));
     }
 }

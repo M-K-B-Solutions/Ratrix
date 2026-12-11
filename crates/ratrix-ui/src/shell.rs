@@ -17,8 +17,9 @@ use gpui::{
 use ratrix_core::{
     format_typing_summary, sniff_audio_mime, validate_matrix_user_id,
     validate_soundboard_audio_mime, AccountDeviceItem, AppState, AuthState, CoreCommand, CoreEvent,
-    LayoutMode, RecoveryState, RoomAliasAction, RoomMemberItem, SecretString, SyncLifecycle,
-    TimelineEventItem, UiBridge, MAX_SOUNDBOARD_UPLOAD_BYTES, SYNTHETIC_DM_SPACE_ID,
+    LayoutMode, RecoveryState, RedactedSecret, RoomAliasAction, RoomMemberItem, SecretString,
+    SyncLifecycle, TimelineEventItem, UiBridge, VerificationPhase, MAX_SOUNDBOARD_UPLOAD_BYTES,
+    SYNTHETIC_DM_SPACE_ID,
 };
 use ratrix_theme::{palette, spacing, typography};
 
@@ -54,13 +55,18 @@ use crate::{
         room_settings_modal::{
             render_room_settings_modal, RoomSettingsFormState, RoomSettingsModalState,
         },
-        settings_modal::{render_settings_modal, SettingsTab},
+        settings_modal::{
+            can_submit_recovery_key, render_settings_modal, RecoveryResetConfirmState, SettingsTab,
+        },
         space_modal::{
             render_create_space_modal, render_customize_space_modal, validate_create_space_form,
             validate_join_space_input, CreateSpaceFormState, CustomizeSpaceFormState,
         },
         user_profile_modal::{render_user_profile_modal, UserProfileTarget},
-        verification_modal::{render_verification_modal, VerificationFormState},
+        verification_modal::{
+            map_verification_phase_ui, render_verification_modal, should_show_verification_banner,
+            verification_initiated_by_us, VerificationFormState,
+        },
     },
     quick_jump::rank_quick_jump_rooms,
     rtc_bridge::{
@@ -764,10 +770,8 @@ pub struct RatrixShell {
     pub gpu_setup_form: GpuSetupFormState,
     pub ptt_shortcut_input: Entity<MonoTextInput>,
     pub recovery_key_input: Entity<MonoTextInput>,
-    pub recovery_passphrase_input: Entity<MonoTextInput>,
     pub recovery_key_revealed: bool,
-    pub pending_backup_reset_confirm: bool,
-    pub generated_recovery_key: Option<SecretString>,
+    pub recovery_reset_confirm: RecoveryResetConfirmState,
     pub inline_edit_target: Option<(String, String)>,
     pub inline_edit_input: Entity<MonoTextInput>,
     pub pending_redact_target: Option<(String, String)>,
@@ -893,17 +897,8 @@ impl RatrixShell {
             input.set_text(ptt_trigger, cx);
             input
         });
-        let recovery_key_input = cx.new(|cx| {
-            MonoTextInput::new("Matrix Recovery Key or Security Passphrase", true, true, cx)
-        });
-        let recovery_passphrase_input = cx.new(|cx| {
-            MonoTextInput::new(
-                "Optional security passphrase (leave blank to auto-generate key)",
-                true,
-                true,
-                cx,
-            )
-        });
+        let recovery_key_input =
+            cx.new(|cx| MonoTextInput::new("Enter 4S Recovery Key", true, true, cx));
         let inline_edit_input =
             cx.new(|cx| MonoTextInput::new_multiline("Edit message...", false, cx));
         let reaction_picker_filter =
@@ -1106,10 +1101,15 @@ impl RatrixShell {
         subscriptions.push(cx.subscribe_in(
             &recovery_key_input,
             window,
-            |this, _, event: &InputEvent, _window, cx| {
-                if *event == InputEvent::Submit && !this.state.recovery_busy {
-                    this.submit_recover_encryption(false, cx);
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Changed => cx.notify(),
+                InputEvent::Submit => {
+                    let busy = this.state.recovery_status.busy;
+                    if can_submit_recovery_key(this.recovery_key_input.read(cx).text(), busy) {
+                        this.submit_recover_with_key(cx);
+                    }
                 }
+                _ => {}
             },
         ));
 
@@ -1564,7 +1564,7 @@ impl RatrixShell {
             initial_state.active_thread_root_id.as_deref().unwrap_or("")
         );
         let last_seen_verification_flow_id = initial_state
-            .verification
+            .active_verification
             .as_ref()
             .map(|v| v.flow_id.clone());
 
@@ -1618,10 +1618,8 @@ impl RatrixShell {
             gpu_setup_form,
             ptt_shortcut_input,
             recovery_key_input,
-            recovery_passphrase_input,
             recovery_key_revealed: false,
-            pending_backup_reset_confirm: false,
-            generated_recovery_key: None,
+            recovery_reset_confirm: RecoveryResetConfirmState::default(),
             inline_edit_target: None,
             inline_edit_input,
             pending_redact_target: None,
@@ -1768,11 +1766,9 @@ impl RatrixShell {
         self.media_assets.clear_all(window.as_deref_mut(), cx);
         self.private_image_assets
             .clear_all(window.as_deref_mut(), cx);
-        self.generated_recovery_key = None;
         self.recovery_key_revealed = false;
+        self.recovery_reset_confirm.cancel();
         self.recovery_key_input.update(cx, |inp, cx| inp.clear(cx));
-        self.recovery_passphrase_input
-            .update(cx, |inp, cx| inp.clear(cx));
         self.account_settings_form.reset(cx);
         self.video_viewport.update(cx, |vp, cx| {
             vp.clear_stream(window, cx);
@@ -3286,15 +3282,12 @@ impl RatrixShell {
     }
 
     fn clear_sensitive_recovery_inputs(&mut self, cx: &mut Context<Self>) {
-        self.generated_recovery_key = None;
         self.recovery_key_revealed = false;
-        self.pending_backup_reset_confirm = false;
+        self.recovery_reset_confirm.cancel();
         self.recovery_key_input.update(cx, |inp, cx| {
             inp.set_masked(true, cx);
             inp.clear(cx);
         });
-        self.recovery_passphrase_input
-            .update(cx, |inp, cx| inp.clear(cx));
     }
 
     pub fn apply_state_snapshot(
@@ -3360,14 +3353,20 @@ impl RatrixShell {
         // 1 & 2. Reconcile main and thread timeline virtualization (handled cleanly after `self.state` swaps,
         // or swap `self.state` first while keeping `was_logged_in` / `private_cache_wiped` flags).
         // Keep verification & placeholder updates aligned before calling `sync_timeline_lists`.
-        if let Some(ref ver) = next_state.verification {
+        if let Some(ref ver) = next_state.active_verification {
+            let is_non_terminal = !matches!(
+                ver.phase,
+                VerificationPhase::Done | VerificationPhase::Cancelled { .. }
+            );
             if self.last_seen_verification_flow_id.as_deref() != Some(ver.flow_id.as_str()) {
                 self.last_seen_verification_flow_id = Some(ver.flow_id.clone());
                 self.verification_form.force_new_flow = false;
-                if is_logged_in {
+                if is_logged_in && is_non_terminal {
                     self.active_modal = Some(ActiveModal::Verification);
                 }
             }
+        } else {
+            self.last_seen_verification_flow_id = None;
         }
 
         if let Some(room) = next_state.active_room() {
@@ -3478,7 +3477,7 @@ impl RatrixShell {
             self.customize_space_form.reset(cx);
             self.room_settings_form.reset(cx);
             self.user_profile_target = None;
-            self.pending_backup_reset_confirm = false;
+            self.recovery_reset_confirm.cancel();
             self.emoji_picker.open_target = None;
             self.inline_edit_target = None;
             self.pending_redact_target = None;
@@ -3592,6 +3591,8 @@ impl RatrixShell {
             self.active_modal = Some(ActiveModal::Settings);
             if self.settings_tab == SettingsTab::Account {
                 self.on_enter_account_settings_tab(cx);
+            } else if self.settings_tab == SettingsTab::Security {
+                self.on_enter_security_settings_tab(cx);
             }
             window.focus(&self.focus_handle, cx);
             cx.notify();
@@ -3610,6 +3611,8 @@ impl RatrixShell {
         self.active_modal = Some(ActiveModal::Settings);
         if tab == SettingsTab::Account {
             self.on_enter_account_settings_tab(cx);
+        } else if tab == SettingsTab::Security {
+            self.on_enter_security_settings_tab(cx);
         }
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -3626,6 +3629,15 @@ impl RatrixShell {
         self.dispatch(CoreCommand::FetchAccountProfile);
         self.dispatch(CoreCommand::FetchAccountDevices);
         self.dispatch(CoreCommand::FetchIgnoredUsers);
+    }
+
+    pub fn on_enter_security_settings_tab(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
+            return;
+        }
+        self.recovery_reset_confirm.cancel();
+        self.dispatch(CoreCommand::FetchEncryptionRecoveryState);
+        cx.notify();
     }
 
     pub fn submit_own_display_name(&mut self, cx: &mut Context<Self>) {
@@ -3775,9 +3787,31 @@ impl RatrixShell {
         self.user_profile_target = None;
         self.emoji_picker.open_target = None;
         self.active_modal = Some(ActiveModal::Verification);
-        if self.state.verification.is_none() {
+        if self.state.active_verification.is_some() {
+            self.verification_form.force_new_flow = false;
+        } else {
             self.verification_form.focus_initial(window, cx);
         }
+        cx.notify();
+    }
+
+    pub fn request_device_verification_and_open_modal(
+        &mut self,
+        cmd: CoreCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
+            return;
+        }
+        self.account_settings_form.cancel_device_revoke(cx);
+        self.clear_sensitive_recovery_inputs(cx);
+        self.user_profile_target = None;
+        self.emoji_picker.open_target = None;
+        self.verification_form.force_new_flow = false;
+        self.dispatch(cmd);
+        self.active_modal = Some(ActiveModal::Verification);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -4356,6 +4390,16 @@ impl RatrixShell {
             }
             Some(ActiveModal::RoomSettings) => {
                 self.room_settings_form.reset(cx);
+            }
+            Some(ActiveModal::Verification)
+                if self.state.active_verification.as_ref().is_some_and(|v| {
+                    matches!(
+                        v.phase,
+                        VerificationPhase::Done | VerificationPhase::Cancelled { .. }
+                    )
+                }) =>
+            {
+                self.dispatch(CoreCommand::ClearActiveVerification);
             }
             _ => {}
         }
@@ -5585,18 +5629,18 @@ impl RatrixShell {
     }
 
     pub fn open_account_recovery_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_tab = SettingsTab::Account;
+        self.settings_tab = SettingsTab::Security;
         self.active_modal = Some(ActiveModal::Settings);
-        self.on_enter_account_settings_tab(cx);
+        self.on_enter_security_settings_tab(cx);
         let focus = self.recovery_key_input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         cx.notify();
     }
 
-    pub fn submit_recover_encryption(&mut self, fix_backup: bool, cx: &mut Context<Self>) {
+    pub fn submit_recover_with_key(&mut self, cx: &mut Context<Self>) {
         let key_raw = self.recovery_key_input.read(cx).text().trim().to_owned();
         self.recovery_key_revealed = false;
-        self.pending_backup_reset_confirm = false;
+        self.recovery_reset_confirm.cancel();
         self.recovery_key_input.update(cx, |inp, cx| {
             inp.set_masked(true, cx);
             inp.clear(cx);
@@ -5605,46 +5649,34 @@ impl RatrixShell {
             cx.notify();
             return;
         }
-        self.dispatch(CoreCommand::RecoverEncryption {
-            recovery_key: SecretString::new(key_raw),
-            fix_backup,
+        self.dispatch(CoreCommand::RecoverWithKey {
+            recovery_key: RedactedSecret::new(key_raw),
         });
         cx.notify();
     }
 
-    pub fn submit_enable_recovery(&mut self, cx: &mut Context<Self>) {
-        self.pending_backup_reset_confirm = false;
-        let raw = self
-            .recovery_passphrase_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_owned();
-        self.recovery_passphrase_input
-            .update(cx, |inp, cx| inp.clear(cx));
-        let passphrase = if raw.is_empty() {
-            None
-        } else {
-            Some(SecretString::new(raw))
-        };
-        self.dispatch(CoreCommand::EnableRecovery { passphrase });
-        cx.notify();
+    pub fn confirm_reset_recovery_key(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self
+            .recovery_reset_confirm
+            .confirm(self.state.recovery_status.busy)
+        {
+            self.dispatch(cmd);
+            cx.notify();
+        }
     }
 
     pub fn clear_generated_recovery_key(&mut self, cx: &mut Context<Self>) {
-        self.generated_recovery_key = None;
+        self.dispatch(CoreCommand::ClearGeneratedRecoveryKey);
         cx.notify();
     }
 
     pub fn handle_recovery_key_generated(
         &mut self,
-        recovery_key: SecretString,
+        _recovery_key: SecretString,
         cx: &mut Context<Self>,
     ) {
-        self.generated_recovery_key = Some(recovery_key);
-        self.settings_tab = SettingsTab::Account;
+        self.settings_tab = SettingsTab::Security;
         self.active_modal = Some(ActiveModal::Settings);
-        self.on_enter_account_settings_tab(cx);
         cx.notify();
     }
 
@@ -5926,16 +5958,10 @@ impl RatrixShell {
             .to_owned();
 
         self.verification_form.force_new_flow = false;
-        if target_device.is_empty() {
-            self.dispatch(CoreCommand::StartUserVerification {
-                user_id: target_user,
-            });
-        } else {
-            self.dispatch(CoreCommand::StartDeviceVerification {
-                user_id: target_user,
-                device_id: target_device,
-            });
-        }
+        self.dispatch(CoreCommand::RequestDeviceVerification {
+            user_id: target_user,
+            device_id: target_device,
+        });
         cx.notify();
     }
 }
@@ -5953,6 +5979,36 @@ impl Render for RatrixShell {
         let e2ee_state = self.state.e2ee;
         let settings_open = self.is_settings_open();
         let quick_jump_open = self.is_quick_jump_open();
+        let show_verification_banner = should_show_verification_banner(
+            is_logged_in,
+            self.state.active_verification.as_ref(),
+            self.is_verification_open(),
+        );
+        let verification_banner_data = if show_verification_banner {
+            self.state.active_verification.as_ref().map(|ver| {
+                let initiated_by_us =
+                    verification_initiated_by_us(ver, self.state.verification.as_ref());
+                let spec = map_verification_phase_ui(&ver.phase, initiated_by_us);
+                let is_incoming_request =
+                    matches!(ver.phase, VerificationPhase::Requested) && !initiated_by_us;
+                let summary = if is_incoming_request {
+                    format!("INCOMING VERIFICATION FROM {}...", ver.other_user_id)
+                } else {
+                    format!(
+                        "ACTIVE VERIFICATION WITH {} {}",
+                        ver.other_user_id, spec.status_badge
+                    )
+                };
+                let cancel_label = if is_incoming_request {
+                    "[DECLINE]"
+                } else {
+                    "[CANCEL]"
+                };
+                (ver.flow_id.clone(), summary, cancel_label)
+            })
+        } else {
+            None
+        };
         let show_recovery_banner = is_logged_in
             && self.state.recovery_state == RecoveryState::Incomplete
             && !self.state.recovery_banner_dismissed;
@@ -6126,6 +6182,71 @@ impl Render for RatrixShell {
                             ),
                     ),
             )
+            // High-contrast monochrome banner for active/incoming verification when modal is closed
+            .when_some(verification_banner_data, |shell_div, (flow_id, summary, cancel_label)| {
+                shell_div.child(
+                    div()
+                        .h(px(spacing::RECOVERY_BANNER_HEIGHT))
+                        .flex_shrink_0()
+                        .px(px(spacing::SPACE_3))
+                        .bg(mono_rgb(palette::BG_ELEVATED))
+                        .border_l_2()
+                        .border_b_1()
+                        .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_3))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(spacing::SPACE_1))
+                                        .bg(mono_rgb(palette::PURE_WHITE))
+                                        .text_color(mono_rgb(palette::INVERT_FG))
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("[VERIFICATION]"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .truncate()
+                                        .child(SharedString::from(summary)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .flex_shrink_0()
+                                .child(
+                                    mono_cta_button("top-ver-open-btn", "[OPEN]", true).on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.open_verification(window, cx);
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    mono_ghost_button("top-ver-decline-btn", cancel_label)
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.dispatch(CoreCommand::CancelVerification {
+                                                flow_id: flow_id.clone(),
+                                            });
+                                        })),
+                                ),
+                        ),
+                )
+            })
             // Sleek single-line dismissible monochrome E2EE recovery banner
             .when(show_recovery_banner, |shell_div| {
                 shell_div.child(

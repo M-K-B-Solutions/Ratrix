@@ -9,7 +9,7 @@ use gpui::{
     SharedString, Window,
 };
 use ratrix_core::{
-    CacheSettings, CoreCommand, LayoutMode, PrivateCacheMode, RecoveryState, SystemSettings,
+    CacheSettings, CoreCommand, LayoutMode, PrivateCacheMode, RecoveryStateKind, SystemSettings,
     PUBLIC_CACHE_PRESETS_MB,
 };
 use ratrix_theme::{palette, spacing, typography};
@@ -22,8 +22,8 @@ use crate::{
     },
     shell::RatrixShell,
     style::{
-        modal_scrim_bg, mono_cta_button, mono_ghost_button, mono_hairline_h, mono_modal_header,
-        mono_rgb, mono_section_overline, mono_toggle_button,
+        modal_scrim_bg, mono_cta_button, mono_framed_action_button, mono_ghost_button,
+        mono_hairline_h, mono_modal_header, mono_rgb, mono_section_overline, mono_toggle_button,
     },
     timeline_state::format_byte_size,
     views::account_settings::{
@@ -44,15 +44,17 @@ pub enum SettingsTab {
     Audio,
     PrivacyCache,
     Account,
+    Security,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::General,
         Self::GraphicsEncoding,
         Self::Audio,
         Self::PrivacyCache,
         Self::Account,
+        Self::Security,
     ];
 
     #[inline]
@@ -63,6 +65,87 @@ impl SettingsTab {
             Self::Audio => "Audio",
             Self::PrivacyCache => "Privacy & Cache",
             Self::Account => "Account",
+            Self::Security => "Security",
+        }
+    }
+}
+
+/// Monochrome status badge specification for 4S recovery & E2EE state cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryBadgeSpec {
+    pub label: &'static str,
+    pub emphasized: bool,
+}
+
+/// Maps [`RecoveryStateKind`] to a crisp monochrome badge label and emphasis flag.
+#[inline]
+pub const fn recovery_state_badge(kind: RecoveryStateKind) -> RecoveryBadgeSpec {
+    match kind {
+        RecoveryStateKind::Enabled => RecoveryBadgeSpec {
+            label: "ENABLED",
+            emphasized: true,
+        },
+        RecoveryStateKind::Incomplete => RecoveryBadgeSpec {
+            label: "INCOMPLETE",
+            emphasized: false,
+        },
+        RecoveryStateKind::Disabled => RecoveryBadgeSpec {
+            label: "DISABLED",
+            emphasized: false,
+        },
+        RecoveryStateKind::Unknown => RecoveryBadgeSpec {
+            label: "UNKNOWN",
+            emphasized: false,
+        },
+    }
+}
+
+/// Returns `true` when the recovery key input is non-empty and no recovery operation is in flight.
+#[inline]
+pub fn can_submit_recovery_key(input_text: &str, busy: bool) -> bool {
+    !busy && !input_text.trim().is_empty()
+}
+
+/// Pure two-step confirmation state for resetting or enabling 4S secret storage recovery.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryResetConfirmState {
+    pub armed: bool,
+}
+
+impl RecoveryResetConfirmState {
+    pub fn arm(&mut self, busy: bool) -> bool {
+        if busy {
+            return false;
+        }
+        self.armed = true;
+        true
+    }
+
+    pub fn cancel(&mut self) {
+        self.armed = false;
+    }
+
+    pub fn confirm(&mut self, busy: bool) -> Option<CoreCommand> {
+        if !self.armed || busy {
+            return None;
+        }
+        self.armed = false;
+        Some(CoreCommand::ResetRecoveryKey)
+    }
+
+    #[inline]
+    pub const fn trigger_label(state: RecoveryStateKind) -> &'static str {
+        match state {
+            RecoveryStateKind::Disabled => "[ENABLE RECOVERY]",
+            _ => "[RESET RECOVERY KEY]",
+        }
+    }
+
+    #[inline]
+    pub const fn confirm_label(state: RecoveryStateKind) -> &'static str {
+        match state {
+            RecoveryStateKind::Disabled => "[CONFIRM ENABLE]",
+            _ => "[CONFIRM RESET]",
         }
     }
 }
@@ -74,7 +157,7 @@ pub fn render_settings_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>)
 
     let tab_buttons: Vec<AnyElement> = SettingsTab::ALL
         .into_iter()
-        .filter(|tab| *tab != SettingsTab::Account || is_logged_in)
+        .filter(|tab| !matches!(tab, SettingsTab::Account | SettingsTab::Security) || is_logged_in)
         .map(|tab| {
             let active = tab == active_tab;
             render_settings_tab_item(
@@ -89,12 +172,16 @@ pub fn render_settings_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>)
                         this.dispatch_rtc(RtcViewCommand::SetIdleMicTest(false));
                     }
                     if this.settings_tab == SettingsTab::Account && tab != SettingsTab::Account {
-                        this.pending_backup_reset_confirm = false;
                         this.account_settings_form.cancel_device_revoke(cx);
+                    }
+                    if this.settings_tab == SettingsTab::Security && tab != SettingsTab::Security {
+                        this.recovery_reset_confirm.cancel();
                     }
                     this.settings_tab = tab;
                     if tab == SettingsTab::Account {
                         this.on_enter_account_settings_tab(cx);
+                    } else if tab == SettingsTab::Security {
+                        this.on_enter_security_settings_tab(cx);
                     }
                     if tab == SettingsTab::Audio
                         && matches!(
@@ -119,6 +206,7 @@ pub fn render_settings_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>)
             render_privacy_cache_section(state.cache, state.cache_stats, cx)
         }
         SettingsTab::Account => render_account_tab(shell, cx),
+        SettingsTab::Security => render_security_tab(shell, cx),
     };
 
     div()
@@ -1557,17 +1645,6 @@ fn render_account_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> Any
     } else {
         "Cross-Signing Missing"
     };
-    let recovery_state = state.recovery_state;
-    let recovery_busy = state.recovery_busy;
-    let show_restore_box = recovery_state == RecoveryState::Incomplete
-        || recovery_state == RecoveryState::Enabled
-        || recovery_state == RecoveryState::Unknown;
-    let revealed = shell.recovery_key_revealed;
-    let confirming_backup_reset = shell.pending_backup_reset_confirm;
-    let generated_key = shell
-        .generated_recovery_key
-        .as_ref()
-        .map(|k| k.expose().to_owned());
 
     div()
         .flex()
@@ -1608,6 +1685,12 @@ fn render_account_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> Any
                         .justify_end()
                         .gap(px(spacing::SPACE_2))
                         .child(
+                            mono_ghost_button("settings-open-security-btn", "Security & Recovery")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_settings_tab(SettingsTab::Security, window, cx);
+                                })),
+                        )
+                        .child(
                             mono_ghost_button("settings-open-ver-btn", "Open E2EE Verification")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_verification(window, cx);
@@ -1626,38 +1709,292 @@ fn render_account_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> Any
         .child(render_account_devices_section(shell, cx))
         .child(mono_hairline_h())
         .child(render_ignored_users_section(shell, cx))
+        .into_any_element()
+}
+
+fn render_security_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyElement {
+    let state = shell.state();
+    if state.auth.session().is_none() {
+        return div().into_any_element();
+    }
+    let status = &state.recovery_status;
+    let recovery_badge = recovery_state_badge(status.state);
+    let cross_signing_badge = if status.is_cross_signing_ready {
+        RecoveryBadgeSpec {
+            label: "READY",
+            emphasized: true,
+        }
+    } else {
+        RecoveryBadgeSpec {
+            label: "NOT READY",
+            emphasized: false,
+        }
+    };
+    let key_backup_badge = if status.is_backup_enabled {
+        RecoveryBadgeSpec {
+            label: "ENABLED",
+            emphasized: true,
+        }
+    } else {
+        RecoveryBadgeSpec {
+            label: "DISABLED",
+            emphasized: false,
+        }
+    };
+    let this_device_badge = if status.is_current_device_verified {
+        RecoveryBadgeSpec {
+            label: "VERIFIED",
+            emphasized: true,
+        }
+    } else {
+        RecoveryBadgeSpec {
+            label: "UNVERIFIED",
+            emphasized: false,
+        }
+    };
+
+    let revealed = shell.recovery_key_revealed;
+    let can_restore =
+        can_submit_recovery_key(shell.recovery_key_input.read(cx).text(), status.busy);
+    let armed = shell.recovery_reset_confirm.armed;
+    let trigger_label = RecoveryResetConfirmState::trigger_label(status.state);
+    let confirm_label = RecoveryResetConfirmState::confirm_label(status.state);
+    let generated_key = status
+        .generated_recovery_key
+        .as_ref()
+        .map(|secret| secret.expose().to_owned());
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_4))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .child(mono_section_overline("4S SECRET STORAGE & RECOVERY"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .when(status.busy, |row| {
+                            row.child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                                    .child("WORKING..."),
+                            )
+                        })
+                        .child(
+                            mono_ghost_button("security-refresh-status-btn", "[REFRESH STATUS]")
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    if !this.state().recovery_status.busy {
+                                        this.dispatch(CoreCommand::FetchEncryptionRecoveryState);
+                                    }
+                                })),
+                        ),
+                ),
+        )
+        .when_some(status.last_error.clone(), |col, err| {
+            col.child(
+                div()
+                    .px(px(spacing::SPACE_3))
+                    .py(px(spacing::SPACE_2))
+                    .bg(mono_rgb(palette::BG_BASE))
+                    .border_1()
+                    .border_color(mono_rgb(palette::BORDER_STRONG))
+                    .border_l_2()
+                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_XS))
+                    .text_color(mono_rgb(palette::PURE_WHITE))
+                    .child(SharedString::from(format!("[ERROR] {err}"))),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(spacing::SPACE_2))
+                        .child(render_security_status_cell("RECOVERY", recovery_badge))
+                        .child(render_security_status_cell(
+                            "CROSS-SIGNING",
+                            cross_signing_badge,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(spacing::SPACE_2))
+                        .child(render_security_status_cell("KEY BACKUP", key_backup_badge))
+                        .child(render_security_status_cell(
+                            "THIS DEVICE",
+                            this_device_badge,
+                        )),
+                ),
+        )
+        .when_some(generated_key, |col, key_str| {
+            let key_for_copy = key_str.clone();
+            col.child(
+                div()
+                    .p(px(spacing::SPACE_3))
+                    .bg(mono_rgb(palette::BG_BASE))
+                    .border_2()
+                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::SPACE_2))
+                    .child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(mono_rgb(palette::PURE_WHITE))
+                            .child("NEW RECOVERY KEY — SAVE OFFLINE NOW"),
+                    )
+                    .child(
+                        div()
+                            .p(px(spacing::SPACE_2))
+                            .bg(mono_rgb(palette::BG_VOID))
+                            .border_1()
+                            .border_color(mono_rgb(palette::BORDER_STRONG))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_SM))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(mono_rgb(palette::PURE_WHITE))
+                            .child(SharedString::from(key_str)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                mono_cta_button("security-copy-key-btn", "[COPY KEY]", true)
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            key_for_copy.clone(),
+                                        ));
+                                    })),
+                            )
+                            .child(
+                                mono_framed_action_button(
+                                    "security-dismiss-key-btn",
+                                    "[I SAVED THIS KEY — DISMISS]",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_generated_recovery_key(cx);
+                                })),
+                            ),
+                    ),
+            )
+        })
         .child(mono_hairline_h())
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(spacing::SPACE_3))
+                .gap(px(spacing::SPACE_2))
+                .child(mono_section_overline("RESTORE WITH RECOVERY KEY"))
+                .child(
+                    div()
+                        .font_family(typography::FONT_UI_SANS)
+                        .text_size(px(typography::TEXT_XS))
+                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                        .child("Enter your 4S Recovery Key to unlock cross-signing and decrypt backed-up room keys."),
+                )
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .child(mono_section_overline("E2EE Secret Storage & Recovery"))
+                        .gap(px(spacing::SPACE_2))
                         .child(
                             div()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_XS))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(mono_rgb(if recovery_state == RecoveryState::Enabled {
-                                    palette::PURE_WHITE
-                                } else {
-                                    palette::TEXT_SECONDARY
-                                }))
-                                .child(if recovery_busy {
-                                    "Working..."
-                                } else {
-                                    recovery_state.tag()
-                                }),
+                                .flex_1()
+                                .min_w_0()
+                                .child(shell.recovery_key_input.clone()),
+                        )
+                        .child(
+                            mono_ghost_button(
+                                "security-toggle-reveal-btn",
+                                if revealed { "[HIDE]" } else { "[SHOW]" },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.recovery_key_revealed = !this.recovery_key_revealed;
+                                let masked = !this.recovery_key_revealed;
+                                this.recovery_key_input.update(cx, |input, cx| {
+                                    input.set_masked(masked, cx);
+                                });
+                                cx.notify();
+                            })),
                         ),
                 )
-                .when_some(generated_key, |card, key_str| {
-                    let key_for_copy = key_str.clone();
-                    card.child(
+                .child(
+                    div().flex().justify_end().child(
+                        mono_cta_button(
+                            "security-restore-backup-btn",
+                            if status.busy {
+                                "WORKING..."
+                            } else {
+                                "[RESTORE BACKUP]"
+                            },
+                            can_restore,
+                        )
+                        .when(can_restore, |btn| {
+                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.submit_recover_with_key(cx);
+                            }))
+                        }),
+                    ),
+                ),
+        )
+        .child(mono_hairline_h())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_2))
+                .child(mono_section_overline("RESET / ENABLE RECOVERY KEY"))
+                .child(
+                    div()
+                        .font_family(typography::FONT_UI_SANS)
+                        .text_size(px(typography::TEXT_XS))
+                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                        .child("Generate a fresh 4S recovery key and re-seal Secret Storage for this account."),
+                )
+                .when(!armed, |col| {
+                    col.child(
+                        div().flex().justify_end().child(
+                            mono_cta_button(
+                                "security-arm-reset-btn",
+                                trigger_label,
+                                !status.busy,
+                            )
+                            .when(!status.busy, |btn| {
+                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                    let busy = this.state().recovery_status.busy;
+                                    if this.recovery_reset_confirm.arm(busy) {
+                                        cx.notify();
+                                    }
+                                }))
+                            }),
+                        ),
+                    )
+                })
+                .when(armed, |col| {
+                    col.child(
                         div()
                             .pl(px(spacing::SPACE_3))
                             .pr(px(spacing::SPACE_2))
@@ -1672,20 +2009,8 @@ fn render_account_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> Any
                                 div()
                                     .font_family(typography::FONT_TABULAR_MONO)
                                     .text_size(px(typography::TEXT_XS))
-                                    .font_weight(FontWeight::BOLD)
                                     .text_color(mono_rgb(palette::PURE_WHITE))
-                                    .child("One-Time Recovery Key — Save Offline Now"),
-                            )
-                            .child(
-                                div()
-                                    .p(px(spacing::SPACE_2))
-                                    .bg(mono_rgb(palette::BG_VOID))
-                                    .border_1()
-                                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_XS))
-                                    .text_color(mono_rgb(palette::PURE_WHITE))
-                                    .child(SharedString::from(key_str)),
+                                    .child("Generating a new recovery key replaces the previous 4S key. Proceed?"),
                             )
                             .child(
                                 div()
@@ -1693,201 +2018,82 @@ fn render_account_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> Any
                                     .items_center()
                                     .justify_end()
                                     .gap(px(spacing::SPACE_2))
-                                    .child(
-                                        mono_cta_button(
-                                            "recovery-copy-key-btn",
-                                            "Copy Key",
-                                            true,
-                                        )
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                key_for_copy.clone(),
-                                            ));
-                                        })),
-                                    )
-                                    .child(
-                                        mono_ghost_button("recovery-clear-key-btn", "Clear")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.clear_generated_recovery_key(cx);
-                                            })),
-                                    ),
-                            ),
-                    )
-                })
-                .when(show_restore_box, |card| {
-                    card.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(spacing::SPACE_2))
-                            .child(
-                                div()
-                                    .font_family(typography::FONT_UI_SANS)
-                                    .text_size(px(typography::TEXT_XS))
-                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                    .child(
-                                        "Enter your Matrix Recovery Key or Security Passphrase to unlock cross-signing and decrypt historical room keys.",
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(spacing::SPACE_2))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(shell.recovery_key_input.clone()),
-                                    )
                                     .child(
                                         mono_ghost_button(
-                                            "recovery-toggle-reveal-btn",
-                                            if revealed { "Hide" } else { "Show" },
+                                            "security-cancel-reset-btn",
+                                            "[CANCEL]",
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.recovery_key_revealed =
-                                                !this.recovery_key_revealed;
-                                            let masked = !this.recovery_key_revealed;
-                                            this.recovery_key_input.update(cx, |input, cx| {
-                                                input.set_masked(masked, cx);
-                                            });
+                                            this.recovery_reset_confirm.cancel();
                                             cx.notify();
                                         })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .gap(px(spacing::SPACE_2))
-                                    .when(!confirming_backup_reset, |row| {
-                                        row.child(
-                                            mono_ghost_button(
-                                                "recovery-fix-backup-btn",
-                                                "Reset & Fix Backup",
-                                            )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if !this.state().recovery_busy {
-                                                    this.pending_backup_reset_confirm = true;
-                                                    cx.notify();
-                                                }
-                                            })),
-                                        )
-                                    })
+                                    )
                                     .child(
                                         mono_cta_button(
-                                            "recovery-restore-btn",
-                                            if recovery_busy {
-                                                "Restoring..."
+                                            "security-confirm-reset-btn",
+                                            if status.busy {
+                                                "WORKING..."
                                             } else {
-                                                "Restore Keys"
+                                                confirm_label
                                             },
-                                            !recovery_busy,
+                                            !status.busy,
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if !this.state().recovery_busy {
-                                                this.submit_recover_encryption(false, cx);
-                                            }
-                                        })),
-                                    ),
-                            )
-                            .when(confirming_backup_reset, |box_el| {
-                                box_el.child(
-                                    div()
-                                        .pl(px(spacing::SPACE_3))
-                                        .pr(px(spacing::SPACE_2))
-                                        .py(px(spacing::SPACE_2))
-                                        .bg(mono_rgb(palette::BG_BASE))
-                                        .border_l_2()
-                                        .border_color(mono_rgb(palette::BORDER_BRIGHT))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(spacing::SPACE_2))
-                                        .child(
-                                            div()
-                                                .font_family(typography::FONT_UI_SANS)
-                                                .text_size(px(typography::TEXT_XS))
-                                                .text_color(mono_rgb(palette::PURE_WHITE))
-                                                .child("This overwrites Secret Storage and may make older history unreadable."),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_end()
-                                                .gap(px(spacing::SPACE_2))
-                                                .child(
-                                                    mono_ghost_button(
-                                                        "recovery-fix-backup-cancel-btn",
-                                                        "Cancel",
-                                                    )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.pending_backup_reset_confirm = false;
-                                                        cx.notify();
-                                                    })),
-                                                )
-                                                .child(
-                                                    mono_cta_button(
-                                                        "recovery-fix-backup-confirm-btn",
-                                                        if recovery_busy {
-                                                            "Resetting..."
-                                                        } else {
-                                                            "Confirm Reset"
-                                                        },
-                                                        !recovery_busy,
-                                                    )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        if !this.state().recovery_busy {
-                                                            this.submit_recover_encryption(true, cx);
-                                                        }
-                                                    })),
-                                                ),
-                                        ),
-                                )
-                            }),
-                    )
-                })
-                .when(recovery_state == RecoveryState::Disabled, |card| {
-                    card.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(spacing::SPACE_2))
-                            .child(
-                                div()
-                                    .font_family(typography::FONT_UI_SANS)
-                                    .text_size(px(typography::TEXT_XS))
-                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                    .child(
-                                        "Secret Storage & Key Backup are currently disabled. Enable recovery (with an optional security passphrase) to safeguard E2EE keys.",
-                                    ),
-                            )
-                            .child(shell.recovery_passphrase_input.clone())
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_end()
-                                    .child(
-                                        mono_cta_button(
-                                            "recovery-enable-btn",
-                                            if recovery_busy {
-                                                "Enabling..."
-                                            } else {
-                                                "Enable Recovery"
-                                            },
-                                            !recovery_busy,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if !this.state().recovery_busy {
-                                                this.submit_enable_recovery(cx);
-                                            }
-                                        })),
+                                        .when(!status.busy, |btn| {
+                                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_reset_recovery_key(cx);
+                                            }))
+                                        }),
                                     ),
                             ),
                     )
                 }),
+        )
+        .into_any_element()
+}
+
+fn render_security_status_cell(label: &'static str, badge: RecoveryBadgeSpec) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .p(px(spacing::SPACE_2))
+        .bg(mono_rgb(palette::BG_BASE))
+        .border_1()
+        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(spacing::SPACE_2))
+        .child(
+            div()
+                .font_family(typography::FONT_TABULAR_MONO)
+                .text_size(px(typography::TEXT_2XS))
+                .text_color(mono_rgb(palette::TEXT_MUTED))
+                .child(label),
+        )
+        .child(
+            div()
+                .px(px(spacing::SPACE_2))
+                .py(px(spacing::SPACE_MICRO))
+                .bg(mono_rgb(if badge.emphasized {
+                    palette::PURE_WHITE
+                } else {
+                    palette::BG_ELEVATED
+                }))
+                .border_1()
+                .border_color(mono_rgb(if badge.emphasized {
+                    palette::PURE_WHITE
+                } else {
+                    palette::BORDER_STRONG
+                }))
+                .font_family(typography::FONT_TABULAR_MONO)
+                .text_size(px(typography::TEXT_2XS))
+                .font_weight(FontWeight::BOLD)
+                .text_color(mono_rgb(if badge.emphasized {
+                    palette::INVERT_FG
+                } else {
+                    palette::TEXT_SECONDARY
+                }))
+                .child(badge.label),
         )
         .into_any_element()
 }
@@ -2224,4 +2430,92 @@ fn render_on_off_description_row(
                 .child(description),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_state_badge_maps_all_four_variants() {
+        assert_eq!(
+            recovery_state_badge(RecoveryStateKind::Enabled),
+            RecoveryBadgeSpec {
+                label: "ENABLED",
+                emphasized: true,
+            }
+        );
+        assert_eq!(
+            recovery_state_badge(RecoveryStateKind::Incomplete),
+            RecoveryBadgeSpec {
+                label: "INCOMPLETE",
+                emphasized: false,
+            }
+        );
+        assert_eq!(
+            recovery_state_badge(RecoveryStateKind::Disabled),
+            RecoveryBadgeSpec {
+                label: "DISABLED",
+                emphasized: false,
+            }
+        );
+        assert_eq!(
+            recovery_state_badge(RecoveryStateKind::Unknown),
+            RecoveryBadgeSpec {
+                label: "UNKNOWN",
+                emphasized: false,
+            }
+        );
+    }
+
+    #[test]
+    fn recovery_reset_confirm_state_guards_busy_and_dispatches_reset_command() {
+        let mut confirm = RecoveryResetConfirmState::default();
+        assert!(!confirm.armed);
+        assert_eq!(confirm.confirm(false), None);
+
+        // Cannot arm while busy.
+        assert!(!confirm.arm(true));
+        assert!(!confirm.armed);
+
+        // Arming when idle succeeds; cancel clears it.
+        assert!(confirm.arm(false));
+        assert!(confirm.armed);
+        confirm.cancel();
+        assert!(!confirm.armed);
+
+        // Arm and confirm while busy does not consume or emit.
+        assert!(confirm.arm(false));
+        assert_eq!(confirm.confirm(true), None);
+        assert!(confirm.armed);
+
+        // Confirm while idle emits ResetRecoveryKey and disarms.
+        assert_eq!(confirm.confirm(false), Some(CoreCommand::ResetRecoveryKey));
+        assert!(!confirm.armed);
+
+        assert_eq!(
+            RecoveryResetConfirmState::trigger_label(RecoveryStateKind::Disabled),
+            "[ENABLE RECOVERY]"
+        );
+        assert_eq!(
+            RecoveryResetConfirmState::trigger_label(RecoveryStateKind::Enabled),
+            "[RESET RECOVERY KEY]"
+        );
+        assert_eq!(
+            RecoveryResetConfirmState::confirm_label(RecoveryStateKind::Disabled),
+            "[CONFIRM ENABLE]"
+        );
+        assert_eq!(
+            RecoveryResetConfirmState::confirm_label(RecoveryStateKind::Incomplete),
+            "[CONFIRM RESET]"
+        );
+    }
+
+    #[test]
+    fn can_submit_recovery_key_requires_non_blank_and_idle() {
+        assert!(!can_submit_recovery_key("", false));
+        assert!(!can_submit_recovery_key("   \t\n ", false));
+        assert!(!can_submit_recovery_key("EsTc-1234", true));
+        assert!(can_submit_recovery_key("  EsTc-1234  ", false));
+    }
 }

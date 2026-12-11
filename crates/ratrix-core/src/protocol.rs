@@ -388,6 +388,8 @@ pub enum CoreCommand {
         recovery_key: RedactedSecret,
     },
     ResetRecoveryKey,
+    ClearActiveVerification,
+    ClearGeneratedRecoveryKey,
 
     // --- Actor Lifecycle ---
     Shutdown,
