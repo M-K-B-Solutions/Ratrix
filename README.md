@@ -9,7 +9,7 @@
   <br />
 
   [![CI](https://img.shields.io/github/actions/workflow/status/M-K-B-Solutions/Ratrix/ci.yml?branch=main&style=flat-square&label=CI&color=0A0A0A&labelColor=141414)](https://github.com/M-K-B-Solutions/Ratrix/actions/workflows/ci.yml)
-  [![Release](https://img.shields.io/badge/release-v0.2.0-0A0A0A?style=flat-square&labelColor=141414)](https://github.com/M-K-B-Solutions/Ratrix/releases)
+  [![Release](https://img.shields.io/github/v/release/M-K-B-Solutions/Ratrix?style=flat-square&label=release&color=0A0A0A&labelColor=141414)](https://github.com/M-K-B-Solutions/Ratrix/releases)
   [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-0A0A0A?style=flat-square&labelColor=141414)](LICENSE-MIT)
   ![Linux](https://img.shields.io/badge/Linux-Wayland%2FX11%20%2B%20PipeWire-0A0A0A?style=flat-square&labelColor=141414)
   ![Windows Coming Soon](https://img.shields.io/badge/Windows-Coming%20Soon-262626?style=flat-square&labelColor=141414)
@@ -18,8 +18,8 @@
 <br />
 
 > [!IMPORTANT]
-> **Release (`v0.2.0`) Status:**
-> **Linux (Wayland/X11 + PipeWire)** is tested and supported today. **Windows has not been tested yet and is planned post-`v0.2.0`**—Windows release artifacts are intentionally omitted for `v0.2.0`.
+> **Release (`v0.2.1`) Status:**
+> **Linux (Wayland/X11 + PipeWire)** is tested and supported today. **Windows has not been tested yet and is planned post-`v0.2.1`**—Windows release artifacts are intentionally omitted for `v0.2.1`.
 
 **Ratrix** is a pure-Rust, 100% pure-monochrome dark desktop client for **Matrix** and **MatrixRTC** built directly on [GPUI](https://www.gpui.rs/), [`matrix-sdk`](https://github.com/matrix-org/matrix-rust-sdk), and [`livekit`](https://github.com/livekit/rust-sdks). Zero Electron, zero WebViews, zero colored chrome, and strict separation between the foreground GPUI renderer and background Tokio/cryptographic actors.
 
@@ -40,7 +40,7 @@
 ## Core Features
 
 ### Encrypted Messaging, Spaces & Custom Media
-- **E2EE Chat (`vodozemac`):** Olm/Megolm end-to-end encrypted DMs, rooms, Spaces & child room trees, threads, replies, reactions, edits, redactions, and encrypted file/image attachments via `matrix-sdk` (`0.19`).
+- **E2EE Chat (`vodozemac`):** Olm/Megolm end-to-end encrypted DMs, rooms, Spaces & child room trees, threads, replies, reactions, edits, redactions, encrypted file/image attachments via `matrix-sdk` (`0.19`), `< 1s` warm Sliding Sync (`150 ms` coalesced topology bursts, bounded member-name cache), and bounded UTD decryption retry (`[RETRY DECRYPTION]` + automatic backoff).
 - **Presence, Read State & Mentions:** Live inbound and debounced outbound typing indicators (`m.typing`), read receipts (`m.read`) with `Seen by ...` footers, `"NEW MESSAGES"` timeline divider, `[MARK AS READ]` actions, and `@mention` autocomplete (`m.mentions`) with monochrome self-mention highlighting.
 - **Room Members, Moderation & Settings:** Collapsible right-hand `Members` panel (`ADMINS` / `MODERATORS` / `MEMBERS` / `INVITED`), inline `[+ INVITE]`, power-level-gated `Message` / two-step `Kick` / two-step `Ban`, and a full Room Settings modal (profile/avatar upload, join rules, `#alias:server` management, one-way two-step E2EE activation, two-step Leave Room).
 - **Search, Pins, Notifications & Utilities:** Right-hand `Search` drawer (`Ctrl+F`) with local + server fallback and jump-to-event flash highlight, `Pinned Messages` (`m.room.pinned_events`), per-room notification modes (`All` / `Mentions Only` / `Muted`), native `[SAVE]` attachment export, inline monochrome audio/voice-note player (`WAV`, `FLAC`, `Ogg Opus`, `Ogg Vorbis`, `MP3`), and hover `Copy Text` / `Copy Permalink`.
@@ -50,8 +50,8 @@
 
 ### MatrixRTC Voice, Screenshare & Soundboard
 - **LiveKit E2EE Calls (MSC4143 / MSC4195):** Native MatrixRTC call membership, MSC4140 delayed leave, `lk-jwt-service` OpenID token exchange, Olm `to_device` call-key distribution, and per-participant 256-bit AES-GCM media encryption with automatic RTP `FrameCryptor` key-index ratcheting on peer departure.
-- **Granular Screenshare Encoder Rack:** XDG Desktop Portal ScreenCast + PipeWire video & isolated `SCREEN_SHARE_AUDIO` capture, codec selector (`VP8`, `VP9`, `AV1`, `H.264`), resolution (`720p`, `1080p`, `1440p`, native), FPS (`15`, `30`, `60`), max bitrate, simulcast toggle, and hardware-aware `VA-API` / Linux NVIDIA `NVENC` / software fallback.
-- **Pure Voice & `0 ms` Deafen:** `Studio / Pure` (48 kHz fullband Opus with AGC/NS bypassed) and `Balanced` voice profiles, VAD / Open Mic / XDG GlobalShortcuts Push-to-Talk, per-participant voice & stream volume sliders, and instant `0 ms` Deafen silence.
+- **Granular Screenshare Encoder Rack:** XDG Desktop Portal ScreenCast + PipeWire video & isolated `SCREEN_SHARE_AUDIO` capture, codec selector (`VP8`, `VP9`, `AV1`, `H.264`), resolution (`720p`, `1080p`, `1440p`, native), FPS (`15`, `30`, `60`), max bitrate, simulcast toggle, hardware-aware Linux NVIDIA `NVENC` H.264 / `VA-API` / software fallback, and immediate PipeWire/portal/LiveKit teardown with GPUI preview eviction on stop.
+- **Pure Voice & `0 ms` Deafen:** `Studio / Pure` (48 kHz fullband Opus with AGC/NS bypassed) and `Balanced` voice profiles, VAD / Open Mic / XDG GlobalShortcuts Push-to-Talk, per-participant voice & stream volume sliders, automatic audio device hot-fallback on disconnects, and instant `0 ms` Deafen silence.
 - **MSC4577 Encrypted Soundboard:** Reliable `m.soundboard.play` triggers with fail-closed rejection of unencrypted packets in encrypted calls, off-thread audio decoding, lock-free `rtrb` local mixing, `-1.0 dBFS` brickwall peak limiter, per-user mute, and per-sender token-bucket anti-spam rate limiting.
 
 ### Monochrome GPUI Design System
@@ -62,15 +62,18 @@
 
 ## Measured Linux Footprint
 
-Profiled on Linux (Wayland + PipeWire) with `scripts/perf_profile.py` across idle chat, active 1080p60 screenshare, and post-call teardown:
+Profiled on Linux (Wayland + PipeWire) with `scripts/perf_profile.py` and `scripts/ratrix_live_audit.py`:
 
 | Metric | Measured Baseline |
 | :--- | :--- |
+| **Warm Sliding Sync (`scripts/ratrix_live_audit.py`)** | **`< 1s`** |
+| **NVENC H.264 GPU Encoder Load (`SHARING_SAMPLING`)** | **`~9%`** |
 | **Idle RSS (3 E2EE rooms, `RamOnly` cache)** | **`~162 MB`** |
 | **Peak RSS (1080p screenshare active)** | **`~413 MB`** |
 | **Post-Call Reclaimed RSS (`malloc_trim(0)`)** | **`~254 MB`** |
 | **Screenshare Teardown Latency** | **`7 ms`** |
 | **Leaked PipeWire Nodes (`U pw_init` dynamic linking)** | **`0`** |
+| **Process Exit (`SIGINT` teardown)** | **Clean graceful exit (`0` forced kills)** |
 
 ---
 
@@ -78,15 +81,15 @@ Profiled on Linux (Wayland + PipeWire) with `scripts/perf_profile.py` across idl
 
 ### Option 1 — Pre-built Linux Release Tarball
 
-1. Download `ratrix-v0.2.0-x86_64-linux.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
+1. Download `ratrix-v0.2.1-x86_64-linux.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
 2. Verify the archive checksum:
    ```bash
    sha256sum -c SHA256SUMS.txt
    ```
 3. Extract and run the zero-sudo user-local installer (`~/.local/bin/ratrix`, XDG desktop entry, and hicolor icons):
    ```bash
-   tar -xzf ratrix-v0.2.0-x86_64-linux.tar.gz
-   cd ratrix-v0.2.0-x86_64-linux
+   tar -xzf ratrix-v0.2.1-x86_64-linux.tar.gz
+   cd ratrix-v0.2.1-x86_64-linux
    ./assets/linux/install.sh
    ```
 4. To remove the user-local installation later:
@@ -131,7 +134,7 @@ CUDA_HOME=/tmp/cuda-headers cargo build --release -p ratrix --locked
 ```
 
 > [!NOTE]
-> An Arch Linux AUR package (`ratrix-bin`) and tested Windows (`WGC + WASAPI`) builds are coming soon post-`v0.2.0`.
+> An Arch Linux AUR package (`ratrix-bin`) and tested Windows (`WGC + WASAPI`) builds are coming soon post-`v0.2.1`.
 
 ---
 

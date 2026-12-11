@@ -2,10 +2,10 @@
 
 Thank you for your interest in contributing to Ratrix! Please read the workspace invariants and verification steps below before opening a pull request.
 
-## Scope Notice (`v0.2.0`)
+## Scope Notice (`v0.2.1`)
 
-- **Linux (Wayland/X11 + PipeWire)** is the verified and actively tested target for `v0.2.0`.
-- **Windows (WGC + WASAPI)** has not been tested yet and is planned post-`v0.2.0`. Keep Windows code clean where it already exists, and do not introduce broken cross-platform abstractions or untested platform claims.
+- **Linux (Wayland/X11 + PipeWire)** is the verified and actively tested target for `v0.2.1`.
+- **Windows (WGC + WASAPI)** has not been tested yet and is planned post-`v0.2.1`. Keep Windows code clean where it already exists, and do not introduce broken cross-platform abstractions or untested platform claims.
 
 ---
 

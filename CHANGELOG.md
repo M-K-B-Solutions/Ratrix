@@ -4,6 +4,28 @@ All notable changes to Ratrix are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-11
+
+Warm Sliding Sync latency improvements, Megolm UTD decryption retry controls, PipeWire/GPUI screenshare teardown & memory reclamation polish, audio device hot-fallback, and live audit tooling upgrades.
+
+### Performance
+- **Sliding Sync & Member Cache (`ratrix-core`):** Trimmed initial Sliding Sync batch (`new_growing(20)`, `timeline_limit(15)`), removed global `m.room.pinned_events` from startup `required_state`, added `TopologyBurstThrottle` (`150 ms` trailing coalescing with zero-delay first paint), and added a bounded TTL member display-name cache (`2048` entries).
+
+### Added
+- **Megolm UTD Decryption Retry (`ratrix-core`, `ratrix-ui`):** Bounded automatic Megolm UTD key-request retry (`UtdRetryTracker` with `2s -> 8s -> 30s` backoff) and inline monochrome `[RETRY DECRYPTION]` control (`CoreCommand::RetryMessageDecryption`) on UTD timeline rows.
+
+### Fixed
+- **Screenshare, GPUI Video & Audio (`ratrix-media`, `ratrix-rtc`, `ratrix-ui`, `ratrix`):**
+  - Immediate PipeWire/portal/LiveKit track and staging-buffer teardown on `StopScreenshare` while staying in call.
+  - GPUI `RenderImage` sprite-atlas eviction on stream close, `StopScreenshare`, and hidden Call Stage transitions, paired with unified `stop_video_forwarder` cleanup.
+  - Automatic audio input/output/soundboard device fallback (`resolve_preferred_or_fallback_device`) and lock-free `cpal` stream error recovery on mid-session disconnects.
+  - Defensive teardown on unexpected LiveKit disconnect/rejoin.
+  - Timeline scroll-anchor preservation across typing-indicator toggles and reliable unread/search jump indexing.
+
+### Tooling & Release CI
+- Upgraded `scripts/ratrix_live_audit.py` with event-driven phase tracking, `--max-sync-secs`, `--share-cycles`, and automated `/proc/<pid>/smaps` + FD leak diffing.
+- Simplified `.github/workflows/release.yml` to link GitHub Releases directly to `main/CHANGELOG.md` and the tag compare diff.
+
 ## [0.2.0] - 2026-12-07
 
 Discord-style spatial navigation shell, room moderation and settings, live presence and read state, in-room search and pins, notification modes, account management, media utilities, and Linux NVENC hardware encoding.
