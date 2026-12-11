@@ -508,6 +508,22 @@ pub const fn should_auto_close_encoder_rack_on_screenshare_start(
     !was_sharing && is_sharing && encoder_rack_open
 }
 
+/// Returns `true` when `active_screenshare` is `None` and any local preview stream state or
+/// `VideoViewport` texture remains attached/retained and must be cleared immediately.
+pub const fn should_clear_local_preview_on_rtc_state(
+    active_screenshare_present: bool,
+    active_stream_is_local: bool,
+    viewport_stream_is_local: bool,
+    has_available_local_stream: bool,
+    local_preview_attached: bool,
+) -> bool {
+    !active_screenshare_present
+        && (active_stream_is_local
+            || viewport_stream_is_local
+            || has_available_local_stream
+            || local_preview_attached)
+}
+
 /// Snapshot of modal/popover/editing state used to resolve single-step `Esc` priority.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EscapeContext {
@@ -2548,11 +2564,7 @@ impl RatrixShell {
             });
             if let Some((fb_key, fb_rx)) = remote_fb {
                 self.active_video_stream = Some(fb_key.clone());
-                if self.is_call_stage_currently_visible() {
-                    self.video_viewport.update(cx, |vp, cx| {
-                        vp.attach_stream(fb_key, fb_rx, Some(window), cx);
-                    });
-                }
+                self.attach_or_clear_viewport_for_visibility(fb_key, fb_rx, window, cx);
             } else {
                 self.active_video_stream = None;
                 self.video_viewport.update(cx, |vp, cx| {
@@ -2584,11 +2596,7 @@ impl RatrixShell {
             });
             if let Some((fb_key, fb_rx)) = remote_fb {
                 self.active_video_stream = Some(fb_key.clone());
-                if self.is_call_stage_currently_visible() {
-                    self.video_viewport.update(cx, |vp, cx| {
-                        vp.attach_stream(fb_key, fb_rx, Some(window), cx);
-                    });
-                }
+                self.attach_or_clear_viewport_for_visibility(fb_key, fb_rx, window, cx);
             } else {
                 self.active_video_stream = None;
                 self.video_viewport.update(cx, |vp, cx| {
@@ -2601,6 +2609,24 @@ impl RatrixShell {
         self.dispatch_rtc(RtcViewCommand::SetLocalScreensharePreviewEnabled(false));
         self.dispatch_rtc(RtcViewCommand::StopScreenshare);
         cx.notify();
+    }
+
+    fn attach_or_clear_viewport_for_visibility(
+        &mut self,
+        key: (String, String),
+        rx: UiVideoFrameReceiver,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_call_stage_currently_visible() {
+            self.video_viewport.update(cx, |vp, cx| {
+                vp.attach_stream(key, rx, Some(window), cx);
+            });
+        } else {
+            self.video_viewport.update(cx, |vp, cx| {
+                vp.clear_stream(Some(window), cx);
+            });
+        }
     }
 
     pub fn select_video_stream(
@@ -2749,15 +2775,45 @@ impl RatrixShell {
             self.encoder_rack_open = false;
         }
 
-        if was_sharing && !is_sharing {
-            tracing::info!("UI screenshare state reset after Stop Share");
-            self.local_preview.close_context_menu();
-            if self
+        if !is_sharing {
+            if was_sharing {
+                tracing::info!("UI screenshare state reset after Stop Share");
+            }
+            let local_key = local_preview_stream_key();
+            let active_stream_is_local = self
                 .active_video_stream
                 .as_ref()
-                .is_some_and(is_local_preview_stream_key)
+                .is_some_and(is_local_preview_stream_key);
+            let (viewport_stream_is_local, viewport_has_retained_images) = {
+                let vp = self.video_viewport.read(cx);
+                (
+                    vp.active_stream_key()
+                        .is_some_and(is_local_preview_stream_key),
+                    vp.has_retained_images(),
+                )
+            };
+            let has_available_local_stream = self.available_video_streams.contains(&local_key);
+
+            if should_clear_local_preview_on_rtc_state(
+                is_sharing,
+                active_stream_is_local,
+                viewport_stream_is_local,
+                has_available_local_stream,
+                self.local_preview.attached,
+            ) {
+                self.local_preview.on_detached();
+                self.available_video_streams.retain(|k| k != &local_key);
+                if active_stream_is_local {
+                    self.active_video_stream = None;
+                }
+            } else if was_sharing {
+                self.local_preview.close_context_menu();
+            }
+
+            if active_stream_is_local
+                || viewport_stream_is_local
+                || (self.active_video_stream.is_none() && viewport_has_retained_images)
             {
-                self.active_video_stream = None;
                 self.video_viewport.update(cx, |vp, cx| {
                     vp.clear_stream(Some(window), cx);
                 });
@@ -3025,11 +3081,7 @@ impl RatrixShell {
         if self.active_video_stream.as_ref() == Some(&local_key) {
             if let Some((fb_key, fb_rx)) = fallback {
                 self.active_video_stream = Some(fb_key.clone());
-                if self.is_call_stage_currently_visible() {
-                    self.video_viewport.update(cx, |vp, cx| {
-                        vp.attach_stream(fb_key, fb_rx, Some(window), cx);
-                    });
-                }
+                self.attach_or_clear_viewport_for_visibility(fb_key, fb_rx, window, cx);
             } else {
                 self.active_video_stream = None;
                 self.video_viewport.update(cx, |vp, cx| {
@@ -3055,9 +3107,7 @@ impl RatrixShell {
             });
             if let Some((fb_key, fb_rx)) = usable_fallback {
                 self.active_video_stream = Some(fb_key.clone());
-                self.video_viewport.update(cx, |vp, cx| {
-                    vp.attach_stream(fb_key, fb_rx, Some(window), cx);
-                });
+                self.attach_or_clear_viewport_for_visibility(fb_key, fb_rx, window, cx);
             } else {
                 self.active_video_stream = None;
                 self.video_viewport.update(cx, |vp, cx| {
@@ -6745,6 +6795,10 @@ pub fn run_app_with_options(
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
                                 if !next_rtc.connection.is_active() {
                                     coord.attached_video_streams.clear();
+                                } else if next_rtc.active_screenshare.is_none() {
+                                    coord
+                                        .attached_video_streams
+                                        .remove(&local_preview_stream_key());
                                 }
                                 coord.latest_rtc_state = Arc::clone(&next_rtc);
                                 coord.active_window
@@ -7791,6 +7845,33 @@ mod tests {
             "!r1:hs",
             Some(std::time::Duration::from_secs(15)),
             interval
+        ));
+    }
+
+    #[test]
+    fn should_clear_local_preview_on_rtc_state_detects_stale_preview_when_inactive() {
+        use super::should_clear_local_preview_on_rtc_state;
+
+        // Active screenshare never triggers local preview clear.
+        assert!(!should_clear_local_preview_on_rtc_state(
+            true, true, true, true, true
+        ));
+        // Inactive screenshare with clean state does not need clear.
+        assert!(!should_clear_local_preview_on_rtc_state(
+            false, false, false, false, false
+        ));
+        // Inactive screenshare with any lingering local preview state triggers clear.
+        assert!(should_clear_local_preview_on_rtc_state(
+            false, true, false, false, false
+        ));
+        assert!(should_clear_local_preview_on_rtc_state(
+            false, false, true, false, false
+        ));
+        assert!(should_clear_local_preview_on_rtc_state(
+            false, false, false, true, false
+        ));
+        assert!(should_clear_local_preview_on_rtc_state(
+            false, false, false, false, true
         ));
     }
 }
