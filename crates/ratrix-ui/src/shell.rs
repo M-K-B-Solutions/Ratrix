@@ -9,8 +9,8 @@ use std::{
 };
 
 use gpui::{
-    actions, div, prelude::*, px, size, App, Application, AsyncApp, Bounds, ClipboardItem, Context,
-    Entity, FocusHandle, Focusable, FontWeight, Global, KeyBinding, ListAlignment, ListState,
+    actions, div, prelude::*, px, size, App, AsyncApp, Bounds, ClipboardItem, Context, Entity,
+    FocusHandle, Focusable, FontWeight, Global, KeyBinding, ListAlignment, ListState,
     PathPromptOptions, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
     WindowHandle, WindowOptions,
 };
@@ -689,6 +689,7 @@ struct ForegroundCoordinator {
     latest_mic_meter: UiMicMeter,
     attached_video_streams: BTreeMap<(String, String), UiVideoFrameReceiver>,
     active_window: Option<WindowHandle<RatrixShell>>,
+    opening_window: bool,
     window_size: (f32, f32),
     initial_settings_tab: Option<SettingsTab>,
     initial_telemetry_hud_expanded: bool,
@@ -1551,7 +1552,7 @@ impl RatrixShell {
 
         // Focus initial input depending on auth state
         if matches!(initial_state.auth, AuthState::LoggedIn(_)) {
-            composer_input.read(cx).focus(window);
+            composer_input.update(cx, |input, cx| input.focus(window, cx));
         } else {
             login_form.focus_initial(window, cx);
         }
@@ -1906,7 +1907,8 @@ impl RatrixShell {
             self.active_modal = None;
         }
         if matches!(self.state.auth, AuthState::LoggedIn(_)) {
-            self.composer_input.read(cx).focus(window);
+            self.composer_input
+                .update(cx, |input, cx| input.focus(window, cx));
         } else {
             self.login_form.focus_initial(window, cx);
         }
@@ -2037,9 +2039,10 @@ impl RatrixShell {
         }
         self.members_invite_open = true;
         self.members_invite_error = None;
-        self.members_invite_input
-            .update(cx, |inp, cx| inp.clear(cx));
-        self.members_invite_input.read(cx).focus(window);
+        self.members_invite_input.update(cx, |inp, cx| {
+            inp.clear(cx);
+            inp.focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -2111,9 +2114,10 @@ impl RatrixShell {
     ) {
         if let Some(popover) = self.member_action_popover.as_mut() {
             popover.request_moderation(kind);
-            self.member_moderation_reason_input
-                .update(cx, |inp, cx| inp.clear(cx));
-            self.member_moderation_reason_input.read(cx).focus(window);
+            self.member_moderation_reason_input.update(cx, |inp, cx| {
+                inp.clear(cx);
+                inp.focus(window, cx);
+            });
             cx.notify();
         }
     }
@@ -2192,7 +2196,8 @@ impl RatrixShell {
             self.pinned_popover = None;
             self.local_preview.close_context_menu();
             self.search_jump_notice = None;
-            self.search_input.read(cx).focus(window);
+            self.search_input
+                .update(cx, |input, cx| input.focus(window, cx));
         } else {
             self.search_jump_notice = None;
             self.restore_workspace_focus(window, cx);
@@ -2214,7 +2219,8 @@ impl RatrixShell {
         if !self.search_panel_open {
             self.toggle_search_panel(window, cx);
         } else {
-            self.search_input.read(cx).focus(window);
+            self.search_input
+                .update(cx, |input, cx| input.focus(window, cx));
             cx.notify();
         }
     }
@@ -3462,7 +3468,8 @@ impl RatrixShell {
             self.login_form.clear_sensitive(cx);
             self.login_form.validation_error = None;
             if self.active_modal.is_none() {
-                self.composer_input.read(cx).focus(window);
+                self.composer_input
+                    .update(cx, |input, cx| input.focus(window, cx));
             }
         } else if was_logged_in && !is_logged_in {
             self.active_modal = None;
@@ -3511,15 +3518,17 @@ impl RatrixShell {
         cx.notify();
     }
 
-    pub fn restore_workspace_focus(&self, window: &mut Window, cx: &Context<Self>) {
+    pub fn restore_workspace_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
             self.login_form.focus_initial(window, cx);
         } else if self.state.active_thread_root_id.is_some() {
-            self.thread_composer_input.read(cx).focus(window);
+            self.thread_composer_input
+                .update(cx, |input, cx| input.focus(window, cx));
         } else if !self.state.active_room_id.is_empty() {
-            self.composer_input.read(cx).focus(window);
+            self.composer_input
+                .update(cx, |input, cx| input.focus(window, cx));
         } else {
-            window.focus(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
         }
     }
 
@@ -3540,7 +3549,7 @@ impl RatrixShell {
             user_id,
             preferred_display_name,
         ));
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -3584,7 +3593,7 @@ impl RatrixShell {
             if self.settings_tab == SettingsTab::Account {
                 self.on_enter_account_settings_tab(cx);
             }
-            window.focus(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
             cx.notify();
         }
     }
@@ -3602,7 +3611,7 @@ impl RatrixShell {
         if tab == SettingsTab::Account {
             self.on_enter_account_settings_tab(cx);
         }
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -3687,7 +3696,7 @@ impl RatrixShell {
                 .revoke_password_input
                 .read(cx)
                 .focus_handle(cx);
-            window.focus(&focus);
+            window.focus(&focus, cx);
         }
         cx.notify();
     }
@@ -3751,9 +3760,10 @@ impl RatrixShell {
             self.user_profile_target = None;
             self.active_modal = Some(ActiveModal::QuickJump);
             self.quick_jump_selected_idx = 0;
-            self.quick_jump_input
-                .update(cx, |input, cx| input.clear(cx));
-            self.quick_jump_input.read(cx).focus(window);
+            self.quick_jump_input.update(cx, |input, cx| {
+                input.clear(cx);
+                input.focus(window, cx);
+            });
             cx.notify();
         }
     }
@@ -4307,10 +4317,10 @@ impl RatrixShell {
             self.close_emoji_picker(window, cx);
         } else {
             self.emoji_picker.open_target = Some(target);
-            self.emoji_picker
-                .filter_input
-                .update(cx, |input, cx| input.clear(cx));
-            self.emoji_picker.filter_input.read(cx).focus(window);
+            self.emoji_picker.filter_input.update(cx, |input, cx| {
+                input.clear(cx);
+                input.focus(window, cx);
+            });
             cx.notify();
         }
     }
@@ -4318,8 +4328,12 @@ impl RatrixShell {
     pub fn close_emoji_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(target) = self.emoji_picker.open_target.take() {
             match target {
-                PickerTarget::Main => self.composer_input.read(cx).focus(window),
-                PickerTarget::Thread => self.thread_composer_input.read(cx).focus(window),
+                PickerTarget::Main => self
+                    .composer_input
+                    .update(cx, |input, cx| input.focus(window, cx)),
+                PickerTarget::Thread => self
+                    .thread_composer_input
+                    .update(cx, |input, cx| input.focus(window, cx)),
             }
             cx.notify();
         }
@@ -4446,7 +4460,8 @@ impl RatrixShell {
             }
             EscapeAction::CloseThreadDrawer => {
                 self.dispatch(CoreCommand::SelectThread(None));
-                self.composer_input.read(cx).focus(window);
+                self.composer_input
+                    .update(cx, |input, cx| input.focus(window, cx));
             }
             EscapeAction::CloseMembersPanel => {
                 self.close_members_panel(cx);
@@ -4543,7 +4558,7 @@ impl RatrixShell {
         };
         input_ent.update(cx, |input, cx| {
             input.replace_byte_range(trigger.replace_range, &replacement, cx);
-            input.focus(window);
+            input.focus(window, cx);
         });
         let ac = match target {
             PickerTarget::Main => &mut self.main_autocomplete,
@@ -4624,7 +4639,7 @@ impl RatrixShell {
         let replacement = build_mention_replacement(&chosen.user_id);
         self.composer_input.update(cx, |input, cx| {
             input.replace_byte_range(trigger.replace_range, &replacement, cx);
-            input.focus(window);
+            input.focus(window, cx);
         });
         self.main_mention_autocomplete.selected_idx = 0;
         self.main_mention_autocomplete.dismissed_trigger = None;
@@ -5574,7 +5589,7 @@ impl RatrixShell {
         self.active_modal = Some(ActiveModal::Settings);
         self.on_enter_account_settings_tab(cx);
         let focus = self.recovery_key_input.read(cx).focus_handle(cx);
-        window.focus(&focus);
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -5655,7 +5670,7 @@ impl RatrixShell {
             inp.set_text(current_body, cx);
         });
         let focus = self.inline_edit_input.read(cx).focus_handle(cx);
-        window.focus(&focus);
+        window.focus(&focus, cx);
         self.sync_timeline_lists();
         cx.notify();
     }
@@ -5665,7 +5680,8 @@ impl RatrixShell {
             self.inline_edit_input.update(cx, |inp, cx| inp.clear(cx));
             self.sync_timeline_lists();
             if let Some(w) = window {
-                self.composer_input.read(cx).focus(w);
+                self.composer_input
+                    .update(cx, |input, cx| input.focus(w, cx));
             }
             cx.notify();
         }
@@ -5682,7 +5698,8 @@ impl RatrixShell {
         self.inline_edit_target = None;
         self.inline_edit_input.update(cx, |inp, cx| inp.clear(cx));
         self.sync_timeline_lists();
-        self.composer_input.read(cx).focus(window);
+        self.composer_input
+            .update(cx, |input, cx| input.focus(window, cx));
         self.dispatch(CoreCommand::EditMessage {
             room_id,
             target_event_id,
@@ -5741,7 +5758,7 @@ impl RatrixShell {
             self.reaction_picker_filter
                 .update(cx, |inp, cx| inp.clear(cx));
             let focus = self.reaction_picker_filter.read(cx).focus_handle(cx);
-            window.focus(&focus);
+            window.focus(&focus, cx);
         }
         self.sync_timeline_lists();
         cx.notify();
@@ -6331,9 +6348,12 @@ impl Render for RatrixShell {
 }
 
 fn open_or_focus_main_window(cx: &mut App) {
-    let existing = cx
-        .try_global::<ForegroundCoordinator>()
-        .and_then(|c| c.active_window);
+    let (existing, already_opening, window_size) = {
+        let Some(coord) = cx.try_global::<ForegroundCoordinator>() else {
+            return;
+        };
+        (coord.active_window, coord.opening_window, coord.window_size)
+    };
 
     if let Some(handle) = existing {
         if handle
@@ -6346,36 +6366,11 @@ fn open_or_focus_main_window(cx: &mut App) {
         }
     }
 
-    let (
-        initial_state,
-        initial_rtc_state,
-        initial_mic_meter,
-        initial_video_streams,
-        window_size,
-        initial_settings_tab,
-        initial_telemetry_hud_expanded,
-        ui_bridge,
-        rtc_bridge,
-        tray_available,
-        session_bootstrap,
-        desktop_bridge,
-    ) = {
-        let coord = cx.global_mut::<ForegroundCoordinator>();
-        (
-            Arc::clone(&coord.latest_state),
-            Arc::clone(&coord.latest_rtc_state),
-            coord.latest_mic_meter,
-            coord.attached_video_streams.clone(),
-            coord.window_size,
-            coord.initial_settings_tab.take(),
-            std::mem::take(&mut coord.initial_telemetry_hud_expanded),
-            coord.ui_bridge.clone(),
-            coord.rtc_bridge.clone(),
-            coord.desktop_bridge.tray_available,
-            coord.session_bootstrap.clone(),
-            coord.desktop_bridge.clone(),
-        )
-    };
+    if already_opening {
+        return;
+    }
+
+    cx.global_mut::<ForegroundCoordinator>().opening_window = true;
 
     let bounds = Bounds::centered(None, size(px(window_size.0), px(window_size.1)), cx);
     let window_options = WindowOptions {
@@ -6392,7 +6387,36 @@ fn open_or_focus_main_window(cx: &mut App) {
         ..Default::default()
     };
 
-    match cx.open_window(window_options, |window, cx| {
+    let open_task = cx.open_window(window_options, |window, cx| {
+        let (
+            initial_state,
+            initial_rtc_state,
+            initial_mic_meter,
+            initial_video_streams,
+            initial_settings_tab,
+            initial_telemetry_hud_expanded,
+            ui_bridge,
+            rtc_bridge,
+            tray_available,
+            session_bootstrap,
+            desktop_bridge,
+        ) = {
+            let coord = cx.global_mut::<ForegroundCoordinator>();
+            (
+                Arc::clone(&coord.latest_state),
+                Arc::clone(&coord.latest_rtc_state),
+                coord.latest_mic_meter,
+                coord.attached_video_streams.clone(),
+                coord.initial_settings_tab.take(),
+                std::mem::take(&mut coord.initial_telemetry_hud_expanded),
+                coord.ui_bridge.clone(),
+                coord.rtc_bridge.clone(),
+                coord.desktop_bridge.tray_available,
+                coord.session_bootstrap.clone(),
+                coord.desktop_bridge.clone(),
+            )
+        };
+
         cx.activate(false);
         let shell = cx.new(|cx| {
             let mut shell = RatrixShell::new(
@@ -6402,7 +6426,7 @@ fn open_or_focus_main_window(cx: &mut App) {
                 &initial_video_streams,
                 ui_bridge,
                 rtc_bridge,
-                desktop_bridge.clone(),
+                desktop_bridge,
                 tray_available,
                 session_bootstrap,
                 window,
@@ -6438,28 +6462,40 @@ fn open_or_focus_main_window(cx: &mut App) {
         });
 
         shell
-    }) {
-        Ok(window_handle) => {
+    });
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let result = open_task.await;
+        cx.update(|cx| {
+            if !cx.has_global::<ForegroundCoordinator>() {
+                return;
+            }
             let coord = cx.global_mut::<ForegroundCoordinator>();
-            coord.active_window = Some(window_handle);
-            let unread_count = coord
-                .latest_state
-                .rooms
-                .iter()
-                .map(|r| r.unread_count)
-                .fold(0, u32::saturating_add);
-            let logged_in = matches!(coord.latest_state.auth, AuthState::LoggedIn(_));
-            desktop_bridge.send(DesktopCommand::UpdateTray {
-                tooltip: build_tray_tooltip(&coord.latest_state),
-                unread_count,
-                window_visible: true,
-                logged_in,
-            });
-        }
-        Err(err) => {
-            tracing::error!(?err, "Failed to open primary Ratrix GPUI window");
-        }
-    }
+            coord.opening_window = false;
+            match result {
+                Ok(window_handle) => {
+                    coord.active_window = Some(window_handle);
+                    let unread_count = coord
+                        .latest_state
+                        .rooms
+                        .iter()
+                        .map(|r| r.unread_count)
+                        .fold(0, u32::saturating_add);
+                    let logged_in = matches!(coord.latest_state.auth, AuthState::LoggedIn(_));
+                    coord.desktop_bridge.send(DesktopCommand::UpdateTray {
+                        tooltip: build_tray_tooltip(&coord.latest_state),
+                        unread_count,
+                        window_visible: true,
+                        logged_in,
+                    });
+                }
+                Err(err) => {
+                    tracing::error!(?err, "Failed to open primary Ratrix GPUI window");
+                }
+            }
+        });
+    })
+    .detach();
 }
 
 fn build_tray_tooltip(state: &AppState) -> String {
@@ -6501,7 +6537,7 @@ pub fn run_app_with_options(
     foreground_tray_init: Option<ForegroundTrayInit>,
     options: ShellLaunchOptions,
 ) {
-    Application::new().run(move |cx: &mut App| {
+    gpui_platform::application().run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("ctrl-k", ToggleQuickJump, None),
             KeyBinding::new("ctrl-f", ToggleRoomSearch, None),
@@ -6523,6 +6559,7 @@ pub fn run_app_with_options(
             latest_mic_meter: options.initial_mic_meter,
             attached_video_streams: options.initial_video_streams,
             active_window: None,
+            opening_window: false,
             window_size: (options.window_width, options.window_height),
             initial_settings_tab: options.initial_settings_tab,
             initial_telemetry_hud_expanded: options.initial_telemetry_hud_expanded,
@@ -6602,7 +6639,7 @@ pub fn run_app_with_options(
             while let Ok(event) = evt_rx.recv_async().await {
                 match event {
                     CoreEvent::StateChanged(next_state) => {
-                        let res = cx.update(|cx| {
+                        cx.update(|cx| {
                             let (active_window, desktop_bridge) = {
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
                                 if matches!(next_state.auth, AuthState::LoggedOut) {
@@ -6630,9 +6667,6 @@ pub fn run_app_with_options(
                                 });
                             }
                         });
-                        if res.is_err() {
-                            break;
-                        }
                     }
                     CoreEvent::AttachmentDownloaded {
                         room_id,
@@ -6641,7 +6675,7 @@ pub fn run_app_with_options(
                         mime_type,
                         data,
                     } => {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let active_window = cx
                                 .try_global::<ForegroundCoordinator>()
                                 .and_then(|c| c.active_window);
@@ -6660,7 +6694,7 @@ pub fn run_app_with_options(
                         sender,
                         summary,
                     } => {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let active_win = cx.global::<ForegroundCoordinator>().active_window;
                             let window_open_and_active = active_win
                                 .and_then(|h| {
@@ -6686,7 +6720,7 @@ pub fn run_app_with_options(
                     CoreEvent::ErrorOccurred { scope, message } => {
                         tracing::warn!(%scope, %message, "Core error surfaced to UI");
                         if scope == "soundboard" {
-                            let _ = cx.update(|cx| {
+                            cx.update(|cx| {
                                 let active_window = cx
                                     .try_global::<ForegroundCoordinator>()
                                     .and_then(|c| c.active_window);
@@ -6699,7 +6733,7 @@ pub fn run_app_with_options(
                         }
                     }
                     CoreEvent::PublicMediaLoaded { mxc_uri, data, .. } => {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let active_window = cx
                                 .try_global::<ForegroundCoordinator>()
                                 .and_then(|c| c.active_window);
@@ -6711,7 +6745,7 @@ pub fn run_app_with_options(
                         });
                     }
                     CoreEvent::PublicMediaFailed { mxc_uri, reason } => {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let active_window = cx
                                 .try_global::<ForegroundCoordinator>()
                                 .and_then(|c| c.active_window);
@@ -6726,13 +6760,13 @@ pub fn run_app_with_options(
                         if (url.starts_with("https://") || url.starts_with("http://127.0.0.1"))
                             && !url.chars().any(|c| c.is_whitespace() || c.is_control())
                         {
-                            let _ = cx.update(|cx| {
+                            cx.update(|cx| {
                                 cx.open_url(&url);
                             });
                         }
                     }
                     CoreEvent::RecoveryKeyGenerated { recovery_key } => {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let active_window = cx
                                 .try_global::<ForegroundCoordinator>()
                                 .and_then(|c| c.active_window);
@@ -6749,7 +6783,7 @@ pub fn run_app_with_options(
                         data,
                         ..
                     } => {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let active_window = cx
                                 .try_global::<ForegroundCoordinator>()
                                 .and_then(|c| c.active_window);
@@ -6767,7 +6801,7 @@ pub fn run_app_with_options(
                         event_id,
                         reason,
                     } => {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let active_window = cx
                                 .try_global::<ForegroundCoordinator>()
                                 .and_then(|c| c.active_window);
@@ -6790,7 +6824,7 @@ pub fn run_app_with_options(
             while let Ok(event) = rtc_evt_rx.recv_async().await {
                 match event {
                     RtcViewEvent::StateChanged(next_rtc) => {
-                        let res = cx.update(|cx| {
+                        cx.update(|cx| {
                             let active_window = {
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
                                 if !next_rtc.connection.is_active() {
@@ -6809,12 +6843,9 @@ pub fn run_app_with_options(
                                 });
                             }
                         });
-                        if res.is_err() {
-                            break;
-                        }
                     }
                     RtcViewEvent::TelemetryTick(telemetry) => {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let active_window = {
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
                                 let mut updated = (*coord.latest_rtc_state).clone();
@@ -6830,7 +6861,7 @@ pub fn run_app_with_options(
                         });
                     }
                     RtcViewEvent::MicLevelUpdated(meter) => {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let active_window = {
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
                                 coord.latest_mic_meter = meter;
@@ -6848,7 +6879,7 @@ pub fn run_app_with_options(
                         track_id,
                         frames,
                     } => {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let key = (participant_id, track_id);
                             let active_window = {
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
@@ -6868,7 +6899,7 @@ pub fn run_app_with_options(
                         participant_id,
                         track_id,
                     } => {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let key = (participant_id, track_id);
                             let (active_window, fallback) = {
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
@@ -6889,7 +6920,7 @@ pub fn run_app_with_options(
                         });
                     }
                     RtcViewEvent::LocalScreensharePreviewAttached { frames } => {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let key = local_preview_stream_key();
                             let active_window = {
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
@@ -6904,7 +6935,7 @@ pub fn run_app_with_options(
                         });
                     }
                     RtcViewEvent::LocalScreensharePreviewDetached => {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let key = local_preview_stream_key();
                             let (active_window, fallback) = {
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
@@ -6929,7 +6960,7 @@ pub fn run_app_with_options(
                         duration_ms,
                         ..
                     } => {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let active_window = cx
                                 .try_global::<ForegroundCoordinator>()
                                 .and_then(|c| c.active_window);
@@ -6956,7 +6987,7 @@ pub fn run_app_with_options(
         // App-level DesktopEvent pump: restores or toggles window from system tray or quits cleanly.
         cx.spawn(async move |cx: &mut AsyncApp| {
             while let Ok(event) = desktop_evt_rx.recv_async().await {
-                let res = cx.update(|cx| match event {
+                cx.update(|cx| match event {
                     DesktopEvent::ShowWindow => {
                         open_or_focus_main_window(cx);
                     }
@@ -7084,14 +7115,11 @@ pub fn run_app_with_options(
                         }
                     }
                 });
-                if res.is_err() {
-                    break;
-                }
             }
         })
         .detach();
 
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 let (
                     keep_alive,

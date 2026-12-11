@@ -72,8 +72,9 @@ impl PackManagerFormState {
         }
     }
 
-    pub fn focus_initial(&self, window: &mut Window, cx: &gpui::App) {
-        self.upload_shortcode_input.read(cx).focus(window);
+    pub fn focus_initial(&self, window: &mut Window, cx: &mut gpui::App) {
+        self.upload_shortcode_input
+            .update(cx, |input, cx| input.focus(window, cx));
     }
 }
 
@@ -434,7 +435,7 @@ pub fn render_pack_manager_modal(
                                                 cx,
                                                 |input, cx| {
                                                     input.set_text(sc_for_edit.clone(), cx);
-                                                    input.focus(window);
+                                                    input.focus(window, cx);
                                                 },
                                             );
                                             cx.notify();

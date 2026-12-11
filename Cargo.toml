@@ -9,7 +9,7 @@ members = [
     "crates/ratrix",
     "tests",
 ]
-exclude = ["vendor/xattr-compat", "vendor/webrtc-sys-build"]
+exclude = ["vendor/webrtc-sys-build"]
 
 [workspace.package]
 version = "0.2.1"
@@ -33,8 +33,9 @@ ratrix-media = { path = "crates/ratrix-media" }
 ratrix-rtc = { path = "crates/ratrix-rtc" }
 ratrix-ui = { path = "crates/ratrix-ui" }
 
-# Pinned exact GPUI version keeping all default Linux (Wayland/X11/Vulkan) and Windows rendering features intact
-gpui = { version = "=0.2.2" }
+# Pinned exact GPUI version keeping Linux (Wayland/X11/wgpu) and Windows rendering features intact
+gpui = { version = "=0.3.0" }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland", "x11"] }
 
 tokio = { version = "1", default-features = false, features = [
     "io-util",
@@ -52,14 +53,14 @@ claxon = "0.4"
 cpal = "0.18"
 hound = "3.5"
 lewton = { version = "0.10", default-features = false, features = ["ogg"] }
-livekit = { version = "0.12", default-features = false, features = ["native", "rustls-tls-webpki-roots"] }
-matrix-sdk = { version = "0.19", default-features = false, features = [
+livekit = { version = "0.13", default-features = false, features = ["native", "rustls-tls-webpki-roots"] }
+matrix-sdk = { version = "0.20", default-features = false, features = [
     "e2e-encryption",
     "experimental-send-custom-to-device",
     "sqlite",
     "rustls-aws-lc-rs",
 ] }
-matrix-sdk-store-encryption = { version = "0.19", default-features = false }
+matrix-sdk-store-encryption = { version = "0.20", default-features = false }
 mime = "0.3"
 mime_guess = "2"
 nanomp3 = "0.2"
@@ -86,13 +87,10 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
     "ansi",
 ] }
 
-# gpui 0.2.2 transitively pulls zed-async-tar 0.5.0-zed -> xattr 0.2.3 (from 2019),
-# which fails against libc >= 0.2.191 where Linux libc::ENOATTR was removed in favor of ENODATA.
 # livekit -> webrtc-sys bundles libwebrtc.a(pipewire_stubs.o) whose WEAK HIDDEN `pw_*` thunks
 # shadow system `libpipewire-0.3.so.0` and jump through NULL pointers; our `webrtc-sys-build`
 # patch sanitizes those stubs on Linux before `webrtc-sys` links `static=webrtc`.
 [patch.crates-io]
-xattr = { path = "vendor/xattr-compat" }
 webrtc-sys-build = { path = "vendor/webrtc-sys-build" }
 
 [profile.release]

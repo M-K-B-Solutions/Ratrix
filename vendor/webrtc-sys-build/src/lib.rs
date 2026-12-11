@@ -39,7 +39,7 @@ use regex::Regex;
 use reqwest::StatusCode;
 
 pub const SCRATH_PATH: &str = "livekit_webrtc";
-pub const WEBRTC_TAG: &str = "webrtc-a545de4";
+pub const WEBRTC_TAG: &str = "webrtc-a6e4448";
 pub const IGNORE_DEFINES: [&str; 2] = ["CR_CLANG_REVISION", "CR_XCODE_VERSION"];
 
 #[cfg(target_os = "linux")]

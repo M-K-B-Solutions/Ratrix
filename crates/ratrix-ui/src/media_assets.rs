@@ -1,4 +1,4 @@
-//! Non-blocking off-thread image decoding and bounded GPU sprite-atlas LRU (`gpui = "=0.2.2"`).
+//! Non-blocking off-thread image decoding and bounded GPU sprite-atlas LRU (`gpui = "=0.3.0"`).
 //!
 //! Raw compressed bytes arrive out-of-band via `CoreEvent::PublicMediaLoaded`, decode and
 //! downscale on `cx.background_executor()`, and upload into `gpui::RenderImage`. Evicted,
@@ -265,7 +265,7 @@ pub fn probe_image_dimensions(bytes: &[u8]) -> Result<(u32, u32, String), String
 /// Decodes compressed PNG/JPEG/GIF/WebP bytes off-thread into a BGRA `Arc<RenderImage>`.
 ///
 /// Rejects decompression bombs, caps animated frames, downscales oversized assets to `max_edge_px`,
-/// and performs the RGBA -> BGRA channel swap required by GPUI `0.2.2`.
+/// and performs the RGBA -> BGRA channel swap required by GPUI `0.3.0`.
 pub fn decode_bytes_to_render_image(
     bytes: &[u8],
     max_edge_px: u32,

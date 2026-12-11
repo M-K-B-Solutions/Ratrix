@@ -183,7 +183,8 @@ pub fn render_layout_b(
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 this.dispatch(CoreCommand::SelectRoom(room_id.clone()));
                 if !show_call_stage || this.state().right_chat_drawer_open {
-                    this.composer_input.read(cx).focus(window);
+                    this.composer_input
+                        .update(cx, |input, cx| input.focus(window, cx));
                 }
                 if !is_invited {
                     this.maybe_join_voice_on_double_click(&room_id, is_voice, ev.click_count());

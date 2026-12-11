@@ -1375,7 +1375,7 @@ pub fn render_room_chat_pane(
                                                     this.dispatch(CoreCommand::SetReplyTarget(
                                                         None,
                                                     ));
-                                                    this.composer_input.read(cx).focus(window);
+                                                    this.composer_input.update(cx, |input, cx| input.focus(window, cx));
                                                 })),
                                         ),
                                 )
@@ -2597,7 +2597,8 @@ fn render_timeline_event_row_inner(
             )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_thread(root_id.clone(), cx);
-                this.thread_composer_input.read(cx).focus(window);
+                this.thread_composer_input
+                    .update(cx, |input, cx| input.focus(window, cx));
             }))
         })
     } else {
@@ -2929,7 +2930,8 @@ fn render_timeline_event_row_inner(
                                 this.dispatch(CoreCommand::SetReplyTarget(Some(
                                     ev_for_reply.clone(),
                                 )));
-                                this.composer_input.read(cx).focus(window);
+                                this.composer_input
+                                    .update(cx, |input, cx| input.focus(window, cx));
                             },
                         )),
                     )
@@ -2941,7 +2943,8 @@ fn render_timeline_event_row_inner(
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.open_thread(ev_for_thread.clone(), cx);
-                                this.thread_composer_input.read(cx).focus(window);
+                                this.thread_composer_input
+                                    .update(cx, |input, cx| input.focus(window, cx));
                             },
                         )),
                     )

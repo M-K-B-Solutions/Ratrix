@@ -1,4 +1,4 @@
-//! `matrix-sdk` (`0.19`) + `vodozemac` + encrypted SQLite implementation of [`MatrixBackend`].
+//! `matrix-sdk` (`0.20`) + `vodozemac` + encrypted SQLite implementation of [`MatrixBackend`].
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -49,7 +49,7 @@ use matrix_sdk::{
                 search::search_events::v3 as search_events_v3,
                 session::get_login_types::v3::LoginType,
                 space::get_hierarchy::v1 as space_hierarchy_v1,
-                sync::sync_events::v5 as sliding_sync_v5,
+                sync::sync_events::msc4186 as sliding_sync_v5,
                 uiaa,
             },
             error::ErrorKind,
@@ -5181,8 +5181,10 @@ enum SlidingSyncErrorAction {
 }
 
 fn select_sync_transport_mode(supported: &SupportedVersions) -> SyncTransportMode {
-    match SlidingSyncVersionBuilder::DiscoverNative.build(Some(supported)) {
-        Ok(SlidingSyncVersion::Native) => SyncTransportMode::NativeSlidingSync,
+    match SlidingSyncVersionBuilder::Discover.build(Some(supported)) {
+        Ok(SlidingSyncVersion::Stable | SlidingSyncVersion::Unstable) => {
+            SyncTransportMode::NativeSlidingSync
+        }
         Ok(SlidingSyncVersion::None) | Err(_) => SyncTransportMode::LegacySyncV2,
     }
 }
@@ -5201,10 +5203,10 @@ fn build_native_sliding_sync_extensions() -> (
     sliding_sync_v5::request::AccountData,
 ) {
     let mut e2ee = sliding_sync_v5::request::E2EE::default();
-    e2ee.enabled = Some(true);
+    e2ee.enabled = true;
 
     let mut to_device = sliding_sync_v5::request::ToDevice::default();
-    to_device.enabled = Some(true);
+    to_device.enabled = true;
 
     let mut account_data = sliding_sync_v5::request::AccountData::default();
     account_data.enabled = Some(true);
@@ -5698,9 +5700,14 @@ async fn build_native_sliding_sync(
     let mut receipts = sliding_sync_v5::request::Receipts::default();
     receipts.enabled = Some(true);
 
+    let supported = client.supported_versions().await?;
+    let version = SlidingSyncVersionBuilder::Discover
+        .build(Some(&supported))
+        .unwrap_or(SlidingSyncVersion::Unstable);
+
     client
         .sliding_sync("ratrix-main")?
-        .version(SlidingSyncVersion::Native)
+        .version(version)
         .with_e2ee_extension(e2ee)
         .with_to_device_extension(to_device)
         .with_account_data_extension(account_data)
@@ -7367,6 +7374,7 @@ async fn stream_bounded_mxc_download(
     let url = build_mxc_download_url(&client.homeserver(), mxc_uri, use_auth)?;
     let mut req = client
         .http_client()
+        .raw()
         .get(url)
         .timeout(Duration::from_secs(PUBLIC_MEDIA_DOWNLOAD_TIMEOUT_SECS));
     if use_auth {
@@ -7661,8 +7669,8 @@ mod tests {
     #[test]
     fn native_sliding_sync_extensions_enable_e2ee_to_device_and_account_data() {
         let (e2ee, to_device, account_data) = build_native_sliding_sync_extensions();
-        assert_eq!(e2ee.enabled, Some(true));
-        assert_eq!(to_device.enabled, Some(true));
+        assert!(e2ee.enabled);
+        assert!(to_device.enabled);
         assert!(
             to_device.since.is_none(),
             "to_device.since must be restored solely from MSC4186 crypto store state"

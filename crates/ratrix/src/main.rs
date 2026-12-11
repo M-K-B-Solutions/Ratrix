@@ -1,7 +1,7 @@
 //! Composition root for the `ratrix` native desktop binary.
 //!
 //! Enforces the Tokio / GPUI concurrency boundary:
-//! - Resolves & applies startup UI GPU preferences (`ZED_DEVICE_ID` on Linux via `/sys/class/drm`,
+//! - Resolves & applies startup UI GPU preferences (`GPUI_DEVICE_ID` on Linux via `/sys/class/drm`,
 //!   `UserGpuPreferences` on Windows) strictly single-threaded BEFORE probing Vulkan/DXGI or
 //!   spawning the background Tokio runtime.
 //! - Spawns a dedicated background multi-threaded Tokio runtime hosting `ratrix-core`

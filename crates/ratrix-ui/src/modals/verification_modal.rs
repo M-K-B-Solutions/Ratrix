@@ -38,9 +38,9 @@ impl VerificationFormState {
         }
     }
 
-    pub fn focus_initial(&self, window: &mut Window, cx: &App) {
+    pub fn focus_initial(&self, window: &mut Window, cx: &mut App) {
         let handle = self.target_user_input.read(cx).focus_handle(cx);
-        window.focus(&handle);
+        window.focus(&handle, cx);
     }
 
     pub fn handle_field_event(
@@ -66,13 +66,13 @@ impl VerificationFormState {
         }
     }
 
-    fn focus_by_index(&self, idx: usize, window: &mut Window, cx: &App) {
+    fn focus_by_index(&self, idx: usize, window: &mut Window, cx: &mut App) {
         let handle = match idx {
             0 => self.bootstrap_password_input.read(cx).focus_handle(cx),
             1 => self.target_user_input.read(cx).focus_handle(cx),
             _ => self.target_device_input.read(cx).focus_handle(cx),
         };
-        window.focus(&handle);
+        window.focus(&handle, cx);
     }
 }
 

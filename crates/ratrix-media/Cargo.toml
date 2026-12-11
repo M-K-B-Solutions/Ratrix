@@ -27,7 +27,7 @@ tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = { version = "0.38", default-features = false, features = ["loaded"] }
-ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast", "global_shortcuts"] }
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "screencast", "global_shortcuts"] }
 futures-util.workspace = true
 libloading = "0.8"
 pipewire = { version = "0.10", features = ["v0_3_44"] }

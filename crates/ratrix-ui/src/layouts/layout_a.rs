@@ -95,7 +95,8 @@ pub fn render_layout_a(
             })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.dispatch(CoreCommand::SelectSpace(space_id.clone()));
-                this.composer_input.read(cx).focus(window);
+                this.composer_input
+                    .update(cx, |input, cx| input.focus(window, cx));
             }))
             .child(
                 div()
@@ -756,7 +757,8 @@ fn render_text_room_row(
         .text_color(mono_rgb(fg))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.dispatch(CoreCommand::SelectRoom(room_id.clone()));
-            this.composer_input.read(cx).focus(window);
+            this.composer_input
+                .update(cx, |input, cx| input.focus(window, cx));
         }))
         .on_mouse_down(
             MouseButton::Right,

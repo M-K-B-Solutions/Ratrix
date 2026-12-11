@@ -180,7 +180,8 @@ pub fn render_thread_drawer(
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.dispatch(CoreCommand::SelectThread(None));
-                        this.composer_input.read(cx).focus(window);
+                        this.composer_input
+                            .update(cx, |input, cx| input.focus(window, cx));
                     })),
                 ),
         )
