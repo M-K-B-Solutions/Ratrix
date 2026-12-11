@@ -557,6 +557,33 @@ pub enum RoomKind {
     Voice,
 }
 
+/// Channel modality when creating a new channel inside a Space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SpaceChannelKind {
+    Text,
+    Voice,
+}
+
+impl From<SpaceChannelKind> for RoomKind {
+    #[inline]
+    fn from(kind: SpaceChannelKind) -> Self {
+        match kind {
+            SpaceChannelKind::Text => Self::Text,
+            SpaceChannelKind::Voice => Self::Voice,
+        }
+    }
+}
+
+impl From<RoomKind> for SpaceChannelKind {
+    #[inline]
+    fn from(kind: RoomKind) -> Self {
+        match kind {
+            RoomKind::Text => Self::Text,
+            RoomKind::Voice => Self::Voice,
+        }
+    }
+}
+
 /// Membership status of the remote peer in a joined 1:1 Direct Message room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DmPeerStatus {
@@ -593,6 +620,31 @@ pub struct SpaceChildPreview {
     pub is_voice: bool,
     pub via: Vec<String>,
     pub member_count: Option<u64>,
+}
+
+/// Active `m.space.child` entry surfaced in [`SpaceSettingsSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceChildInfo {
+    pub room_id: String,
+    pub name: String,
+    pub is_voice: bool,
+    pub order: Option<String>,
+    pub suggested: bool,
+    pub via: Vec<String>,
+}
+
+/// Cached per-Space settings & child channel organization snapshot for Space Settings UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceSettingsSnapshot {
+    pub space_id: String,
+    pub name: String,
+    pub topic: String,
+    pub avatar_url: Option<String>,
+    pub can_edit_profile: bool,
+    pub can_manage_children: bool,
+    pub children: Vec<SpaceChildInfo>,
+    pub busy: bool,
+    pub last_error: Option<String>,
 }
 
 /// Extracts the localpart from a Matrix MXID (`@alice:example.org` -> `alice`).
@@ -1444,6 +1496,30 @@ pub fn compute_room_settings_permissions(
         can_edit_aliases: can_send_state("m.room.canonical_alias"),
         can_enable_encryption: can_send_state("m.room.encryption"),
     }
+}
+
+/// Computes `(can_edit_profile, can_manage_children)` for a Space from the local user's
+/// power level, `state_default`, and per-state-event overrides.
+///
+/// - `can_edit_profile`: power to send `m.room.name`, `m.room.topic`, or `m.room.avatar`.
+/// - `can_manage_children`: power to send `m.space.child`.
+pub fn compute_space_settings_permissions(
+    local_power_level: i64,
+    state_default: i64,
+    event_levels: &BTreeMap<String, i64>,
+) -> (bool, bool) {
+    let can_send_state = |event_type: &str| {
+        let required = event_levels
+            .get(event_type)
+            .copied()
+            .unwrap_or(state_default);
+        local_power_level >= required
+    };
+    let can_edit_profile = can_send_state("m.room.name")
+        || can_send_state("m.room.topic")
+        || can_send_state("m.room.avatar");
+    let can_manage_children = can_send_state("m.space.child");
+    (can_edit_profile, can_manage_children)
 }
 
 /// Active typing participant in a room (`m.typing`).
@@ -2448,6 +2524,53 @@ mod tests {
         };
         let json = serde_json::to_string(&snapshot).unwrap();
         let decoded: RoomSettingsSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, snapshot);
+    }
+
+    #[test]
+    fn space_settings_snapshot_serde_and_permissions() {
+        let mut overrides = BTreeMap::new();
+        assert_eq!(
+            compute_space_settings_permissions(50, 50, &overrides),
+            (true, true)
+        );
+        assert_eq!(
+            compute_space_settings_permissions(0, 50, &overrides),
+            (false, false)
+        );
+        overrides.insert("m.space.child".to_owned(), 75);
+        assert_eq!(
+            compute_space_settings_permissions(50, 50, &overrides),
+            (true, false)
+        );
+        overrides.insert("m.room.name".to_owned(), 100);
+        overrides.insert("m.room.topic".to_owned(), 100);
+        overrides.insert("m.room.avatar".to_owned(), 50);
+        assert_eq!(
+            compute_space_settings_permissions(50, 50, &overrides),
+            (true, false)
+        );
+
+        let snapshot = SpaceSettingsSnapshot {
+            space_id: "!space:matrix.org".to_owned(),
+            name: "Ops".to_owned(),
+            topic: "Infra".to_owned(),
+            avatar_url: Some("mxc://matrix.org/space".to_owned()),
+            can_edit_profile: true,
+            can_manage_children: true,
+            children: vec![SpaceChildInfo {
+                room_id: "!general:matrix.org".to_owned(),
+                name: "general".to_owned(),
+                is_voice: false,
+                order: Some("O".to_owned()),
+                suggested: true,
+                via: vec!["matrix.org".to_owned()],
+            }],
+            busy: false,
+            last_error: None,
+        };
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let decoded: SpaceSettingsSnapshot = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, snapshot);
     }
 

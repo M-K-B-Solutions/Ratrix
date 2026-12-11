@@ -14,6 +14,7 @@ pub mod oauth_callback;
 pub mod protocol;
 pub mod session_envelope;
 pub mod soundboard_pack;
+pub mod space_order;
 pub mod state;
 
 pub use actor::{
@@ -23,9 +24,9 @@ pub use actor::{
 #[cfg(feature = "sdk")]
 pub use backend::MatrixSdkBackend;
 pub use backend::{
-    BackendError, CreateRoomRequest, DownloadedAttachment, EditMessageRequest, LoginConfig,
-    MatrixBackend, NoopMatrixBackend, OAuthLoginConfig, PaginatedBatch, RestoreConfig,
-    SendAttachmentRequest, SendMessageRequest, SendStickerRequest,
+    BackendError, CreateRoomRequest, CreateSpaceChannelRequest, DownloadedAttachment,
+    EditMessageRequest, LoginConfig, MatrixBackend, NoopMatrixBackend, OAuthLoginConfig,
+    PaginatedBatch, RestoreConfig, SendAttachmentRequest, SendMessageRequest, SendStickerRequest,
 };
 pub use cache::{
     CacheError, CacheSettings, CacheStats, CachedPrivateAttachment, CachedPublicBlob,
@@ -35,22 +36,23 @@ pub use cache::{
 };
 pub use domain::{
     can_user_pin_events, classify_member_role, compute_room_settings_permissions,
-    extract_mentioned_user_ids, format_display_label, format_typing_summary,
-    format_user_facing_error, merge_room_search_results, message_mentions_user, mxid_localpart,
-    normalize_user_search_query, parse_matrix_join_target, parse_space_invite_input,
-    search_timeline_messages, should_emit_desktop_notification, sort_account_devices,
-    sort_room_members, validate_matrix_user_id, validate_room_alias, validate_room_id,
-    validate_space_avatar_bytes, validate_space_invite_list, zeroize_string, AccountDeviceItem,
-    AccountProfileSnapshot, ActiveVerificationState, AttachmentMeta, AuthState, DeliveryState,
-    DmPeerStatus, E2eeBannerState, HomeserverAuthDiscovery, LayoutMode, ParsedMatrixJoinTarget,
-    PendingEdit, PendingInvite, PinnedMessageItem, ReactionGroup, RecoveryState, RecoveryStateKind,
-    RecoveryStatusSnapshot, RedactedSecret, ReplyPreview, RoomAliasAction, RoomItem,
-    RoomJoinRuleMode, RoomKind, RoomMemberItem, RoomMemberMembership, RoomMemberRole,
-    RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomReadState, RoomSearchResult,
-    RoomSearchSource, RoomSearchState, RoomSettingsPermissions, RoomSettingsSnapshot,
-    RoomTimelineState, SasEmoji, SecretString, SessionMeta, SpaceChildPreview, SpaceItem,
-    StickerMeta, SyncLifecycle, SystemSettings, ThreadSummary, TimelineEventItem, TimelinePayload,
-    TypingUser, UserSearchResult, VerificationPhase, VerificationSession, VerificationStage,
+    compute_space_settings_permissions, extract_mentioned_user_ids, format_display_label,
+    format_typing_summary, format_user_facing_error, merge_room_search_results,
+    message_mentions_user, mxid_localpart, normalize_user_search_query, parse_matrix_join_target,
+    parse_space_invite_input, search_timeline_messages, should_emit_desktop_notification,
+    sort_account_devices, sort_room_members, validate_matrix_user_id, validate_room_alias,
+    validate_room_id, validate_space_avatar_bytes, validate_space_invite_list, zeroize_string,
+    AccountDeviceItem, AccountProfileSnapshot, ActiveVerificationState, AttachmentMeta, AuthState,
+    DeliveryState, DmPeerStatus, E2eeBannerState, HomeserverAuthDiscovery, LayoutMode,
+    ParsedMatrixJoinTarget, PendingEdit, PendingInvite, PinnedMessageItem, ReactionGroup,
+    RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, RedactedSecret, ReplyPreview,
+    RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind, RoomMemberItem, RoomMemberMembership,
+    RoomMemberRole, RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomReadState,
+    RoomSearchResult, RoomSearchSource, RoomSearchState, RoomSettingsPermissions,
+    RoomSettingsSnapshot, RoomTimelineState, SasEmoji, SecretString, SessionMeta, SpaceChannelKind,
+    SpaceChildInfo, SpaceChildPreview, SpaceItem, SpaceSettingsSnapshot, StickerMeta,
+    SyncLifecycle, SystemSettings, ThreadSummary, TimelineEventItem, TimelinePayload, TypingUser,
+    UserSearchResult, VerificationPhase, VerificationSession, VerificationStage,
     DEFAULT_USER_SEARCH_LIMIT, MAX_MXID_LEN, MAX_SPACE_AVATAR_BYTES, MAX_USER_SEARCH_LIMIT,
     MAX_USER_SEARCH_QUERY_CHARS, SYNTHETIC_DM_SPACE_ID,
 };
@@ -84,5 +86,11 @@ pub use soundboard_pack::{
     ResolvedRoomSoundboard, ResolvedSoundboardClip, ResolvedSoundboardPackView,
     SoundboardClipEntry, SoundboardPack, ACCOUNT_SOUNDBOARD_ROOMS_EVENT_TYPE,
     MAX_SOUNDBOARD_UPLOAD_BYTES, ROOM_SOUNDBOARD_EVENT_TYPE,
+};
+pub use space_order::{
+    compare_space_child_order, compute_reorder_updates, generate_balanced_order_keys,
+    is_valid_space_order, next_append_order_key, order_key_between,
+    sort_topology_rooms_by_space_order, SpaceOrderEntry, SpaceOrderUpdate, SPACE_ORDER_MAX_BYTE,
+    SPACE_ORDER_MAX_LEN, SPACE_ORDER_MIN_BYTE,
 };
 pub use state::AppState;

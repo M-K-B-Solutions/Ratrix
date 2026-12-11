@@ -12,7 +12,8 @@ use crate::{
         AccountDeviceItem, AccountProfileSnapshot, HomeserverAuthDiscovery, RecoveryStatusSnapshot,
         RedactedSecret, RoomAliasAction, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot,
         RoomNotificationMode, RoomPinnedSnapshot, RoomSearchResult, RoomSettingsSnapshot,
-        SecretString, SessionMeta, SpaceChildPreview, TimelineEventItem, UserSearchResult,
+        SecretString, SessionMeta, SpaceChannelKind, SpaceChildPreview, SpaceSettingsSnapshot,
+        TimelineEventItem, UserSearchResult,
     },
     image_pack::ImagePack,
     protocol::BackendEvent,
@@ -114,6 +115,16 @@ pub struct CreateRoomRequest {
     pub encrypted: bool,
     pub is_direct: bool,
     pub invite_user_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateSpaceChannelRequest {
+    pub space_id: String,
+    pub name: String,
+    pub topic: Option<String>,
+    pub kind: SpaceChannelKind,
+    pub encrypted: bool,
+    pub suggested: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -242,6 +253,64 @@ pub trait MatrixBackend: Send + Sync + 'static {
         &self,
         space_id: &str,
     ) -> impl Future<Output = Result<Vec<SpaceChildPreview>, BackendError>> + Send;
+
+    fn fetch_space_settings(
+        &self,
+        _space_id: &str,
+    ) -> impl Future<Output = Result<SpaceSettingsSnapshot, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn update_space_avatar(
+        &self,
+        _space_id: &str,
+        _data: Vec<u8>,
+        _mime_type: String,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn create_space_channel(
+        &self,
+        _req: CreateSpaceChannelRequest,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn add_space_child(
+        &self,
+        _space_id: &str,
+        _child_room_id: &str,
+        _suggested: bool,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn remove_space_child(
+        &self,
+        _space_id: &str,
+        _child_room_id: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn reorder_space_child(
+        &self,
+        _space_id: &str,
+        _child_room_id: &str,
+        _new_index: usize,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn set_space_child_suggested(
+        &self,
+        _space_id: &str,
+        _child_room_id: &str,
+        _suggested: bool,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
 
     fn create_room(
         &self,
@@ -701,6 +770,64 @@ impl MatrixBackend for NoopMatrixBackend {
         &self,
         _space_id: &str,
     ) -> Result<Vec<SpaceChildPreview>, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn fetch_space_settings(
+        &self,
+        _space_id: &str,
+    ) -> Result<SpaceSettingsSnapshot, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn update_space_avatar(
+        &self,
+        _space_id: &str,
+        _data: Vec<u8>,
+        _mime_type: String,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn create_space_channel(
+        &self,
+        _req: CreateSpaceChannelRequest,
+    ) -> Result<String, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn add_space_child(
+        &self,
+        _space_id: &str,
+        _child_room_id: &str,
+        _suggested: bool,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn remove_space_child(
+        &self,
+        _space_id: &str,
+        _child_room_id: &str,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn reorder_space_child(
+        &self,
+        _space_id: &str,
+        _child_room_id: &str,
+        _new_index: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn set_space_child_suggested(
+        &self,
+        _space_id: &str,
+        _child_room_id: &str,
+        _suggested: bool,
+    ) -> Result<(), BackendError> {
         Err(BackendError::NotAuthenticated)
     }
 

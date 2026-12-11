@@ -9,9 +9,9 @@ use tokio::{
 
 use crate::{
     backend::{
-        BackendError, CreateRoomRequest, EditMessageRequest, LoginConfig, MatrixBackend,
-        OAuthLoginConfig, RestoreConfig, SendAttachmentRequest, SendMessageRequest,
-        SendStickerRequest,
+        BackendError, CreateRoomRequest, CreateSpaceChannelRequest, EditMessageRequest,
+        LoginConfig, MatrixBackend, OAuthLoginConfig, RestoreConfig, SendAttachmentRequest,
+        SendMessageRequest, SendStickerRequest,
     },
     cache::SplitMediaCache,
     image_pack::{ImagePack, ImagePackEntry},
@@ -858,8 +858,11 @@ fn spawn_backend_effect<B: MatrixBackend>(
                 space_id,
                 name,
                 topic,
-            } => {
-                if let Err(err) = backend.update_space_profile(&space_id, name, topic).await {
+            } => match backend.update_space_profile(&space_id, name, topic).await {
+                Ok(()) => {
+                    refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                }
+                Err(err) => {
                     let _ = evt_tx
                         .send_async(BackendEvent::Error {
                             scope: "update_space_profile".to_owned(),
@@ -867,35 +870,50 @@ fn spawn_backend_effect<B: MatrixBackend>(
                         })
                         .await;
                 }
-            }
+            },
             BackendEffect::SetSpaceAvatar { space_id, path } => {
-                if let Err(err) = backend.set_space_avatar(&space_id, path).await {
-                    let _ = evt_tx
-                        .send_async(BackendEvent::Error {
-                            scope: "set_space_avatar".to_owned(),
-                            message: err.to_string(),
-                        })
-                        .await;
+                match backend.set_space_avatar(&space_id, path).await {
+                    Ok(()) => {
+                        refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "set_space_avatar".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
                 }
             }
             BackendEffect::AddRoomToSpace { space_id, room_id } => {
-                if let Err(err) = backend.add_room_to_space(&space_id, &room_id).await {
-                    let _ = evt_tx
-                        .send_async(BackendEvent::Error {
-                            scope: "add_room_to_space".to_owned(),
-                            message: err.to_string(),
-                        })
-                        .await;
+                match backend.add_room_to_space(&space_id, &room_id).await {
+                    Ok(()) => {
+                        refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "add_room_to_space".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
                 }
             }
             BackendEffect::RemoveRoomFromSpace { space_id, room_id } => {
-                if let Err(err) = backend.remove_room_from_space(&space_id, &room_id).await {
-                    let _ = evt_tx
-                        .send_async(BackendEvent::Error {
-                            scope: "remove_room_from_space".to_owned(),
-                            message: err.to_string(),
-                        })
-                        .await;
+                match backend.remove_room_from_space(&space_id, &room_id).await {
+                    Ok(()) => {
+                        refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "remove_room_from_space".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
                 }
             }
             BackendEffect::LeaveSpace { space_id } => {
@@ -927,6 +945,135 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     }
                 }
             }
+            BackendEffect::FetchSpaceSettings { space_id } => {
+                refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+            }
+            BackendEffect::UpdateSpaceAvatar {
+                space_id,
+                data,
+                mime_type,
+            } => match backend
+                .update_space_avatar(&space_id, data, mime_type)
+                .await
+            {
+                Ok(()) => {
+                    refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "update_space_avatar".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
+            BackendEffect::CreateSpaceChannel {
+                space_id,
+                name,
+                topic,
+                kind,
+                encrypted,
+                suggested,
+            } => {
+                let req = CreateSpaceChannelRequest {
+                    space_id: space_id.clone(),
+                    name,
+                    topic,
+                    kind,
+                    encrypted,
+                    suggested,
+                };
+                match backend.create_space_channel(req).await {
+                    Ok(_room_id) => {
+                        refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "create_space_channel".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::AddSpaceChild {
+                space_id,
+                child_room_id,
+                suggested,
+            } => match backend
+                .add_space_child(&space_id, &child_room_id, suggested)
+                .await
+            {
+                Ok(()) => {
+                    refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "add_space_child".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
+            BackendEffect::RemoveSpaceChild {
+                space_id,
+                child_room_id,
+            } => match backend.remove_space_child(&space_id, &child_room_id).await {
+                Ok(()) => {
+                    refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "remove_space_child".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
+            BackendEffect::ReorderSpaceChild {
+                space_id,
+                child_room_id,
+                new_index,
+            } => match backend
+                .reorder_space_child(&space_id, &child_room_id, new_index)
+                .await
+            {
+                Ok(()) => {
+                    refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "reorder_space_child".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
+            BackendEffect::SetSpaceChildSuggested {
+                space_id,
+                child_room_id,
+                suggested,
+            } => match backend
+                .set_space_child_suggested(&space_id, &child_room_id, suggested)
+                .await
+            {
+                Ok(()) => {
+                    refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "set_space_child_suggested".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
             BackendEffect::CreateRoom {
                 name,
                 topic,
@@ -2224,6 +2371,28 @@ async fn refresh_and_emit_room_settings<B: MatrixBackend>(
     }
 }
 
+async fn refresh_and_emit_space_settings<B: MatrixBackend>(
+    backend: &B,
+    evt_tx: &flume::Sender<BackendEvent>,
+    space_id: String,
+) {
+    match backend.fetch_space_settings(&space_id).await {
+        Ok(snapshot) => {
+            let _ = evt_tx
+                .send_async(BackendEvent::SpaceSettingsLoaded(snapshot))
+                .await;
+        }
+        Err(err) => {
+            let _ = evt_tx
+                .send_async(BackendEvent::Error {
+                    scope: "fetch_space_settings".to_owned(),
+                    message: err.to_string(),
+                })
+                .await;
+        }
+    }
+}
+
 async fn refresh_and_emit_pinned_messages<B: MatrixBackend>(
     backend: &B,
     evt_tx: &flume::Sender<BackendEvent>,
@@ -2326,9 +2495,9 @@ mod tests {
             PackActorMsg, PackCoordinator, PackWriteOp, MAX_PRIVATE_IMAGE_PREVIEW_BYTES,
         },
         backend::{
-            BackendError, CreateRoomRequest, DownloadedAttachment, EditMessageRequest, LoginConfig,
-            MatrixBackend, OAuthLoginConfig, PaginatedBatch, RestoreConfig, SendAttachmentRequest,
-            SendMessageRequest, SendStickerRequest,
+            BackendError, CreateRoomRequest, CreateSpaceChannelRequest, DownloadedAttachment,
+            EditMessageRequest, LoginConfig, MatrixBackend, OAuthLoginConfig, PaginatedBatch,
+            RestoreConfig, SendAttachmentRequest, SendMessageRequest, SendStickerRequest,
         },
         cache::SplitMediaCache,
         domain::{AuthState, E2eeBannerState, LayoutMode, SessionMeta, SyncLifecycle},
@@ -2362,6 +2531,10 @@ mod tests {
         mock_room_settings:
             StdMutex<std::collections::HashMap<String, crate::domain::RoomSettingsSnapshot>>,
         fail_room_settings_op: StdMutex<Option<String>>,
+        mock_space_settings:
+            StdMutex<std::collections::HashMap<String, crate::domain::SpaceSettingsSnapshot>>,
+        fail_space_settings_op: StdMutex<Option<String>>,
+        next_space_channel_seq: AtomicUsize,
         recorded_typing: StdMutex<Vec<(String, bool)>>,
         recorded_read_marks: StdMutex<Vec<(String, Option<String>)>>,
         mock_search_results: StdMutex<MockSearchResultsMap>,
@@ -2544,6 +2717,290 @@ mod tests {
                 .get(space_id)
                 .cloned()
                 .unwrap_or_default())
+        }
+
+        async fn fetch_space_settings(
+            &self,
+            space_id: &str,
+        ) -> Result<crate::domain::SpaceSettingsSnapshot, BackendError> {
+            if let Some(ref msg) = *self
+                .fail_space_settings_op
+                .lock()
+                .expect("lock fail_space_settings_op")
+            {
+                return Err(BackendError::Protocol(msg.clone()));
+            }
+            let map = self
+                .mock_space_settings
+                .lock()
+                .expect("lock mock_space_settings");
+            Ok(map
+                .get(space_id)
+                .cloned()
+                .unwrap_or_else(|| crate::domain::SpaceSettingsSnapshot {
+                    space_id: space_id.to_owned(),
+                    name: "Mock Space".to_owned(),
+                    topic: String::new(),
+                    avatar_url: None,
+                    can_edit_profile: true,
+                    can_manage_children: true,
+                    children: Vec::new(),
+                    busy: false,
+                    last_error: None,
+                }))
+        }
+
+        async fn update_space_avatar(
+            &self,
+            space_id: &str,
+            data: Vec<u8>,
+            mime_type: String,
+        ) -> Result<(), BackendError> {
+            if let Some(ref msg) = *self
+                .fail_space_settings_op
+                .lock()
+                .expect("lock fail_space_settings_op")
+            {
+                return Err(BackendError::Protocol(msg.clone()));
+            }
+            self.recorded_space_ops
+                .lock()
+                .expect("lock recorded_space_ops")
+                .push(format!(
+                    "update_avatar:{space_id}:{mime_type}:{}",
+                    data.len()
+                ));
+            if let Some(snap) = self
+                .mock_space_settings
+                .lock()
+                .expect("lock mock_space_settings")
+                .get_mut(space_id)
+            {
+                snap.avatar_url = Some(format!("mxc://localhost:8008/avatar-{}", data.len()));
+            }
+            Ok(())
+        }
+
+        async fn create_space_channel(
+            &self,
+            req: CreateSpaceChannelRequest,
+        ) -> Result<String, BackendError> {
+            if let Some(ref msg) = *self
+                .fail_space_settings_op
+                .lock()
+                .expect("lock fail_space_settings_op")
+            {
+                return Err(BackendError::Protocol(msg.clone()));
+            }
+            let seq = self.next_space_channel_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let room_id = format!("!chan{seq}:localhost:8008");
+            self.recorded_space_ops
+                .lock()
+                .expect("lock recorded_space_ops")
+                .push(format!(
+                    "create_channel:{}:{}:{:?}:{}:{}",
+                    req.space_id, req.name, req.kind, req.encrypted, req.suggested
+                ));
+            let mut map = self
+                .mock_space_settings
+                .lock()
+                .expect("lock mock_space_settings");
+            let snap = map.entry(req.space_id.clone()).or_insert_with(|| {
+                crate::domain::SpaceSettingsSnapshot {
+                    space_id: req.space_id.clone(),
+                    name: "Mock Space".to_owned(),
+                    topic: String::new(),
+                    avatar_url: None,
+                    can_edit_profile: true,
+                    can_manage_children: true,
+                    children: Vec::new(),
+                    busy: false,
+                    last_error: None,
+                }
+            });
+            let order_refs: Vec<Option<&str>> =
+                snap.children.iter().map(|c| c.order.as_deref()).collect();
+            let order = crate::space_order::next_append_order_key(&order_refs);
+            snap.children.push(crate::domain::SpaceChildInfo {
+                room_id: room_id.clone(),
+                name: req.name,
+                is_voice: req.kind == crate::domain::SpaceChannelKind::Voice,
+                order,
+                suggested: req.suggested,
+                via: vec!["localhost:8008".to_owned()],
+            });
+            Ok(room_id)
+        }
+
+        async fn add_space_child(
+            &self,
+            space_id: &str,
+            child_room_id: &str,
+            suggested: bool,
+        ) -> Result<(), BackendError> {
+            if let Some(ref msg) = *self
+                .fail_space_settings_op
+                .lock()
+                .expect("lock fail_space_settings_op")
+            {
+                return Err(BackendError::Protocol(msg.clone()));
+            }
+            self.recorded_space_ops
+                .lock()
+                .expect("lock recorded_space_ops")
+                .push(format!("add_child:{space_id}:{child_room_id}:{suggested}"));
+            let mut map = self
+                .mock_space_settings
+                .lock()
+                .expect("lock mock_space_settings");
+            let snap = map.entry(space_id.to_owned()).or_insert_with(|| {
+                crate::domain::SpaceSettingsSnapshot {
+                    space_id: space_id.to_owned(),
+                    name: "Mock Space".to_owned(),
+                    topic: String::new(),
+                    avatar_url: None,
+                    can_edit_profile: true,
+                    can_manage_children: true,
+                    children: Vec::new(),
+                    busy: false,
+                    last_error: None,
+                }
+            });
+            if let Some(existing) = snap
+                .children
+                .iter_mut()
+                .find(|c| c.room_id == child_room_id)
+            {
+                existing.suggested = suggested;
+            } else {
+                let order_refs: Vec<Option<&str>> =
+                    snap.children.iter().map(|c| c.order.as_deref()).collect();
+                let order = crate::space_order::next_append_order_key(&order_refs);
+                snap.children.push(crate::domain::SpaceChildInfo {
+                    room_id: child_room_id.to_owned(),
+                    name: child_room_id.to_owned(),
+                    is_voice: false,
+                    order,
+                    suggested,
+                    via: vec!["localhost:8008".to_owned()],
+                });
+            }
+            Ok(())
+        }
+
+        async fn remove_space_child(
+            &self,
+            space_id: &str,
+            child_room_id: &str,
+        ) -> Result<(), BackendError> {
+            if let Some(ref msg) = *self
+                .fail_space_settings_op
+                .lock()
+                .expect("lock fail_space_settings_op")
+            {
+                return Err(BackendError::Protocol(msg.clone()));
+            }
+            self.recorded_space_ops
+                .lock()
+                .expect("lock recorded_space_ops")
+                .push(format!("remove_child:{space_id}:{child_room_id}"));
+            if let Some(snap) = self
+                .mock_space_settings
+                .lock()
+                .expect("lock mock_space_settings")
+                .get_mut(space_id)
+            {
+                snap.children.retain(|c| c.room_id != child_room_id);
+            }
+            Ok(())
+        }
+
+        async fn reorder_space_child(
+            &self,
+            space_id: &str,
+            child_room_id: &str,
+            new_index: usize,
+        ) -> Result<(), BackendError> {
+            if let Some(ref msg) = *self
+                .fail_space_settings_op
+                .lock()
+                .expect("lock fail_space_settings_op")
+            {
+                return Err(BackendError::Protocol(msg.clone()));
+            }
+            self.recorded_space_ops
+                .lock()
+                .expect("lock recorded_space_ops")
+                .push(format!(
+                    "reorder_child:{space_id}:{child_room_id}:{new_index}"
+                ));
+            let mut map = self
+                .mock_space_settings
+                .lock()
+                .expect("lock mock_space_settings");
+            let Some(snap) = map.get_mut(space_id) else {
+                return Err(BackendError::RoomNotFound(space_id.to_owned()));
+            };
+            let entries: Vec<crate::space_order::SpaceOrderEntry<'_>> = snap
+                .children
+                .iter()
+                .map(|c| crate::space_order::SpaceOrderEntry {
+                    room_id: c.room_id.as_str(),
+                    order: c.order.as_deref(),
+                })
+                .collect();
+            let updates =
+                crate::space_order::compute_reorder_updates(&entries, child_room_id, new_index);
+            for upd in updates {
+                if let Some(child) = snap.children.iter_mut().find(|c| c.room_id == upd.room_id) {
+                    child.order = Some(upd.order);
+                }
+            }
+            snap.children.sort_by(|a, b| {
+                crate::space_order::compare_space_child_order(
+                    a.order.as_deref(),
+                    &a.room_id,
+                    b.order.as_deref(),
+                    &b.room_id,
+                )
+            });
+            Ok(())
+        }
+
+        async fn set_space_child_suggested(
+            &self,
+            space_id: &str,
+            child_room_id: &str,
+            suggested: bool,
+        ) -> Result<(), BackendError> {
+            if let Some(ref msg) = *self
+                .fail_space_settings_op
+                .lock()
+                .expect("lock fail_space_settings_op")
+            {
+                return Err(BackendError::Protocol(msg.clone()));
+            }
+            self.recorded_space_ops
+                .lock()
+                .expect("lock recorded_space_ops")
+                .push(format!(
+                    "set_suggested:{space_id}:{child_room_id}:{suggested}"
+                ));
+            if let Some(snap) = self
+                .mock_space_settings
+                .lock()
+                .expect("lock mock_space_settings")
+                .get_mut(space_id)
+            {
+                if let Some(child) = snap
+                    .children
+                    .iter_mut()
+                    .find(|c| c.room_id == child_room_id)
+                {
+                    child.suggested = suggested;
+                }
+            }
+            Ok(())
         }
 
         async fn create_room(&self, _req: CreateRoomRequest) -> Result<String, BackendError> {
@@ -5302,5 +5759,217 @@ mod tests {
                 "cancel_verification:flow-actor-1",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn actor_dispatches_space_settings_and_channel_organization_commands() {
+        let space_id = "!ops:localhost:8008".to_owned();
+        let backend = Arc::new(MockMatrixBackend::default());
+        backend.mock_space_settings.lock().expect("lock").insert(
+            space_id.clone(),
+            crate::domain::SpaceSettingsSnapshot {
+                space_id: space_id.clone(),
+                name: "Ops".to_owned(),
+                topic: "Infra".to_owned(),
+                avatar_url: None,
+                can_edit_profile: true,
+                can_manage_children: true,
+                children: Vec::new(),
+                busy: false,
+                last_error: None,
+            },
+        );
+
+        let (bridge, endpoints) = create_bridge();
+        let actor_handle = tokio::spawn(run_core_actor(
+            AppState::empty_logged_out(),
+            Arc::clone(&backend),
+            endpoints,
+        ));
+
+        // 1. FetchSpaceSettings
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::FetchSpaceSettings {
+                space_id: space_id.clone(),
+            })
+            .await
+            .expect("send FetchSpaceSettings");
+        let s1 = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.space_settings_for(&space_id).is_some_and(|ss| !ss.busy)
+        })
+        .await;
+        assert_eq!(s1.space_settings_for(&space_id).unwrap().name, "Ops");
+
+        // 2. UpdateSpaceAvatar
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::UpdateSpaceAvatar {
+                space_id: space_id.clone(),
+                data: png_bytes,
+                mime_type: "image/png".to_owned(),
+            })
+            .await
+            .expect("send UpdateSpaceAvatar");
+        let s2 = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.space_settings_for(&space_id)
+                .is_some_and(|ss| !ss.busy && ss.avatar_url.is_some())
+        })
+        .await;
+        assert!(s2
+            .space_settings_for(&space_id)
+            .unwrap()
+            .avatar_url
+            .is_some());
+
+        // 3. CreateSpaceChannel (Text + Voice)
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::CreateSpaceChannel {
+                space_id: space_id.clone(),
+                name: "general".to_owned(),
+                topic: Some("Main".to_owned()),
+                kind: crate::domain::SpaceChannelKind::Text,
+                encrypted: true,
+                suggested: true,
+            })
+            .await
+            .expect("send CreateSpaceChannel text");
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::CreateSpaceChannel {
+                space_id: space_id.clone(),
+                name: "lounge".to_owned(),
+                topic: None,
+                kind: crate::domain::SpaceChannelKind::Voice,
+                encrypted: false,
+                suggested: false,
+            })
+            .await
+            .expect("send CreateSpaceChannel voice");
+
+        // 4. AddSpaceChild
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::AddSpaceChild {
+                space_id: space_id.clone(),
+                child_room_id: "!alerts:localhost:8008".to_owned(),
+                suggested: false,
+            })
+            .await
+            .expect("send AddSpaceChild");
+
+        let s3 = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.space_settings_for(&space_id)
+                .is_some_and(|ss| !ss.busy && ss.children.len() == 3)
+        })
+        .await;
+        let ids_before: Vec<String> = s3
+            .space_settings_for(&space_id)
+            .unwrap()
+            .children
+            .iter()
+            .map(|c| c.room_id.clone())
+            .collect();
+        assert_eq!(
+            ids_before,
+            vec![
+                "!chan1:localhost:8008",
+                "!chan2:localhost:8008",
+                "!alerts:localhost:8008"
+            ]
+        );
+
+        // 5. SetSpaceChildSuggested + ReorderSpaceChild (move !alerts to index 0)
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::SetSpaceChildSuggested {
+                space_id: space_id.clone(),
+                child_room_id: "!alerts:localhost:8008".to_owned(),
+                suggested: true,
+            })
+            .await
+            .expect("send SetSpaceChildSuggested");
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::ReorderSpaceChild {
+                space_id: space_id.clone(),
+                child_room_id: "!alerts:localhost:8008".to_owned(),
+                new_index: 0,
+            })
+            .await
+            .expect("send ReorderSpaceChild");
+
+        let s4 = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.space_settings_for(&space_id).is_some_and(|ss| {
+                !ss.busy
+                    && ss
+                        .children
+                        .first()
+                        .is_some_and(|c| c.room_id == "!alerts:localhost:8008" && c.suggested)
+            })
+        })
+        .await;
+        let ids_after: Vec<String> = s4
+            .space_settings_for(&space_id)
+            .unwrap()
+            .children
+            .iter()
+            .map(|c| c.room_id.clone())
+            .collect();
+        assert_eq!(
+            ids_after,
+            vec![
+                "!alerts:localhost:8008",
+                "!chan1:localhost:8008",
+                "!chan2:localhost:8008"
+            ]
+        );
+
+        // 6. RemoveSpaceChild
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::RemoveSpaceChild {
+                space_id: space_id.clone(),
+                child_room_id: "!alerts:localhost:8008".to_owned(),
+            })
+            .await
+            .expect("send RemoveSpaceChild");
+        let s5 = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.space_settings_for(&space_id)
+                .is_some_and(|ss| !ss.busy && ss.children.len() == 2)
+        })
+        .await;
+        assert_eq!(s5.space_settings_for(&space_id).unwrap().children.len(), 2);
+
+        // 7. Backend failure sets last_error and clears busy
+        *backend.fail_space_settings_op.lock().expect("lock") =
+            Some("M_FORBIDDEN: cannot edit space".to_owned());
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::RemoveSpaceChild {
+                space_id: space_id.clone(),
+                child_room_id: "!chan1:localhost:8008".to_owned(),
+            })
+            .await
+            .expect("send failing RemoveSpaceChild");
+        let s_err = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.space_settings_for(&space_id)
+                .is_some_and(|ss| !ss.busy && ss.last_error.is_some())
+        })
+        .await;
+        assert!(s_err
+            .space_settings_for(&space_id)
+            .unwrap()
+            .last_error
+            .is_some());
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits cleanly");
     }
 }

@@ -14,16 +14,17 @@ use crate::{
         format_user_facing_error, merge_room_search_results, normalize_user_search_query,
         parse_matrix_join_target, search_timeline_messages, should_emit_desktop_notification,
         sort_account_devices, validate_matrix_user_id, validate_room_alias, validate_room_id,
-        validate_space_invite_list, AccountDeviceItem, AccountProfileSnapshot,
-        ActiveVerificationState, AuthState, DeliveryState, DmPeerStatus, E2eeBannerState,
-        HomeserverAuthDiscovery, LayoutMode, PendingEdit, PendingInvite, ReactionGroup,
-        RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, ReplyPreview, RoomAliasAction,
-        RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomNotificationMode,
-        RoomPinnedSnapshot, RoomReadState, RoomSearchState, RoomSettingsSnapshot,
-        RoomTimelineState, SecretString, SpaceChildPreview, SpaceItem, StickerMeta, SyncLifecycle,
-        SystemSettings, ThreadSummary, TimelineEventItem, TimelinePayload, TypingUser,
-        UserSearchResult, VerificationPhase, VerificationSession, VerificationStage,
-        DEFAULT_USER_SEARCH_LIMIT, MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
+        validate_space_avatar_bytes, validate_space_invite_list, AccountDeviceItem,
+        AccountProfileSnapshot, ActiveVerificationState, AuthState, DeliveryState, DmPeerStatus,
+        E2eeBannerState, HomeserverAuthDiscovery, LayoutMode, PendingEdit, PendingInvite,
+        ReactionGroup, RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, ReplyPreview,
+        RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot,
+        RoomNotificationMode, RoomPinnedSnapshot, RoomReadState, RoomSearchState,
+        RoomSettingsSnapshot, RoomTimelineState, SecretString, SpaceChildPreview, SpaceItem,
+        SpaceSettingsSnapshot, StickerMeta, SyncLifecycle, SystemSettings, ThreadSummary,
+        TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult, VerificationPhase,
+        VerificationSession, VerificationStage, DEFAULT_USER_SEARCH_LIMIT, MAX_USER_SEARCH_LIMIT,
+        SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
         resolve_packs_for_room, validate_shortcode, ImagePack, ImagePackUsage, ResolvedRoomPacks,
@@ -62,6 +63,8 @@ pub struct AppState {
     pub space_topics: BTreeMap<String, String>,
     #[serde(default)]
     pub space_unjoined_rooms: BTreeMap<String, Vec<SpaceChildPreview>>,
+    #[serde(default)]
+    pub space_settings: Option<SpaceSettingsSnapshot>,
     pub rooms: Vec<RoomItem>,
     #[serde(default)]
     pub dm_peer_statuses: BTreeMap<String, DmPeerStatus>,
@@ -164,6 +167,7 @@ impl AppState {
             spaces: Vec::new(),
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            space_settings: None,
             rooms: Vec::new(),
             dm_peer_statuses: BTreeMap::new(),
             room_members: BTreeMap::new(),
@@ -391,6 +395,7 @@ impl AppState {
             spaces,
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
+            space_settings: None,
             rooms,
             dm_peer_statuses: BTreeMap::new(),
             room_members: BTreeMap::new(),
@@ -486,6 +491,30 @@ impl AppState {
 
     pub fn room_settings_for(&self, room_id: &str) -> Option<&RoomSettingsSnapshot> {
         self.room_settings.get(room_id)
+    }
+
+    pub fn space_settings_for(&self, space_id: &str) -> Option<&SpaceSettingsSnapshot> {
+        self.space_settings
+            .as_ref()
+            .filter(|s| s.space_id == space_id)
+    }
+
+    fn mark_space_settings_busy(&mut self, space_id: &str) {
+        if let Some(ref mut snap) = self.space_settings {
+            if snap.space_id == space_id {
+                snap.busy = true;
+                snap.last_error = None;
+            }
+        }
+    }
+
+    fn set_space_settings_error(&mut self, space_id: &str, err: String) {
+        if let Some(ref mut snap) = self.space_settings {
+            if snap.space_id == space_id {
+                snap.busy = false;
+                snap.last_error = Some(err);
+            }
+        }
     }
 
     pub fn typing_users_for(&self, room_id: &str) -> &[TypingUser] {
@@ -1065,6 +1094,7 @@ impl AppState {
                 };
                 let normalized_topic = topic.map(|t| t.trim().to_owned());
                 self.last_error = None;
+                self.mark_space_settings_busy(&trimmed_space_id);
                 self.set_pending_action_status("Updating space...");
                 ReduceOutcome::with_effect(
                     true,
@@ -1091,6 +1121,7 @@ impl AppState {
                     );
                 }
                 self.last_error = None;
+                self.mark_space_settings_busy(&trimmed_space_id);
                 self.set_pending_action_status("Updating space avatar...");
                 ReduceOutcome::with_effect(
                     true,
@@ -1118,6 +1149,7 @@ impl AppState {
                     );
                 }
                 self.last_error = None;
+                self.mark_space_settings_busy(&trimmed_space_id);
                 self.set_pending_action_status("Adding room to space...");
                 ReduceOutcome::with_effect(
                     true,
@@ -1143,6 +1175,7 @@ impl AppState {
                     );
                 }
                 self.last_error = None;
+                self.mark_space_settings_busy(&trimmed_space_id);
                 self.set_pending_action_status("Removing room from space...");
                 ReduceOutcome::with_effect(
                     true,
@@ -1178,6 +1211,271 @@ impl AppState {
                     false,
                     BackendEffect::FetchSpaceHierarchy {
                         space_id: trimmed_space_id,
+                    },
+                )
+            }
+            CoreCommand::FetchSpaceSettings { space_id } => {
+                let trimmed_space_id = space_id.trim().to_owned();
+                if trimmed_space_id.is_empty() || trimmed_space_id == SYNTHETIC_DM_SPACE_ID {
+                    return ReduceOutcome::noop();
+                }
+                if let Some(ref mut snap) = self.space_settings {
+                    if snap.space_id == trimmed_space_id {
+                        snap.busy = true;
+                        snap.last_error = None;
+                    } else {
+                        let fallback_name = self
+                            .spaces
+                            .iter()
+                            .find(|s| s.id == trimmed_space_id)
+                            .map(|s| s.name.clone())
+                            .unwrap_or_default();
+                        let fallback_topic = self
+                            .space_topics
+                            .get(&trimmed_space_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        *snap = SpaceSettingsSnapshot {
+                            space_id: trimmed_space_id.clone(),
+                            name: fallback_name,
+                            topic: fallback_topic,
+                            avatar_url: None,
+                            can_edit_profile: false,
+                            can_manage_children: false,
+                            children: Vec::new(),
+                            busy: true,
+                            last_error: None,
+                        };
+                    }
+                } else {
+                    let fallback_name = self
+                        .spaces
+                        .iter()
+                        .find(|s| s.id == trimmed_space_id)
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default();
+                    let fallback_topic = self
+                        .space_topics
+                        .get(&trimmed_space_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.space_settings = Some(SpaceSettingsSnapshot {
+                        space_id: trimmed_space_id.clone(),
+                        name: fallback_name,
+                        topic: fallback_topic,
+                        avatar_url: None,
+                        can_edit_profile: false,
+                        can_manage_children: false,
+                        children: Vec::new(),
+                        busy: true,
+                        last_error: None,
+                    });
+                }
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::FetchSpaceSettings {
+                        space_id: trimmed_space_id,
+                    },
+                )
+            }
+            CoreCommand::UpdateSpaceAvatar {
+                space_id,
+                data,
+                mime_type,
+            } => {
+                let trimmed_space_id = space_id.trim().to_owned();
+                if trimmed_space_id.is_empty() || trimmed_space_id == SYNTHETIC_DM_SPACE_ID {
+                    return self.reject_invalid_input(
+                        "update_space_avatar",
+                        "Select a valid Matrix Space to update its avatar.",
+                    );
+                }
+                let sniffed_mime = match validate_space_avatar_bytes(&data) {
+                    Ok(mime) => mime,
+                    Err(err) => {
+                        self.set_space_settings_error(&trimmed_space_id, err.clone());
+                        return self.reject_invalid_input("update_space_avatar", err);
+                    }
+                };
+                let trimmed_mime = mime_type.trim().to_ascii_lowercase();
+                if !trimmed_mime.is_empty()
+                    && !matches!(
+                        trimmed_mime.as_str(),
+                        "image/png" | "image/jpeg" | "image/jpg" | "image/webp"
+                    )
+                {
+                    let err = "Space avatar must be a PNG, JPEG, or WebP image.".to_owned();
+                    self.set_space_settings_error(&trimmed_space_id, err.clone());
+                    return self.reject_invalid_input("update_space_avatar", err);
+                }
+                self.last_error = None;
+                self.mark_space_settings_busy(&trimmed_space_id);
+                self.set_pending_action_status("Updating space avatar...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::UpdateSpaceAvatar {
+                        space_id: trimmed_space_id,
+                        data,
+                        mime_type: sniffed_mime.to_owned(),
+                    },
+                )
+            }
+            CoreCommand::CreateSpaceChannel {
+                space_id,
+                name,
+                topic,
+                kind,
+                encrypted,
+                suggested,
+            } => {
+                let trimmed_space_id = space_id.trim().to_owned();
+                if trimmed_space_id.is_empty() || trimmed_space_id == SYNTHETIC_DM_SPACE_ID {
+                    return self.reject_invalid_input(
+                        "create_space_channel",
+                        "Select a valid Matrix Space.",
+                    );
+                }
+                let trimmed_name = name.trim().to_owned();
+                if trimmed_name.is_empty() {
+                    let err = "Channel name cannot be empty.".to_owned();
+                    self.set_space_settings_error(&trimmed_space_id, err.clone());
+                    return self.reject_invalid_input("create_space_channel", err);
+                }
+                let normalized_topic = topic.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
+                self.last_error = None;
+                self.mark_space_settings_busy(&trimmed_space_id);
+                self.set_pending_action_status("Creating channel...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::CreateSpaceChannel {
+                        space_id: trimmed_space_id,
+                        name: trimmed_name,
+                        topic: normalized_topic,
+                        kind,
+                        encrypted,
+                        suggested,
+                    },
+                )
+            }
+            CoreCommand::AddSpaceChild {
+                space_id,
+                child_room_id,
+                suggested,
+            } => {
+                let trimmed_space_id = space_id.trim().to_owned();
+                if trimmed_space_id.is_empty() || trimmed_space_id == SYNTHETIC_DM_SPACE_ID {
+                    return self
+                        .reject_invalid_input("add_space_child", "Select a valid Matrix Space.");
+                }
+                let valid_child_id = match validate_room_id(&child_room_id) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        self.set_space_settings_error(&trimmed_space_id, err.clone());
+                        return self.reject_invalid_input("add_space_child", err);
+                    }
+                };
+                if valid_child_id == trimmed_space_id {
+                    let err = "A Space cannot be added as a child of itself.".to_owned();
+                    self.set_space_settings_error(&trimmed_space_id, err.clone());
+                    return self.reject_invalid_input("add_space_child", err);
+                }
+                self.last_error = None;
+                self.mark_space_settings_busy(&trimmed_space_id);
+                self.set_pending_action_status("Adding channel to space...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::AddSpaceChild {
+                        space_id: trimmed_space_id,
+                        child_room_id: valid_child_id,
+                        suggested,
+                    },
+                )
+            }
+            CoreCommand::RemoveSpaceChild {
+                space_id,
+                child_room_id,
+            } => {
+                let trimmed_space_id = space_id.trim().to_owned();
+                let trimmed_child_id = child_room_id.trim().to_owned();
+                if trimmed_space_id.is_empty() || trimmed_space_id == SYNTHETIC_DM_SPACE_ID {
+                    return self.reject_invalid_input(
+                        "remove_space_child",
+                        "Select a valid Matrix Space.",
+                    );
+                }
+                if trimmed_child_id.is_empty() {
+                    let err = "Channel room ID cannot be empty.".to_owned();
+                    self.set_space_settings_error(&trimmed_space_id, err.clone());
+                    return self.reject_invalid_input("remove_space_child", err);
+                }
+                self.last_error = None;
+                self.mark_space_settings_busy(&trimmed_space_id);
+                self.set_pending_action_status("Removing channel from space...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::RemoveSpaceChild {
+                        space_id: trimmed_space_id,
+                        child_room_id: trimmed_child_id,
+                    },
+                )
+            }
+            CoreCommand::ReorderSpaceChild {
+                space_id,
+                child_room_id,
+                new_index,
+            } => {
+                let trimmed_space_id = space_id.trim().to_owned();
+                let trimmed_child_id = child_room_id.trim().to_owned();
+                if trimmed_space_id.is_empty() || trimmed_space_id == SYNTHETIC_DM_SPACE_ID {
+                    return self.reject_invalid_input(
+                        "reorder_space_child",
+                        "Select a valid Matrix Space.",
+                    );
+                }
+                if trimmed_child_id.is_empty() {
+                    let err = "Channel room ID cannot be empty.".to_owned();
+                    self.set_space_settings_error(&trimmed_space_id, err.clone());
+                    return self.reject_invalid_input("reorder_space_child", err);
+                }
+                self.last_error = None;
+                self.mark_space_settings_busy(&trimmed_space_id);
+                self.set_pending_action_status("Reordering channels...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::ReorderSpaceChild {
+                        space_id: trimmed_space_id,
+                        child_room_id: trimmed_child_id,
+                        new_index,
+                    },
+                )
+            }
+            CoreCommand::SetSpaceChildSuggested {
+                space_id,
+                child_room_id,
+                suggested,
+            } => {
+                let trimmed_space_id = space_id.trim().to_owned();
+                let trimmed_child_id = child_room_id.trim().to_owned();
+                if trimmed_space_id.is_empty() || trimmed_space_id == SYNTHETIC_DM_SPACE_ID {
+                    return self.reject_invalid_input(
+                        "set_space_child_suggested",
+                        "Select a valid Matrix Space.",
+                    );
+                }
+                if trimmed_child_id.is_empty() {
+                    let err = "Channel room ID cannot be empty.".to_owned();
+                    self.set_space_settings_error(&trimmed_space_id, err.clone());
+                    return self.reject_invalid_input("set_space_child_suggested", err);
+                }
+                self.last_error = None;
+                self.mark_space_settings_busy(&trimmed_space_id);
+                self.set_pending_action_status("Updating channel settings...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::SetSpaceChildSuggested {
+                        space_id: trimmed_space_id,
+                        child_room_id: trimmed_child_id,
+                        suggested,
                     },
                 )
             }
@@ -3021,6 +3319,7 @@ impl AppState {
                 self.last_raw_loading_status = None;
                 self.leaving_room_ids.clear();
                 self.space_unjoined_rooms.clear();
+                self.space_settings = None;
                 self.dm_peer_statuses.clear();
                 self.room_members.clear();
                 self.loading_members_room_id = None;
@@ -3163,6 +3462,29 @@ impl AppState {
                     self.loading_room_settings_id = None;
                 }
 
+                let mut space_settings_updated = false;
+                if let Some(ref mut snap) = self.space_settings {
+                    if !known_space_ids.contains(snap.space_id.as_str()) {
+                        self.space_settings = None;
+                        space_settings_updated = true;
+                    } else if !snap.busy {
+                        if let Some(space) = spaces.iter().find(|s| s.id == snap.space_id) {
+                            if snap.name != space.name {
+                                snap.name = space.name.clone();
+                                space_settings_updated = true;
+                            }
+                        }
+                        let next_topic = filtered_space_topics
+                            .get(&snap.space_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        if snap.topic != next_topic {
+                            snap.topic = next_topic;
+                            space_settings_updated = true;
+                        }
+                    }
+                }
+
                 let prev_typing_len = self.typing_users.len();
                 self.typing_users
                     .retain(|room_id, _| active_room_ids.contains(room_id.as_str()));
@@ -3264,6 +3586,7 @@ impl AppState {
                     || loading_members_cleared
                     || settings_pruned
                     || loading_settings_cleared
+                    || space_settings_updated
                     || typing_pruned
                     || read_states_pruned
                     || pinned_pruned
@@ -3446,6 +3769,15 @@ impl AppState {
                     self.pending_action_status = None;
                     self.reconcile_loading_toast();
                 }
+                ReduceOutcome::changed()
+            }
+            BackendEvent::SpaceSettingsLoaded(mut snapshot) => {
+                snapshot.busy = false;
+                snapshot.last_error = None;
+                self.space_settings = Some(snapshot);
+                self.pending_action_status = None;
+                self.last_error = None;
+                self.reconcile_loading_toast();
                 ReduceOutcome::changed()
             }
             BackendEvent::RoomSettingsUpdated { room_id, snapshot } => {
@@ -4523,6 +4855,24 @@ impl AppState {
                     self.loading_members_room_id = None;
                 } else if scope == "fetch_room_settings" {
                     self.loading_room_settings_id = None;
+                } else if matches!(
+                    scope.as_str(),
+                    "fetch_space_settings"
+                        | "update_space_profile"
+                        | "set_space_avatar"
+                        | "update_space_avatar"
+                        | "create_space_channel"
+                        | "add_space_child"
+                        | "remove_space_child"
+                        | "reorder_space_child"
+                        | "set_space_child_suggested"
+                        | "add_room_to_space"
+                        | "remove_room_from_space"
+                ) {
+                    if let Some(ref mut snap) = self.space_settings {
+                        snap.busy = false;
+                        snap.last_error = Some(formatted.clone());
+                    }
                 } else if scope == "fetch_pinned_messages" {
                     self.loading_pinned_room_id = None;
                 } else if scope == "fetch_account_devices" {
@@ -4904,9 +5254,10 @@ mod tests {
             AccountDeviceItem, AccountProfileSnapshot, ActiveVerificationState, AttachmentMeta,
             AuthState, DeliveryState, DmPeerStatus, E2eeBannerState, HomeserverAuthDiscovery,
             LayoutMode, RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, ReplyPreview,
-            RoomItem, RoomKind, RoomNotificationMode, SasEmoji, SessionMeta, SpaceChildPreview,
-            SpaceItem, SyncLifecycle, TimelineEventItem, TimelinePayload, TypingUser,
-            VerificationPhase, VerificationSession, VerificationStage, SYNTHETIC_DM_SPACE_ID,
+            RoomItem, RoomKind, RoomNotificationMode, SasEmoji, SessionMeta, SpaceChannelKind,
+            SpaceChildPreview, SpaceItem, SpaceSettingsSnapshot, SyncLifecycle, TimelineEventItem,
+            TimelinePayload, TypingUser, VerificationPhase, VerificationSession, VerificationStage,
+            SYNTHETIC_DM_SPACE_ID,
         },
         protocol::{BackendEffect, BackendEvent, CoreCommand, CoreEvent},
         soundboard_pack::{SoundboardClipEntry, SoundboardPack},
@@ -9872,5 +10223,245 @@ mod tests {
         assert!(state.session_verified);
         assert!(state.recovery_status.is_current_device_verified);
         assert!(state.account_devices.iter().all(|d| d.is_verified));
+    }
+
+    #[test]
+    fn space_settings_commands_and_events_manage_busy_validation_and_sync() {
+        let mut state = AppState::empty_logged_out();
+        state.spaces = vec![
+            SpaceItem::synthetic_dm_bucket(Vec::new()),
+            SpaceItem {
+                id: "!ops:matrix.org".to_owned(),
+                code: "OP".to_owned(),
+                name: "Ops".to_owned(),
+                child_room_ids: vec!["!general:matrix.org".to_owned()],
+                is_synthetic_dm_bucket: false,
+            },
+        ];
+        state
+            .space_topics
+            .insert("!ops:matrix.org".to_owned(), "Infra".to_owned());
+
+        // 1. FetchSpaceSettings ignores empty & synthetic DM space
+        assert!(state
+            .reduce_command(CoreCommand::FetchSpaceSettings {
+                space_id: String::new(),
+            })
+            .effects
+            .is_empty());
+        assert!(state
+            .reduce_command(CoreCommand::FetchSpaceSettings {
+                space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+            })
+            .effects
+            .is_empty());
+
+        // 2. FetchSpaceSettings seeds busy placeholder with known name/topic
+        let fetch_out = state.reduce_command(CoreCommand::FetchSpaceSettings {
+            space_id: " !ops:matrix.org ".to_owned(),
+        });
+        assert_eq!(
+            fetch_out.effects,
+            vec![BackendEffect::FetchSpaceSettings {
+                space_id: "!ops:matrix.org".to_owned(),
+            }]
+        );
+        let snap = state
+            .space_settings_for("!ops:matrix.org")
+            .expect("placeholder");
+        assert!(snap.busy);
+        assert_eq!(snap.name, "Ops");
+        assert_eq!(snap.topic, "Infra");
+        assert!(snap.last_error.is_none());
+
+        // 3. SpaceSettingsLoaded populates snapshot and clears busy/error
+        state.reduce_backend_event(BackendEvent::SpaceSettingsLoaded(SpaceSettingsSnapshot {
+            space_id: "!ops:matrix.org".to_owned(),
+            name: "Ops".to_owned(),
+            topic: "Infra".to_owned(),
+            avatar_url: None,
+            can_edit_profile: true,
+            can_manage_children: true,
+            children: vec![crate::domain::SpaceChildInfo {
+                room_id: "!general:matrix.org".to_owned(),
+                name: "general".to_owned(),
+                is_voice: false,
+                order: Some("O".to_owned()),
+                suggested: false,
+                via: vec!["matrix.org".to_owned()],
+            }],
+            busy: true,
+            last_error: Some("stale".to_owned()),
+        }));
+        let loaded = state.space_settings_for("!ops:matrix.org").expect("loaded");
+        assert!(!loaded.busy);
+        assert!(loaded.last_error.is_none());
+        assert_eq!(loaded.children.len(), 1);
+
+        // 4. UpdateSpaceAvatar rejects invalid bytes/mime and accepts valid PNG
+        let bad_bytes = state.reduce_command(CoreCommand::UpdateSpaceAvatar {
+            space_id: "!ops:matrix.org".to_owned(),
+            data: b"not-an-image".to_vec(),
+            mime_type: "image/png".to_owned(),
+        });
+        assert!(bad_bytes.effects.is_empty());
+        assert!(state
+            .space_settings_for("!ops:matrix.org")
+            .expect("snap")
+            .last_error
+            .is_some());
+
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+        let bad_mime = state.reduce_command(CoreCommand::UpdateSpaceAvatar {
+            space_id: "!ops:matrix.org".to_owned(),
+            data: png_bytes.clone(),
+            mime_type: "image/svg+xml".to_owned(),
+        });
+        assert!(bad_mime.effects.is_empty());
+
+        let ok_avatar = state.reduce_command(CoreCommand::UpdateSpaceAvatar {
+            space_id: "!ops:matrix.org".to_owned(),
+            data: png_bytes.clone(),
+            mime_type: String::new(),
+        });
+        assert_eq!(
+            ok_avatar.effects,
+            vec![BackendEffect::UpdateSpaceAvatar {
+                space_id: "!ops:matrix.org".to_owned(),
+                data: png_bytes,
+                mime_type: "image/png".to_owned(),
+            }]
+        );
+        assert!(state.space_settings_for("!ops:matrix.org").unwrap().busy);
+
+        // 5. CreateSpaceChannel, AddSpaceChild, ReorderSpaceChild, SetSpaceChildSuggested, RemoveSpaceChild
+        let bad_chan = state.reduce_command(CoreCommand::CreateSpaceChannel {
+            space_id: "!ops:matrix.org".to_owned(),
+            name: "   ".to_owned(),
+            topic: None,
+            kind: SpaceChannelKind::Text,
+            encrypted: false,
+            suggested: false,
+        });
+        assert!(bad_chan.effects.is_empty());
+
+        let ok_chan = state.reduce_command(CoreCommand::CreateSpaceChannel {
+            space_id: "!ops:matrix.org".to_owned(),
+            name: " Voice Lounge ".to_owned(),
+            topic: Some(" Hangout ".to_owned()),
+            kind: SpaceChannelKind::Voice,
+            encrypted: false,
+            suggested: true,
+        });
+        assert_eq!(
+            ok_chan.effects,
+            vec![BackendEffect::CreateSpaceChannel {
+                space_id: "!ops:matrix.org".to_owned(),
+                name: "Voice Lounge".to_owned(),
+                topic: Some("Hangout".to_owned()),
+                kind: SpaceChannelKind::Voice,
+                encrypted: false,
+                suggested: true,
+            }]
+        );
+
+        let self_child = state.reduce_command(CoreCommand::AddSpaceChild {
+            space_id: "!ops:matrix.org".to_owned(),
+            child_room_id: "!ops:matrix.org".to_owned(),
+            suggested: false,
+        });
+        assert!(self_child.effects.is_empty());
+
+        let ok_add = state.reduce_command(CoreCommand::AddSpaceChild {
+            space_id: "!ops:matrix.org".to_owned(),
+            child_room_id: " !extra:matrix.org ".to_owned(),
+            suggested: true,
+        });
+        assert_eq!(
+            ok_add.effects,
+            vec![BackendEffect::AddSpaceChild {
+                space_id: "!ops:matrix.org".to_owned(),
+                child_room_id: "!extra:matrix.org".to_owned(),
+                suggested: true,
+            }]
+        );
+
+        let ok_reorder = state.reduce_command(CoreCommand::ReorderSpaceChild {
+            space_id: "!ops:matrix.org".to_owned(),
+            child_room_id: "!extra:matrix.org".to_owned(),
+            new_index: 0,
+        });
+        assert_eq!(
+            ok_reorder.effects,
+            vec![BackendEffect::ReorderSpaceChild {
+                space_id: "!ops:matrix.org".to_owned(),
+                child_room_id: "!extra:matrix.org".to_owned(),
+                new_index: 0,
+            }]
+        );
+
+        let ok_suggested = state.reduce_command(CoreCommand::SetSpaceChildSuggested {
+            space_id: "!ops:matrix.org".to_owned(),
+            child_room_id: "!extra:matrix.org".to_owned(),
+            suggested: false,
+        });
+        assert_eq!(
+            ok_suggested.effects,
+            vec![BackendEffect::SetSpaceChildSuggested {
+                space_id: "!ops:matrix.org".to_owned(),
+                child_room_id: "!extra:matrix.org".to_owned(),
+                suggested: false,
+            }]
+        );
+
+        let ok_remove = state.reduce_command(CoreCommand::RemoveSpaceChild {
+            space_id: "!ops:matrix.org".to_owned(),
+            child_room_id: "!extra:matrix.org".to_owned(),
+        });
+        assert_eq!(
+            ok_remove.effects,
+            vec![BackendEffect::RemoveSpaceChild {
+                space_id: "!ops:matrix.org".to_owned(),
+                child_room_id: "!extra:matrix.org".to_owned(),
+            }]
+        );
+
+        // 6. BackendEvent::Error clears busy and records last_error on space_settings
+        state.reduce_backend_event(BackendEvent::Error {
+            scope: "reorder_space_child".to_owned(),
+            message: "M_FORBIDDEN".to_owned(),
+        });
+        let after_err = state.space_settings_for("!ops:matrix.org").unwrap();
+        assert!(!after_err.busy);
+        assert!(after_err.last_error.is_some());
+
+        // 7. TopologyUpdated syncs Space name/topic and clears space_settings if Space is left
+        let mut topics = BTreeMap::new();
+        topics.insert("!ops:matrix.org".to_owned(), "Updated Infra".to_owned());
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![SpaceItem {
+                id: "!ops:matrix.org".to_owned(),
+                code: "OP".to_owned(),
+                name: "Ops v2".to_owned(),
+                child_room_ids: vec!["!general:matrix.org".to_owned()],
+                is_synthetic_dm_bucket: false,
+            }],
+            rooms: Vec::new(),
+            space_topics: topics,
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        let synced = state.space_settings_for("!ops:matrix.org").unwrap();
+        assert_eq!(synced.name, "Ops v2");
+        assert_eq!(synced.topic, "Updated Infra");
+
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: Vec::new(),
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        assert!(state.space_settings.is_none());
     }
 }

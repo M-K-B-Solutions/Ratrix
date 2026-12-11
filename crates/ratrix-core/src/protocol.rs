@@ -16,8 +16,9 @@ use crate::{
         HomeserverAuthDiscovery, LayoutMode, PendingInvite, RecoveryState, RecoveryStatusSnapshot,
         RedactedSecret, RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot,
         RoomNotificationMode, RoomPinnedSnapshot, RoomSearchResult, RoomSettingsSnapshot,
-        SecretString, SessionMeta, SpaceChildPreview, SpaceItem, SyncLifecycle, TimelineEventItem,
-        TypingUser, UserSearchResult, VerificationSession,
+        SecretString, SessionMeta, SpaceChannelKind, SpaceChildPreview, SpaceItem,
+        SpaceSettingsSnapshot, SyncLifecycle, TimelineEventItem, TypingUser, UserSearchResult,
+        VerificationSession,
     },
     image_pack::{ImagePack, ImagePackUsage},
     soundboard_pack::SoundboardPack,
@@ -99,6 +100,41 @@ pub enum CoreCommand {
     },
     FetchSpaceHierarchy {
         space_id: String,
+    },
+    FetchSpaceSettings {
+        space_id: String,
+    },
+    UpdateSpaceAvatar {
+        space_id: String,
+        data: Vec<u8>,
+        mime_type: String,
+    },
+    CreateSpaceChannel {
+        space_id: String,
+        name: String,
+        topic: Option<String>,
+        kind: SpaceChannelKind,
+        encrypted: bool,
+        suggested: bool,
+    },
+    AddSpaceChild {
+        space_id: String,
+        child_room_id: String,
+        suggested: bool,
+    },
+    RemoveSpaceChild {
+        space_id: String,
+        child_room_id: String,
+    },
+    ReorderSpaceChild {
+        space_id: String,
+        child_room_id: String,
+        new_index: usize,
+    },
+    SetSpaceChildSuggested {
+        space_id: String,
+        child_room_id: String,
+        suggested: bool,
     },
     CreateRoom {
         name: String,
@@ -431,6 +467,7 @@ pub enum BackendEvent {
         space_id: String,
         unjoined_rooms: Vec<SpaceChildPreview>,
     },
+    SpaceSettingsLoaded(SpaceSettingsSnapshot),
     SpaceReady {
         space_id: String,
     },
@@ -643,6 +680,41 @@ pub enum BackendEffect {
     },
     FetchSpaceHierarchy {
         space_id: String,
+    },
+    FetchSpaceSettings {
+        space_id: String,
+    },
+    UpdateSpaceAvatar {
+        space_id: String,
+        data: Vec<u8>,
+        mime_type: String,
+    },
+    CreateSpaceChannel {
+        space_id: String,
+        name: String,
+        topic: Option<String>,
+        kind: SpaceChannelKind,
+        encrypted: bool,
+        suggested: bool,
+    },
+    AddSpaceChild {
+        space_id: String,
+        child_room_id: String,
+        suggested: bool,
+    },
+    RemoveSpaceChild {
+        space_id: String,
+        child_room_id: String,
+    },
+    ReorderSpaceChild {
+        space_id: String,
+        child_room_id: String,
+        new_index: usize,
+    },
+    SetSpaceChildSuggested {
+        space_id: String,
+        child_room_id: String,
+        suggested: bool,
     },
     CreateRoom {
         name: String,
