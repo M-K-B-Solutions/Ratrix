@@ -9,7 +9,7 @@ members = [
     "crates/ratrix",
     "tests",
 ]
-exclude = ["vendor/xattr-compat", "vendor/webrtc-sys-build"]
+exclude = ["vendor/webrtc-sys-build"]
 
 [workspace.package]
 version = "0.2.1"

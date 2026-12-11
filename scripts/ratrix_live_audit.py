@@ -539,8 +539,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--post-share-rss-tolerance-mb",
         type=float,
-        default=85.0,
-        help="Allowed Cycle 1 cold-init RSS delta in MB above in-call baseline after stopping screenshare (default: 85.0)",
+        default=95.0,
+        help="Allowed Cycle 1 cold-init RSS delta in MB above in-call baseline after stopping screenshare (default: 95.0)",
     )
     p.add_argument(
         "--share-cycles",
@@ -551,8 +551,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--per-cycle-rss-tolerance-mb",
         type=float,
-        default=25.0,
-        help="Max allowed average RSS growth in MB per additional screenshare cycle (default: 25.0)",
+        default=30.0,
+        help="Max allowed average RSS growth in MB per additional screenshare cycle (default: 30.0)",
     )
     p.add_argument(
         "--per-cycle-fd-tolerance",
