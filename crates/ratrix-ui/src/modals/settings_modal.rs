@@ -102,7 +102,8 @@ pub fn render_settings_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>)
                             UiVoiceInputMode::PushToTalk { .. }
                         )
                     {
-                        this.ptt_shortcut_input.read(cx).focus(window);
+                        this.ptt_shortcut_input
+                            .update(cx, |input, cx| input.focus(window, cx));
                     }
                     cx.notify();
                 }),
@@ -1536,7 +1537,8 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                                             release_delay_ms: 120,
                                         },
                                     ));
-                                    this.ptt_shortcut_input.read(cx).focus(window);
+                                    this.ptt_shortcut_input
+                                        .update(cx, |input, cx| input.focus(window, cx));
                                 })),
                         ),
                 )

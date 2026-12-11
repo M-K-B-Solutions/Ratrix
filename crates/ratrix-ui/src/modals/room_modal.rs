@@ -57,12 +57,12 @@ impl RoomModalFormState {
         }
     }
 
-    pub fn focus_active_tab(&self, window: &mut Window, cx: &App) {
+    pub fn focus_active_tab(&self, window: &mut Window, cx: &mut App) {
         let handle = match self.tab {
             RoomModalTab::Create => self.room_name_input.read(cx).focus_handle(cx),
             RoomModalTab::Join => self.join_target_input.read(cx).focus_handle(cx),
         };
-        window.focus(&handle);
+        window.focus(&handle, cx);
     }
 
     pub fn reset(&mut self, cx: &mut Context<RatrixShell>) {
@@ -93,7 +93,7 @@ impl RoomModalFormState {
                 } else {
                     self.invites_input.read(cx).focus_handle(cx)
                 };
-                window.focus(&handle);
+                window.focus(&handle, cx);
                 false
             }
             InputEvent::Submit => true,

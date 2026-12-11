@@ -97,9 +97,9 @@ impl DmModalFormState {
         }
     }
 
-    pub fn focus_initial(&self, window: &mut Window, cx: &App) {
+    pub fn focus_initial(&self, window: &mut Window, cx: &mut App) {
         let handle = self.query_input.read(cx).focus_handle(cx);
-        window.focus(&handle);
+        window.focus(&handle, cx);
     }
 
     pub fn reset(&mut self, cx: &mut Context<RatrixShell>) {

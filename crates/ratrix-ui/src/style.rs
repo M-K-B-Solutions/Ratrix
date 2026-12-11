@@ -44,6 +44,7 @@ pub fn tactile_hard_shadow(color: MonoColor) -> Vec<BoxShadow> {
         ),
         blur_radius: px(borders::HARD_SHADOW_BLUR_PX),
         spread_radius: px(borders::HARD_SHADOW_SPREAD_PX),
+        inset: false,
     }]
 }
 

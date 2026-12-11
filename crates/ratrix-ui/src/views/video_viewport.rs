@@ -598,14 +598,6 @@ struct VideoViewportCanvas {
     viewport: Entity<VideoViewport>,
 }
 
-impl IntoElement for VideoViewportCanvas {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for VideoViewportCanvas {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -699,7 +691,14 @@ impl Element for VideoViewportCanvas {
                 bounds: clip_bounds,
             }),
             |window| {
-                let _ = window.paint_image(paint_bounds, Corners::default(), image, 0, false);
+                let _ = window.paint_image(
+                    paint_bounds,
+                    paint_bounds,
+                    Corners::default(),
+                    image,
+                    0,
+                    false,
+                );
             },
         );
 

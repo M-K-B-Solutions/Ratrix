@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 flume.workspace = true
 gpui.workspace = true
+gpui_platform.workspace = true
 image.workspace = true
 mime_guess.workspace = true
 ratrix-core.workspace = true

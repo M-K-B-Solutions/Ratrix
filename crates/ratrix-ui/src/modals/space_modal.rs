@@ -333,16 +333,16 @@ impl CreateSpaceFormState {
         }
     }
 
-    pub fn focus_initial(&self, window: &mut Window, cx: &App) {
+    pub fn focus_initial(&self, window: &mut Window, cx: &mut App) {
         self.focus_active_tab(window, cx);
     }
 
-    pub fn focus_active_tab(&self, window: &mut Window, cx: &App) {
+    pub fn focus_active_tab(&self, window: &mut Window, cx: &mut App) {
         let handle = match self.logic.tab {
             AddSpaceModalTab::Create => self.name_input.read(cx).focus_handle(cx),
             AddSpaceModalTab::Join => self.join_target_input.read(cx).focus_handle(cx),
         };
-        window.focus(&handle);
+        window.focus(&handle, cx);
     }
 
     pub fn switch_tab(
@@ -390,13 +390,13 @@ impl CreateSpaceFormState {
         }
     }
 
-    fn focus_field(&self, idx: usize, window: &mut Window, cx: &App) {
+    fn focus_field(&self, idx: usize, window: &mut Window, cx: &mut App) {
         let handle = match idx {
             0 => self.name_input.read(cx).focus_handle(cx),
             1 => self.topic_input.read(cx).focus_handle(cx),
             _ => self.invites_input.read(cx).focus_handle(cx),
         };
-        window.focus(&handle);
+        window.focus(&handle, cx);
     }
 }
 
@@ -431,9 +431,9 @@ impl CustomizeSpaceFormState {
             .update(cx, |inp, cx| inp.set_text(current_topic, cx));
     }
 
-    pub fn focus_initial(&self, window: &mut Window, cx: &App) {
+    pub fn focus_initial(&self, window: &mut Window, cx: &mut App) {
         let handle = self.name_input.read(cx).focus_handle(cx);
-        window.focus(&handle);
+        window.focus(&handle, cx);
     }
 
     pub fn reset(&mut self, cx: &mut Context<RatrixShell>) {
@@ -461,7 +461,7 @@ impl CustomizeSpaceFormState {
                 } else {
                     self.topic_input.read(cx).focus_handle(cx)
                 };
-                window.focus(&handle);
+                window.focus(&handle, cx);
                 false
             }
             InputEvent::Submit => true,

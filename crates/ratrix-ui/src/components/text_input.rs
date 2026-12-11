@@ -7,7 +7,7 @@ use gpui::{
     Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, GlobalElementId, IntoElement, KeyBinding, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
+    ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 use ratrix_theme::{palette, spacing, typography};
 
@@ -271,8 +271,8 @@ impl MonoTextInput {
         }
     }
 
-    pub fn focus(&self, window: &mut Window) {
-        self.focus_handle.focus(window);
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus_handle.focus(window, cx);
     }
 
     fn backspace(&mut self, _: &Backspace, _window: &mut Window, cx: &mut Context<Self>) {
@@ -430,7 +430,7 @@ impl MonoTextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.focus_handle.focus(window);
+        self.focus_handle.focus(window, cx);
         self.is_selecting = true;
         let offset = self.raw_index_for_mouse_position(event.position);
         if event.modifiers.shift {
@@ -653,14 +653,6 @@ struct PrepaintState {
     selections: Vec<PaintQuad>,
     scroll_offset_x: Pixels,
     scroll_offset_y: Pixels,
-}
-
-impl IntoElement for MonoTextElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for MonoTextElement {
@@ -1007,16 +999,32 @@ impl Element for MonoTextElement {
             }
             if prepaint.multiline {
                 if let Some(ref placeholder_line) = line {
-                    let _ = placeholder_line.paint(bounds.origin, line_h, window, cx);
+                    let _ = placeholder_line.paint(
+                        bounds.origin,
+                        line_h,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
                 }
                 for pl in lines {
                     let origin = point(bounds.origin.x, pl.origin_y);
-                    let _ = pl.shaped.paint(origin, line_h, window, cx);
+                    let _ = pl
+                        .shaped
+                        .paint(origin, line_h, TextAlign::Left, None, window, cx);
                     stored_lines.push((pl.range, pl.shaped));
                 }
             } else if let Some(ref single_line) = line {
                 let origin = point(bounds.origin.x - scroll_offset_x, bounds.origin.y);
-                let _ = single_line.paint(origin, window.line_height(), window, cx);
+                let _ = single_line.paint(
+                    origin,
+                    window.line_height(),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             }
             if focus_handle.is_focused(window) {
                 if let Some(cur) = cursor {

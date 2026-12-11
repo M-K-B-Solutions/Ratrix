@@ -1,5 +1,5 @@
 //! Persisted RTC, Voice, and Graphics preferences (`<store_dir>/rtc_prefs.json`) plus
-//! single-threaded startup UI GPU selection for Linux (Vulkan `ZED_DEVICE_ID`) and
+//! single-threaded startup UI GPU selection for Linux (Vulkan `GPUI_DEVICE_ID`) and
 //! Windows (`HKCU\Software\Microsoft\DirectX\UserGpuPreferences`).
 
 use std::{
@@ -159,9 +159,9 @@ pub fn resolve_linux_startup_device_id(
     live_device_ids.contains(&dev_id).then_some(dev_id)
 }
 
-/// Formats a 16-bit PCI device ID into the 4-digit hex literal expected by GPUI's `ZED_DEVICE_ID`.
+/// Formats a 16-bit PCI device ID into the 4-digit hex literal expected by GPUI's `GPUI_DEVICE_ID`.
 #[inline]
-pub fn format_zed_device_id(device_id: u32) -> Option<String> {
+pub fn format_gpui_device_id(device_id: u32) -> Option<String> {
     (1..=0xFFFF)
         .contains(&device_id)
         .then(|| format!("0x{device_id:04x}"))
@@ -181,15 +181,27 @@ pub const fn windows_gpu_preference_value(class: Option<GpuClass>) -> &'static s
 /// Applies the persisted startup UI GPU preference strictly single-threaded BEFORE
 /// `PlatformHardwareProbe::probe()` or Tokio runtime creation.
 ///
-/// Returns the validated Linux PCI device ID applied via `ZED_DEVICE_ID` (if any).
+/// Returns the validated Linux PCI device ID applied via `GPUI_DEVICE_ID` (if any).
 pub fn apply_pre_probe_startup_gpu_preference(prefs: &PersistedRtcPrefs) -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
-        if std::env::var_os("ZED_DEVICE_ID").is_some() {
-            tracing::debug!("Respecting explicit ZED_DEVICE_ID from process environment");
-            return std::env::var("ZED_DEVICE_ID")
+        if std::env::var_os("GPUI_DEVICE_ID").is_some() {
+            tracing::debug!("Respecting explicit GPUI_DEVICE_ID from process environment");
+            return std::env::var("GPUI_DEVICE_ID")
                 .ok()
                 .and_then(|raw| parse_hex_device_id(&raw));
+        }
+
+        if let Some(legacy_raw) = std::env::var_os("ZED_DEVICE_ID") {
+            let parsed = legacy_raw.to_str().and_then(parse_hex_device_id);
+            if let Some(dev_id) = parsed {
+                if let Some(hex) = format_gpui_device_id(dev_id) {
+                    // SAFETY-INVARIANT: `main()` calls this strictly before spawning Tokio or loading Vulkan.
+                    std::env::set_var("GPUI_DEVICE_ID", &hex);
+                }
+            }
+            tracing::debug!("Respecting legacy ZED_DEVICE_ID from process environment");
+            return parsed;
         }
 
         let live_ids = read_drm_pci_device_ids_in(Path::new(LINUX_DRM_CLASS_DIR));
@@ -203,10 +215,10 @@ pub fn apply_pre_probe_startup_gpu_preference(prefs: &PersistedRtcPrefs) -> Opti
             return None;
         };
 
-        if let Some(hex) = format_zed_device_id(dev_id) {
+        if let Some(hex) = format_gpui_device_id(dev_id) {
             // SAFETY-INVARIANT: `main()` calls this strictly before spawning Tokio or loading Vulkan.
-            std::env::set_var("ZED_DEVICE_ID", &hex);
-            tracing::info!(zed_device_id = %hex, "Applied persisted Linux UI GPU preference");
+            std::env::set_var("GPUI_DEVICE_ID", &hex);
+            tracing::info!(gpui_device_id = %hex, "Applied persisted Linux UI GPU preference");
             return Some(dev_id);
         }
         None
@@ -388,9 +400,9 @@ mod tests {
             resolve_linux_startup_device_id(&valid_prefs, &live_ids),
             Some(0x9a49)
         );
-        assert_eq!(format_zed_device_id(0x9a49), Some("0x9a49".to_owned()));
-        assert_eq!(format_zed_device_id(0x0042), Some("0x0042".to_owned()));
-        assert_eq!(format_zed_device_id(0), None);
+        assert_eq!(format_gpui_device_id(0x9a49), Some("0x9a49".to_owned()));
+        assert_eq!(format_gpui_device_id(0x0042), Some("0x0042".to_owned()));
+        assert_eq!(format_gpui_device_id(0), None);
 
         // Unplugged / stale GPU falls back safely to None.
         let stale_prefs = PersistedRtcPrefs {

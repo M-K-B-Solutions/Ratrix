@@ -33,8 +33,9 @@ ratrix-media = { path = "crates/ratrix-media" }
 ratrix-rtc = { path = "crates/ratrix-rtc" }
 ratrix-ui = { path = "crates/ratrix-ui" }
 
-# Pinned exact GPUI version keeping all default Linux (Wayland/X11/Vulkan) and Windows rendering features intact
-gpui = { version = "=0.2.2" }
+# Pinned exact GPUI version keeping Linux (Wayland/X11/wgpu) and Windows rendering features intact
+gpui = { version = "=0.3.0" }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland", "x11"] }
 
 tokio = { version = "1", default-features = false, features = [
     "io-util",
@@ -86,13 +87,10 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
     "ansi",
 ] }
 
-# gpui 0.2.2 transitively pulls zed-async-tar 0.5.0-zed -> xattr 0.2.3 (from 2019),
-# which fails against libc >= 0.2.191 where Linux libc::ENOATTR was removed in favor of ENODATA.
 # livekit -> webrtc-sys bundles libwebrtc.a(pipewire_stubs.o) whose WEAK HIDDEN `pw_*` thunks
 # shadow system `libpipewire-0.3.so.0` and jump through NULL pointers; our `webrtc-sys-build`
 # patch sanitizes those stubs on Linux before `webrtc-sys` links `static=webrtc`.
 [patch.crates-io]
-xattr = { path = "vendor/xattr-compat" }
 webrtc-sys-build = { path = "vendor/webrtc-sys-build" }
 
 [profile.release]

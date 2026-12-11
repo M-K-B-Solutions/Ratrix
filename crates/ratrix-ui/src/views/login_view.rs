@@ -200,7 +200,7 @@ impl LoginFormState {
         }
     }
 
-    pub fn focus_initial(&self, window: &mut Window, cx: &App) {
+    pub fn focus_initial(&self, window: &mut Window, cx: &mut App) {
         let target = if self.bootstrap.has_saved_session && !self.bootstrap.keyring_available {
             self.store_passphrase_input.read(cx).focus_handle(cx)
         } else if self.homeserver_input.read(cx).text().trim().is_empty()
@@ -210,7 +210,7 @@ impl LoginFormState {
         } else {
             self.username_input.read(cx).focus_handle(cx)
         };
-        window.focus(&target);
+        window.focus(&target, cx);
     }
 
     pub fn handle_field_event(
@@ -247,14 +247,14 @@ impl LoginFormState {
         }
     }
 
-    fn focus_field_by_index(&self, idx: usize, window: &mut Window, cx: &App) {
+    fn focus_field_by_index(&self, idx: usize, window: &mut Window, cx: &mut App) {
         let handle = match idx {
             0 => self.homeserver_input.read(cx).focus_handle(cx),
             1 => self.username_input.read(cx).focus_handle(cx),
             2 => self.password_input.read(cx).focus_handle(cx),
             _ => self.store_passphrase_input.read(cx).focus_handle(cx),
         };
-        window.focus(&handle);
+        window.focus(&handle, cx);
     }
 
     pub fn clear_sensitive(&mut self, cx: &mut Context<RatrixShell>) {
