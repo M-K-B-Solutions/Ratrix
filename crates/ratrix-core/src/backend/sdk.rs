@@ -59,7 +59,11 @@ use matrix_sdk::{
             call::member::CallMemberEventContent,
             fully_read::FullyReadEventContent,
             ignored_user_list::IgnoredUserListEventContent,
-            key::verification::{request::ToDeviceKeyVerificationRequestEvent, VerificationMethod},
+            key::verification::{
+                request::ToDeviceKeyVerificationRequestEvent,
+                start::{OriginalSyncKeyVerificationStartEvent, ToDeviceKeyVerificationStartEvent},
+                VerificationMethod,
+            },
             reaction::{OriginalSyncReactionEvent, ReactionEventContent, SyncReactionEvent},
             receipt::{ReceiptEventContent, ReceiptThread, ReceiptType},
             relation::{Annotation, Thread},
@@ -123,15 +127,17 @@ use crate::{
         extract_mentioned_user_ids, format_display_label, normalize_user_search_query,
         parse_matrix_join_target, sort_account_devices, sort_room_members, validate_matrix_user_id,
         validate_room_alias, validate_room_id, validate_space_avatar_bytes,
-        validate_space_invite_list, AccountDeviceItem, AccountProfileSnapshot, AttachmentMeta,
-        DeliveryState, DmPeerStatus, HomeserverAuthDiscovery, PendingInvite, PinnedMessageItem,
-        RecoveryState, ReplyPreview, RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind,
-        RoomMemberItem, RoomMemberMembership, RoomMembersSnapshot, RoomNotificationMode,
-        RoomPinnedSnapshot, RoomSearchResult, RoomSearchSource, RoomSettingsSnapshot, SasEmoji,
-        SecretString, SessionMeta, SpaceChildPreview, SpaceItem, StickerMeta, SyncLifecycle,
-        TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult, VerificationSession,
-        VerificationStage, DEFAULT_USER_SEARCH_LIMIT, MAX_SPACE_AVATAR_BYTES,
-        MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
+        validate_space_invite_list, AccountDeviceItem, AccountProfileSnapshot,
+        ActiveVerificationState, AttachmentMeta, DeliveryState, DmPeerStatus,
+        HomeserverAuthDiscovery, PendingInvite, PinnedMessageItem, RecoveryState,
+        RecoveryStateKind, RecoveryStatusSnapshot, RedactedSecret, ReplyPreview, RoomAliasAction,
+        RoomItem, RoomJoinRuleMode, RoomKind, RoomMemberItem, RoomMemberMembership,
+        RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomSearchResult,
+        RoomSearchSource, RoomSettingsSnapshot, SasEmoji, SecretString, SessionMeta,
+        SpaceChildPreview, SpaceItem, StickerMeta, SyncLifecycle, TimelineEventItem,
+        TimelinePayload, TypingUser, UserSearchResult, VerificationPhase,
+        DEFAULT_USER_SEARCH_LIMIT, MAX_SPACE_AVATAR_BYTES, MAX_USER_SEARCH_LIMIT,
+        SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
         extract_html_inline_emotes, parse_account_pack_rooms_json, parse_image_pack_json,
@@ -604,6 +610,129 @@ fn map_sdk_recovery_state(state: SdkRecoveryState) -> RecoveryState {
     }
 }
 
+fn map_sdk_recovery_state_kind(state: SdkRecoveryState) -> RecoveryStateKind {
+    match state {
+        SdkRecoveryState::Unknown => RecoveryStateKind::Unknown,
+        SdkRecoveryState::Disabled => RecoveryStateKind::Disabled,
+        SdkRecoveryState::Enabled => RecoveryStateKind::Enabled,
+        SdkRecoveryState::Incomplete => RecoveryStateKind::Incomplete,
+    }
+}
+
+async fn build_recovery_status_snapshot(
+    client: &Client,
+    state_override: Option<RecoveryStateKind>,
+    generated_recovery_key: Option<RedactedSecret>,
+) -> RecoveryStatusSnapshot {
+    let state = state_override
+        .unwrap_or_else(|| map_sdk_recovery_state_kind(client.encryption().recovery().state()));
+    let is_cross_signing_ready = client
+        .encryption()
+        .cross_signing_status()
+        .await
+        .is_some_and(|st| st.is_complete());
+    let is_backup_enabled = client.encryption().backups().are_enabled().await;
+    let is_current_device_verified = client
+        .encryption()
+        .get_own_device()
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|dev| dev.is_verified());
+
+    RecoveryStatusSnapshot {
+        state,
+        is_cross_signing_ready,
+        is_backup_enabled,
+        is_current_device_verified,
+        busy: false,
+        last_error: None,
+        generated_recovery_key,
+    }
+}
+
+async fn emit_recovery_status_snapshot(
+    client: &Client,
+    evt_tx: &flume::Sender<BackendEvent>,
+    state_override: Option<RecoveryStateKind>,
+    generated_recovery_key: Option<RedactedSecret>,
+) {
+    let snapshot =
+        build_recovery_status_snapshot(client, state_override, generated_recovery_key).await;
+    let _ = evt_tx
+        .send_async(BackendEvent::RecoveryStatusUpdated(snapshot))
+        .await;
+}
+
+async fn collect_account_devices(client: &Client) -> Result<Vec<AccountDeviceItem>, BackendError> {
+    let own_user_id = client
+        .user_id()
+        .ok_or(BackendError::NotAuthenticated)?
+        .to_owned();
+    let current_device_id = client.device_id().map(|d| d.as_str().to_owned());
+    let resp = client
+        .devices()
+        .await
+        .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+    let mut items = Vec::with_capacity(resp.devices.len());
+    for dev in resp.devices {
+        let is_current = current_device_id.as_deref() == Some(dev.device_id.as_str());
+        let is_verified = client
+            .encryption()
+            .get_device(&own_user_id, &dev.device_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.is_verified());
+        let last_seen_ts_ms = dev.last_seen_ts.map(|ts| i64::from(ts.0));
+        items.push(AccountDeviceItem {
+            device_id: dev.device_id.to_string(),
+            display_name: dev.display_name,
+            last_seen_ip: dev.last_seen_ip,
+            last_seen_ts_ms,
+            is_current,
+            is_verified,
+        });
+    }
+    sort_account_devices(&mut items);
+    Ok(items)
+}
+
+fn spawn_account_devices_refresh(client: Client, evt_tx: flume::Sender<BackendEvent>) {
+    tokio::spawn(async move {
+        if let Ok(devices) = collect_account_devices(&client).await {
+            let _ = evt_tx
+                .send_async(BackendEvent::AccountDevicesUpdated { devices })
+                .await;
+        }
+    });
+}
+
+async fn download_room_keys_for_known_rooms(client: &Client, maps: &Arc<StdMutex<SdkRuntimeMaps>>) {
+    let mut download_rooms: HashSet<OwnedRoomId> =
+        lock_maps(maps).utd_room_ids().into_iter().collect();
+    for room in client.joined_rooms().into_iter().take(64) {
+        if matches!(room.encryption_state(), EncryptionState::Encrypted) {
+            download_rooms.insert(room.room_id().to_owned());
+        }
+    }
+    for rid in download_rooms {
+        if let Err(err) = client
+            .encryption()
+            .backups()
+            .download_room_keys_for_room(&rid)
+            .await
+        {
+            tracing::debug!(
+                ?err,
+                room_id = %rid,
+                "Room key backup download finished with non-fatal status"
+            );
+        }
+    }
+}
+
 fn auth_session_to_envelope(
     homeserver_url: &str,
     session: &AuthSession,
@@ -893,11 +1022,17 @@ fn spawn_session_change_watcher(
 fn spawn_recovery_watcher(client: Client, evt_tx: flume::Sender<BackendEvent>) -> AbortHandle {
     tokio::spawn(async move {
         let initial = client.encryption().recovery().state();
+        let initial_mapped = map_sdk_recovery_state(initial);
         let _ = evt_tx
-            .send_async(BackendEvent::RecoveryStateChanged(map_sdk_recovery_state(
-                initial,
-            )))
+            .send_async(BackendEvent::RecoveryStateChanged(initial_mapped))
             .await;
+        emit_recovery_status_snapshot(
+            &client,
+            &evt_tx,
+            Some(map_sdk_recovery_state_kind(initial)),
+            None,
+        )
+        .await;
         let mut stream = pin!(client.encryption().recovery().state_stream());
         while let Some(next_state) = stream.next().await {
             let mapped = map_sdk_recovery_state(next_state);
@@ -908,8 +1043,16 @@ fn spawn_recovery_watcher(client: Client, evt_tx: flume::Sender<BackendEvent>) -
             {
                 break;
             }
+            emit_recovery_status_snapshot(
+                &client,
+                &evt_tx,
+                Some(map_sdk_recovery_state_kind(next_state)),
+                None,
+            )
+            .await;
             if matches!(next_state, SdkRecoveryState::Enabled) {
                 emit_encryption_status(&client, &evt_tx).await;
+                spawn_account_devices_refresh(client.clone(), evt_tx.clone());
             }
         }
     })
@@ -1032,6 +1175,7 @@ impl MatrixSdkBackend {
         let (e2ee_init_tx, e2ee_init_rx) = watch::channel(false);
         let e2ee_init_abort = {
             let client_e2ee = client.clone();
+            let evt_tx_e2ee = evt_tx.clone();
             tokio::spawn(async move {
                 // Consume SDK E2EE initialization in a single tracked task so background sync
                 // and recovery commands never contend with `setup_e2ee` on `cache.account` /
@@ -1042,6 +1186,7 @@ impl MatrixSdkBackend {
                     .wait_for_e2ee_initialization_tasks()
                     .await;
                 let _ = e2ee_init_tx.send(true);
+                emit_recovery_status_snapshot(&client_e2ee, &evt_tx_e2ee, None, None).await;
             })
             .abort_handle()
         };
@@ -3402,32 +3547,23 @@ impl MatrixBackend for MatrixSdkBackend {
             res.map_err(|e| BackendError::Auth(format!("encryption recovery failed: {e}")))?;
 
             emit_encryption_status(&client, &evt_tx).await;
+            let current_state = recovery.state();
             let _ = evt_tx
                 .send_async(BackendEvent::RecoveryStateChanged(map_sdk_recovery_state(
-                    recovery.state(),
+                    current_state,
                 )))
                 .await;
 
-            let mut download_rooms: HashSet<OwnedRoomId> =
-                lock_maps(&maps).utd_room_ids().into_iter().collect();
-            for room in client.joined_rooms().into_iter().take(64) {
-                if matches!(room.encryption_state(), EncryptionState::Encrypted) {
-                    download_rooms.insert(room.room_id().to_owned());
-                }
-            }
-            for rid in download_rooms {
-                if let Err(err) = client
-                    .encryption()
-                    .backups()
-                    .download_room_keys_for_room(&rid)
-                    .await
-                {
-                    tracing::debug!(
-                        ?err,
-                        room_id = %rid,
-                        "Room key backup download finished with non-fatal status"
-                    );
-                }
+            download_room_keys_for_known_rooms(&client, &maps).await;
+            emit_recovery_status_snapshot(
+                &client,
+                &evt_tx,
+                Some(map_sdk_recovery_state_kind(current_state)),
+                None,
+            )
+            .await;
+            if matches!(current_state, SdkRecoveryState::Enabled) {
+                spawn_account_devices_refresh(client.clone(), evt_tx.clone());
             }
             Ok(())
         })
@@ -3464,13 +3600,118 @@ impl MatrixBackend for MatrixSdkBackend {
             drop(passphrase);
 
             emit_encryption_status(&client, &evt_tx).await;
+            let current_state = recovery.state();
             let _ = evt_tx
                 .send_async(BackendEvent::RecoveryStateChanged(map_sdk_recovery_state(
-                    recovery.state(),
+                    current_state,
+                )))
+                .await;
+            emit_recovery_status_snapshot(
+                &client,
+                &evt_tx,
+                Some(map_sdk_recovery_state_kind(current_state)),
+                None,
+            )
+            .await;
+            spawn_account_devices_refresh(client.clone(), evt_tx.clone());
+
+            Ok(SecretString::new(generated))
+        })
+        .await
+    }
+
+    async fn fetch_encryption_recovery_state(
+        &self,
+    ) -> Result<RecoveryStatusSnapshot, BackendError> {
+        self.wait_for_active_e2ee_init().await?;
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            Ok(build_recovery_status_snapshot(&client, None, None).await)
+        })
+        .await
+    }
+
+    async fn recover_with_key(
+        &self,
+        recovery_key: RedactedSecret,
+    ) -> Result<RecoveryStatusSnapshot, BackendError> {
+        self.wait_for_active_e2ee_init().await?;
+        self.with_client(|client, maps, evt_tx, _hs| async move {
+            let trimmed = recovery_key.as_str().trim();
+            if trimmed.is_empty() {
+                return Err(BackendError::InvalidInput(
+                    "recovery key or passphrase is required".to_owned(),
+                ));
+            }
+            let recovery = client.encryption().recovery();
+            let res = recovery.recover(trimmed).await;
+            drop(recovery_key);
+            res.map_err(|e| BackendError::Auth(format!("encryption recovery failed: {e}")))?;
+
+            emit_encryption_status(&client, &evt_tx).await;
+            let current_state = recovery.state();
+            let _ = evt_tx
+                .send_async(BackendEvent::RecoveryStateChanged(map_sdk_recovery_state(
+                    current_state,
                 )))
                 .await;
 
-            Ok(SecretString::new(generated))
+            download_room_keys_for_known_rooms(&client, &maps).await;
+            if matches!(current_state, SdkRecoveryState::Enabled) {
+                spawn_account_devices_refresh(client.clone(), evt_tx.clone());
+            }
+
+            Ok(build_recovery_status_snapshot(
+                &client,
+                Some(map_sdk_recovery_state_kind(current_state)),
+                None,
+            )
+            .await)
+        })
+        .await
+    }
+
+    async fn reset_recovery_key(&self) -> Result<RecoveryStatusSnapshot, BackendError> {
+        self.wait_for_active_e2ee_init().await?;
+        self.with_client(|client, _maps, evt_tx, _hs| async move {
+            let recovery = client.encryption().recovery();
+            let generated = match recovery.state() {
+                SdkRecoveryState::Disabled | SdkRecoveryState::Unknown => {
+                    client
+                        .encryption()
+                        .bootstrap_cross_signing_if_needed(None)
+                        .await
+                        .map_err(|e| {
+                            BackendError::Protocol(format!(
+                                "cross-signing bootstrap failed before enabling recovery: {e}"
+                            ))
+                        })?;
+                    recovery.enable().await.map_err(|e| {
+                        BackendError::Protocol(format!("enable recovery failed: {e}"))
+                    })?
+                }
+                SdkRecoveryState::Enabled | SdkRecoveryState::Incomplete => {
+                    recovery.reset_key().await.map_err(|e| {
+                        BackendError::Protocol(format!("reset recovery key failed: {e}"))
+                    })?
+                }
+            };
+
+            let redacted = RedactedSecret::new(generated);
+            emit_encryption_status(&client, &evt_tx).await;
+            let current_state = recovery.state();
+            let _ = evt_tx
+                .send_async(BackendEvent::RecoveryStateChanged(map_sdk_recovery_state(
+                    current_state,
+                )))
+                .await;
+            spawn_account_devices_refresh(client.clone(), evt_tx.clone());
+
+            Ok(build_recovery_status_snapshot(
+                &client,
+                Some(map_sdk_recovery_state_kind(current_state)),
+                Some(redacted),
+            )
+            .await)
         })
         .await
     }
@@ -3540,7 +3781,7 @@ impl MatrixBackend for MatrixSdkBackend {
                 .map_err(|e| BackendError::Protocol(e.to_string()))?;
 
             let flow_id = req.flow_id().to_owned();
-            track_verification_request(client, req, maps, evt_tx).await;
+            track_verification_request(client, req, None, maps, evt_tx).await;
             Ok(flow_id)
         })
         .await
@@ -3551,22 +3792,36 @@ impl MatrixBackend for MatrixSdkBackend {
         user_id: &str,
         device_id: &str,
     ) -> Result<String, BackendError> {
-        let uid_owned = user_id.to_owned();
-        let dev_owned = device_id.to_owned();
+        let uid_owned = user_id.trim().to_owned();
+        let dev_owned = device_id.trim().to_owned();
+        if dev_owned.is_empty() {
+            return self.request_user_verification(&uid_owned).await;
+        }
         self.with_client(|client, maps, evt_tx, _hs| async move {
             let parsed_uid = UserId::parse(&uid_owned).map_err(|e| {
                 BackendError::InvalidInput(format!("invalid user_id `{uid_owned}`: {e}"))
             })?;
-            let device = client
+            let device = match client
                 .encryption()
                 .get_device(&parsed_uid, dev_owned.as_str().into())
                 .await
                 .map_err(|e| BackendError::Protocol(e.to_string()))?
-                .ok_or_else(|| {
-                    BackendError::Protocol(format!(
-                        "device `{dev_owned}` for `{uid_owned}` not found"
-                    ))
-                })?;
+            {
+                Some(dev) => dev,
+                None => {
+                    let _ = client.encryption().request_user_identity(&parsed_uid).await;
+                    client
+                        .encryption()
+                        .get_device(&parsed_uid, dev_owned.as_str().into())
+                        .await
+                        .map_err(|e| BackendError::Protocol(e.to_string()))?
+                        .ok_or_else(|| {
+                            BackendError::Protocol(format!(
+                                "device `{dev_owned}` for `{uid_owned}` not found"
+                            ))
+                        })?
+                }
+            };
 
             let req = device
                 .request_verification_with_methods(vec![VerificationMethod::SasV1])
@@ -3574,7 +3829,7 @@ impl MatrixBackend for MatrixSdkBackend {
                 .map_err(|e| BackendError::Protocol(e.to_string()))?;
 
             let flow_id = req.flow_id().to_owned();
-            track_verification_request(client, req, maps, evt_tx).await;
+            track_verification_request(client, req, Some(dev_owned), maps, evt_tx).await;
             Ok(flow_id)
         })
         .await
@@ -3582,14 +3837,36 @@ impl MatrixBackend for MatrixSdkBackend {
 
     async fn accept_verification(&self, flow_id: &str) -> Result<(), BackendError> {
         let flow_owned = flow_id.to_owned();
-        self.with_client(|_client, maps, _evt_tx, _hs| async move {
-            let req = {
+        self.with_client(|client, maps, evt_tx, _hs| async move {
+            let req_opt = {
                 let guard = lock_maps(&maps);
                 guard.ver_requests.get(&flow_owned).cloned()
+            };
+            if let Some(req) = req_opt {
+                if req.is_ready() {
+                    if let Ok(Some(sas)) = req.start_sas().await {
+                        spawn_sas_watcher(client, sas, flow_owned, maps, evt_tx, true).await;
+                    }
+                    return Ok(());
+                }
+                req.accept_with_methods(vec![VerificationMethod::SasV1])
+                    .await
+                    .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                if req.is_ready() && req.we_started() {
+                    if let Ok(Some(sas)) = req.start_sas().await {
+                        spawn_sas_watcher(client, sas, flow_owned, maps, evt_tx, true).await;
+                    }
+                }
+                return Ok(());
+            }
+
+            let sas = {
+                let guard = lock_maps(&maps);
+                guard.sas_verifications.get(&flow_owned).cloned()
             }
             .ok_or_else(|| BackendError::VerificationNotFound(flow_owned.clone()))?;
 
-            req.accept_with_methods(vec![VerificationMethod::SasV1])
+            sas.accept()
                 .await
                 .map_err(|e| BackendError::Protocol(e.to_string()))
         })
@@ -4206,38 +4483,7 @@ impl MatrixBackend for MatrixSdkBackend {
 
     async fn fetch_account_devices(&self) -> Result<Vec<AccountDeviceItem>, BackendError> {
         self.with_client(|client, _maps, _evt_tx, _hs| async move {
-            let own_user_id = client
-                .user_id()
-                .ok_or(BackendError::NotAuthenticated)?
-                .to_owned();
-            let current_device_id = client.device_id().map(|d| d.as_str().to_owned());
-            let resp = client
-                .devices()
-                .await
-                .map_err(|e| BackendError::Protocol(e.to_string()))?;
-
-            let mut items = Vec::with_capacity(resp.devices.len());
-            for dev in resp.devices {
-                let is_current = current_device_id.as_deref() == Some(dev.device_id.as_str());
-                let is_verified = client
-                    .encryption()
-                    .get_device(&own_user_id, &dev.device_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|d| d.is_verified());
-                let last_seen_ts_ms = dev.last_seen_ts.map(|ts| i64::from(ts.0));
-                items.push(AccountDeviceItem {
-                    device_id: dev.device_id.to_string(),
-                    display_name: dev.display_name,
-                    last_seen_ip: dev.last_seen_ip,
-                    last_seen_ts_ms,
-                    is_current,
-                    is_verified,
-                });
-            }
-            sort_account_devices(&mut items);
-            Ok(items)
+            collect_account_devices(&client).await
         })
         .await
     }
@@ -4657,7 +4903,7 @@ fn register_client_handlers(
                             .get_verification_request(&ev.sender, &ev.event_id)
                             .await
                         {
-                            track_verification_request(client, req, maps, evt_tx).await;
+                            track_verification_request(client, req, None, maps, evt_tx).await;
                         }
                         return;
                     }
@@ -4986,7 +5232,7 @@ fn register_client_handlers(
         });
     }
 
-    // 7. Incoming To-Device interactive verification requests
+    // 7. Incoming To-Device & In-Room interactive verification requests and direct SAS starts
     {
         let maps = Arc::clone(maps);
         let evt_tx = evt_tx.clone();
@@ -5000,7 +5246,52 @@ fn register_client_handlers(
                         .get_verification_request(&ev.sender, &ev.content.transaction_id)
                         .await
                     {
-                        track_verification_request(client, req, maps, evt_tx).await;
+                        track_verification_request(client, req, None, maps, evt_tx).await;
+                    }
+                }
+            },
+        );
+    }
+    {
+        let maps = Arc::clone(maps);
+        let evt_tx = evt_tx.clone();
+        client.add_event_handler(
+            move |ev: ToDeviceKeyVerificationStartEvent, client: Client| {
+                let maps = Arc::clone(&maps);
+                let evt_tx = evt_tx.clone();
+                async move {
+                    let flow_id = ev.content.transaction_id.as_str().to_owned();
+                    if let Some(Verification::SasV1(sas)) = client
+                        .encryption()
+                        .get_verification(&ev.sender, &flow_id)
+                        .await
+                    {
+                        let auto_accept = !sas.we_started() && sas.started_from_request();
+                        spawn_sas_watcher(client, sas, flow_id, maps, evt_tx, auto_accept).await;
+                    }
+                }
+            },
+        );
+    }
+    {
+        let maps = Arc::clone(maps);
+        let evt_tx = evt_tx.clone();
+        client.add_event_handler(
+            move |ev: OriginalSyncKeyVerificationStartEvent, client: Client| {
+                let maps = Arc::clone(&maps);
+                let evt_tx = evt_tx.clone();
+                async move {
+                    if client.user_id().is_some_and(|me| me == ev.sender) {
+                        return;
+                    }
+                    let flow_id = ev.content.relates_to.event_id.as_str().to_owned();
+                    if let Some(Verification::SasV1(sas)) = client
+                        .encryption()
+                        .get_verification(&ev.sender, &flow_id)
+                        .await
+                    {
+                        let auto_accept = !sas.we_started() && sas.started_from_request();
+                        spawn_sas_watcher(client, sas, flow_id, maps, evt_tx, auto_accept).await;
                     }
                 }
             },
@@ -6098,11 +6389,13 @@ async fn emit_encryption_status(client: &Client, evt_tx: &flume::Sender<BackendE
 async fn track_verification_request(
     client: Client,
     req: VerificationRequest,
+    initial_device_id: Option<String>,
     maps: Arc<StdMutex<SdkRuntimeMaps>>,
     evt_tx: flume::Sender<BackendEvent>,
 ) {
     let flow_id = req.flow_id().to_owned();
     let other_user_id = req.other_user_id().to_string();
+    let is_self_verification = req.is_self_verification();
     let initiated_by_us = req.we_started();
 
     {
@@ -6114,12 +6407,18 @@ async fn track_verification_request(
     }
 
     let _ = evt_tx
-        .send_async(BackendEvent::VerificationUpdated(VerificationSession {
-            flow_id: flow_id.clone(),
-            other_user_id: other_user_id.clone(),
-            other_device_id: None,
-            stage: VerificationStage::Requested { initiated_by_us },
-        }))
+        .send_async(BackendEvent::ActiveVerificationUpdated {
+            state: ActiveVerificationState {
+                flow_id: flow_id.clone(),
+                other_user_id: other_user_id.clone(),
+                other_device_id: initial_device_id.clone(),
+                is_self_verification,
+                phase: VerificationPhase::Requested,
+                emojis: Vec::new(),
+                decimals: None,
+            },
+            initiated_by_us,
+        })
         .await;
 
     let maps_for_abort = Arc::clone(&maps);
@@ -6133,6 +6432,9 @@ async fn track_verification_request(
             initial_state,
             &flow_id,
             &other_user_id,
+            &initial_device_id,
+            is_self_verification,
+            initiated_by_us,
             &maps,
             &evt_tx,
         )
@@ -6151,6 +6453,9 @@ async fn track_verification_request(
                 state,
                 &flow_id,
                 &other_user_id,
+                &initial_device_id,
+                is_self_verification,
+                initiated_by_us,
                 &maps,
                 &evt_tx,
             )
@@ -6165,12 +6470,16 @@ async fn track_verification_request(
         .push(join.abort_handle());
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_ver_req_state(
     client: &Client,
     req: &VerificationRequest,
     state: VerificationRequestState,
     flow_id: &str,
     other_user_id: &str,
+    initial_device_id: &Option<String>,
+    is_self_verification: bool,
+    initiated_by_us: bool,
     maps: &Arc<StdMutex<SdkRuntimeMaps>>,
     evt_tx: &flume::Sender<BackendEvent>,
 ) {
@@ -6181,12 +6490,18 @@ async fn handle_ver_req_state(
         } => {
             let dev_id = Some(other_device_data.device_id().to_string());
             let _ = evt_tx
-                .send_async(BackendEvent::VerificationUpdated(VerificationSession {
-                    flow_id: flow_id.to_owned(),
-                    other_user_id: other_user_id.to_owned(),
-                    other_device_id: dev_id,
-                    stage: VerificationStage::Ready,
-                }))
+                .send_async(BackendEvent::ActiveVerificationUpdated {
+                    state: ActiveVerificationState {
+                        flow_id: flow_id.to_owned(),
+                        other_user_id: other_user_id.to_owned(),
+                        other_device_id: dev_id,
+                        is_self_verification,
+                        phase: VerificationPhase::Ready,
+                        emojis: Vec::new(),
+                        decimals: None,
+                    },
+                    initiated_by_us,
+                })
                 .await;
 
             // The initiator drives the transition from Ready -> SAS v1.
@@ -6198,6 +6513,7 @@ async fn handle_ver_req_state(
                         flow_id.to_owned(),
                         Arc::clone(maps),
                         evt_tx.clone(),
+                        true,
                     )
                     .await;
                 }
@@ -6206,37 +6522,65 @@ async fn handle_ver_req_state(
         VerificationRequestState::Transitioned {
             verification: Verification::SasV1(sas),
         } => {
+            let auto_accept = !sas.we_started() && sas.started_from_request();
             spawn_sas_watcher(
                 client.clone(),
                 sas,
                 flow_id.to_owned(),
                 Arc::clone(maps),
                 evt_tx.clone(),
+                auto_accept,
             )
             .await;
         }
         VerificationRequestState::Transitioned { .. } => {}
         VerificationRequestState::Done => {
+            {
+                let mut guard = lock_maps(maps);
+                guard.ver_requests.remove(flow_id);
+                guard.sas_verifications.remove(flow_id);
+            }
             let _ = evt_tx
-                .send_async(BackendEvent::VerificationUpdated(VerificationSession {
-                    flow_id: flow_id.to_owned(),
-                    other_user_id: other_user_id.to_owned(),
-                    other_device_id: None,
-                    stage: VerificationStage::Done,
-                }))
+                .send_async(BackendEvent::ActiveVerificationUpdated {
+                    state: ActiveVerificationState {
+                        flow_id: flow_id.to_owned(),
+                        other_user_id: other_user_id.to_owned(),
+                        other_device_id: initial_device_id.clone(),
+                        is_self_verification,
+                        phase: VerificationPhase::Done,
+                        emojis: Vec::new(),
+                        decimals: None,
+                    },
+                    initiated_by_us,
+                })
                 .await;
             emit_encryption_status(client, evt_tx).await;
+            emit_recovery_status_snapshot(client, evt_tx, None, None).await;
+            if is_self_verification {
+                spawn_account_devices_refresh(client.clone(), evt_tx.clone());
+            }
         }
         VerificationRequestState::Cancelled(info) => {
+            {
+                let mut guard = lock_maps(maps);
+                guard.ver_requests.remove(flow_id);
+                guard.sas_verifications.remove(flow_id);
+            }
             let _ = evt_tx
-                .send_async(BackendEvent::VerificationUpdated(VerificationSession {
-                    flow_id: flow_id.to_owned(),
-                    other_user_id: other_user_id.to_owned(),
-                    other_device_id: None,
-                    stage: VerificationStage::Cancelled {
-                        reason: info.reason().to_owned(),
+                .send_async(BackendEvent::ActiveVerificationUpdated {
+                    state: ActiveVerificationState {
+                        flow_id: flow_id.to_owned(),
+                        other_user_id: other_user_id.to_owned(),
+                        other_device_id: initial_device_id.clone(),
+                        is_self_verification,
+                        phase: VerificationPhase::Cancelled {
+                            reason: info.reason().to_owned(),
+                        },
+                        emojis: Vec::new(),
+                        decimals: None,
                     },
-                }))
+                    initiated_by_us,
+                })
                 .await;
         }
     }
@@ -6248,6 +6592,7 @@ async fn spawn_sas_watcher(
     flow_id: String,
     maps: Arc<StdMutex<SdkRuntimeMaps>>,
     evt_tx: flume::Sender<BackendEvent>,
+    auto_accept: bool,
 ) {
     {
         let mut guard = lock_maps(&maps);
@@ -6257,27 +6602,65 @@ async fn spawn_sas_watcher(
         guard.sas_verifications.insert(flow_id.clone(), sas.clone());
     }
 
-    // Responder accepts the SAS start automatically once the VerificationRequest was accepted.
-    if !sas.we_started() {
+    let other_uid = sas.other_user_id().to_string();
+    let other_dev = Some(sas.other_device().device_id().to_string());
+    let is_self_verification = sas.is_self_verification();
+    let initiated_by_us = sas.we_started();
+
+    // Responder accepts the SAS start automatically only when it came from an already-accepted request.
+    if auto_accept && !initiated_by_us {
         let _ = sas.accept().await;
+    } else if !initiated_by_us {
+        let _ = evt_tx
+            .send_async(BackendEvent::ActiveVerificationUpdated {
+                state: ActiveVerificationState {
+                    flow_id: flow_id.clone(),
+                    other_user_id: other_uid.clone(),
+                    other_device_id: other_dev.clone(),
+                    is_self_verification,
+                    phase: VerificationPhase::Requested,
+                    emojis: Vec::new(),
+                    decimals: None,
+                },
+                initiated_by_us: false,
+            })
+            .await;
     }
 
     let maps_for_abort = Arc::clone(&maps);
     let join = tokio::spawn(async move {
-        let other_uid = sas.other_user_id().to_string();
-        let other_dev = Some(sas.other_device().device_id().to_string());
         let mut stream = sas.changes();
 
         let initial = sas.state();
         handle_sas_state(
-            &client, &sas, initial, &flow_id, &other_uid, &other_dev, &evt_tx,
+            &client,
+            &sas,
+            initial,
+            &flow_id,
+            &other_uid,
+            &other_dev,
+            is_self_verification,
+            initiated_by_us,
+            auto_accept,
+            &maps,
+            &evt_tx,
         )
         .await;
 
         while let Some(state) = stream.next().await {
             let done = matches!(state, SasState::Done { .. } | SasState::Cancelled(_));
             handle_sas_state(
-                &client, &sas, state, &flow_id, &other_uid, &other_dev, &evt_tx,
+                &client,
+                &sas,
+                state,
+                &flow_id,
+                &other_uid,
+                &other_dev,
+                is_self_verification,
+                initiated_by_us,
+                auto_accept,
+                &maps,
+                &evt_tx,
             )
             .await;
             if done {
@@ -6290,6 +6673,7 @@ async fn spawn_sas_watcher(
         .push(join.abort_handle());
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_sas_state(
     client: &Client,
     sas: &SasVerification,
@@ -6297,65 +6681,112 @@ async fn handle_sas_state(
     flow_id: &str,
     other_uid: &str,
     other_dev: &Option<String>,
+    is_self_verification: bool,
+    initiated_by_us: bool,
+    auto_accept: bool,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
     evt_tx: &flume::Sender<BackendEvent>,
 ) {
     match state {
-        SasState::Started { .. } if !sas.we_started() => {
+        SasState::Started { .. } if auto_accept && !sas.we_started() => {
             let _ = sas.accept().await;
         }
         SasState::KeysExchanged { decimals, .. } => {
-            let emojis = sas.emoji().map(|arr| {
-                Box::new(arr.map(|em| SasEmoji {
-                    symbol: em.symbol.to_owned(),
-                    description: em.description.to_owned(),
-                }))
-            });
+            let emojis = sas
+                .emoji()
+                .map(|arr| {
+                    arr.into_iter()
+                        .map(|em| SasEmoji {
+                            symbol: em.symbol.to_owned(),
+                            description: em.description.to_owned(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let _ = evt_tx
-                .send_async(BackendEvent::VerificationUpdated(VerificationSession {
-                    flow_id: flow_id.to_owned(),
-                    other_user_id: other_uid.to_owned(),
-                    other_device_id: other_dev.clone(),
-                    stage: VerificationStage::KeysExchanged { emojis, decimals },
-                }))
+                .send_async(BackendEvent::ActiveVerificationUpdated {
+                    state: ActiveVerificationState {
+                        flow_id: flow_id.to_owned(),
+                        other_user_id: other_uid.to_owned(),
+                        other_device_id: other_dev.clone(),
+                        is_self_verification,
+                        phase: VerificationPhase::Started,
+                        emojis,
+                        decimals: Some([decimals.0, decimals.1, decimals.2]),
+                    },
+                    initiated_by_us,
+                })
                 .await;
         }
         SasState::Confirmed => {
             let _ = evt_tx
-                .send_async(BackendEvent::VerificationUpdated(VerificationSession {
-                    flow_id: flow_id.to_owned(),
-                    other_user_id: other_uid.to_owned(),
-                    other_device_id: other_dev.clone(),
-                    stage: VerificationStage::ConfirmedWaitingPeer,
-                }))
+                .send_async(BackendEvent::ActiveVerificationUpdated {
+                    state: ActiveVerificationState {
+                        flow_id: flow_id.to_owned(),
+                        other_user_id: other_uid.to_owned(),
+                        other_device_id: other_dev.clone(),
+                        is_self_verification,
+                        phase: VerificationPhase::Confirmed,
+                        emojis: Vec::new(),
+                        decimals: None,
+                    },
+                    initiated_by_us,
+                })
                 .await;
         }
         SasState::Done { .. } => {
+            {
+                let mut guard = lock_maps(maps);
+                guard.ver_requests.remove(flow_id);
+                guard.sas_verifications.remove(flow_id);
+            }
             let _ = evt_tx
-                .send_async(BackendEvent::VerificationUpdated(VerificationSession {
-                    flow_id: flow_id.to_owned(),
-                    other_user_id: other_uid.to_owned(),
-                    other_device_id: other_dev.clone(),
-                    stage: VerificationStage::Done,
-                }))
-                .await;
-            let _ = evt_tx
-                .send_async(BackendEvent::EncryptionStatusChanged {
-                    cross_signing_ready: true,
-                    verified: true,
+                .send_async(BackendEvent::ActiveVerificationUpdated {
+                    state: ActiveVerificationState {
+                        flow_id: flow_id.to_owned(),
+                        other_user_id: other_uid.to_owned(),
+                        other_device_id: other_dev.clone(),
+                        is_self_verification,
+                        phase: VerificationPhase::Done,
+                        emojis: Vec::new(),
+                        decimals: None,
+                    },
+                    initiated_by_us,
                 })
                 .await;
+            if is_self_verification {
+                let _ = evt_tx
+                    .send_async(BackendEvent::EncryptionStatusChanged {
+                        cross_signing_ready: true,
+                        verified: true,
+                    })
+                    .await;
+                spawn_account_devices_refresh(client.clone(), evt_tx.clone());
+            }
             emit_encryption_status(client, evt_tx).await;
+            emit_recovery_status_snapshot(client, evt_tx, None, None).await;
         }
         SasState::Cancelled(info) => {
+            {
+                let mut guard = lock_maps(maps);
+                guard.ver_requests.remove(flow_id);
+                guard.sas_verifications.remove(flow_id);
+            }
             let _ = evt_tx
-                .send_async(BackendEvent::VerificationUpdated(VerificationSession {
-                    flow_id: flow_id.to_owned(),
-                    other_user_id: other_uid.to_owned(),
-                    other_device_id: other_dev.clone(),
-                    stage: VerificationStage::Cancelled {
-                        reason: info.reason().to_owned(),
+                .send_async(BackendEvent::ActiveVerificationUpdated {
+                    state: ActiveVerificationState {
+                        flow_id: flow_id.to_owned(),
+                        other_user_id: other_uid.to_owned(),
+                        other_device_id: other_dev.clone(),
+                        is_self_verification,
+                        phase: VerificationPhase::Cancelled {
+                            reason: info.reason().to_owned(),
+                        },
+                        emojis: Vec::new(),
+                        decimals: None,
                     },
-                }))
+                    initiated_by_us,
+                })
                 .await;
         }
         SasState::Created { .. } | SasState::Started { .. } | SasState::Accepted { .. } => {}

@@ -1763,6 +1763,55 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     }
                 }
             }
+            BackendEffect::FetchEncryptionRecoveryState => {
+                match backend.fetch_encryption_recovery_state().await {
+                    Ok(snapshot) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RecoveryStatusUpdated(snapshot))
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "recovery".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::RecoverWithKey { recovery_key } => {
+                match backend.recover_with_key(recovery_key).await {
+                    Ok(snapshot) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RecoveryStatusUpdated(snapshot))
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "recovery".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::ResetRecoveryKey => match backend.reset_recovery_key().await {
+                Ok(snapshot) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::RecoveryStatusUpdated(snapshot))
+                        .await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "recovery".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
             BackendEffect::BootstrapCrossSigning { password } => {
                 if let Err(err) = backend.bootstrap_cross_signing(password).await {
                     let _ = evt_tx
@@ -1788,6 +1837,23 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     .request_device_verification(&user_id, &device_id)
                     .await
                 {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "request_device_verification".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::RequestDeviceVerification { user_id, device_id } => {
+                let res = if device_id.trim().is_empty() {
+                    backend.request_user_verification(&user_id).await
+                } else {
+                    backend
+                        .request_device_verification(&user_id, &device_id)
+                        .await
+                };
+                if let Err(err) = res {
                     let _ = evt_tx
                         .send_async(BackendEvent::Error {
                             scope: "request_device_verification".to_owned(),
@@ -2302,6 +2368,7 @@ mod tests {
         mock_pinned: StdMutex<std::collections::HashMap<String, Vec<String>>>,
         mock_notification_modes:
             StdMutex<std::collections::HashMap<String, crate::domain::RoomNotificationMode>>,
+        recorded_e2ee_ops: StdMutex<Vec<String>>,
         mock_profile: StdMutex<Option<crate::domain::AccountProfileSnapshot>>,
         mock_devices: StdMutex<Vec<crate::domain::AccountDeviceItem>>,
         mock_ignored_users: StdMutex<Vec<String>>,
@@ -2896,6 +2963,63 @@ mod tests {
             Ok(crate::domain::SecretString::new("EsTc-mock-recovery-key"))
         }
 
+        async fn fetch_encryption_recovery_state(
+            &self,
+        ) -> Result<crate::domain::RecoveryStatusSnapshot, BackendError> {
+            self.recorded_e2ee_ops
+                .lock()
+                .expect("lock")
+                .push("fetch_encryption_recovery_state".to_owned());
+            Ok(crate::domain::RecoveryStatusSnapshot {
+                state: crate::domain::RecoveryStateKind::Incomplete,
+                is_cross_signing_ready: true,
+                is_backup_enabled: false,
+                is_current_device_verified: false,
+                busy: false,
+                last_error: None,
+                generated_recovery_key: None,
+            })
+        }
+
+        async fn recover_with_key(
+            &self,
+            _recovery_key: crate::domain::RedactedSecret,
+        ) -> Result<crate::domain::RecoveryStatusSnapshot, BackendError> {
+            self.recorded_e2ee_ops
+                .lock()
+                .expect("lock")
+                .push("recover_with_key".to_owned());
+            Ok(crate::domain::RecoveryStatusSnapshot {
+                state: crate::domain::RecoveryStateKind::Enabled,
+                is_cross_signing_ready: true,
+                is_backup_enabled: true,
+                is_current_device_verified: true,
+                busy: false,
+                last_error: None,
+                generated_recovery_key: None,
+            })
+        }
+
+        async fn reset_recovery_key(
+            &self,
+        ) -> Result<crate::domain::RecoveryStatusSnapshot, BackendError> {
+            self.recorded_e2ee_ops
+                .lock()
+                .expect("lock")
+                .push("reset_recovery_key".to_owned());
+            Ok(crate::domain::RecoveryStatusSnapshot {
+                state: crate::domain::RecoveryStateKind::Enabled,
+                is_cross_signing_ready: true,
+                is_backup_enabled: true,
+                is_current_device_verified: true,
+                busy: false,
+                last_error: None,
+                generated_recovery_key: Some(crate::domain::RedactedSecret::new(
+                    "EsTc-mock-reset-key",
+                )),
+            })
+        }
+
         async fn bootstrap_cross_signing(
             &self,
             _password: Option<crate::domain::SecretString>,
@@ -2903,23 +3027,39 @@ mod tests {
             Ok(())
         }
 
-        async fn request_user_verification(&self, _user_id: &str) -> Result<String, BackendError> {
+        async fn request_user_verification(&self, user_id: &str) -> Result<String, BackendError> {
+            self.recorded_e2ee_ops
+                .lock()
+                .expect("lock")
+                .push(format!("request_user_verification:{user_id}"));
             Ok("flow-mock".to_owned())
         }
 
         async fn request_device_verification(
             &self,
-            _user_id: &str,
-            _device_id: &str,
+            user_id: &str,
+            device_id: &str,
         ) -> Result<String, BackendError> {
+            self.recorded_e2ee_ops
+                .lock()
+                .expect("lock")
+                .push(format!("request_device_verification:{user_id}:{device_id}"));
             Ok("flow-mock".to_owned())
         }
 
-        async fn accept_verification(&self, _flow_id: &str) -> Result<(), BackendError> {
+        async fn accept_verification(&self, flow_id: &str) -> Result<(), BackendError> {
+            self.recorded_e2ee_ops
+                .lock()
+                .expect("lock")
+                .push(format!("accept_verification:{flow_id}"));
             Ok(())
         }
 
-        async fn confirm_sas(&self, _flow_id: &str) -> Result<(), BackendError> {
+        async fn confirm_sas(&self, flow_id: &str) -> Result<(), BackendError> {
+            self.recorded_e2ee_ops
+                .lock()
+                .expect("lock")
+                .push(format!("confirm_sas:{flow_id}"));
             Ok(())
         }
 
@@ -2927,7 +3067,11 @@ mod tests {
             Ok(())
         }
 
-        async fn cancel_verification(&self, _flow_id: &str) -> Result<(), BackendError> {
+        async fn cancel_verification(&self, flow_id: &str) -> Result<(), BackendError> {
+            self.recorded_e2ee_ops
+                .lock()
+                .expect("lock")
+                .push(format!("cancel_verification:{flow_id}"));
             Ok(())
         }
 
@@ -5016,5 +5160,147 @@ mod tests {
             .await
             .expect("send Shutdown");
         actor_handle.await.expect("actor exits cleanly");
+    }
+
+    #[tokio::test]
+    async fn actor_dispatches_pass7a_verification_and_recovery_commands() {
+        let backend = Arc::new(MockMatrixBackend::default());
+        let (bridge, endpoints) = create_bridge();
+        let actor_handle = tokio::spawn(run_core_actor(
+            AppState::empty_logged_out(),
+            Arc::clone(&backend),
+            endpoints,
+        ));
+
+        // Login first
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Login {
+                homeserver_url: "https://matrix.org".to_owned(),
+                username: "alice".to_owned(),
+                password: crate::domain::SecretString::new("pw"),
+                store_dir: std::path::PathBuf::from("/tmp/ratrix-pass7a-test"),
+                store_passphrase: crate::domain::SecretString::new("store-pw"),
+            })
+            .await
+            .expect("send Login");
+        let _ = wait_for_actor_state(&bridge.evt_rx, |s| {
+            matches!(s.auth, crate::domain::AuthState::LoggedIn(_))
+        })
+        .await;
+
+        // 1. FetchEncryptionRecoveryState -> Incomplete
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::FetchEncryptionRecoveryState)
+            .await
+            .expect("send FetchEncryptionRecoveryState");
+        let state = wait_for_actor_state(&bridge.evt_rx, |s| {
+            !s.recovery_status.busy
+                && s.recovery_status.state == crate::domain::RecoveryStateKind::Incomplete
+        })
+        .await;
+        assert!(state.recovery_status.is_cross_signing_ready);
+
+        // 2. RecoverWithKey -> Enabled
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::RecoverWithKey {
+                recovery_key: crate::domain::RedactedSecret::new("EsTc-actor-key"),
+            })
+            .await
+            .expect("send RecoverWithKey");
+        let state = wait_for_actor_state(&bridge.evt_rx, |s| {
+            !s.recovery_status.busy
+                && s.recovery_status.state == crate::domain::RecoveryStateKind::Enabled
+                && s.recovery_status.is_backup_enabled
+                && s.recovery_status.is_current_device_verified
+        })
+        .await;
+        assert!(state.session_verified);
+
+        // 3. ResetRecoveryKey -> surfaces generated_recovery_key
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::ResetRecoveryKey)
+            .await
+            .expect("send ResetRecoveryKey");
+        let state = wait_for_actor_state(&bridge.evt_rx, |s| {
+            !s.recovery_status.busy
+                && s.recovery_status
+                    .generated_recovery_key
+                    .as_ref()
+                    .is_some_and(|k| k.as_str() == "EsTc-mock-reset-key")
+        })
+        .await;
+        assert_eq!(
+            state
+                .recovery_status
+                .generated_recovery_key
+                .as_ref()
+                .map(|k| k.as_str()),
+            Some("EsTc-mock-reset-key")
+        );
+
+        // 4. RequestDeviceVerification (device + user-level), AcceptVerification, ConfirmSasMatch, CancelVerification
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::RequestDeviceVerification {
+                user_id: "@alice:matrix.org".to_owned(),
+                device_id: "OTHERDEV".to_owned(),
+            })
+            .await
+            .expect("send RequestDeviceVerification");
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::RequestDeviceVerification {
+                user_id: "@bob:matrix.org".to_owned(),
+                device_id: String::new(),
+            })
+            .await
+            .expect("send RequestDeviceVerification empty device");
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::AcceptVerification {
+                flow_id: "flow-actor-1".to_owned(),
+            })
+            .await
+            .expect("send AcceptVerification");
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::ConfirmSasMatch {
+                flow_id: "flow-actor-1".to_owned(),
+            })
+            .await
+            .expect("send ConfirmSasMatch");
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::CancelVerification {
+                flow_id: "flow-actor-1".to_owned(),
+            })
+            .await
+            .expect("send CancelVerification");
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits cleanly");
+
+        let ops = backend.recorded_e2ee_ops.lock().expect("lock").clone();
+        assert_eq!(
+            ops,
+            vec![
+                "fetch_encryption_recovery_state",
+                "recover_with_key",
+                "reset_recovery_key",
+                "request_device_verification:@alice:matrix.org:OTHERDEV",
+                "request_user_verification:@bob:matrix.org",
+                "accept_verification:flow-actor-1",
+                "confirm_sas:flow-actor-1",
+                "cancel_verification:flow-actor-1",
+            ]
+        );
     }
 }

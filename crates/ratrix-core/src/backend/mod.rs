@@ -9,10 +9,10 @@ use thiserror::Error;
 
 use crate::{
     domain::{
-        AccountDeviceItem, AccountProfileSnapshot, HomeserverAuthDiscovery, RoomAliasAction,
-        RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot,
-        RoomSearchResult, RoomSettingsSnapshot, SecretString, SessionMeta, SpaceChildPreview,
-        TimelineEventItem, UserSearchResult,
+        AccountDeviceItem, AccountProfileSnapshot, HomeserverAuthDiscovery, RecoveryStatusSnapshot,
+        RedactedSecret, RoomAliasAction, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot,
+        RoomNotificationMode, RoomPinnedSnapshot, RoomSearchResult, RoomSettingsSnapshot,
+        SecretString, SessionMeta, SpaceChildPreview, TimelineEventItem, UserSearchResult,
     },
     image_pack::ImagePack,
     protocol::BackendEvent,
@@ -357,6 +357,25 @@ pub trait MatrixBackend: Send + Sync + 'static {
         &self,
         passphrase: Option<SecretString>,
     ) -> impl Future<Output = Result<SecretString, BackendError>> + Send;
+
+    fn fetch_encryption_recovery_state(
+        &self,
+    ) -> impl Future<Output = Result<RecoveryStatusSnapshot, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn recover_with_key(
+        &self,
+        _recovery_key: RedactedSecret,
+    ) -> impl Future<Output = Result<RecoveryStatusSnapshot, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn reset_recovery_key(
+        &self,
+    ) -> impl Future<Output = Result<RecoveryStatusSnapshot, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
 
     fn bootstrap_cross_signing(
         &self,
@@ -824,6 +843,23 @@ impl MatrixBackend for NoopMatrixBackend {
         &self,
         _passphrase: Option<SecretString>,
     ) -> Result<SecretString, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn fetch_encryption_recovery_state(
+        &self,
+    ) -> Result<RecoveryStatusSnapshot, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn recover_with_key(
+        &self,
+        _recovery_key: RedactedSecret,
+    ) -> Result<RecoveryStatusSnapshot, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn reset_recovery_key(&self) -> Result<RecoveryStatusSnapshot, BackendError> {
         Err(BackendError::NotAuthenticated)
     }
 

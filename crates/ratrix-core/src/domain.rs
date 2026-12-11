@@ -10,7 +10,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Scrubs a mutable string buffer's backing bytes in place.
 #[inline]
@@ -71,6 +71,75 @@ impl Zeroize for SecretString {
 
 impl Drop for SecretString {
     fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// Redacting, drop-zeroizing secret wrapper for 4S recovery keys and passphrases.
+///
+/// Wraps [`Zeroizing<String>`] so backing memory is scrubbed on drop, intentionally
+/// omits `Serialize`/`Deserialize`/`Display`, and always formats as `[REDACTED]` in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedactedSecret(Zeroizing<String>);
+
+impl RedactedSecret {
+    #[inline]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(Zeroizing::new(value.into()))
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    #[inline]
+    pub fn expose(&self) -> &str {
+        self.0.as_str()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<String> for RedactedSecret {
+    #[inline]
+    fn from(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+}
+
+impl From<&str> for RedactedSecret {
+    #[inline]
+    fn from(value: &str) -> Self {
+        Self(Zeroizing::new(value.to_owned()))
+    }
+}
+
+impl From<SecretString> for RedactedSecret {
+    #[inline]
+    fn from(value: SecretString) -> Self {
+        Self::new(value.expose())
+    }
+}
+
+impl From<RedactedSecret> for SecretString {
+    #[inline]
+    fn from(value: RedactedSecret) -> Self {
+        Self::new(value.as_str())
+    }
+}
+
+impl fmt::Debug for RedactedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl Zeroize for RedactedSecret {
+    fn zeroize(&mut self) {
         self.0.zeroize();
     }
 }
@@ -204,6 +273,65 @@ impl RecoveryState {
     }
 }
 
+/// Canonical Matrix 4S Secret Storage & Key Backup state kind.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RecoveryStateKind {
+    #[default]
+    Unknown,
+    Enabled,
+    Disabled,
+    Incomplete,
+}
+
+impl RecoveryStateKind {
+    #[inline]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Unknown => "RECOVERY: UNKNOWN",
+            Self::Enabled => "RECOVERY: ENABLED",
+            Self::Disabled => "RECOVERY: DISABLED",
+            Self::Incomplete => "RECOVERY: INCOMPLETE",
+        }
+    }
+}
+
+impl From<RecoveryState> for RecoveryStateKind {
+    #[inline]
+    fn from(value: RecoveryState) -> Self {
+        match value {
+            RecoveryState::Unknown => Self::Unknown,
+            RecoveryState::Enabled => Self::Enabled,
+            RecoveryState::Disabled => Self::Disabled,
+            RecoveryState::Incomplete => Self::Incomplete,
+        }
+    }
+}
+
+impl From<RecoveryStateKind> for RecoveryState {
+    #[inline]
+    fn from(value: RecoveryStateKind) -> Self {
+        match value {
+            RecoveryStateKind::Unknown => Self::Unknown,
+            RecoveryStateKind::Enabled => Self::Enabled,
+            RecoveryStateKind::Disabled => Self::Disabled,
+            RecoveryStateKind::Incomplete => Self::Incomplete,
+        }
+    }
+}
+
+/// Unified 4S Secret Storage, Cross-Signing, and Key Backup status snapshot for UI modals.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryStatusSnapshot {
+    pub state: RecoveryStateKind,
+    pub is_cross_signing_ready: bool,
+    pub is_backup_enabled: bool,
+    pub is_current_device_verified: bool,
+    pub busy: bool,
+    pub last_error: Option<String>,
+    #[serde(skip)]
+    pub generated_recovery_key: Option<RedactedSecret>,
+}
+
 /// Single-account authentication state machine.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthState {
@@ -320,6 +448,63 @@ pub struct VerificationSession {
     pub other_user_id: String,
     pub other_device_id: Option<String>,
     pub stage: VerificationStage,
+}
+
+/// Canonical phase of an interactive SAS / cross-signing verification flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerificationPhase {
+    Requested,
+    Ready,
+    Started,
+    Confirmed,
+    Done,
+    Cancelled { reason: String },
+}
+
+/// UI-ready interactive verification state tracked on [`AppState::active_verification`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveVerificationState {
+    pub flow_id: String,
+    pub other_user_id: String,
+    pub other_device_id: Option<String>,
+    pub is_self_verification: bool,
+    pub phase: VerificationPhase,
+    pub emojis: Vec<SasEmoji>,
+    pub decimals: Option<[u16; 3]>,
+}
+
+impl ActiveVerificationState {
+    /// Projects this state into the legacy [`VerificationSession`] representation.
+    pub fn to_verification_session(&self, initiated_by_us: bool) -> VerificationSession {
+        let stage = match &self.phase {
+            VerificationPhase::Requested => VerificationStage::Requested { initiated_by_us },
+            VerificationPhase::Ready => VerificationStage::Ready,
+            VerificationPhase::Started => {
+                let emojis = if self.emojis.len() == 7 {
+                    let arr: Result<[SasEmoji; 7], _> = self.emojis.clone().try_into();
+                    arr.ok().map(Box::new)
+                } else {
+                    None
+                };
+                let decimals = self
+                    .decimals
+                    .map(|[a, b, c]| (a, b, c))
+                    .unwrap_or((0, 0, 0));
+                VerificationStage::KeysExchanged { emojis, decimals }
+            }
+            VerificationPhase::Confirmed => VerificationStage::ConfirmedWaitingPeer,
+            VerificationPhase::Done => VerificationStage::Done,
+            VerificationPhase::Cancelled { reason } => VerificationStage::Cancelled {
+                reason: reason.clone(),
+            },
+        };
+        VerificationSession {
+            flow_id: self.flow_id.clone(),
+            other_user_id: self.other_user_id.clone(),
+            other_device_id: self.other_device_id.clone(),
+            stage,
+        }
+    }
 }
 
 /// Matrix Space (or synthetic DM/ungrouped container) in the navigation rail.

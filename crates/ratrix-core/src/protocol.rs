@@ -12,11 +12,12 @@ use std::{
 use crate::{
     cache::{CacheStats, PrivateCacheMode},
     domain::{
-        AccountDeviceItem, AccountProfileSnapshot, DmPeerStatus, HomeserverAuthDiscovery,
-        LayoutMode, PendingInvite, RecoveryState, RoomAliasAction, RoomItem, RoomJoinRuleMode,
-        RoomKind, RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomSearchResult,
-        RoomSettingsSnapshot, SecretString, SessionMeta, SpaceChildPreview, SpaceItem,
-        SyncLifecycle, TimelineEventItem, TypingUser, UserSearchResult, VerificationSession,
+        AccountDeviceItem, AccountProfileSnapshot, ActiveVerificationState, DmPeerStatus,
+        HomeserverAuthDiscovery, LayoutMode, PendingInvite, RecoveryState, RecoveryStatusSnapshot,
+        RedactedSecret, RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot,
+        RoomNotificationMode, RoomPinnedSnapshot, RoomSearchResult, RoomSettingsSnapshot,
+        SecretString, SessionMeta, SpaceChildPreview, SpaceItem, SyncLifecycle, TimelineEventItem,
+        TypingUser, UserSearchResult, VerificationSession,
     },
     image_pack::{ImagePack, ImagePackUsage},
     soundboard_pack::SoundboardPack,
@@ -375,6 +376,18 @@ pub enum CoreCommand {
     CancelVerification {
         flow_id: String,
     },
+    RequestDeviceVerification {
+        user_id: String,
+        device_id: String,
+    },
+    ConfirmSasMatch {
+        flow_id: String,
+    },
+    FetchEncryptionRecoveryState,
+    RecoverWithKey {
+        recovery_key: RedactedSecret,
+    },
+    ResetRecoveryKey,
 
     // --- Actor Lifecycle ---
     Shutdown,
@@ -500,11 +513,16 @@ pub enum BackendEvent {
         reason: String,
     },
     VerificationUpdated(VerificationSession),
+    ActiveVerificationUpdated {
+        state: ActiveVerificationState,
+        initiated_by_us: bool,
+    },
     EncryptionStatusChanged {
         cross_signing_ready: bool,
         verified: bool,
     },
     RecoveryStateChanged(RecoveryState),
+    RecoveryStatusUpdated(RecoveryStatusSnapshot),
     RecoveryCompleted {
         generated_key: Option<SecretString>,
     },
@@ -865,6 +883,15 @@ pub enum BackendEffect {
     CancelVerification {
         flow_id: String,
     },
+    RequestDeviceVerification {
+        user_id: String,
+        device_id: String,
+    },
+    FetchEncryptionRecoveryState,
+    RecoverWithKey {
+        recovery_key: RedactedSecret,
+    },
+    ResetRecoveryKey,
     SetPrivateCacheMode(PrivateCacheMode),
     SetPublicCacheMaxMb(u32),
     ClearPublicCache,
@@ -1033,5 +1060,45 @@ mod tests {
         let dbg_eff_del_dev = format!("{eff_del_dev:?}");
         assert!(!dbg_eff_del_dev.contains("eff-delete-device-secret-pw"));
         assert!(dbg_eff_del_dev.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redacted_secret_and_recovery_snapshot_redact_debug_and_skip_serde() {
+        use crate::domain::{RecoveryStateKind, RecoveryStatusSnapshot, RedactedSecret};
+
+        let secret = RedactedSecret::new("EsTc-super-secret-recovery-key");
+        assert_eq!(secret.as_str(), "EsTc-super-secret-recovery-key");
+        assert_eq!(format!("{secret:?}"), "[REDACTED]");
+
+        let cmd_recover = CoreCommand::RecoverWithKey {
+            recovery_key: secret.clone(),
+        };
+        let dbg_cmd = format!("{cmd_recover:?}");
+        assert!(!dbg_cmd.contains("EsTc-super-secret-recovery-key"));
+        assert!(dbg_cmd.contains("[REDACTED]"));
+
+        let eff_recover = BackendEffect::RecoverWithKey {
+            recovery_key: secret.clone(),
+        };
+        let dbg_eff = format!("{eff_recover:?}");
+        assert!(!dbg_eff.contains("EsTc-super-secret-recovery-key"));
+        assert!(dbg_eff.contains("[REDACTED]"));
+
+        let snap = RecoveryStatusSnapshot {
+            state: RecoveryStateKind::Enabled,
+            is_cross_signing_ready: true,
+            is_backup_enabled: true,
+            is_current_device_verified: true,
+            busy: false,
+            last_error: None,
+            generated_recovery_key: Some(secret),
+        };
+        let dbg_snap = format!("{snap:?}");
+        assert!(!dbg_snap.contains("EsTc-super-secret-recovery-key"));
+        assert!(dbg_snap.contains("[REDACTED]"));
+
+        let json = serde_json::to_string(&snap).expect("serialize RecoveryStatusSnapshot");
+        assert!(!json.contains("EsTc-super-secret-recovery-key"));
+        assert!(!json.contains("generated_recovery_key"));
     }
 }

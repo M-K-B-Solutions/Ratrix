@@ -14,15 +14,16 @@ use crate::{
         format_user_facing_error, merge_room_search_results, normalize_user_search_query,
         parse_matrix_join_target, search_timeline_messages, should_emit_desktop_notification,
         sort_account_devices, validate_matrix_user_id, validate_room_alias, validate_room_id,
-        validate_space_invite_list, AccountDeviceItem, AccountProfileSnapshot, AuthState,
-        DeliveryState, DmPeerStatus, E2eeBannerState, HomeserverAuthDiscovery, LayoutMode,
-        PendingEdit, PendingInvite, ReactionGroup, RecoveryState, ReplyPreview, RoomAliasAction,
+        validate_space_invite_list, AccountDeviceItem, AccountProfileSnapshot,
+        ActiveVerificationState, AuthState, DeliveryState, DmPeerStatus, E2eeBannerState,
+        HomeserverAuthDiscovery, LayoutMode, PendingEdit, PendingInvite, ReactionGroup,
+        RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, ReplyPreview, RoomAliasAction,
         RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomNotificationMode,
         RoomPinnedSnapshot, RoomReadState, RoomSearchState, RoomSettingsSnapshot,
-        RoomTimelineState, SpaceChildPreview, SpaceItem, StickerMeta, SyncLifecycle,
+        RoomTimelineState, SecretString, SpaceChildPreview, SpaceItem, StickerMeta, SyncLifecycle,
         SystemSettings, ThreadSummary, TimelineEventItem, TimelinePayload, TypingUser,
-        UserSearchResult, VerificationSession, VerificationStage, DEFAULT_USER_SEARCH_LIMIT,
-        MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
+        UserSearchResult, VerificationPhase, VerificationSession, VerificationStage,
+        DEFAULT_USER_SEARCH_LIMIT, MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
         resolve_packs_for_room, validate_shortcode, ImagePack, ImagePackUsage, ResolvedRoomPacks,
@@ -50,6 +51,8 @@ pub struct AppState {
     pub session_verified: bool,
     #[serde(default)]
     pub recovery_state: RecoveryState,
+    #[serde(default)]
+    pub recovery_status: RecoveryStatusSnapshot,
     #[serde(default)]
     pub recovery_busy: bool,
     #[serde(default)]
@@ -111,6 +114,8 @@ pub struct AppState {
     pub active_thread_root_id: Option<String>,
     pub active_reply_to_id: Option<String>,
     pub verification: Option<VerificationSession>,
+    #[serde(default)]
+    pub active_verification: Option<ActiveVerificationState>,
     pub right_chat_drawer_open: bool,
     pub mic_muted: bool,
     pub deafened: bool,
@@ -153,6 +158,7 @@ impl AppState {
             e2ee: E2eeBannerState::Offline,
             session_verified: false,
             recovery_state: RecoveryState::Unknown,
+            recovery_status: RecoveryStatusSnapshot::default(),
             recovery_busy: false,
             recovery_banner_dismissed: false,
             spaces: Vec::new(),
@@ -189,6 +195,7 @@ impl AppState {
             active_thread_root_id: None,
             active_reply_to_id: None,
             verification: None,
+            active_verification: None,
             right_chat_drawer_open: true,
             mic_muted: false,
             deafened: false,
@@ -378,6 +385,7 @@ impl AppState {
             e2ee: E2eeBannerState::Offline,
             session_verified: false,
             recovery_state: RecoveryState::Unknown,
+            recovery_status: RecoveryStatusSnapshot::default(),
             recovery_busy: false,
             recovery_banner_dismissed: false,
             spaces,
@@ -414,6 +422,7 @@ impl AppState {
             active_thread_root_id: None,
             active_reply_to_id: None,
             verification: None,
+            active_verification: None,
             right_chat_drawer_open: true,
             mic_muted: false,
             deafened: false,
@@ -2690,6 +2699,9 @@ impl AppState {
                 fix_backup,
             } => {
                 self.recovery_busy = true;
+                self.recovery_status.busy = true;
+                self.recovery_status.last_error = None;
+                self.recovery_status.generated_recovery_key = None;
                 self.last_error = None;
                 ReduceOutcome::with_effect(
                     true,
@@ -2701,8 +2713,44 @@ impl AppState {
             }
             CoreCommand::EnableRecovery { passphrase } => {
                 self.recovery_busy = true;
+                self.recovery_status.busy = true;
+                self.recovery_status.last_error = None;
+                self.recovery_status.generated_recovery_key = None;
                 self.last_error = None;
                 ReduceOutcome::with_effect(true, BackendEffect::EnableRecovery { passphrase })
+            }
+            CoreCommand::FetchEncryptionRecoveryState => {
+                self.recovery_busy = true;
+                self.recovery_status.busy = true;
+                self.recovery_status.last_error = None;
+                self.last_error = None;
+                ReduceOutcome::with_effect(true, BackendEffect::FetchEncryptionRecoveryState)
+            }
+            CoreCommand::RecoverWithKey { recovery_key } => {
+                if recovery_key.as_str().trim().is_empty() {
+                    self.recovery_busy = false;
+                    self.recovery_status.busy = false;
+                    self.recovery_status.last_error =
+                        Some("Recovery key or passphrase is required.".to_owned());
+                    return self.reject_invalid_input(
+                        "recovery",
+                        "Recovery key or passphrase is required.",
+                    );
+                }
+                self.recovery_busy = true;
+                self.recovery_status.busy = true;
+                self.recovery_status.last_error = None;
+                self.recovery_status.generated_recovery_key = None;
+                self.last_error = None;
+                ReduceOutcome::with_effect(true, BackendEffect::RecoverWithKey { recovery_key })
+            }
+            CoreCommand::ResetRecoveryKey => {
+                self.recovery_busy = true;
+                self.recovery_status.busy = true;
+                self.recovery_status.last_error = None;
+                self.recovery_status.generated_recovery_key = None;
+                self.last_error = None;
+                ReduceOutcome::with_effect(true, BackendEffect::ResetRecoveryKey)
             }
             CoreCommand::DismissRecoveryBanner => {
                 if self.recovery_banner_dismissed {
@@ -2724,18 +2772,51 @@ impl AppState {
                     BackendEffect::StartDeviceVerification { user_id, device_id },
                 )
             }
+            CoreCommand::RequestDeviceVerification { user_id, device_id } => {
+                let normalized = match validate_matrix_user_id(&user_id) {
+                    Ok(valid) => valid,
+                    Err(err) => {
+                        return self.reject_invalid_input("request_device_verification", err);
+                    }
+                };
+                let trimmed_device_id = device_id.trim().to_owned();
+                self.last_error = None;
+                ReduceOutcome::with_effect(
+                    false,
+                    BackendEffect::RequestDeviceVerification {
+                        user_id: normalized,
+                        device_id: trimmed_device_id,
+                    },
+                )
+            }
             CoreCommand::AcceptVerification { flow_id } => {
                 ReduceOutcome::with_effect(false, BackendEffect::AcceptVerification { flow_id })
             }
-            CoreCommand::ConfirmSas { flow_id } => {
+            CoreCommand::ConfirmSas { flow_id } | CoreCommand::ConfirmSasMatch { flow_id } => {
+                let trimmed_flow = flow_id.trim().to_owned();
+                if trimmed_flow.is_empty() {
+                    return self
+                        .reject_invalid_input("confirm_sas", "Verification flow ID is required.");
+                }
                 let mut changed = false;
                 if let Some(ref mut ver) = self.verification {
-                    if ver.flow_id == flow_id {
+                    if ver.flow_id == trimmed_flow {
                         ver.stage = VerificationStage::ConfirmedWaitingPeer;
                         changed = true;
                     }
                 }
-                ReduceOutcome::with_effect(changed, BackendEffect::ConfirmSas { flow_id })
+                if let Some(ref mut active) = self.active_verification {
+                    if active.flow_id == trimmed_flow {
+                        active.phase = VerificationPhase::Confirmed;
+                        changed = true;
+                    }
+                }
+                ReduceOutcome::with_effect(
+                    changed,
+                    BackendEffect::ConfirmSas {
+                        flow_id: trimmed_flow,
+                    },
+                )
             }
             CoreCommand::MismatchSas { flow_id } => {
                 ReduceOutcome::with_effect(false, BackendEffect::MismatchSas { flow_id })
@@ -2791,12 +2872,18 @@ impl AppState {
                 ReduceOutcome::changed()
             }
             BackendEvent::SessionEstablished(meta) => {
-                self.session_verified = meta.cross_signing_ready && self.session_verified;
+                let cross_signing_ready = meta.cross_signing_ready;
+                self.session_verified = cross_signing_ready && self.session_verified;
                 self.auth = AuthState::LoggedIn(meta);
                 self.auth_discovery = None;
                 self.recovery_state = RecoveryState::Unknown;
+                self.recovery_status = RecoveryStatusSnapshot {
+                    is_cross_signing_ready: cross_signing_ready,
+                    ..Default::default()
+                };
                 self.recovery_busy = false;
                 self.recovery_banner_dismissed = false;
+                self.active_verification = None;
                 self.spaces.clear();
                 self.space_topics.clear();
                 self.space_unjoined_rooms.clear();
@@ -3848,7 +3935,98 @@ impl AppState {
                     self.session_verified = true;
                     self.recompute_e2ee_banner();
                 }
+                let initiated_by_us = match &session.stage {
+                    VerificationStage::Requested { initiated_by_us } => *initiated_by_us,
+                    _ => false,
+                };
+                let is_self = self
+                    .auth
+                    .user_id()
+                    .is_some_and(|me| me == session.other_user_id.as_str());
+                let (prev_emojis, prev_decimals) = self
+                    .active_verification
+                    .as_ref()
+                    .filter(|prev| prev.flow_id == session.flow_id)
+                    .map(|prev| (prev.emojis.clone(), prev.decimals))
+                    .unwrap_or_default();
+                let (phase, emojis, decimals) = match &session.stage {
+                    VerificationStage::Requested { .. } => {
+                        (VerificationPhase::Requested, Vec::new(), None)
+                    }
+                    VerificationStage::Ready => (VerificationPhase::Ready, Vec::new(), None),
+                    VerificationStage::KeysExchanged { emojis, decimals } => (
+                        VerificationPhase::Started,
+                        emojis.as_ref().map(|arr| arr.to_vec()).unwrap_or_default(),
+                        Some([decimals.0, decimals.1, decimals.2]),
+                    ),
+                    VerificationStage::ConfirmedWaitingPeer => {
+                        (VerificationPhase::Confirmed, prev_emojis, prev_decimals)
+                    }
+                    VerificationStage::Done => {
+                        (VerificationPhase::Done, prev_emojis, prev_decimals)
+                    }
+                    VerificationStage::Cancelled { reason } => (
+                        VerificationPhase::Cancelled {
+                            reason: reason.clone(),
+                        },
+                        Vec::new(),
+                        None,
+                    ),
+                };
+                let _ = initiated_by_us;
+                self.active_verification = Some(ActiveVerificationState {
+                    flow_id: session.flow_id.clone(),
+                    other_user_id: session.other_user_id.clone(),
+                    other_device_id: session.other_device_id.clone(),
+                    is_self_verification: is_self,
+                    phase,
+                    emojis,
+                    decimals,
+                });
                 self.verification = Some(session);
+                ReduceOutcome::changed()
+            }
+            BackendEvent::ActiveVerificationUpdated {
+                mut state,
+                initiated_by_us,
+            } => {
+                if matches!(
+                    state.phase,
+                    VerificationPhase::Confirmed | VerificationPhase::Done
+                ) {
+                    if let Some(prev) = self
+                        .active_verification
+                        .as_ref()
+                        .filter(|p| p.flow_id == state.flow_id)
+                    {
+                        if state.emojis.is_empty() {
+                            state.emojis = prev.emojis.clone();
+                        }
+                        if state.decimals.is_none() {
+                            state.decimals = prev.decimals;
+                        }
+                    }
+                } else if matches!(state.phase, VerificationPhase::Cancelled { .. }) {
+                    state.emojis.clear();
+                    state.decimals = None;
+                }
+                self.verification = Some(state.to_verification_session(initiated_by_us));
+                if matches!(state.phase, VerificationPhase::Done) && state.is_self_verification {
+                    self.session_verified = true;
+                    self.recovery_status.is_current_device_verified = true;
+                    for dev in &mut self.account_devices {
+                        if dev.is_current
+                            || state
+                                .other_device_id
+                                .as_deref()
+                                .is_some_and(|did| did == dev.device_id)
+                        {
+                            dev.is_verified = true;
+                        }
+                    }
+                    self.recompute_e2ee_banner();
+                }
+                self.active_verification = Some(state);
                 ReduceOutcome::changed()
             }
             BackendEvent::EncryptionStatusChanged {
@@ -3861,6 +4039,19 @@ impl AppState {
                         meta.cross_signing_ready = cross_signing_ready;
                         changed = true;
                     }
+                }
+                if self.recovery_status.is_cross_signing_ready != cross_signing_ready {
+                    self.recovery_status.is_cross_signing_ready = cross_signing_ready;
+                    changed = true;
+                }
+                let device_verified = if cross_signing_ready {
+                    verified
+                } else {
+                    self.recovery_status.is_current_device_verified
+                };
+                if self.recovery_status.is_current_device_verified != device_verified {
+                    self.recovery_status.is_current_device_verified = device_verified;
+                    changed = true;
                 }
                 if self.session_verified != verified {
                     self.session_verified = verified;
@@ -3878,10 +4069,16 @@ impl AppState {
                 }
             }
             BackendEvent::RecoveryStateChanged(state) => {
-                let mut changed = self.recovery_busy;
+                let mut changed = self.recovery_busy || self.recovery_status.busy;
                 self.recovery_busy = false;
+                self.recovery_status.busy = false;
                 if self.recovery_state != state {
                     self.recovery_state = state;
+                    changed = true;
+                }
+                let mapped_kind = RecoveryStateKind::from(state);
+                if self.recovery_status.state != mapped_kind {
+                    self.recovery_status.state = mapped_kind;
                     changed = true;
                 }
                 if state == RecoveryState::Enabled && self.recovery_banner_dismissed {
@@ -3894,12 +4091,85 @@ impl AppState {
                     ReduceOutcome::noop()
                 }
             }
+            BackendEvent::RecoveryStatusUpdated(mut snapshot) => {
+                if snapshot.generated_recovery_key.is_none() {
+                    snapshot.generated_recovery_key =
+                        self.recovery_status.generated_recovery_key.clone();
+                }
+                let edge_events = snapshot
+                    .generated_recovery_key
+                    .as_ref()
+                    .filter(|_| {
+                        self.recovery_status.generated_recovery_key.as_ref()
+                            != snapshot.generated_recovery_key.as_ref()
+                    })
+                    .map(|k| {
+                        vec![CoreEvent::RecoveryKeyGenerated {
+                            recovery_key: SecretString::from(k.clone()),
+                        }]
+                    })
+                    .unwrap_or_default();
+
+                let mut changed = !edge_events.is_empty()
+                    || self.recovery_status != snapshot
+                    || self.recovery_busy != snapshot.busy;
+
+                self.recovery_status = snapshot.clone();
+                self.recovery_busy = snapshot.busy;
+                let legacy_state = RecoveryState::from(snapshot.state);
+                if self.recovery_state != legacy_state {
+                    self.recovery_state = legacy_state;
+                    changed = true;
+                }
+                if snapshot.state == RecoveryStateKind::Enabled && self.recovery_banner_dismissed {
+                    self.recovery_banner_dismissed = false;
+                    changed = true;
+                }
+                if let AuthState::LoggedIn(ref mut meta) = self.auth {
+                    if meta.cross_signing_ready != snapshot.is_cross_signing_ready {
+                        meta.cross_signing_ready = snapshot.is_cross_signing_ready;
+                        changed = true;
+                    }
+                }
+                let next_verified =
+                    snapshot.is_cross_signing_ready && snapshot.is_current_device_verified;
+                if self.session_verified != next_verified {
+                    self.session_verified = next_verified;
+                    changed = true;
+                }
+                for dev in &mut self.account_devices {
+                    if dev.is_current && dev.is_verified != snapshot.is_current_device_verified {
+                        dev.is_verified = snapshot.is_current_device_verified;
+                        changed = true;
+                    }
+                }
+                let prev_banner = self.e2ee;
+                self.recompute_e2ee_banner();
+                if self.e2ee != prev_banner {
+                    changed = true;
+                }
+
+                ReduceOutcome {
+                    state_changed: changed,
+                    effects: Vec::new(),
+                    edge_events,
+                }
+            }
             BackendEvent::RecoveryCompleted { generated_key } => {
-                let mut changed = self.recovery_busy || self.recovery_banner_dismissed;
+                let mut changed = self.recovery_busy
+                    || self.recovery_status.busy
+                    || self.recovery_banner_dismissed;
                 self.recovery_busy = false;
+                self.recovery_status.busy = false;
+                self.recovery_status.last_error = None;
                 self.recovery_banner_dismissed = false;
+                if let Some(ref k) = generated_key {
+                    self.recovery_status.generated_recovery_key =
+                        Some(crate::domain::RedactedSecret::from(k.clone()));
+                }
                 if generated_key.is_some() && self.recovery_state != RecoveryState::Enabled {
                     self.recovery_state = RecoveryState::Enabled;
+                    self.recovery_status.state = RecoveryStateKind::Enabled;
                     changed = true;
                 }
                 ReduceOutcome {
@@ -4193,8 +4463,11 @@ impl AppState {
                 edge_events: vec![CoreEvent::PublicMediaFailed { mxc_uri, reason }],
             },
             BackendEvent::Error { scope, message } => {
+                let formatted = format_user_facing_error(&message);
                 if scope == "recovery" {
                     self.recovery_busy = false;
+                    self.recovery_status.busy = false;
+                    self.recovery_status.last_error = Some(formatted.clone());
                 } else if scope == "search_users" {
                     self.user_search_loading = false;
                 } else if scope == "fetch_room_members" {
@@ -4214,7 +4487,6 @@ impl AppState {
                     }
                 }
                 self.reconcile_loading_toast();
-                let formatted = format_user_facing_error(&message);
                 self.last_error = Some(formatted.clone());
                 ReduceOutcome {
                     state_changed: true,
@@ -4580,11 +4852,12 @@ mod tests {
 
     use crate::{
         domain::{
-            AccountDeviceItem, AccountProfileSnapshot, AttachmentMeta, AuthState, DeliveryState,
-            DmPeerStatus, E2eeBannerState, HomeserverAuthDiscovery, LayoutMode, RecoveryState,
-            ReplyPreview, RoomItem, RoomKind, RoomNotificationMode, SasEmoji, SessionMeta,
-            SpaceChildPreview, SpaceItem, SyncLifecycle, TimelineEventItem, TimelinePayload,
-            TypingUser, VerificationSession, VerificationStage, SYNTHETIC_DM_SPACE_ID,
+            AccountDeviceItem, AccountProfileSnapshot, ActiveVerificationState, AttachmentMeta,
+            AuthState, DeliveryState, DmPeerStatus, E2eeBannerState, HomeserverAuthDiscovery,
+            LayoutMode, RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, ReplyPreview,
+            RoomItem, RoomKind, RoomNotificationMode, SasEmoji, SessionMeta, SpaceChildPreview,
+            SpaceItem, SyncLifecycle, TimelineEventItem, TimelinePayload, TypingUser,
+            VerificationPhase, VerificationSession, VerificationStage, SYNTHETIC_DM_SPACE_ID,
         },
         protocol::{BackendEffect, BackendEvent, CoreCommand, CoreEvent},
         soundboard_pack::{SoundboardClipEntry, SoundboardPack},
@@ -9021,5 +9294,316 @@ mod tests {
             &item.payload,
             TimelinePayload::Text { body, .. } if body == "hello decrypted"
         ));
+    }
+
+    #[test]
+    fn active_verification_state_lifecycle_and_cancellation_cleanup() {
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            homeserver_url: "https://matrix.org".to_owned(),
+            user_id: "@alice:matrix.org".to_owned(),
+            device_id: "DEV_SELF".to_owned(),
+            cross_signing_ready: true,
+        }));
+        state.reduce_backend_event(BackendEvent::AccountDevicesUpdated {
+            devices: vec![
+                AccountDeviceItem {
+                    device_id: "DEV_SELF".to_owned(),
+                    display_name: Some("Linux".to_owned()),
+                    last_seen_ip: None,
+                    last_seen_ts_ms: None,
+                    is_current: true,
+                    is_verified: false,
+                },
+                AccountDeviceItem {
+                    device_id: "DEV_OTHER".to_owned(),
+                    display_name: Some("Phone".to_owned()),
+                    last_seen_ip: None,
+                    last_seen_ts_ms: None,
+                    is_current: false,
+                    is_verified: false,
+                },
+            ],
+        });
+
+        let req_cmd = state.reduce_command(CoreCommand::RequestDeviceVerification {
+            user_id: "@alice:matrix.org".to_owned(),
+            device_id: "DEV_OTHER".to_owned(),
+        });
+        assert_eq!(
+            req_cmd.effects,
+            vec![BackendEffect::RequestDeviceVerification {
+                user_id: "@alice:matrix.org".to_owned(),
+                device_id: "DEV_OTHER".to_owned(),
+            }]
+        );
+
+        // 1. Requested -> Ready -> Started (7 emojis + 3 decimals)
+        state.reduce_backend_event(BackendEvent::ActiveVerificationUpdated {
+            state: ActiveVerificationState {
+                flow_id: "flow-sas-1".to_owned(),
+                other_user_id: "@alice:matrix.org".to_owned(),
+                other_device_id: Some("DEV_OTHER".to_owned()),
+                is_self_verification: true,
+                phase: VerificationPhase::Requested,
+                emojis: Vec::new(),
+                decimals: None,
+            },
+            initiated_by_us: true,
+        });
+        assert_eq!(
+            state.active_verification.as_ref().map(|v| &v.phase),
+            Some(&VerificationPhase::Requested)
+        );
+
+        state.reduce_backend_event(BackendEvent::ActiveVerificationUpdated {
+            state: ActiveVerificationState {
+                flow_id: "flow-sas-1".to_owned(),
+                other_user_id: "@alice:matrix.org".to_owned(),
+                other_device_id: Some("DEV_OTHER".to_owned()),
+                is_self_verification: true,
+                phase: VerificationPhase::Ready,
+                emojis: Vec::new(),
+                decimals: None,
+            },
+            initiated_by_us: true,
+        });
+        assert_eq!(
+            state.active_verification.as_ref().map(|v| &v.phase),
+            Some(&VerificationPhase::Ready)
+        );
+
+        let emojis: Vec<SasEmoji> = (0..7)
+            .map(|i| SasEmoji {
+                symbol: format!("E{i}"),
+                description: format!("Emoji {i}"),
+            })
+            .collect();
+        state.reduce_backend_event(BackendEvent::ActiveVerificationUpdated {
+            state: ActiveVerificationState {
+                flow_id: "flow-sas-1".to_owned(),
+                other_user_id: "@alice:matrix.org".to_owned(),
+                other_device_id: Some("DEV_OTHER".to_owned()),
+                is_self_verification: true,
+                phase: VerificationPhase::Started,
+                emojis: emojis.clone(),
+                decimals: Some([1111, 2222, 3333]),
+            },
+            initiated_by_us: true,
+        });
+        let started = state.active_verification.as_ref().expect("started");
+        assert_eq!(started.phase, VerificationPhase::Started);
+        assert_eq!(started.emojis.len(), 7);
+        assert_eq!(started.decimals, Some([1111, 2222, 3333]));
+
+        // 2. ConfirmSasMatch -> Confirmed (preserves emojis & decimals)
+        let confirm = state.reduce_command(CoreCommand::ConfirmSasMatch {
+            flow_id: "flow-sas-1".to_owned(),
+        });
+        assert!(confirm.state_changed);
+        assert_eq!(
+            confirm.effects,
+            vec![BackendEffect::ConfirmSas {
+                flow_id: "flow-sas-1".to_owned(),
+            }]
+        );
+        let confirmed = state.active_verification.as_ref().expect("confirmed");
+        assert_eq!(confirmed.phase, VerificationPhase::Confirmed);
+        assert_eq!(confirmed.emojis.len(), 7);
+        assert_eq!(confirmed.decimals, Some([1111, 2222, 3333]));
+
+        // 3. Done -> marks own device & peer device verified
+        state.reduce_backend_event(BackendEvent::ActiveVerificationUpdated {
+            state: ActiveVerificationState {
+                flow_id: "flow-sas-1".to_owned(),
+                other_user_id: "@alice:matrix.org".to_owned(),
+                other_device_id: Some("DEV_OTHER".to_owned()),
+                is_self_verification: true,
+                phase: VerificationPhase::Done,
+                emojis: Vec::new(),
+                decimals: None,
+            },
+            initiated_by_us: true,
+        });
+        assert!(state.session_verified);
+        assert!(state.recovery_status.is_current_device_verified);
+        assert_eq!(state.e2ee, E2eeBannerState::Verified);
+        assert!(state.account_devices.iter().all(|d| d.is_verified));
+
+        // 4. Non-self verification Done does NOT mark own device verified
+        let mut peer_state = AppState::empty_logged_out();
+        peer_state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            homeserver_url: "https://matrix.org".to_owned(),
+            user_id: "@alice:matrix.org".to_owned(),
+            device_id: "DEV_SELF".to_owned(),
+            cross_signing_ready: true,
+        }));
+        peer_state.reduce_backend_event(BackendEvent::ActiveVerificationUpdated {
+            state: ActiveVerificationState {
+                flow_id: "flow-peer-1".to_owned(),
+                other_user_id: "@bob:matrix.org".to_owned(),
+                other_device_id: Some("BOB_DEV".to_owned()),
+                is_self_verification: false,
+                phase: VerificationPhase::Done,
+                emojis: Vec::new(),
+                decimals: None,
+            },
+            initiated_by_us: true,
+        });
+        assert!(!peer_state.session_verified);
+        assert!(!peer_state.recovery_status.is_current_device_verified);
+
+        // 5. Cancelled clears emojis and decimals
+        state.reduce_backend_event(BackendEvent::ActiveVerificationUpdated {
+            state: ActiveVerificationState {
+                flow_id: "flow-sas-2".to_owned(),
+                other_user_id: "@bob:matrix.org".to_owned(),
+                other_device_id: Some("BOB_DEV".to_owned()),
+                is_self_verification: false,
+                phase: VerificationPhase::Cancelled {
+                    reason: "mismatched".to_owned(),
+                },
+                emojis,
+                decimals: Some([1234, 5678, 9012]),
+            },
+            initiated_by_us: false,
+        });
+        let cancelled = state.active_verification.as_ref().expect("cancelled");
+        assert_eq!(
+            cancelled.phase,
+            VerificationPhase::Cancelled {
+                reason: "mismatched".to_owned(),
+            }
+        );
+        assert!(cancelled.emojis.is_empty());
+        assert_eq!(cancelled.decimals, None);
+    }
+
+    #[test]
+    fn recovery_status_snapshot_transitions_and_reset_key_surfacing() {
+        use crate::domain::RedactedSecret;
+
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            homeserver_url: "https://matrix.org".to_owned(),
+            user_id: "@alice:matrix.org".to_owned(),
+            device_id: "DEV1".to_owned(),
+            cross_signing_ready: false,
+        }));
+        assert_eq!(state.recovery_status.state, RecoveryStateKind::Unknown);
+
+        // 1. Incomplete status update
+        state.reduce_backend_event(BackendEvent::RecoveryStatusUpdated(
+            RecoveryStatusSnapshot {
+                state: RecoveryStateKind::Incomplete,
+                is_cross_signing_ready: true,
+                is_backup_enabled: false,
+                is_current_device_verified: false,
+                busy: false,
+                last_error: None,
+                generated_recovery_key: None,
+            },
+        ));
+        assert_eq!(state.recovery_status.state, RecoveryStateKind::Incomplete);
+        assert_eq!(state.recovery_state, RecoveryState::Incomplete);
+        assert!(state.recovery_status.is_cross_signing_ready);
+        assert!(!state.session_verified);
+
+        // 2. RecoverWithKey sets busy and clears error; Error sets last_error and clears busy
+        let recover_out = state.reduce_command(CoreCommand::RecoverWithKey {
+            recovery_key: RedactedSecret::new("EsTc-bad-key"),
+        });
+        assert!(recover_out.state_changed);
+        assert!(state.recovery_status.busy);
+        assert!(state.recovery_busy);
+
+        let err_out = state.reduce_backend_event(BackendEvent::Error {
+            scope: "recovery".to_owned(),
+            message: "Invalid recovery key".to_owned(),
+        });
+        assert!(err_out.state_changed);
+        assert!(!state.recovery_status.busy);
+        assert_eq!(
+            state.recovery_status.last_error.as_deref(),
+            Some("Invalid recovery key")
+        );
+
+        // 3. Successful RecoveryStatusUpdated(Enabled) clears last_error and verifies device
+        let ok_out = state.reduce_backend_event(BackendEvent::RecoveryStatusUpdated(
+            RecoveryStatusSnapshot {
+                state: RecoveryStateKind::Enabled,
+                is_cross_signing_ready: true,
+                is_backup_enabled: true,
+                is_current_device_verified: true,
+                busy: false,
+                last_error: None,
+                generated_recovery_key: None,
+            },
+        ));
+        assert!(ok_out.state_changed);
+        assert_eq!(state.recovery_status.state, RecoveryStateKind::Enabled);
+        assert!(state.recovery_status.is_backup_enabled);
+        assert!(state.recovery_status.is_current_device_verified);
+        assert!(state.recovery_status.last_error.is_none());
+        assert!(state.session_verified);
+        assert_eq!(state.e2ee, E2eeBannerState::Verified);
+
+        // 4. ResetRecoveryKey surfaces generated_recovery_key once and preserves across follow-up status
+        let reset_cmd = state.reduce_command(CoreCommand::ResetRecoveryKey);
+        assert!(reset_cmd.state_changed);
+        assert!(state.recovery_status.busy);
+        assert_eq!(reset_cmd.effects, vec![BackendEffect::ResetRecoveryKey]);
+
+        let reset_done = state.reduce_backend_event(BackendEvent::RecoveryStatusUpdated(
+            RecoveryStatusSnapshot {
+                state: RecoveryStateKind::Enabled,
+                is_cross_signing_ready: true,
+                is_backup_enabled: true,
+                is_current_device_verified: true,
+                busy: false,
+                last_error: None,
+                generated_recovery_key: Some(RedactedSecret::new("EsTc-fresh-key")),
+            },
+        ));
+        assert!(reset_done.state_changed);
+        assert_eq!(
+            state
+                .recovery_status
+                .generated_recovery_key
+                .as_ref()
+                .map(|k| k.as_str()),
+            Some("EsTc-fresh-key")
+        );
+        assert!(matches!(
+            reset_done.edge_events.as_slice(),
+            [CoreEvent::RecoveryKeyGenerated { recovery_key }] if recovery_key.expose() == "EsTc-fresh-key"
+        ));
+
+        // Follow-up status update without generated_recovery_key preserves the surfaced key until logout/new reset
+        let follow_up = state.reduce_backend_event(BackendEvent::RecoveryStatusUpdated(
+            RecoveryStatusSnapshot {
+                state: RecoveryStateKind::Enabled,
+                is_cross_signing_ready: true,
+                is_backup_enabled: true,
+                is_current_device_verified: true,
+                busy: false,
+                last_error: None,
+                generated_recovery_key: None,
+            },
+        ));
+        assert!(follow_up.edge_events.is_empty());
+        assert_eq!(
+            state
+                .recovery_status
+                .generated_recovery_key
+                .as_ref()
+                .map(|k| k.as_str()),
+            Some("EsTc-fresh-key")
+        );
+
+        // Logout clears generated_recovery_key and resets recovery_status
+        state.reduce_backend_event(BackendEvent::LoggedOut);
+        assert!(state.recovery_status.generated_recovery_key.is_none());
+        assert_eq!(state.recovery_status.state, RecoveryStateKind::Unknown);
     }
 }
