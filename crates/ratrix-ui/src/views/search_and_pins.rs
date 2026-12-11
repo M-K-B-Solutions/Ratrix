@@ -42,11 +42,7 @@ impl PinnedPopoverState {
 
 /// Finds the row index of `event_id` in the loaded timeline slice.
 pub fn find_timeline_event_index(items: &[&TimelineEventItem], event_id: &str) -> Option<usize> {
-    let target = event_id.trim();
-    if target.is_empty() {
-        return None;
-    }
-    items.iter().position(|item| item.event_id == target)
+    crate::timeline_state::resolve_timeline_jump_target_index(items, event_id)
 }
 
 /// Determines whether a timeline message row can show `[Pin]` or `[Unpin]`.

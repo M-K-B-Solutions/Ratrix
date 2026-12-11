@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a crash, UI glitch, Matrix sync issue, or MatrixRTC call/screenshare bug (Linux v0.2.0)
+description: Report a crash, UI glitch, Matrix sync issue, or MatrixRTC call/screenshare bug (Linux v0.2.1)
 title: "[Bug]: "
 labels:
   - bug
@@ -7,8 +7,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting an issue with Ratrix `v0.2.0`!
-        **Note:** `v0.2.0` is verified on **Linux (Wayland/X11 + PipeWire)** only. Windows support is untested and planned post-`v0.2.0`.
+        Thanks for reporting an issue with Ratrix `v0.2.1`!
+        **Note:** `v0.2.1` is verified on **Linux (Wayland/X11 + PipeWire)** only. Windows support is untested and planned post-`v0.2.1`.
         **Security reminder:** Never paste access tokens, recovery keys, `ratrix_session.enc` contents, or private room IDs.
 
   - type: input
@@ -16,7 +16,7 @@ body:
     attributes:
       label: Ratrix Version / Commit
       description: Release tag or `git rev-parse --short HEAD`
-      placeholder: v0.2.0
+      placeholder: v0.2.1
     validations:
       required: true
 

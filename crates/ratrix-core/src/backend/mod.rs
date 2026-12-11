@@ -550,6 +550,14 @@ pub trait MatrixBackend: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), BackendError>> + Send {
         async { Err(BackendError::NotAuthenticated) }
     }
+
+    fn retry_message_decryption(
+        &self,
+        _room_id: &str,
+        _event_id: &str,
+    ) -> impl Future<Output = Result<bool, BackendError>> + Send {
+        async { Ok(false) }
+    }
 }
 
 /// Zero-network backend implementation used for offline UI tests or `--no-default-features` builds.

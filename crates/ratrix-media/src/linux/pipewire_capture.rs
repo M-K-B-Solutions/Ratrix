@@ -1110,8 +1110,17 @@ fn run_audio_loop(
 
     let _listener = match stream
         .add_local_listener_with_user_data(state)
-        .state_changed(move |_, _, _, new| {
+        .state_changed(move |_, _, old, new| {
             if matches!(new, StreamState::Error(_)) {
+                mainloop_err.quit();
+            } else if matches!(old, StreamState::Streaming | StreamState::Paused)
+                && matches!(new, StreamState::Unconnected)
+            {
+                tracing::info!(
+                    ?old,
+                    ?new,
+                    "PipeWire audio stream ended externally; quitting mainloop"
+                );
                 mainloop_err.quit();
             }
         })

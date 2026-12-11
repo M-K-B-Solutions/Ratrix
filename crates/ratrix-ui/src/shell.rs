@@ -15,10 +15,10 @@ use gpui::{
     WindowHandle, WindowOptions,
 };
 use ratrix_core::{
-    sniff_audio_mime, validate_matrix_user_id, validate_soundboard_audio_mime, AccountDeviceItem,
-    AppState, AuthState, CoreCommand, CoreEvent, LayoutMode, RecoveryState, RoomAliasAction,
-    RoomMemberItem, SecretString, SyncLifecycle, TimelineEventItem, UiBridge,
-    MAX_SOUNDBOARD_UPLOAD_BYTES, SYNTHETIC_DM_SPACE_ID,
+    format_typing_summary, sniff_audio_mime, validate_matrix_user_id,
+    validate_soundboard_audio_mime, AccountDeviceItem, AppState, AuthState, CoreCommand, CoreEvent,
+    LayoutMode, RecoveryState, RoomAliasAction, RoomMemberItem, SecretString, SyncLifecycle,
+    TimelineEventItem, UiBridge, MAX_SOUNDBOARD_UPLOAD_BYTES, SYNTHETIC_DM_SPACE_ID,
 };
 use ratrix_theme::{palette, spacing, typography};
 
@@ -77,8 +77,10 @@ use crate::{
     timeline_state::{
         compute_row_date_dividers, compute_row_groupings_with_dividers,
         compute_row_groupings_with_dividers_and_unread, compute_timeline_sync_ops,
-        format_read_receipts_summary, infer_mime_type, should_show_unread_divider_before,
-        TimelineRowFingerprint, TimelineRowGrouping, TimelineSyncOp,
+        format_read_receipts_summary, infer_mime_type, reconcile_timeline_scroll_anchor,
+        resolve_timeline_jump_target_index, resolve_unread_divider_target_index,
+        should_show_unread_divider_before, TimelineRowFingerprint, TimelineRowGrouping,
+        TimelineScrollAnchorAction, TimelineSyncOp,
     },
     views::{
         account_settings::{validate_ignore_user_input, AccountSettingsState},
@@ -96,8 +98,7 @@ use crate::{
             render_member_action_popover, MemberActionPopoverState, ModerationActionKind,
         },
         search_and_pins::{
-            find_timeline_event_index, render_pinned_messages_popover, PinnedPopoverState,
-            JUMP_HIGHLIGHT_DURATION,
+            render_pinned_messages_popover, PinnedPopoverState, JUMP_HIGHLIGHT_DURATION,
         },
         soundboard_panel::{
             sanitize_stem_to_shortcode, ActivePadFlash, SoundboardPanelState, StagedSoundboardAudio,
@@ -507,6 +508,22 @@ pub const fn should_auto_close_encoder_rack_on_screenshare_start(
     !was_sharing && is_sharing && encoder_rack_open
 }
 
+/// Returns `true` when `active_screenshare` is `None` and any local preview stream state or
+/// `VideoViewport` texture remains attached/retained and must be cleared immediately.
+pub const fn should_clear_local_preview_on_rtc_state(
+    active_screenshare_present: bool,
+    active_stream_is_local: bool,
+    viewport_stream_is_local: bool,
+    has_available_local_stream: bool,
+    local_preview_attached: bool,
+) -> bool {
+    !active_screenshare_present
+        && (active_stream_is_local
+            || viewport_stream_is_local
+            || has_available_local_stream
+            || local_preview_attached)
+}
+
 /// Snapshot of modal/popover/editing state used to resolve single-step `Esc` priority.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EscapeContext {
@@ -808,6 +825,7 @@ pub struct RatrixShell {
     pub private_image_assets: UiImageCache,
     prev_main_room_id: String,
     prev_main_fps: Vec<TimelineRowFingerprint>,
+    prev_main_has_typing_strip: bool,
     prev_thread_scope_id: String,
     prev_thread_fps: Vec<TimelineRowFingerprint>,
     last_seen_verification_flow_id: Option<String>,
@@ -1664,6 +1682,7 @@ impl RatrixShell {
             ),
             prev_main_room_id,
             prev_main_fps: initial_main_fps,
+            prev_main_has_typing_strip: false,
             prev_thread_scope_id,
             prev_thread_fps: initial_thread_fps,
             last_seen_verification_flow_id,
@@ -2318,8 +2337,7 @@ impl RatrixShell {
             return;
         }
         let items = self.state.main_timeline_for_active_room();
-        if let Some(idx) = find_timeline_event_index(&items, event_id) {
-            self.main_timeline_list.scroll_to_reveal_item(idx);
+        if resolve_timeline_jump_target_index(&items, event_id).is_some() {
             self.highlighted_event_id = Some((room_id.to_owned(), event_id.to_owned()));
             self.highlight_generation = self.highlight_generation.wrapping_add(1);
             let generation = self.highlight_generation;
@@ -2330,6 +2348,12 @@ impl RatrixShell {
                 pop.jump_notice = None;
             }
             self.sync_timeline_lists();
+            if let Some(idx) = resolve_timeline_jump_target_index(
+                &self.state.main_timeline_for_active_room(),
+                event_id,
+            ) {
+                self.main_timeline_list.scroll_to_reveal_item(idx);
+            }
 
             let bg = cx.background_executor().clone();
             cx.spawn(async move |this, cx| {
@@ -2540,11 +2564,7 @@ impl RatrixShell {
             });
             if let Some((fb_key, fb_rx)) = remote_fb {
                 self.active_video_stream = Some(fb_key.clone());
-                if self.is_call_stage_currently_visible() {
-                    self.video_viewport.update(cx, |vp, cx| {
-                        vp.attach_stream(fb_key, fb_rx, Some(window), cx);
-                    });
-                }
+                self.attach_or_clear_viewport_for_visibility(fb_key, fb_rx, window, cx);
             } else {
                 self.active_video_stream = None;
                 self.video_viewport.update(cx, |vp, cx| {
@@ -2576,11 +2596,7 @@ impl RatrixShell {
             });
             if let Some((fb_key, fb_rx)) = remote_fb {
                 self.active_video_stream = Some(fb_key.clone());
-                if self.is_call_stage_currently_visible() {
-                    self.video_viewport.update(cx, |vp, cx| {
-                        vp.attach_stream(fb_key, fb_rx, Some(window), cx);
-                    });
-                }
+                self.attach_or_clear_viewport_for_visibility(fb_key, fb_rx, window, cx);
             } else {
                 self.active_video_stream = None;
                 self.video_viewport.update(cx, |vp, cx| {
@@ -2593,6 +2609,24 @@ impl RatrixShell {
         self.dispatch_rtc(RtcViewCommand::SetLocalScreensharePreviewEnabled(false));
         self.dispatch_rtc(RtcViewCommand::StopScreenshare);
         cx.notify();
+    }
+
+    fn attach_or_clear_viewport_for_visibility(
+        &mut self,
+        key: (String, String),
+        rx: UiVideoFrameReceiver,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_call_stage_currently_visible() {
+            self.video_viewport.update(cx, |vp, cx| {
+                vp.attach_stream(key, rx, Some(window), cx);
+            });
+        } else {
+            self.video_viewport.update(cx, |vp, cx| {
+                vp.clear_stream(Some(window), cx);
+            });
+        }
     }
 
     pub fn select_video_stream(
@@ -2741,15 +2775,45 @@ impl RatrixShell {
             self.encoder_rack_open = false;
         }
 
-        if was_sharing && !is_sharing {
-            tracing::info!("UI screenshare state reset after Stop Share");
-            self.local_preview.close_context_menu();
-            if self
+        if !is_sharing {
+            if was_sharing {
+                tracing::info!("UI screenshare state reset after Stop Share");
+            }
+            let local_key = local_preview_stream_key();
+            let active_stream_is_local = self
                 .active_video_stream
                 .as_ref()
-                .is_some_and(is_local_preview_stream_key)
+                .is_some_and(is_local_preview_stream_key);
+            let (viewport_stream_is_local, viewport_has_retained_images) = {
+                let vp = self.video_viewport.read(cx);
+                (
+                    vp.active_stream_key()
+                        .is_some_and(is_local_preview_stream_key),
+                    vp.has_retained_images(),
+                )
+            };
+            let has_available_local_stream = self.available_video_streams.contains(&local_key);
+
+            if should_clear_local_preview_on_rtc_state(
+                is_sharing,
+                active_stream_is_local,
+                viewport_stream_is_local,
+                has_available_local_stream,
+                self.local_preview.attached,
+            ) {
+                self.local_preview.on_detached();
+                self.available_video_streams.retain(|k| k != &local_key);
+                if active_stream_is_local {
+                    self.active_video_stream = None;
+                }
+            } else if was_sharing {
+                self.local_preview.close_context_menu();
+            }
+
+            if active_stream_is_local
+                || viewport_stream_is_local
+                || (self.active_video_stream.is_none() && viewport_has_retained_images)
             {
-                self.active_video_stream = None;
                 self.video_viewport.update(cx, |vp, cx| {
                     vp.clear_stream(Some(window), cx);
                 });
@@ -3017,11 +3081,7 @@ impl RatrixShell {
         if self.active_video_stream.as_ref() == Some(&local_key) {
             if let Some((fb_key, fb_rx)) = fallback {
                 self.active_video_stream = Some(fb_key.clone());
-                if self.is_call_stage_currently_visible() {
-                    self.video_viewport.update(cx, |vp, cx| {
-                        vp.attach_stream(fb_key, fb_rx, Some(window), cx);
-                    });
-                }
+                self.attach_or_clear_viewport_for_visibility(fb_key, fb_rx, window, cx);
             } else {
                 self.active_video_stream = None;
                 self.video_viewport.update(cx, |vp, cx| {
@@ -3047,9 +3107,7 @@ impl RatrixShell {
             });
             if let Some((fb_key, fb_rx)) = usable_fallback {
                 self.active_video_stream = Some(fb_key.clone());
-                self.video_viewport.update(cx, |vp, cx| {
-                    vp.attach_stream(fb_key, fb_rx, Some(window), cx);
-                });
+                self.attach_or_clear_viewport_for_visibility(fb_key, fb_rx, window, cx);
             } else {
                 self.active_video_stream = None;
                 self.video_viewport.update(cx, |vp, cx| {
@@ -3097,6 +3155,23 @@ impl RatrixShell {
         cx.notify();
     }
 
+    pub fn jump_to_unread_divider(&mut self, cx: &mut Context<Self>) -> bool {
+        self.sync_timeline_lists();
+        let active_room_id = self.state.active_room_id.clone();
+        let unread_after = self
+            .state
+            .room_read_state_for(&active_room_id)
+            .and_then(|rs| rs.unread_divider_after_event_id.as_deref());
+        let items = self.state.main_timeline_for_active_room();
+        if let Some(idx) = resolve_unread_divider_target_index(&items, unread_after) {
+            self.main_timeline_list.scroll_to_reveal_item(idx);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn sync_timeline_lists(&mut self) {
         let next_room_id = self.state.active_room_id.clone();
         let main_items = self.state.main_timeline_for_active_room();
@@ -3130,22 +3205,21 @@ impl RatrixShell {
             ));
         }
 
-        if self.prev_main_room_id != next_room_id {
-            self.main_timeline_scrolled_up = false;
-            self.main_unread_while_scrolled = 0;
-        } else if self.main_timeline_scrolled_up && next_main_fps.len() > self.prev_main_fps.len() {
-            // Only count tail appends (not backward history prepends) as new unread messages.
-            let was_tail_append = self
-                .prev_main_fps
-                .first()
-                .zip(next_main_fps.first())
-                .is_some_and(|(a, b)| a.event_id == b.event_id);
-            if was_tail_append {
-                self.main_unread_while_scrolled = self
-                    .main_unread_while_scrolled
-                    .saturating_add(next_main_fps.len() - self.prev_main_fps.len());
-            }
-        }
+        let room_changed = self.prev_main_room_id != next_room_id;
+        let next_has_typing_strip = !next_room_id.is_empty()
+            && !self.state.active_room().is_some_and(|r| r.is_invited)
+            && format_typing_summary(self.state.typing_users_for(&next_room_id)).is_some();
+        let anchor = reconcile_timeline_scroll_anchor(
+            room_changed,
+            self.main_timeline_scrolled_up,
+            self.main_unread_while_scrolled,
+            &self.prev_main_fps,
+            &next_main_fps,
+            self.prev_main_has_typing_strip,
+            next_has_typing_strip,
+        );
+        self.main_timeline_scrolled_up = anchor.scrolled_up;
+        self.main_unread_while_scrolled = anchor.unread_while_scrolled;
 
         for op in compute_timeline_sync_ops(
             &self.prev_main_room_id,
@@ -3160,8 +3234,16 @@ impl RatrixShell {
                 }
             }
         }
+        if !room_changed
+            && anchor.action == TimelineScrollAnchorAction::PinToBottom
+            && !next_main_fps.is_empty()
+        {
+            self.main_timeline_list
+                .scroll_to_reveal_item(next_main_fps.len() - 1);
+        }
         self.prev_main_room_id = next_room_id.clone();
         self.prev_main_fps = next_main_fps;
+        self.prev_main_has_typing_strip = next_has_typing_strip;
 
         let next_thread_scope_id = format!(
             "{}::{}",
@@ -6713,6 +6795,10 @@ pub fn run_app_with_options(
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
                                 if !next_rtc.connection.is_active() {
                                     coord.attached_video_streams.clear();
+                                } else if next_rtc.active_screenshare.is_none() {
+                                    coord
+                                        .attached_video_streams
+                                        .remove(&local_preview_stream_key());
                                 }
                                 coord.latest_rtc_state = Arc::clone(&next_rtc);
                                 coord.active_window
@@ -7759,6 +7845,33 @@ mod tests {
             "!r1:hs",
             Some(std::time::Duration::from_secs(15)),
             interval
+        ));
+    }
+
+    #[test]
+    fn should_clear_local_preview_on_rtc_state_detects_stale_preview_when_inactive() {
+        use super::should_clear_local_preview_on_rtc_state;
+
+        // Active screenshare never triggers local preview clear.
+        assert!(!should_clear_local_preview_on_rtc_state(
+            true, true, true, true, true
+        ));
+        // Inactive screenshare with clean state does not need clear.
+        assert!(!should_clear_local_preview_on_rtc_state(
+            false, false, false, false, false
+        ));
+        // Inactive screenshare with any lingering local preview state triggers clear.
+        assert!(should_clear_local_preview_on_rtc_state(
+            false, true, false, false, false
+        ));
+        assert!(should_clear_local_preview_on_rtc_state(
+            false, false, true, false, false
+        ));
+        assert!(should_clear_local_preview_on_rtc_state(
+            false, false, false, true, false
+        ));
+        assert!(should_clear_local_preview_on_rtc_state(
+            false, false, false, false, true
         ));
     }
 }

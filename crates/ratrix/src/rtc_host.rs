@@ -507,6 +507,15 @@ async fn run_rtc_host_loop(
                 match cmd {
                     RtcViewCommand::JoinCall { room_id } => {
                         stop_idle_mic_test(&mut idle_mic_stop_tx, &mut idle_mic_task, &endpoints.evt_tx).await;
+                        if !ui_state.connection.is_active() {
+                            soundboard_slot.reset().await;
+                            soundboard_lru.clear();
+                            abort_all_video_forwarders(&mut video_forwarders);
+                            abort_local_preview_forwarder(
+                                &mut local_preview_forwarder,
+                                Some(&endpoints.evt_tx),
+                            );
+                        }
                         rtc_bridge.send(RtcCommand::JoinCall { room_id });
                         sync_host_ptt_session(
                             prefs.voice_input_mode,
@@ -861,6 +870,13 @@ async fn run_rtc_host_loop(
                             if idle_mic_task.is_none() {
                                 stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
                             }
+                        } else if ui_state.active_screenshare.is_none()
+                            && local_preview_forwarder.is_some()
+                        {
+                            abort_local_preview_forwarder(
+                                &mut local_preview_forwarder,
+                                Some(&endpoints.evt_tx),
+                            );
                         }
                         let _ = endpoints.evt_tx.send_async(RtcViewEvent::StateChanged(Arc::new(ui_state.clone()))).await;
                     }
@@ -885,8 +901,7 @@ async fn run_rtc_host_loop(
                     } => {
                         let key = (participant_id.clone(), track_id.clone());
                         if let Some((old_tx, old_task)) = video_forwarders.remove(&key) {
-                            old_tx.close();
-                            old_task.abort();
+                            stop_video_forwarder(old_tx, old_task);
                         }
                         let (ui_tx, ui_rx) = create_ui_video_slot();
                         let fwd_tx = ui_tx.clone();
@@ -917,8 +932,7 @@ async fn run_rtc_host_loop(
                     } => {
                         let key = (participant_id.clone(), track_id.clone());
                         if let Some((old_tx, old_task)) = video_forwarders.remove(&key) {
-                            old_tx.close();
-                            old_task.abort();
+                            stop_video_forwarder(old_tx, old_task);
                         }
                         let _ = endpoints.evt_tx.send_async(RtcViewEvent::RemoteVideoTrackDetached {
                             participant_id,
@@ -1306,12 +1320,17 @@ async fn stop_idle_mic_test(
     }
 }
 
+fn stop_video_forwarder(tx: UiVideoFrameSender, handle: JoinHandle<()>) {
+    tx.clear_pending();
+    tx.close();
+    handle.abort();
+}
+
 fn abort_all_video_forwarders(
     forwarders: &mut HashMap<(String, String), (UiVideoFrameSender, JoinHandle<()>)>,
 ) {
     for (_, (tx, handle)) in forwarders.drain() {
-        tx.close();
-        handle.abort();
+        stop_video_forwarder(tx, handle);
     }
 }
 
@@ -1320,8 +1339,7 @@ fn abort_local_preview_forwarder(
     evt_tx: Option<&flume::Sender<RtcViewEvent>>,
 ) {
     if let Some((tx, handle)) = forwarder.take() {
-        tx.close();
-        handle.abort();
+        stop_video_forwarder(tx, handle);
         if let Some(evt_tx) = evt_tx {
             let _ = evt_tx.try_send(RtcViewEvent::LocalScreensharePreviewDetached);
         }

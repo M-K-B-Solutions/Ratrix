@@ -12,7 +12,7 @@ members = [
 exclude = ["vendor/xattr-compat", "vendor/webrtc-sys-build"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Pure-Rust, monochrome Matrix & MatrixRTC desktop client built with GPUI."
 repository = "https://github.com/M-K-B-Solutions/Ratrix"

@@ -1973,6 +1973,27 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     }
                 }
             }
+            BackendEffect::RetryMessageDecryption { room_id, event_id } => {
+                match backend.retry_message_decryption(&room_id, &event_id).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "retry_decryption".to_owned(),
+                                message: "Decryption key is not yet available.".to_owned(),
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "retry_decryption".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
             BackendEffect::FetchRoomNotificationMode { room_id } => {
                 match backend.fetch_room_notification_mode(&room_id).await {
                     Ok(mode) => {
@@ -2284,6 +2305,8 @@ mod tests {
         mock_profile: StdMutex<Option<crate::domain::AccountProfileSnapshot>>,
         mock_devices: StdMutex<Vec<crate::domain::AccountDeviceItem>>,
         mock_ignored_users: StdMutex<Vec<String>>,
+        mock_retry_decrypted:
+            StdMutex<std::collections::HashMap<(String, String), crate::domain::TimelineEventItem>>,
     }
 
     impl MatrixBackend for MockMatrixBackend {
@@ -3162,6 +3185,35 @@ mod tests {
                 .expect("lock mock_ignored_users")
                 .retain(|u| u != user_id);
             Ok(())
+        }
+
+        async fn retry_message_decryption(
+            &self,
+            room_id: &str,
+            event_id: &str,
+        ) -> Result<bool, BackendError> {
+            let found = self
+                .mock_retry_decrypted
+                .lock()
+                .expect("lock mock_retry_decrypted")
+                .get(&(room_id.to_owned(), event_id.to_owned()))
+                .cloned();
+            if let Some(item) = found {
+                let tx = self.evt_tx.lock().expect("lock evt_tx").clone();
+                if let Some(tx) = tx {
+                    let _ = tx
+                        .send_async(BackendEvent::TimelineDiff {
+                            room_id: room_id.to_owned(),
+                            items: vec![item],
+                            prepend_history: false,
+                            has_more_back: None,
+                        })
+                        .await;
+                }
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         }
     }
 
@@ -4831,6 +4883,132 @@ mod tests {
         let state =
             wait_for_actor_state(&bridge.evt_rx, |s| !s.is_user_ignored("@spammer:hs")).await;
         assert!(state.ignored_users.is_empty());
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits cleanly");
+    }
+
+    #[tokio::test]
+    async fn actor_round_trips_retry_message_decryption_success_and_missing_key() {
+        let mut initial = AppState::empty_logged_out();
+        let room_id = "!r1:hs".to_owned();
+        initial.timelines.insert(
+            room_id.clone(),
+            crate::domain::RoomTimelineState {
+                items: vec![crate::domain::TimelineEventItem {
+                    event_id: "$utd-1".to_owned(),
+                    room_id: room_id.clone(),
+                    sender: "@bob:hs".to_owned(),
+                    sender_display_name: Some("Bob".to_owned()),
+                    timestamp_ms: 100,
+                    formatted_time: "00:00:00".to_owned(),
+                    payload: crate::domain::TimelinePayload::UnableToDecrypt {
+                        session_id: Some("sess-1".to_owned()),
+                    },
+                    in_reply_to: None,
+                    thread_root_id: None,
+                    thread_summary: None,
+                    reactions: Vec::new(),
+                    is_encrypted: true,
+                    delivery: crate::domain::DeliveryState::Sent,
+                    is_edited: false,
+                    latest_edit_ts_ms: None,
+                }],
+                has_more_back: false,
+                loading_back: false,
+                pending_edits: std::collections::BTreeMap::new(),
+            },
+        );
+
+        let backend = Arc::new(MockMatrixBackend::default());
+        let (bridge, endpoints) = create_bridge();
+        let actor_handle = tokio::spawn(run_core_actor(initial, Arc::clone(&backend), endpoints));
+
+        // Login so MockMatrixBackend captures evt_tx.
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Login {
+                homeserver_url: "https://matrix.org".to_owned(),
+                username: "alice".to_owned(),
+                password: crate::domain::SecretString::new("pw"),
+                store_dir: std::path::PathBuf::from("/tmp/ratrix-test-utd"),
+                store_passphrase: crate::domain::SecretString::new("pass"),
+            })
+            .await
+            .expect("send Login");
+        wait_for_actor_state(&bridge.evt_rx, |s| {
+            matches!(s.auth, crate::domain::AuthState::LoggedIn(_))
+        })
+        .await;
+
+        // 1. Key unavailable -> clears pending_action_status and surfaces error
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::RetryMessageDecryption {
+                room_id: room_id.clone(),
+                event_id: "$utd-1".to_owned(),
+            })
+            .await
+            .expect("send RetryMessageDecryption");
+        let state = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.pending_action_status.is_none() && s.last_error.is_some()
+        })
+        .await;
+        assert!(state
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("not yet available")));
+
+        // 2. Key available -> emits decrypted TimelineDiff and replaces UTD item
+        backend.mock_retry_decrypted.lock().expect("lock").insert(
+            (room_id.clone(), "$utd-1".to_owned()),
+            crate::domain::TimelineEventItem {
+                event_id: "$utd-1".to_owned(),
+                room_id: room_id.clone(),
+                sender: "@bob:hs".to_owned(),
+                sender_display_name: Some("Bob".to_owned()),
+                timestamp_ms: 100,
+                formatted_time: "00:00:00".to_owned(),
+                payload: crate::domain::TimelinePayload::Text {
+                    body: "healed!".to_owned(),
+                    inline_emotes: std::collections::BTreeMap::new(),
+                },
+                in_reply_to: None,
+                thread_root_id: None,
+                thread_summary: None,
+                reactions: Vec::new(),
+                is_encrypted: true,
+                delivery: crate::domain::DeliveryState::Sent,
+                is_edited: false,
+                latest_edit_ts_ms: None,
+            },
+        );
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::RetryMessageDecryption {
+                room_id: room_id.clone(),
+                event_id: "$utd-1".to_owned(),
+            })
+            .await
+            .expect("send RetryMessageDecryption");
+        let state = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.pending_action_status.is_none()
+                && s.timelines.get(&room_id).is_some_and(|tl| {
+                    tl.items.iter().any(|i| {
+                    i.event_id == "$utd-1"
+                        && matches!(
+                            &i.payload,
+                            crate::domain::TimelinePayload::Text { body, .. } if body == "healed!"
+                        )
+                })
+                })
+        })
+        .await;
+        assert!(state.last_error.is_none());
 
         bridge
             .cmd_tx

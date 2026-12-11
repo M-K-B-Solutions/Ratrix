@@ -323,6 +323,18 @@ impl<T> VideoSlotBookkeeping<T> {
         }
     }
 
+    pub fn clear_if_generation(
+        &mut self,
+        expected_generation: u64,
+        on_drop_image: impl FnMut(T),
+    ) -> bool {
+        if self.stream_generation != expected_generation {
+            return false;
+        }
+        self.clear(on_drop_image);
+        true
+    }
+
     pub fn retire_after_paint(&mut self, mut on_drop_image: impl FnMut(T)) {
         if let Some(old_retired) = self.retired.take() {
             self.images_dropped_total = self.images_dropped_total.saturating_add(1);
@@ -456,9 +468,13 @@ impl VideoViewport {
                     })
                     .is_ok();
                 if !alive {
-                    break;
+                    return;
                 }
             }
+
+            let _ = this.update(cx, |vp, cx| {
+                vp.clear_stream_if_generation(gen, cx);
+            });
         });
 
         self.decode_task = Some(task);
@@ -528,6 +544,39 @@ impl VideoViewport {
             cx.drop_image(img, window.as_deref_mut());
         });
         cx.notify();
+    }
+
+    /// Evicts retained GPU atlas textures when a stream channel closes naturally, guarded by
+    /// `expected_generation` so a stale decode task never clears a newer attached stream.
+    pub fn clear_stream_if_generation(
+        &mut self,
+        expected_generation: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut dropped = Vec::new();
+        if !self
+            .slots
+            .clear_if_generation(expected_generation, |img| dropped.push(img))
+        {
+            return false;
+        }
+        for img in dropped {
+            cx.drop_image(img, None);
+        }
+        self.decode_task = None;
+        let ended_key = self.active_stream_key.take();
+        self.last_raw_frame = None;
+        if ended_key.as_ref().is_some_and(is_local_preview_stream_key)
+            || self
+                .suspended_stream_key
+                .as_ref()
+                .is_some_and(|k| Some(k) == ended_key.as_ref() || is_local_preview_stream_key(k))
+        {
+            self.suspended_stream_key = None;
+            self.suspended_raw_frame = None;
+        }
+        cx.notify();
+        true
     }
 
     fn retire_after_paint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -993,5 +1042,34 @@ mod tests {
         );
         assert!((paint.w - 1920.0).abs() < 0.01);
         assert!((paint.h - (1080.0 * (1024.0 / 576.0))).abs() < 0.01);
+    }
+
+    #[test]
+    fn clear_if_generation_evicts_matching_stream_and_ignores_stale_generation() {
+        let mut slots = VideoSlotBookkeeping::<u64>::default();
+        let gen0 = slots.stream_generation();
+        assert!(slots.present(gen0, 10, (1280, 720), (1280, 1024), |_| {}));
+        slots
+            .front
+            .as_ref()
+            .unwrap()
+            .painted
+            .store(true, Ordering::Release);
+        assert!(slots.present(gen0, 11, (1280, 720), (1280, 1024), |_| {}));
+        assert!(slots.has_retained_images());
+
+        // Stale generation must not evict current front/retired images.
+        let mut stale_dropped = Vec::new();
+        assert!(!slots.clear_if_generation(gen0.wrapping_add(1), |id| stale_dropped.push(id)));
+        assert!(stale_dropped.is_empty());
+        assert!(slots.has_retained_images());
+        assert_eq!(slots.stream_generation(), gen0);
+
+        // Matching generation evicts both retired and front images and bumps generation.
+        let mut dropped = Vec::new();
+        assert!(slots.clear_if_generation(gen0, |id| dropped.push(id)));
+        assert_eq!(dropped, vec![10, 11]);
+        assert!(!slots.has_retained_images());
+        assert_ne!(slots.stream_generation(), gen0);
     }
 }

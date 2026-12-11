@@ -699,6 +699,152 @@ pub fn compute_timeline_sync_ops(
     ops
 }
 
+/// Returns `true` when `item` is an Unable-To-Decrypt (UTD) timeline message with a valid
+/// delivered Matrix `$`-prefixed `event_id` and non-empty `room_id`.
+#[inline]
+pub fn can_retry_decryption_for_message(item: &TimelineEventItem) -> bool {
+    if !matches!(item.payload, TimelinePayload::UnableToDecrypt { .. }) {
+        return false;
+    }
+    if !matches!(item.delivery, DeliveryState::Sent) {
+        return false;
+    }
+    if item.room_id.trim().is_empty() {
+        return false;
+    }
+    let event_id = item.event_id.trim();
+    event_id.starts_with('$') && event_id.len() > 1
+}
+
+/// Pure scroll-anchor action decided during main timeline / typing strip reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineScrollAnchorAction {
+    /// Leave the viewport position untouched (user is scrolled up, or no bottom re-anchor needed).
+    PreservePosition,
+    /// Pin / re-anchor the timeline viewport to the latest message at the bottom.
+    PinToBottom,
+}
+
+/// Outcome of reconciling main timeline scroll-anchor state across a snapshot update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimelineScrollAnchorUpdate {
+    pub scrolled_up: bool,
+    pub unread_while_scrolled: usize,
+    pub action: TimelineScrollAnchorAction,
+}
+
+/// Reconciles main timeline bottom-anchoring and scrolled-up unread counter across state updates.
+///
+/// - Room switches reset scroll state and pin to bottom.
+/// - When already bottom-anchored (`!was_scrolled_up`), typing indicator toggles or new tail
+///   messages emit `PinToBottom` so the latest message is never pushed out of view.
+/// - When scrolled up reading history (`was_scrolled_up`), typing indicator changes and new
+///   arrivals NEVER yank the viewport back to the bottom (`PreservePosition`); only true tail
+///   appends (not backward pagination prepends) increment `unread_while_scrolled`.
+pub fn reconcile_timeline_scroll_anchor(
+    room_changed: bool,
+    was_scrolled_up: bool,
+    prev_unread_while_scrolled: usize,
+    prev_rows: &[TimelineRowFingerprint],
+    next_rows: &[TimelineRowFingerprint],
+    prev_has_typing_strip: bool,
+    next_has_typing_strip: bool,
+) -> TimelineScrollAnchorUpdate {
+    if room_changed {
+        return TimelineScrollAnchorUpdate {
+            scrolled_up: false,
+            unread_while_scrolled: 0,
+            action: if next_rows.is_empty() {
+                TimelineScrollAnchorAction::PreservePosition
+            } else {
+                TimelineScrollAnchorAction::PinToBottom
+            },
+        };
+    }
+
+    if next_rows.is_empty() {
+        return TimelineScrollAnchorUpdate {
+            scrolled_up: false,
+            unread_while_scrolled: 0,
+            action: TimelineScrollAnchorAction::PreservePosition,
+        };
+    }
+
+    let is_pure_head_prepend = next_rows.len() > prev_rows.len()
+        && !prev_rows.is_empty()
+        && prev_rows
+            .iter()
+            .zip(&next_rows[next_rows.len() - prev_rows.len()..])
+            .all(|(a, b)| a.event_id == b.event_id);
+
+    if !was_scrolled_up {
+        let typing_toggled = prev_has_typing_strip != next_has_typing_strip;
+        let tail_changed = prev_rows.last().map(|r| r.event_id.as_str())
+            != next_rows.last().map(|r| r.event_id.as_str());
+        let action = if typing_toggled || tail_changed {
+            TimelineScrollAnchorAction::PinToBottom
+        } else {
+            TimelineScrollAnchorAction::PreservePosition
+        };
+        return TimelineScrollAnchorUpdate {
+            scrolled_up: false,
+            unread_while_scrolled: 0,
+            action,
+        };
+    }
+
+    let added_at_tail = if !is_pure_head_prepend && next_rows.len() > prev_rows.len() {
+        let same_head = prev_rows
+            .first()
+            .zip(next_rows.first())
+            .is_some_and(|(a, b)| a.event_id == b.event_id);
+        if same_head {
+            next_rows.len() - prev_rows.len()
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    TimelineScrollAnchorUpdate {
+        scrolled_up: true,
+        unread_while_scrolled: prev_unread_while_scrolled.saturating_add(added_at_tail),
+        action: TimelineScrollAnchorAction::PreservePosition,
+    }
+}
+
+/// Resolves the `ListState` item index of `target_event_id` in the rendered timeline slice.
+pub fn resolve_timeline_jump_target_index(
+    items: &[&TimelineEventItem],
+    target_event_id: &str,
+) -> Option<usize> {
+    let target = target_event_id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    items.iter().position(|item| item.event_id == target)
+}
+
+/// Resolves the `ListState` item index of the first unread message carrying the `"NEW MESSAGES"`
+/// divider (the row immediately following `unread_divider_after_event_id`).
+///
+/// Because date dividers and `"NEW MESSAGES"` dividers render inside message rows rather than as
+/// separate list entries, this index stays exact across pagination prepends, consecutive message
+/// arrivals, date divider insertions, and typing strip toggles.
+pub fn resolve_unread_divider_target_index(
+    items: &[&TimelineEventItem],
+    unread_divider_after_event_id: Option<&str>,
+) -> Option<usize> {
+    items.iter().enumerate().find_map(|(ix, _)| {
+        let prev_id = ix
+            .checked_sub(1)
+            .and_then(|p| items.get(p))
+            .map(|p| p.event_id.as_str());
+        should_show_unread_divider_before(prev_id, unread_divider_after_event_id).then_some(ix)
+    })
+}
+
 /// Infers a MIME string from a local file path, defaulting to `application/octet-stream`.
 pub fn infer_mime_type(path: &Path) -> String {
     mime_guess::from_path(path)
@@ -725,7 +871,7 @@ mod tests {
     use std::path::Path;
 
     use ratrix_core::{
-        DeliveryState, ReplyPreview, TimelineEventItem, TimelinePayload, TypingUser,
+        AttachmentMeta, DeliveryState, ReplyPreview, TimelineEventItem, TimelinePayload, TypingUser,
     };
 
     use super::{
@@ -1154,6 +1300,238 @@ mod tests {
                 range: 1..2,
                 new_count: 1
             }]
+        );
+    }
+
+    #[test]
+    fn can_retry_decryption_for_message_filters_utd_delivered_events() {
+        let mut utd = item_at("$utd1", "@alice:hs", 1_000, "");
+        utd.payload = TimelinePayload::UnableToDecrypt {
+            session_id: Some("sess-1".to_owned()),
+        };
+        assert!(super::can_retry_decryption_for_message(&utd));
+
+        let text_item = item_at("$txt1", "@alice:hs", 1_000, "hello");
+        assert!(!super::can_retry_decryption_for_message(&text_item));
+
+        let mut media = item_at("$med1", "@alice:hs", 1_000, "");
+        media.payload = TimelinePayload::Attachment(AttachmentMeta {
+            filename: "file.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            size_bytes: Some(42),
+            is_encrypted: true,
+            width: None,
+            height: None,
+        });
+        assert!(!super::can_retry_decryption_for_message(&media));
+
+        let mut redacted = item_at("$red1", "@alice:hs", 1_000, "");
+        redacted.payload = TimelinePayload::Redacted;
+        assert!(!super::can_retry_decryption_for_message(&redacted));
+
+        let mut local_echo = utd.clone();
+        local_echo.event_id = "txn:abc".to_owned();
+        assert!(!super::can_retry_decryption_for_message(&local_echo));
+
+        let mut sending = utd.clone();
+        sending.delivery = DeliveryState::Sending {
+            client_txn_id: "txn:sending".to_owned(),
+        };
+        assert!(!super::can_retry_decryption_for_message(&sending));
+
+        let mut failed = utd.clone();
+        failed.delivery = DeliveryState::Failed {
+            error: "err".to_owned(),
+        };
+        assert!(!super::can_retry_decryption_for_message(&failed));
+
+        let mut bare_dollar = utd.clone();
+        bare_dollar.event_id = "$".to_owned();
+        assert!(!super::can_retry_decryption_for_message(&bare_dollar));
+
+        let mut empty_room = utd;
+        empty_room.room_id = "  ".to_owned();
+        assert!(!super::can_retry_decryption_for_message(&empty_room));
+    }
+
+    #[test]
+    fn reconcile_timeline_scroll_anchor_preserves_bottom_and_scrolled_up_positions() {
+        let e1 = item_at("$e1", "@alice:hs", 1_000, "one");
+        let e2 = item_at("$e2", "@bob:hs", 2_000, "two");
+        let e3 = item_at("$e3", "@bob:hs", 3_000, "three");
+        let e0 = item_at("$e0", "@alice:hs", 500, "older");
+
+        let fp0 = TimelineRowFingerprint::from_item(&e0);
+        let fp1 = TimelineRowFingerprint::from_item(&e1);
+        let fp2 = TimelineRowFingerprint::from_item(&e2);
+        let fp3 = TimelineRowFingerprint::from_item(&e3);
+
+        // Bottom-anchored + typing strip appearing or disappearing -> PinToBottom
+        let typing_on = super::reconcile_timeline_scroll_anchor(
+            false,
+            false,
+            0,
+            &[fp1.clone(), fp2.clone()],
+            &[fp1.clone(), fp2.clone()],
+            false,
+            true,
+        );
+        assert_eq!(
+            typing_on,
+            super::TimelineScrollAnchorUpdate {
+                scrolled_up: false,
+                unread_while_scrolled: 0,
+                action: super::TimelineScrollAnchorAction::PinToBottom,
+            }
+        );
+
+        let typing_off = super::reconcile_timeline_scroll_anchor(
+            false,
+            false,
+            0,
+            &[fp1.clone(), fp2.clone()],
+            &[fp1.clone(), fp2.clone()],
+            true,
+            false,
+        );
+        assert_eq!(
+            typing_off.action,
+            super::TimelineScrollAnchorAction::PinToBottom
+        );
+
+        // Bottom-anchored + new tail message -> PinToBottom
+        let tail_append_bottom = super::reconcile_timeline_scroll_anchor(
+            false,
+            false,
+            0,
+            &[fp1.clone(), fp2.clone()],
+            &[fp1.clone(), fp2.clone(), fp3.clone()],
+            false,
+            false,
+        );
+        assert_eq!(
+            tail_append_bottom.action,
+            super::TimelineScrollAnchorAction::PinToBottom
+        );
+
+        // Scrolled up + typing toggle -> PreservePosition, unread unchanged
+        let scrolled_typing = super::reconcile_timeline_scroll_anchor(
+            false,
+            true,
+            2,
+            &[fp1.clone(), fp2.clone()],
+            &[fp1.clone(), fp2.clone()],
+            false,
+            true,
+        );
+        assert_eq!(
+            scrolled_typing,
+            super::TimelineScrollAnchorUpdate {
+                scrolled_up: true,
+                unread_while_scrolled: 2,
+                action: super::TimelineScrollAnchorAction::PreservePosition,
+            }
+        );
+
+        // Scrolled up + tail append -> PreservePosition, unread incremented
+        let scrolled_tail = super::reconcile_timeline_scroll_anchor(
+            false,
+            true,
+            2,
+            &[fp1.clone(), fp2.clone()],
+            &[fp1.clone(), fp2.clone(), fp3.clone()],
+            false,
+            false,
+        );
+        assert_eq!(
+            scrolled_tail,
+            super::TimelineScrollAnchorUpdate {
+                scrolled_up: true,
+                unread_while_scrolled: 3,
+                action: super::TimelineScrollAnchorAction::PreservePosition,
+            }
+        );
+
+        // Scrolled up + backward pagination head prepend -> PreservePosition, unread unchanged
+        let scrolled_prepend = super::reconcile_timeline_scroll_anchor(
+            false,
+            true,
+            3,
+            &[fp1.clone(), fp2.clone()],
+            &[fp0, fp1.clone(), fp2.clone()],
+            false,
+            false,
+        );
+        assert_eq!(
+            scrolled_prepend,
+            super::TimelineScrollAnchorUpdate {
+                scrolled_up: true,
+                unread_while_scrolled: 3,
+                action: super::TimelineScrollAnchorAction::PreservePosition,
+            }
+        );
+
+        // Room switch resets scroll state and pins to bottom
+        let room_switch = super::reconcile_timeline_scroll_anchor(
+            true,
+            true,
+            5,
+            std::slice::from_ref(&fp1),
+            &[fp2, fp3],
+            true,
+            false,
+        );
+        assert_eq!(
+            room_switch,
+            super::TimelineScrollAnchorUpdate {
+                scrolled_up: false,
+                unread_while_scrolled: 0,
+                action: super::TimelineScrollAnchorAction::PinToBottom,
+            }
+        );
+    }
+
+    #[test]
+    fn unread_and_search_target_index_resolution_survives_divider_and_typing_transitions() {
+        let e0 = item_at("$e0", "@alice:hs", 500, "older");
+        let e1 = item_at("$e1", "@alice:hs", 1_000, "read");
+        let e2 = item_at("$e2", "@alice:hs", 86_500_000, "unread-first-next-day");
+        let e3 = item_at("$e3", "@bob:hs", 86_505_000, "unread-second");
+
+        // Initial slice: [$e1, $e2, $e3] with unread divider after $e1 (index 1 = $e2)
+        let initial = [&e1, &e2, &e3];
+        assert_eq!(
+            super::resolve_unread_divider_target_index(&initial, Some("$e1")),
+            Some(1)
+        );
+        assert_eq!(
+            super::resolve_timeline_jump_target_index(&initial, "$e2"),
+            Some(1)
+        );
+
+        // Backward pagination prepends $e0 -> indices shift cleanly to 2
+        let after_prepend = [&e0, &e1, &e2, &e3];
+        assert_eq!(
+            super::resolve_unread_divider_target_index(&after_prepend, Some("$e1")),
+            Some(2)
+        );
+        assert_eq!(
+            super::resolve_timeline_jump_target_index(&after_prepend, "$e2"),
+            Some(2)
+        );
+
+        // Missing or tail-most anchor returns None
+        assert_eq!(
+            super::resolve_unread_divider_target_index(&after_prepend, Some("$e3")),
+            None
+        );
+        assert_eq!(
+            super::resolve_unread_divider_target_index(&after_prepend, None),
+            None
+        );
+        assert_eq!(
+            super::resolve_timeline_jump_target_index(&after_prepend, "  "),
+            None
         );
     }
 }
