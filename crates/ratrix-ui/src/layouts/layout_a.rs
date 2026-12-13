@@ -564,7 +564,7 @@ fn render_create_space_tile(is_open: bool, cx: &mut Context<RatrixShell>) -> Any
 
 /// Orders rooms for the active Space sidebar in exact MSC1772 `SpaceItem::child_room_ids` order,
 /// appending any fallback rooms whose `space_id == active_space_id` if not already listed.
-pub(crate) fn ordered_rooms_for_space<'a>(
+pub fn ordered_rooms_for_space<'a>(
     active_space_id: &str,
     active_space: Option<&SpaceItem>,
     rooms: &'a [RoomItem],
@@ -611,15 +611,15 @@ fn partition_space_rail(spaces: &[SpaceItem]) -> (Vec<&SpaceItem>, Vec<&SpaceIte
 
 /// Partitioned sidebar section pairing joined rooms with optional unjoined Space child previews.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct SidebarSection<'a> {
-    pub(crate) header: &'static str,
-    pub(crate) joined: Vec<&'a RoomItem>,
-    pub(crate) unjoined: Vec<&'a SpaceChildPreview>,
+pub struct SidebarSection<'a> {
+    pub header: &'static str,
+    pub joined: Vec<&'a RoomItem>,
+    pub unjoined: Vec<&'a SpaceChildPreview>,
 }
 
 impl SidebarSection<'_> {
     #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.joined.is_empty() && self.unjoined.is_empty()
     }
 }
@@ -648,7 +648,7 @@ pub(crate) fn format_unjoined_preview_label(preview: &SpaceChildPreview) -> Stri
     }
 }
 
-pub(crate) fn partition_sidebar_sections_with_unjoined<'a>(
+pub fn partition_sidebar_sections_with_unjoined<'a>(
     active_space_id: &str,
     is_dm_view: bool,
     rooms: impl Iterator<Item = &'a RoomItem>,

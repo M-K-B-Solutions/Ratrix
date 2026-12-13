@@ -5,3 +5,4 @@ compile_error!("Ratrix targets Linux and Windows desktop platforms only.");
 
 #[path = "desktop/media_host.rs"]
 pub mod media_host;
+pub mod prefs;
