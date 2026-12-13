@@ -18,8 +18,8 @@
 <br />
 
 > [!IMPORTANT]
-> **Release (`v0.2.1`) Status:**
-> **Linux (Wayland/X11 + PipeWire)** is tested and supported today. **Windows has not been tested yet and is planned post-`v0.2.1`**—Windows release artifacts are intentionally omitted for `v0.2.1`.
+> **Release (`v0.3.0`) Status:**
+> **Linux (Wayland/X11 + PipeWire)** is tested and supported today. **Windows has not been tested yet and is planned post-`v0.3.0`**—Windows release artifacts are intentionally omitted for `v0.3.0`.
 
 **Ratrix** is a pure-Rust, 100% pure-monochrome dark desktop client for **Matrix** and **MatrixRTC** built directly on [GPUI](https://www.gpui.rs/), [`matrix-sdk`](https://github.com/matrix-org/matrix-rust-sdk), and [`livekit`](https://github.com/livekit/rust-sdks). Zero Electron, zero WebViews, zero colored chrome, and strict separation between the foreground GPUI renderer and background Tokio/cryptographic actors.
 
@@ -81,15 +81,15 @@ Profiled on Linux (Wayland + PipeWire) with `scripts/perf_profile.py` and `scrip
 
 ### Option 1 — Pre-built Linux Release Tarball
 
-1. Download `ratrix-v0.2.1-x86_64-linux.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
+1. Download `ratrix-v0.3.0-x86_64-linux.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
 2. Verify the archive checksum:
    ```bash
    sha256sum -c SHA256SUMS.txt
    ```
 3. Extract and run the zero-sudo user-local installer (`~/.local/bin/ratrix`, XDG desktop entry, and hicolor icons):
    ```bash
-   tar -xzf ratrix-v0.2.1-x86_64-linux.tar.gz
-   cd ratrix-v0.2.1-x86_64-linux
+   tar -xzf ratrix-v0.3.0-x86_64-linux.tar.gz
+   cd ratrix-v0.3.0-x86_64-linux
    ./assets/linux/install.sh
    ```
 4. To remove the user-local installation later:
@@ -134,7 +134,7 @@ CUDA_HOME=/tmp/cuda-headers cargo build --release -p ratrix --locked
 ```
 
 > [!NOTE]
-> An Arch Linux AUR package (`ratrix-bin`) and tested Windows (`WGC + WASAPI`) builds are coming soon post-`v0.2.1`.
+> An Arch Linux AUR package (`ratrix-bin`) and tested Windows (`WGC + WASAPI`) builds are coming soon post-`v0.3.0`.
 
 ---
 

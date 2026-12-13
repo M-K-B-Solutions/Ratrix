@@ -4,6 +4,27 @@ All notable changes to Ratrix are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-13
+
+Dependency & security modernization, interactive E2EE verification & recovery, Space management, screenshare system audio, per-stream participant mixer, composer power features, `Ctrl+K` quick switcher, and live local test stack.
+
+### Dependencies & Security
+- Upgraded core dependencies to `livekit 0.13.0`, `matrix-sdk 0.20.0`, `ruma 0.18.0`, `gpui 0.3.0`, and `taffy 0.16.1`.
+- Eliminated `grid` (`CVE-2026-42199`) and removed `vendor/xattr-compat` from the dependency graph.
+
+### Added
+- **E2EE Verification & Recovery:** Interactive SAS emoji/decimal verification modal, `Security` settings panel, 4S key recovery/reset flows, and strict cross-signing own-device verification status reporting.
+- **Space Management:** Space settings modal, MSC1772 lexicographical channel ordering, unified `CHANNELS` sidebar ordering, and pinned active Space on channel creation.
+- **Screenshare System Audio:** PipeWire sink-monitor / WASAPI loopback capture published to LiveKit `ScreenshareAudio` (`48 kHz` stereo with AEC/NS/AGC disabled), pre-share and live mid-share toggles, remote `[AUDIO]` badges, and zero-leak PipeWire node teardown.
+- **Per-User & Per-Stream Volume Mixer:** Lock-free `0%–200%` saturating gain and independent local mute for each participant's Voice and Screenshare Audio streams with debounced `prefs.rs` persistence and `ParticipantMixerPopover`.
+- **Composer Power Features:** Per-room persistent drafts with `[DRAFT]` badges, `Ctrl+V` clipboard image paste, `ExternalPaths` drag-and-drop attachment staging tray, and `16 kHz` WAV voice-note recording with MSC3245 waveforms.
+- **Global Quick Switcher (`Ctrl+K`):** Instant monochrome switcher with `@`/`#`/`!`/`*` prefix filters, deterministic fuzzy ranking, recency history, and safe voice-channel activation.
+
+### Testing & Live Audit
+- Added cross-crate `v030_feature_matrix` CI regression suite.
+- Added disposable Kiri/Docker/Podman local Matrix (Continuwuity) + LiveKit SFU + MatrixRTC JWT test stack (`scripts/local_test_stack.py`).
+- Upgraded `scripts/ratrix_live_audit.py` for `v0.3.0` encoder, screenshare-audio, voice-note, and PipeWire leak checks.
+
 ## [0.2.1] - 2026-12-11
 
 Warm Sliding Sync latency improvements, Megolm UTD decryption retry controls, PipeWire/GPUI screenshare teardown & memory reclamation polish, audio device hot-fallback, and live audit tooling upgrades.

@@ -28,6 +28,7 @@ import io
 import json
 import math
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -204,15 +205,21 @@ def build_continuwuity_well_known_env(
     """Build Figment inline-table string for CONTINUWUITY_WELL_KNOWN.
 
     Continuwuity parses CONTINUWUITY_WELL_KNOWN via Figment's TOML-like inline
-    dict syntax and serves both `m.homeserver.base_url` and MSC4143
-    `org.matrix.msc4143.rtc_foci` / `/_matrix/client/v1/rtc/transports`.
+    dict syntax (`rtc_foci`) and serves `m.homeserver.base_url` plus MSC4143
+    `org.matrix.msc4143.rtc_foci` at `/.well-known/matrix/client`.
     """
     hs = homeserver_url.rstrip("/").replace('"', '\\"')
     jwt = jwt_service_url.rstrip("/").replace('"', '\\"')
     return (
         f'{{client="{hs}",'
-        f'rtc_transports=[{{type="livekit",livekit_service_url="{jwt}"}}]}}'
+        f'rtc_foci=[{{type="livekit",livekit_service_url="{jwt}"}}]}}'
     )
+
+
+def build_continuwuity_matrix_rtc_foci_env(jwt_service_url: str) -> str:
+    """Build Figment list string for CONTINUWUITY_MATRIX_RTC__FOCI."""
+    jwt = jwt_service_url.rstrip("/").replace('"', '\\"')
+    return f'[{{type="livekit",livekit_service_url="{jwt}"}}]'
 
 
 # ---------------------------------------------------------------------------
@@ -384,6 +391,7 @@ def build_continuwuity_run_cmd(
     server_name: str,
     registration_token: str,
     well_known_env: str,
+    jwt_service_url: Optional[str] = None,
     use_host_network: bool = True,
 ) -> List[str]:
     """Construct container CLI command to launch Continuwuity."""
@@ -405,6 +413,13 @@ def build_continuwuity_run_cmd(
         ("CONTINUWUITY_REGISTRATION_TOKEN", registration_token),
         ("CONTINUWUITY_WELL_KNOWN", well_known_env),
     ]
+    if jwt_service_url:
+        env_pairs.append(
+            (
+                "CONTINUWUITY_MATRIX_RTC__FOCI",
+                build_continuwuity_matrix_rtc_foci_env(jwt_service_url),
+            )
+        )
     for k, v in env_pairs:
         cmd.extend(["-e", f"{k}={v}"])
 
@@ -442,7 +457,7 @@ def build_container_rm_cmd(runtime: str, container_name: str) -> List[str]:
 
 
 def build_container_logs_cmd(
-    runtime: str, container_name: str, tail: int = 80
+    runtime: str, container_name: str, tail: int = 200
 ) -> List[str]:
     return [runtime, "logs", "--tail", str(tail), container_name]
 
@@ -956,16 +971,28 @@ def matrix_set_m_direct(
         raise RuntimeError(f"set m.direct failed for {own_user_id}: HTTP {status} {resp}")
 
 
+def extract_continuwuity_bootstrap_token(logs: str) -> Optional[str]:
+    """Extract Continuwuity's one-time first-admin registration token from container logs."""
+    clean = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", logs)
+    m = re.search(
+        r"using\s+(?:the\s+)?registration\s+token\s+[\"'`]?([A-Za-z0-9_-]+)",
+        clean,
+        re.IGNORECASE,
+    )
+    return m.group(1).strip("\"'`.,:;!") if m else None
+
+
 def provision_accounts_and_rooms(
     homeserver_url: str,
     server_name: str,
     registration_token: str,
     alice_password: str,
     bob_password: str,
+    first_user_token: Optional[str] = None,
 ) -> Tuple[Dict[str, Dict[str, str]], Dict[str, str]]:
     """Register @alice & @bob and provision Space, #general, voice lobby, and DM."""
     alice = register_matrix_user(
-        homeserver_url, "alice", alice_password, registration_token
+        homeserver_url, "alice", alice_password, first_user_token or registration_token
     )
     bob = register_matrix_user(
         homeserver_url, "bob", bob_password, registration_token
@@ -1166,13 +1193,13 @@ class LocalTestStack:
     def _dump_container_logs(self, container_name: str) -> str:
         try:
             res = subprocess.run(
-                build_container_logs_cmd(self.runtime, container_name, tail=80),
+                build_container_logs_cmd(self.runtime, container_name, tail=200),
                 capture_output=True,
                 text=True,
                 timeout=10.0,
                 check=False,
             )
-            return (res.stdout + "\n" + res.stderr).strip()
+            return "\n".join(part for part in (res.stdout, res.stderr) if part).strip()
         except Exception as exc:
             return f"<unable to read container logs: {exc}>"
 
@@ -1200,6 +1227,7 @@ class LocalTestStack:
             server_name=self.server_name,
             registration_token=self.registration_token,
             well_known_env=well_known_env,
+            jwt_service_url=self.jwt_service_url,
             use_host_network=use_host_network,
         )
         self.started_containers.append(self.continuwuity_container)
@@ -1239,6 +1267,16 @@ class LocalTestStack:
         print(f"[stack] LiveKit SFU ready at {self.livekit_url} ({detail})", flush=True)
 
         # 4. Provision accounts, Space, Text channel, Voice channel, DM, and manifest
+        bootstrap_token: Optional[str] = None
+        for _ in range(25):
+            bootstrap_token = extract_continuwuity_bootstrap_token(
+                self._dump_container_logs(self.continuwuity_container)
+            )
+            if bootstrap_token:
+                break
+            time.sleep(0.2)
+        if bootstrap_token:
+            print("[stack] Detected Continuwuity first-admin bootstrap token from container logs", flush=True)
         print("[stack] Provisioning @alice:localhost, @bob:localhost, Space, channels & DM...", flush=True)
         self.accounts, self.rooms = provision_accounts_and_rooms(
             homeserver_url=self.homeserver_url,
@@ -1246,6 +1284,7 @@ class LocalTestStack:
             registration_token=self.registration_token,
             alice_password=self.alice_password,
             bob_password=self.bob_password,
+            first_user_token=bootstrap_token,
         )
         self.manifest = build_stack_manifest(
             runtime=self.runtime,
@@ -1353,7 +1392,9 @@ def run_auto_checks(stack: LocalTestStack) -> int:
                 access_token=alice["access_token"],
             )
             transports = (
-                rt_body.get("rtc_transports") or rt_body.get("foci")
+                rt_body.get("transports")
+                or rt_body.get("rtc_transports")
+                or rt_body.get("foci")
                 if isinstance(rt_body, dict)
                 else None
             )
@@ -1853,6 +1894,7 @@ def run_self_test() -> int:
     )
     wk_env_ok = (
         'client="http://127.0.0.1:8008"' in wk_env
+        and 'rtc_foci=[' in wk_env
         and 'livekit_service_url="http://127.0.0.1:8088"' in wk_env
         and 'type="livekit"' in wk_env
     )
@@ -1887,6 +1929,7 @@ def run_self_test() -> int:
             server_name="localhost",
             registration_token="ephemeral-tok",
             well_known_env=wk_env,
+            jwt_service_url="http://127.0.0.1:8088",
             use_host_network=True,
         )
         lk_cmd = build_livekit_run_cmd(
@@ -1903,6 +1946,7 @@ def run_self_test() -> int:
             and "--network" in hs_cmd
             and "host" in hs_cmd
             and "CONTINUWUITY_REGISTRATION_TOKEN=ephemeral-tok" in hs_cmd
+            and any(arg.startswith("CONTINUWUITY_MATRIX_RTC__FOCI=") for arg in hs_cmd)
             and lk_cmd[0] == rt
             and "--dev" in lk_cmd
             and "--bind" in lk_cmd
@@ -1974,6 +2018,24 @@ def run_self_test() -> int:
         and vn_payload["org.matrix.msc1767.audio"]["duration"] == 500
     )
     check("synthetic_wav_and_msc3245_payload", wav_ok, f"wav_bytes={len(wav_bytes)}")
+
+    # 6. Continuwuity first-admin bootstrap token extraction regression test
+    sample_cw_log = (
+        "\n\x1b[1m============\x1b[0m\n"
+        "Welcome to \x1b[1;95mContinuwuity\x1b[0m \x1b[1m26.11.1 (689e7a8)\x1b[0m!\n\n"
+        "In order to use your new homeserver, you need to create its first user account.\n"
+        "Open your Matrix client of choice and register an account on \x1b[1;32mlocalhost\x1b[0m "
+        "using the registration token \x1b[1;32mSampleBootTok99AZ\x1b[0m . "
+        "Pick your own username and password!\n"
+        "\x1b[31mThe registration token you set in your configuration will not function\x1b[0m "
+        "until you create an account using the token above.\n"
+    )
+    extracted_tok = extract_continuwuity_bootstrap_token(sample_cw_log)
+    check(
+        "continuwuity_bootstrap_token_extraction",
+        extracted_tok == "SampleBootTok99AZ",
+        f"extracted={extracted_tok!r}",
+    )
 
     passed = sum(1 for _, ok, _ in results if ok)
     total = len(results)
