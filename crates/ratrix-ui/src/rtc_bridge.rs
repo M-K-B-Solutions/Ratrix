@@ -868,6 +868,13 @@ fn is_software_impl_name(impl_name: Option<&str>) -> bool {
         || lower.contains("x264")
 }
 
+/// Distinguishes a remote participant's microphone voice track from their screenshare audio track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiAudioStreamKind {
+    Voice,
+    ScreenshareAudio,
+}
+
 /// Independent per-participant Voice, Stream Audio, and Soundboard mute snapshot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UiParticipantAudio {
@@ -903,6 +910,52 @@ pub struct UiParticipantState {
     pub has_screenshare_video: bool,
     pub has_screenshare_audio: bool,
     pub e2ee_key_installed: bool,
+}
+
+impl UiParticipantState {
+    #[inline]
+    pub const fn voice_gain(&self) -> f32 {
+        self.audio.voice_volume
+    }
+
+    #[inline]
+    pub const fn voice_locally_muted(&self) -> bool {
+        self.audio.voice_muted
+    }
+
+    #[inline]
+    pub const fn screenshare_audio_gain(&self) -> f32 {
+        self.audio.stream_volume
+    }
+
+    #[inline]
+    pub const fn screenshare_audio_locally_muted(&self) -> bool {
+        self.audio.stream_muted
+    }
+
+    #[inline]
+    pub const fn stream_gain(&self, stream: UiAudioStreamKind) -> f32 {
+        match stream {
+            UiAudioStreamKind::Voice => self.audio.voice_volume,
+            UiAudioStreamKind::ScreenshareAudio => self.audio.stream_volume,
+        }
+    }
+
+    #[inline]
+    pub const fn is_stream_locally_muted(&self, stream: UiAudioStreamKind) -> bool {
+        match stream {
+            UiAudioStreamKind::Voice => self.audio.voice_muted,
+            UiAudioStreamKind::ScreenshareAudio => self.audio.stream_muted,
+        }
+    }
+
+    #[inline]
+    pub fn has_custom_audio_override(&self) -> bool {
+        self.audio.voice_muted
+            || self.audio.stream_muted
+            || (self.audio.voice_volume - 1.0).abs() >= 1e-4
+            || (self.audio.stream_volume - 1.0).abs() >= 1e-4
+    }
 }
 
 /// Default local soundboard master output volume scalar (`0.0..=1.0`).
@@ -1306,6 +1359,19 @@ pub enum RtcViewCommand {
         participant_id: String,
         muted: bool,
     },
+    SetParticipantAudioGain {
+        participant_id: String,
+        stream: UiAudioStreamKind,
+        gain: f32,
+    },
+    SetParticipantAudioMuted {
+        participant_id: String,
+        stream: UiAudioStreamKind,
+        muted: bool,
+    },
+    ResetParticipantVolumes {
+        participant_id: String,
+    },
     PlaySoundboardClip {
         url: String,
         shortcode: String,
@@ -1324,6 +1390,36 @@ pub enum RtcViewCommand {
     },
     DismissError,
     Shutdown,
+}
+
+impl RtcViewCommand {
+    /// Constructs a per-stream volume command for Pass 7H sliders.
+    #[inline]
+    pub fn set_participant_stream_volume(
+        participant_id: impl Into<String>,
+        stream: UiAudioStreamKind,
+        gain: f32,
+    ) -> Self {
+        Self::SetParticipantAudioGain {
+            participant_id: participant_id.into(),
+            stream,
+            gain,
+        }
+    }
+
+    /// Constructs a per-stream local-mute command for Pass 7H toggles.
+    #[inline]
+    pub fn set_participant_stream_muted(
+        participant_id: impl Into<String>,
+        stream: UiAudioStreamKind,
+        muted: bool,
+    ) -> Self {
+        Self::SetParticipantAudioMuted {
+            participant_id: participant_id.into(),
+            stream,
+            muted,
+        }
+    }
 }
 
 /// Events emitted from `crates/ratrix/src/rtc_host.rs` back into GPUI's foreground coordinator.
@@ -1809,5 +1905,64 @@ mod tests {
         let only_virtual = vec![dev("null", false), dev("oss", false)];
         let fallback = filter_visible_audio_devices(&only_virtual, None, false);
         assert_eq!(fallback.len(), only_virtual.len());
+    }
+
+    #[test]
+    fn participant_state_stream_accessors_and_command_constructors() {
+        let participant = UiParticipantState {
+            participant_id: "@bob:hs:BDEV".to_owned(),
+            user_id: "@bob:hs".to_owned(),
+            device_id: "BDEV".to_owned(),
+            display_name: "Bob".to_owned(),
+            audio: UiParticipantAudio {
+                voice_volume: 1.4,
+                voice_muted: true,
+                stream_volume: 0.65,
+                stream_muted: false,
+                soundboard_muted: false,
+            },
+            is_speaking: false,
+            mic_muted_remotely: false,
+            has_screenshare_video: true,
+            has_screenshare_audio: true,
+            e2ee_key_installed: true,
+        };
+        assert_eq!(participant.voice_gain(), 1.4);
+        assert!(participant.voice_locally_muted());
+        assert_eq!(participant.screenshare_audio_gain(), 0.65);
+        assert!(!participant.screenshare_audio_locally_muted());
+        assert_eq!(participant.stream_gain(UiAudioStreamKind::Voice), 1.4);
+        assert_eq!(
+            participant.stream_gain(UiAudioStreamKind::ScreenshareAudio),
+            0.65
+        );
+        assert!(participant.is_stream_locally_muted(UiAudioStreamKind::Voice));
+        assert!(!participant.is_stream_locally_muted(UiAudioStreamKind::ScreenshareAudio));
+        assert!(participant.has_custom_audio_override());
+
+        assert_eq!(
+            RtcViewCommand::set_participant_stream_volume(
+                "@bob:hs:BDEV",
+                UiAudioStreamKind::ScreenshareAudio,
+                1.25
+            ),
+            RtcViewCommand::SetParticipantAudioGain {
+                participant_id: "@bob:hs:BDEV".to_owned(),
+                stream: UiAudioStreamKind::ScreenshareAudio,
+                gain: 1.25,
+            }
+        );
+        assert_eq!(
+            RtcViewCommand::set_participant_stream_muted(
+                "@bob:hs:BDEV",
+                UiAudioStreamKind::Voice,
+                true
+            ),
+            RtcViewCommand::SetParticipantAudioMuted {
+                participant_id: "@bob:hs:BDEV".to_owned(),
+                stream: UiAudioStreamKind::Voice,
+                muted: true,
+            }
+        );
     }
 }

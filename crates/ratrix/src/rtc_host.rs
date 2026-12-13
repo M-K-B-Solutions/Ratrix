@@ -29,21 +29,22 @@ use ratrix_media::{
 use ratrix_rtc::{
     create_rtc_bridge, enumerate_cpal_audio_devices, probe_livekit_runtime_encoders,
     reconcile_hardware_with_runtime_encoders, run_rtc_actor, sender_audio_key,
-    validate_soundboard_volume, AudioDeviceSelection, CallConnectionState, CallE2eeStatus,
-    CallTelemetry, CapturedScreenshareAudio, CpalAudioDevice, FrameRatePreset, LiveKitTransport,
-    LocalAudioDevice, MatrixSdkSignalling, NoopPttBackend, ParticipantAudioState, ParticipantState,
+    validate_soundboard_volume, AudioDeviceSelection, AudioTrackRole, CallConnectionState,
+    CallE2eeStatus, CallTelemetry, CapturedScreenshareAudio, CpalAudioDevice, FrameRatePreset,
+    LiveKitTransport, LocalAudioDevice, MatrixSdkSignalling, NoopPttBackend, ParticipantState,
     ReqwestJwtExchanger, ResolutionPreset, ResolvedScreensharePlan, RtcActorOptions, RtcCommand,
-    RtcError, RtcEvent, RtcState, ScreenshareCaptureProvider, ScreenshareCaptureStopper,
-    ScreenshareConfig, SoundboardPlaybackHandle, VoiceGate, VoiceInputMode, VoiceProfile,
+    RtcError, RtcEvent, RtcState, RtcUiBridge, ScreenshareCaptureProvider,
+    ScreenshareCaptureStopper, ScreenshareConfig, SoundboardPlaybackHandle, VoiceGate,
+    VoiceInputMode, VoiceProfile,
 };
 use ratrix_ui::{
-    create_rtc_view_bridge, create_ui_video_slot, RtcViewBridge, RtcViewCommand, RtcViewEvent,
-    RtcViewWorkerEndpoints, UiAppAudioTarget, UiAudioDeviceInfo, UiCallConnectionState,
-    UiCallE2eeStatus, UiCallTelemetry, UiCaptureTarget, UiEncoderBackend, UiEncoderCapability,
-    UiFrameRatePreset, UiGpuClass, UiGpuInfo, UiGpuVendor, UiGraphicsPrefs, UiHardwareCapabilities,
-    UiMicMeter, UiParticipantAudio, UiParticipantState, UiPixelFormat, UiPttConfig,
-    UiResolutionPreset, UiResolvedScreensharePlan, UiRtcState, UiScreenshareConfig, UiVideoCodec,
-    UiVideoFrame, UiVideoFrameSender, UiVoiceInputMode, UiVoiceProfile,
+    create_rtc_view_bridge, create_ui_video_slot, rtc_bridge::UiAudioStreamKind, RtcViewBridge,
+    RtcViewCommand, RtcViewEvent, RtcViewWorkerEndpoints, UiAppAudioTarget, UiAudioDeviceInfo,
+    UiCallConnectionState, UiCallE2eeStatus, UiCallTelemetry, UiCaptureTarget, UiEncoderBackend,
+    UiEncoderCapability, UiFrameRatePreset, UiGpuClass, UiGpuInfo, UiGpuVendor, UiGraphicsPrefs,
+    UiHardwareCapabilities, UiMicMeter, UiParticipantAudio, UiParticipantState, UiPixelFormat,
+    UiPttConfig, UiResolutionPreset, UiResolvedScreensharePlan, UiRtcState, UiScreenshareConfig,
+    UiVideoCodec, UiVideoFrame, UiVideoFrameSender, UiVoiceInputMode, UiVoiceProfile,
 };
 use tokio::{
     sync::{mpsc, oneshot, Semaphore},
@@ -62,6 +63,7 @@ const SOUNDBOARD_FETCH_CONCURRENCY: usize = 4;
 const MAX_PENDING_SOUNDBOARD_CLIPS: usize = 8;
 const LOCAL_PREVIEW_MAX_WIDTH: u32 = 1024;
 const LOCAL_PREVIEW_MAX_HEIGHT: u32 = 576;
+const VOLUME_PREFS_DEBOUNCE_MS: u64 = 250;
 
 struct DecodedPlayJob {
     url: String,
@@ -513,6 +515,11 @@ async fn run_rtc_host_loop(
             muted: true,
         });
     }
+    if !prefs.participant_volumes.is_empty() {
+        rtc_bridge.send(RtcCommand::HydrateParticipantVolumes {
+            overrides: prefs.rtc_volume_overrides(),
+        });
+    }
 
     let mut ptt_session: Option<GlobalPttSession> = None;
     let mut video_forwarders: HashMap<(String, String), (UiVideoFrameSender, JoinHandle<()>)> =
@@ -535,6 +542,8 @@ async fn run_rtc_host_loop(
     let (idle_meter_tx, idle_meter_rx) = flume::bounded::<UiMicMeter>(16);
     let idle_voice_gate = Arc::new(StdMutex::new(VoiceGate::new(prefs.voice_input_mode)));
     let mut last_call_mic_meter = UiMicMeter::default();
+    let mut volume_prefs_dirty = false;
+    let mut volume_prefs_flush_deadline: Option<tokio::time::Instant> = None;
 
     // Capture and app-audio targets are discovered lazily when opening the Encoder Rack,
     // clicking Refresh Sources, or starting/updating a screenshare so Ratrix stays idle on launch.
@@ -543,6 +552,9 @@ async fn run_rtc_host_loop(
             biased;
             cmd_res = endpoints.cmd_rx.recv_async() => {
                 let Ok(cmd) = cmd_res else {
+                    if volume_prefs_dirty {
+                        flush_volume_prefs_blocking(&store_dir, &prefs).await;
+                    }
                     rtc_bridge.send(RtcCommand::Shutdown);
                     break;
                 };
@@ -558,6 +570,11 @@ async fn run_rtc_host_loop(
                                 Some(&endpoints.evt_tx),
                             );
                         }
+                        if !prefs.participant_volumes.is_empty() {
+                            rtc_bridge.send(RtcCommand::HydrateParticipantVolumes {
+                                overrides: prefs.rtc_volume_overrides(),
+                            });
+                        }
                         rtc_bridge.send(RtcCommand::JoinCall { room_id });
                         sync_host_ptt_session(
                             prefs.voice_input_mode,
@@ -568,6 +585,11 @@ async fn run_rtc_host_loop(
                         let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
                     RtcViewCommand::LeaveCall => {
+                        if volume_prefs_dirty {
+                            flush_volume_prefs_blocking(&store_dir, &prefs).await;
+                            volume_prefs_dirty = false;
+                            volume_prefs_flush_deadline = None;
+                        }
                         soundboard_slot.reset().await;
                         soundboard_lru.clear();
                         abort_all_video_forwarders(&mut video_forwarders);
@@ -777,16 +799,87 @@ async fn run_rtc_host_loop(
                         rtc_bridge.send(RtcCommand::SetLocalScreensharePreviewEnabled(enabled));
                     }
                     RtcViewCommand::SetParticipantVoiceVolume { participant_id, volume } => {
-                        rtc_bridge.send(RtcCommand::SetParticipantVoiceVolume { participant_id, volume });
+                        handle_participant_stream_volume(
+                            &participant_id,
+                            AudioTrackRole::Voice,
+                            volume,
+                            &ui_state,
+                            &mut prefs,
+                            &rtc_bridge,
+                            &mut volume_prefs_dirty,
+                            &mut volume_prefs_flush_deadline,
+                        );
                     }
                     RtcViewCommand::SetParticipantVoiceMuted { participant_id, muted } => {
-                        rtc_bridge.send(RtcCommand::SetParticipantVoiceMuted { participant_id, muted });
+                        handle_participant_stream_muted(
+                            &participant_id,
+                            AudioTrackRole::Voice,
+                            muted,
+                            &ui_state,
+                            &mut prefs,
+                            &rtc_bridge,
+                            &mut volume_prefs_dirty,
+                            &mut volume_prefs_flush_deadline,
+                        );
                     }
                     RtcViewCommand::SetParticipantStreamVolume { participant_id, volume } => {
-                        rtc_bridge.send(RtcCommand::SetParticipantStreamVolume { participant_id, volume });
+                        handle_participant_stream_volume(
+                            &participant_id,
+                            AudioTrackRole::ScreenShareAudio,
+                            volume,
+                            &ui_state,
+                            &mut prefs,
+                            &rtc_bridge,
+                            &mut volume_prefs_dirty,
+                            &mut volume_prefs_flush_deadline,
+                        );
                     }
                     RtcViewCommand::SetParticipantStreamMuted { participant_id, muted } => {
-                        rtc_bridge.send(RtcCommand::SetParticipantStreamMuted { participant_id, muted });
+                        handle_participant_stream_muted(
+                            &participant_id,
+                            AudioTrackRole::ScreenShareAudio,
+                            muted,
+                            &ui_state,
+                            &mut prefs,
+                            &rtc_bridge,
+                            &mut volume_prefs_dirty,
+                            &mut volume_prefs_flush_deadline,
+                        );
+                    }
+                    RtcViewCommand::SetParticipantAudioGain { participant_id, stream, gain } => {
+                        handle_participant_stream_volume(
+                            &participant_id,
+                            to_audio_track_role(stream),
+                            gain,
+                            &ui_state,
+                            &mut prefs,
+                            &rtc_bridge,
+                            &mut volume_prefs_dirty,
+                            &mut volume_prefs_flush_deadline,
+                        );
+                    }
+                    RtcViewCommand::SetParticipantAudioMuted { participant_id, stream, muted } => {
+                        handle_participant_stream_muted(
+                            &participant_id,
+                            to_audio_track_role(stream),
+                            muted,
+                            &ui_state,
+                            &mut prefs,
+                            &rtc_bridge,
+                            &mut volume_prefs_dirty,
+                            &mut volume_prefs_flush_deadline,
+                        );
+                    }
+                    RtcViewCommand::ResetParticipantVolumes { participant_id } => {
+                        let vol_key = resolve_host_volume_key(&ui_state, &participant_id);
+                        if prefs.reset_participant_volumes(vol_key) {
+                            volume_prefs_dirty = true;
+                            volume_prefs_flush_deadline = Some(
+                                tokio::time::Instant::now()
+                                    + std::time::Duration::from_millis(VOLUME_PREFS_DEBOUNCE_MS),
+                            );
+                        }
+                        rtc_bridge.send(RtcCommand::ResetParticipantVolumes { participant_id });
                     }
                     RtcViewCommand::PlaySoundboardClip { url, shortcode } => {
                         rtc_bridge.send(RtcCommand::PlaySoundboardClip { url, shortcode });
@@ -867,6 +960,9 @@ async fn run_rtc_host_loop(
                         let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
                     RtcViewCommand::Shutdown => {
+                        if volume_prefs_dirty {
+                            flush_volume_prefs_blocking(&store_dir, &prefs).await;
+                        }
                         soundboard_slot.reset().await;
                         soundboard_lru.clear();
                         stop_idle_mic_test(&mut idle_mic_stop_tx, &mut idle_mic_task, &endpoints.evt_tx).await;
@@ -1178,10 +1274,107 @@ async fn run_rtc_host_loop(
                     let _ = endpoints.evt_tx.try_send(RtcViewEvent::MicLevelUpdated(meter));
                 }
             }
+            _ = wait_opt_deadline(volume_prefs_flush_deadline) => {
+                volume_prefs_flush_deadline = None;
+                if volume_prefs_dirty {
+                    flush_volume_prefs_blocking(&store_dir, &prefs).await;
+                    volume_prefs_dirty = false;
+                }
+            }
         }
     }
 
     let _ = actor_task.await;
+}
+
+#[inline]
+const fn to_audio_track_role(stream: UiAudioStreamKind) -> AudioTrackRole {
+    match stream {
+        UiAudioStreamKind::Voice => AudioTrackRole::Voice,
+        UiAudioStreamKind::ScreenshareAudio => AudioTrackRole::ScreenShareAudio,
+    }
+}
+
+fn resolve_host_volume_key<'a>(ui_state: &'a UiRtcState, participant_id: &'a str) -> &'a str {
+    ui_state
+        .participants
+        .get(participant_id)
+        .map(|p| p.user_id.trim())
+        .filter(|u| !u.is_empty())
+        .unwrap_or(participant_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_participant_stream_volume(
+    participant_id: &str,
+    stream: AudioTrackRole,
+    gain: f32,
+    ui_state: &UiRtcState,
+    prefs: &mut PersistedRtcPrefs,
+    rtc_bridge: &RtcUiBridge,
+    volume_prefs_dirty: &mut bool,
+    volume_prefs_flush_deadline: &mut Option<tokio::time::Instant>,
+) {
+    let vol_key = resolve_host_volume_key(ui_state, participant_id);
+    if prefs.update_participant_stream_volume(vol_key, stream, gain) {
+        *volume_prefs_dirty = true;
+        *volume_prefs_flush_deadline = Some(
+            tokio::time::Instant::now()
+                + std::time::Duration::from_millis(VOLUME_PREFS_DEBOUNCE_MS),
+        );
+    }
+    rtc_bridge.send(RtcCommand::SetParticipantStreamVolume {
+        participant_id: participant_id.to_owned(),
+        stream,
+        gain,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_participant_stream_muted(
+    participant_id: &str,
+    stream: AudioTrackRole,
+    muted: bool,
+    ui_state: &UiRtcState,
+    prefs: &mut PersistedRtcPrefs,
+    rtc_bridge: &RtcUiBridge,
+    volume_prefs_dirty: &mut bool,
+    volume_prefs_flush_deadline: &mut Option<tokio::time::Instant>,
+) {
+    let vol_key = resolve_host_volume_key(ui_state, participant_id);
+    if prefs.update_participant_stream_muted(vol_key, stream, muted) {
+        *volume_prefs_dirty = true;
+        *volume_prefs_flush_deadline = Some(
+            tokio::time::Instant::now()
+                + std::time::Duration::from_millis(VOLUME_PREFS_DEBOUNCE_MS),
+        );
+    }
+    rtc_bridge.send(RtcCommand::SetParticipantStreamMuted {
+        participant_id: participant_id.to_owned(),
+        stream,
+        muted,
+    });
+}
+
+async fn wait_opt_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn flush_volume_prefs_blocking(store_dir: &std::path::Path, prefs: &PersistedRtcPrefs) {
+    let dir = store_dir.to_path_buf();
+    let snapshot = prefs.clone();
+    match tokio::task::spawn_blocking(move || save_rtc_prefs(&dir, &snapshot)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(%err, "Failed persisting participant_volumes");
+        }
+        Err(err) => {
+            tracing::warn!(%err, "participant_volumes save task panicked");
+        }
+    }
 }
 
 async fn refresh_targets(
@@ -1982,22 +2175,18 @@ pub fn from_participant_state(p: &ParticipantState) -> UiParticipantState {
         user_id: p.user_id.clone(),
         device_id: p.device_id.clone(),
         display_name: p.display_name.clone(),
-        audio: from_participant_audio(p.audio, p.soundboard_muted),
+        audio: UiParticipantAudio {
+            voice_volume: p.voice_gain,
+            voice_muted: p.voice_locally_muted,
+            stream_volume: p.screenshare_audio_gain,
+            stream_muted: p.screenshare_audio_locally_muted,
+            soundboard_muted: p.soundboard_muted,
+        },
         is_speaking: p.is_speaking,
         mic_muted_remotely: p.mic_muted_remotely,
         has_screenshare_video: p.has_screenshare_video,
         has_screenshare_audio: p.has_screenshare_audio,
         e2ee_key_installed: p.e2ee_key_installed,
-    }
-}
-
-fn from_participant_audio(a: ParticipantAudioState, soundboard_muted: bool) -> UiParticipantAudio {
-    UiParticipantAudio {
-        voice_volume: a.voice_volume,
-        voice_muted: a.voice_muted,
-        stream_volume: a.stream_volume,
-        stream_muted: a.stream_muted,
-        soundboard_muted,
     }
 }
 
@@ -2304,6 +2493,7 @@ mod tests {
         encoder_tradeoff_description, software_fallback_encoder, AudioDeviceDirection,
         EncoderBackend, HardwareCapabilities,
     };
+    use ratrix_rtc::ParticipantAudioState;
 
     use super::*;
 
@@ -2416,6 +2606,10 @@ mod tests {
                 stream_volume: 0.6,
                 stream_muted: true,
             },
+            voice_gain: 1.4,
+            voice_locally_muted: false,
+            screenshare_audio_gain: 0.6,
+            screenshare_audio_locally_muted: true,
             soundboard_muted: true,
             is_speaking: true,
             mic_muted_remotely: false,
@@ -2425,7 +2619,11 @@ mod tests {
         };
         let ui_part = from_participant_state(&part);
         assert_eq!(ui_part.audio.voice_volume, 1.4);
+        assert_eq!(ui_part.voice_gain(), 1.4);
+        assert!(!ui_part.voice_locally_muted());
+        assert_eq!(ui_part.screenshare_audio_gain(), 0.6);
         assert!(ui_part.audio.stream_muted);
+        assert!(ui_part.screenshare_audio_locally_muted());
         assert!(ui_part.audio.soundboard_muted);
         assert!(ui_part.e2ee_key_installed);
     }
@@ -2807,6 +3005,10 @@ mod tests {
                 device_id: "BDEV".to_owned(),
                 display_name: "Bob".to_owned(),
                 audio: ParticipantAudioState::default(),
+                voice_gain: 1.0,
+                voice_locally_muted: false,
+                screenshare_audio_gain: 1.0,
+                screenshare_audio_locally_muted: false,
                 is_speaking: false,
                 mic_muted_remotely: false,
                 has_screenshare_video: true,

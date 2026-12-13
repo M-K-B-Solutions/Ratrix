@@ -22,7 +22,9 @@ use tokio::task::JoinHandle;
 use crate::{
     encoder::ResolvedScreensharePlan,
     error::RtcError,
-    mixer::{AudioMixer, AudioTrackRole, MixerInput, ParticipantAudioState},
+    mixer::{
+        AudioMixer, AudioTrackRole, MixerGainInput, ParticipantGainSlots, ParticipantVolumeOverride,
+    },
     protocol::{RtcEffect, RtcEvent, RtcInternalEvent, RtcWorkerEndpoints},
     signalling::{
         derive_sfu_identity, elect_active_focus, extract_jwt_subject, parse_sfu_identity,
@@ -253,6 +255,7 @@ enum MixerTrackCmd {
         track_id: String,
         role: AudioTrackRole,
         frames: FrameReceiver<RawAudioFrame>,
+        gain_slots: Arc<ParticipantGainSlots>,
     },
     Remove {
         participant_id: String,
@@ -263,9 +266,59 @@ enum MixerTrackCmd {
 }
 
 #[derive(Default)]
-struct SharedMixerState {
-    deafened: bool,
-    participant_audio: HashMap<String, ParticipantAudioState>,
+struct SharedMixerGains {
+    deafened: AtomicBool,
+    slots_by_user: StdMutex<HashMap<String, Arc<ParticipantGainSlots>>>,
+}
+
+impl SharedMixerGains {
+    fn set_deafened(&self, deafened: bool) {
+        self.deafened.store(deafened, Ordering::Release);
+    }
+
+    fn is_deafened(&self) -> bool {
+        self.deafened.load(Ordering::Acquire)
+    }
+
+    fn get_or_create_slots(
+        &self,
+        canonical_key: &str,
+        ov: ParticipantVolumeOverride,
+        deafened: bool,
+    ) -> Arc<ParticipantGainSlots> {
+        let mut guard = lock_unpoisoned(&self.slots_by_user);
+        if let Some(existing) = guard.get(canonical_key) {
+            existing.update(ov, deafened);
+            Arc::clone(existing)
+        } else {
+            let created = Arc::new(ParticipantGainSlots::new(ov, deafened));
+            guard.insert(canonical_key.to_owned(), Arc::clone(&created));
+            created
+        }
+    }
+
+    fn sync_from_state(&self, state: &RtcState) {
+        let deafened = state.deafened;
+        self.set_deafened(deafened);
+        let mut guard = lock_unpoisoned(&self.slots_by_user);
+        for (user_key, slots) in guard.iter() {
+            let ov = state.volume_override_for_identity(user_key);
+            slots.update(ov, deafened);
+        }
+        for pid in state.participants.keys() {
+            let user_key = state.resolve_volume_key(pid);
+            let ov = state.volume_override_for_identity(pid);
+            if let Some(slots) = guard.get(&user_key) {
+                slots.update(ov, deafened);
+            } else {
+                guard.insert(user_key, Arc::new(ParticipantGainSlots::new(ov, deafened)));
+            }
+        }
+    }
+
+    fn clear_slots(&self) {
+        lock_unpoisoned(&self.slots_by_user).clear();
+    }
 }
 
 struct ActiveCallRuntime {
@@ -324,7 +377,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
     let mut state = RtcState::new(hardware);
     let voice_gate = Arc::new(StdMutex::new(VoiceGate::new(state.voice_input_mode)));
     let mute_deafen = Arc::new(StdMutex::new((state.mic_muted, state.deafened)));
-    let shared_mixer = Arc::new(StdMutex::new(SharedMixerState::default()));
+    let shared_mixer = Arc::new(SharedMixerGains::default());
     let mut telemetry_agg = TelemetryAggregator::new();
     let mut soundboard_limiter = SoundboardRateLimiter::default();
     let mut active: Option<ActiveCallRuntime> = None;
@@ -415,7 +468,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                 }
                                 RtcEffect::ApplyLocalMuteDeafen { mic_muted, deafened } => {
                                     *lock_unpoisoned(&mute_deafen) = (mic_muted, deafened);
-                                    lock_unpoisoned(&shared_mixer).deafened = deafened;
+                                    shared_mixer.set_deafened(deafened);
                                     if deafened {
                                         lock_unpoisoned(&voice_gate).set_ptt_pressed(false, now_ms());
                                     }
@@ -739,7 +792,7 @@ async fn start_call<S, J, T, A>(
     evt_tx: &flume::Sender<RtcEvent>,
     voice_gate: &Arc<StdMutex<VoiceGate>>,
     mute_deafen: &Arc<StdMutex<(bool, bool)>>,
-    shared_mixer: &Arc<StdMutex<SharedMixerState>>,
+    shared_mixer: &Arc<SharedMixerGains>,
     soundboard_limiter: &mut SoundboardRateLimiter,
     override_mic_rx: Option<FrameReceiver<RawAudioFrame>>,
 ) -> Result<(), RtcError>
@@ -1229,7 +1282,7 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
     state: &mut RtcState,
     active: &mut Option<ActiveCallRuntime>,
     signalling: &Arc<S>,
-    shared_mixer: &Arc<StdMutex<SharedMixerState>>,
+    shared_mixer: &Arc<SharedMixerGains>,
     soundboard_limiter: &mut SoundboardRateLimiter,
     evt_tx: &flume::Sender<RtcEvent>,
 ) -> bool {
@@ -1338,11 +1391,15 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
             role,
             frames,
         } => {
+            let vol_key = state.resolve_volume_key(&participant_id);
+            let ov = state.volume_override_for_identity(&participant_id);
+            let gain_slots = shared_mixer.get_or_create_slots(&vol_key, ov, state.deafened);
             let _ = rt.mixer_cmd_tx.try_send(MixerTrackCmd::Add {
                 participant_id: participant_id.clone(),
                 track_id,
                 role,
                 frames,
+                gain_slots,
             });
             if role == AudioTrackRole::ScreenShareAudio {
                 let out =
@@ -1931,7 +1988,7 @@ async fn stop_screenshare_streams(
 async fn teardown_active_call<S: MatrixRtcSignalling>(
     active: &mut Option<ActiveCallRuntime>,
     signalling: &Arc<S>,
-    shared_mixer: &Arc<StdMutex<SharedMixerState>>,
+    shared_mixer: &Arc<SharedMixerGains>,
     evt_tx: &flume::Sender<RtcEvent>,
     telemetry_agg: &mut TelemetryAggregator,
 ) {
@@ -1975,7 +2032,7 @@ async fn teardown_active_call<S: MatrixRtcSignalling>(
     .await;
     drop(rt.signalling_sub.take());
 
-    lock_unpoisoned(shared_mixer).participant_audio.clear();
+    shared_mixer.clear_slots();
     telemetry_agg.reset();
     let _ = (
         &rt.local_user_id,
@@ -2031,14 +2088,22 @@ fn spawn_mic_gate_pump(
 }
 
 fn spawn_playback_mixer_task(
-    shared_mixer: Arc<StdMutex<SharedMixerState>>,
+    shared_mixer: Arc<SharedMixerGains>,
     cmd_rx: flume::Receiver<MixerTrackCmd>,
     playback_tx: FrameSender<RawAudioFrame>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         struct OwnedTrackEntry {
-            voice: Option<(String, FrameReceiver<RawAudioFrame>)>,
-            stream_audio: Option<(String, FrameReceiver<RawAudioFrame>)>,
+            voice: Option<(
+                String,
+                FrameReceiver<RawAudioFrame>,
+                Arc<ParticipantGainSlots>,
+            )>,
+            stream_audio: Option<(
+                String,
+                FrameReceiver<RawAudioFrame>,
+                Arc<ParticipantGainSlots>,
+            )>,
         }
 
         let mut interval = tokio::time::interval(Duration::from_millis(MIXER_TICK_MS));
@@ -2046,7 +2111,7 @@ fn spawn_playback_mixer_task(
         let mut mixer = AudioMixer::new();
         let mut tracks: HashMap<String, OwnedTrackEntry> = HashMap::new();
         let mut leftovers: BTreeMap<(String, AudioTrackRole), Vec<f32>> = BTreeMap::new();
-        let mut active_chunks: Vec<(AudioTrackRole, ParticipantAudioState, Vec<f32>)> = Vec::new();
+        let mut active_chunks: Vec<(f32, Vec<f32>)> = Vec::new();
         let mut ts_us = 0u64;
 
         loop {
@@ -2063,15 +2128,18 @@ fn spawn_playback_mixer_task(
                         track_id,
                         role,
                         frames,
+                        gain_slots,
                     } => {
                         let entry = tracks.entry(participant_id).or_insert(OwnedTrackEntry {
                             voice: None,
                             stream_audio: None,
                         });
                         match role {
-                            AudioTrackRole::Voice => entry.voice = Some((track_id, frames)),
+                            AudioTrackRole::Voice => {
+                                entry.voice = Some((track_id, frames, gain_slots))
+                            }
                             AudioTrackRole::ScreenShareAudio => {
-                                entry.stream_audio = Some((track_id, frames))
+                                entry.stream_audio = Some((track_id, frames, gain_slots))
                             }
                         }
                     }
@@ -2083,7 +2151,11 @@ fn spawn_playback_mixer_task(
                         if let Some(entry) = tracks.get_mut(&participant_id) {
                             match role {
                                 AudioTrackRole::Voice => {
-                                    if entry.voice.as_ref().is_some_and(|(id, _)| id == &track_id) {
+                                    if entry
+                                        .voice
+                                        .as_ref()
+                                        .is_some_and(|(id, _, _)| id == &track_id)
+                                    {
                                         entry.voice = None;
                                     }
                                 }
@@ -2091,7 +2163,7 @@ fn spawn_playback_mixer_task(
                                     if entry
                                         .stream_audio
                                         .as_ref()
-                                        .is_some_and(|(id, _)| id == &track_id)
+                                        .is_some_and(|(id, _, _)| id == &track_id)
                                     {
                                         entry.stream_audio = None;
                                     }
@@ -2108,13 +2180,9 @@ fn spawn_playback_mixer_task(
                 }
             }
 
-            let (deafened, gains) = {
-                let guard = lock_unpoisoned(&shared_mixer);
-                (guard.deafened, guard.participant_audio.clone())
-            };
+            let deafened = shared_mixer.is_deafened();
 
             for (pid, entry) in &tracks {
-                let audio_state = gains.get(pid).copied().unwrap_or_default();
                 for (role, track_opt) in [
                     (AudioTrackRole::Voice, entry.voice.as_ref()),
                     (
@@ -2122,9 +2190,18 @@ fn spawn_playback_mixer_task(
                         entry.stream_audio.as_ref(),
                     ),
                 ] {
-                    let Some((_, rx)) = track_opt else {
+                    let Some((_, rx, gain_slots)) = track_opt else {
                         continue;
                     };
+                    let gain = if deafened { 0.0 } else { gain_slots.load(role) };
+                    if gain <= 0.0 {
+                        // Drain stale frames while muted/deafened so unmuting resumes live audio.
+                        while rx.try_recv().is_ok() {}
+                        if let Some(buf) = leftovers.get_mut(&(pid.clone(), role)) {
+                            buf.clear();
+                        }
+                        continue;
+                    }
                     let buf = leftovers.entry((pid.clone(), role)).or_default();
                     while buf.len() < STEREO_10MS_SAMPLES {
                         match rx.try_recv() {
@@ -2143,21 +2220,20 @@ fn spawn_playback_mixer_task(
                     if !buf.is_empty() {
                         let take = STEREO_10MS_SAMPLES.min(buf.len());
                         let chunk: Vec<f32> = buf.drain(..take).collect();
-                        active_chunks.push((role, audio_state, chunk));
+                        active_chunks.push((gain, chunk));
                     }
                 }
             }
 
-            let inputs: Vec<MixerInput<'_>> = active_chunks
+            let inputs: Vec<MixerGainInput<'_>> = active_chunks
                 .iter()
-                .map(|(role, audio_state, samples)| MixerInput {
-                    role: *role,
-                    audio_state: *audio_state,
+                .map(|(gain, samples)| MixerGainInput {
+                    gain: *gain,
                     samples: samples.as_slice(),
                 })
                 .collect();
 
-            let mixed = mixer.mix_into(STEREO_10MS_SAMPLES, deafened, inputs);
+            let mixed = mixer.mix_gains_into(STEREO_10MS_SAMPLES, deafened, inputs);
             if let Ok(frame) =
                 RawAudioFrame::new_48khz(AudioChannels::Stereo, mixed.to_vec(), ts_us)
             {
@@ -2170,14 +2246,8 @@ fn spawn_playback_mixer_task(
     })
 }
 
-fn sync_mixer_gains(state: &RtcState, shared_mixer: &Arc<StdMutex<SharedMixerState>>) {
-    let mut guard = lock_unpoisoned(shared_mixer);
-    guard.deafened = state.deafened;
-    guard.participant_audio = state
-        .participants
-        .iter()
-        .map(|(pid, p)| (pid.clone(), p.audio))
-        .collect();
+fn sync_mixer_gains(state: &RtcState, shared_mixer: &Arc<SharedMixerGains>) {
+    shared_mixer.sync_from_state(state);
 }
 
 fn resolve_peer_ids(participant_id: &str, members: &[CallMemberRecord]) -> (String, String) {
@@ -5911,6 +5981,256 @@ mod tests {
                         .get("@bob:localhost:8008:BDEV")
                         .is_some_and(|p| !p.has_screenshare_audio)
                     {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        bridge.send(RtcCommand::LeaveCall);
+        bridge.send(RtcCommand::Shutdown);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn playback_mixer_isolates_voice_and_screenshare_gains_and_persists_across_rejoin() {
+        use crate::traits::AudioDeviceStopper;
+        use ratrix_media::frame_channel;
+        use std::sync::atomic::AtomicBool;
+
+        struct CapturingAudioDevice {
+            playback_rx: StdMutex<Option<FrameReceiver<RawAudioFrame>>>,
+        }
+        struct DummyStopper;
+        impl AudioDeviceStopper for DummyStopper {
+            fn signal_stop(&self) {}
+            fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                Box::pin(async {})
+            }
+        }
+        impl LocalAudioDevice for CapturingAudioDevice {
+            async fn start_mic_capture(
+                &self,
+                _channels: AudioChannels,
+            ) -> Result<LocalMicSession, RtcError> {
+                let (_tx, rx) = frame_channel(4);
+                Ok(LocalMicSession::new(rx, Box::new(DummyStopper)))
+            }
+            async fn start_playback_output(&self) -> Result<LocalPlaybackSession, RtcError> {
+                let (tx, rx) = frame_channel(64);
+                *lock_unpoisoned(&self.playback_rx) = Some(rx);
+                Ok(LocalPlaybackSession::with_output_mute_flag(
+                    tx,
+                    Box::new(DummyStopper),
+                    Arc::new(AtomicBool::new(false)),
+                ))
+            }
+        }
+
+        let (bridge, endpoints) = create_rtc_bridge();
+        let sig = Arc::new(MockSignalling {
+            user_id: "@alice:localhost:8008".to_owned(),
+            device_id: "ADEV".to_owned(),
+            ..Default::default()
+        });
+        let tr = Arc::new(MockTransport::default());
+        let audio = Arc::new(CapturingAudioDevice {
+            playback_rx: StdMutex::new(None),
+        });
+        let probe = Arc::new(StaticHardwareProbe(HardwareCapabilities {
+            gpus: vec![],
+            encoders: vec![software_fallback_encoder()],
+            ..Default::default()
+        }));
+
+        let task = tokio::spawn(run_rtc_actor(
+            endpoints,
+            sig,
+            Arc::new(MockJwt),
+            Arc::clone(&tr),
+            Arc::clone(&audio),
+            probe,
+            RtcActorOptions::with_screenshare(Arc::new(ChannelScreenshareProvider::default())),
+        ));
+
+        // Hydrate a custom override before joining.
+        let mut hydrated = HashMap::new();
+        hydrated.insert(
+            "@bob:localhost:8008".to_owned(),
+            ParticipantVolumeOverride {
+                voice_gain: 0.5,
+                voice_muted: false,
+                screenshare_gain: 0.25,
+                screenshare_muted: false,
+            },
+        );
+        bridge.send(RtcCommand::HydrateParticipantVolumes {
+            overrides: hydrated,
+        });
+        bridge.send(RtcCommand::JoinCall {
+            room_id: "!r:localhost:8008".to_owned(),
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st.connection == CallConnectionState::Connected {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let playback_rx = lock_unpoisoned(&audio.playback_rx).take().unwrap();
+        let tr_tx = tr.evt_tx.lock().unwrap().clone().unwrap();
+
+        tr_tx
+            .send_async(TransportEvent::ParticipantConnected {
+                participant_id: "@bob:localhost:8008:DEV1".to_owned(),
+                display_name: Some("Bob".to_owned()),
+            })
+            .await
+            .unwrap();
+
+        let (v_tx, v_rx) = frame_channel::<RawAudioFrame>(16);
+        let (s_tx, s_rx) = frame_channel::<RawAudioFrame>(16);
+        tr_tx
+            .send_async(TransportEvent::RemoteAudioTrackSubscribed {
+                participant_id: "@bob:localhost:8008:DEV1".to_owned(),
+                track_id: "V1".to_owned(),
+                role: AudioTrackRole::Voice,
+                frames: v_rx,
+            })
+            .await
+            .unwrap();
+        tr_tx
+            .send_async(TransportEvent::RemoteAudioTrackSubscribed {
+                participant_id: "@bob:localhost:8008:DEV1".to_owned(),
+                track_id: "S1".to_owned(),
+                role: AudioTrackRole::ScreenShareAudio,
+                frames: s_rx,
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st
+                        .participants
+                        .get("@bob:localhost:8008:DEV1")
+                        .is_some_and(|p| p.has_screenshare_audio && p.voice_gain == 0.5)
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Mute Voice -> only ScreenshareAudio (0.25 * 0.4 = 0.10) should be audible.
+        bridge.send(RtcCommand::SetParticipantStreamMuted {
+            participant_id: "@bob:localhost:8008:DEV1".to_owned(),
+            stream: AudioTrackRole::Voice,
+            muted: true,
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        while playback_rx.try_recv().is_ok() {}
+
+        let voice_frame =
+            RawAudioFrame::new_48khz(AudioChannels::Stereo, vec![0.4; 960 * 2], 0).unwrap();
+        let share_frame =
+            RawAudioFrame::new_48khz(AudioChannels::Stereo, vec![0.4; 960 * 2], 0).unwrap();
+        v_tx.send_drop_oldest(voice_frame).unwrap();
+        s_tx.send_drop_oldest(share_frame).unwrap();
+
+        let mixed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(f) = playback_rx.recv().await {
+                    let peak = f
+                        .samples()
+                        .iter()
+                        .copied()
+                        .map(f32::abs)
+                        .fold(0.0, f32::max);
+                    if peak > 0.01 {
+                        break peak;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!((mixed - 0.10).abs() < 0.02, "expected ~0.10, got {mixed}");
+
+        // Unmute Voice -> restores 0.5 gain (0.5 * 0.4 = 0.20) + ScreenshareAudio (0.10) = 0.30.
+        bridge.send(RtcCommand::SetParticipantStreamMuted {
+            participant_id: "@bob:localhost:8008:DEV1".to_owned(),
+            stream: AudioTrackRole::Voice,
+            muted: false,
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        while playback_rx.try_recv().is_ok() {}
+
+        let voice_frame2 =
+            RawAudioFrame::new_48khz(AudioChannels::Stereo, vec![0.4; 960 * 2], 10_000).unwrap();
+        let share_frame2 =
+            RawAudioFrame::new_48khz(AudioChannels::Stereo, vec![0.4; 960 * 2], 10_000).unwrap();
+        v_tx.send_drop_oldest(voice_frame2).unwrap();
+        s_tx.send_drop_oldest(share_frame2).unwrap();
+
+        let unmuted_mixed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(f) = playback_rx.recv().await {
+                    let peak = f
+                        .samples()
+                        .iter()
+                        .copied()
+                        .map(f32::abs)
+                        .fold(0.0, f32::max);
+                    if peak > 0.01 {
+                        break peak;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            (unmuted_mixed - 0.30).abs() < 0.02,
+            "expected ~0.30, got {unmuted_mixed}"
+        );
+
+        // Participant disconnects and rejoins with a new device_id -> override persists.
+        tr_tx
+            .send_async(TransportEvent::ParticipantDisconnected {
+                participant_id: "@bob:localhost:8008:DEV1".to_owned(),
+            })
+            .await
+            .unwrap();
+        tr_tx
+            .send_async(TransportEvent::ParticipantConnected {
+                participant_id: "@bob:localhost:8008:DEV2".to_owned(),
+                display_name: Some("Bob".to_owned()),
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if let Some(bob2) = st.participants.get("@bob:localhost:8008:DEV2") {
+                        assert_eq!(bob2.voice_gain, 0.5);
+                        assert!(!bob2.voice_locally_muted);
+                        assert_eq!(bob2.screenshare_audio_gain, 0.25);
                         break;
                     }
                 }
