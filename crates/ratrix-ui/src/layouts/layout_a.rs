@@ -16,6 +16,7 @@ use ratrix_core::{
 use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
+    composer_state::should_show_room_draft_badge,
     layouts::shared::{
         format_room_label, render_bottom_user_bar, render_pending_invites_section,
         render_room_chat_pane, render_sidebar_section, CallUiVisibility,
@@ -207,6 +208,12 @@ pub fn render_layout_a(
                         } else {
                             let is_muted = state.room_notification_mode_for(&room.id)
                                 == RoomNotificationMode::Muted;
+                            let has_draft = should_show_room_draft_badge(
+                                &room.id,
+                                &active_room_id,
+                                room.is_invited,
+                                state.room_draft_for(&room.id),
+                            );
                             if room.kind == RoomKind::Voice {
                                 let participants = collect_call_participants(
                                     &room.id,
@@ -219,6 +226,7 @@ pub fn render_layout_a(
                                     room,
                                     &active_room_id,
                                     is_muted,
+                                    has_draft,
                                     call_active,
                                     active_call_room_id.as_deref(),
                                     &participants,
@@ -226,7 +234,7 @@ pub fn render_layout_a(
                                     cx,
                                 )
                             } else {
-                                render_text_room_row(room, &active_room_id, is_muted, cx)
+                                render_text_room_row(room, &active_room_id, is_muted, has_draft, cx)
                             }
                         }
                     })
@@ -750,6 +758,7 @@ fn render_text_room_row(
     room: &RoomItem,
     active_room_id: &str,
     is_muted: bool,
+    has_draft: bool,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let is_active = room.id == active_room_id;
@@ -850,6 +859,18 @@ fn render_text_room_row(
                             .child("Plain"),
                     )
                 })
+                .when(has_draft, |meta| {
+                    meta.child(
+                        div()
+                            .px(px(spacing::SPACE_MICRO))
+                            .border_1()
+                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                            .child("[DRAFT]"),
+                    )
+                })
                 .when(is_muted, |meta| {
                     meta.child(
                         div()
@@ -888,6 +909,7 @@ fn render_voice_room_row(
     room: &RoomItem,
     active_room_id: &str,
     is_muted: bool,
+    has_draft: bool,
     call_active: bool,
     active_call_room_id: Option<&str>,
     participants: &[CallParticipantBadge],
@@ -973,6 +995,19 @@ fn render_voice_room_row(
                 })
                 .child(SharedString::from(label)),
         )
+        .when(has_draft, |row| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(spacing::SPACE_MICRO))
+                    .border_1()
+                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_2XS))
+                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                    .child("[DRAFT]"),
+            )
+        })
         .when(is_muted, |row| {
             row.child(
                 div()

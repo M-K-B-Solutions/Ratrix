@@ -9,6 +9,7 @@
 compile_error!("Ratrix targets Linux and Windows desktop platforms only.");
 
 pub mod components;
+pub mod composer_state;
 pub mod desktop_bridge;
 pub mod inline_content;
 pub mod layouts;

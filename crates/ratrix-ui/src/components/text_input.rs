@@ -1,13 +1,14 @@
 //! Reusable 100% pure-monochrome GPUI text input supporting IME, selection, and password masking.
 
-use std::ops::Range;
+use std::{ops::Range, path::PathBuf};
 
 use gpui::{
-    actions, div, fill, point, prelude::*, px, size, App, Bounds, ClipboardItem, ContentMask,
-    Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, GlobalElementId, IntoElement, KeyBinding, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
+    actions, div, fill, point, prelude::*, px, size, App, Bounds, ClipboardEntry, ClipboardItem,
+    ContentMask, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, IntoElement,
+    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
+    Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window,
 };
 use ratrix_theme::{palette, spacing, typography};
 
@@ -73,7 +74,7 @@ pub fn bind_text_input_keys(cx: &mut App) {
 }
 
 /// High-level events emitted by [`MonoTextInput`] to parent GPUI views.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputEvent {
     Changed,
     CursorMoved,
@@ -82,6 +83,11 @@ pub enum InputEvent {
     TabPrev,
     MoveUp,
     MoveDown,
+    PasteImage {
+        bytes: Vec<u8>,
+        format_hint: Option<String>,
+    },
+    PasteFiles(Vec<PathBuf>),
 }
 
 /// Pure-monochrome GPUI text input implementing [`EntityInputHandler`], supporting
@@ -93,6 +99,7 @@ pub struct MonoTextInput {
     monospace: bool,
     multiline: bool,
     bordered: bool,
+    accepts_image_paste: bool,
     last_layout: Option<ShapedLine>,
     last_lines: Vec<(Range<usize>, ShapedLine)>,
     last_bounds: Option<Bounds<Pixels>>,
@@ -115,6 +122,7 @@ impl MonoTextInput {
             monospace,
             multiline: false,
             bordered: true,
+            accepts_image_paste: false,
             last_layout: None,
             last_lines: Vec::new(),
             last_bounds: None,
@@ -136,6 +144,7 @@ impl MonoTextInput {
             monospace,
             multiline: true,
             bordered: true,
+            accepts_image_paste: false,
             last_layout: None,
             last_lines: Vec::new(),
             last_bounds: None,
@@ -159,6 +168,7 @@ impl MonoTextInput {
             monospace,
             multiline: false,
             bordered: true,
+            accepts_image_paste: false,
             last_layout: None,
             last_lines: Vec::new(),
             last_bounds: None,
@@ -171,6 +181,13 @@ impl MonoTextInput {
     /// Configures whether the input draws its own `1px` frame (`true`) or sits borderless inside an enclosing shell (`false`).
     pub fn with_border(mut self, bordered: bool) -> Self {
         self.bordered = bordered;
+        self
+    }
+
+    /// Enables emitting [`InputEvent::PasteImage`] / [`InputEvent::PasteFiles`] when `Ctrl+V`
+    /// encounters non-text clipboard entries.
+    pub fn with_image_paste(mut self, enabled: bool) -> Self {
+        self.accepts_image_paste = enabled;
         self
     }
 
@@ -230,6 +247,15 @@ impl MonoTextInput {
         self.scroll_offset_x = px(0.0);
         self.scroll_offset_y = px(0.0);
         cx.emit(InputEvent::Changed);
+        cx.notify();
+    }
+
+    /// Replaces the text buffer without emitting [`InputEvent::Changed`] (used for room-switch
+    /// draft hydration so typing indicators and echo `SetRoomDraft`s are not triggered).
+    pub fn set_text_silent(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.buffer.set_text(text);
+        self.scroll_offset_x = px(0.0);
+        self.scroll_offset_y = px(0.0);
         cx.notify();
     }
 
@@ -360,7 +386,22 @@ impl MonoTextInput {
     }
 
     fn paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        if self.accepts_image_paste {
+            if let Some(image) = item.entries().iter().find_map(|entry| match entry {
+                ClipboardEntry::Image(img) => Some(img),
+                _ => None,
+            }) {
+                cx.emit(InputEvent::PasteImage {
+                    bytes: image.bytes.clone(),
+                    format_hint: Some(image.format.mime_type().to_owned()),
+                });
+                return;
+            }
+        }
+        if let Some(text) = item.text() {
             let clean = if self.multiline {
                 text.replace("\r\n", "\n").replace('\r', "\n")
             } else {
@@ -369,6 +410,21 @@ impl MonoTextInput {
             self.buffer.replace_range(None, &clean);
             cx.emit(InputEvent::Changed);
             cx.notify();
+            return;
+        }
+        if self.accepts_image_paste {
+            let paths: Vec<PathBuf> = item
+                .entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    ClipboardEntry::ExternalPaths(ext) => Some(ext.paths().iter().cloned()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            if !paths.is_empty() {
+                cx.emit(InputEvent::PasteFiles(paths));
+            }
         }
     }
 

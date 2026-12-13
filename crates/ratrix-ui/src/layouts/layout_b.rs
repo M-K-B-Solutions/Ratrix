@@ -16,6 +16,7 @@ use ratrix_core::{
 use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
+    composer_state::should_show_room_draft_badge,
     layouts::{
         layout_a::{
             ordered_rooms_for_space, partition_sidebar_sections_with_unjoined,
@@ -171,6 +172,12 @@ pub fn render_layout_b(
             call_active && active_call_room_id.as_deref() == Some(room.id.as_str());
         let is_muted = !room.is_invited
             && state.room_notification_mode_for(&room.id) == RoomNotificationMode::Muted;
+        let has_draft = should_show_room_draft_badge(
+            &room.id,
+            &active_room_id,
+            room.is_invited,
+            state.room_draft_for(&room.id),
+        );
         let right_tag = if is_live_call_room {
             "LIVE".to_owned()
         } else if room.is_invited {
@@ -254,13 +261,25 @@ pub fn render_layout_b(
                             .child(SharedString::from(label)),
                     ),
             )
-            .when(is_muted || !right_tag.is_empty(), |row| {
+            .when(has_draft || is_muted || !right_tag.is_empty(), |row| {
                 row.child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(spacing::SPACE_1))
                         .flex_shrink_0()
+                        .when(has_draft, |meta| {
+                            meta.child(
+                                div()
+                                    .px(px(spacing::SPACE_MICRO))
+                                    .border_1()
+                                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                    .child("[DRAFT]"),
+                            )
+                        })
                         .when(is_muted, |meta| {
                             meta.child(
                                 div()

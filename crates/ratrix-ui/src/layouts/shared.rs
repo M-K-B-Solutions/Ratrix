@@ -12,6 +12,11 @@ use ratrix_core::{
 use ratrix_theme::{borders, palette, spacing, typography};
 
 use crate::{
+    composer_state::{
+        format_attachment_size, format_image_dimensions, format_voice_note_timer,
+        ActiveVoiceNoteRecording, VOICE_NOTE_MAX_DURATION_MS,
+    },
+    desktop_bridge::StagedAttachment,
     inline_content::render_markdown_message,
     media_assets::{
         build_matrix_permalink, extract_copyable_message_text, format_media_duration_ms,
@@ -436,6 +441,282 @@ pub const fn show_failed_message_actions(delivery: &DeliveryState) -> bool {
     matches!(delivery, DeliveryState::Failed { .. })
 }
 
+fn render_composer_error_banner(err_msg: String, cx: &mut Context<RatrixShell>) -> AnyElement {
+    div()
+        .w_full()
+        .px(px(spacing::SPACE_2))
+        .py(px(spacing::SPACE_1))
+        .bg(mono_rgb(palette::BG_BASE))
+        .border_b_1()
+        .border_color(mono_rgb(palette::BORDER_BRIGHT))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(spacing::SPACE_2))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_2))
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(mono_rgb(palette::PURE_WHITE))
+                        .child("[ERROR]"),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_XS))
+                        .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                        .child(SharedString::from(err_msg)),
+                ),
+        )
+        .child(
+            mono_inline_action("composer-dismiss-error-btn", "×")
+                .flex_shrink_0()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dismiss_composer_error(cx);
+                })),
+        )
+        .into_any_element()
+}
+
+fn render_staged_attachments_tray(
+    room_id: &str,
+    items: &[StagedAttachment],
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let room_id_clear = room_id.to_owned();
+    let show_clear_all = items.len() >= 2;
+    let cards: Vec<AnyElement> = items
+        .iter()
+        .map(|item| {
+            let room_for_rm = room_id.to_owned();
+            let id_for_rm = item.id.clone();
+            let kind_badge = if item.is_image { "[IMG]" } else { "[FILE]" };
+            let size_label = format_attachment_size(item.size_bytes);
+            let meta_label = match format_image_dimensions(item.width, item.height) {
+                Some(dims) => format!("{dims} · {size_label}"),
+                None => size_label,
+            };
+
+            div()
+                .id(SharedString::from(format!("staged-card-{}", item.id)))
+                .px(px(spacing::SPACE_2))
+                .py(px(spacing::SPACE_1))
+                .bg(mono_rgb(palette::BG_BASE))
+                .border_1()
+                .border_color(mono_rgb(palette::BORDER_STRONG))
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_2))
+                .max_w(px(280.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(mono_rgb(palette::PURE_WHITE))
+                        .child(kind_badge),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                .child(SharedString::from(item.filename.clone())),
+                        )
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(SharedString::from(meta_label)),
+                        ),
+                )
+                .child(
+                    mono_inline_action(
+                        SharedString::from(format!("staged-remove-{}", item.id)),
+                        "×",
+                    )
+                    .flex_shrink_0()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.remove_staged_attachment(&room_for_rm, &id_for_rm, cx);
+                    })),
+                )
+                .into_any_element()
+        })
+        .collect();
+
+    div()
+        .w_full()
+        .px(px(spacing::SPACE_2))
+        .py(px(spacing::SPACE_1))
+        .bg(mono_rgb(palette::BG_ELEVATED))
+        .border_b_1()
+        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(spacing::SPACE_2))
+        .children(cards)
+        .when(show_clear_all, |tray| {
+            tray.child(
+                mono_ghost_button("composer-clear-staged-btn", "[CLEAR ALL]")
+                    .px(px(spacing::SPACE_2))
+                    .py(px(spacing::SPACE_MICRO))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.clear_staged_attachments(&room_id_clear, cx);
+                    })),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_voice_note_recording_bar(
+    recording: &ActiveVoiceNoteRecording,
+    active_room_id: &str,
+    compact_drawer_mode: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let timer_label = format_voice_note_timer(recording.elapsed_ms, VOICE_NOTE_MAX_DURATION_MS);
+    let bars_to_render: usize = if compact_drawer_mode { 16 } else { 28 };
+    let pad_count = bars_to_render.saturating_sub(recording.preview_bars.len());
+    let mut bar_heights = vec![2.0_f32; pad_count];
+    let start_idx = recording.preview_bars.len().saturating_sub(bars_to_render);
+    for &lvl in &recording.preview_bars[start_idx..] {
+        let clamped = if lvl.is_finite() {
+            lvl.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        bar_heights.push(2.0 + clamped * 16.0);
+    }
+
+    let bars_el: Vec<AnyElement> = bar_heights
+        .into_iter()
+        .map(|h| {
+            div()
+                .w(px(2.0))
+                .h(px(h))
+                .flex_shrink_0()
+                .bg(mono_rgb(palette::PURE_WHITE))
+                .into_any_element()
+        })
+        .collect();
+
+    let locked_other_room = recording.room_id != active_room_id;
+
+    div()
+        .w_full()
+        .min_w_0()
+        .px(px(spacing::SPACE_2))
+        .py(px(spacing::SPACE_1))
+        .bg(mono_rgb(palette::BG_ELEVATED))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(spacing::SPACE_2))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_2))
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .px(px(spacing::SPACE_1))
+                        .py(px(1.0))
+                        .bg(mono_rgb(palette::PURE_WHITE))
+                        .text_color(mono_rgb(palette::INVERT_FG))
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .font_weight(FontWeight::BOLD)
+                        .flex_shrink_0()
+                        .child("[● REC]"),
+                )
+                .child(
+                    div()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_XS))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(mono_rgb(palette::PURE_WHITE))
+                        .flex_shrink_0()
+                        .child(SharedString::from(timer_label)),
+                )
+                .when(locked_other_room, |row| {
+                    row.child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .truncate()
+                            .child("(locked to origin room)"),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .h(px(20.0))
+                        .overflow_hidden()
+                        .children(bars_el),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_1))
+                .flex_shrink_0()
+                .child(
+                    mono_ghost_button("voice-rec-cancel-btn", "[CANCEL]")
+                        .px(px(spacing::SPACE_2))
+                        .py(px(spacing::SPACE_MICRO))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_voice_note_recording(cx);
+                        })),
+                )
+                .child(
+                    mono_cta_button(
+                        "voice-rec-stop-send-btn",
+                        if recording.stopping {
+                            "[SENDING...]"
+                        } else {
+                            "[STOP & SEND]"
+                        },
+                        !recording.stopping,
+                    )
+                    .px(px(spacing::SPACE_2))
+                    .py(px(spacing::SPACE_MICRO))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.stop_and_send_voice_note(cx);
+                    })),
+                ),
+        )
+        .into_any_element()
+}
+
 /// Renders the active room header, virtualized open unboxed message stream (with replies,
 /// threads, reactions, and encrypted attachments), optional Thread Drawer, and composer bar.
 pub fn render_room_chat_pane(
@@ -600,6 +881,16 @@ pub fn render_room_chat_pane(
     let room_id_for_attach = active_room_id.clone();
     let room_id_for_drop = active_room_id.clone();
     let composer_focused = shell.composer_input.read(cx).is_focused(window);
+    let composer_text_empty = shell.composer_input.read(cx).text().trim().is_empty();
+    let staged_items = shell.staged_attachments.for_room(&active_room_id).to_vec();
+    let has_staged_attachments = !staged_items.is_empty();
+    let can_send_composer = !composer_text_empty || has_staged_attachments;
+    let active_voice_recording = shell.voice_note_recorder.active.clone();
+    let composer_error = shell
+        .composer_error_notice
+        .clone()
+        .or_else(|| shell.voice_note_recorder.error.clone());
+    let has_composer_error = composer_error.is_some();
     let has_reply_banner = reply_banner.is_some();
     let main_picker_open = shell.emoji_picker.open_target == Some(PickerTarget::Main);
 
@@ -705,7 +996,7 @@ pub fn render_room_chat_pane(
         .bg(mono_rgb(palette::BG_BASE))
         .when(!is_invited && !room_id_for_drop.is_empty(), |pane| {
             pane.on_drop::<ExternalPaths>(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
-                this.send_dropped_files(paths.paths().to_vec(), room_id_for_drop.clone(), None, cx);
+                this.stage_dropped_paths(room_id_for_drop.clone(), paths.paths().to_vec(), cx);
             }))
         })
         // Room header bar (hidden when no conversation is selected)
@@ -1409,15 +1700,30 @@ pub fn render_room_chat_pane(
                                             mono_inline_action("composer-cancel-reply-btn", "×")
                                                 .flex_shrink_0()
                                                 .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.dispatch(CoreCommand::SetReplyTarget(
-                                                        None,
-                                                    ));
+                                                    this.set_main_reply_target(None, cx);
                                                     this.composer_input.update(cx, |input, cx| input.focus(window, cx));
                                                 })),
                                         ),
                                 )
                             })
-                            .child(
+                            .when_some(composer_error, |shell_box, err_msg| {
+                                shell_box.child(render_composer_error_banner(err_msg, cx))
+                            })
+                            .when(!staged_items.is_empty(), |shell_box| {
+                                shell_box.child(render_staged_attachments_tray(
+                                    &active_room_id,
+                                    &staged_items,
+                                    cx,
+                                ))
+                            })
+                            .child(if let Some(recording) = active_voice_recording {
+                                render_voice_note_recording_bar(
+                                    &recording,
+                                    &active_room_id,
+                                    compact_drawer_mode,
+                                    cx,
+                                )
+                            } else {
                                 div()
                                     .w_full()
                                     .min_w_0()
@@ -1452,6 +1758,19 @@ pub fn render_room_chat_pane(
                                                         None,
                                                         cx,
                                                     );
+                                                })),
+                                            )
+                                            .child(
+                                                mono_composer_action(
+                                                    "composer-voice-rec-btn",
+                                                    if compact_drawer_mode { "REC" } else { "[REC]" },
+                                                    false,
+                                                )
+                                                .when(compact_drawer_mode, |btn| {
+                                                    btn.px(px(spacing::SPACE_1))
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.start_voice_note_recording(cx);
                                                 })),
                                             )
                                             .child(
@@ -1497,16 +1816,21 @@ pub fn render_room_chat_pane(
                                             .items_center()
                                             .flex_shrink_0()
                                             .child(
-                                                mono_cta_button("composer-send-btn", "Send", true)
-                                                    .when(compact_drawer_mode, |btn| {
-                                                        btn.px(px(spacing::SPACE_2))
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.send_main_message(cx);
-                                                    })),
+                                                mono_cta_button(
+                                                    "composer-send-btn",
+                                                    "Send",
+                                                    can_send_composer,
+                                                )
+                                                .when(compact_drawer_mode, |btn| {
+                                                    btn.px(px(spacing::SPACE_2))
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.send_main_message(cx);
+                                                })),
                                             ),
-                                    ),
-                            )
+                                    )
+                                    .into_any_element()
+                            })
                             .into_any_element()
                     }),
             )
@@ -1534,7 +1858,7 @@ pub fn render_room_chat_pane(
                             .font_weight(FontWeight::BOLD)
                             .text_color(mono_rgb(palette::PURE_WHITE))
                             .child(SharedString::from(format!(
-                                "DROP FILES TO ENCRYPT & SEND → {room_header_label}"
+                                "DROP FILES TO ATTACH TO {room_header_label}"
                             ))),
                     )
                     .child(
@@ -1542,16 +1866,27 @@ pub fn render_room_chat_pane(
                             .font_family(typography::FONT_UI_SANS)
                             .text_size(px(typography::TEXT_XS))
                             .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                            .child("Up to 6 files (100 MB max each) encrypted via Matrix E2EE"),
+                            .child("Up to 8 files (32 MB max each) — staged for preview before sending"),
                     ),
             )
         })
         .when_some(main_autocomplete_popup, |pane, popup| {
             let typing_offset = if has_typing_strip { 22.0 } else { 0.0 };
+            let staged_offset = if has_staged_attachments { 56.0 } else { 0.0 };
+            let error_offset = if has_composer_error { 26.0 } else { 0.0 };
             let popup_bottom = if has_reply_banner {
-                spacing::COMPOSER_MIN_HEIGHT + spacing::SPACE_8 + spacing::SPACE_1 + typing_offset
+                spacing::COMPOSER_MIN_HEIGHT
+                    + spacing::SPACE_8
+                    + spacing::SPACE_1
+                    + typing_offset
+                    + staged_offset
+                    + error_offset
             } else {
-                spacing::COMPOSER_MIN_HEIGHT + spacing::SPACE_3 + typing_offset
+                spacing::COMPOSER_MIN_HEIGHT
+                    + spacing::SPACE_3
+                    + typing_offset
+                    + staged_offset
+                    + error_offset
             };
             pane.child(
                 div()
@@ -1564,10 +1899,21 @@ pub fn render_room_chat_pane(
         })
         .when_some(main_emoji_popover, |pane, popover| {
             let typing_offset = if has_typing_strip { 22.0 } else { 0.0 };
+            let staged_offset = if has_staged_attachments { 56.0 } else { 0.0 };
+            let error_offset = if has_composer_error { 26.0 } else { 0.0 };
             let popover_bottom = if has_reply_banner {
-                spacing::COMPOSER_MIN_HEIGHT + spacing::SPACE_8 + spacing::SPACE_1 + typing_offset
+                spacing::COMPOSER_MIN_HEIGHT
+                    + spacing::SPACE_8
+                    + spacing::SPACE_1
+                    + typing_offset
+                    + staged_offset
+                    + error_offset
             } else {
-                spacing::COMPOSER_MIN_HEIGHT + spacing::SPACE_3 + typing_offset
+                spacing::COMPOSER_MIN_HEIGHT
+                    + spacing::SPACE_3
+                    + typing_offset
+                    + staged_offset
+                    + error_offset
             };
             pane.child(
                 div()
@@ -2964,9 +3310,7 @@ fn render_timeline_event_row_inner(
                         )
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
-                                this.dispatch(CoreCommand::SetReplyTarget(Some(
-                                    ev_for_reply.clone(),
-                                )));
+                                this.set_main_reply_target(Some(ev_for_reply.clone()), cx);
                                 this.composer_input
                                     .update(cx, |input, cx| input.focus(window, cx));
                             },

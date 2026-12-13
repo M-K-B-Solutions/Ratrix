@@ -25,9 +25,12 @@ use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
     components::text_input::{bind_text_input_keys, InputEvent, MonoTextInput},
+    composer_state::{
+        decide_draft_hydration, DraftSyncTracker, StagedAttachmentQueue, VoiceNoteRecorderUiState,
+    },
     desktop_bridge::{
         should_emit_desktop_notification, should_keep_alive_on_window_close, DesktopBridge,
-        DesktopCommand, DesktopEvent, ForegroundTrayInit,
+        DesktopCommand, DesktopEvent, ForegroundTrayInit, StagedAttachment,
     },
     layouts::{
         layout_a::render_layout_a,
@@ -550,6 +553,7 @@ pub struct SpaceHeaderActionsMenuState {
 /// Snapshot of modal/popover/editing state used to resolve single-step `Esc` priority.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EscapeContext {
+    pub voice_note_recording_active: bool,
     pub sidebar_room_context_menu_open: bool,
     pub room_header_actions_menu_open: bool,
     pub space_header_actions_menu_open: bool,
@@ -578,6 +582,7 @@ pub struct EscapeContext {
 /// Ordered action returned by [`resolve_escape_action`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscapeAction {
+    CancelVoiceNoteRecording,
     CloseSidebarRoomContextMenu,
     CloseRoomHeaderActionsMenu,
     CloseSpaceHeaderActionsMenu,
@@ -605,7 +610,9 @@ pub enum EscapeAction {
 
 /// Resolves the highest-priority single Escape action for the current UI state.
 pub const fn resolve_escape_action(ctx: &EscapeContext) -> Option<EscapeAction> {
-    if ctx.sidebar_room_context_menu_open {
+    if ctx.voice_note_recording_active {
+        Some(EscapeAction::CancelVoiceNoteRecording)
+    } else if ctx.sidebar_room_context_menu_open {
         Some(EscapeAction::CloseSidebarRoomContextMenu)
     } else if ctx.room_header_actions_menu_open {
         Some(EscapeAction::CloseRoomHeaderActionsMenu)
@@ -840,6 +847,11 @@ pub struct RatrixShell {
     typing_idle_generation: u64,
     pub composer_input: Entity<MonoTextInput>,
     pub thread_composer_input: Entity<MonoTextInput>,
+    pub staged_attachments: StagedAttachmentQueue,
+    pub pending_stage_room_id: Option<String>,
+    pub composer_error_notice: Option<String>,
+    pub voice_note_recorder: VoiceNoteRecorderUiState,
+    draft_sync: DraftSyncTracker,
     pub quick_jump_input: Entity<MonoTextInput>,
     pub quick_jump_selected_idx: usize,
     pub main_timeline_list: ListState,
@@ -935,7 +947,9 @@ impl RatrixShell {
         let video_viewport = cx.new(|_| VideoViewport::new());
 
         let composer_input = cx.new(|cx| {
-            MonoTextInput::new_multiline("Message room...", false, cx).with_border(false)
+            MonoTextInput::new_multiline("Message room...", false, cx)
+                .with_border(false)
+                .with_image_paste(true)
         });
         let thread_composer_input = cx.new(|cx| {
             MonoTextInput::new_multiline("Reply in thread...", false, cx).with_border(false)
@@ -1656,6 +1670,25 @@ impl RatrixShell {
             );
         }
 
+        let mut draft_sync = DraftSyncTracker::default();
+        if !initial_state.active_room_id.is_empty() {
+            if let Some(draft) = initial_state.room_draft_for(&initial_state.active_room_id) {
+                if !draft.body.is_empty() {
+                    composer_input
+                        .update(cx, |inp, cx| inp.set_text_silent(draft.body.clone(), cx));
+                }
+                if draft.reply_to_event_id.is_some() {
+                    bridge.send(CoreCommand::SetReplyTarget(draft.reply_to_event_id.clone()));
+                }
+                draft_sync.mark_room_hydrated(&initial_state.active_room_id);
+                draft_sync.record_synced(
+                    &initial_state.active_room_id,
+                    draft.body.clone(),
+                    draft.reply_to_event_id.clone(),
+                );
+            }
+        }
+
         Self {
             state: initial_state,
             rtc_state: initial_rtc_state,
@@ -1727,6 +1760,11 @@ impl RatrixShell {
             typing_idle_generation: 0,
             composer_input,
             thread_composer_input,
+            staged_attachments: StagedAttachmentQueue::default(),
+            pending_stage_room_id: None,
+            composer_error_notice: None,
+            voice_note_recorder: VoiceNoteRecorderUiState::default(),
+            draft_sync,
             quick_jump_input,
             quick_jump_selected_idx: 0,
             main_timeline_list,
@@ -3564,6 +3602,7 @@ impl RatrixShell {
             self.local_typing_room_id = None;
             self.last_typing_sent_at = None;
             self.typing_idle_generation = self.typing_idle_generation.wrapping_add(1);
+            self.composer_error_notice = None;
             self.main_mention_autocomplete = AutocompleteState::default();
             self.inline_edit_target = None;
             self.pending_redact_target = None;
@@ -3623,6 +3662,33 @@ impl RatrixShell {
         self.error_toast
             .sync_with_last_error(next_state.last_error.as_deref());
         self.state = next_state;
+
+        let active_room_id_after = self.state.active_room_id.clone();
+        let current_composer_text = self.composer_input.read(cx).text().to_owned();
+        if let Some((draft_body, draft_reply)) = decide_draft_hydration(
+            room_changed,
+            &active_room_id_after,
+            self.state.room_draft_for(&active_room_id_after),
+            &current_composer_text,
+            self.state.active_reply_to_id.as_deref(),
+            self.draft_sync.is_room_hydrated(&active_room_id_after),
+        ) {
+            if current_composer_text != draft_body {
+                let body_for_input = draft_body.clone();
+                self.composer_input
+                    .update(cx, |input, cx| input.set_text_silent(body_for_input, cx));
+            }
+            if draft_reply != self.state.active_reply_to_id
+                && (!room_changed || draft_reply.is_some())
+            {
+                self.dispatch(CoreCommand::SetReplyTarget(draft_reply.clone()));
+            }
+            self.draft_sync.mark_room_hydrated(&active_room_id_after);
+            self.draft_sync
+                .record_synced(&active_room_id_after, draft_body, draft_reply);
+        } else if room_changed {
+            self.draft_sync.mark_room_hydrated(&active_room_id_after);
+        }
         reconcile_room_leave_ui_state(
             &mut self.room_header_actions_menu,
             &mut self.sidebar_room_context_menu,
@@ -3758,6 +3824,16 @@ impl RatrixShell {
             self.active_audio_playback = None;
             self.audio_playback_error = None;
             self.desktop_error_notice = None;
+            self.composer_error_notice = None;
+            self.staged_attachments.clear_all();
+            self.pending_stage_room_id = None;
+            if self.voice_note_recorder.is_recording() {
+                self.dispatch_desktop(DesktopCommand::CancelVoiceNoteRecording);
+            }
+            self.voice_note_recorder.reset();
+            self.draft_sync.reset();
+            self.composer_input
+                .update(cx, |inp, cx| inp.set_text_silent(String::new(), cx));
             self.copied_feedback_key = None;
             self.copied_feedback_generation = self.copied_feedback_generation.wrapping_add(1);
             self.dispatch_desktop(DesktopCommand::StopAudioAttachment);
@@ -4846,6 +4922,7 @@ impl RatrixShell {
                 .is_some_and(|(_, c)| !c.is_empty());
 
         let ctx = EscapeContext {
+            voice_note_recording_active: self.voice_note_recorder.is_recording(),
             sidebar_room_context_menu_open: self.sidebar_room_context_menu.is_some(),
             room_header_actions_menu_open: self.room_header_actions_menu.is_some(),
             space_header_actions_menu_open: self.space_header_actions_menu.is_some(),
@@ -4881,6 +4958,10 @@ impl RatrixShell {
         };
 
         match action {
+            EscapeAction::CancelVoiceNoteRecording => {
+                self.cancel_voice_note_recording(cx);
+                self.restore_workspace_focus(window, cx);
+            }
             EscapeAction::CloseSidebarRoomContextMenu => self.close_sidebar_room_context_menu(cx),
             EscapeAction::CloseRoomHeaderActionsMenu => self.close_room_header_actions_menu(cx),
             EscapeAction::CloseSpaceHeaderActionsMenu => self.close_space_header_actions_menu(cx),
@@ -4924,7 +5005,7 @@ impl RatrixShell {
                 cx.notify();
             }
             EscapeAction::ClearReplyTarget => {
-                self.dispatch(CoreCommand::SetReplyTarget(None));
+                self.set_main_reply_target(None, cx);
                 self.restore_workspace_focus(window, cx);
             }
             EscapeAction::CloseMembersInviteBar => {
@@ -5131,6 +5212,7 @@ impl RatrixShell {
     }
 
     fn on_main_composer_text_changed(&mut self, cx: &mut Context<Self>) {
+        self.sync_main_room_draft(None, cx);
         if self.state.auth.user_id().is_none() {
             return;
         }
@@ -5350,7 +5432,213 @@ impl RatrixShell {
                 }
             }
             InputEvent::TabPrev => {}
+            InputEvent::PasteImage { bytes, format_hint } => {
+                if target == PickerTarget::Main {
+                    self.stage_clipboard_image(bytes.clone(), format_hint.clone(), cx);
+                }
+            }
+            InputEvent::PasteFiles(paths) => {
+                if target == PickerTarget::Main {
+                    let room_id = self.state.active_room_id.clone();
+                    self.stage_dropped_paths(room_id, paths.clone(), cx);
+                }
+            }
         }
+    }
+
+    pub fn set_main_reply_target(
+        &mut self,
+        reply_to_event_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch(CoreCommand::SetReplyTarget(reply_to_event_id.clone()));
+        self.sync_main_room_draft(Some(reply_to_event_id), cx);
+    }
+
+    fn sync_main_room_draft(
+        &mut self,
+        reply_override: Option<Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let room_id = self.state.active_room_id.clone();
+        if room_id.trim().is_empty() || self.state.active_room().is_some_and(|r| r.is_invited) {
+            return;
+        }
+        let body = self.composer_input.read(cx).text().to_owned();
+        let reply_to = reply_override.unwrap_or_else(|| self.state.active_reply_to_id.clone());
+        self.draft_sync.mark_room_hydrated(&room_id);
+        if let Some(cmd) = self
+            .draft_sync
+            .next_command_if_changed(&room_id, body, reply_to)
+        {
+            self.dispatch(cmd);
+        }
+    }
+
+    pub fn stage_clipboard_image(
+        &mut self,
+        bytes: Vec<u8>,
+        format_hint: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let room_id = self.state.active_room_id.clone();
+        if room_id.trim().is_empty() || self.state.active_room().is_some_and(|r| r.is_invited) {
+            return;
+        }
+        self.pending_stage_room_id = Some(room_id);
+        self.composer_error_notice = None;
+        self.dispatch_desktop(DesktopCommand::StageClipboardImage {
+            bytes,
+            suggested_filename: None,
+            format_hint,
+        });
+        cx.notify();
+    }
+
+    pub fn stage_dropped_paths(
+        &mut self,
+        room_id: String,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if room_id.trim().is_empty()
+            || paths.is_empty()
+            || self.state.active_room().is_some_and(|r| r.is_invited)
+        {
+            return;
+        }
+        self.pending_stage_room_id = Some(room_id);
+        self.composer_error_notice = None;
+        self.dispatch_desktop(DesktopCommand::StageDroppedPaths { paths });
+        cx.notify();
+    }
+
+    pub fn remove_staged_attachment(
+        &mut self,
+        room_id: &str,
+        attachment_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.staged_attachments.remove(room_id, attachment_id) {
+            cx.notify();
+        }
+    }
+
+    pub fn clear_staged_attachments(&mut self, room_id: &str, cx: &mut Context<Self>) {
+        if self.staged_attachments.clear_room(room_id) {
+            cx.notify();
+        }
+    }
+
+    pub fn dismiss_composer_error(&mut self, cx: &mut Context<Self>) {
+        self.composer_error_notice = None;
+        self.voice_note_recorder.dismiss_error();
+        cx.notify();
+    }
+
+    pub fn start_voice_note_recording(&mut self, cx: &mut Context<Self>) {
+        let room_id = self.state.active_room_id.clone();
+        if room_id.trim().is_empty() || self.state.active_room().is_some_and(|r| r.is_invited) {
+            return;
+        }
+        let reply_to = self.state.active_reply_to_id.clone();
+        if self.voice_note_recorder.start(room_id, reply_to) {
+            self.composer_error_notice = None;
+            self.dispatch_desktop(DesktopCommand::StartVoiceNoteRecording);
+            cx.notify();
+        }
+    }
+
+    pub fn stop_and_send_voice_note(&mut self, cx: &mut Context<Self>) {
+        if self.voice_note_recorder.mark_stopping() {
+            self.dispatch_desktop(DesktopCommand::StopVoiceNoteRecording);
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_voice_note_recording(&mut self, cx: &mut Context<Self>) {
+        if self.voice_note_recorder.is_recording() {
+            self.voice_note_recorder.finish_cancelled();
+            self.dispatch_desktop(DesktopCommand::CancelVoiceNoteRecording);
+            cx.notify();
+        }
+    }
+
+    pub fn on_attachments_staged(
+        &mut self,
+        attachments: Vec<StagedAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        let target_room = self
+            .pending_stage_room_id
+            .take()
+            .unwrap_or_else(|| self.state.active_room_id.clone());
+        if target_room.trim().is_empty() || attachments.is_empty() {
+            return;
+        }
+        self.staged_attachments.add(&target_room, attachments);
+        cx.notify();
+    }
+
+    pub fn on_attachment_stage_failed(&mut self, errors: Vec<String>, cx: &mut Context<Self>) {
+        self.pending_stage_room_id = None;
+        if !errors.is_empty() {
+            self.composer_error_notice = Some(errors.join(" • "));
+            cx.notify();
+        }
+    }
+
+    pub fn on_voice_note_progress(
+        &mut self,
+        elapsed_ms: u64,
+        peak_level: f32,
+        preview_bars: Vec<f32>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .voice_note_recorder
+            .update_progress(elapsed_ms, peak_level, preview_bars)
+        {
+            cx.notify();
+        }
+    }
+
+    pub fn on_voice_note_recorded(
+        &mut self,
+        filename: String,
+        mime_type: String,
+        duration_ms: u64,
+        waveform: Vec<u16>,
+        data: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(cmd) = self.voice_note_recorder.finish_recorded(
+            filename,
+            mime_type,
+            duration_ms,
+            waveform,
+            data,
+        ) {
+            if let CoreCommand::SendVoiceNote { ref room_id, .. } = cmd {
+                if room_id == &self.state.active_room_id {
+                    self.composer_input
+                        .update(cx, |inp, cx| inp.set_text_silent(String::new(), cx));
+                    self.draft_sync.record_synced(room_id, String::new(), None);
+                }
+            }
+            self.dispatch(cmd);
+            cx.notify();
+        }
+    }
+
+    pub fn on_voice_note_cancelled(&mut self, cx: &mut Context<Self>) {
+        self.voice_note_recorder.finish_cancelled();
+        cx.notify();
+    }
+
+    pub fn on_voice_note_failed(&mut self, message: String, cx: &mut Context<Self>) {
+        self.voice_note_recorder.finish_failed(message);
+        cx.notify();
     }
 
     pub fn insert_emoji_into_composer(
@@ -5773,23 +6061,44 @@ impl RatrixShell {
             return;
         }
         let body = self.composer_input.read(cx).text().to_owned();
-        if body.trim().is_empty() {
+        let staged = self.staged_attachments.take_room(&room_id);
+        let has_text = !body.trim().is_empty();
+        if !has_text && staged.is_empty() {
             return;
         }
-        self.next_txn_seq += 1;
-        let client_txn_id = format!("ratrix-txn-{}", self.next_txn_seq);
-        let reply_to_event_id = self.state.active_reply_to_id.clone();
 
+        let reply_to_event_id = self.state.active_reply_to_id.clone();
         self.stop_local_typing(cx);
-        self.composer_input.update(cx, |input, cx| input.clear(cx));
+        self.composer_input
+            .update(cx, |input, cx| input.set_text_silent(String::new(), cx));
+        self.draft_sync.record_synced(&room_id, String::new(), None);
         self.scroll_main_timeline_to_bottom(cx);
-        self.dispatch(CoreCommand::SendMessage {
-            room_id,
-            client_txn_id,
-            body,
-            reply_to_event_id,
-            thread_root_event_id: None,
-        });
+
+        for item in staged {
+            self.dispatch(item.into_send_command(room_id.clone(), None));
+        }
+
+        if has_text {
+            self.next_txn_seq += 1;
+            let client_txn_id = format!("ratrix-txn-{}", self.next_txn_seq);
+            self.dispatch(CoreCommand::SendMessage {
+                room_id,
+                client_txn_id,
+                body,
+                reply_to_event_id,
+                thread_root_event_id: None,
+            });
+        } else {
+            if reply_to_event_id.is_some() {
+                self.dispatch(CoreCommand::SetReplyTarget(None));
+            }
+            self.dispatch(CoreCommand::SetRoomDraft {
+                room_id,
+                body: String::new(),
+                reply_to_event_id: None,
+            });
+        }
+        cx.notify();
     }
 
     pub fn send_thread_message(&mut self, root_event_id: String, cx: &mut Context<Self>) {
@@ -7737,13 +8046,87 @@ pub fn run_app_with_options(
                                 });
                         }
                     }
-                    DesktopEvent::AttachmentsStaged { .. }
-                    | DesktopEvent::AttachmentStageFailed { .. }
-                    | DesktopEvent::VoiceNoteRecordingProgress { .. }
-                    | DesktopEvent::VoiceNoteRecorded { .. }
-                    | DesktopEvent::VoiceNoteRecordingCancelled
-                    | DesktopEvent::VoiceNoteRecordingFailed { .. } => {
-                        // Handled in Pass 7J composer UI.
+                    DesktopEvent::AttachmentsStaged { attachments } => {
+                        let active_window = cx
+                            .try_global::<ForegroundCoordinator>()
+                            .and_then(|c| c.active_window);
+                        if let Some(handle) = active_window {
+                            let _ = handle.update(cx, |shell, _window, cx| {
+                                shell.on_attachments_staged(attachments, cx);
+                            });
+                        }
+                    }
+                    DesktopEvent::AttachmentStageFailed { errors } => {
+                        let active_window = cx
+                            .try_global::<ForegroundCoordinator>()
+                            .and_then(|c| c.active_window);
+                        if let Some(handle) = active_window {
+                            let _ = handle.update(cx, |shell, _window, cx| {
+                                shell.on_attachment_stage_failed(errors, cx);
+                            });
+                        }
+                    }
+                    DesktopEvent::VoiceNoteRecordingProgress {
+                        elapsed_ms,
+                        peak_level,
+                        preview_bars,
+                    } => {
+                        let active_window = cx
+                            .try_global::<ForegroundCoordinator>()
+                            .and_then(|c| c.active_window);
+                        if let Some(handle) = active_window {
+                            let _ = handle.update(cx, |shell, _window, cx| {
+                                shell.on_voice_note_progress(
+                                    elapsed_ms,
+                                    peak_level,
+                                    preview_bars,
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                    DesktopEvent::VoiceNoteRecorded {
+                        filename,
+                        mime_type,
+                        duration_ms,
+                        waveform,
+                        data,
+                    } => {
+                        let active_window = cx
+                            .try_global::<ForegroundCoordinator>()
+                            .and_then(|c| c.active_window);
+                        if let Some(handle) = active_window {
+                            let _ = handle.update(cx, |shell, _window, cx| {
+                                shell.on_voice_note_recorded(
+                                    filename,
+                                    mime_type,
+                                    duration_ms,
+                                    waveform,
+                                    data,
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                    DesktopEvent::VoiceNoteRecordingCancelled => {
+                        let active_window = cx
+                            .try_global::<ForegroundCoordinator>()
+                            .and_then(|c| c.active_window);
+                        if let Some(handle) = active_window {
+                            let _ = handle.update(cx, |shell, _window, cx| {
+                                shell.on_voice_note_cancelled(cx);
+                            });
+                        }
+                    }
+                    DesktopEvent::VoiceNoteRecordingFailed { message } => {
+                        let active_window = cx
+                            .try_global::<ForegroundCoordinator>()
+                            .and_then(|c| c.active_window);
+                        if let Some(handle) = active_window {
+                            let _ = handle.update(cx, |shell, _window, cx| {
+                                shell.on_voice_note_failed(message, cx);
+                            });
+                        }
                     }
                 });
             }
@@ -7855,6 +8238,7 @@ mod tests {
     #[test]
     fn escape_priority_unwinds_topmost_layer_in_order() {
         let mut ctx = EscapeContext {
+            voice_note_recording_active: true,
             sidebar_room_context_menu_open: true,
             room_header_actions_menu_open: true,
             space_header_actions_menu_open: true,
@@ -7879,6 +8263,12 @@ mod tests {
             members_panel_open: true,
             search_panel_open: true,
         };
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::CancelVoiceNoteRecording)
+        );
+        ctx.voice_note_recording_active = false;
 
         assert_eq!(
             resolve_escape_action(&ctx),
