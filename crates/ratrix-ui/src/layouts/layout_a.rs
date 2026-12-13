@@ -21,7 +21,10 @@ use crate::{
         render_room_chat_pane, render_sidebar_section, CallUiVisibility,
     },
     shell::RatrixShell,
-    style::{mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb, mono_toggle_button},
+    style::{
+        mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb,
+        mono_screenshare_audio_badge, mono_toggle_button,
+    },
     timeline_state::derive_monogram_initials,
     views::call_stage::{collect_call_participants, CallParticipantBadge},
 };
@@ -1071,6 +1074,9 @@ fn render_voice_room_row(
                                     .font_weight(FontWeight::BOLD)
                                     .child("LIVE"),
                             )
+                        })
+                        .when(p.is_sharing_screen && p.has_screenshare_audio, |badges| {
+                            badges.child(mono_screenshare_audio_badge())
                         }),
                 )
                 .into_any_element()

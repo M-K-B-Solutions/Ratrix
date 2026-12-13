@@ -529,3 +529,21 @@ pub fn mono_call_e2ee_badge(status: UiCallE2eeStatus) -> Div {
 
     bordered.child(tag)
 }
+
+/// Renders a sharp monochrome `[AUDIO]` badge for active screenshare system audio.
+pub fn mono_screenshare_audio_badge() -> Div {
+    div()
+        .px(px(4.0))
+        .py(px(1.0))
+        .flex_shrink_0()
+        .bg(mono_rgb(palette::BG_VOID))
+        .border_1()
+        .border_color(mono_rgb(palette::BORDER_BRIGHT))
+        .font_family(typography::FONT_TABULAR_MONO)
+        .text_size(px(typography::TEXT_2XS))
+        .font_weight(FontWeight::BOLD)
+        .text_color(mono_rgb(palette::PURE_WHITE))
+        .whitespace_nowrap()
+        .line_height(px(typography::LINE_HEIGHT_COMPACT))
+        .child("[AUDIO]")
+}

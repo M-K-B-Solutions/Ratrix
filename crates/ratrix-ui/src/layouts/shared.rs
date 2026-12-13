@@ -35,7 +35,7 @@ use crate::{
         account_settings::format_room_notification_mode_short,
         call_stage::{
             clamp_context_menu_position, render_call_stage, render_compact_audio_call_bar,
-            resolve_call_stage_presentation, CallStagePresentation,
+            resolve_call_stage_presentation, share_audio_toggle_label, CallStagePresentation,
         },
         emoji_picker::{filter_standard_emojis, render_emoji_picker_popover, PickerTarget},
         encoder_rack::EncoderRackTab,
@@ -194,6 +194,21 @@ impl CallUiVisibility {
         }
         ((self.call_stage_visible && self.show_stage_primary_controls) as usize)
             + (self.show_mini_call_bar as usize)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub const fn screenshare_audio_control_count(
+        self,
+        call_active: bool,
+        is_sharing: bool,
+    ) -> usize {
+        if !call_active || !is_sharing {
+            return 0;
+        }
+        (self.call_stage_visible as usize)
+            + ((self.show_mini_call_bar && !self.call_stage_visible) as usize)
+            + ((self.show_top_voice_banner && !self.call_stage_visible) as usize)
     }
 
     #[cfg(test)]
@@ -1021,6 +1036,27 @@ pub fn render_room_chat_pane(
                                             })),
                                     )
                                 })
+                                .when(
+                                    call_active
+                                        && rtc_snapshot.active_screenshare.is_some()
+                                        && !call_vis.call_stage_visible,
+                                    |row| {
+                                        row.child(
+                                            mono_toggle_button(
+                                                "voice-banner-share-audio-btn",
+                                                share_audio_toggle_label(
+                                                    rtc_snapshot.local_screenshare_audio_active,
+                                                ),
+                                                rtc_snapshot.local_screenshare_audio_active,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, _| {
+                                                    this.toggle_local_screenshare_audio();
+                                                }),
+                                            ),
+                                        )
+                                    },
+                                )
                                 .child(
                                     mono_toggle_button(
                                         "voice-banner-stage-btn",
@@ -3481,7 +3517,22 @@ pub fn render_bottom_user_bar(
                                     },
                                 )),
                             ),
-                    ),
+                    )
+                    .when(is_sharing && !vis.call_stage_visible, |col| {
+                        col.child(
+                            mono_toggle_button(
+                                SharedString::from(format!(
+                                    "{id_prefix}-voice-dock-share-audio-btn"
+                                )),
+                                share_audio_toggle_label(rtc.local_screenshare_audio_active),
+                                rtc.local_screenshare_audio_active,
+                            )
+                            .w_full()
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.toggle_local_screenshare_audio();
+                            })),
+                        )
+                    }),
             )
         })
         .child(
@@ -4827,6 +4878,18 @@ mod tests {
                             vis.leave_control_count(call_active) <= 1,
                             "duplicate leave/disconnect buttons for {layout:?} active={call_active} exp={call_stage_expanded} vid={has_active_video}"
                         );
+                        for is_sharing in [false, true] {
+                            let audio_ctrl_count =
+                                vis.screenshare_audio_control_count(call_active, is_sharing);
+                            if call_active && is_sharing {
+                                assert_eq!(
+                                    audio_ctrl_count, 1,
+                                    "expected exactly 1 screenshare audio toggle for {layout:?} exp={call_stage_expanded} vid={has_active_video}"
+                                );
+                            } else {
+                                assert_eq!(audio_ctrl_count, 0);
+                            }
+                        }
                     }
                 }
             }

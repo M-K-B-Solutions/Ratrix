@@ -18,9 +18,12 @@ use crate::{
     shell::RatrixShell,
     style::{
         modal_scrim_bg, mono_cta_button, mono_ghost_button, mono_hairline_h, mono_rgb,
-        mono_section_overline, mono_toggle_button,
+        mono_screenshare_audio_badge, mono_section_overline, mono_toggle_button,
     },
-    views::soundboard_panel::render_soundboard_panel,
+    views::{
+        call_stage::should_show_remote_screenshare_audio_badge,
+        soundboard_panel::render_soundboard_panel,
+    },
 };
 
 const BITRATE_PRESETS_BPS: [(&str, u64); 6] = [
@@ -53,6 +56,42 @@ pub const fn should_refresh_targets_on_encoder_rack_action(
         && (opening_drawer || !matches!(prev_tab, EncoderRackTab::Encoder) || targets_empty)
 }
 
+/// Label for the pre-share system audio toggle in the Encoder Rack.
+#[inline]
+pub const fn pre_share_system_audio_label(include_system_audio: bool) -> &'static str {
+    if include_system_audio {
+        "[SYSTEM AUDIO: ON]"
+    } else {
+        "[SYSTEM AUDIO: OFF]"
+    }
+}
+
+/// Flips `draft.include_system_audio` and returns the new state.
+#[inline]
+pub fn toggle_draft_system_audio(draft: &mut UiScreenshareConfig) -> bool {
+    draft.include_system_audio = !draft.include_system_audio;
+    draft.include_system_audio
+}
+
+/// Pure validation for a draft [`UiScreenshareConfig`] before dispatching `StartScreenshare` / `UpdateScreenshare`.
+pub fn validate_screenshare_draft(
+    draft: &UiScreenshareConfig,
+    bitrate_raw: &str,
+    hardware: &UiHardwareCapabilities,
+) -> Result<UiScreenshareConfig, String> {
+    let bps = parse_bitrate_input_bps(bitrate_raw)?;
+    if !hardware.is_codec_selectable(draft.codec) {
+        return Err(format!(
+            "{} is not supported by detected GPU / encoder runtime.",
+            draft.codec.label()
+        ));
+    }
+    let mut validated = draft.clone();
+    validated.max_bitrate_bps = bps;
+    validated.simulcast = false;
+    Ok(validated)
+}
+
 /// Interactive state for the Screenshare Encoder Rack & Per-Participant Mixer drawer.
 pub struct EncoderRackFormState {
     pub tab: EncoderRackTab,
@@ -73,6 +112,7 @@ impl EncoderRackFormState {
             codec: default_codec.unwrap_or(UiVideoCodec::H264),
             preferred_backend: default_encoder,
             simulcast: false,
+            include_system_audio: false,
             ..Default::default()
         };
         coerce_draft_for_hardware(&mut draft, hardware);
@@ -136,17 +176,10 @@ impl EncoderRackFormState {
         cx: &App,
     ) -> Result<UiScreenshareConfig, String> {
         let raw = self.bitrate_input.read(cx).text().to_owned();
-        let bps = parse_bitrate_input_bps(&raw)?;
-        if !hardware.is_codec_selectable(self.draft.codec) {
-            return Err(format!(
-                "{} is not supported by detected GPU / encoder runtime.",
-                self.draft.codec.label()
-            ));
-        }
-        self.draft.max_bitrate_bps = bps;
-        self.draft.simulcast = false;
+        let validated = validate_screenshare_draft(&self.draft, &raw, hardware)?;
+        self.draft = validated.clone();
         self.validation_error = None;
-        Ok(self.draft.clone())
+        Ok(validated)
     }
 }
 
@@ -605,17 +638,14 @@ fn render_encoder_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> Any
                                 .child(
                                     mono_toggle_button(
                                         "rack-app-audio-toggle",
-                                        if app_audio_on {
-                                            "App Audio: On"
-                                        } else {
-                                            "App Audio: Off"
-                                        },
+                                        pre_share_system_audio_label(app_audio_on),
                                         app_audio_on,
                                     )
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
-                                            this.encoder_rack_form.draft.include_system_audio =
-                                                !app_audio_on;
+                                            toggle_draft_system_audio(
+                                                &mut this.encoder_rack_form.draft,
+                                            );
                                             cx.notify();
                                         },
                                     )),
@@ -961,12 +991,8 @@ fn render_mixer_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                                             .child("Remote Muted"),
                                     )
                                 })
-                                .when(p.has_screenshare_audio, |row| {
-                                    row.child(
-                                        div()
-                                            .text_color(mono_rgb(palette::PURE_WHITE))
-                                            .child("Stream Audio Live"),
-                                    )
+                                .when(should_show_remote_screenshare_audio_badge(p), |row| {
+                                    row.child(mono_screenshare_audio_badge())
                                 })
                                 .child(
                                     div()
@@ -1289,5 +1315,57 @@ mod tests {
             .expect("hw av1 encoder present");
         assert!(active.is_hardware);
         assert_eq!(active.backend, UiEncoderBackend::Nvenc);
+    }
+
+    #[test]
+    fn pre_share_system_audio_toggle_wires_into_validated_start_screenshare_config() {
+        use crate::rtc_bridge::UiEncoderCapability;
+
+        let caps = UiHardwareCapabilities {
+            encoders: vec![UiEncoderCapability {
+                backend: UiEncoderBackend::Software,
+                display_name: "CPU Software Fallback".to_owned(),
+                gpu_id: None,
+                gpu_class: None,
+                supported_codecs: vec![UiVideoCodec::H264],
+                vram_fps_tradeoff: "CPU".to_owned(),
+                is_hardware: false,
+                available: true,
+            }],
+            ..Default::default()
+        };
+
+        let mut draft = UiScreenshareConfig {
+            include_system_audio: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            pre_share_system_audio_label(draft.include_system_audio),
+            "[SYSTEM AUDIO: OFF]"
+        );
+
+        let cfg_off = validate_screenshare_draft(&draft, "4500", &caps).unwrap();
+        assert!(!cfg_off.include_system_audio);
+        assert_eq!(
+            RtcViewCommand::StartScreenshare(cfg_off.clone()),
+            RtcViewCommand::StartScreenshare(UiScreenshareConfig {
+                include_system_audio: false,
+                ..cfg_off
+            })
+        );
+
+        assert!(toggle_draft_system_audio(&mut draft));
+        assert_eq!(
+            pre_share_system_audio_label(draft.include_system_audio),
+            "[SYSTEM AUDIO: ON]"
+        );
+
+        let cfg_on = validate_screenshare_draft(&draft, "6000", &caps).unwrap();
+        assert!(cfg_on.include_system_audio);
+        assert_eq!(cfg_on.max_bitrate_bps, 6_000_000);
+        match RtcViewCommand::StartScreenshare(cfg_on) {
+            RtcViewCommand::StartScreenshare(started) => assert!(started.include_system_audio),
+            _ => unreachable!("expected StartScreenshare"),
+        }
     }
 }

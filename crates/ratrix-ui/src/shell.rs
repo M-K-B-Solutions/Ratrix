@@ -94,7 +94,10 @@ use crate::{
     },
     views::{
         account_settings::{validate_ignore_user_input, AccountSettingsState},
-        call_stage::render_local_preview_context_menu,
+        call_stage::{
+            build_toggle_screenshare_audio_command, render_local_preview_context_menu,
+            ScreenshareAudioWarningState,
+        },
         emoji_picker::{EmojiPickerState, PickerTarget},
         encoder_rack::{
             render_encoder_rack_overlay, should_refresh_targets_on_encoder_rack_action,
@@ -707,6 +710,7 @@ struct ForegroundCoordinator {
     latest_state: Arc<AppState>,
     latest_rtc_state: Arc<UiRtcState>,
     latest_mic_meter: UiMicMeter,
+    screenshare_audio_warning: ScreenshareAudioWarningState,
     attached_video_streams: BTreeMap<(String, String), UiVideoFrameReceiver>,
     active_window: Option<WindowHandle<RatrixShell>>,
     opening_window: bool,
@@ -815,6 +819,7 @@ pub struct RatrixShell {
     pub call_stage_expanded: bool,
     pub encoder_rack_open: bool,
     pub telemetry_hud_expanded: bool,
+    pub screenshare_audio_warning: ScreenshareAudioWarningState,
     pub soundboard_panel: SoundboardPanelState,
     pub soundboard_panel_open: bool,
     pub main_autocomplete: AutocompleteState,
@@ -1700,6 +1705,7 @@ impl RatrixShell {
             call_stage_expanded,
             encoder_rack_open: false,
             telemetry_hud_expanded: false,
+            screenshare_audio_warning: ScreenshareAudioWarningState::default(),
             soundboard_panel,
             soundboard_panel_open: false,
             main_autocomplete: AutocompleteState::default(),
@@ -1891,9 +1897,45 @@ impl RatrixShell {
         self.telemetry_hud_expanded = false;
         self.encoder_rack_open = false;
         self.voice_details_popover = None;
+        self.screenshare_audio_warning.dismiss();
+        if cx.has_global::<ForegroundCoordinator>() {
+            cx.global_mut::<ForegroundCoordinator>()
+                .screenshare_audio_warning
+                .dismiss();
+        }
         self.dispatch_rtc(RtcViewCommand::LeaveCall);
         self.sync_video_viewport_visibility(window, cx);
         cx.notify();
+    }
+
+    pub fn toggle_local_screenshare_audio(&mut self) {
+        if let Some(cmd) = build_toggle_screenshare_audio_command(&self.rtc_state) {
+            self.dispatch_rtc(cmd);
+        }
+    }
+
+    pub fn handle_rtc_error(&mut self, scope: &str, message: &str, cx: &mut Context<Self>) {
+        if self.screenshare_audio_warning.on_rtc_error(scope, message) {
+            cx.notify();
+        }
+    }
+
+    pub fn dismiss_screenshare_audio_warning(&mut self, cx: &mut Context<Self>) {
+        let dismissed = self
+            .screenshare_audio_warning
+            .active_message()
+            .map(str::to_owned);
+        if self.screenshare_audio_warning.dismiss() {
+            if cx.has_global::<ForegroundCoordinator>() {
+                cx.global_mut::<ForegroundCoordinator>()
+                    .screenshare_audio_warning
+                    .dismiss();
+            }
+            if dismissed.is_some() && self.rtc_state.last_error == dismissed {
+                self.dispatch_rtc(RtcViewCommand::DismissError);
+            }
+            cx.notify();
+        }
     }
 
     pub fn open_encoder_rack(&mut self, tab: EncoderRackTab, cx: &mut Context<Self>) {
@@ -2681,6 +2723,12 @@ impl RatrixShell {
 
     pub fn stop_screenshare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         tracing::info!("UI Stop Share triggered");
+        self.screenshare_audio_warning.dismiss();
+        if cx.has_global::<ForegroundCoordinator>() {
+            cx.global_mut::<ForegroundCoordinator>()
+                .screenshare_audio_warning
+                .dismiss();
+        }
         self.local_preview.on_detached();
         let local_key = local_preview_stream_key();
         self.available_video_streams.retain(|k| k != &local_key);
@@ -2949,6 +2997,15 @@ impl RatrixShell {
             && self.active_modal == Some(ActiveModal::DualGpuSetup)
         {
             self.active_modal = None;
+        }
+        self.screenshare_audio_warning
+            .sync_with_rtc_state(&next_rtc);
+        if is_sharing
+            && self.rtc_state.local_screenshare_audio_active
+                != next_rtc.local_screenshare_audio_active
+        {
+            self.encoder_rack_form.draft.include_system_audio =
+                next_rtc.local_screenshare_audio_active;
         }
         self.rtc_state = next_rtc;
         if is_active {
@@ -6799,6 +6856,7 @@ fn open_or_focus_main_window(cx: &mut App) {
             initial_video_streams,
             initial_settings_tab,
             initial_telemetry_hud_expanded,
+            initial_audio_warning,
             ui_bridge,
             rtc_bridge,
             tray_available,
@@ -6813,6 +6871,7 @@ fn open_or_focus_main_window(cx: &mut App) {
                 coord.attached_video_streams.clone(),
                 coord.initial_settings_tab.take(),
                 std::mem::take(&mut coord.initial_telemetry_hud_expanded),
+                coord.screenshare_audio_warning.clone(),
                 coord.ui_bridge.clone(),
                 coord.rtc_bridge.clone(),
                 coord.desktop_bridge.tray_available,
@@ -6836,6 +6895,7 @@ fn open_or_focus_main_window(cx: &mut App) {
                 window,
                 cx,
             );
+            shell.screenshare_audio_warning = initial_audio_warning;
             if initial_telemetry_hud_expanded {
                 shell.telemetry_hud_expanded = true;
             }
@@ -6961,6 +7021,7 @@ pub fn run_app_with_options(
             latest_state: Arc::new(initial_state),
             latest_rtc_state: Arc::new(initial_rtc_state),
             latest_mic_meter: options.initial_mic_meter,
+            screenshare_audio_warning: ScreenshareAudioWarningState::default(),
             attached_video_streams: options.initial_video_streams,
             active_window: None,
             opening_window: false,
@@ -7239,6 +7300,9 @@ pub fn run_app_with_options(
                                         .remove(&local_preview_stream_key());
                                 }
                                 coord.latest_rtc_state = Arc::clone(&next_rtc);
+                                coord
+                                    .screenshare_audio_warning
+                                    .sync_with_rtc_state(&next_rtc);
                                 coord.active_window
                             };
                             if let Some(handle) = active_window {
@@ -7382,6 +7446,20 @@ pub fn run_app_with_options(
                     }
                     RtcViewEvent::ErrorOccurred { scope, message } => {
                         tracing::warn!(%scope, %message, "RTC error surfaced to UI");
+                        cx.update(|cx| {
+                            let active_window = {
+                                let coord = cx.global_mut::<ForegroundCoordinator>();
+                                coord
+                                    .screenshare_audio_warning
+                                    .on_rtc_error(&scope, &message);
+                                coord.active_window
+                            };
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, _window, cx| {
+                                    shell.handle_rtc_error(&scope, &message, cx);
+                                });
+                            }
+                        });
                     }
                 }
             }
