@@ -79,6 +79,7 @@ pub enum InputEvent {
     Changed,
     CursorMoved,
     Submit,
+    ShiftSubmit,
     TabNext,
     TabPrev,
     MoveUp,
@@ -457,6 +458,7 @@ impl MonoTextInput {
 
     fn insert_newline(&mut self, _: &InsertNewline, _window: &mut Window, cx: &mut Context<Self>) {
         if !self.multiline {
+            cx.emit(InputEvent::ShiftSubmit);
             return;
         }
         self.buffer.replace_range(None, "\n");

@@ -25,7 +25,8 @@ use crate::{
         },
         shared::{
             format_room_label, render_bottom_user_bar, render_pending_invites_section,
-            render_room_chat_pane, render_sidebar_section, CallUiVisibility,
+            render_room_chat_pane, render_sidebar_quick_switcher_trigger, render_sidebar_section,
+            CallUiVisibility,
         },
     },
     rtc_bridge::UiCallConnectionState,
@@ -412,6 +413,7 @@ pub fn render_layout_b(
         is_voice_room,
     );
     let bottom_bar = render_bottom_user_bar(shell, "layout-b", call_vis, cx);
+    let quick_switcher_open = shell.is_quick_jump_open();
 
     let main_workspace: Vec<AnyElement> = if show_call_stage {
         let drawer_toggle_btn = mono_toggle_button("layout-b-toggle-drawer", "Chat", drawer_open)
@@ -549,6 +551,11 @@ pub fn render_layout_b(
                             )
                         }),
                 )
+                .child(render_sidebar_quick_switcher_trigger(
+                    "layout-b-quick-switcher-btn",
+                    quick_switcher_open,
+                    cx,
+                ))
                 .child(
                     div()
                         .id("layout-b-compact-rooms")

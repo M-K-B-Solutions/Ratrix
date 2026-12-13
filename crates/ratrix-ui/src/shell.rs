@@ -15,7 +15,7 @@ use gpui::{
     WindowHandle, WindowOptions,
 };
 use ratrix_core::{
-    format_typing_summary, sniff_audio_mime, validate_matrix_user_id,
+    format_typing_summary, mxid_localpart, sniff_audio_mime, validate_matrix_user_id,
     validate_soundboard_audio_mime, AccountDeviceItem, AppState, AuthState, CoreCommand, CoreEvent,
     LayoutMode, RecoveryState, RedactedSecret, RoomAliasAction, RoomMemberItem, SecretString,
     SyncLifecycle, TimelineEventItem, UiBridge, VerificationPhase, MAX_SOUNDBOARD_UPLOAD_BYTES,
@@ -75,7 +75,10 @@ use crate::{
             verification_initiated_by_us, VerificationFormState,
         },
     },
-    quick_jump::rank_quick_jump_rooms,
+    quick_jump::{
+        plan_quick_switcher_activation, quick_switcher_clamp_index, quick_switcher_move_next,
+        quick_switcher_move_prev, rank_quick_switcher_targets, QuickSwitcherItem, RecentNavHistory,
+    },
     rtc_bridge::{
         is_local_preview_stream_key, local_preview_stream_key, should_show_dual_gpu_modal,
         RtcViewBridge, RtcViewCommand, RtcViewEvent, UiMicMeter, UiRtcState, UiVideoFrameReceiver,
@@ -98,8 +101,8 @@ use crate::{
     views::{
         account_settings::{validate_ignore_user_input, AccountSettingsState},
         call_stage::{
-            build_toggle_screenshare_audio_command, render_local_preview_context_menu,
-            ScreenshareAudioWarningState,
+            build_toggle_screenshare_audio_command, collect_call_participants,
+            render_local_preview_context_menu, ScreenshareAudioWarningState,
         },
         emoji_picker::{EmojiPickerState, PickerTarget},
         encoder_rack::{
@@ -133,6 +136,8 @@ actions!(
         OpenSettings,
         CloseModal,
         ToggleQuickJump,
+        QuickSwitcherNext,
+        QuickSwitcherPrev,
         ToggleRoomSearch,
         QuitApp
     ]
@@ -854,6 +859,7 @@ pub struct RatrixShell {
     draft_sync: DraftSyncTracker,
     pub quick_jump_input: Entity<MonoTextInput>,
     pub quick_jump_selected_idx: usize,
+    pub recent_nav_history: RecentNavHistory,
     pub main_timeline_list: ListState,
     pub thread_timeline_list: ListState,
     pub main_timeline_scrolled_up: bool,
@@ -954,8 +960,24 @@ impl RatrixShell {
         let thread_composer_input = cx.new(|cx| {
             MonoTextInput::new_multiline("Reply in thread...", false, cx).with_border(false)
         });
-        let quick_jump_input =
-            cx.new(|cx| MonoTextInput::new("Filter rooms or spaces...", false, true, cx));
+        let quick_jump_input = cx.new(|cx| {
+            MonoTextInput::new(
+                "Jump to channel, DM, or space... (@ # ! *)",
+                false,
+                true,
+                cx,
+            )
+            .with_border(false)
+        });
+        let mut recent_nav_history = RecentNavHistory::new();
+        if matches!(initial_state.auth, AuthState::LoggedIn(_)) {
+            if !initial_state.active_space_id.trim().is_empty() {
+                recent_nav_history.record_space(&initial_state.active_space_id);
+            }
+            if !initial_state.active_room_id.trim().is_empty() {
+                recent_nav_history.record_room(&initial_state.active_room_id);
+            }
+        }
         let members_invite_input =
             cx.new(|cx| MonoTextInput::new("@user:matrix.org", false, true, cx));
         let member_moderation_reason_input =
@@ -1494,7 +1516,7 @@ impl RatrixShell {
             },
         ));
 
-        // Quick-Jump search palette keyboard navigation & Enter selection
+        // Quick-Jump search palette keyboard navigation & Enter / Shift+Enter selection
         subscriptions.push(cx.subscribe_in(
             &quick_jump_input,
             window,
@@ -1504,32 +1526,16 @@ impl RatrixShell {
                     cx.notify();
                 }
                 InputEvent::MoveUp => {
-                    this.quick_jump_selected_idx = this.quick_jump_selected_idx.saturating_sub(1);
-                    cx.notify();
+                    this.quick_jump_move_prev(cx);
                 }
                 InputEvent::MoveDown => {
-                    let query = this.quick_jump_input.read(cx).text().to_owned();
-                    let count = rank_quick_jump_rooms(&this.state, &query).len();
-                    if count > 0 {
-                        this.quick_jump_selected_idx =
-                            (this.quick_jump_selected_idx + 1).min(count - 1);
-                    }
-                    cx.notify();
+                    this.quick_jump_move_next(cx);
                 }
                 InputEvent::Submit => {
-                    let query = this.quick_jump_input.read(cx).text().to_owned();
-                    let candidates = rank_quick_jump_rooms(&this.state, &query);
-                    if let Some(chosen) = candidates
-                        .get(this.quick_jump_selected_idx)
-                        .or_else(|| candidates.first())
-                    {
-                        this.activate_quick_jump_room(
-                            chosen.room_id.clone(),
-                            chosen.is_invited,
-                            window,
-                            cx,
-                        );
-                    }
+                    this.submit_quick_jump_selection(false, window, cx);
+                }
+                InputEvent::ShiftSubmit => {
+                    this.submit_quick_jump_selection(true, window, cx);
                 }
                 _ => {}
             },
@@ -1767,6 +1773,7 @@ impl RatrixShell {
             draft_sync,
             quick_jump_input,
             quick_jump_selected_idx: 0,
+            recent_nav_history,
             main_timeline_list,
             thread_timeline_list,
             main_timeline_scrolled_up: false,
@@ -3586,6 +3593,7 @@ impl RatrixShell {
             || (self.state.cache_stats.private_disk_bytes_used > 0
                 && next_state.cache_stats.private_disk_bytes_used == 0);
 
+        let space_changed = self.state.active_space_id != next_state.active_space_id;
         let room_changed = self.state.active_room_id != next_state.active_room_id;
         let thread_opened = next_state.active_thread_root_id.is_some()
             && self.state.active_thread_root_id != next_state.active_thread_root_id;
@@ -3662,6 +3670,19 @@ impl RatrixShell {
         self.error_toast
             .sync_with_last_error(next_state.last_error.as_deref());
         self.state = next_state;
+
+        if !is_logged_in {
+            self.recent_nav_history.clear();
+        } else {
+            if space_changed && !self.state.active_space_id.trim().is_empty() {
+                self.recent_nav_history
+                    .record_space(&self.state.active_space_id);
+            }
+            if room_changed && !self.state.active_room_id.trim().is_empty() {
+                self.recent_nav_history
+                    .record_room(&self.state.active_room_id);
+            }
+        }
 
         let active_room_id_after = self.state.active_room_id.clone();
         let current_composer_text = self.composer_input.read(cx).text().to_owned();
@@ -4107,7 +4128,18 @@ impl RatrixShell {
         if self.active_modal == Some(ActiveModal::QuickJump) {
             self.close_modal(window, cx);
         } else {
+            self.cleanup_modal_on_close(cx);
+            self.sidebar_room_context_menu = None;
+            self.room_header_actions_menu = None;
+            self.space_header_actions_menu = None;
+            self.voice_details_popover = None;
+            self.participant_mixer_popover = None;
+            self.local_preview.close_context_menu();
+            self.member_action_popover = None;
+            self.pinned_popover = None;
             self.user_profile_target = None;
+            self.emoji_picker.open_target = None;
+            self.reaction_picker_target = None;
             self.active_modal = Some(ActiveModal::QuickJump);
             self.quick_jump_selected_idx = 0;
             self.quick_jump_input.update(cx, |input, cx| {
@@ -4115,6 +4147,67 @@ impl RatrixShell {
                 input.focus(window, cx);
             });
             cx.notify();
+        }
+    }
+
+    pub fn quick_jump_live_voice_call(&self) -> Option<(&str, usize)> {
+        if !self.rtc_state.connection.is_active() {
+            return None;
+        }
+        let room_id = self.rtc_state.active_room_id.as_deref()?;
+        let own_uid = self.state.auth.user_id();
+        let local_name = own_uid
+            .and_then(|uid| {
+                self.state
+                    .known_display_name_for_sender(room_id, uid)
+                    .or_else(|| Some(mxid_localpart(uid).to_owned()))
+            })
+            .unwrap_or_else(|| "You".to_owned());
+        let count = collect_call_participants(
+            room_id,
+            &self.rtc_state,
+            own_uid,
+            &local_name,
+            self.mic_meter.gate_open,
+        )
+        .len();
+        Some((room_id, count))
+    }
+
+    pub fn ranked_quick_jump_targets(&self, cx: &Context<Self>) -> Vec<QuickSwitcherItem> {
+        let query = self.quick_jump_input.read(cx).text();
+        rank_quick_switcher_targets(
+            &self.state,
+            query,
+            &self.recent_nav_history,
+            self.quick_jump_live_voice_call(),
+        )
+    }
+
+    pub fn quick_jump_move_next(&mut self, cx: &mut Context<Self>) {
+        let count = self.ranked_quick_jump_targets(cx).len();
+        self.quick_jump_selected_idx =
+            quick_switcher_move_next(self.quick_jump_selected_idx, count);
+        cx.notify();
+    }
+
+    pub fn quick_jump_move_prev(&mut self, cx: &mut Context<Self>) {
+        let count = self.ranked_quick_jump_targets(cx).len();
+        self.quick_jump_selected_idx =
+            quick_switcher_move_prev(self.quick_jump_selected_idx, count);
+        cx.notify();
+    }
+
+    pub fn submit_quick_jump_selection(
+        &mut self,
+        join_voice: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let candidates = self.ranked_quick_jump_targets(cx);
+        let idx = quick_switcher_clamp_index(self.quick_jump_selected_idx, candidates.len());
+        if let Some(chosen) = candidates.get(idx).cloned() {
+            self.activate_quick_jump_target(chosen, join_voice, window, cx);
         }
     }
 
@@ -4874,7 +4967,7 @@ impl RatrixShell {
         }
     }
 
-    pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn cleanup_modal_on_close(&mut self, cx: &mut Context<Self>) {
         match self.active_modal {
             Some(ActiveModal::Settings) => {
                 if self.mic_meter.testing_idle_mic {
@@ -4904,6 +4997,10 @@ impl RatrixShell {
             }
             _ => {}
         }
+    }
+
+    pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cleanup_modal_on_close(cx);
         if self.active_modal.take().is_some() {
             self.restore_workspace_focus(window, cx);
             cx.notify();
@@ -5431,7 +5528,7 @@ impl RatrixShell {
                     }
                 }
             }
-            InputEvent::TabPrev => {}
+            InputEvent::ShiftSubmit | InputEvent::TabPrev => {}
             InputEvent::PasteImage { bytes, format_hint } => {
                 if target == PickerTarget::Main {
                     self.stage_clipboard_image(bytes.clone(), format_hint.clone(), cx);
@@ -5850,20 +5947,32 @@ impl RatrixShell {
         cx.notify();
     }
 
-    pub fn activate_quick_jump_room(
+    pub fn activate_quick_jump_target(
         &mut self,
-        room_id: String,
-        is_invited: bool,
+        item: QuickSwitcherItem,
+        join_voice: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if is_invited {
-            self.dispatch(CoreCommand::JoinRoom {
-                room_id: room_id.clone(),
-            });
+        let plan = plan_quick_switcher_activation(&item, join_voice);
+        self.recent_nav_history.record_key(plan.recent_key);
+        for cmd in plan.core_commands {
+            self.dispatch(cmd);
         }
-        self.dispatch(CoreCommand::SelectRoom(room_id));
-        self.close_modal(window, cx);
+        if let Some(rtc_cmd) = plan.rtc_command {
+            self.dispatch_rtc(rtc_cmd);
+        }
+        self.active_modal = None;
+        self.quick_jump_selected_idx = 0;
+        self.quick_jump_input
+            .update(cx, |input, cx| input.clear(cx));
+        if plan.focus_composer {
+            self.composer_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            self.restore_workspace_focus(window, cx);
+        }
+        cx.notify();
     }
 
     pub fn submit_login_form(&mut self, cx: &mut Context<Self>) {
@@ -6898,7 +7007,7 @@ impl Render for RatrixShell {
                                 row.child(
                                     mono_toggle_button(
                                         "top-bar-jump-btn",
-                                        "Quick Jump Ctrl+K",
+                                        "[JUMP · ^K]",
                                         quick_jump_open,
                                     )
                                     .on_click(cx.listener(
@@ -7408,6 +7517,8 @@ pub fn run_app_with_options(
     gpui_platform::application().run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("ctrl-k", ToggleQuickJump, None),
+            KeyBinding::new("ctrl-n", QuickSwitcherNext, Some("QuickSwitcher")),
+            KeyBinding::new("ctrl-p", QuickSwitcherPrev, Some("QuickSwitcher")),
             KeyBinding::new("ctrl-f", ToggleRoomSearch, None),
             KeyBinding::new("ctrl-,", OpenSettings, None),
             KeyBinding::new("escape", CloseModal, None),

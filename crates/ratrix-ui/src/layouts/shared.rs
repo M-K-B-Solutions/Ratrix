@@ -279,6 +279,76 @@ pub const fn should_show_pending_invites(pending_invites: &[PendingInvite]) -> b
     !pending_invites.is_empty()
 }
 
+pub(crate) fn render_sidebar_quick_switcher_trigger(
+    id: &'static str,
+    is_open: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let (bg, fg, hint_fg, border) = if is_open {
+        (
+            palette::PURE_WHITE,
+            palette::INVERT_FG,
+            palette::INVERT_FG,
+            palette::BORDER_BRIGHT,
+        )
+    } else {
+        (
+            palette::BG_BASE,
+            palette::TEXT_SECONDARY,
+            palette::TEXT_MUTED,
+            palette::BORDER_SUBTLE,
+        )
+    };
+
+    div()
+        .flex_shrink_0()
+        .px(px(spacing::SPACE_2))
+        .py(px(spacing::SPACE_1))
+        .border_b_1()
+        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+        .child(
+            div()
+                .id(id)
+                .cursor_pointer()
+                .w_full()
+                .px(px(spacing::SPACE_2))
+                .py(px(spacing::SPACE_1))
+                .bg(mono_rgb(bg))
+                .text_color(mono_rgb(fg))
+                .border_1()
+                .border_color(mono_rgb(border))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .when(!is_open, |el| {
+                    el.hover(|s| {
+                        s.bg(mono_rgb(palette::BG_HOVER))
+                            .text_color(mono_rgb(palette::PURE_WHITE))
+                            .border_color(mono_rgb(palette::BORDER_STRONG))
+                    })
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_quick_jump(window, cx);
+                }))
+                .child(
+                    div()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .font_weight(FontWeight::BOLD)
+                        .child("> JUMP"),
+                )
+                .child(
+                    div()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .text_color(mono_rgb(hint_fg))
+                        .child("[CTRL+K]"),
+                ),
+        )
+        .into_any_element()
+}
+
 pub(crate) fn render_sidebar_section(
     header: &'static str,
     trailing_action: Option<AnyElement>,

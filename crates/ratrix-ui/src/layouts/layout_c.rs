@@ -127,6 +127,7 @@ pub fn render_layout_c(
     let dm_modal_open = shell.is_dm_modal_open();
     let room_modal_open = shell.is_room_modal_open();
     let create_space_modal_open = shell.is_create_space_modal_open();
+    let quick_jump_open = shell.is_quick_jump_open();
     let space_header_active = shell.is_space_header_actions_menu_open(&active_space_id)
         || shell.is_space_settings_modal_open();
     let show_customize_space =
@@ -234,6 +235,18 @@ pub fn render_layout_c(
                                 )),
                             )
                         })
+                        .child(
+                            mono_toggle_button(
+                                "layout-c-quick-switcher-btn",
+                                "[JUMP · ^K]",
+                                quick_jump_open,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.toggle_quick_jump(window, cx);
+                                },
+                            )),
+                        )
                         .child(
                             mono_toggle_button("layout-c-add-dm-btn", "[+ DM]", dm_modal_open)
                                 .on_click(cx.listener(|this, _, window, cx| {

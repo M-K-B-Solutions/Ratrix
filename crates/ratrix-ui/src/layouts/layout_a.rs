@@ -19,7 +19,8 @@ use crate::{
     composer_state::should_show_room_draft_badge,
     layouts::shared::{
         format_room_label, render_bottom_user_bar, render_pending_invites_section,
-        render_room_chat_pane, render_sidebar_section, CallUiVisibility,
+        render_room_chat_pane, render_sidebar_quick_switcher_trigger, render_sidebar_section,
+        CallUiVisibility,
     },
     shell::RatrixShell,
     style::{mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb, mono_toggle_button},
@@ -274,6 +275,7 @@ pub fn render_layout_a(
         is_voice_room,
     );
     let bottom_bar = render_bottom_user_bar(shell, "layout-a", call_vis, cx);
+    let quick_switcher_open = shell.is_quick_jump_open();
     let main_chat_pane = render_room_chat_pane(shell, false, window, cx);
 
     div()
@@ -381,6 +383,11 @@ pub fn render_layout_a(
                             )
                         }),
                 )
+                .child(render_sidebar_quick_switcher_trigger(
+                    "layout-a-quick-switcher-btn",
+                    quick_switcher_open,
+                    cx,
+                ))
                 // Channel tree scroll container
                 .child(
                     div()
