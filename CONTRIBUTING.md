@@ -2,10 +2,10 @@
 
 Thank you for your interest in contributing to Ratrix! Please read the workspace invariants and verification steps below before opening a pull request.
 
-## Scope Notice (`v0.2.1`)
+## Scope Notice (`v0.3.0`)
 
-- **Linux (Wayland/X11 + PipeWire)** is the verified and actively tested target for `v0.2.1`.
-- **Windows (WGC + WASAPI)** has not been tested yet and is planned post-`v0.2.1`. Keep Windows code clean where it already exists, and do not introduce broken cross-platform abstractions or untested platform claims.
+- **Linux (Wayland/X11 + PipeWire)** is the verified and actively tested target for `v0.3.0`.
+- **Windows (WGC + WASAPI)** has not been tested yet and is planned post-`v0.3.0`. Keep Windows code clean where it already exists, and do not introduce broken cross-platform abstractions or untested platform claims.
 
 ---
 
@@ -44,22 +44,25 @@ Before pushing or opening a PR, install the Linux build prerequisites (see [READ
 cargo fmt --all -- --check
 
 # 2. Pure-logic feature isolation checks
-cargo check -p ratrix-core --no-default-features
-cargo check -p ratrix-rtc --no-default-features
+cargo check -p ratrix-core --no-default-features --locked
+cargo check -p ratrix-rtc --no-default-features --locked
 
 # 3. Strict Clippy lints
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # 4. Unit & integration tests
-cargo test --workspace
-cargo test --test pipewire_webrtc_link_regression
+cargo test --workspace --locked
+cargo test --test v030_feature_matrix --locked
+cargo test --test pipewire_webrtc_link_regression --locked
 
 # 5. Dynamic PipeWire linkage verification (must print `U pw_init`)
-cargo build -p ratrix
+cargo build -p ratrix --locked
 nm -D target/debug/ratrix | grep -E '\bU pw_init\b'
 
-# 6. Profiler script validation
-python3 -m py_compile scripts/perf_profile.py
+# 6. Audit & profiler script validation
+python3 -m py_compile scripts/local_test_stack.py scripts/ratrix_live_audit.py scripts/perf_profile.py
+python3 scripts/local_test_stack.py --self-test
+python3 scripts/ratrix_live_audit.py --self-test
 python3 scripts/perf_profile.py --self-test
 ```
 
