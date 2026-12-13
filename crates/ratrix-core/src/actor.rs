@@ -985,7 +985,13 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     suggested,
                 };
                 match backend.create_space_channel(req).await {
-                    Ok(_room_id) => {
+                    Ok(room_id) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::SpaceChannelCreated {
+                                space_id: space_id.clone(),
+                                room_id,
+                            })
+                            .await;
                         refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
                     }
                     Err(err) => {

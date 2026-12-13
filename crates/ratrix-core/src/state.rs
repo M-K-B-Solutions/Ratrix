@@ -136,6 +136,10 @@ pub struct AppState {
     #[serde(default)]
     pending_select_space_id: Option<String>,
     #[serde(default, skip)]
+    pending_select_room: Option<(String, Option<String>)>,
+    #[serde(default, skip)]
+    pending_room_parent_space: Option<String>,
+    #[serde(default, skip)]
     leaving_room_ids: BTreeSet<String>,
     #[serde(default, skip)]
     local_typing_room_id: Option<String>,
@@ -210,6 +214,8 @@ impl AppState {
             loading_toast_dismissed: false,
             last_raw_loading_status: None,
             pending_select_space_id: None,
+            pending_select_room: None,
+            pending_room_parent_space: None,
             leaving_room_ids: BTreeSet::new(),
             local_typing_room_id: None,
         }
@@ -438,6 +444,8 @@ impl AppState {
             loading_toast_dismissed: false,
             last_raw_loading_status: None,
             pending_select_space_id: None,
+            pending_select_room: None,
+            pending_room_parent_space: None,
             leaving_room_ids: BTreeSet::new(),
             local_typing_room_id: None,
         }
@@ -833,6 +841,7 @@ impl AppState {
                     return ReduceOutcome::noop();
                 }
                 self.pending_select_space_id = None;
+                self.pending_select_room = None;
                 self.active_space_id = space_id.clone();
                 self.last_error = None;
                 self.recompute_e2ee_banner();
@@ -872,6 +881,7 @@ impl AppState {
                     }
                 }
                 self.pending_select_space_id = None;
+                self.pending_select_room = None;
                 self.active_space_id = room_space_id;
                 self.active_room_id = room_id.clone();
                 self.active_thread_root_id = None;
@@ -1343,6 +1353,7 @@ impl AppState {
                 }
                 let normalized_topic = topic.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
                 self.last_error = None;
+                self.pending_select_space_id = None;
                 self.mark_space_settings_busy(&trimmed_space_id);
                 self.set_pending_action_status("Creating channel...");
                 ReduceOutcome::with_effect(
@@ -1488,6 +1499,11 @@ impl AppState {
                 is_direct,
                 invite_user_ids,
             } => {
+                self.pending_room_parent_space = parent_space_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != SYNTHETIC_DM_SPACE_ID)
+                    .map(ToOwned::to_owned);
                 self.set_pending_action_status("Creating room...");
                 ReduceOutcome::with_effect(
                     true,
@@ -3250,6 +3266,8 @@ impl AppState {
                 self.loading_toast_dismissed = false;
                 self.last_raw_loading_status = None;
                 self.pending_select_space_id = None;
+                self.pending_select_room = None;
+                self.pending_room_parent_space = None;
                 self.leaving_room_ids.clear();
                 self.recompute_e2ee_banner();
                 self.reconcile_loading_toast();
@@ -3527,6 +3545,19 @@ impl AppState {
                     self.local_typing_room_id = None;
                 }
 
+                // If a Space channel creation is pending topology arrival, keep it parented to its Space.
+                if let Some((ref pending_room_id, Some(ref expected_space_id))) =
+                    self.pending_select_room
+                {
+                    if known_space_ids.contains(expected_space_id.as_str()) {
+                        if let Some(room) = rooms.iter_mut().find(|r| r.id == *pending_room_id) {
+                            if room.space_id.is_empty() || room.space_id == SYNTHETIC_DM_SPACE_ID {
+                                room.space_id = expected_space_id.clone();
+                            }
+                        }
+                    }
+                }
+
                 let mut unparented_ids = Vec::new();
                 for room in &mut rooms {
                     if room.space_id.is_empty()
@@ -3537,6 +3568,15 @@ impl AppState {
                         unparented_ids.push(room.id.clone());
                     }
                 }
+
+                let pending_room_repair =
+                    self.pending_select_room.as_ref().and_then(|(rid, sid)| {
+                        let space_id = sid.as_ref()?;
+                        rooms
+                            .iter()
+                            .any(|r| r.id == *rid && r.space_id == *space_id)
+                            .then(|| (rid.clone(), space_id.clone()))
+                    });
 
                 // Always include the synthetic DM bucket at index 0, even when there are 0 unparented rooms.
                 let mut final_spaces = Vec::with_capacity(spaces.len() + 1);
@@ -3549,6 +3589,13 @@ impl AppState {
                             if !self.leaving_room_ids.is_empty() {
                                 s.child_room_ids
                                     .retain(|id| !self.leaving_room_ids.contains(id));
+                            }
+                            if let Some((ref pending_rid, ref pending_sid)) = pending_room_repair {
+                                if s.id == *pending_sid
+                                    && !s.child_room_ids.iter().any(|id| id == pending_rid)
+                                {
+                                    s.child_room_ids.push(pending_rid.clone());
+                                }
                             }
                             s
                         }),
@@ -3648,6 +3695,29 @@ impl AppState {
                         }
                     } else if self.rooms.iter().any(|r| r.id == pending_space) {
                         self.pending_select_space_id = None;
+                    }
+                }
+
+                // If SpaceChannelCreated (or RoomEntered with parent space) arrived before TopologyUpdated,
+                // select the newly created channel inside its Space once it appears.
+                if let Some((pending_room_id, maybe_space_id)) = self.pending_select_room.clone() {
+                    if let Some(room_space_id) = self
+                        .rooms
+                        .iter()
+                        .find(|r| r.id == pending_room_id)
+                        .map(|r| r.space_id.clone())
+                    {
+                        self.pending_select_room = None;
+                        let target_space_id = maybe_space_id
+                            .filter(|sid| {
+                                self.spaces
+                                    .iter()
+                                    .any(|s| s.id == *sid && !s.is_synthetic_dm_bucket)
+                            })
+                            .unwrap_or(room_space_id);
+                        if self.select_room_in_space(&pending_room_id, &target_space_id) {
+                            changed = true;
+                        }
                     }
                 }
 
@@ -3790,6 +3860,73 @@ impl AppState {
                 self.reconcile_loading_toast();
                 ReduceOutcome::changed()
             }
+            BackendEvent::SpaceChannelCreated { space_id, room_id } => {
+                let trimmed_space = space_id.trim().to_owned();
+                let trimmed_room = room_id.trim().to_owned();
+                self.leaving_room_ids.remove(&trimmed_room);
+                let mut changed = self.pending_action_status.take().is_some();
+                if self.last_error.take().is_some() {
+                    changed = true;
+                }
+                self.pending_select_space_id = None;
+
+                let valid_space = !trimmed_space.is_empty()
+                    && trimmed_space != SYNTHETIC_DM_SPACE_ID
+                    && self
+                        .spaces
+                        .iter()
+                        .any(|s| s.id == trimmed_space && !s.is_synthetic_dm_bucket);
+
+                if !trimmed_room.is_empty() {
+                    if valid_space {
+                        repair_room_space_assignment(
+                            &mut self.spaces,
+                            &mut self.rooms,
+                            &trimmed_room,
+                            &trimmed_space,
+                        );
+                    }
+                    if let Some(room_space_id) = self
+                        .rooms
+                        .iter()
+                        .find(|r| r.id == trimmed_room)
+                        .map(|r| r.space_id.clone())
+                    {
+                        self.pending_select_room = None;
+                        let target_space_id = if valid_space {
+                            trimmed_space
+                        } else {
+                            room_space_id
+                        };
+                        if self.select_room_in_space(&trimmed_room, &target_space_id) {
+                            changed = true;
+                        }
+                    } else {
+                        let space_hint = (!trimmed_space.is_empty()
+                            && trimmed_space != SYNTHETIC_DM_SPACE_ID)
+                            .then_some(trimmed_space.clone());
+                        if valid_space && self.active_space_id != trimmed_space {
+                            self.active_space_id = trimmed_space;
+                            self.recompute_e2ee_banner();
+                            changed = true;
+                        }
+                        if self.pending_select_room.as_ref().map(|(r, _)| r.as_str())
+                            != Some(trimmed_room.as_str())
+                        {
+                            self.pending_select_room = Some((trimmed_room, space_hint));
+                            changed = true;
+                        }
+                    }
+                }
+                if self.reconcile_loading_toast() {
+                    changed = true;
+                }
+                if changed {
+                    ReduceOutcome::changed()
+                } else {
+                    ReduceOutcome::noop()
+                }
+            }
             BackendEvent::RoomEntered { room_id } => {
                 let trimmed = room_id.trim();
                 self.leaving_room_ids.remove(trimmed);
@@ -3812,24 +3949,32 @@ impl AppState {
                     self.space_unjoined_rooms.remove(&space_id);
                 }
                 self.pending_select_space_id = None;
+                self.pending_select_room = None;
+                let parent_space_hint = self.pending_room_parent_space.take();
+                if let Some(parent_sid) = parent_space_hint.as_deref() {
+                    repair_room_space_assignment(
+                        &mut self.spaces,
+                        &mut self.rooms,
+                        &room_id,
+                        parent_sid,
+                    );
+                }
                 if let Some(room_space_id) = self
                     .rooms
                     .iter()
                     .find(|r| r.id == room_id)
                     .map(|r| r.space_id.clone())
                 {
-                    if self.active_room_id != room_id || self.active_space_id != room_space_id {
-                        self.active_space_id = room_space_id;
-                        self.active_room_id = room_id.clone();
-                        self.active_thread_root_id = None;
-                        self.active_reply_to_id = None;
-                        if self.timeline_loading_room_id.as_deref() != Some(room_id.as_str()) {
-                            self.timeline_loading_room_id = None;
-                        }
-                        if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id) {
-                            room.unread_count = 0;
-                        }
-                        self.recompute_e2ee_banner();
+                    let target_space_id = parent_space_hint
+                        .filter(|sid| {
+                            room_space_id == SYNTHETIC_DM_SPACE_ID
+                                && self
+                                    .spaces
+                                    .iter()
+                                    .any(|s| s.id == *sid && !s.is_synthetic_dm_bucket)
+                        })
+                        .unwrap_or(room_space_id);
+                    if self.select_room_in_space(&room_id, &target_space_id) {
                         changed = true;
                     }
                 } else if let Some(space) = self
@@ -3884,7 +4029,20 @@ impl AppState {
                         BackendEffect::FetchSpaceHierarchy { space_id: room_id },
                     );
                 } else if !trimmed.is_empty() {
-                    self.pending_select_space_id = Some(trimmed.to_owned());
+                    if let Some(parent_sid) = parent_space_hint {
+                        if self
+                            .spaces
+                            .iter()
+                            .any(|s| s.id == parent_sid && !s.is_synthetic_dm_bucket)
+                            && self.active_space_id != parent_sid
+                        {
+                            self.active_space_id = parent_sid.clone();
+                            self.recompute_e2ee_banner();
+                        }
+                        self.pending_select_room = Some((trimmed.to_owned(), Some(parent_sid)));
+                    } else {
+                        self.pending_select_space_id = Some(trimmed.to_owned());
+                    }
                     changed = true;
                 }
                 if self.reconcile_loading_toast() {
@@ -4880,6 +5038,9 @@ impl AppState {
                 }
                 self.leaving_room_ids.clear();
                 self.pending_action_status = None;
+                if scope == "create_room" {
+                    self.pending_room_parent_space = None;
+                }
                 if let Some(loading_room) = self.timeline_loading_room_id.take() {
                     if let Some(tl) = self.timelines.get_mut(&loading_room) {
                         tl.loading_back = false;
@@ -4897,6 +5058,31 @@ impl AppState {
                 }
             }
         }
+    }
+
+    fn select_room_in_space(&mut self, room_id: &str, space_id: &str) -> bool {
+        if self.active_room_id == room_id && self.active_space_id == space_id {
+            return false;
+        }
+        self.active_space_id = space_id.to_owned();
+        self.active_room_id = room_id.to_owned();
+        self.active_thread_root_id = None;
+        self.active_reply_to_id = None;
+        if self
+            .room_search
+            .as_ref()
+            .is_some_and(|s| s.room_id != room_id)
+        {
+            self.room_search = None;
+        }
+        if self.timeline_loading_room_id.as_deref() != Some(room_id) {
+            self.timeline_loading_room_id = None;
+        }
+        if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id) {
+            room.unread_count = 0;
+        }
+        self.recompute_e2ee_banner();
+        true
     }
 
     fn apply_pending_edit_if_any(
@@ -5243,6 +5429,41 @@ fn normalize_space_unjoined_previews(
     let mut out: Vec<SpaceChildPreview> = by_room_id.into_values().collect();
     out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.room_id.cmp(&b.room_id)));
     out
+}
+
+/// Repairs a newly created channel's Space linkage when a stale sync snapshot temporarily placed it
+/// in `SYNTHETIC_DM_SPACE_ID` instead of its parent `space_id`.
+fn repair_room_space_assignment(
+    spaces: &mut [SpaceItem],
+    rooms: &mut [RoomItem],
+    room_id: &str,
+    space_id: &str,
+) {
+    if space_id.is_empty()
+        || space_id == SYNTHETIC_DM_SPACE_ID
+        || !spaces
+            .iter()
+            .any(|s| s.id == space_id && !s.is_synthetic_dm_bucket)
+    {
+        return;
+    }
+    let Some(room) = rooms.iter_mut().find(|r| r.id == room_id) else {
+        return;
+    };
+    if room.space_id.is_empty() || room.space_id == SYNTHETIC_DM_SPACE_ID {
+        room.space_id = space_id.to_owned();
+        if let Some(dm_bucket) = spaces
+            .iter_mut()
+            .find(|s| s.is_synthetic_dm_bucket || s.id == SYNTHETIC_DM_SPACE_ID)
+        {
+            dm_bucket.child_room_ids.retain(|id| id != room_id);
+        }
+        if let Some(space) = spaces.iter_mut().find(|s| s.id == space_id) {
+            if !space.child_room_ids.iter().any(|id| id == room_id) {
+                space.child_room_ids.push(room_id.to_owned());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -10463,5 +10684,206 @@ mod tests {
             dm_peer_statuses: BTreeMap::new(),
         });
         assert!(state.space_settings.is_none());
+    }
+
+    #[test]
+    fn creating_text_or_voice_channel_inside_active_space_stays_in_space_and_never_jumps_to_home() {
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            homeserver_url: "https://matrix.org".to_owned(),
+            user_id: "@alice:matrix.org".to_owned(),
+            device_id: "DEV1".to_owned(),
+            cross_signing_ready: true,
+        }));
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![SpaceItem {
+                id: "!ops:matrix.org".to_owned(),
+                code: "OP".to_owned(),
+                name: "Ops".to_owned(),
+                child_room_ids: vec!["!general:matrix.org".to_owned()],
+                is_synthetic_dm_bucket: false,
+            }],
+            rooms: vec![RoomItem {
+                id: "!general:matrix.org".to_owned(),
+                space_id: "!ops:matrix.org".to_owned(),
+                name: "general".to_owned(),
+                topic: String::new(),
+                kind: RoomKind::Text,
+                is_direct: false,
+                dm_peer_mxid: None,
+                is_encrypted: true,
+                is_invited: false,
+                unread_count: 0,
+                active_participants: 0,
+            }],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        state.reduce_command(CoreCommand::SelectSpace("!ops:matrix.org".to_owned()));
+        state.reduce_command(CoreCommand::SelectRoom("!general:matrix.org".to_owned()));
+        assert_eq!(state.active_space_id, "!ops:matrix.org");
+
+        // 1. Create text channel inside !ops:matrix.org: TopologyUpdated arrives before SpaceChannelCreated.
+        let create_text = state.reduce_command(CoreCommand::CreateSpaceChannel {
+            space_id: "!ops:matrix.org".to_owned(),
+            name: "incidents".to_owned(),
+            topic: None,
+            kind: SpaceChannelKind::Text,
+            encrypted: true,
+            suggested: false,
+        });
+        assert_eq!(create_text.effects.len(), 1);
+        assert_eq!(state.active_space_id, "!ops:matrix.org");
+
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![SpaceItem {
+                id: "!ops:matrix.org".to_owned(),
+                code: "OP".to_owned(),
+                name: "Ops".to_owned(),
+                child_room_ids: vec![
+                    "!general:matrix.org".to_owned(),
+                    "!incidents:matrix.org".to_owned(),
+                ],
+                is_synthetic_dm_bucket: false,
+            }],
+            rooms: vec![
+                RoomItem {
+                    id: "!general:matrix.org".to_owned(),
+                    space_id: "!ops:matrix.org".to_owned(),
+                    name: "general".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+                RoomItem {
+                    id: "!incidents:matrix.org".to_owned(),
+                    space_id: "!ops:matrix.org".to_owned(),
+                    name: "incidents".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+            ],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        state.reduce_backend_event(BackendEvent::SpaceChannelCreated {
+            space_id: "!ops:matrix.org".to_owned(),
+            room_id: "!incidents:matrix.org".to_owned(),
+        });
+        assert_eq!(state.active_space_id, "!ops:matrix.org");
+        assert_ne!(state.active_space_id, SYNTHETIC_DM_SPACE_ID);
+        assert_eq!(state.active_room_id, "!incidents:matrix.org");
+
+        // 2. Create voice channel inside !ops:matrix.org: SpaceChannelCreated arrives before TopologyUpdated,
+        // and even if a stale TopologyUpdated lists the new voice room as unparented, state stays in !ops:matrix.org.
+        state.reduce_command(CoreCommand::CreateSpaceChannel {
+            space_id: "!ops:matrix.org".to_owned(),
+            name: "War Room".to_owned(),
+            topic: None,
+            kind: SpaceChannelKind::Voice,
+            encrypted: false,
+            suggested: false,
+        });
+        state.reduce_backend_event(BackendEvent::SpaceChannelCreated {
+            space_id: "!ops:matrix.org".to_owned(),
+            room_id: "!war-room:matrix.org".to_owned(),
+        });
+        assert_eq!(state.active_space_id, "!ops:matrix.org");
+        assert_ne!(state.active_space_id, SYNTHETIC_DM_SPACE_ID);
+
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![SpaceItem {
+                id: "!ops:matrix.org".to_owned(),
+                code: "OP".to_owned(),
+                name: "Ops".to_owned(),
+                child_room_ids: vec![
+                    "!general:matrix.org".to_owned(),
+                    "!incidents:matrix.org".to_owned(),
+                ],
+                is_synthetic_dm_bucket: false,
+            }],
+            rooms: vec![
+                RoomItem {
+                    id: "!general:matrix.org".to_owned(),
+                    space_id: "!ops:matrix.org".to_owned(),
+                    name: "general".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+                RoomItem {
+                    id: "!incidents:matrix.org".to_owned(),
+                    space_id: "!ops:matrix.org".to_owned(),
+                    name: "incidents".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+                RoomItem {
+                    id: "!war-room:matrix.org".to_owned(),
+                    space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                    name: "War Room".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Voice,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: false,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+            ],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        assert_eq!(state.active_space_id, "!ops:matrix.org");
+        assert_ne!(state.active_space_id, SYNTHETIC_DM_SPACE_ID);
+        assert_eq!(state.active_room_id, "!war-room:matrix.org");
+        assert_eq!(
+            state
+                .rooms
+                .iter()
+                .find(|r| r.id == "!war-room:matrix.org")
+                .unwrap()
+                .space_id,
+            "!ops:matrix.org"
+        );
+        assert!(state
+            .spaces
+            .iter()
+            .find(|s| s.id == "!ops:matrix.org")
+            .unwrap()
+            .child_room_ids
+            .contains(&"!war-room:matrix.org".to_owned()));
+
+        // Selecting the newly created channel keeps active_space_id pinned to !ops:matrix.org.
+        state.reduce_command(CoreCommand::SelectRoom("!incidents:matrix.org".to_owned()));
+        assert_eq!(state.active_space_id, "!ops:matrix.org");
+        state.reduce_command(CoreCommand::SelectRoom("!war-room:matrix.org".to_owned()));
+        assert_eq!(state.active_space_id, "!ops:matrix.org");
     }
 }

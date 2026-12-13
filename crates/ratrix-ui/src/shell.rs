@@ -35,7 +35,7 @@ use crate::{
         layout_c::render_layout_c,
         shared::{
             render_room_header_actions_popover, render_sidebar_room_context_menu,
-            render_voice_details_popover,
+            render_space_header_actions_popover, render_voice_details_popover,
         },
     },
     media_assets::{decode_bytes_to_render_image, probe_image_dimensions, UiImageCache},
@@ -59,8 +59,12 @@ use crate::{
             can_submit_recovery_key, render_settings_modal, RecoveryResetConfirmState, SettingsTab,
         },
         space_modal::{
-            render_create_space_modal, render_customize_space_modal, validate_create_space_form,
-            validate_join_space_input, CreateSpaceFormState, CustomizeSpaceFormState,
+            render_create_space_modal, validate_create_space_form, validate_join_space_input,
+            CreateSpaceFormState,
+        },
+        space_settings_modal::{
+            can_edit_space_profile, can_manage_space_children, is_space_settings_busy,
+            render_space_settings_modal, SpaceSettingsModalState, SpaceSettingsTab,
         },
         user_profile_modal::{render_user_profile_modal, UserProfileTarget},
         verification_modal::{
@@ -134,7 +138,7 @@ enum ActiveModal {
     RoomManager,
     DirectMessage,
     CreateSpace,
-    CustomizeSpace,
+    SpaceSettings,
     RoomSettings,
 }
 
@@ -530,11 +534,18 @@ pub const fn should_clear_local_preview_on_rtc_state(
             || local_preview_attached)
 }
 
+pub struct SpaceHeaderActionsMenuState {
+    pub space_id: String,
+    pub space_name: String,
+    pub anchor_pos: (f32, f32),
+}
+
 /// Snapshot of modal/popover/editing state used to resolve single-step `Esc` priority.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EscapeContext {
     pub sidebar_room_context_menu_open: bool,
     pub room_header_actions_menu_open: bool,
+    pub space_header_actions_menu_open: bool,
     pub voice_details_popover_open: bool,
     pub preview_context_menu_open: bool,
     pub member_moderation_confirm_open: bool,
@@ -561,6 +572,7 @@ pub struct EscapeContext {
 pub enum EscapeAction {
     CloseSidebarRoomContextMenu,
     CloseRoomHeaderActionsMenu,
+    CloseSpaceHeaderActionsMenu,
     CloseVoiceDetailsPopover,
     ClosePreviewContextMenu,
     CancelMemberModeration,
@@ -588,6 +600,8 @@ pub const fn resolve_escape_action(ctx: &EscapeContext) -> Option<EscapeAction> 
         Some(EscapeAction::CloseSidebarRoomContextMenu)
     } else if ctx.room_header_actions_menu_open {
         Some(EscapeAction::CloseRoomHeaderActionsMenu)
+    } else if ctx.space_header_actions_menu_open {
+        Some(EscapeAction::CloseSpaceHeaderActionsMenu)
     } else if ctx.voice_details_popover_open {
         Some(EscapeAction::CloseVoiceDetailsPopover)
     } else if ctx.preview_context_menu_open {
@@ -762,7 +776,7 @@ pub struct RatrixShell {
     pub room_modal_form: RoomModalFormState,
     pub dm_modal_form: DmModalFormState,
     pub create_space_form: CreateSpaceFormState,
-    pub customize_space_form: CustomizeSpaceFormState,
+    pub space_settings_form: SpaceSettingsModalState,
     pub room_settings_form: RoomSettingsModalState,
     pub account_settings_form: AccountSettingsState,
     pub emoji_picker: EmojiPickerState,
@@ -776,6 +790,7 @@ pub struct RatrixShell {
     pub inline_edit_input: Entity<MonoTextInput>,
     pub pending_redact_target: Option<(String, String)>,
     pub room_header_actions_menu: Option<RoomHeaderActionsMenuState>,
+    pub space_header_actions_menu: Option<SpaceHeaderActionsMenuState>,
     pub sidebar_room_context_menu: Option<SidebarRoomContextMenuState>,
     pub voice_details_popover: Option<VoiceDetailsPopoverState>,
     pub members_panel_open: bool,
@@ -878,7 +893,7 @@ impl RatrixShell {
         let room_modal_form = RoomModalFormState::new(cx);
         let dm_modal_form = DmModalFormState::new(cx);
         let create_space_form = CreateSpaceFormState::new(cx);
-        let customize_space_form = CustomizeSpaceFormState::new(cx);
+        let space_settings_form = SpaceSettingsModalState::new(cx);
         let room_settings_form = RoomSettingsModalState::new(cx);
         let account_settings_form = AccountSettingsState::new(cx);
         let emoji_picker = EmojiPickerState::new(cx);
@@ -1296,29 +1311,65 @@ impl RatrixShell {
             },
         ));
 
-        // Customize Space modal field subscriptions (Tab cycling & Enter save)
-        let customize_space_entities = [
-            customize_space_form.name_input.clone(),
-            customize_space_form.topic_input.clone(),
+        // Space Settings modal field subscriptions
+        let space_settings_profile_entities = [
+            space_settings_form.name_input.clone(),
+            space_settings_form.topic_input.clone(),
         ];
-        for (idx, ent) in customize_space_entities.into_iter().enumerate() {
+        for (idx, ent) in space_settings_profile_entities.into_iter().enumerate() {
             subscriptions.push(cx.subscribe_in(
                 &ent,
                 window,
                 move |this, _, event: &InputEvent, window, cx| {
                     if *event == InputEvent::Changed {
-                        this.customize_space_form
-                            .handle_field_event(idx, event, window, cx);
+                        this.space_settings_form
+                            .handle_profile_field_event(idx, event, window, cx);
                         cx.notify();
                     } else if this
-                        .customize_space_form
-                        .handle_field_event(idx, event, window, cx)
+                        .space_settings_form
+                        .handle_profile_field_event(idx, event, window, cx)
                     {
-                        this.submit_customize_space_profile(cx);
+                        this.submit_space_settings_profile(cx);
                     }
                 },
             ));
         }
+        let space_settings_channel_entities = [
+            space_settings_form.new_channel_name_input.clone(),
+            space_settings_form.new_channel_topic_input.clone(),
+        ];
+        for (idx, ent) in space_settings_channel_entities.into_iter().enumerate() {
+            subscriptions.push(cx.subscribe_in(
+                &ent,
+                window,
+                move |this, _, event: &InputEvent, window, cx| {
+                    if *event == InputEvent::Changed {
+                        this.space_settings_form
+                            .handle_create_channel_field_event(idx, event, window, cx);
+                        cx.notify();
+                    } else if this
+                        .space_settings_form
+                        .handle_create_channel_field_event(idx, event, window, cx)
+                    {
+                        this.submit_space_settings_create_channel(cx);
+                    }
+                },
+            ));
+        }
+        subscriptions.push(cx.subscribe_in(
+            &space_settings_form.add_room_id_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Changed => {
+                    this.space_settings_form.logic.add_existing_error = None;
+                    cx.notify();
+                }
+                InputEvent::Submit => {
+                    this.submit_space_settings_add_raw_room(cx);
+                }
+                _ => {}
+            },
+        ));
 
         // Room Settings modal field subscriptions
         let room_settings_profile_entities = [
@@ -1610,7 +1661,7 @@ impl RatrixShell {
             room_modal_form,
             dm_modal_form,
             create_space_form,
-            customize_space_form,
+            space_settings_form,
             room_settings_form,
             account_settings_form,
             emoji_picker,
@@ -1624,6 +1675,7 @@ impl RatrixShell {
             inline_edit_input,
             pending_redact_target: None,
             room_header_actions_menu: None,
+            space_header_actions_menu: None,
             sidebar_room_context_menu: None,
             voice_details_popover: None,
             members_panel_open: false,
@@ -1752,8 +1804,15 @@ impl RatrixShell {
     }
 
     #[inline]
-    pub fn is_customize_space_modal_open(&self) -> bool {
-        self.active_modal == Some(ActiveModal::CustomizeSpace)
+    pub fn is_space_settings_modal_open(&self) -> bool {
+        self.active_modal == Some(ActiveModal::SpaceSettings)
+    }
+
+    #[inline]
+    pub fn is_space_header_actions_menu_open(&self, space_id: &str) -> bool {
+        self.space_header_actions_menu
+            .as_ref()
+            .is_some_and(|m| m.space_id == space_id)
     }
 
     /// Drops all decoded GPU `RenderImage`s (emoji/stickers + active video viewport textures)
@@ -2415,6 +2474,47 @@ impl RatrixShell {
 
     pub fn close_room_header_actions_menu(&mut self, cx: &mut Context<Self>) {
         if self.room_header_actions_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_space_header_actions_menu(
+        &mut self,
+        space_id: String,
+        space_name: String,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = space_id.trim();
+        if trimmed.is_empty() || trimmed == SYNTHETIC_DM_SPACE_ID {
+            self.space_header_actions_menu = None;
+            cx.notify();
+            return;
+        }
+        if self
+            .space_header_actions_menu
+            .as_ref()
+            .is_some_and(|menu| menu.space_id == trimmed)
+        {
+            self.space_header_actions_menu = None;
+            cx.notify();
+            return;
+        }
+        self.room_header_actions_menu = None;
+        self.sidebar_room_context_menu = None;
+        self.voice_details_popover = None;
+        self.local_preview.close_context_menu();
+        self.space_header_actions_menu = Some(SpaceHeaderActionsMenuState {
+            space_id: trimmed.to_owned(),
+            space_name,
+            anchor_pos: (x, y),
+        });
+        cx.notify();
+    }
+
+    pub fn close_space_header_actions_menu(&mut self, cx: &mut Context<Self>) {
+        if self.space_header_actions_menu.take().is_some() {
             cx.notify();
         }
     }
@@ -3384,8 +3484,20 @@ impl RatrixShell {
             &self.state,
             room_changed,
         );
-        if self.active_modal == Some(ActiveModal::CustomizeSpace) {
-            let target_space_id = self.customize_space_form.logic.space_id.as_str();
+        if let Some(ref menu) = self.space_header_actions_menu {
+            let menu_space_id = menu.space_id.as_str();
+            let valid = self.state.active_space_id == menu_space_id
+                && self
+                    .state
+                    .spaces
+                    .iter()
+                    .any(|s| s.id == menu_space_id && !s.is_synthetic_dm_bucket);
+            if !valid {
+                self.space_header_actions_menu = None;
+            }
+        }
+        if self.active_modal == Some(ActiveModal::SpaceSettings) {
+            let target_space_id = self.space_settings_form.logic.space_id.clone();
             let space_still_exists = !target_space_id.is_empty()
                 && target_space_id != SYNTHETIC_DM_SPACE_ID
                 && self
@@ -3394,9 +3506,13 @@ impl RatrixShell {
                     .iter()
                     .any(|s| s.id == target_space_id && !s.is_synthetic_dm_bucket);
             if !space_still_exists {
-                self.customize_space_form.reset(cx);
+                self.space_settings_form.reset(cx);
                 self.active_modal = None;
                 self.restore_workspace_focus(window, cx);
+            } else if let Some(snapshot) = self.state.space_settings_for(&target_space_id).cloned()
+            {
+                self.space_settings_form
+                    .hydrate_from_snapshot(&snapshot, cx);
             }
         }
         if self.active_modal == Some(ActiveModal::RoomSettings) {
@@ -3474,7 +3590,8 @@ impl RatrixShell {
             self.active_modal = None;
             self.dm_modal_form.reset(cx);
             self.create_space_form.reset(cx);
-            self.customize_space_form.reset(cx);
+            self.space_settings_form.reset(cx);
+            self.space_header_actions_menu = None;
             self.room_settings_form.reset(cx);
             self.user_profile_target = None;
             self.recovery_reset_confirm.cancel();
@@ -4030,63 +4147,93 @@ impl RatrixShell {
         }
     }
 
-    pub fn open_customize_space_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_space_settings_modal(
+        &mut self,
+        space_id: String,
+        initial_tab: SpaceSettingsTab,
+        focus_create_channel: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
             return;
         }
-        let active_space_id = self.state.active_space_id.clone();
-        if active_space_id.is_empty() || active_space_id == SYNTHETIC_DM_SPACE_ID {
+        let trimmed = space_id.trim().to_owned();
+        if trimmed.is_empty() || trimmed == SYNTHETIC_DM_SPACE_ID {
             return;
         }
         let Some(space) = self
             .state
             .spaces
             .iter()
-            .find(|s| s.id == active_space_id && !s.is_synthetic_dm_bucket)
+            .find(|s| s.id == trimmed && !s.is_synthetic_dm_bucket)
+            .cloned()
         else {
             return;
         };
-        let space_name = space.name.clone();
-        let space_topic = self
-            .state
-            .space_topic(&active_space_id)
-            .unwrap_or("")
-            .to_owned();
+        let space_topic = self.state.space_topic(&trimmed).unwrap_or("").to_owned();
+        let snapshot = self.state.space_settings_for(&trimmed).cloned();
+
+        self.space_header_actions_menu = None;
+        self.room_header_actions_menu = None;
+        self.sidebar_room_context_menu = None;
+        self.voice_details_popover = None;
+        self.local_preview.close_context_menu();
         self.user_profile_target = None;
         self.emoji_picker.open_target = None;
-        self.customize_space_form
-            .open_for_space(active_space_id, space_name, space_topic, cx);
-        self.active_modal = Some(ActiveModal::CustomizeSpace);
-        self.customize_space_form.focus_initial(window, cx);
+
+        self.space_settings_form.open_for_space(
+            trimmed.clone(),
+            initial_tab,
+            Some(&space),
+            &space_topic,
+            snapshot.as_ref(),
+            cx,
+        );
+        self.active_modal = Some(ActiveModal::SpaceSettings);
+        if focus_create_channel || initial_tab == SpaceSettingsTab::Channels {
+            self.space_settings_form.focus_create_channel(window, cx);
+        } else {
+            self.space_settings_form.focus_profile(window, cx);
+        }
+        self.dispatch(CoreCommand::FetchSpaceSettings { space_id: trimmed });
         cx.notify();
     }
 
-    pub fn submit_customize_space_profile(&mut self, cx: &mut Context<Self>) {
+    pub fn submit_space_settings_profile(&mut self, cx: &mut Context<Self>) {
+        let space_id = self.space_settings_form.logic.space_id.clone();
+        let snapshot = self.state.space_settings_for(&space_id);
+        let can_edit = can_edit_space_profile(snapshot);
+        let busy = is_space_settings_busy(snapshot);
         let name_raw = self
-            .customize_space_form
+            .space_settings_form
             .name_input
             .read(cx)
             .text()
             .to_owned();
         let topic_raw = self
-            .customize_space_form
+            .space_settings_form
             .topic_input
             .read(cx)
             .text()
             .to_owned();
         if let Ok(cmd) = self
-            .customize_space_form
+            .space_settings_form
             .logic
-            .prepare_save_profile(&name_raw, &topic_raw)
+            .prepare_save_profile(&name_raw, &topic_raw, can_edit, busy)
         {
             self.dispatch(cmd);
         }
         cx.notify();
     }
 
-    pub fn pick_space_avatar(&mut self, cx: &mut Context<Self>) {
-        let space_id = self.customize_space_form.logic.space_id.clone();
-        if space_id.is_empty() || space_id == SYNTHETIC_DM_SPACE_ID {
+    pub fn pick_space_settings_avatar(&mut self, cx: &mut Context<Self>) {
+        let space_id = self.space_settings_form.logic.space_id.clone();
+        let snapshot = self.state.space_settings_for(&space_id);
+        if !can_edit_space_profile(snapshot)
+            || space_id.is_empty()
+            || space_id == SYNTHETIC_DM_SPACE_ID
+        {
             return;
         }
         let paths_rx = cx.prompt_for_paths(PathPromptOptions {
@@ -4113,14 +4260,14 @@ impl RatrixShell {
                 if !space_still_exists {
                     return;
                 }
-                shell.dispatch(CoreCommand::SetSpaceAvatar {
+                shell.dispatch_desktop(DesktopCommand::ReadSpaceAvatarFile {
                     space_id: space_id.clone(),
                     path,
                 });
-                if shell.customize_space_form.logic.space_id == space_id {
-                    shell.customize_space_form.logic.validation_error = None;
-                    shell.customize_space_form.logic.status_notice =
-                        Some("Space avatar update sent.".to_owned());
+                if shell.space_settings_form.logic.space_id == space_id {
+                    shell.space_settings_form.logic.profile_error = None;
+                    shell.space_settings_form.logic.avatar_notice =
+                        Some("Reading selected avatar image...".to_owned());
                     cx.notify();
                 }
             });
@@ -4128,8 +4275,10 @@ impl RatrixShell {
         .detach();
     }
 
-    pub fn confirm_leave_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.customize_space_form.logic.confirm_leave_command() {
+    pub fn confirm_leave_space_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let space_id = self.space_settings_form.logic.space_id.clone();
+        let busy = is_space_settings_busy(self.state.space_settings_for(&space_id));
+        match self.space_settings_form.logic.confirm_leave_command(busy) {
             Ok(cmd) => {
                 self.dispatch(cmd);
                 self.close_modal(window, cx);
@@ -4138,6 +4287,135 @@ impl RatrixShell {
                 cx.notify();
             }
         }
+    }
+
+    pub fn submit_space_settings_create_channel(&mut self, cx: &mut Context<Self>) {
+        let space_id = self.space_settings_form.logic.space_id.clone();
+        let snapshot = self.state.space_settings_for(&space_id);
+        let can_manage = can_manage_space_children(snapshot);
+        let busy = is_space_settings_busy(snapshot);
+        let name_raw = self
+            .space_settings_form
+            .new_channel_name_input
+            .read(cx)
+            .text()
+            .to_owned();
+        let topic_raw = self
+            .space_settings_form
+            .new_channel_topic_input
+            .read(cx)
+            .text()
+            .to_owned();
+        if let Ok(cmd) = self
+            .space_settings_form
+            .logic
+            .prepare_create_channel(&name_raw, &topic_raw, can_manage, busy)
+        {
+            self.space_settings_form
+                .new_channel_name_input
+                .update(cx, |inp, cx| inp.clear(cx));
+            self.space_settings_form
+                .new_channel_topic_input
+                .update(cx, |inp, cx| inp.clear(cx));
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn dispatch_space_add_existing_room(&mut self, room_id: String, cx: &mut Context<Self>) {
+        let space_id = self.space_settings_form.logic.space_id.clone();
+        let snapshot = self.state.space_settings_for(&space_id).cloned();
+        let can_manage = can_manage_space_children(snapshot.as_ref());
+        let busy = is_space_settings_busy(snapshot.as_ref());
+        let children = snapshot
+            .as_ref()
+            .map(|s| s.children.as_slice())
+            .unwrap_or(&[]);
+        if let Ok(cmd) = self.space_settings_form.logic.prepare_add_existing_room(
+            &room_id,
+            &self.state.spaces,
+            children,
+            can_manage,
+            busy,
+        ) {
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn submit_space_settings_add_raw_room(&mut self, cx: &mut Context<Self>) {
+        let raw_id = self
+            .space_settings_form
+            .add_room_id_input
+            .read(cx)
+            .text()
+            .to_owned();
+        let space_id = self.space_settings_form.logic.space_id.clone();
+        let snapshot = self.state.space_settings_for(&space_id).cloned();
+        let can_manage = can_manage_space_children(snapshot.as_ref());
+        let busy = is_space_settings_busy(snapshot.as_ref());
+        let children = snapshot
+            .as_ref()
+            .map(|s| s.children.as_slice())
+            .unwrap_or(&[]);
+        if let Ok(cmd) = self.space_settings_form.logic.prepare_add_existing_room(
+            &raw_id,
+            &self.state.spaces,
+            children,
+            can_manage,
+            busy,
+        ) {
+            self.space_settings_form
+                .add_room_id_input
+                .update(cx, |inp, cx| inp.clear(cx));
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn dispatch_space_reorder_child(&mut self, child_room_id: String, new_index: usize) {
+        let space_id = self.space_settings_form.logic.space_id.clone();
+        let snapshot = self.state.space_settings_for(&space_id);
+        if !can_manage_space_children(snapshot) {
+            return;
+        }
+        self.dispatch(CoreCommand::ReorderSpaceChild {
+            space_id,
+            child_room_id,
+            new_index,
+        });
+    }
+
+    pub fn dispatch_space_toggle_child_suggested(
+        &mut self,
+        child_room_id: String,
+        suggested: bool,
+    ) {
+        let space_id = self.space_settings_form.logic.space_id.clone();
+        let snapshot = self.state.space_settings_for(&space_id);
+        if !can_manage_space_children(snapshot) {
+            return;
+        }
+        self.dispatch(CoreCommand::SetSpaceChildSuggested {
+            space_id,
+            child_room_id,
+            suggested,
+        });
+    }
+
+    pub fn confirm_space_remove_child(&mut self, cx: &mut Context<Self>) {
+        let space_id = self.space_settings_form.logic.space_id.clone();
+        let snapshot = self.state.space_settings_for(&space_id);
+        let can_manage = can_manage_space_children(snapshot);
+        let busy = is_space_settings_busy(snapshot);
+        if let Ok(cmd) = self
+            .space_settings_form
+            .logic
+            .confirm_remove_child_command(can_manage, busy)
+        {
+            self.dispatch(cmd);
+        }
+        cx.notify();
     }
 
     pub fn open_room_settings_modal(
@@ -4385,8 +4663,8 @@ impl RatrixShell {
             Some(ActiveModal::CreateSpace) => {
                 self.create_space_form.reset(cx);
             }
-            Some(ActiveModal::CustomizeSpace) => {
-                self.customize_space_form.reset(cx);
+            Some(ActiveModal::SpaceSettings) => {
+                self.space_settings_form.reset(cx);
             }
             Some(ActiveModal::RoomSettings) => {
                 self.room_settings_form.reset(cx);
@@ -4423,6 +4701,7 @@ impl RatrixShell {
         let ctx = EscapeContext {
             sidebar_room_context_menu_open: self.sidebar_room_context_menu.is_some(),
             room_header_actions_menu_open: self.room_header_actions_menu.is_some(),
+            space_header_actions_menu_open: self.space_header_actions_menu.is_some(),
             voice_details_popover_open: self.voice_details_popover.is_some(),
             preview_context_menu_open: self.local_preview.context_menu_pos.is_some(),
             member_moderation_confirm_open: self
@@ -4456,6 +4735,7 @@ impl RatrixShell {
         match action {
             EscapeAction::CloseSidebarRoomContextMenu => self.close_sidebar_room_context_menu(cx),
             EscapeAction::CloseRoomHeaderActionsMenu => self.close_room_header_actions_menu(cx),
+            EscapeAction::CloseSpaceHeaderActionsMenu => self.close_space_header_actions_menu(cx),
             EscapeAction::CloseVoiceDetailsPopover => self.close_voice_details_popover(cx),
             EscapeAction::ClosePreviewContextMenu => self.close_local_preview_context_menu(cx),
             EscapeAction::CancelMemberModeration => self.cancel_member_moderation(cx),
@@ -6039,7 +6319,7 @@ impl Render for RatrixShell {
             Some(ActiveModal::RoomManager) => Some(render_room_modal(self, cx)),
             Some(ActiveModal::DirectMessage) => Some(render_dm_modal(self, cx)),
             Some(ActiveModal::CreateSpace) => Some(render_create_space_modal(self, cx)),
-            Some(ActiveModal::CustomizeSpace) => Some(render_customize_space_modal(self, cx)),
+            Some(ActiveModal::SpaceSettings) => Some(render_space_settings_modal(self, cx)),
             Some(ActiveModal::RoomSettings) => Some(render_room_settings_modal(self, cx)),
             None => None,
         };
@@ -6052,6 +6332,7 @@ impl Render for RatrixShell {
         let local_preview_ctx_overlay = render_local_preview_context_menu(self, window, cx);
         let sidebar_room_ctx_overlay = render_sidebar_room_context_menu(self, window, cx);
         let room_header_actions_overlay = render_room_header_actions_popover(self, window, cx);
+        let space_header_actions_overlay = render_space_header_actions_popover(self, window, cx);
         let voice_details_overlay = render_voice_details_popover(self, window, cx);
         let member_action_overlay = render_member_action_popover(self, window, cx);
         let pinned_popover_overlay = render_pinned_messages_popover(self, window, cx);
@@ -6459,6 +6740,8 @@ impl Render for RatrixShell {
             .children(sidebar_room_ctx_overlay)
             // Optional monochrome [...] Room Actions popover
             .children(room_header_actions_overlay)
+            // Optional monochrome [*] Space Actions popover
+            .children(space_header_actions_overlay)
             // Optional monochrome Voice Connection Details popover
             .children(voice_details_overlay)
             // Optional monochrome Room Member Action popover
@@ -7188,6 +7471,52 @@ pub fn run_app_with_options(
                             });
                         }
                     }
+                    DesktopEvent::SpaceAvatarFileLoaded {
+                        space_id,
+                        data,
+                        mime_type,
+                    } => {
+                        let active_window = cx
+                            .try_global::<ForegroundCoordinator>()
+                            .and_then(|c| c.active_window);
+                        if let Some(handle) = active_window {
+                            let _ = handle.update(cx, |shell, _window, cx| {
+                                let space_still_exists = shell
+                                    .state
+                                    .spaces
+                                    .iter()
+                                    .any(|s| s.id == space_id && !s.is_synthetic_dm_bucket);
+                                if !space_still_exists {
+                                    return;
+                                }
+                                shell.dispatch(CoreCommand::UpdateSpaceAvatar {
+                                    space_id: space_id.clone(),
+                                    data,
+                                    mime_type,
+                                });
+                                if shell.space_settings_form.logic.space_id == space_id {
+                                    shell.space_settings_form.logic.profile_error = None;
+                                    shell.space_settings_form.logic.avatar_notice =
+                                        Some("Space avatar update sent.".to_owned());
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }
+                    DesktopEvent::SpaceAvatarFileReadFailed { space_id, reason } => {
+                        let active_window = cx
+                            .try_global::<ForegroundCoordinator>()
+                            .and_then(|c| c.active_window);
+                        if let Some(handle) = active_window {
+                            let _ = handle.update(cx, |shell, _window, cx| {
+                                if shell.space_settings_form.logic.space_id == space_id {
+                                    shell.space_settings_form.logic.avatar_notice = None;
+                                    shell.space_settings_form.logic.profile_error = Some(reason);
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }
                     DesktopEvent::AudioPlaybackProgress {
                         room_id,
                         event_id,
@@ -7347,6 +7676,7 @@ mod tests {
         let mut ctx = EscapeContext {
             sidebar_room_context_menu_open: true,
             room_header_actions_menu_open: true,
+            space_header_actions_menu_open: true,
             voice_details_popover_open: true,
             preview_context_menu_open: true,
             member_moderation_confirm_open: true,
@@ -7379,6 +7709,12 @@ mod tests {
             Some(EscapeAction::CloseRoomHeaderActionsMenu)
         );
         ctx.room_header_actions_menu_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::CloseSpaceHeaderActionsMenu)
+        );
+        ctx.space_header_actions_menu_open = false;
 
         assert_eq!(
             resolve_escape_action(&ctx),

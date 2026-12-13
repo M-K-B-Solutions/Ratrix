@@ -80,6 +80,23 @@ impl DesktopMediaHost {
         });
     }
 
+    pub fn handle_read_space_avatar(&self, space_id: String, path: PathBuf) {
+        let evt_tx = self.evt_tx.clone();
+        tokio::task::spawn_blocking(move || match read_and_validate_space_avatar_file(&path) {
+            Ok((data, mime_type)) => {
+                let _ = evt_tx.try_send(DesktopEvent::SpaceAvatarFileLoaded {
+                    space_id,
+                    data,
+                    mime_type,
+                });
+            }
+            Err(reason) => {
+                let _ =
+                    evt_tx.try_send(DesktopEvent::SpaceAvatarFileReadFailed { space_id, reason });
+            }
+        });
+    }
+
     pub fn handle_play_audio(
         &mut self,
         room_id: String,
@@ -327,6 +344,24 @@ async fn play_audio_task_with_device<D: LocalAudioDevice>(
     }
 }
 
+/// Reads and validates a local Space avatar image file (PNG, JPEG, or WebP, max 8 MiB).
+pub fn read_and_validate_space_avatar_file(
+    path: &std::path::Path,
+) -> Result<(Vec<u8>, String), String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("Failed to inspect selected avatar file: {e}"))?;
+    if meta.len() > ratrix_core::MAX_SPACE_AVATAR_BYTES as u64 {
+        return Err(format!(
+            "Space avatar image must be {} MiB or smaller.",
+            ratrix_core::MAX_SPACE_AVATAR_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("Failed to read selected avatar file: {e}"))?;
+    let mime_type = ratrix_core::validate_space_avatar_bytes(&bytes)?;
+    Ok((bytes, mime_type.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{atomic::AtomicBool, Arc};
@@ -458,5 +493,23 @@ mod tests {
             err_evt,
             DesktopEvent::AudioPlaybackFinished { error: Some(_), .. }
         ));
+    }
+
+    #[test]
+    fn read_and_validate_space_avatar_file_accepts_png_and_rejects_invalid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let valid_path = dir.path().join("avatar.png");
+        let mut png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png_bytes.extend_from_slice(&[0u8; 16]);
+        std::fs::write(&valid_path, &png_bytes).expect("write png");
+
+        let (bytes, mime) =
+            super::read_and_validate_space_avatar_file(&valid_path).expect("valid png");
+        assert_eq!(bytes, png_bytes);
+        assert_eq!(mime, "image/png");
+
+        let invalid_path = dir.path().join("not_image.txt");
+        std::fs::write(&invalid_path, b"not an image").expect("write txt");
+        assert!(super::read_and_validate_space_avatar_file(&invalid_path).is_err());
     }
 }

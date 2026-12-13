@@ -1,0 +1,2182 @@
+//! Sharp `0px` monochrome Space Settings Modal (`Profile & Avatar` + `Channels` management).
+
+use gpui::{
+    div, prelude::*, px, AnyElement, App, Context, Entity, Focusable, FontWeight, MouseButton,
+    SharedString, Window,
+};
+use ratrix_core::{
+    validate_room_id, CoreCommand, RoomItem, RoomKind, SpaceChannelKind, SpaceChildInfo, SpaceItem,
+    SpaceSettingsSnapshot, SYNTHETIC_DM_SPACE_ID,
+};
+use ratrix_theme::{palette, spacing, typography};
+
+use crate::{
+    components::text_input::{InputEvent, MonoTextInput},
+    shell::RatrixShell,
+    style::{
+        modal_scrim_bg, mono_avatar_tile, mono_cta_button, mono_framed_action_button,
+        mono_ghost_button, mono_hairline_h, mono_modal_header, mono_rgb, mono_section_overline,
+        mono_toggle_button,
+    },
+};
+
+const SPACE_SETTINGS_MODAL_WIDTH: f32 = 740.0;
+const SPACE_SETTINGS_MODAL_HEIGHT: f32 = 560.0;
+const SPACE_SETTINGS_NAV_WIDTH: f32 = 176.0;
+const MAX_SPACE_NAME_CHARS: usize = 128;
+const MAX_CHANNEL_NAME_CHARS: usize = 128;
+
+/// Active navigation tab in `SpaceSettingsModal`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SpaceSettingsTab {
+    #[default]
+    Profile,
+    Channels,
+}
+
+impl SpaceSettingsTab {
+    pub const ALL: [Self; 2] = [Self::Profile, Self::Channels];
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Profile => "Profile & Avatar",
+            Self::Channels => "Channels",
+        }
+    }
+}
+
+/// Returns `true` when the cached snapshot has an in-flight Space mutation/fetch.
+#[inline]
+pub fn is_space_settings_busy(snapshot: Option<&SpaceSettingsSnapshot>) -> bool {
+    snapshot.is_some_and(|s| s.busy)
+}
+
+/// Returns `true` when the user has permission to edit Space profile/avatar and no op is busy.
+#[inline]
+pub fn can_edit_space_profile(snapshot: Option<&SpaceSettingsSnapshot>) -> bool {
+    snapshot.is_some_and(|s| s.can_edit_profile && !s.busy)
+}
+
+/// Returns `true` when the user has permission to manage `m.space.child` entries and no op is busy.
+#[inline]
+pub fn can_manage_space_children(snapshot: Option<&SpaceSettingsSnapshot>) -> bool {
+    snapshot.is_some_and(|s| s.can_manage_children && !s.busy)
+}
+
+/// Returns `true` when the Space header quick-action `[+ CREATE CHANNEL]` should be enabled.
+///
+/// Enabled when permissions are not yet fetched (`None` or the initial `FetchSpaceSettings`
+/// placeholder before `SpaceSettingsLoaded` arrives), and respects `can_manage_children` once loaded.
+#[inline]
+pub fn can_quick_create_channel(snapshot: Option<&SpaceSettingsSnapshot>) -> bool {
+    match snapshot {
+        None => true,
+        Some(s)
+            if s.busy && !s.can_manage_children && !s.can_edit_profile && s.children.is_empty() =>
+        {
+            true
+        }
+        Some(s) => s.can_manage_children,
+    }
+}
+
+/// Returns `true` when the child at `idx` can be moved up (`idx > 0`, permitted, not busy).
+#[inline]
+pub const fn can_move_child_up(idx: usize, can_manage: bool, busy: bool) -> bool {
+    can_manage && !busy && idx > 0
+}
+
+/// Returns `true` when the child at `idx` can be moved down (`idx + 1 < len`, permitted, not busy).
+#[inline]
+pub const fn can_move_child_down(idx: usize, len: usize, can_manage: bool, busy: bool) -> bool {
+    can_manage && !busy && idx + 1 < len
+}
+
+/// Target index when moving child at `idx` up by one slot.
+#[inline]
+pub const fn reorder_up_target(idx: usize) -> Option<usize> {
+    idx.checked_sub(1)
+}
+
+/// Target index when moving child at `idx` down by one slot.
+#[inline]
+pub const fn reorder_down_target(idx: usize, len: usize) -> Option<usize> {
+    if idx + 1 < len {
+        Some(idx + 1)
+    } else {
+        None
+    }
+}
+
+/// Filters joined non-DM, non-invited rooms that are candidates to add to `space_id`:
+/// excludes `space_id` itself, any other Space ID in `spaces`, and any room already in `current_children`.
+pub fn filter_addable_existing_rooms<'a>(
+    space_id: &str,
+    spaces: &[SpaceItem],
+    rooms: &'a [RoomItem],
+    current_children: &[SpaceChildInfo],
+) -> Vec<&'a RoomItem> {
+    let mut candidates: Vec<&'a RoomItem> = rooms
+        .iter()
+        .filter(|room| {
+            !room.is_direct
+                && !room.is_invited
+                && room.id != space_id
+                && !spaces.iter().any(|s| s.id == room.id)
+                && !current_children.iter().any(|c| c.room_id == room.id)
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    candidates
+}
+
+/// Pure, GPUI-free form, hydration, validation, and confirmation state for `SpaceSettingsModal`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceSettingsFormState {
+    pub space_id: String,
+    pub active_tab: SpaceSettingsTab,
+    pub initial_name: String,
+    pub initial_topic: String,
+    pub profile_hydrated_from_snapshot: bool,
+    pub profile_dirty: bool,
+    pub profile_error: Option<String>,
+    pub profile_notice: Option<String>,
+    pub avatar_notice: Option<String>,
+    pub confirm_leave: bool,
+    pub new_channel_kind: SpaceChannelKind,
+    pub new_channel_encrypted: bool,
+    pub new_channel_suggested: bool,
+    pub create_channel_error: Option<String>,
+    pub add_existing_suggested: bool,
+    pub add_existing_error: Option<String>,
+    pub pending_remove_child_id: Option<String>,
+}
+
+impl Default for SpaceSettingsFormState {
+    fn default() -> Self {
+        Self {
+            space_id: String::new(),
+            active_tab: SpaceSettingsTab::Profile,
+            initial_name: String::new(),
+            initial_topic: String::new(),
+            profile_hydrated_from_snapshot: false,
+            profile_dirty: false,
+            profile_error: None,
+            profile_notice: None,
+            avatar_notice: None,
+            confirm_leave: false,
+            new_channel_kind: SpaceChannelKind::Text,
+            new_channel_encrypted: true,
+            new_channel_suggested: false,
+            create_channel_error: None,
+            add_existing_suggested: false,
+            add_existing_error: None,
+            pending_remove_child_id: None,
+        }
+    }
+}
+
+impl SpaceSettingsFormState {
+    /// Initializes modal state for `space_id`, using a cached snapshot if available or falling back
+    /// to Space metadata while `FetchSpaceSettings` loads. Returns `(initial_name, initial_topic)`.
+    pub fn open_for_space(
+        &mut self,
+        space_id: String,
+        initial_tab: SpaceSettingsTab,
+        space: Option<&SpaceItem>,
+        space_topic: &str,
+        snapshot: Option<&SpaceSettingsSnapshot>,
+    ) -> (String, String) {
+        self.reset();
+        self.space_id = space_id;
+        self.active_tab = initial_tab;
+
+        if let Some(snap) = snapshot {
+            self.profile_hydrated_from_snapshot = !snap.busy;
+            self.initial_name = snap.name.trim().to_owned();
+            self.initial_topic = snap.topic.trim().to_owned();
+        } else {
+            self.profile_hydrated_from_snapshot = false;
+            self.initial_name = space.map(|s| s.name.trim().to_owned()).unwrap_or_default();
+            self.initial_topic = space_topic.trim().to_owned();
+        }
+
+        (self.initial_name.clone(), self.initial_topic.clone())
+    }
+
+    /// Hydrates live server state from a fresh `SpaceSettingsSnapshot`.
+    ///
+    /// Returns `Some((name, topic))` when profile inputs should be updated (first non-busy snapshot
+    /// arrival or when the user has not dirtied the inputs), and `None` when dirty user edits
+    /// should be preserved.
+    pub fn hydrate_from_snapshot(
+        &mut self,
+        snapshot: &SpaceSettingsSnapshot,
+    ) -> Option<(String, String)> {
+        if self.space_id.is_empty() || self.space_id != snapshot.space_id {
+            return None;
+        }
+
+        if let Some(ref pending_id) = self.pending_remove_child_id {
+            if !snapshot.children.iter().any(|c| &c.room_id == pending_id) {
+                self.pending_remove_child_id = None;
+            }
+        }
+
+        if snapshot.busy {
+            return None;
+        }
+
+        let should_hydrate = !self.profile_hydrated_from_snapshot || !self.profile_dirty;
+        self.profile_hydrated_from_snapshot = true;
+        if should_hydrate {
+            self.initial_name = snapshot.name.trim().to_owned();
+            self.initial_topic = snapshot.topic.trim().to_owned();
+            Some((self.initial_name.clone(), self.initial_topic.clone()))
+        } else {
+            None
+        }
+    }
+
+    /// Switches the active tab and clears transient confirmation/error states.
+    pub fn switch_tab(&mut self, tab: SpaceSettingsTab) {
+        self.active_tab = tab;
+        self.confirm_leave = false;
+        self.pending_remove_child_id = None;
+        self.profile_error = None;
+        self.profile_notice = None;
+        self.create_channel_error = None;
+        self.add_existing_error = None;
+    }
+
+    /// Resets all form, confirmation, and validation state.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Marks profile inputs as user-edited and clears stale profile errors/notices.
+    pub fn on_profile_field_changed(&mut self) {
+        self.profile_dirty = true;
+        self.profile_error = None;
+        self.profile_notice = None;
+    }
+
+    /// Validates profile inputs and produces `CoreCommand::UpdateSpaceProfile`.
+    pub fn prepare_save_profile(
+        &mut self,
+        name_raw: &str,
+        topic_raw: &str,
+        can_edit_profile: bool,
+        busy: bool,
+    ) -> Result<CoreCommand, String> {
+        if busy {
+            let err = "Wait for the current Space operation to finish.".to_owned();
+            self.profile_error = Some(err.clone());
+            self.profile_notice = None;
+            return Err(err);
+        }
+        if !can_edit_profile {
+            let err = "You do not have permission to edit this Space profile.".to_owned();
+            self.profile_error = Some(err.clone());
+            self.profile_notice = None;
+            return Err(err);
+        }
+        if self.space_id.trim().is_empty() || self.space_id == SYNTHETIC_DM_SPACE_ID {
+            let err = "Select a valid Matrix Space to update.".to_owned();
+            self.profile_error = Some(err.clone());
+            self.profile_notice = None;
+            return Err(err);
+        }
+
+        let trimmed_name = name_raw.trim();
+        if trimmed_name.is_empty() {
+            let err = "Space name cannot be empty.".to_owned();
+            self.profile_error = Some(err.clone());
+            self.profile_notice = None;
+            return Err(err);
+        }
+        if trimmed_name.chars().count() > MAX_SPACE_NAME_CHARS {
+            let err = format!("Space name must be {MAX_SPACE_NAME_CHARS} characters or fewer.");
+            self.profile_error = Some(err.clone());
+            self.profile_notice = None;
+            return Err(err);
+        }
+
+        let trimmed_topic = topic_raw.trim();
+        let name_changed = trimmed_name != self.initial_name;
+        let topic_changed = trimmed_topic != self.initial_topic;
+
+        if !name_changed && !topic_changed {
+            let notice = "No profile changes to save.".to_owned();
+            self.profile_error = None;
+            self.profile_notice = Some(notice.clone());
+            return Err(notice);
+        }
+
+        let name = name_changed.then(|| trimmed_name.to_owned());
+        let topic = topic_changed.then(|| trimmed_topic.to_owned());
+
+        self.initial_name = trimmed_name.to_owned();
+        self.initial_topic = trimmed_topic.to_owned();
+        self.profile_dirty = false;
+        self.profile_error = None;
+        self.profile_notice = Some("Space profile update sent.".to_owned());
+
+        Ok(CoreCommand::UpdateSpaceProfile {
+            space_id: self.space_id.clone(),
+            name,
+            topic,
+        })
+    }
+
+    /// Validates Create Channel inputs and produces `CoreCommand::CreateSpaceChannel`.
+    pub fn prepare_create_channel(
+        &mut self,
+        name_raw: &str,
+        topic_raw: &str,
+        can_manage_children: bool,
+        busy: bool,
+    ) -> Result<CoreCommand, String> {
+        if busy {
+            let err = "Wait for the current Space operation to finish.".to_owned();
+            self.create_channel_error = Some(err.clone());
+            return Err(err);
+        }
+        if !can_manage_children {
+            let err = "You do not have permission to create channels in this Space.".to_owned();
+            self.create_channel_error = Some(err.clone());
+            return Err(err);
+        }
+        if self.space_id.trim().is_empty() || self.space_id == SYNTHETIC_DM_SPACE_ID {
+            let err = "Select a valid Matrix Space.".to_owned();
+            self.create_channel_error = Some(err.clone());
+            return Err(err);
+        }
+
+        let trimmed_name = name_raw.trim();
+        if trimmed_name.is_empty() {
+            let err = "Channel name cannot be empty.".to_owned();
+            self.create_channel_error = Some(err.clone());
+            return Err(err);
+        }
+        if trimmed_name.chars().count() > MAX_CHANNEL_NAME_CHARS {
+            let err = format!("Channel name must be {MAX_CHANNEL_NAME_CHARS} characters or fewer.");
+            self.create_channel_error = Some(err.clone());
+            return Err(err);
+        }
+
+        let topic_trimmed = topic_raw.trim();
+        let topic = (!topic_trimmed.is_empty()).then(|| topic_trimmed.to_owned());
+        self.create_channel_error = None;
+
+        Ok(CoreCommand::CreateSpaceChannel {
+            space_id: self.space_id.clone(),
+            name: trimmed_name.to_owned(),
+            topic,
+            kind: self.new_channel_kind,
+            encrypted: self.new_channel_encrypted,
+            suggested: self.new_channel_suggested,
+        })
+    }
+
+    /// Validates a room ID and produces `CoreCommand::AddSpaceChild`.
+    pub fn prepare_add_existing_room(
+        &mut self,
+        room_id_raw: &str,
+        spaces: &[SpaceItem],
+        current_children: &[SpaceChildInfo],
+        can_manage_children: bool,
+        busy: bool,
+    ) -> Result<CoreCommand, String> {
+        if busy {
+            let err = "Wait for the current Space operation to finish.".to_owned();
+            self.add_existing_error = Some(err.clone());
+            return Err(err);
+        }
+        if !can_manage_children {
+            let err = "You do not have permission to add channels to this Space.".to_owned();
+            self.add_existing_error = Some(err.clone());
+            return Err(err);
+        }
+        if self.space_id.trim().is_empty() || self.space_id == SYNTHETIC_DM_SPACE_ID {
+            let err = "Select a valid Matrix Space.".to_owned();
+            self.add_existing_error = Some(err.clone());
+            return Err(err);
+        }
+
+        let valid_child_id = match validate_room_id(room_id_raw) {
+            Ok(id) => id,
+            Err(err) => {
+                self.add_existing_error = Some(err.clone());
+                return Err(err);
+            }
+        };
+        if valid_child_id == self.space_id || spaces.iter().any(|s| s.id == valid_child_id) {
+            let err = "A Space cannot be added as a channel child here.".to_owned();
+            self.add_existing_error = Some(err.clone());
+            return Err(err);
+        }
+        if current_children.iter().any(|c| c.room_id == valid_child_id) {
+            let err = "Room is already a child of this Space.".to_owned();
+            self.add_existing_error = Some(err.clone());
+            return Err(err);
+        }
+
+        self.add_existing_error = None;
+        Ok(CoreCommand::AddSpaceChild {
+            space_id: self.space_id.clone(),
+            child_room_id: valid_child_id,
+            suggested: self.add_existing_suggested,
+        })
+    }
+
+    /// First step of two-step Leave Space confirmation.
+    pub fn request_leave_confirmation(&mut self, busy: bool) -> bool {
+        if busy {
+            return false;
+        }
+        self.confirm_leave = true;
+        self.profile_error = None;
+        true
+    }
+
+    /// Cancels a pending Leave Space confirmation.
+    pub fn cancel_leave_confirmation(&mut self) {
+        self.confirm_leave = false;
+    }
+
+    /// Second step of two-step Leave Space confirmation: emits `CoreCommand::LeaveSpace`.
+    pub fn confirm_leave_command(&mut self, busy: bool) -> Result<CoreCommand, String> {
+        if busy {
+            let err = "Wait for the current Space operation to finish.".to_owned();
+            self.profile_error = Some(err.clone());
+            return Err(err);
+        }
+        if !self.confirm_leave {
+            let err = "Confirm leaving this Space before proceeding.".to_owned();
+            self.profile_error = Some(err.clone());
+            return Err(err);
+        }
+        if self.space_id.trim().is_empty() || self.space_id == SYNTHETIC_DM_SPACE_ID {
+            let err = "Select a valid Matrix Space to leave.".to_owned();
+            self.profile_error = Some(err.clone());
+            self.confirm_leave = false;
+            return Err(err);
+        }
+        self.confirm_leave = false;
+        self.profile_error = None;
+        Ok(CoreCommand::LeaveSpace {
+            space_id: self.space_id.clone(),
+        })
+    }
+
+    /// First step of two-step Remove Child confirmation.
+    pub fn request_remove_child(&mut self, child_room_id: String, can_manage: bool, busy: bool) {
+        if can_manage && !busy {
+            self.pending_remove_child_id = Some(child_room_id);
+        }
+    }
+
+    /// Cancels a pending Remove Child confirmation.
+    pub fn cancel_remove_child(&mut self) {
+        self.pending_remove_child_id = None;
+    }
+
+    /// Second step of two-step Remove Child confirmation: emits `CoreCommand::RemoveSpaceChild`.
+    pub fn confirm_remove_child_command(
+        &mut self,
+        can_manage: bool,
+        busy: bool,
+    ) -> Result<CoreCommand, String> {
+        if busy || !can_manage {
+            return Err("Cannot remove channel right now.".to_owned());
+        }
+        let Some(child_room_id) = self.pending_remove_child_id.take() else {
+            return Err("No channel selected for removal.".to_owned());
+        };
+        if self.space_id.trim().is_empty() || self.space_id == SYNTHETIC_DM_SPACE_ID {
+            return Err("Select a valid Matrix Space.".to_owned());
+        }
+        Ok(CoreCommand::RemoveSpaceChild {
+            space_id: self.space_id.clone(),
+            child_room_id,
+        })
+    }
+}
+
+/// Interactive GPUI modal state for `SpaceSettingsModal`.
+pub struct SpaceSettingsModalState {
+    pub logic: SpaceSettingsFormState,
+    pub name_input: Entity<MonoTextInput>,
+    pub topic_input: Entity<MonoTextInput>,
+    pub new_channel_name_input: Entity<MonoTextInput>,
+    pub new_channel_topic_input: Entity<MonoTextInput>,
+    pub add_room_id_input: Entity<MonoTextInput>,
+}
+
+impl SpaceSettingsModalState {
+    pub fn new(cx: &mut Context<RatrixShell>) -> Self {
+        Self {
+            logic: SpaceSettingsFormState::default(),
+            name_input: cx.new(|cx| MonoTextInput::new("Space name", false, true, cx)),
+            topic_input: cx.new(|cx| MonoTextInput::new("Optional Space topic", false, true, cx)),
+            new_channel_name_input: cx
+                .new(|cx| MonoTextInput::new("Channel name (e.g. engineering)", false, true, cx)),
+            new_channel_topic_input: cx
+                .new(|cx| MonoTextInput::new("Optional channel topic", false, true, cx)),
+            add_room_id_input: cx.new(|cx| MonoTextInput::new("!room_id:server", false, true, cx)),
+        }
+    }
+
+    pub fn open_for_space(
+        &mut self,
+        space_id: String,
+        initial_tab: SpaceSettingsTab,
+        space: Option<&SpaceItem>,
+        space_topic: &str,
+        snapshot: Option<&SpaceSettingsSnapshot>,
+        cx: &mut Context<RatrixShell>,
+    ) {
+        let (name, topic) =
+            self.logic
+                .open_for_space(space_id, initial_tab, space, space_topic, snapshot);
+        self.name_input.update(cx, |inp, cx| inp.set_text(name, cx));
+        self.topic_input
+            .update(cx, |inp, cx| inp.set_text(topic, cx));
+        self.new_channel_name_input
+            .update(cx, |inp, cx| inp.clear(cx));
+        self.new_channel_topic_input
+            .update(cx, |inp, cx| inp.clear(cx));
+        self.add_room_id_input.update(cx, |inp, cx| inp.clear(cx));
+    }
+
+    pub fn hydrate_from_snapshot(
+        &mut self,
+        snapshot: &SpaceSettingsSnapshot,
+        cx: &mut Context<RatrixShell>,
+    ) {
+        if let Some((name, topic)) = self.logic.hydrate_from_snapshot(snapshot) {
+            self.name_input.update(cx, |inp, cx| inp.set_text(name, cx));
+            self.topic_input
+                .update(cx, |inp, cx| inp.set_text(topic, cx));
+        }
+    }
+
+    pub fn focus_profile(&self, window: &mut Window, cx: &mut App) {
+        let handle = self.name_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    }
+
+    pub fn focus_create_channel(&self, window: &mut Window, cx: &mut App) {
+        let handle = self.new_channel_name_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    }
+
+    pub fn reset(&mut self, cx: &mut Context<RatrixShell>) {
+        self.logic.reset();
+        self.name_input.update(cx, |inp, cx| inp.clear(cx));
+        self.topic_input.update(cx, |inp, cx| inp.clear(cx));
+        self.new_channel_name_input
+            .update(cx, |inp, cx| inp.clear(cx));
+        self.new_channel_topic_input
+            .update(cx, |inp, cx| inp.clear(cx));
+        self.add_room_id_input.update(cx, |inp, cx| inp.clear(cx));
+    }
+
+    pub fn handle_profile_field_event(
+        &mut self,
+        idx: usize,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<RatrixShell>,
+    ) -> bool {
+        match event {
+            InputEvent::Changed => {
+                self.logic.on_profile_field_changed();
+                false
+            }
+            InputEvent::TabNext | InputEvent::TabPrev => {
+                let next = (idx + 1) % 2;
+                let handle = if next == 0 {
+                    self.name_input.read(cx).focus_handle(cx)
+                } else {
+                    self.topic_input.read(cx).focus_handle(cx)
+                };
+                window.focus(&handle, cx);
+                false
+            }
+            InputEvent::Submit => true,
+            _ => false,
+        }
+    }
+
+    pub fn handle_create_channel_field_event(
+        &mut self,
+        idx: usize,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<RatrixShell>,
+    ) -> bool {
+        match event {
+            InputEvent::Changed => {
+                self.logic.create_channel_error = None;
+                false
+            }
+            InputEvent::TabNext | InputEvent::TabPrev => {
+                let next = (idx + 1) % 2;
+                let handle = if next == 0 {
+                    self.new_channel_name_input.read(cx).focus_handle(cx)
+                } else {
+                    self.new_channel_topic_input.read(cx).focus_handle(cx)
+                };
+                window.focus(&handle, cx);
+                false
+            }
+            InputEvent::Submit => true,
+            _ => false,
+        }
+    }
+}
+
+pub fn render_space_settings_modal(
+    shell: &RatrixShell,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let state = shell.state();
+    let form = &shell.space_settings_form;
+    let space_id = form.logic.space_id.clone();
+    let space = state.spaces.iter().find(|s| s.id == space_id);
+    let snapshot = state.space_settings_for(&space_id);
+    let busy = is_space_settings_busy(snapshot);
+    let can_edit_profile = snapshot.is_some_and(|s| s.can_edit_profile);
+    let can_manage_children = snapshot.is_some_and(|s| s.can_manage_children);
+    let last_error = snapshot.and_then(|s| s.last_error.clone());
+
+    let display_name = snapshot
+        .map(|s| s.name.clone())
+        .filter(|n| !n.trim().is_empty())
+        .or_else(|| space.map(|s| s.name.clone()))
+        .unwrap_or_else(|| form.logic.initial_name.clone());
+    let display_topic = snapshot
+        .map(|s| s.topic.clone())
+        .or_else(|| state.space_topic(&space_id).map(str::to_owned))
+        .unwrap_or_else(|| form.logic.initial_topic.clone());
+    let avatar_url = snapshot.and_then(|s| s.avatar_url.clone());
+    let space_code = space
+        .map(|s| s.code.clone())
+        .unwrap_or_else(|| SpaceItem::derive_code(&display_name));
+    let children_count = snapshot.map_or(0, |s| s.children.len());
+
+    let active_tab = form.logic.active_tab;
+    let nav_items: Vec<AnyElement> = SpaceSettingsTab::ALL
+        .into_iter()
+        .map(|tab| {
+            let label = if tab == SpaceSettingsTab::Channels && snapshot.is_some() {
+                format!("{} ({children_count})", tab.label())
+            } else {
+                tab.label().to_owned()
+            };
+            render_nav_tab_item(
+                SharedString::from(format!("space-settings-tab-{tab:?}")),
+                label,
+                tab == active_tab,
+                cx.listener(move |this, _, window, cx| {
+                    this.space_settings_form.logic.switch_tab(tab);
+                    match tab {
+                        SpaceSettingsTab::Profile => {
+                            this.space_settings_form.focus_profile(window, cx);
+                        }
+                        SpaceSettingsTab::Channels => {
+                            this.space_settings_form.focus_create_channel(window, cx);
+                        }
+                    }
+                    cx.notify();
+                }),
+            )
+        })
+        .collect();
+
+    let tab_body = match active_tab {
+        SpaceSettingsTab::Profile => render_profile_tab(
+            form,
+            snapshot,
+            &display_name,
+            &display_topic,
+            space_code,
+            avatar_url.as_deref(),
+            can_edit_profile,
+            busy,
+            cx,
+        ),
+        SpaceSettingsTab::Channels => {
+            render_channels_tab(shell, form, snapshot, can_manage_children, busy, cx)
+        }
+    };
+
+    let perm_profile_tag = if snapshot.is_none() {
+        "..."
+    } else if can_edit_profile {
+        "EDIT"
+    } else {
+        "RO"
+    };
+    let perm_children_tag = if snapshot.is_none() {
+        "..."
+    } else if can_manage_children {
+        "MANAGE"
+    } else {
+        "RO"
+    };
+
+    div()
+        .id("space-settings-modal-backdrop")
+        .occlude()
+        .absolute()
+        .inset_0()
+        .bg(modal_scrim_bg())
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(px(spacing::SPACE_6))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.close_modal(window, cx);
+            }),
+        )
+        .child(
+            div()
+                .id("space-settings-modal-panel")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .w(px(SPACE_SETTINGS_MODAL_WIDTH))
+                .h(px(SPACE_SETTINGS_MODAL_HEIGHT))
+                .max_w_full()
+                .max_h_full()
+                .overflow_hidden()
+                .bg(mono_rgb(palette::BG_ELEVATED))
+                .border_1()
+                .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                .flex()
+                .flex_col()
+                .child(div().flex_shrink_0().child(mono_modal_header(
+                    SharedString::from(format!("SPACE SETTINGS · {display_name}")),
+                    "space-settings-modal-close-btn",
+                    cx.listener(|this, _, window, cx| {
+                        this.close_modal(window, cx);
+                    }),
+                )))
+                .when(busy, |panel| {
+                    panel.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(spacing::SPACE_4))
+                            .py(px(spacing::SPACE_1))
+                            .bg(mono_rgb(palette::BG_BASE))
+                            .border_b_1()
+                            .border_color(mono_rgb(palette::BORDER_STRONG))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(mono_rgb(palette::PURE_WHITE))
+                            .child("WORKING..."),
+                    )
+                })
+                .when_some(last_error, |panel, err| {
+                    panel.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(spacing::SPACE_4))
+                            .py(px(spacing::SPACE_2))
+                            .bg(mono_rgb(palette::BG_BASE))
+                            .border_b_1()
+                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                            .child(render_error_banner(err)),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        // Left Navigation Rail
+                        .child(
+                            div()
+                                .w(px(SPACE_SETTINGS_NAV_WIDTH))
+                                .flex_shrink_0()
+                                .h_full()
+                                .bg(mono_rgb(palette::BG_BASE))
+                                .border_r_1()
+                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                .flex()
+                                .flex_col()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .p(px(spacing::SPACE_2))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(spacing::SPACE_1))
+                                        .children(nav_items),
+                                )
+                                .child(
+                                    div()
+                                        .p(px(spacing::SPACE_3))
+                                        .border_t_1()
+                                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(spacing::SPACE_MICRO))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_family(typography::FONT_TABULAR_MONO)
+                                                .text_size(px(typography::TEXT_2XS))
+                                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                                .child(SharedString::from(space_id)),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(typography::FONT_TABULAR_MONO)
+                                                .text_size(px(typography::TEXT_2XS))
+                                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                                .child(SharedString::from(format!(
+                                                    "PROFILE: {perm_profile_tag}"
+                                                ))),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(typography::FONT_TABULAR_MONO)
+                                                .text_size(px(typography::TEXT_2XS))
+                                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                                .child(SharedString::from(format!(
+                                                    "CHANNELS: {perm_children_tag}"
+                                                ))),
+                                        ),
+                                ),
+                        )
+                        // Scrollable Right Content Pane
+                        .child(
+                            div()
+                                .id("space-settings-content-scroll")
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .overflow_y_scroll()
+                                .p(px(spacing::SPACE_4))
+                                .child(tab_body),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_profile_tab(
+    form: &SpaceSettingsModalState,
+    snapshot: Option<&SpaceSettingsSnapshot>,
+    display_name: &str,
+    display_topic: &str,
+    space_code: String,
+    avatar_url: Option<&str>,
+    can_edit_profile: bool,
+    busy: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let can_save = can_edit_space_profile(snapshot);
+    let avatar_subtitle = avatar_url
+        .map(|url| format!("Active: {url}"))
+        .unwrap_or_else(|| "PNG, JPEG, or WebP (max 8 MiB)".to_owned());
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_3))
+        .child(mono_section_overline("SPACE AVATAR"))
+        .child(
+            div()
+                .p(px(spacing::SPACE_2))
+                .bg(mono_rgb(palette::BG_BASE))
+                .border_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_3))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .child(mono_avatar_tile(space_code, 40.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(spacing::SPACE_MICRO))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_SM))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .truncate()
+                                        .child(SharedString::from(display_name.to_owned())),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                                        .truncate()
+                                        .child(SharedString::from(avatar_subtitle)),
+                                ),
+                        ),
+                )
+                .when(can_save, |row| {
+                    row.child(
+                        mono_framed_action_button(
+                            "space-settings-change-avatar-btn",
+                            "[CHANGE AVATAR]",
+                        )
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pick_space_settings_avatar(cx);
+                        })),
+                    )
+                })
+                .when(!can_save, |row| {
+                    row.child(if busy && can_edit_profile {
+                        render_disabled_mono_button(
+                            "space-settings-change-avatar-disabled",
+                            "[CHANGE AVATAR]",
+                        )
+                    } else {
+                        div()
+                            .flex_shrink_0()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child("Read-only")
+                            .into_any_element()
+                    })
+                }),
+        )
+        .when_some(form.logic.avatar_notice.clone(), |col, notice| {
+            col.child(render_status_notice_box(notice))
+        })
+        .child(mono_hairline_h())
+        .child(mono_section_overline("SPACE PROFILE"))
+        .when(snapshot.is_some() && !can_edit_profile && !busy, |col| {
+            col.child(render_status_notice_box(
+                "Read-only: you lack power level to edit Space name, topic, or avatar.".to_owned(),
+            ))
+        })
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_1))
+                .child(render_field_label("SPACE NAME"))
+                .when(can_edit_profile, |f| f.child(form.name_input.clone()))
+                .when(!can_edit_profile, |f| {
+                    f.child(render_readonly_field_box(if display_name.is_empty() {
+                        "—"
+                    } else {
+                        display_name
+                    }))
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_1))
+                .child(render_field_label("SPACE TOPIC"))
+                .when(can_edit_profile, |f| f.child(form.topic_input.clone()))
+                .when(!can_edit_profile, |f| {
+                    f.child(render_readonly_field_box(
+                        if display_topic.trim().is_empty() {
+                            "No topic set."
+                        } else {
+                            display_topic
+                        },
+                    ))
+                }),
+        )
+        .when_some(form.logic.profile_error.clone(), |col, err| {
+            col.child(render_error_banner(err))
+        })
+        .when_some(form.logic.profile_notice.clone(), |col, notice| {
+            col.child(render_status_notice_box(notice))
+        })
+        .when(can_edit_profile, |col| {
+            let save_btn = if can_save {
+                mono_cta_button("space-settings-save-profile-btn", "[SAVE PROFILE]", true)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.submit_space_settings_profile(cx);
+                    }))
+                    .into_any_element()
+            } else {
+                mono_cta_button("space-settings-save-profile-btn", "[SAVE PROFILE]", false)
+                    .into_any_element()
+            };
+            col.child(div().flex().items_center().justify_end().child(save_btn))
+        })
+        .child(mono_hairline_h())
+        .child(render_danger_zone_section(form, busy, cx))
+        .into_any_element()
+}
+
+fn render_danger_zone_section(
+    form: &SpaceSettingsModalState,
+    busy: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let confirm_leave = form.logic.confirm_leave;
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_2))
+        .child(mono_section_overline("DANGER ZONE"))
+        .when(!confirm_leave, |col| {
+            let leave_btn = if busy {
+                render_disabled_mono_button("space-settings-leave-btn", "[LEAVE SPACE]")
+            } else {
+                mono_framed_action_button("space-settings-leave-btn", "[LEAVE SPACE]")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let busy = this
+                            .state()
+                            .space_settings_for(&this.space_settings_form.logic.space_id)
+                            .is_some_and(|s| s.busy);
+                        this.space_settings_form
+                            .logic
+                            .request_leave_confirmation(busy);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            };
+            col.child(
+                div()
+                    .p(px(spacing::SPACE_2))
+                    .bg(mono_rgb(palette::BG_BASE))
+                    .border_1()
+                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(spacing::SPACE_2))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .font_family(typography::FONT_UI_SANS)
+                            .text_size(px(typography::TEXT_XS))
+                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                            .child("Leave this Space. Joined child rooms stay in your room list."),
+                    )
+                    .child(leave_btn),
+            )
+        })
+        .when(confirm_leave, |col| {
+            col.child(
+                div()
+                    .p(px(spacing::SPACE_2))
+                    .bg(mono_rgb(palette::BG_BASE))
+                    .border_l_2()
+                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::SPACE_2))
+                    .child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(mono_rgb(palette::PURE_WHITE))
+                            .child("Confirm leaving this Space?"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                mono_ghost_button("space-settings-leave-cancel-btn", "[CANCEL]")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.space_settings_form.logic.cancel_leave_confirmation();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                mono_cta_button(
+                                    "space-settings-leave-confirm-btn",
+                                    "[CONFIRM LEAVE]",
+                                    !busy,
+                                )
+                                .when(!busy, |btn| {
+                                    btn.on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_leave_space_settings(window, cx);
+                                    }))
+                                }),
+                            ),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_channels_tab(
+    shell: &RatrixShell,
+    form: &SpaceSettingsModalState,
+    snapshot: Option<&SpaceSettingsSnapshot>,
+    can_manage_children: bool,
+    busy: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let state = shell.state();
+    let space_id = form.logic.space_id.clone();
+    let children = snapshot.map(|s| s.children.as_slice()).unwrap_or(&[]);
+    let children_len = children.len();
+    let pending_remove_id = form.logic.pending_remove_child_id.as_deref();
+
+    let child_rows: Vec<AnyElement> = children
+        .iter()
+        .enumerate()
+        .map(|(idx, child)| {
+            render_child_row(
+                idx,
+                children_len,
+                child,
+                can_manage_children,
+                busy,
+                pending_remove_id == Some(child.room_id.as_str()),
+                cx,
+            )
+        })
+        .collect();
+
+    let candidates =
+        filter_addable_existing_rooms(&space_id, &state.spaces, &state.rooms, children);
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_3))
+        .when(snapshot.is_some() && !can_manage_children && !busy, |col| {
+            col.child(render_status_notice_box(
+                "Read-only: you lack power level to manage m.space.child entries.".to_owned(),
+            ))
+        })
+        // 1. Current Children (m.space.child)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_2))
+                        .child(mono_section_overline("SPACE CHANNELS (M.SPACE.CHILD)"))
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(SharedString::from(format!("{children_len} total"))),
+                        ),
+                )
+                .child(
+                    div()
+                        .bg(mono_rgb(palette::BG_BASE))
+                        .border_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .flex()
+                        .flex_col()
+                        .when(child_rows.is_empty(), |box_el| {
+                            box_el.child(
+                                div()
+                                    .p(px(spacing::SPACE_3))
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child(if snapshot.is_none() || busy {
+                                        "Loading Space channels..."
+                                    } else {
+                                        "No channels in this Space yet."
+                                    }),
+                            )
+                        })
+                        .when(!child_rows.is_empty(), |box_el| box_el.children(child_rows)),
+                ),
+        )
+        .when(can_manage_children, |col| {
+            col.child(mono_hairline_h())
+                .child(render_create_channel_panel(form, busy, cx))
+                .child(mono_hairline_h())
+                .child(render_add_existing_room_panel(form, &candidates, busy, cx))
+        })
+        .into_any_element()
+}
+
+fn render_child_row(
+    idx: usize,
+    total_len: usize,
+    child: &SpaceChildInfo,
+    can_manage: bool,
+    busy: bool,
+    confirm_remove: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let kind_badge = if child.is_voice { "[VOICE]" } else { "[TEXT]" };
+    let meta_line = match child.order.as_deref() {
+        Some(ord) if !ord.is_empty() => format!("{} · order: {ord}", child.room_id),
+        _ => child.room_id.clone(),
+    };
+    let can_up = can_move_child_up(idx, can_manage, busy);
+    let can_down = can_move_child_down(idx, total_len, can_manage, busy);
+
+    let room_id_up = child.room_id.clone();
+    let room_id_down = child.room_id.clone();
+    let room_id_suggested = child.room_id.clone();
+    let next_suggested = !child.suggested;
+    let room_id_remove = child.room_id.clone();
+
+    div()
+        .id(SharedString::from(format!(
+            "space-settings-child-row-{idx}"
+        )))
+        .px(px(spacing::SPACE_2))
+        .py(px(spacing::SPACE_2))
+        .border_b_1()
+        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+        .hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_1))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(spacing::SPACE_1))
+                                .border_1()
+                                .border_color(mono_rgb(palette::BORDER_STRONG))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                .child(kind_badge),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .child(SharedString::from(child.name.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                                        .child(SharedString::from(meta_line)),
+                                ),
+                        ),
+                )
+                .when(!can_manage && child.suggested, |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(spacing::SPACE_1))
+                            .bg(mono_rgb(palette::PURE_WHITE))
+                            .text_color(mono_rgb(palette::INVERT_FG))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .font_weight(FontWeight::BOLD)
+                            .child("[SUGGESTED]"),
+                    )
+                })
+                .when(can_manage, |row| {
+                    let up_btn = if can_up {
+                        if let Some(target_idx) = reorder_up_target(idx) {
+                            mono_framed_action_button(
+                                SharedString::from(format!("space-child-up-{idx}")),
+                                "[↑]",
+                            )
+                            .px(px(spacing::SPACE_1))
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.dispatch_space_reorder_child(room_id_up.clone(), target_idx);
+                            }))
+                            .into_any_element()
+                        } else {
+                            render_disabled_mono_button(
+                                SharedString::from(format!("space-child-up-{idx}")),
+                                "[↑]",
+                            )
+                        }
+                    } else {
+                        render_disabled_mono_button(
+                            SharedString::from(format!("space-child-up-{idx}")),
+                            "[↑]",
+                        )
+                    };
+
+                    let down_btn = if can_down {
+                        if let Some(target_idx) = reorder_down_target(idx, total_len) {
+                            mono_framed_action_button(
+                                SharedString::from(format!("space-child-down-{idx}")),
+                                "[↓]",
+                            )
+                            .px(px(spacing::SPACE_1))
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.dispatch_space_reorder_child(room_id_down.clone(), target_idx);
+                            }))
+                            .into_any_element()
+                        } else {
+                            render_disabled_mono_button(
+                                SharedString::from(format!("space-child-down-{idx}")),
+                                "[↓]",
+                            )
+                        }
+                    } else {
+                        render_disabled_mono_button(
+                            SharedString::from(format!("space-child-down-{idx}")),
+                            "[↓]",
+                        )
+                    };
+
+                    let suggested_btn = if busy {
+                        render_disabled_mono_button(
+                            SharedString::from(format!("space-child-sugg-{idx}")),
+                            "[SUGGESTED]",
+                        )
+                    } else {
+                        mono_toggle_button(
+                            SharedString::from(format!("space-child-sugg-{idx}")),
+                            "[SUGGESTED]",
+                            child.suggested,
+                        )
+                        .px(px(spacing::SPACE_1))
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.dispatch_space_toggle_child_suggested(
+                                room_id_suggested.clone(),
+                                next_suggested,
+                            );
+                        }))
+                        .into_any_element()
+                    };
+
+                    let remove_controls = if confirm_remove {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::SPACE_1))
+                            .child(
+                                mono_ghost_button(
+                                    SharedString::from(format!("space-child-rem-cancel-{idx}")),
+                                    "[CANCEL]",
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.space_settings_form.logic.cancel_remove_child();
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                mono_cta_button(
+                                    SharedString::from(format!("space-child-rem-confirm-{idx}")),
+                                    "[CONFIRM]",
+                                    !busy,
+                                )
+                                .when(!busy, |btn| {
+                                    btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_space_remove_child(cx);
+                                    }))
+                                }),
+                            )
+                            .into_any_element()
+                    } else if busy {
+                        render_disabled_mono_button(
+                            SharedString::from(format!("space-child-remove-{idx}")),
+                            "[REMOVE]",
+                        )
+                    } else {
+                        mono_ghost_button(
+                            SharedString::from(format!("space-child-remove-{idx}")),
+                            "[REMOVE]",
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.space_settings_form.logic.request_remove_child(
+                                room_id_remove.clone(),
+                                true,
+                                false,
+                            );
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                    };
+
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::SPACE_1))
+                            .child(up_btn)
+                            .child(down_btn)
+                            .child(suggested_btn)
+                            .child(remove_controls),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+fn render_create_channel_panel(
+    form: &SpaceSettingsModalState,
+    busy: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let kind = form.logic.new_channel_kind;
+    let encrypted = form.logic.new_channel_encrypted;
+    let suggested = form.logic.new_channel_suggested;
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_2))
+        .child(mono_section_overline("CREATE CHANNEL"))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    mono_toggle_button(
+                        "space-settings-new-chan-text",
+                        "[TEXT]",
+                        kind == SpaceChannelKind::Text,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.space_settings_form.logic.new_channel_kind = SpaceChannelKind::Text;
+                        this.space_settings_form.logic.create_channel_error = None;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    mono_toggle_button(
+                        "space-settings-new-chan-voice",
+                        "[VOICE]",
+                        kind == SpaceChannelKind::Voice,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.space_settings_form.logic.new_channel_kind = SpaceChannelKind::Voice;
+                        this.space_settings_form.logic.create_channel_error = None;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    mono_toggle_button(
+                        "space-settings-new-chan-e2ee",
+                        if encrypted {
+                            "[E2EE: ON]"
+                        } else {
+                            "[E2EE: OFF]"
+                        },
+                        encrypted,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let cur = this.space_settings_form.logic.new_channel_encrypted;
+                        this.space_settings_form.logic.new_channel_encrypted = !cur;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    mono_toggle_button(
+                        "space-settings-new-chan-suggested",
+                        if suggested {
+                            "[SUGGESTED: ON]"
+                        } else {
+                            "[SUGGESTED: OFF]"
+                        },
+                        suggested,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let cur = this.space_settings_form.logic.new_channel_suggested;
+                        this.space_settings_form.logic.new_channel_suggested = !cur;
+                        cx.notify();
+                    })),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_1))
+                .child(render_field_label("CHANNEL NAME (REQUIRED)"))
+                .child(form.new_channel_name_input.clone()),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_1))
+                .child(render_field_label("CHANNEL TOPIC (OPTIONAL)"))
+                .child(form.new_channel_topic_input.clone()),
+        )
+        .when_some(form.logic.create_channel_error.clone(), |col, err| {
+            col.child(render_error_banner(err))
+        })
+        .child(
+            div().flex().items_center().justify_end().child(
+                mono_cta_button(
+                    "space-settings-create-channel-btn",
+                    "[CREATE CHANNEL]",
+                    !busy,
+                )
+                .when(!busy, |btn| {
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.submit_space_settings_create_channel(cx);
+                    }))
+                }),
+            ),
+        )
+        .into_any_element()
+}
+
+fn render_add_existing_room_panel(
+    form: &SpaceSettingsModalState,
+    candidates: &[&RoomItem],
+    busy: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let suggested = form.logic.add_existing_suggested;
+    let candidate_rows: Vec<AnyElement> = candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, room)| {
+            let badge = if room.kind == RoomKind::Voice {
+                "[VOICE]"
+            } else {
+                "[TEXT]"
+            };
+            let room_id = room.id.clone();
+            let add_btn = if busy {
+                render_disabled_mono_button(
+                    SharedString::from(format!("space-settings-add-cand-{idx}")),
+                    "[ADD TO SPACE]",
+                )
+            } else {
+                mono_framed_action_button(
+                    SharedString::from(format!("space-settings-add-cand-{idx}")),
+                    "[ADD TO SPACE]",
+                )
+                .flex_shrink_0()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.dispatch_space_add_existing_room(room_id.clone(), cx);
+                }))
+                .into_any_element()
+            };
+
+            div()
+                .id(SharedString::from(format!(
+                    "space-settings-candidate-row-{idx}"
+                )))
+                .px(px(spacing::SPACE_2))
+                .py(px(spacing::SPACE_1))
+                .border_b_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                .child(badge),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                .child(SharedString::from(room.name.clone())),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(160.0))
+                                .truncate()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(SharedString::from(room.id.clone())),
+                        ),
+                )
+                .child(add_btn)
+                .into_any_element()
+        })
+        .collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_2))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .child(mono_section_overline("ADD EXISTING ROOM"))
+                .child(
+                    mono_toggle_button(
+                        "space-settings-add-existing-suggested",
+                        if suggested {
+                            "[SUGGESTED: ON]"
+                        } else {
+                            "[SUGGESTED: OFF]"
+                        },
+                        suggested,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let cur = this.space_settings_form.logic.add_existing_suggested;
+                        this.space_settings_form.logic.add_existing_suggested = !cur;
+                        cx.notify();
+                    })),
+                ),
+        )
+        .child(
+            div()
+                .id("space-settings-candidates-scroll")
+                .max_h(px(150.0))
+                .overflow_y_scroll()
+                .bg(mono_rgb(palette::BG_BASE))
+                .border_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .flex()
+                .flex_col()
+                .when(candidate_rows.is_empty(), |box_el| {
+                    box_el.child(
+                        div()
+                            .p(px(spacing::SPACE_2))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child("No other joined rooms available to add."),
+                    )
+                })
+                .when(!candidate_rows.is_empty(), |box_el| {
+                    box_el.children(candidate_rows)
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(form.add_room_id_input.clone()),
+                )
+                .child(if busy {
+                    render_disabled_mono_button("space-settings-add-raw-room-btn", "[ADD TO SPACE]")
+                } else {
+                    mono_framed_action_button("space-settings-add-raw-room-btn", "[ADD TO SPACE]")
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.submit_space_settings_add_raw_room(cx);
+                        }))
+                        .into_any_element()
+                }),
+        )
+        .when_some(form.logic.add_existing_error.clone(), |col, err| {
+            col.child(render_error_banner(err))
+        })
+        .into_any_element()
+}
+
+fn render_nav_tab_item(
+    id: SharedString,
+    label: String,
+    active: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let base = div()
+        .id(id)
+        .cursor_pointer()
+        .w_full()
+        .px(px(spacing::SPACE_2))
+        .py(px(spacing::SPACE_2))
+        .border_1()
+        .on_click(on_click);
+
+    if active {
+        base.bg(mono_rgb(palette::PURE_WHITE))
+            .text_color(mono_rgb(palette::INVERT_FG))
+            .border_color(mono_rgb(palette::BORDER_BRIGHT))
+            .child(
+                div()
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_XS))
+                    .font_weight(FontWeight::BOLD)
+                    .child(SharedString::from(label)),
+            )
+            .into_any_element()
+    } else {
+        base.bg(mono_rgb(palette::BG_BASE))
+            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+            .hover(|s| {
+                s.bg(mono_rgb(palette::BG_HOVER))
+                    .text_color(mono_rgb(palette::PURE_WHITE))
+                    .border_color(mono_rgb(palette::BORDER_STRONG))
+            })
+            .child(
+                div()
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_XS))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(SharedString::from(label)),
+            )
+            .into_any_element()
+    }
+}
+
+fn render_disabled_mono_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+) -> AnyElement {
+    div()
+        .id(id.into())
+        .flex_shrink_0()
+        .px(px(spacing::SPACE_2))
+        .py(px(spacing::SPACE_1))
+        .bg(mono_rgb(palette::BG_ELEVATED))
+        .text_color(mono_rgb(palette::TEXT_MUTED))
+        .border_1()
+        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+        .font_family(typography::FONT_TABULAR_MONO)
+        .text_size(px(typography::TEXT_XS))
+        .font_weight(FontWeight::BOLD)
+        .whitespace_nowrap()
+        .child(label.into())
+        .into_any_element()
+}
+
+fn render_field_label(label: &'static str) -> AnyElement {
+    div()
+        .font_family(typography::FONT_TABULAR_MONO)
+        .text_size(px(typography::TEXT_2XS))
+        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+        .child(label)
+        .into_any_element()
+}
+
+fn render_readonly_field_box(value: &str) -> AnyElement {
+    div()
+        .px(px(spacing::SPACE_2))
+        .py(px(spacing::SPACE_1))
+        .bg(mono_rgb(palette::BG_BASE))
+        .border_1()
+        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+        .font_family(typography::FONT_TABULAR_MONO)
+        .text_size(px(typography::TEXT_XS))
+        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+        .child(SharedString::from(value.to_owned()))
+        .into_any_element()
+}
+
+fn render_error_banner(msg: String) -> AnyElement {
+    div()
+        .pl(px(spacing::SPACE_3))
+        .pr(px(spacing::SPACE_2))
+        .py(px(spacing::SPACE_2))
+        .bg(mono_rgb(palette::BG_BASE))
+        .border_l_2()
+        .border_color(mono_rgb(palette::BORDER_BRIGHT))
+        .font_family(typography::FONT_TABULAR_MONO)
+        .text_size(px(typography::TEXT_XS))
+        .text_color(mono_rgb(palette::PURE_WHITE))
+        .child(SharedString::from(format!("[ERROR] {msg}")))
+        .into_any_element()
+}
+
+fn render_status_notice_box(msg: String) -> AnyElement {
+    div()
+        .pl(px(spacing::SPACE_3))
+        .pr(px(spacing::SPACE_2))
+        .py(px(spacing::SPACE_2))
+        .bg(mono_rgb(palette::BG_BASE))
+        .border_l_2()
+        .border_color(mono_rgb(palette::BORDER_STRONG))
+        .font_family(typography::FONT_TABULAR_MONO)
+        .text_size(px(typography::TEXT_XS))
+        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+        .child(SharedString::from(msg))
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_space(id: &str, name: &str, child_room_ids: Vec<&str>) -> SpaceItem {
+        SpaceItem {
+            id: id.to_owned(),
+            code: SpaceItem::derive_code(name),
+            name: name.to_owned(),
+            child_room_ids: child_room_ids.into_iter().map(str::to_owned).collect(),
+            is_synthetic_dm_bucket: false,
+        }
+    }
+
+    fn make_room(
+        id: &str,
+        space_id: &str,
+        name: &str,
+        kind: RoomKind,
+        is_direct: bool,
+        is_invited: bool,
+    ) -> RoomItem {
+        RoomItem {
+            id: id.to_owned(),
+            space_id: space_id.to_owned(),
+            name: name.to_owned(),
+            topic: String::new(),
+            kind,
+            is_direct,
+            dm_peer_mxid: None,
+            is_encrypted: true,
+            is_invited,
+            unread_count: 0,
+            active_participants: 0,
+        }
+    }
+
+    fn make_child(room_id: &str, name: &str, is_voice: bool, suggested: bool) -> SpaceChildInfo {
+        SpaceChildInfo {
+            room_id: room_id.to_owned(),
+            name: name.to_owned(),
+            is_voice,
+            order: None,
+            suggested,
+            via: vec!["matrix.org".to_owned()],
+        }
+    }
+
+    fn make_snapshot(
+        space_id: &str,
+        can_edit_profile: bool,
+        can_manage_children: bool,
+        busy: bool,
+    ) -> SpaceSettingsSnapshot {
+        SpaceSettingsSnapshot {
+            space_id: space_id.to_owned(),
+            name: "Ops".to_owned(),
+            topic: "Operations".to_owned(),
+            avatar_url: None,
+            can_edit_profile,
+            can_manage_children,
+            children: vec![make_child("!gen:hs", "general", false, true)],
+            busy,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn reorder_button_enablement_and_target_index_calculation() {
+        // Index 0 in a 3-item list: [↑] disabled, [↓] enabled -> target 1.
+        assert!(!can_move_child_up(0, true, false));
+        assert_eq!(reorder_up_target(0), None);
+        assert!(can_move_child_down(0, 3, true, false));
+        assert_eq!(reorder_down_target(0, 3), Some(1));
+
+        // Middle index 1 in a 3-item list: both [↑] (-> 0) and [↓] (-> 2) enabled.
+        assert!(can_move_child_up(1, true, false));
+        assert_eq!(reorder_up_target(1), Some(0));
+        assert!(can_move_child_down(1, 3, true, false));
+        assert_eq!(reorder_down_target(1, 3), Some(2));
+
+        // Last index 2 in a 3-item list: [↑] enabled (-> 1), [↓] disabled.
+        assert!(can_move_child_up(2, true, false));
+        assert_eq!(reorder_up_target(2), Some(1));
+        assert!(!can_move_child_down(2, 3, true, false));
+        assert_eq!(reorder_down_target(2, 3), None);
+
+        // Single-item and empty lists disable both directions.
+        assert!(!can_move_child_up(0, true, false));
+        assert!(!can_move_child_down(0, 1, true, false));
+        assert_eq!(reorder_down_target(0, 1), None);
+        assert!(!can_move_child_down(0, 0, true, false));
+
+        // Lacking permission or busy disables all reorder buttons.
+        assert!(!can_move_child_up(1, false, false));
+        assert!(!can_move_child_down(1, 3, false, false));
+        assert!(!can_move_child_up(1, true, true));
+        assert!(!can_move_child_down(1, 3, true, true));
+    }
+
+    #[test]
+    fn permission_and_busy_gating_disables_mutations() {
+        assert!(!can_edit_space_profile(None));
+        assert!(!can_manage_space_children(None));
+        assert!(can_quick_create_channel(None));
+
+        // Initial FetchSpaceSettings placeholder keeps quick-create enabled until loaded.
+        let placeholder = SpaceSettingsSnapshot {
+            space_id: "!ops:hs".to_owned(),
+            name: "Ops".to_owned(),
+            topic: String::new(),
+            avatar_url: None,
+            can_edit_profile: false,
+            can_manage_children: false,
+            children: Vec::new(),
+            busy: true,
+            last_error: None,
+        };
+        assert!(can_quick_create_channel(Some(&placeholder)));
+
+        // Loaded read-only snapshot disables profile, child management, and quick-create.
+        let ro = make_snapshot("!ops:hs", false, false, false);
+        assert!(!can_edit_space_profile(Some(&ro)));
+        assert!(!can_manage_space_children(Some(&ro)));
+        assert!(!can_quick_create_channel(Some(&ro)));
+
+        // Loaded editable snapshot enables mutations when idle, disables when busy.
+        let rw_idle = make_snapshot("!ops:hs", true, true, false);
+        assert!(can_edit_space_profile(Some(&rw_idle)));
+        assert!(can_manage_space_children(Some(&rw_idle)));
+        assert!(can_quick_create_channel(Some(&rw_idle)));
+
+        let rw_busy = make_snapshot("!ops:hs", true, true, true);
+        assert!(is_space_settings_busy(Some(&rw_busy)));
+        assert!(!can_edit_space_profile(Some(&rw_busy)));
+        assert!(!can_manage_space_children(Some(&rw_busy)));
+
+        // Form mutation methods reject when !can_* or busy.
+        let mut form = SpaceSettingsFormState::default();
+        form.open_for_space(
+            "!ops:hs".to_owned(),
+            SpaceSettingsTab::Profile,
+            None,
+            "",
+            Some(&rw_idle),
+        );
+        assert!(form
+            .prepare_save_profile("Ops New", "Operations", false, false)
+            .is_err());
+        assert!(form
+            .prepare_save_profile("Ops New", "Operations", true, true)
+            .is_err());
+        assert!(form
+            .prepare_create_channel("voice-1", "", false, false)
+            .is_err());
+        assert!(form
+            .prepare_create_channel("voice-1", "", true, true)
+            .is_err());
+    }
+
+    #[test]
+    fn candidate_existing_room_filtering_excludes_spaces_dms_invites_and_children() {
+        let spaces = vec![
+            SpaceItem::synthetic_dm_bucket(vec!["!dm:hs".to_owned()]),
+            make_space("!space-a:hs", "Alpha", vec!["!child1:hs"]),
+            make_space("!space-b:hs", "Beta", vec!["!other:hs"]),
+        ];
+        let rooms = vec![
+            // Excluded: Space itself & another Space
+            make_room("!space-a:hs", "", "Alpha", RoomKind::Text, false, false),
+            make_room("!space-b:hs", "", "Beta", RoomKind::Text, false, false),
+            // Excluded: DM & invited room
+            make_room(
+                "!dm:hs",
+                SYNTHETIC_DM_SPACE_ID,
+                "Alice",
+                RoomKind::Text,
+                true,
+                false,
+            ),
+            make_room(
+                "!inv:hs",
+                SYNTHETIC_DM_SPACE_ID,
+                "Invited",
+                RoomKind::Text,
+                false,
+                true,
+            ),
+            // Excluded: already a child in snapshot.children
+            make_room(
+                "!child1:hs",
+                "!space-a:hs",
+                "general",
+                RoomKind::Text,
+                false,
+                false,
+            ),
+            // Included candidates
+            make_room(
+                "!z-room:hs",
+                SYNTHETIC_DM_SPACE_ID,
+                "zulu",
+                RoomKind::Text,
+                false,
+                false,
+            ),
+            make_room(
+                "!a-voice:hs",
+                "!space-b:hs",
+                "alpha-voice",
+                RoomKind::Voice,
+                false,
+                false,
+            ),
+        ];
+        let children = vec![make_child("!child1:hs", "general", false, false)];
+
+        let candidates = filter_addable_existing_rooms("!space-a:hs", &spaces, &rooms, &children);
+        let ids: Vec<&str> = candidates.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["!a-voice:hs", "!z-room:hs"]);
+    }
+
+    #[test]
+    fn two_step_leave_space_confirmation_transitions() {
+        let mut form = SpaceSettingsFormState::default();
+        form.open_for_space(
+            "!ops:hs".to_owned(),
+            SpaceSettingsTab::Profile,
+            None,
+            "",
+            None,
+        );
+
+        assert!(!form.confirm_leave);
+        assert!(form.confirm_leave_command(false).is_err());
+
+        // Busy blocks arming.
+        assert!(!form.request_leave_confirmation(true));
+        assert!(!form.confirm_leave);
+
+        // Arm -> cancel -> re-arm -> confirm.
+        assert!(form.request_leave_confirmation(false));
+        assert!(form.confirm_leave);
+        form.cancel_leave_confirmation();
+        assert!(!form.confirm_leave);
+        assert!(form.confirm_leave_command(false).is_err());
+
+        assert!(form.request_leave_confirmation(false));
+        // Busy blocks confirming while armed.
+        assert!(form.confirm_leave_command(true).is_err());
+        assert!(form.confirm_leave);
+
+        let cmd = form.confirm_leave_command(false).unwrap();
+        assert_eq!(
+            cmd,
+            CoreCommand::LeaveSpace {
+                space_id: "!ops:hs".to_owned(),
+            }
+        );
+        assert!(!form.confirm_leave);
+    }
+
+    #[test]
+    fn profile_hydration_preserves_dirty_edits_and_create_channel_builds_command() {
+        let mut form = SpaceSettingsFormState::default();
+        let (init_name, init_topic) = form.open_for_space(
+            "!ops:hs".to_owned(),
+            SpaceSettingsTab::Channels,
+            Some(&make_space("!ops:hs", "Ops", vec![])),
+            "Initial",
+            None,
+        );
+        assert_eq!(init_name, "Ops");
+        assert_eq!(init_topic, "Initial");
+
+        let snap = make_snapshot("!ops:hs", true, true, false);
+        assert_eq!(
+            form.hydrate_from_snapshot(&snap),
+            Some(("Ops".to_owned(), "Operations".to_owned()))
+        );
+
+        // Dirty edits are preserved on subsequent snapshot refreshes.
+        form.on_profile_field_changed();
+        let mut snap2 = snap.clone();
+        snap2.name = "Ops Server".to_owned();
+        assert_eq!(form.hydrate_from_snapshot(&snap2), None);
+
+        // Create voice channel command
+        form.new_channel_kind = SpaceChannelKind::Voice;
+        form.new_channel_encrypted = false;
+        form.new_channel_suggested = true;
+        let cmd = form
+            .prepare_create_channel("  standup ", "  Daily sync ", true, false)
+            .unwrap();
+        assert_eq!(
+            cmd,
+            CoreCommand::CreateSpaceChannel {
+                space_id: "!ops:hs".to_owned(),
+                name: "standup".to_owned(),
+                topic: Some("Daily sync".to_owned()),
+                kind: SpaceChannelKind::Voice,
+                encrypted: false,
+                suggested: true,
+            }
+        );
+    }
+}

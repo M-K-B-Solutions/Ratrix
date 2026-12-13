@@ -32,6 +32,10 @@ pub enum DesktopCommand {
         filename: String,
         data: Arc<[u8]>,
     },
+    ReadSpaceAvatarFile {
+        space_id: String,
+        path: PathBuf,
+    },
     PlayAudioAttachment {
         room_id: String,
         event_id: String,
@@ -56,6 +60,15 @@ pub enum DesktopEvent {
     },
     AttachmentSaveFailed {
         filename: String,
+        reason: String,
+    },
+    SpaceAvatarFileLoaded {
+        space_id: String,
+        data: Vec<u8>,
+        mime_type: String,
+    },
+    SpaceAvatarFileReadFailed {
+        space_id: String,
         reason: String,
     },
     AudioPlaybackProgress {

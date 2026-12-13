@@ -127,9 +127,12 @@ pub fn render_layout_c(
     let dm_modal_open = shell.is_dm_modal_open();
     let room_modal_open = shell.is_room_modal_open();
     let create_space_modal_open = shell.is_create_space_modal_open();
-    let customize_space_modal_open = shell.is_customize_space_modal_open();
+    let space_header_active = shell.is_space_header_actions_menu_open(&active_space_id)
+        || shell.is_space_settings_modal_open();
     let show_customize_space =
         should_show_customize_space_button(&active_space_id, state.active_space());
+    let space_id_for_menu = active_space_id.clone();
+    let space_name_for_menu = space_name.to_owned();
 
     let rtc = shell.rtc_state();
     let call_active = rtc.connection.is_active();
@@ -266,13 +269,21 @@ pub fn render_layout_c(
                                 mono_toggle_button(
                                     "layout-c-customize-space-btn",
                                     "[* SPACE]",
-                                    customize_space_modal_open,
+                                    space_header_active,
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.open_customize_space_modal(window, cx);
-                                    },
-                                )),
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_space_header_actions_menu(
+                                            space_id_for_menu.clone(),
+                                            space_name_for_menu.clone(),
+                                            f32::from(ev.position.x),
+                                            f32::from(ev.position.y),
+                                            cx,
+                                        );
+                                    }),
+                                ),
                             )
                         }),
                 ),

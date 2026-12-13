@@ -471,6 +471,10 @@ pub enum BackendEvent {
     SpaceReady {
         space_id: String,
     },
+    SpaceChannelCreated {
+        space_id: String,
+        room_id: String,
+    },
     RoomEntered {
         room_id: String,
     },

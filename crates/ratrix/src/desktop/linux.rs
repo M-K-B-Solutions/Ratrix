@@ -187,6 +187,9 @@ pub fn start_linux_host(
                 } => {
                     media_host.handle_save_attachment(path, filename, data);
                 }
+                DesktopCommand::ReadSpaceAvatarFile { space_id, path } => {
+                    media_host.handle_read_space_avatar(space_id, path);
+                }
                 DesktopCommand::PlayAudioAttachment {
                     room_id,
                     event_id,

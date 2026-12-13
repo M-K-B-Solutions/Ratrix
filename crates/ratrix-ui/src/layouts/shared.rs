@@ -17,6 +17,7 @@ use crate::{
         build_matrix_permalink, extract_copyable_message_text, format_media_duration_ms,
         is_audio_attachment, MediaAssetView,
     },
+    modals::space_settings_modal::{can_quick_create_channel, SpaceSettingsTab},
     rtc_bridge::{RtcViewCommand, UiCallConnectionState, UiVideoCodec},
     shell::{private_asset_key, AttachmentDownloadStatus, RatrixShell},
     style::{
@@ -4041,6 +4042,168 @@ pub fn render_room_header_actions_popover(
                                             ),
                                         ),
                                 ),
+                        )
+                    }),
+            )
+            .into_any_element(),
+    )
+}
+
+const SPACE_HEADER_ACTIONS_POPOVER_WIDTH: f32 = 228.0;
+const SPACE_HEADER_ACTIONS_POPOVER_HEIGHT: f32 = 120.0;
+
+/// Renders the root-level `[*]` Space Actions popover anchored to the active Space header.
+pub fn render_space_header_actions_popover(
+    shell: &RatrixShell,
+    window: &Window,
+    cx: &mut Context<RatrixShell>,
+) -> Option<AnyElement> {
+    let menu = shell.space_header_actions_menu.as_ref()?;
+    let (raw_x, raw_y) = menu.anchor_pos;
+    let viewport = window.viewport_size();
+    let (x, y) = clamp_context_menu_position(
+        raw_x - SPACE_HEADER_ACTIONS_POPOVER_WIDTH + 24.0,
+        raw_y + 18.0,
+        SPACE_HEADER_ACTIONS_POPOVER_WIDTH,
+        SPACE_HEADER_ACTIONS_POPOVER_HEIGHT,
+        f32::from(viewport.width),
+        f32::from(viewport.height),
+    );
+    let target_space_id = menu.space_id.clone();
+    let space_name = menu.space_name.clone();
+    let can_create_channel =
+        can_quick_create_channel(shell.state().space_settings_for(&target_space_id));
+    let space_id_for_settings = target_space_id.clone();
+    let space_id_for_create = target_space_id;
+
+    Some(
+        div()
+            .id("space-header-actions-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_space_header_actions_menu(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.close_space_header_actions_menu(cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("space-header-actions-popover")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(SPACE_HEADER_ACTIONS_POPOVER_WIDTH))
+                    .bg(mono_rgb(palette::BG_ELEVATED))
+                    .border_1()
+                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                    .p(px(spacing::SPACE_1))
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::SPACE_1))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .px(px(spacing::SPACE_2))
+                            .py(px(spacing::SPACE_MICRO))
+                            .border_b_1()
+                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                            .truncate()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child(SharedString::from(space_name)),
+                    )
+                    .child(
+                        div()
+                            .id("space-header-actions-settings-btn")
+                            .cursor_pointer()
+                            .w_full()
+                            .px(px(spacing::SPACE_2))
+                            .py(px(spacing::SPACE_1))
+                            .bg(mono_rgb(palette::BG_ELEVATED))
+                            .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                            .hover(|s| {
+                                s.bg(mono_rgb(palette::BG_HOVER))
+                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                            })
+                            .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_space_settings_modal(
+                                    space_id_for_settings.clone(),
+                                    SpaceSettingsTab::Profile,
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("[SPACE SETTINGS]"),
+                            ),
+                    )
+                    .when(can_create_channel, |panel| {
+                        panel.child(
+                            div()
+                                .id("space-header-actions-create-channel-btn")
+                                .cursor_pointer()
+                                .w_full()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_1))
+                                .bg(mono_rgb(palette::BG_ELEVATED))
+                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                .hover(|s| {
+                                    s.bg(mono_rgb(palette::BG_HOVER))
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                })
+                                .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_space_settings_modal(
+                                        space_id_for_create.clone(),
+                                        SpaceSettingsTab::Channels,
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("[+ CREATE CHANNEL]"),
+                                ),
+                        )
+                    })
+                    .when(!can_create_channel, |panel| {
+                        panel.child(
+                            div()
+                                .id("space-header-actions-create-channel-disabled")
+                                .w_full()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_1))
+                                .bg(mono_rgb(palette::BG_ELEVATED))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .child("[+ CREATE CHANNEL] (RO)"),
                         )
                     }),
             )

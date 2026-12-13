@@ -16,8 +16,8 @@ use ratrix_theme::{palette, spacing, typography};
 use crate::{
     layouts::{
         layout_a::{
-            partition_sidebar_sections_with_unjoined, render_empty_section_note,
-            render_unjoined_space_room_row, resolve_sidebar_space_title,
+            ordered_rooms_for_space, partition_sidebar_sections_with_unjoined,
+            render_empty_section_note, render_unjoined_space_room_row, resolve_sidebar_space_title,
             should_show_customize_space_button,
         },
         shared::{
@@ -54,10 +54,13 @@ pub fn render_layout_b(
     let show_call_stage = layout_b_shows_call_stage(&rtc.connection);
 
     let active_space_title = resolve_sidebar_space_title(&active_space_id, state.active_space());
+    let active_space_title_for_menu = active_space_title.clone();
+    let active_space_id_for_menu = active_space_id.clone();
     let show_customize_space =
         should_show_customize_space_button(&active_space_id, state.active_space());
     let create_space_modal_open = shell.is_create_space_modal_open();
-    let customize_space_modal_open = shell.is_customize_space_modal_open();
+    let space_header_active = shell.is_space_header_actions_menu_open(&active_space_id)
+        || shell.is_space_settings_modal_open();
     let dm_modal_open = shell.is_dm_modal_open();
     let room_modal_open = shell.is_room_modal_open();
 
@@ -105,9 +108,14 @@ pub fn render_layout_b(
         .iter()
         .map(|inv| inv.room_id.as_str())
         .collect();
-    let active_space_rooms = state
-        .rooms_for_active_space()
-        .filter(|r| !(r.is_invited && pending_invite_ids.contains(r.id.as_str())));
+    let active_space_rooms = ordered_rooms_for_space(
+        &active_space_id,
+        state.active_space(),
+        &state.rooms,
+        is_dm_view,
+    )
+    .into_iter()
+    .filter(|r| !(r.is_invited && pending_invite_ids.contains(r.id.as_str())));
 
     let unjoined_previews = state.unjoined_rooms_for_space(&active_space_id);
     let section_specs = partition_sidebar_sections_with_unjoined(
@@ -264,6 +272,8 @@ pub fn render_layout_b(
             let rows: Vec<AnyElement> = if section.is_empty() {
                 let empty_label = if header == "DIRECT MESSAGES" {
                     "No direct messages yet"
+                } else if header == "CHANNELS" {
+                    "No channels yet"
                 } else {
                     "No rooms yet"
                 };
@@ -295,7 +305,7 @@ pub fn render_layout_b(
                         }))
                         .into_any_element(),
                 ),
-                "ROOMS" => Some(
+                "ROOMS" | "CHANNELS" => Some(
                     mono_toggle_button("layout-b-add-room-btn", "+", room_modal_open)
                         .px(px(6.0))
                         .py(px(1.0))
@@ -438,16 +448,24 @@ pub fn render_layout_b(
                                 mono_toggle_button(
                                     "layout-b-customize-space-btn",
                                     "[*]",
-                                    customize_space_modal_open,
+                                    space_header_active,
                                 )
                                 .px(px(6.0))
                                 .py(px(1.0))
                                 .flex_shrink_0()
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.open_customize_space_modal(window, cx);
-                                    },
-                                )),
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_space_header_actions_menu(
+                                            active_space_id_for_menu.clone(),
+                                            active_space_title_for_menu.clone(),
+                                            f32::from(ev.position.x),
+                                            f32::from(ev.position.y),
+                                            cx,
+                                        );
+                                    }),
+                                ),
                             )
                         }),
                 )
