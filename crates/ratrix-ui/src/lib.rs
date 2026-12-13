@@ -25,7 +25,8 @@ pub mod views;
 
 pub use desktop_bridge::{
     create_desktop_bridge, DesktopBridge, DesktopCommand, DesktopEvent, DesktopWorkerEndpoints,
-    ForegroundTrayInit,
+    ForegroundTrayInit, StagedAttachment, MAX_DROPPED_ATTACHMENTS_PER_BATCH,
+    MAX_STAGED_ATTACHMENT_BYTES,
 };
 pub use modals::settings_modal::SettingsTab;
 pub use rtc_bridge::{

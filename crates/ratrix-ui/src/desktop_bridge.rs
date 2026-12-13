@@ -4,9 +4,66 @@
 //! The thin `ratrix` binary spawns platform backends on Linux (`ksni` + `notify-rust`) and
 //! Windows (`tray-icon` + `notify-rust`) and communicates exclusively via bounded `flume` channels.
 
-use std::{any::Any, path::PathBuf, sync::Arc};
+use std::{
+    any::Any,
+    io::Cursor,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use image::{ImageFormat, ImageReader};
 
 pub const DESKTOP_CHANNEL_CAPACITY: usize = 64;
+
+/// Maximum attachment payload size accepted for clipboard/drag-and-drop staging (32 MiB).
+pub const MAX_STAGED_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum number of files staged from a single drag-and-drop batch.
+pub const MAX_DROPPED_ATTACHMENTS_PER_BATCH: usize = 8;
+
+/// Maximum width or height accepted when decoding staged/clipboard images.
+pub const MAX_STAGED_IMAGE_DIMENSION: u32 = 16_384;
+
+/// Maximum total pixel count accepted when decoding staged/clipboard images.
+pub const MAX_STAGED_IMAGE_PIXELS: u64 = 64_000_000;
+
+/// Staged attachment payload ready for Pass 7J's composer preview tray and send path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedAttachment {
+    pub id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub data: Arc<[u8]>,
+    pub is_image: bool,
+}
+
+impl StagedAttachment {
+    /// Converts this staged attachment into `ratrix_core::CoreCommand::SendAttachment`.
+    pub fn into_send_command(
+        self,
+        room_id: String,
+        thread_root_event_id: Option<String>,
+    ) -> ratrix_core::CoreCommand {
+        ratrix_core::CoreCommand::SendAttachment {
+            room_id,
+            filename: self.filename,
+            mime_type: self.mime_type,
+            bytes: self.data,
+            thread_root_event_id,
+        }
+    }
+}
+
+/// Normalized PNG image bytes and dimensions produced from clipboard paste bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedClipboardImage {
+    pub png_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
 
 /// Opaque main-thread tray guard initializer (used on Windows to register `Shell_NotifyIconW`
 /// directly on GPUI's Win32 message pump without `tokio` or `unsafe` in workspace crates).
@@ -45,11 +102,22 @@ pub enum DesktopCommand {
     },
     TogglePauseAudioAttachment,
     StopAudioAttachment,
+    StageClipboardImage {
+        bytes: Vec<u8>,
+        suggested_filename: Option<String>,
+        format_hint: Option<String>,
+    },
+    StageDroppedPaths {
+        paths: Vec<PathBuf>,
+    },
+    StartVoiceNoteRecording,
+    StopVoiceNoteRecording,
+    CancelVoiceNoteRecording,
     Shutdown,
 }
 
 /// Events emitted by the OS tray & desktop media host back into GPUI's foreground coordinator.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DesktopEvent {
     ShowWindow,
     ToggleWindow,
@@ -82,6 +150,28 @@ pub enum DesktopEvent {
         room_id: String,
         event_id: String,
         error: Option<String>,
+    },
+    AttachmentsStaged {
+        attachments: Vec<StagedAttachment>,
+    },
+    AttachmentStageFailed {
+        errors: Vec<String>,
+    },
+    VoiceNoteRecordingProgress {
+        elapsed_ms: u64,
+        peak_level: f32,
+        preview_bars: Vec<f32>,
+    },
+    VoiceNoteRecorded {
+        filename: String,
+        mime_type: String,
+        duration_ms: u64,
+        waveform: Vec<u16>,
+        data: Vec<u8>,
+    },
+    VoiceNoteRecordingCancelled,
+    VoiceNoteRecordingFailed {
+        message: String,
     },
 }
 
@@ -126,6 +216,129 @@ pub fn create_desktop_bridge(tray_available: bool) -> (DesktopBridge, DesktopWor
         },
         DesktopWorkerEndpoints { cmd_rx, evt_tx },
     )
+}
+
+/// Validates raw clipboard image bytes (PNG/JPEG/WebP/GIF), enforces size & dimension caps,
+/// and normalizes non-PNG images to PNG without touching disk.
+pub fn normalize_clipboard_image_bytes(
+    bytes: &[u8],
+    format_hint: Option<&str>,
+    max_bytes: usize,
+) -> Result<NormalizedClipboardImage, String> {
+    if bytes.is_empty() {
+        return Err("Clipboard image is empty.".to_owned());
+    }
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "Clipboard image exceeds {} MiB limit.",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+
+    let guessed = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Failed reading clipboard image header: {e}"))?;
+    let format = guessed
+        .format()
+        .or_else(|| format_from_hint(format_hint))
+        .ok_or_else(|| {
+            "Unsupported clipboard image format (expected PNG, JPEG, WebP, or GIF).".to_owned()
+        })?;
+
+    let mut dim_reader = ImageReader::new(Cursor::new(bytes));
+    dim_reader.set_format(format);
+    let (width, height) = dim_reader
+        .into_dimensions()
+        .map_err(|e| format!("Invalid clipboard image header: {e}"))?;
+    if width == 0 || height == 0 {
+        return Err("Clipboard image has zero dimensions.".to_owned());
+    }
+    if width > MAX_STAGED_IMAGE_DIMENSION
+        || height > MAX_STAGED_IMAGE_DIMENSION
+        || u64::from(width) * u64::from(height) > MAX_STAGED_IMAGE_PIXELS
+    {
+        return Err(format!(
+            "Clipboard image dimensions ({width}x{height}) exceed safety limit."
+        ));
+    }
+
+    let mut dec_reader = ImageReader::new(Cursor::new(bytes));
+    dec_reader.set_format(format);
+    let decoded = dec_reader
+        .decode()
+        .map_err(|e| format!("Failed decoding clipboard image: {e}"))?;
+
+    let png_bytes = if format == ImageFormat::Png {
+        bytes.to_vec()
+    } else {
+        let mut out = Cursor::new(Vec::new());
+        decoded
+            .write_to(&mut out, ImageFormat::Png)
+            .map_err(|e| format!("Failed encoding clipboard image to PNG: {e}"))?;
+        let vec = out.into_inner();
+        if vec.len() > max_bytes {
+            return Err(format!(
+                "Normalized PNG clipboard image exceeds {} MiB limit.",
+                max_bytes / (1024 * 1024)
+            ));
+        }
+        vec
+    };
+
+    Ok(NormalizedClipboardImage {
+        png_bytes,
+        width,
+        height,
+    })
+}
+
+fn format_from_hint(hint: Option<&str>) -> Option<ImageFormat> {
+    let raw = hint?.trim().to_ascii_lowercase();
+    if raw.contains("png") {
+        Some(ImageFormat::Png)
+    } else if raw.contains("jpeg") || raw.contains("jpg") {
+        Some(ImageFormat::Jpeg)
+    } else if raw.contains("webp") {
+        Some(ImageFormat::WebP)
+    } else if raw.contains("gif") {
+        Some(ImageFormat::Gif)
+    } else {
+        None
+    }
+}
+
+/// Detects canonical MIME type, optional image `(width, height)`, and `is_image` for a staged file.
+/// Probes magic bytes for PNG/JPEG/GIF/WebP first, falling back to `mime_guess::from_path`.
+pub fn detect_staged_attachment_metadata(
+    path: &Path,
+    bytes: &[u8],
+) -> (String, Option<(u32, u32)>, bool) {
+    if let Ok(reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format() {
+        if let Some(format) = reader.format() {
+            let mime = match format {
+                ImageFormat::Png => Some("image/png"),
+                ImageFormat::Jpeg => Some("image/jpeg"),
+                ImageFormat::Gif => Some("image/gif"),
+                ImageFormat::WebP => Some("image/webp"),
+                _ => None,
+            };
+            if let Some(mime_str) = mime {
+                if let Ok((w, h)) = reader.into_dimensions() {
+                    if w > 0 && h > 0 {
+                        return (mime_str.to_owned(), Some((w, h)), true);
+                    }
+                }
+                return (mime_str.to_owned(), None, true);
+            }
+        }
+    }
+
+    let guessed = mime_guess::from_path(path)
+        .first_raw()
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let is_image = guessed.starts_with("image/");
+    (guessed, None, is_image)
 }
 
 /// Pure policy deciding whether closing the last GPUI window keeps the app alive in the tray.
@@ -173,5 +386,40 @@ mod tests {
         assert!(!should_emit_desktop_notification(true, true, "!a", "!a"));
         assert!(should_emit_desktop_notification(true, true, "!a", "!b"));
         assert!(should_emit_desktop_notification(true, false, "!a", "!a"));
+    }
+
+    #[test]
+    fn normalize_clipboard_image_converts_jpeg_webp_gif_to_png() {
+        use image::{ImageBuffer, ImageFormat, Rgba};
+
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_fn(4, 3, |x, y| {
+            Rgba([(x * 50) as u8, (y * 60) as u8, 128, 255])
+        });
+        let dyn_img = image::DynamicImage::ImageRgba8(img);
+
+        for (fmt, hint) in [
+            (ImageFormat::Jpeg, "image/jpeg"),
+            (ImageFormat::WebP, "image/webp"),
+            (ImageFormat::Gif, "image/gif"),
+        ] {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            if fmt == ImageFormat::Jpeg {
+                dyn_img
+                    .to_rgb8()
+                    .write_to(&mut cursor, fmt)
+                    .expect("encode");
+            } else {
+                dyn_img.write_to(&mut cursor, fmt).expect("encode");
+            }
+            let out = super::normalize_clipboard_image_bytes(
+                &cursor.into_inner(),
+                Some(hint),
+                super::MAX_STAGED_ATTACHMENT_BYTES,
+            )
+            .expect("normalize to png");
+            assert_eq!(out.width, 4);
+            assert_eq!(out.height, 3);
+            assert!(out.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        }
     }
 }

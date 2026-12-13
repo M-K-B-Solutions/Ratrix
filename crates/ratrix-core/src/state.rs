@@ -12,18 +12,19 @@ use crate::{
     cache::{CacheSettings, CacheStats},
     domain::{
         format_user_facing_error, merge_room_search_results, normalize_user_search_query,
-        parse_matrix_join_target, search_timeline_messages, should_emit_desktop_notification,
-        sort_account_devices, validate_matrix_user_id, validate_room_alias, validate_room_id,
-        validate_space_avatar_bytes, validate_space_invite_list, AccountDeviceItem,
-        AccountProfileSnapshot, ActiveVerificationState, AuthState, DeliveryState, DmPeerStatus,
-        E2eeBannerState, HomeserverAuthDiscovery, LayoutMode, PendingEdit, PendingInvite,
-        ReactionGroup, RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, ReplyPreview,
-        RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot,
-        RoomNotificationMode, RoomPinnedSnapshot, RoomReadState, RoomSearchState,
-        RoomSettingsSnapshot, RoomTimelineState, SecretString, SpaceChildPreview, SpaceItem,
-        SpaceSettingsSnapshot, StickerMeta, SyncLifecycle, SystemSettings, ThreadSummary,
-        TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult, VerificationPhase,
-        VerificationSession, VerificationStage, DEFAULT_USER_SEARCH_LIMIT, MAX_USER_SEARCH_LIMIT,
+        parse_matrix_join_target, sanitize_room_drafts, search_timeline_messages,
+        should_emit_desktop_notification, sort_account_devices, validate_matrix_user_id,
+        validate_room_alias, validate_room_id, validate_space_avatar_bytes,
+        validate_space_invite_list, AccountDeviceItem, AccountProfileSnapshot,
+        ActiveVerificationState, AuthState, DeliveryState, DmPeerStatus, E2eeBannerState,
+        HomeserverAuthDiscovery, LayoutMode, PendingEdit, PendingInvite, ReactionGroup,
+        RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, ReplyPreview, RoomAliasAction,
+        RoomDraft, RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomNotificationMode,
+        RoomPinnedSnapshot, RoomReadState, RoomSearchState, RoomSettingsSnapshot,
+        RoomTimelineState, SecretString, SpaceChildPreview, SpaceItem, SpaceSettingsSnapshot,
+        StickerMeta, SyncLifecycle, SystemSettings, ThreadSummary, TimelineEventItem,
+        TimelinePayload, TypingUser, UserSearchResult, VerificationPhase, VerificationSession,
+        VerificationStage, DEFAULT_USER_SEARCH_LIMIT, MAX_ROOM_DRAFTS, MAX_USER_SEARCH_LIMIT,
         SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
@@ -104,6 +105,8 @@ pub struct AppState {
     pub loading_pinned_room_id: Option<String>,
     #[serde(default)]
     pub room_notification_modes: BTreeMap<String, RoomNotificationMode>,
+    #[serde(default)]
+    pub room_drafts: BTreeMap<String, RoomDraft>,
     #[serde(default)]
     pub account_profile: Option<AccountProfileSnapshot>,
     #[serde(default)]
@@ -194,6 +197,7 @@ impl AppState {
             room_pinned_messages: BTreeMap::new(),
             loading_pinned_room_id: None,
             room_notification_modes: BTreeMap::new(),
+            room_drafts: BTreeMap::new(),
             account_profile: None,
             account_devices: Vec::new(),
             loading_account_devices: false,
@@ -424,6 +428,7 @@ impl AppState {
             room_pinned_messages: BTreeMap::new(),
             loading_pinned_room_id: None,
             room_notification_modes: BTreeMap::new(),
+            room_drafts: BTreeMap::new(),
             account_profile: None,
             account_devices: Vec::new(),
             loading_account_devices: false,
@@ -545,6 +550,10 @@ impl AppState {
             .get(room_id)
             .copied()
             .unwrap_or(RoomNotificationMode::All)
+    }
+
+    pub fn room_draft_for(&self, room_id: &str) -> Option<&RoomDraft> {
+        self.room_drafts.get(room_id)
     }
 
     pub fn is_user_ignored(&self, user_id: &str) -> bool {
@@ -1613,6 +1622,7 @@ impl AppState {
                 self.room_read_states.remove(&trimmed_room_id);
                 self.room_pinned_messages.remove(&trimmed_room_id);
                 self.room_notification_modes.remove(&trimmed_room_id);
+                self.room_drafts.remove(&trimmed_room_id);
                 if self.loading_pinned_room_id.as_deref() == Some(trimmed_room_id.as_str()) {
                     self.loading_pinned_room_id = None;
                 }
@@ -2038,6 +2048,7 @@ impl AppState {
                 };
 
                 self.upsert_timeline_items(&room_id, vec![optimistic_item], false, None);
+                self.room_drafts.remove(&room_id);
                 if self.active_room_id == room_id {
                     self.active_reply_to_id = None;
                 }
@@ -2270,6 +2281,121 @@ impl AppState {
                     thread_root_event_id,
                 },
             ),
+            CoreCommand::SendVoiceNote {
+                room_id,
+                filename,
+                mime_type,
+                duration_ms,
+                waveform,
+                data,
+                reply_to_event_id,
+            } => {
+                let trimmed_room_id = room_id.trim().to_owned();
+                if trimmed_room_id.is_empty() {
+                    return self
+                        .reject_invalid_input("send_voice_note", "Room ID cannot be empty.");
+                }
+                if data.is_empty() || duration_ms == 0 {
+                    return self.reject_invalid_input(
+                        "send_voice_note",
+                        "Voice note audio cannot be empty.",
+                    );
+                }
+                let normalized_mime = {
+                    let trimmed = mime_type.trim();
+                    if trimmed.is_empty() {
+                        "audio/wav".to_owned()
+                    } else if trimmed.starts_with("audio/") {
+                        trimmed.to_owned()
+                    } else {
+                        return self.reject_invalid_input(
+                            "send_voice_note",
+                            format!("Invalid voice note MIME type `{trimmed}`."),
+                        );
+                    }
+                };
+                let normalized_filename = {
+                    let trimmed = filename.trim();
+                    if trimmed.is_empty() {
+                        "voice-note.wav".to_owned()
+                    } else {
+                        trimmed.to_owned()
+                    }
+                };
+                let clamped_waveform: Vec<u16> =
+                    waveform.into_iter().map(|v| v.min(1024)).collect();
+                let clean_reply = reply_to_event_id
+                    .map(|id| id.trim().to_owned())
+                    .filter(|id| !id.is_empty());
+
+                self.room_drafts.remove(&trimmed_room_id);
+                if self.active_room_id == trimmed_room_id {
+                    self.active_reply_to_id = None;
+                }
+                if self.local_typing_room_id.as_deref() == Some(trimmed_room_id.as_str()) {
+                    self.local_typing_room_id = None;
+                }
+                self.last_error = None;
+
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::SendVoiceNote {
+                        room_id: trimmed_room_id,
+                        filename: normalized_filename,
+                        mime_type: normalized_mime,
+                        duration_ms,
+                        waveform: clamped_waveform,
+                        data,
+                        reply_to_event_id: clean_reply,
+                    },
+                )
+            }
+            CoreCommand::SetRoomDraft {
+                room_id,
+                body,
+                reply_to_event_id,
+            } => {
+                let trimmed_room_id = room_id.trim().to_owned();
+                if trimmed_room_id.is_empty() {
+                    return ReduceOutcome::noop();
+                }
+                let sanitized = RoomDraft {
+                    body,
+                    reply_to_event_id,
+                }
+                .sanitized();
+                let changed = match sanitized {
+                    Some(draft) => {
+                        if self.room_drafts.get(&trimmed_room_id) == Some(&draft) {
+                            false
+                        } else {
+                            if !self.room_drafts.contains_key(&trimmed_room_id)
+                                && self.room_drafts.len() >= MAX_ROOM_DRAFTS
+                            {
+                                if let Some(first_key) = self.room_drafts.keys().next().cloned() {
+                                    self.room_drafts.remove(&first_key);
+                                }
+                            }
+                            self.room_drafts.insert(trimmed_room_id, draft);
+                            true
+                        }
+                    }
+                    None => self.room_drafts.remove(&trimmed_room_id).is_some(),
+                };
+                if changed {
+                    ReduceOutcome::changed()
+                } else {
+                    ReduceOutcome::noop()
+                }
+            }
+            CoreCommand::HydrateRoomDrafts { drafts } => {
+                let sanitized = sanitize_room_drafts(drafts);
+                if self.room_drafts == sanitized {
+                    return ReduceOutcome::noop();
+                }
+                self.room_drafts = sanitized;
+                ReduceOutcome::changed()
+            }
             CoreCommand::DownloadAttachment { room_id, event_id } => ReduceOutcome::with_effect(
                 false,
                 BackendEffect::DownloadAttachment { room_id, event_id },
@@ -3250,6 +3376,7 @@ impl AppState {
                 self.room_pinned_messages.clear();
                 self.loading_pinned_room_id = None;
                 self.room_notification_modes.clear();
+                self.room_drafts.clear();
                 self.account_profile = None;
                 self.account_devices.clear();
                 self.loading_account_devices = false;
@@ -3349,6 +3476,7 @@ impl AppState {
                 self.room_pinned_messages.clear();
                 self.loading_pinned_room_id = None;
                 self.room_notification_modes.clear();
+                self.room_drafts.clear();
                 self.account_profile = None;
                 self.account_devices.clear();
                 self.loading_account_devices = false;
@@ -10885,5 +11013,124 @@ mod tests {
         assert_eq!(state.active_space_id, "!ops:matrix.org");
         state.reduce_command(CoreCommand::SelectRoom("!war-room:matrix.org".to_owned()));
         assert_eq!(state.active_space_id, "!ops:matrix.org");
+    }
+
+    #[test]
+    fn room_drafts_set_prune_bounds_and_clear_on_send_or_leave() {
+        use crate::domain::{RoomDraft, MAX_ROOM_DRAFTS};
+        let mut state = AppState::empty_logged_out();
+        state.auth = AuthState::LoggedIn(SessionMeta {
+            homeserver_url: "https://example.org".to_owned(),
+            user_id: "@alice:example.org".to_owned(),
+            device_id: "DEV1".to_owned(),
+            cross_signing_ready: true,
+        });
+
+        // 1. Setting an empty/whitespace draft is a no-op and removes any existing entry.
+        let noop = state.reduce_command(CoreCommand::SetRoomDraft {
+            room_id: "!r1:example.org".to_owned(),
+            body: "   \n\t ".to_owned(),
+            reply_to_event_id: None,
+        });
+        assert!(!noop.state_changed);
+        assert!(state.room_drafts.is_empty());
+
+        // 2. Setting a non-empty draft stores it; setting whitespace+None removes it.
+        let set_out = state.reduce_command(CoreCommand::SetRoomDraft {
+            room_id: " !r1:example.org ".to_owned(),
+            body: "hello draft".to_owned(),
+            reply_to_event_id: Some(" $ev1 ".to_owned()),
+        });
+        assert!(set_out.state_changed);
+        assert_eq!(
+            state.room_draft_for("!r1:example.org"),
+            Some(&RoomDraft {
+                body: "hello draft".to_owned(),
+                reply_to_event_id: Some("$ev1".to_owned()),
+            })
+        );
+
+        let cleared = state.reduce_command(CoreCommand::SetRoomDraft {
+            room_id: "!r1:example.org".to_owned(),
+            body: "   ".to_owned(),
+            reply_to_event_id: None,
+        });
+        assert!(cleared.state_changed);
+        assert!(state.room_draft_for("!r1:example.org").is_none());
+
+        // 3. UTF-8 truncation at MAX_ROOM_DRAFT_BODY_BYTES (16_384).
+        let huge_body = "é".repeat(10_000); // 20_000 bytes
+        state.reduce_command(CoreCommand::SetRoomDraft {
+            room_id: "!r1:example.org".to_owned(),
+            body: huge_body,
+            reply_to_event_id: None,
+        });
+        let stored = state.room_draft_for("!r1:example.org").unwrap();
+        assert!(stored.body.len() <= crate::domain::MAX_ROOM_DRAFT_BODY_BYTES);
+        assert!(stored.body.is_char_boundary(stored.body.len()));
+
+        // 4. SendMessage clears the room's draft automatically.
+        state.reduce_command(CoreCommand::SendMessage {
+            room_id: "!r1:example.org".to_owned(),
+            client_txn_id: "txn-1".to_owned(),
+            body: "actual message".to_owned(),
+            reply_to_event_id: None,
+            thread_root_event_id: None,
+        });
+        assert!(state.room_draft_for("!r1:example.org").is_none());
+
+        // 5. SendVoiceNote clears the room's draft and emits BackendEffect::SendVoiceNote.
+        state.reduce_command(CoreCommand::SetRoomDraft {
+            room_id: "!r2:example.org".to_owned(),
+            body: "unsent".to_owned(),
+            reply_to_event_id: Some("$ev2".to_owned()),
+        });
+        let vn_out = state.reduce_command(CoreCommand::SendVoiceNote {
+            room_id: "!r2:example.org".to_owned(),
+            filename: "note.wav".to_owned(),
+            mime_type: "audio/wav".to_owned(),
+            duration_ms: 500,
+            waveform: vec![10, 2000],
+            data: vec![1, 2, 3],
+            reply_to_event_id: Some("$ev2".to_owned()),
+        });
+        assert!(state.room_draft_for("!r2:example.org").is_none());
+        assert!(matches!(
+            vn_out.effects.as_slice(),
+            [BackendEffect::SendVoiceNote { waveform, .. }] if waveform == &[10, 1024]
+        ));
+
+        // 6. LeaveRoom clears the room's draft and 256-room cap is enforced.
+        state.reduce_command(CoreCommand::SetRoomDraft {
+            room_id: "!r3:example.org".to_owned(),
+            body: "bye".to_owned(),
+            reply_to_event_id: None,
+        });
+        state.reduce_command(CoreCommand::LeaveRoom {
+            room_id: "!r3:example.org".to_owned(),
+        });
+        assert!(state.room_draft_for("!r3:example.org").is_none());
+
+        for idx in 0..(MAX_ROOM_DRAFTS + 12) {
+            state.reduce_command(CoreCommand::SetRoomDraft {
+                room_id: format!("!room{idx:04}:example.org"),
+                body: "x".to_owned(),
+                reply_to_event_id: None,
+            });
+        }
+        assert_eq!(state.room_drafts.len(), MAX_ROOM_DRAFTS);
+
+        // 7. SendVoiceNote rejects empty audio or non-audio MIME cleanly.
+        let bad_vn = state.reduce_command(CoreCommand::SendVoiceNote {
+            room_id: "!r1:example.org".to_owned(),
+            filename: "bad.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            duration_ms: 500,
+            waveform: vec![],
+            data: vec![1, 2],
+            reply_to_event_id: None,
+        });
+        assert!(bad_vn.effects.is_empty());
+        assert!(state.last_error.is_some());
     }
 }

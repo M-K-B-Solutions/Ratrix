@@ -7737,6 +7737,14 @@ pub fn run_app_with_options(
                                 });
                         }
                     }
+                    DesktopEvent::AttachmentsStaged { .. }
+                    | DesktopEvent::AttachmentStageFailed { .. }
+                    | DesktopEvent::VoiceNoteRecordingProgress { .. }
+                    | DesktopEvent::VoiceNoteRecorded { .. }
+                    | DesktopEvent::VoiceNoteRecordingCancelled
+                    | DesktopEvent::VoiceNoteRecordingFailed { .. } => {
+                        // Handled in Pass 7J composer UI.
+                    }
                 });
             }
         })

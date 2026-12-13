@@ -11,7 +11,7 @@ use std::{
 
 use futures_util::StreamExt;
 use matrix_sdk::{
-    attachment::{AttachmentConfig, AttachmentInfo, BaseFileInfo, BaseImageInfo},
+    attachment::{AttachmentConfig, AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo},
     authentication::{
         matrix::MatrixSession,
         oauth::{
@@ -120,7 +120,7 @@ use crate::{
         compute_account_device_verified, compute_own_device_verified, BackendError,
         CreateRoomRequest, CreateSpaceChannelRequest, DownloadedAttachment, EditMessageRequest,
         LoginConfig, MatrixBackend, OAuthLoginConfig, PaginatedBatch, RestoreConfig,
-        SendAttachmentRequest, SendMessageRequest, SendStickerRequest,
+        SendAttachmentRequest, SendMessageRequest, SendStickerRequest, SendVoiceNoteRequest,
     },
     cache::MAX_PUBLIC_SINGLE_ASSET_BYTES,
     domain::{
@@ -4133,6 +4133,61 @@ impl MatrixBackend for MatrixSdkBackend {
         .await
     }
 
+    async fn send_voice_note(&self, req: SendVoiceNoteRequest) -> Result<String, BackendError> {
+        let room_id_for_debounce = req.room_id.clone();
+        let event_id = self
+            .with_client(|client, _maps, _evt_tx, _hs| async move {
+                let parsed_room = RoomId::parse(&req.room_id).map_err(|e| {
+                    BackendError::InvalidInput(format!("invalid room_id `{}`: {e}", req.room_id))
+                })?;
+                let room = client
+                    .get_room(&parsed_room)
+                    .ok_or_else(|| BackendError::RoomNotFound(req.room_id.clone()))?;
+
+                let content_type: Mime = req
+                    .mime_type
+                    .parse()
+                    .map_err(|e| BackendError::InvalidInput(format!("invalid mime_type: {e}")))?;
+                if content_type.type_() != mime::AUDIO {
+                    return Err(BackendError::InvalidInput(format!(
+                        "voice note must use audio/* MIME type, got `{content_type}`"
+                    )));
+                }
+
+                let unit_waveform = normalize_msc3245_waveform_to_unit(&req.waveform);
+                let att_info = AttachmentInfo::Voice(BaseAudioInfo {
+                    duration: Some(Duration::from_millis(req.duration_ms)),
+                    size: UInt::new(req.data.len() as u64),
+                    waveform: Some(unit_waveform),
+                });
+
+                let mut config = AttachmentConfig::new().info(att_info);
+                if let Some(ref reply_str) = req.reply_to_event_id {
+                    let reply_id = EventId::parse(reply_str).map_err(|e| {
+                        BackendError::InvalidInput(format!("invalid reply `{reply_str}`: {e}"))
+                    })?;
+                    config = config.reply(Some(Reply {
+                        event_id: reply_id,
+                        enforce_thread: EnforceThread::MaybeThreaded,
+                        add_mentions: AddMentions::Yes,
+                    }));
+                }
+
+                let resp = room
+                    .send_attachment(&req.filename, &content_type, req.data, config)
+                    .await
+                    .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+                Ok(resp.event_id.to_string())
+            })
+            .await?;
+        self.typing_debounce
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&room_id_for_debounce);
+        Ok(event_id)
+    }
+
     async fn download_attachment(
         &self,
         room_id: &str,
@@ -7842,6 +7897,14 @@ async fn dispatch_decrypted_timeline_event(
 }
 
 /// Sniffs pixel `(width, height)` for PNG, GIF, JPEG, and WebP headers without external deps.
+/// Normalizes MSC3245 `0..=1024` integer waveform samples into `[0.0, 1.0]` for `matrix-sdk`.
+fn normalize_msc3245_waveform_to_unit(waveform: &[u16]) -> Vec<f32> {
+    waveform
+        .iter()
+        .map(|&sample| f32::from(sample.min(1024)) / 1024.0)
+        .collect()
+}
+
 fn sniff_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     // PNG: 8-byte signature + IHDR chunk (length, "IHDR", width u32 BE, height u32 BE)
     if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
@@ -9853,5 +9916,44 @@ mod tests {
             t0 + Duration::from_secs(3) + PENDING_TOPOLOGY_OVERLAY_TTL,
         );
         assert!(after_ttl.contains_key("!voice:hs"));
+    }
+
+    #[test]
+    fn msc3245_voice_note_metadata_serializes_msc3245_and_msc1767_fields() {
+        use matrix_sdk::ruma::events::room::{
+            message::{
+                AudioMessageEventContent, UnstableAmplitude, UnstableAudioDetailsContentBlock,
+                UnstableVoiceContentBlock,
+            },
+            MediaSource,
+        };
+
+        let unit = normalize_msc3245_waveform_to_unit(&[0, 512, 1024, 2000]);
+        assert_eq!(unit, vec![0.0, 0.5, 1.0, 1.0]);
+
+        let waveform: Vec<UnstableAmplitude> = unit
+            .iter()
+            .map(|v| ((*v).clamp(0.0, 1.0) * f32::from(UnstableAmplitude::MAX)) as u16)
+            .map(Into::into)
+            .collect();
+        let mut content = AudioMessageEventContent::new(
+            "voice-note.wav".to_owned(),
+            MediaSource::Plain("mxc://example.org/voice123".into()),
+        );
+        content.audio = Some(UnstableAudioDetailsContentBlock::new(
+            Duration::from_millis(1_500),
+            waveform,
+        ));
+        content.voice = Some(UnstableVoiceContentBlock::new());
+
+        let wrapped = RoomMessageEventContent::new(MessageType::Audio(content));
+        let json = serde_json::to_value(&wrapped).expect("serialize voice note content");
+        assert_eq!(json["msgtype"], "m.audio");
+        assert_eq!(json["org.matrix.msc3245.voice"], serde_json::json!({}));
+        assert_eq!(json["org.matrix.msc1767.audio"]["duration"], 1500);
+        assert_eq!(
+            json["org.matrix.msc1767.audio"]["waveform"],
+            serde_json::json!([0, 512, 1024, 1024])
+        );
     }
 }

@@ -739,6 +739,81 @@ pub fn format_user_facing_error(raw: &str) -> String {
 /// Maximum byte size allowed when uploading a Space avatar image (8 MiB).
 pub const MAX_SPACE_AVATAR_BYTES: usize = 8 * 1024 * 1024;
 
+/// Maximum number of per-room composer drafts retained in `AppState` and persisted prefs.
+pub const MAX_ROOM_DRAFTS: usize = 256;
+
+/// Maximum UTF-8 byte length retained for a single room draft body.
+pub const MAX_ROOM_DRAFT_BODY_BYTES: usize = 16_384;
+
+/// Per-room composer draft (unsent message text + optional reply target event ID).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RoomDraft {
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub reply_to_event_id: Option<String>,
+}
+
+impl RoomDraft {
+    /// Returns `true` when the draft has no non-whitespace body and no reply target.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.body.trim().is_empty()
+            && self
+                .reply_to_event_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+    }
+
+    /// Normalizes reply target, clears whitespace-only bodies, and enforces `MAX_ROOM_DRAFT_BODY_BYTES`.
+    /// Returns `None` if the resulting draft is empty.
+    pub fn sanitized(mut self) -> Option<Self> {
+        self.reply_to_event_id = self
+            .reply_to_event_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+
+        if self.body.trim().is_empty() {
+            self.body.clear();
+        } else if self.body.len() > MAX_ROOM_DRAFT_BODY_BYTES {
+            let mut end = MAX_ROOM_DRAFT_BODY_BYTES;
+            while end > 0 && !self.body.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.body.truncate(end);
+        }
+
+        if self.body.is_empty() && self.reply_to_event_id.is_none() {
+            None
+        } else {
+            Some(self)
+        }
+    }
+}
+
+/// Normalizes a map of room drafts: trims room IDs, prunes empty entries, and caps at `MAX_ROOM_DRAFTS`.
+pub fn sanitize_room_drafts(drafts: BTreeMap<String, RoomDraft>) -> BTreeMap<String, RoomDraft> {
+    let mut cleaned = BTreeMap::new();
+    for (raw_room_id, draft) in drafts {
+        let room_id = raw_room_id.trim().to_owned();
+        if room_id.is_empty() {
+            continue;
+        }
+        if let Some(sanitized) = draft.sanitized() {
+            cleaned.insert(room_id, sanitized);
+        }
+    }
+    while cleaned.len() > MAX_ROOM_DRAFTS {
+        if let Some(first_key) = cleaned.keys().next().cloned() {
+            cleaned.remove(&first_key);
+        } else {
+            break;
+        }
+    }
+    cleaned
+}
+
 /// Maximum number of characters accepted for a user directory search term.
 pub const MAX_USER_SEARCH_QUERY_CHARS: usize = 128;
 

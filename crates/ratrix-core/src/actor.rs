@@ -1,9 +1,14 @@
 //! Bounded `flume` channel bridge and background Tokio `CoreActor<B>`.
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, watch},
     task::{JoinHandle, JoinSet},
 };
 
@@ -11,9 +16,10 @@ use crate::{
     backend::{
         BackendError, CreateRoomRequest, CreateSpaceChannelRequest, EditMessageRequest,
         LoginConfig, MatrixBackend, OAuthLoginConfig, RestoreConfig, SendAttachmentRequest,
-        SendMessageRequest, SendStickerRequest,
+        SendMessageRequest, SendStickerRequest, SendVoiceNoteRequest,
     },
     cache::SplitMediaCache,
+    domain::RoomDraft,
     image_pack::{ImagePack, ImagePackEntry},
     protocol::{BackendEffect, BackendEvent, CoreCommand, CoreEvent, ReduceOutcome},
     soundboard_pack::{SoundboardClipEntry, SoundboardPack},
@@ -88,10 +94,22 @@ pub async fn run_core_actor<B: MatrixBackend>(
 
 /// Runs the background core actor loop with an explicit [`SplitMediaCache`] instance.
 pub async fn run_core_actor_with_cache<B: MatrixBackend>(
+    state: AppState,
+    backend: Arc<B>,
+    media_cache: Arc<SplitMediaCache>,
+    endpoints: CoreWorkerEndpoints,
+) {
+    run_core_actor_with_cache_and_draft_sink(state, backend, media_cache, endpoints, None).await;
+}
+
+/// Runs the background core actor loop with an explicit [`SplitMediaCache`] and an optional
+/// `watch::Sender` notified whenever `state.room_drafts` changes for debounced persistence.
+pub async fn run_core_actor_with_cache_and_draft_sink<B: MatrixBackend>(
     mut state: AppState,
     backend: Arc<B>,
     media_cache: Arc<SplitMediaCache>,
     endpoints: CoreWorkerEndpoints,
+    draft_sink: Option<watch::Sender<BTreeMap<String, RoomDraft>>>,
 ) {
     let (backend_evt_tx, backend_evt_rx) = flume::bounded::<BackendEvent>(BACKEND_EVENT_CAPACITY);
     let mut effect_tasks: JoinSet<()> = JoinSet::new();
@@ -106,6 +124,7 @@ pub async fn run_core_actor_with_cache<B: MatrixBackend>(
         pack_rx,
     )));
     let mut pack_coord = PackCoordinator::default();
+    let mut last_synced_drafts = state.room_drafts.clone();
 
     tracing::info!(
         layout = state.layout.code(),
@@ -114,11 +133,15 @@ pub async fn run_core_actor_with_cache<B: MatrixBackend>(
     );
 
     loop {
+        let mut is_hydrate_drafts = false;
         let outcome = tokio::select! {
             biased;
             cmd_res = endpoints.cmd_rx.recv_async() => {
                 match cmd_res {
-                    Ok(cmd) => state.reduce_command(cmd),
+                    Ok(cmd) => {
+                        is_hydrate_drafts = matches!(cmd, CoreCommand::HydrateRoomDrafts { .. });
+                        state.reduce_command(cmd)
+                    }
                     Err(_) => {
                         tracing::info!("UI command sender closed; shutting down ratrix-core actor");
                         drop(pack_msg_rx);
@@ -164,6 +187,15 @@ pub async fn run_core_actor_with_cache<B: MatrixBackend>(
                 continue;
             }
         };
+
+        if state.room_drafts != last_synced_drafts {
+            last_synced_drafts = state.room_drafts.clone();
+            if !is_hydrate_drafts {
+                if let Some(ref sink) = draft_sink {
+                    let _ = sink.send_replace(last_synced_drafts.clone());
+                }
+            }
+        }
 
         let Some(keep_running) = publish_outcome(
             &state,
@@ -1697,6 +1729,60 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     }
                 }
             }
+            BackendEffect::SendVoiceNote {
+                room_id,
+                filename,
+                mime_type,
+                duration_ms,
+                waveform,
+                data,
+                reply_to_event_id,
+            } => {
+                let r_seed = room_id.clone();
+                let f_seed = filename.clone();
+                let m_seed = mime_type.clone();
+                let d_seed = if data.len() <= MAX_PRIVATE_IMAGE_PREVIEW_BYTES {
+                    Some(Arc::<[u8]>::from(data.as_slice()))
+                } else {
+                    None
+                };
+                match backend
+                    .send_voice_note(SendVoiceNoteRequest {
+                        room_id,
+                        filename,
+                        mime_type,
+                        duration_ms,
+                        waveform,
+                        data,
+                        reply_to_event_id,
+                    })
+                    .await
+                {
+                    Ok(event_id) => {
+                        if let Some(b_seed) = d_seed {
+                            let cache_for_seed = Arc::clone(&media_cache);
+                            if let Ok(stats) = tokio::task::spawn_blocking(move || {
+                                cache_for_seed
+                                    .put_private(&r_seed, &event_id, &f_seed, &m_seed, &b_seed)
+                            })
+                            .await
+                            {
+                                let _ = evt_tx
+                                    .send_async(BackendEvent::CacheStatsUpdated(stats))
+                                    .await;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "send_voice_note".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
             BackendEffect::DownloadAttachment { room_id, event_id } => {
                 let cache_for_get = Arc::clone(&media_cache);
                 let r_get = room_id.clone();
@@ -2504,6 +2590,7 @@ mod tests {
             BackendError, CreateRoomRequest, CreateSpaceChannelRequest, DownloadedAttachment,
             EditMessageRequest, LoginConfig, MatrixBackend, OAuthLoginConfig, PaginatedBatch,
             RestoreConfig, SendAttachmentRequest, SendMessageRequest, SendStickerRequest,
+            SendVoiceNoteRequest,
         },
         cache::SplitMediaCache,
         domain::{AuthState, E2eeBannerState, LayoutMode, SessionMeta, SyncLifecycle},
@@ -2543,6 +2630,7 @@ mod tests {
         next_space_channel_seq: AtomicUsize,
         recorded_typing: StdMutex<Vec<(String, bool)>>,
         recorded_read_marks: StdMutex<Vec<(String, Option<String>)>>,
+        recorded_voice_notes: StdMutex<Vec<SendVoiceNoteRequest>>,
         mock_search_results: StdMutex<MockSearchResultsMap>,
         mock_pinned: StdMutex<std::collections::HashMap<String, Vec<String>>>,
         mock_notification_modes:
@@ -3379,6 +3467,14 @@ mod tests {
             _req: SendAttachmentRequest,
         ) -> Result<String, BackendError> {
             Ok("$srv_att".to_owned())
+        }
+
+        async fn send_voice_note(&self, req: SendVoiceNoteRequest) -> Result<String, BackendError> {
+            self.recorded_voice_notes
+                .lock()
+                .expect("lock voice notes")
+                .push(req);
+            Ok("$srv_voice".to_owned())
         }
 
         async fn download_attachment(
@@ -5970,6 +6066,111 @@ mod tests {
             .unwrap()
             .last_error
             .is_some());
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits cleanly");
+    }
+
+    #[tokio::test]
+    async fn core_actor_dispatches_room_drafts_to_sink_and_send_voice_note() {
+        let mut initial = AppState::empty_logged_out();
+        initial.auth = AuthState::LoggedIn(SessionMeta {
+            homeserver_url: "https://example.org".to_owned(),
+            user_id: "@alice:example.org".to_owned(),
+            device_id: "DEV1".to_owned(),
+            cross_signing_ready: true,
+        });
+
+        let (bridge, endpoints) = create_bridge();
+        let backend = Arc::new(MockMatrixBackend::default());
+        let media_cache = SplitMediaCache::new_ephemeral_ram_only();
+        let (draft_tx, mut draft_rx) =
+            tokio::sync::watch::channel(std::collections::BTreeMap::new());
+        let actor_handle = tokio::spawn(super::run_core_actor_with_cache_and_draft_sink(
+            initial,
+            Arc::clone(&backend),
+            media_cache,
+            endpoints,
+            Some(draft_tx),
+        ));
+
+        // 1. HydrateRoomDrafts updates AppState without triggering a redundant sink write.
+        let mut hydrated = std::collections::BTreeMap::new();
+        hydrated.insert(
+            "!r1:example.org".to_owned(),
+            crate::domain::RoomDraft {
+                body: "hydrated draft".to_owned(),
+                reply_to_event_id: None,
+            },
+        );
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::HydrateRoomDrafts { drafts: hydrated })
+            .await
+            .expect("send HydrateRoomDrafts");
+        let s1 = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_draft_for("!r1:example.org")
+                .is_some_and(|d| d.body == "hydrated draft")
+        })
+        .await;
+        assert_eq!(s1.room_drafts.len(), 1);
+        assert!(!draft_rx.has_changed().unwrap());
+
+        // 2. SetRoomDraft updates AppState and notifies the watch sink.
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::SetRoomDraft {
+                room_id: "!r1:example.org".to_owned(),
+                body: "updated draft".to_owned(),
+                reply_to_event_id: Some("$ev1".to_owned()),
+            })
+            .await
+            .expect("send SetRoomDraft");
+        draft_rx.changed().await.expect("draft sink updated");
+        assert_eq!(
+            draft_rx.borrow().get("!r1:example.org").unwrap().body,
+            "updated draft"
+        );
+
+        // 3. SendVoiceNote clears the room draft, notifies sink, and invokes backend.send_voice_note.
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::SendVoiceNote {
+                room_id: "!r1:example.org".to_owned(),
+                filename: "voice-note.wav".to_owned(),
+                mime_type: "audio/wav".to_owned(),
+                duration_ms: 1_200,
+                waveform: vec![100, 500, 1024],
+                data: vec![0x52, 0x49, 0x46, 0x46],
+                reply_to_event_id: Some("$ev1".to_owned()),
+            })
+            .await
+            .expect("send SendVoiceNote");
+        draft_rx
+            .changed()
+            .await
+            .expect("draft sink cleared on SendVoiceNote");
+        assert!(!draft_rx.borrow().contains_key("!r1:example.org"));
+
+        // Wait briefly for the spawned effect to complete.
+        for _ in 0..40 {
+            if !backend.recorded_voice_notes.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        {
+            let sent = backend.recorded_voice_notes.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].room_id, "!r1:example.org");
+            assert_eq!(sent[0].duration_ms, 1_200);
+            assert_eq!(sent[0].waveform, vec![100, 500, 1024]);
+            assert_eq!(sent[0].reply_to_event_id.as_deref(), Some("$ev1"));
+        }
 
         bridge
             .cmd_tx

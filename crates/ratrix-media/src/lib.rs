@@ -15,6 +15,7 @@ pub mod screenshare_audio;
 pub mod soundboard_decode;
 pub mod soundboard_mixer;
 pub mod traits;
+pub mod voice_note;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -70,6 +71,13 @@ pub use traits::{
     GlobalPttSession, HardwareProbe, PttEvent, PttShortcutSpec, ScreenCaptureMetadata,
     ScreenCaptureRequest, ScreenCaptureSession, ScreenCaptureSource, ScreenCaptureTarget,
     StaticHardwareProbe,
+};
+pub use voice_note::{
+    compute_msc3245_waveform, encode_voice_note_wav, finalize_voice_note_samples,
+    RecordedVoiceNote, VoiceNoteError, VoiceNoteRecorder, VoiceNoteTelemetry,
+    VOICE_NOTE_MAX_DURATION_MS, VOICE_NOTE_MAX_SAMPLES, VOICE_NOTE_MIME_TYPE,
+    VOICE_NOTE_MIN_DURATION_MS, VOICE_NOTE_PIPEWIRE_NODE_NAME, VOICE_NOTE_PREVIEW_BARS,
+    VOICE_NOTE_SAMPLE_RATE_HZ, VOICE_NOTE_WAVEFORM_MAX_AMPLITUDE, VOICE_NOTE_WAVEFORM_SAMPLES,
 };
 
 #[cfg(target_os = "linux")]

@@ -21,8 +21,8 @@ mod session_store;
 use std::sync::Arc;
 
 use ratrix_core::{
-    create_bridge, run_core_actor_with_cache, AppState, CoreCommand, MatrixSdkBackend,
-    SplitMediaCache,
+    create_bridge, run_core_actor_with_cache_and_draft_sink, AppState, CoreCommand,
+    MatrixSdkBackend, SplitMediaCache,
 };
 use ratrix_media::{HardwareProbe, PlatformHardwareProbe};
 use ratrix_ui::{DesktopCommand, RtcViewCommand};
@@ -92,19 +92,28 @@ fn main() {
         media_key_provider,
     );
 
+    let initial_drafts = rtc_prefs.room_drafts.clone();
     let mut initial_state = AppState::empty_logged_out();
     initial_state.cache = media_cache.settings();
     initial_state.cache_stats = media_cache.stats();
+    initial_state.room_drafts = initial_drafts.clone();
 
     let (ui_bridge, worker_endpoints) = create_bridge();
     let matrix_backend = Arc::new(MatrixSdkBackend::new());
+    let (draft_watch_tx, draft_watch_rx) = tokio::sync::watch::channel(initial_drafts.clone());
 
-    let actor_handle = bg_runtime.spawn(run_core_actor_with_cache(
+    let actor_handle = bg_runtime.spawn(run_core_actor_with_cache_and_draft_sink(
         initial_state.clone(),
         Arc::clone(&matrix_backend),
         Arc::clone(&media_cache),
         worker_endpoints,
+        Some(draft_watch_tx),
     ));
+    if !initial_drafts.is_empty() {
+        ui_bridge.send(CoreCommand::HydrateRoomDrafts {
+            drafts: initial_drafts,
+        });
+    }
 
     let (rtc_bridge, initial_rtc_state, rtc_handle) = start_rtc_host(
         &bg_runtime,
@@ -114,6 +123,7 @@ fn main() {
         active_startup_gpu_id,
         Arc::clone(&matrix_backend),
         media_cache,
+        draft_watch_rx,
     );
 
     let bootstrap = SessionBootstrap::prepare(store_dir, secret_store);

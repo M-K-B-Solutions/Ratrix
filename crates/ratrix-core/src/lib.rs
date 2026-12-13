@@ -18,7 +18,8 @@ pub mod space_order;
 pub mod state;
 
 pub use actor::{
-    create_bridge, run_core_actor, run_core_actor_with_cache, CoreWorkerEndpoints, UiBridge,
+    create_bridge, run_core_actor, run_core_actor_with_cache,
+    run_core_actor_with_cache_and_draft_sink, CoreWorkerEndpoints, UiBridge,
     BACKEND_EVENT_CAPACITY, BOUNDED_CHANNEL_CAPACITY,
 };
 #[cfg(feature = "sdk")]
@@ -27,6 +28,7 @@ pub use backend::{
     BackendError, CreateRoomRequest, CreateSpaceChannelRequest, DownloadedAttachment,
     EditMessageRequest, LoginConfig, MatrixBackend, NoopMatrixBackend, OAuthLoginConfig,
     PaginatedBatch, RestoreConfig, SendAttachmentRequest, SendMessageRequest, SendStickerRequest,
+    SendVoiceNoteRequest,
 };
 pub use cache::{
     CacheError, CacheSettings, CacheStats, CachedPrivateAttachment, CachedPublicBlob,
@@ -39,22 +41,24 @@ pub use domain::{
     compute_space_settings_permissions, extract_mentioned_user_ids, format_display_label,
     format_typing_summary, format_user_facing_error, merge_room_search_results,
     message_mentions_user, mxid_localpart, normalize_user_search_query, parse_matrix_join_target,
-    parse_space_invite_input, search_timeline_messages, should_emit_desktop_notification,
-    sort_account_devices, sort_room_members, validate_matrix_user_id, validate_room_alias,
-    validate_room_id, validate_space_avatar_bytes, validate_space_invite_list, zeroize_string,
-    AccountDeviceItem, AccountProfileSnapshot, ActiveVerificationState, AttachmentMeta, AuthState,
-    DeliveryState, DmPeerStatus, E2eeBannerState, HomeserverAuthDiscovery, LayoutMode,
-    ParsedMatrixJoinTarget, PendingEdit, PendingInvite, PinnedMessageItem, ReactionGroup,
-    RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, RedactedSecret, ReplyPreview,
-    RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind, RoomMemberItem, RoomMemberMembership,
-    RoomMemberRole, RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomReadState,
-    RoomSearchResult, RoomSearchSource, RoomSearchState, RoomSettingsPermissions,
-    RoomSettingsSnapshot, RoomTimelineState, SasEmoji, SecretString, SessionMeta, SpaceChannelKind,
-    SpaceChildInfo, SpaceChildPreview, SpaceItem, SpaceSettingsSnapshot, StickerMeta,
-    SyncLifecycle, SystemSettings, ThreadSummary, TimelineEventItem, TimelinePayload, TypingUser,
+    parse_space_invite_input, sanitize_room_drafts, search_timeline_messages,
+    should_emit_desktop_notification, sort_account_devices, sort_room_members,
+    validate_matrix_user_id, validate_room_alias, validate_room_id, validate_space_avatar_bytes,
+    validate_space_invite_list, zeroize_string, AccountDeviceItem, AccountProfileSnapshot,
+    ActiveVerificationState, AttachmentMeta, AuthState, DeliveryState, DmPeerStatus,
+    E2eeBannerState, HomeserverAuthDiscovery, LayoutMode, ParsedMatrixJoinTarget, PendingEdit,
+    PendingInvite, PinnedMessageItem, ReactionGroup, RecoveryState, RecoveryStateKind,
+    RecoveryStatusSnapshot, RedactedSecret, ReplyPreview, RoomAliasAction, RoomDraft, RoomItem,
+    RoomJoinRuleMode, RoomKind, RoomMemberItem, RoomMemberMembership, RoomMemberRole,
+    RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomReadState, RoomSearchResult,
+    RoomSearchSource, RoomSearchState, RoomSettingsPermissions, RoomSettingsSnapshot,
+    RoomTimelineState, SasEmoji, SecretString, SessionMeta, SpaceChannelKind, SpaceChildInfo,
+    SpaceChildPreview, SpaceItem, SpaceSettingsSnapshot, StickerMeta, SyncLifecycle,
+    SystemSettings, ThreadSummary, TimelineEventItem, TimelinePayload, TypingUser,
     UserSearchResult, VerificationPhase, VerificationSession, VerificationStage,
-    DEFAULT_USER_SEARCH_LIMIT, MAX_MXID_LEN, MAX_SPACE_AVATAR_BYTES, MAX_USER_SEARCH_LIMIT,
-    MAX_USER_SEARCH_QUERY_CHARS, SYNTHETIC_DM_SPACE_ID,
+    DEFAULT_USER_SEARCH_LIMIT, MAX_MXID_LEN, MAX_ROOM_DRAFTS, MAX_ROOM_DRAFT_BODY_BYTES,
+    MAX_SPACE_AVATAR_BYTES, MAX_USER_SEARCH_LIMIT, MAX_USER_SEARCH_QUERY_CHARS,
+    SYNTHETIC_DM_SPACE_ID,
 };
 pub use image_pack::{
     build_formatted_emote_html, extract_html_inline_emotes, parse_account_pack_rooms_json,

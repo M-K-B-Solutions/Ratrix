@@ -1300,7 +1300,7 @@ fn run_audio_loop(
 }
 
 #[inline]
-fn decode_pipewire_audio_bytes(
+pub(crate) fn decode_pipewire_audio_bytes(
     format: AudioFormat,
     bytes: &[u8],
 ) -> Result<Vec<f32>, crate::error::MediaValidationError> {

@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use ratrix_core::{sanitize_room_drafts, RoomDraft};
 use ratrix_media::{
     EncoderBackend, GpuClass, HardwareCapabilities, VideoCodec, DEFAULT_SOUNDBOARD_MASTER_VOLUME,
 };
@@ -129,6 +130,8 @@ pub struct PersistedRtcPrefs {
     pub soundboard_muted_users: BTreeSet<String>,
     #[serde(default)]
     pub participant_volumes: BTreeMap<String, PersistedParticipantVolume>,
+    #[serde(default)]
+    pub room_drafts: BTreeMap<String, RoomDraft>,
 }
 
 impl Default for PersistedRtcPrefs {
@@ -148,6 +151,7 @@ impl Default for PersistedRtcPrefs {
             soundboard_master_volume: DEFAULT_SOUNDBOARD_MASTER_VOLUME,
             soundboard_muted_users: BTreeSet::new(),
             participant_volumes: BTreeMap::new(),
+            room_drafts: BTreeMap::new(),
         }
     }
 }
@@ -256,6 +260,22 @@ impl PersistedRtcPrefs {
             prev != Some(persisted)
         }
     }
+
+    /// Normalizes, prunes empty entries, truncates oversized bodies, and enforces the 256-room cap.
+    pub fn sanitize_room_drafts(&mut self) {
+        let taken = std::mem::take(&mut self.room_drafts);
+        self.room_drafts = sanitize_room_drafts(taken);
+    }
+
+    /// Replaces persisted room drafts with a sanitized map; returns `true` if anything changed.
+    pub fn replace_room_drafts(&mut self, drafts: BTreeMap<String, RoomDraft>) -> bool {
+        let cleaned = sanitize_room_drafts(drafts);
+        if self.room_drafts == cleaned {
+            return false;
+        }
+        self.room_drafts = cleaned;
+        true
+    }
 }
 
 /// Resolves the canonical preferences path inside `store_dir`.
@@ -273,6 +293,7 @@ pub fn load_rtc_prefs(store_dir: &Path) -> PersistedRtcPrefs {
     match serde_json::from_slice::<PersistedRtcPrefs>(&bytes) {
         Ok(mut prefs) => {
             prefs.sanitize_participant_volumes();
+            prefs.sanitize_room_drafts();
             prefs
         }
         Err(err) => {
@@ -523,6 +544,7 @@ pub fn coerce_persisted_prefs_for_hardware(
 
 #[cfg(test)]
 mod tests {
+    use ratrix_core::RoomDraft;
     use ratrix_media::{GpuInfo, GpuVendor};
     use tempfile::TempDir;
 
@@ -559,6 +581,13 @@ mod tests {
                     voice_muted: false,
                     screenshare_gain: 0.75,
                     screenshare_muted: true,
+                },
+            )]),
+            room_drafts: BTreeMap::from([(
+                "!general:example.org".to_owned(),
+                RoomDraft {
+                    body: "draft message".to_owned(),
+                    reply_to_event_id: Some("$ev1".to_owned()),
                 },
             )]),
         };
@@ -781,5 +810,69 @@ mod tests {
             loaded.participant_volumes.len(),
             MAX_PERSISTED_PARTICIPANT_VOLUMES
         );
+    }
+
+    #[test]
+    fn room_drafts_backwards_compatible_load_prune_truncate_and_cap() {
+        use ratrix_core::{MAX_ROOM_DRAFTS, MAX_ROOM_DRAFT_BODY_BYTES};
+
+        let dir = TempDir::new().expect("tempdir");
+
+        // Legacy JSON without `room_drafts` loads cleanly.
+        let legacy_json = r#"{ "gpu_prompt_completed": true }"#;
+        fs::write(rtc_prefs_path(dir.path()), legacy_json).expect("write legacy");
+        let legacy = load_rtc_prefs(dir.path());
+        assert!(legacy.room_drafts.is_empty());
+
+        // Dirty JSON with whitespace-only drafts, oversized body, and valid reply-only draft.
+        let huge_body = "é".repeat(10_000);
+        let dirty_json = serde_json::json!({
+            "room_drafts": {
+                " !r1:example.org ": { "body": "hello", "reply_to_event_id": " $ev1 " },
+                "!empty:example.org": { "body": "   \n ", "reply_to_event_id": null },
+                "!reply_only:example.org": { "body": "  ", "reply_to_event_id": "$ev2" },
+                "!huge:example.org": { "body": huge_body, "reply_to_event_id": null }
+            }
+        });
+        fs::write(
+            rtc_prefs_path(dir.path()),
+            serde_json::to_vec(&dirty_json).unwrap(),
+        )
+        .expect("write dirty");
+
+        let mut loaded = load_rtc_prefs(dir.path());
+        assert_eq!(loaded.room_drafts.len(), 3);
+        assert_eq!(
+            loaded.room_drafts.get("!r1:example.org"),
+            Some(&RoomDraft {
+                body: "hello".to_owned(),
+                reply_to_event_id: Some("$ev1".to_owned()),
+            })
+        );
+        assert_eq!(
+            loaded.room_drafts.get("!reply_only:example.org"),
+            Some(&RoomDraft {
+                body: String::new(),
+                reply_to_event_id: Some("$ev2".to_owned()),
+            })
+        );
+        let huge_loaded = loaded.room_drafts.get("!huge:example.org").unwrap();
+        assert!(huge_loaded.body.len() <= MAX_ROOM_DRAFT_BODY_BYTES);
+        assert!(huge_loaded.body.is_char_boundary(huge_loaded.body.len()));
+
+        // Cap enforcement at MAX_ROOM_DRAFTS (256).
+        let mut many = BTreeMap::new();
+        for idx in 0..(MAX_ROOM_DRAFTS + 20) {
+            many.insert(
+                format!("!r{idx:04}:example.org"),
+                RoomDraft {
+                    body: "x".to_owned(),
+                    reply_to_event_id: None,
+                },
+            );
+        }
+        assert!(loaded.replace_room_drafts(many));
+        assert_eq!(loaded.room_drafts.len(), MAX_ROOM_DRAFTS);
+        assert!(!loaded.replace_room_drafts(loaded.room_drafts.clone()));
     }
 }

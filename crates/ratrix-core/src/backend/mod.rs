@@ -167,6 +167,17 @@ pub struct SendAttachmentRequest {
 }
 
 #[derive(Debug, Clone)]
+pub struct SendVoiceNoteRequest {
+    pub room_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub duration_ms: u64,
+    pub waveform: Vec<u16>,
+    pub data: Vec<u8>,
+    pub reply_to_event_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct PaginatedBatch {
     pub items: Vec<TimelineEventItem>,
     pub has_more_back: bool,
@@ -445,6 +456,13 @@ pub trait MatrixBackend: Send + Sync + 'static {
         &self,
         req: SendAttachmentRequest,
     ) -> impl Future<Output = Result<String, BackendError>> + Send;
+
+    fn send_voice_note(
+        &self,
+        _req: SendVoiceNoteRequest,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
 
     fn download_attachment(
         &self,
@@ -983,6 +1001,10 @@ impl MatrixBackend for NoopMatrixBackend {
     }
 
     async fn send_attachment(&self, _req: SendAttachmentRequest) -> Result<String, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn send_voice_note(&self, _req: SendVoiceNoteRequest) -> Result<String, BackendError> {
         Err(BackendError::NotAuthenticated)
     }
 

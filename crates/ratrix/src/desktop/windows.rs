@@ -186,6 +186,25 @@ pub fn start_windows_host(
                 DesktopCommand::StopAudioAttachment => {
                     media_host.handle_stop_audio();
                 }
+                DesktopCommand::StageClipboardImage {
+                    bytes,
+                    suggested_filename,
+                    format_hint,
+                } => {
+                    media_host.handle_stage_clipboard_image(bytes, suggested_filename, format_hint);
+                }
+                DesktopCommand::StageDroppedPaths { paths } => {
+                    media_host.handle_stage_dropped_paths(paths);
+                }
+                DesktopCommand::StartVoiceNoteRecording => {
+                    media_host.handle_start_voice_note_recording();
+                }
+                DesktopCommand::StopVoiceNoteRecording => {
+                    media_host.handle_stop_voice_note_recording();
+                }
+                DesktopCommand::CancelVoiceNoteRecording => {
+                    media_host.handle_cancel_voice_note_recording();
+                }
                 DesktopCommand::Shutdown => {
                     media_host.shutdown().await;
                     active_flag.store(false, Ordering::Release);

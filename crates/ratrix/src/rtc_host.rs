@@ -13,7 +13,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use ratrix_core::{MatrixBackend, MatrixSdkBackend, SplitMediaCache};
+use ratrix_core::{MatrixBackend, MatrixSdkBackend, RoomDraft, SplitMediaCache};
 use ratrix_media::{
     decode_soundboard_audio, normalize_audio_devices, AppAudioCaptureSource, AppAudioTarget,
     AppAudioTargetDescriptor, AudioChannels, AudioDeviceInfo, CaptureTargetDescriptor,
@@ -366,6 +366,7 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
 }
 
 /// Spawns `ratrix-rtc`'s `run_rtc_actor` plus the thin `RtcViewBridge` adapter on `bg_runtime`.
+#[allow(clippy::too_many_arguments)]
 pub fn start_rtc_host(
     bg_runtime: &tokio::runtime::Runtime,
     store_dir: PathBuf,
@@ -374,6 +375,7 @@ pub fn start_rtc_host(
     active_startup_gpu_id: Option<String>,
     matrix_backend: Arc<MatrixSdkBackend>,
     media_cache: Arc<SplitMediaCache>,
+    draft_watch_rx: tokio::sync::watch::Receiver<BTreeMap<String, RoomDraft>>,
 ) -> (RtcViewBridge, UiRtcState, JoinHandle<()>) {
     let runtime_backends = probe_livekit_runtime_encoders();
     let hardware_caps = reconcile_hardware_with_runtime_encoders(hardware_caps, &runtime_backends);
@@ -435,6 +437,7 @@ pub fn start_rtc_host(
         seed_state,
         matrix_backend,
         media_cache,
+        draft_watch_rx,
     ));
 
     (view_bridge, initial_ui_state, handle)
@@ -450,6 +453,7 @@ async fn run_rtc_host_loop(
     mut ui_state: UiRtcState,
     matrix_backend: Arc<MatrixSdkBackend>,
     media_cache: Arc<SplitMediaCache>,
+    mut draft_watch_rx: tokio::sync::watch::Receiver<BTreeMap<String, RoomDraft>>,
 ) {
     let (rtc_bridge, rtc_endpoints) = create_rtc_bridge();
     let selection = Arc::new(StdMutex::new(CaptureSelectionState::default()));
@@ -544,6 +548,7 @@ async fn run_rtc_host_loop(
     let mut last_call_mic_meter = UiMicMeter::default();
     let mut volume_prefs_dirty = false;
     let mut volume_prefs_flush_deadline: Option<tokio::time::Instant> = None;
+    let mut draft_watch_closed = false;
 
     // Capture and app-audio targets are discovered lazily when opening the Encoder Rack,
     // clicking Refresh Sources, or starting/updating a screenshare so Ratrix stays idle on launch.
@@ -552,6 +557,12 @@ async fn run_rtc_host_loop(
             biased;
             cmd_res = endpoints.cmd_rx.recv_async() => {
                 let Ok(cmd) = cmd_res else {
+                    if let Ok(true) = draft_watch_rx.has_changed() {
+                        let latest = draft_watch_rx.borrow_and_update().clone();
+                        if prefs.replace_room_drafts(latest) {
+                            volume_prefs_dirty = true;
+                        }
+                    }
                     if volume_prefs_dirty {
                         flush_volume_prefs_blocking(&store_dir, &prefs).await;
                     }
@@ -960,6 +971,12 @@ async fn run_rtc_host_loop(
                         let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
                     RtcViewCommand::Shutdown => {
+                        if let Ok(true) = draft_watch_rx.has_changed() {
+                            let latest = draft_watch_rx.borrow_and_update().clone();
+                            if prefs.replace_room_drafts(latest) {
+                                volume_prefs_dirty = true;
+                            }
+                        }
                         if volume_prefs_dirty {
                             flush_volume_prefs_blocking(&store_dir, &prefs).await;
                         }
@@ -1279,6 +1296,23 @@ async fn run_rtc_host_loop(
                 if volume_prefs_dirty {
                     flush_volume_prefs_blocking(&store_dir, &prefs).await;
                     volume_prefs_dirty = false;
+                }
+            }
+            changed_res = draft_watch_rx.changed(), if !draft_watch_closed => {
+                match changed_res {
+                    Ok(()) => {
+                        let latest = draft_watch_rx.borrow_and_update().clone();
+                        if prefs.replace_room_drafts(latest) {
+                            volume_prefs_dirty = true;
+                            volume_prefs_flush_deadline = Some(
+                                tokio::time::Instant::now()
+                                    + std::time::Duration::from_millis(VOLUME_PREFS_DEBOUNCE_MS),
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        draft_watch_closed = true;
+                    }
                 }
             }
         }
