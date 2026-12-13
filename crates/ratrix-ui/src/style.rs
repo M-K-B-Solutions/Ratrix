@@ -547,3 +547,47 @@ pub fn mono_screenshare_audio_badge() -> Div {
         .line_height(px(typography::LINE_HEIGHT_COMPACT))
         .child("[AUDIO]")
 }
+
+/// Renders a sharp monochrome inline audio badge (`[LOCAL MUTE]`, `[150%]`, `[AUDIO 140%]`, `[AUDIO: MUTED]`)
+/// with optional inverted active surface and pointer hover styling.
+pub fn mono_inline_audio_badge(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    inverted: bool,
+    clickable: bool,
+) -> Stateful<Div> {
+    let base = div()
+        .id(id.into())
+        .px(px(4.0))
+        .py(px(1.0))
+        .flex_shrink_0()
+        .border_1()
+        .border_color(mono_rgb(palette::BORDER_BRIGHT))
+        .font_family(typography::FONT_TABULAR_MONO)
+        .text_size(px(typography::TEXT_2XS))
+        .font_weight(FontWeight::BOLD)
+        .whitespace_nowrap()
+        .line_height(px(typography::LINE_HEIGHT_COMPACT));
+
+    let styled = if inverted {
+        base.bg(mono_rgb(palette::PURE_WHITE))
+            .text_color(mono_rgb(palette::INVERT_FG))
+    } else {
+        base.bg(mono_rgb(palette::BG_VOID))
+            .text_color(mono_rgb(palette::PURE_WHITE))
+    };
+
+    let interactive = if clickable {
+        styled.cursor_pointer().hover(move |s| {
+            if inverted {
+                s.bg(mono_rgb(palette::TEXT_PRIMARY))
+            } else {
+                s.bg(mono_rgb(palette::BG_HOVER))
+            }
+        })
+    } else {
+        styled
+    };
+
+    interactive.child(label.into())
+}

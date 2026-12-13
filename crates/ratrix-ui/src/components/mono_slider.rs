@@ -53,9 +53,11 @@ where
     let segments = cfg.segments.clamp(4, 32);
     let fill_frac = value_to_fraction(cfg.value, cfg.min, cfg.max);
     let filled_count = ((fill_frac * segments as f32).round() as usize).min(segments);
-    let unity_idx = cfg
-        .unity_fraction
-        .map(|f| ((f.clamp(0.0, 1.0) * (segments - 1) as f32).round() as usize).min(segments - 1));
+    let unity_idx = cfg.unity_fraction.map(|f| {
+        ((f.clamp(0.0, 1.0) * segments as f32).round() as usize)
+            .saturating_sub(1)
+            .min(segments - 1)
+    });
 
     let mut track_cells = Vec::with_capacity(segments);
     for idx in 0..segments {

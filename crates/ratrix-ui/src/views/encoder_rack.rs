@@ -6,14 +6,11 @@ use gpui::{
 use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
-    components::{
-        mono_slider::{render_mono_slider_bar, MonoSliderConfig},
-        text_input::MonoTextInput,
-    },
+    components::text_input::MonoTextInput,
     rtc_bridge::{
-        format_volume_percent, parse_bitrate_input_bps, recommended_bitrate_bps, RtcViewCommand,
+        parse_bitrate_input_bps, recommended_bitrate_bps, RtcViewCommand, UiAudioStreamKind,
         UiEncoderBackend, UiFrameRatePreset, UiHardwareCapabilities, UiResolutionPreset,
-        UiScreenshareConfig, UiVideoCodec, MAX_PARTICIPANT_VOL, MIN_PARTICIPANT_VOL,
+        UiScreenshareConfig, UiVideoCodec,
     },
     shell::RatrixShell,
     style::{
@@ -22,6 +19,10 @@ use crate::{
     },
     views::{
         call_stage::should_show_remote_screenshare_audio_badge,
+        participant_mixer::{
+            build_reset_volumes_command, remote_participants_for_mixer,
+            render_participant_stream_control_row, should_show_screenshare_audio_row,
+        },
         soundboard_panel::render_soundboard_panel,
     },
 };
@@ -215,7 +216,7 @@ pub fn render_encoder_rack_overlay(
 ) -> AnyElement {
     let rtc = shell.rtc_state();
     let form = &shell.encoder_rack_form;
-    let participant_count = rtc.participants.len();
+    let participant_count = remote_participants_for_mixer(rtc, shell.state().auth.user_id()).len();
     let is_connected = matches!(
         rtc.connection,
         crate::rtc_bridge::UiCallConnectionState::Connected
@@ -916,7 +917,8 @@ fn render_encoder_choice_row(
 
 fn render_mixer_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyElement {
     let rtc = shell.rtc_state();
-    if rtc.participants.is_empty() {
+    let remote_participants = remote_participants_for_mixer(rtc, shell.state().auth.user_id());
+    if remote_participants.is_empty() {
         return div()
             .py(px(spacing::SPACE_3))
             .font_family(typography::FONT_TABULAR_MONO)
@@ -926,23 +928,32 @@ fn render_mixer_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
             .into_any_element();
     }
 
-    let rows: Vec<AnyElement> = rtc
-        .participants
-        .values()
+    let rows: Vec<AnyElement> = remote_participants
+        .into_iter()
         .map(|p| {
-            let pid_v_mute = p.participant_id.clone();
-            let pid_v_vol = p.participant_id.clone();
-            let pid_s_mute = p.participant_id.clone();
-            let pid_s_vol = p.participant_id.clone();
-            let voice_muted = p.audio.voice_muted;
-            let stream_muted = p.audio.stream_muted;
             let sfx_muted =
                 p.audio.soundboard_muted || rtc.soundboard_muted_users.contains(&p.user_id);
             let uid_sfx = p.user_id.clone();
             let glyph = if p.is_speaking { "●" } else { "○" };
-
-            let bridge_v = shell.rtc_bridge();
-            let bridge_s = shell.rtc_bridge();
+            let has_override = p.has_custom_audio_override();
+            let reset_cmd = build_reset_volumes_command(&p.participant_id);
+            let bridge_reset = shell.rtc_bridge();
+            let voice_row = render_participant_stream_control_row(
+                &format!("rack-mix-{}", p.participant_id),
+                p,
+                UiAudioStreamKind::Voice,
+                rtc.deafened,
+                shell.rtc_bridge(),
+            );
+            let stream_row = should_show_screenshare_audio_row(p).then(|| {
+                render_participant_stream_control_row(
+                    &format!("rack-mix-{}", p.participant_id),
+                    p,
+                    UiAudioStreamKind::ScreenshareAudio,
+                    rtc.deafened,
+                    shell.rtc_bridge(),
+                )
+            });
 
             div()
                 .py(px(spacing::SPACE_2))
@@ -1007,6 +1018,25 @@ fn render_mixer_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                                             "Syncing"
                                         }),
                                 )
+                                .when(has_override, |row| {
+                                    row.child(
+                                        mono_ghost_button(
+                                            SharedString::from(format!(
+                                                "mix-reset-{}",
+                                                p.participant_id
+                                            )),
+                                            "[RESET]",
+                                        )
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                bridge_reset.send(reset_cmd.clone());
+                                            },
+                                        ),
+                                    )
+                                })
                                 .child(
                                     mono_toggle_button(
                                         SharedString::from(format!(
@@ -1029,106 +1059,8 @@ fn render_mixer_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                                 ),
                         ),
                 )
-                // Voice Channel Slider + Mute
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(spacing::SPACE_2))
-                        .child(
-                            div()
-                                .w(px(64.0))
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_2XS))
-                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                .child("Voice"),
-                        )
-                        .child(
-                            mono_toggle_button(
-                                SharedString::from(format!("mix-v-mute-{}", p.participant_id)),
-                                if voice_muted { "Muted" } else { "On" },
-                                voice_muted,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, _| {
-                                    this.dispatch_rtc(RtcViewCommand::SetParticipantVoiceMuted {
-                                        participant_id: pid_v_mute.clone(),
-                                        muted: !voice_muted,
-                                    });
-                                },
-                            )),
-                        )
-                        .child(div().flex_1().child(render_mono_slider_bar(
-                            MonoSliderConfig {
-                                id: &format!("mix-v-{}", p.participant_id),
-                                value: p.audio.voice_volume,
-                                min: MIN_PARTICIPANT_VOL,
-                                max: MAX_PARTICIPANT_VOL,
-                                step: 0.1,
-                                segments: 20,
-                                unity_fraction: Some(0.5),
-                                value_label: format_volume_percent(p.audio.voice_volume),
-                                unity_label: Some("100%"),
-                                disabled: rtc.deafened,
-                            },
-                            move |vol, _, _| {
-                                bridge_v.send(RtcViewCommand::SetParticipantVoiceVolume {
-                                    participant_id: pid_v_vol.clone(),
-                                    volume: vol,
-                                });
-                            },
-                        ))),
-                )
-                // Stream Audio Slider + Mute
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(spacing::SPACE_2))
-                        .child(
-                            div()
-                                .w(px(64.0))
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_2XS))
-                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                .child("Stream"),
-                        )
-                        .child(
-                            mono_toggle_button(
-                                SharedString::from(format!("mix-s-mute-{}", p.participant_id)),
-                                if stream_muted { "Muted" } else { "On" },
-                                stream_muted,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, _| {
-                                    this.dispatch_rtc(RtcViewCommand::SetParticipantStreamMuted {
-                                        participant_id: pid_s_mute.clone(),
-                                        muted: !stream_muted,
-                                    });
-                                },
-                            )),
-                        )
-                        .child(div().flex_1().child(render_mono_slider_bar(
-                            MonoSliderConfig {
-                                id: &format!("mix-s-{}", p.participant_id),
-                                value: p.audio.stream_volume,
-                                min: MIN_PARTICIPANT_VOL,
-                                max: MAX_PARTICIPANT_VOL,
-                                step: 0.1,
-                                segments: 20,
-                                unity_fraction: Some(0.5),
-                                value_label: format_volume_percent(p.audio.stream_volume),
-                                unity_label: Some("100%"),
-                                disabled: rtc.deafened,
-                            },
-                            move |vol, _, _| {
-                                bridge_s.send(RtcViewCommand::SetParticipantStreamVolume {
-                                    participant_id: pid_s_vol.clone(),
-                                    volume: vol,
-                                });
-                            },
-                        ))),
-                )
+                .child(voice_row)
+                .children(stream_row)
                 .into_any_element()
         })
         .collect();

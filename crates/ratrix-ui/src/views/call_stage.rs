@@ -18,10 +18,16 @@ use crate::{
     shell::RatrixShell,
     style::{
         mono_call_e2ee_badge, mono_cta_button, mono_framed_action_button, mono_ghost_button,
-        mono_rgb, mono_screenshare_audio_badge, mono_toggle_button,
+        mono_inline_audio_badge, mono_rgb, mono_screenshare_audio_badge, mono_toggle_button,
     },
     timeline_state::derive_monogram_initials,
-    views::encoder_rack::EncoderRackTab,
+    views::{
+        encoder_rack::EncoderRackTab,
+        participant_mixer::{
+            can_open_participant_mixer, format_remote_screenshare_audio_badge,
+            format_remote_voice_override_badge, remote_participants_for_mixer,
+        },
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,8 +141,12 @@ pub fn format_stream_selector_label(
             "Local Preview".to_owned()
         }
     } else if let Some(p) = rtc.participants.get(&key.0) {
-        if should_show_remote_screenshare_audio_badge(p) {
-            format!("Stream: {} [AUDIO]", p.display_name)
+        if let Some(badge) = format_remote_screenshare_audio_badge(
+            should_show_remote_screenshare_audio_badge(p),
+            p.screenshare_audio_gain(),
+            p.screenshare_audio_locally_muted(),
+        ) {
+            format!("Stream: {} {badge}", p.display_name)
         } else {
             format!("Stream: {}", p.display_name)
         }
@@ -214,8 +224,13 @@ pub struct CallParticipantBadge {
     pub is_local: bool,
     pub is_speaking: bool,
     pub is_muted: bool,
+    pub mic_muted_remotely: bool,
+    pub voice_locally_muted: bool,
+    pub voice_override_badge: Option<String>,
     pub is_sharing_screen: bool,
     pub has_screenshare_audio: bool,
+    pub screenshare_audio_locally_muted: bool,
+    pub screenshare_audio_badge: Option<String>,
 }
 
 pub fn collect_call_participants(
@@ -254,8 +269,13 @@ pub fn collect_call_participants(
         is_local: true,
         is_speaking: local_speaking && !rtc.mic_muted,
         is_muted: rtc.mic_muted || rtc.deafened,
+        mic_muted_remotely: rtc.mic_muted,
+        voice_locally_muted: false,
+        voice_override_badge: None,
         is_sharing_screen: rtc.active_screenshare.is_some(),
         has_screenshare_audio: should_show_local_screenshare_audio_badge(rtc),
+        screenshare_audio_locally_muted: false,
+        screenshare_audio_badge: None,
     });
 
     for p in rtc.participants.values() {
@@ -279,6 +299,7 @@ pub fn collect_call_participants(
                 trimmed.to_owned()
             }
         };
+        let has_screen_audio = should_show_remote_screenshare_audio_badge(p);
         out.push(CallParticipantBadge {
             key: p.participant_id.clone(),
             initials: derive_monogram_initials(&name),
@@ -286,8 +307,20 @@ pub fn collect_call_participants(
             is_local: false,
             is_speaking: p.is_speaking,
             is_muted: p.mic_muted_remotely || p.audio.voice_muted,
+            mic_muted_remotely: p.mic_muted_remotely,
+            voice_locally_muted: p.voice_locally_muted(),
+            voice_override_badge: format_remote_voice_override_badge(
+                p.voice_gain(),
+                p.voice_locally_muted(),
+            ),
             is_sharing_screen: p.has_screenshare_video,
-            has_screenshare_audio: should_show_remote_screenshare_audio_badge(p),
+            has_screenshare_audio: has_screen_audio,
+            screenshare_audio_locally_muted: p.screenshare_audio_locally_muted(),
+            screenshare_audio_badge: format_remote_screenshare_audio_badge(
+                has_screen_audio,
+                p.screenshare_audio_gain(),
+                p.screenshare_audio_locally_muted(),
+            ),
         });
     }
 
@@ -342,16 +375,40 @@ pub fn render_compact_audio_call_bar(
             } else {
                 palette::TEXT_PRIMARY
             };
+            let mixer_open = !p.is_local && shell.is_participant_volume_mixer_open_for(&p.key);
+            let pid_ctx = p.key.clone();
+            let pid_audio = p.key.clone();
+            let pid_vol = p.key.clone();
+            let show_remote_muted = if p.is_local {
+                p.is_muted
+            } else {
+                p.mic_muted_remotely
+            };
             div()
+                .id(SharedString::from(format!("compact-bar-peer-{}", p.key)))
                 .px(px(spacing::SPACE_2))
                 .py(px(2.0))
                 .bg(mono_rgb(bg_color))
                 .border_1()
                 .border_color(mono_rgb(border_color))
+                .when(!p.is_local, |chip| {
+                    chip.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_participant_volume_mixer(
+                                pid_ctx.clone(),
+                                f32::from(ev.position.x),
+                                f32::from(ev.position.y),
+                                cx,
+                            );
+                        }),
+                    )
+                })
                 .flex()
                 .items_center()
                 .gap(px(spacing::SPACE_1))
-                .max_w(px(180.0))
+                .max_w(px(260.0))
                 .child(
                     div()
                         .flex_shrink_0()
@@ -370,7 +427,7 @@ pub fn render_compact_audio_call_bar(
                         .text_color(mono_rgb(text_color))
                         .child(SharedString::from(p.display_name)),
                 )
-                .when(p.is_muted, |chip| {
+                .when(show_remote_muted, |chip| {
                     chip.child(
                         div()
                             .flex_shrink_0()
@@ -380,8 +437,71 @@ pub fn render_compact_audio_call_bar(
                             .child("MUTED"),
                     )
                 })
+                .when_some(
+                    (!p.is_local)
+                        .then_some(p.voice_override_badge.clone())
+                        .flatten(),
+                    |chip, label| {
+                        chip.child(mono_inline_audio_badge(
+                            SharedString::from(format!("compact-bar-ovr-{}", p.key)),
+                            label,
+                            p.voice_locally_muted,
+                            false,
+                        ))
+                    },
+                )
                 .when(p.is_sharing_screen && p.has_screenshare_audio, |chip| {
-                    chip.child(mono_screenshare_audio_badge())
+                    if p.is_local {
+                        chip.child(mono_screenshare_audio_badge())
+                    } else {
+                        let audio_label = p
+                            .screenshare_audio_badge
+                            .clone()
+                            .unwrap_or_else(|| "[AUDIO]".to_owned());
+                        chip.child(
+                            mono_inline_audio_badge(
+                                SharedString::from(format!("compact-bar-aud-{}", p.key)),
+                                audio_label,
+                                p.screenshare_audio_locally_muted,
+                                true,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_participant_volume_mixer(
+                                        pid_audio.clone(),
+                                        f32::from(ev.position.x),
+                                        f32::from(ev.position.y),
+                                        cx,
+                                    );
+                                }),
+                            ),
+                        )
+                    }
+                })
+                .when(!p.is_local, |chip| {
+                    chip.child(
+                        mono_toggle_button(
+                            SharedString::from(format!("compact-bar-vol-{}", p.key)),
+                            "[VOL]",
+                            mixer_open,
+                        )
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_participant_volume_mixer(
+                                    pid_vol.clone(),
+                                    f32::from(ev.position.x),
+                                    f32::from(ev.position.y),
+                                    cx,
+                                );
+                            }),
+                        ),
+                    )
                 })
                 .into_any_element()
         })
@@ -500,14 +620,37 @@ pub fn render_call_stage(
     let local_audio_badge = should_show_local_screenshare_audio_badge(&rtc);
     let header_audio_badge =
         should_show_stage_header_audio_badge(&rtc, shell.active_video_stream.as_ref());
+    let own_user_id = app_state.auth.user_id().map(str::to_owned);
+    let remote_participants = remote_participants_for_mixer(&rtc, own_user_id.as_deref());
+    let remote_participant_count = remote_participants.len();
     let focused_remote_participant = shell
         .active_video_stream
         .as_ref()
         .filter(|k| !is_local_preview_stream_key(k))
-        .and_then(|k| rtc.participants.get(&k.0));
-    let focused_remote_label = focused_remote_participant.map(|p| p.display_name.clone());
-    let focused_remote_audio_badge =
-        focused_remote_participant.is_some_and(should_show_remote_screenshare_audio_badge);
+        .and_then(|k| rtc.participants.get(&k.0))
+        .filter(|p| can_open_participant_mixer(p, &rtc, own_user_id.as_deref()))
+        .cloned();
+    let focused_remote_label = focused_remote_participant
+        .as_ref()
+        .map(|p| p.display_name.clone());
+    let focused_remote_id = focused_remote_participant
+        .as_ref()
+        .map(|p| p.participant_id.clone());
+    let focused_remote_voice_override = focused_remote_participant.as_ref().and_then(|p| {
+        format_remote_voice_override_badge(p.voice_gain(), p.voice_locally_muted())
+            .map(|label| (label, p.voice_locally_muted()))
+    });
+    let focused_remote_audio_badge = focused_remote_participant.as_ref().and_then(|p| {
+        format_remote_screenshare_audio_badge(
+            should_show_remote_screenshare_audio_badge(p),
+            p.screenshare_audio_gain(),
+            p.screenshare_audio_locally_muted(),
+        )
+        .map(|label| (label, p.screenshare_audio_locally_muted()))
+    });
+    let focused_remote_mixer_open = focused_remote_id
+        .as_deref()
+        .is_some_and(|pid| shell.is_participant_volume_mixer_open_for(pid));
     let audio_warning_msg = shell
         .screenshare_audio_warning
         .active_message()
@@ -567,46 +710,105 @@ pub fn render_call_stage(
             })
             .when_some(
                 (!is_local_preview)
-                    .then_some(focused_remote_label.clone())
+                    .then_some(focused_remote_participant.clone())
                     .flatten(),
-                |canvas, remote_name| {
-                    canvas.child(
-                        div()
-                            .absolute()
-                            .top(px(spacing::SPACE_2))
-                            .left(px(spacing::SPACE_2))
-                            .flex()
-                            .items_center()
-                            .gap(px(spacing::SPACE_1))
-                            .child(
-                                div()
-                                    .px(px(spacing::SPACE_2))
-                                    .py(px(2.0))
-                                    .bg(mono_rgb(palette::BG_ELEVATED))
-                                    .border_1()
-                                    .border_color(mono_rgb(palette::BORDER_STRONG))
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_2XS))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(mono_rgb(palette::PURE_WHITE))
-                                    .child(SharedString::from(format!("STREAM · {remote_name}"))),
-                            )
-                            .when(focused_remote_audio_badge, |row| {
-                                row.child(mono_screenshare_audio_badge())
+                |canvas, remote_p| {
+                    let remote_name = remote_p.display_name.clone();
+                    let pid_canvas = remote_p.participant_id.clone();
+                    let pid_audio = remote_p.participant_id.clone();
+                    let pid_vol = remote_p.participant_id.clone();
+                    let audio_badge = focused_remote_audio_badge.clone();
+                    canvas
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_participant_volume_mixer(
+                                    pid_canvas.clone(),
+                                    f32::from(ev.position.x),
+                                    f32::from(ev.position.y),
+                                    cx,
+                                );
                             }),
-                    )
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(spacing::SPACE_2))
+                                .left(px(spacing::SPACE_2))
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_1))
+                                .child(
+                                    div()
+                                        .px(px(spacing::SPACE_2))
+                                        .py(px(2.0))
+                                        .bg(mono_rgb(palette::BG_ELEVATED))
+                                        .border_1()
+                                        .border_color(mono_rgb(palette::BORDER_STRONG))
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .child(SharedString::from(format!(
+                                            "STREAM · {remote_name}"
+                                        ))),
+                                )
+                                .when_some(audio_badge, |row, (label, muted)| {
+                                    row.child(
+                                        mono_inline_audio_badge(
+                                            "stage-canvas-remote-audio-badge",
+                                            label,
+                                            muted,
+                                            true,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_participant_volume_mixer(
+                                                    pid_audio.clone(),
+                                                    f32::from(ev.position.x),
+                                                    f32::from(ev.position.y),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .child(
+                                    mono_toggle_button(
+                                        "stage-canvas-remote-vol-btn",
+                                        "[VOL]",
+                                        focused_remote_mixer_open,
+                                    )
+                                    .px(px(4.0))
+                                    .py(px(1.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_participant_volume_mixer(
+                                                pid_vol.clone(),
+                                                f32::from(ev.position.x),
+                                                f32::from(ev.position.y),
+                                                cx,
+                                            );
+                                        }),
+                                    ),
+                                ),
+                        )
                 },
             )
             .into_any_element()
     } else if is_active {
-        let participant_cards: Vec<AnyElement> = rtc
-            .participants
-            .values()
+        let participant_cards: Vec<AnyElement> = remote_participants
+            .iter()
             .map(|p| {
                 let glyph = if p.is_speaking { "●" } else { "○" };
                 let mut tags: Vec<&'static str> = Vec::with_capacity(3);
-                tags.push(if p.mic_muted_remotely || p.audio.voice_muted {
-                    "Muted"
+                tags.push(if p.mic_muted_remotely {
+                    "Mic Off"
                 } else {
                     "Voice"
                 });
@@ -615,7 +817,22 @@ pub fn render_call_stage(
                 }
                 tags.push(if p.e2ee_key_installed { "E2EE" } else { "Sync" });
                 let show_remote_audio = should_show_remote_screenshare_audio_badge(p);
+                let voice_ovr =
+                    format_remote_voice_override_badge(p.voice_gain(), p.voice_locally_muted());
+                let stream_aud_badge = format_remote_screenshare_audio_badge(
+                    show_remote_audio,
+                    p.screenshare_audio_gain(),
+                    p.screenshare_audio_locally_muted(),
+                );
+                let mixer_open = shell.is_participant_volume_mixer_open_for(&p.participant_id);
+                let pid_ctx = p.participant_id.clone();
+                let pid_aud = p.participant_id.clone();
+                let pid_vol = p.participant_id.clone();
                 div()
+                    .id(SharedString::from(format!(
+                        "stage-peer-card-{}",
+                        p.participant_id
+                    )))
                     .py(px(spacing::SPACE_2))
                     .pr(px(spacing::SPACE_3))
                     .pl(px(if p.is_speaking {
@@ -623,7 +840,7 @@ pub fn render_call_stage(
                     } else {
                         spacing::SPACE_3
                     }))
-                    .w(px(210.0))
+                    .w(px(236.0))
                     .bg(mono_rgb(if p.is_speaking {
                         palette::BG_HOVER
                     } else {
@@ -635,6 +852,18 @@ pub fn render_call_stage(
                         c.border_l_2()
                             .border_color(mono_rgb(palette::BORDER_BRIGHT))
                     })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_participant_volume_mixer(
+                                pid_ctx.clone(),
+                                f32::from(ev.position.x),
+                                f32::from(ev.position.y),
+                                cx,
+                            );
+                        }),
+                    )
                     .flex()
                     .flex_col()
                     .gap(px(spacing::SPACE_MICRO))
@@ -662,37 +891,101 @@ pub fn render_call_stage(
                                         p.display_name
                                     ))),
                             )
-                            .when(p.has_screenshare_video || show_remote_audio, |row| {
-                                row.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(spacing::SPACE_1))
-                                        .flex_shrink_0()
-                                        .when(p.has_screenshare_video, |badges| {
-                                            badges.child(
-                                                div()
-                                                    .px(px(3.0))
-                                                    .bg(mono_rgb(palette::PURE_WHITE))
-                                                    .text_color(mono_rgb(palette::INVERT_FG))
-                                                    .font_family(typography::FONT_TABULAR_MONO)
-                                                    .text_size(px(typography::TEXT_2XS))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .child("LIVE"),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::SPACE_1))
+                                    .flex_shrink_0()
+                                    .when(p.has_screenshare_video, |badges| {
+                                        badges.child(
+                                            div()
+                                                .px(px(3.0))
+                                                .bg(mono_rgb(palette::PURE_WHITE))
+                                                .text_color(mono_rgb(palette::INVERT_FG))
+                                                .font_family(typography::FONT_TABULAR_MONO)
+                                                .text_size(px(typography::TEXT_2XS))
+                                                .font_weight(FontWeight::BOLD)
+                                                .child("LIVE"),
+                                        )
+                                    })
+                                    .when_some(stream_aud_badge, |badges, label| {
+                                        badges.child(
+                                            mono_inline_audio_badge(
+                                                SharedString::from(format!(
+                                                    "stage-card-aud-{}",
+                                                    p.participant_id
+                                                )),
+                                                label,
+                                                p.screenshare_audio_locally_muted(),
+                                                true,
                                             )
-                                        })
-                                        .when(show_remote_audio, |badges| {
-                                            badges.child(mono_screenshare_audio_badge())
-                                        }),
-                                )
-                            }),
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |this, ev: &MouseDownEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.toggle_participant_volume_mixer(
+                                                            pid_aud.clone(),
+                                                            f32::from(ev.position.x),
+                                                            f32::from(ev.position.y),
+                                                            cx,
+                                                        );
+                                                    },
+                                                ),
+                                            ),
+                                        )
+                                    })
+                                    .child(
+                                        mono_toggle_button(
+                                            SharedString::from(format!(
+                                                "stage-card-vol-{}",
+                                                p.participant_id
+                                            )),
+                                            "[VOL]",
+                                            mixer_open,
+                                        )
+                                        .px(px(4.0))
+                                        .py(px(1.0))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_participant_volume_mixer(
+                                                    pid_vol.clone(),
+                                                    f32::from(ev.position.x),
+                                                    f32::from(ev.position.y),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
-                            .font_family(typography::FONT_TABULAR_MONO)
-                            .text_size(px(typography::TEXT_2XS))
-                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                            .child(SharedString::from(tags.join(" · "))),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(spacing::SPACE_1))
+                            .child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                    .child(SharedString::from(tags.join(" · "))),
+                            )
+                            .when_some(voice_ovr, |row, label| {
+                                row.child(mono_inline_audio_badge(
+                                    SharedString::from(format!(
+                                        "stage-card-ovr-{}",
+                                        p.participant_id
+                                    )),
+                                    label,
+                                    p.voice_locally_muted(),
+                                    false,
+                                ))
+                            }),
                     )
                     .into_any_element()
             })
@@ -929,8 +1222,65 @@ pub fn render_call_stage(
                                     .flex_shrink_0(),
                             )
                         })
+                        .when_some(focused_remote_voice_override, |row, (label, muted)| {
+                            row.child(mono_inline_audio_badge(
+                                "stage-hdr-remote-voice-ovr",
+                                label,
+                                muted,
+                                false,
+                            ))
+                        })
                         .when(header_audio_badge, |row| {
-                            row.child(mono_screenshare_audio_badge())
+                            if let (Some(pid), Some((label, muted))) = (
+                                focused_remote_id.clone(),
+                                focused_remote_audio_badge.clone(),
+                            ) {
+                                row.child(
+                                    mono_inline_audio_badge(
+                                        "stage-hdr-remote-audio-badge",
+                                        label,
+                                        muted,
+                                        true,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_participant_volume_mixer(
+                                                pid.clone(),
+                                                f32::from(ev.position.x),
+                                                f32::from(ev.position.y),
+                                                cx,
+                                            );
+                                        }),
+                                    ),
+                                )
+                            } else {
+                                row.child(mono_screenshare_audio_badge())
+                            }
+                        })
+                        .when_some(focused_remote_id.clone(), |row, pid| {
+                            row.child(
+                                mono_toggle_button(
+                                    "stage-hdr-remote-vol-btn",
+                                    "[VOL]",
+                                    focused_remote_mixer_open,
+                                )
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_participant_volume_mixer(
+                                            pid.clone(),
+                                            f32::from(ev.position.x),
+                                            f32::from(ev.position.y),
+                                            cx,
+                                        );
+                                    }),
+                                ),
+                            )
                         }),
                 )
                 .child(
@@ -1234,7 +1584,7 @@ pub fn render_call_stage(
                         .child(
                             mono_toggle_button(
                                 "stage-mixer-btn",
-                                SharedString::from(format!("Mixer ({})", rtc.participants.len())),
+                                SharedString::from(format!("Mixer ({remote_participant_count})")),
                                 rack_mix_active,
                             )
                             .on_click(cx.listener(

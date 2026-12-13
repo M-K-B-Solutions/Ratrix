@@ -10,7 +10,9 @@ use gpui::{
     div, prelude::*, px, AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent,
     SharedString, Window,
 };
-use ratrix_core::{CoreCommand, RoomItem, RoomKind, RoomNotificationMode, SYNTHETIC_DM_SPACE_ID};
+use ratrix_core::{
+    mxid_localpart, CoreCommand, RoomItem, RoomKind, RoomNotificationMode, SYNTHETIC_DM_SPACE_ID,
+};
 use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
@@ -29,7 +31,10 @@ use crate::{
     shell::RatrixShell,
     style::{mono_avatar_tile, mono_rgb, mono_toggle_button},
     timeline_state::derive_monogram_initials,
-    views::call_stage::render_call_stage,
+    views::{
+        call_stage::{collect_call_participants, render_call_stage},
+        participant_mixer::render_sidebar_voice_participant_row,
+    },
 };
 
 /// Returns `true` when Layout B should display the central Call Stage + collapsible drawer split,
@@ -52,6 +57,20 @@ pub fn render_layout_b(
     let active_call_room_id = rtc.active_room_id.clone();
     let call_active = rtc.connection.is_active();
     let show_call_stage = layout_b_shows_call_stage(&rtc.connection);
+    let own_user_id = state.auth.user_id().map(str::to_owned);
+    let local_display_name = own_user_id
+        .as_deref()
+        .and_then(|uid| {
+            state
+                .known_display_name_for_sender(&active_room_id, uid)
+                .or_else(|| Some(mxid_localpart(uid).to_owned()))
+        })
+        .unwrap_or_else(|| "You".to_owned());
+    let local_speaking = shell.mic_meter().gate_open;
+    let open_mixer_participant_id = shell
+        .participant_mixer_popover
+        .as_ref()
+        .map(|p| p.participant_id.clone());
 
     let active_space_title = resolve_sidebar_space_title(&active_space_id, state.active_space());
     let active_space_title_for_menu = active_space_title.clone();
@@ -162,7 +181,7 @@ pub fn render_layout_b(
             String::new()
         };
 
-        div()
+        let row = div()
             .id(SharedString::from(format!("layout-b-room-{}", room.id)))
             .cursor_pointer()
             .pr(px(spacing::SPACE_2))
@@ -261,8 +280,50 @@ pub fn render_layout_b(
                             )
                         }),
                 )
-            })
-            .into_any_element()
+            });
+
+        if is_voice && !is_invited {
+            let participants = collect_call_participants(
+                &room.id,
+                rtc,
+                own_user_id.as_deref(),
+                &local_display_name,
+                local_speaking,
+            );
+            if !participants.is_empty() {
+                let participant_rows: Vec<AnyElement> = participants
+                    .iter()
+                    .map(|p| {
+                        render_sidebar_voice_participant_row(
+                            "layout-b",
+                            &room.id,
+                            p,
+                            open_mixer_participant_id.as_deref() == Some(p.key.as_str()),
+                            true,
+                            cx,
+                        )
+                    })
+                    .collect();
+                return div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(row)
+                    .child(
+                        div()
+                            .pl(px(spacing::SPACE_3))
+                            .pr(px(spacing::SPACE_1))
+                            .py(px(1.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .children(participant_rows),
+                    )
+                    .into_any_element();
+            }
+        }
+
+        row.into_any_element()
     };
 
     let section_elements: Vec<AnyElement> = section_specs

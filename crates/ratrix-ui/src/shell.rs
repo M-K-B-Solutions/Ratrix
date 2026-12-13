@@ -110,6 +110,10 @@ use crate::{
         members_panel::{
             render_member_action_popover, MemberActionPopoverState, ModerationActionKind,
         },
+        participant_mixer::{
+            can_open_participant_mixer, reconcile_participant_mixer_popover,
+            render_participant_volume_mixer_popover, ParticipantMixerPopoverState,
+        },
         search_and_pins::{
             render_pinned_messages_popover, PinnedPopoverState, JUMP_HIGHLIGHT_DURATION,
         },
@@ -550,6 +554,7 @@ pub struct EscapeContext {
     pub room_header_actions_menu_open: bool,
     pub space_header_actions_menu_open: bool,
     pub voice_details_popover_open: bool,
+    pub participant_mixer_popover_open: bool,
     pub preview_context_menu_open: bool,
     pub member_moderation_confirm_open: bool,
     pub member_action_popover_open: bool,
@@ -577,6 +582,7 @@ pub enum EscapeAction {
     CloseRoomHeaderActionsMenu,
     CloseSpaceHeaderActionsMenu,
     CloseVoiceDetailsPopover,
+    CloseParticipantMixerPopover,
     ClosePreviewContextMenu,
     CancelMemberModeration,
     CloseMemberActionPopover,
@@ -607,6 +613,8 @@ pub const fn resolve_escape_action(ctx: &EscapeContext) -> Option<EscapeAction> 
         Some(EscapeAction::CloseSpaceHeaderActionsMenu)
     } else if ctx.voice_details_popover_open {
         Some(EscapeAction::CloseVoiceDetailsPopover)
+    } else if ctx.participant_mixer_popover_open {
+        Some(EscapeAction::CloseParticipantMixerPopover)
     } else if ctx.preview_context_menu_open {
         Some(EscapeAction::ClosePreviewContextMenu)
     } else if ctx.member_moderation_confirm_open {
@@ -797,6 +805,7 @@ pub struct RatrixShell {
     pub space_header_actions_menu: Option<SpaceHeaderActionsMenuState>,
     pub sidebar_room_context_menu: Option<SidebarRoomContextMenuState>,
     pub voice_details_popover: Option<VoiceDetailsPopoverState>,
+    pub participant_mixer_popover: Option<ParticipantMixerPopoverState>,
     pub members_panel_open: bool,
     pub members_invite_open: bool,
     pub members_invite_input: Entity<MonoTextInput>,
@@ -1683,6 +1692,7 @@ impl RatrixShell {
             space_header_actions_menu: None,
             sidebar_room_context_menu: None,
             voice_details_popover: None,
+            participant_mixer_popover: None,
             members_panel_open: false,
             members_invite_open: false,
             members_invite_input,
@@ -1897,6 +1907,7 @@ impl RatrixShell {
         self.telemetry_hud_expanded = false;
         self.encoder_rack_open = false;
         self.voice_details_popover = None;
+        self.participant_mixer_popover = None;
         self.screenshare_audio_warning.dismiss();
         if cx.has_global::<ForegroundCoordinator>() {
             cx.global_mut::<ForegroundCoordinator>()
@@ -2040,6 +2051,7 @@ impl RatrixShell {
         self.sidebar_room_context_menu = None;
         self.room_header_actions_menu = None;
         self.voice_details_popover = None;
+        self.participant_mixer_popover = None;
         self.local_preview.open_context_menu(x, y);
         cx.notify();
     }
@@ -2057,6 +2069,7 @@ impl RatrixShell {
         }
         self.sidebar_room_context_menu = None;
         self.room_header_actions_menu = None;
+        self.participant_mixer_popover = None;
         self.local_preview.close_context_menu();
         self.voice_details_popover = Some(VoiceDetailsPopoverState { anchor_pos: (x, y) });
         cx.notify();
@@ -2066,6 +2079,68 @@ impl RatrixShell {
         if self.voice_details_popover.take().is_some() {
             cx.notify();
         }
+    }
+
+    pub fn open_participant_volume_mixer(
+        &mut self,
+        participant_id: String,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let own_user_id = self.state.auth.user_id();
+        let allowed = self
+            .rtc_state
+            .participants
+            .get(&participant_id)
+            .is_some_and(|p| can_open_participant_mixer(p, &self.rtc_state, own_user_id));
+        if !allowed {
+            return;
+        }
+        self.sidebar_room_context_menu = None;
+        self.room_header_actions_menu = None;
+        self.space_header_actions_menu = None;
+        self.voice_details_popover = None;
+        self.pinned_popover = None;
+        self.member_action_popover = None;
+        self.local_preview.close_context_menu();
+        self.participant_mixer_popover = Some(ParticipantMixerPopoverState {
+            participant_id,
+            anchor_pos: (x, y),
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_participant_volume_mixer(
+        &mut self,
+        participant_id: String,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .participant_mixer_popover
+            .as_ref()
+            .is_some_and(|p| p.participant_id == participant_id)
+        {
+            self.participant_mixer_popover = None;
+            cx.notify();
+            return;
+        }
+        self.open_participant_volume_mixer(participant_id, x, y, cx);
+    }
+
+    pub fn close_participant_volume_mixer(&mut self, cx: &mut Context<Self>) {
+        if self.participant_mixer_popover.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    #[inline]
+    pub fn is_participant_volume_mixer_open_for(&self, participant_id: &str) -> bool {
+        self.participant_mixer_popover
+            .as_ref()
+            .is_some_and(|p| p.participant_id == participant_id)
     }
 
     pub fn toggle_members_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2092,6 +2167,7 @@ impl RatrixShell {
             self.sidebar_room_context_menu = None;
             self.room_header_actions_menu = None;
             self.voice_details_popover = None;
+            self.participant_mixer_popover = None;
             self.pinned_popover = None;
             self.search_jump_notice = None;
             self.local_preview.close_context_menu();
@@ -2187,6 +2263,7 @@ impl RatrixShell {
         self.sidebar_room_context_menu = None;
         self.room_header_actions_menu = None;
         self.voice_details_popover = None;
+        self.participant_mixer_popover = None;
         self.pinned_popover = None;
         self.local_preview.close_context_menu();
         self.member_moderation_reason_input
@@ -2290,6 +2367,7 @@ impl RatrixShell {
             self.sidebar_room_context_menu = None;
             self.room_header_actions_menu = None;
             self.voice_details_popover = None;
+            self.participant_mixer_popover = None;
             self.pinned_popover = None;
             self.local_preview.close_context_menu();
             self.search_jump_notice = None;
@@ -2414,6 +2492,7 @@ impl RatrixShell {
         self.sidebar_room_context_menu = None;
         self.room_header_actions_menu = None;
         self.voice_details_popover = None;
+        self.participant_mixer_popover = None;
         self.member_action_popover = None;
         self.local_preview.close_context_menu();
         self.pinned_popover = PinnedPopoverState::open(room_id.clone(), x, y);
@@ -2508,6 +2587,7 @@ impl RatrixShell {
         }
         self.sidebar_room_context_menu = None;
         self.voice_details_popover = None;
+        self.participant_mixer_popover = None;
         self.local_preview.close_context_menu();
         self.room_header_actions_menu =
             RoomHeaderActionsMenuState::open(room_id, room_label, is_direct, x, y);
@@ -2546,6 +2626,7 @@ impl RatrixShell {
         self.room_header_actions_menu = None;
         self.sidebar_room_context_menu = None;
         self.voice_details_popover = None;
+        self.participant_mixer_popover = None;
         self.local_preview.close_context_menu();
         self.space_header_actions_menu = Some(SpaceHeaderActionsMenuState {
             space_id: trimmed.to_owned(),
@@ -2604,6 +2685,7 @@ impl RatrixShell {
         self.local_preview.close_context_menu();
         self.room_header_actions_menu = None;
         self.voice_details_popover = None;
+        self.participant_mixer_popover = None;
         let is_joined = self
             .state
             .rooms
@@ -2973,6 +3055,7 @@ impl RatrixShell {
         if !is_active {
             self.call_stage_expanded = false;
             self.voice_details_popover = None;
+            self.participant_mixer_popover = None;
             self.local_preview.on_detached();
             let has_stale_media = was_active
                 || self.active_video_stream.is_some()
@@ -3008,6 +3091,11 @@ impl RatrixShell {
                 next_rtc.local_screenshare_audio_active;
         }
         self.rtc_state = next_rtc;
+        reconcile_participant_mixer_popover(
+            &mut self.participant_mixer_popover,
+            &self.rtc_state,
+            self.state.auth.user_id(),
+        );
         if is_active {
             self.sync_video_viewport_visibility(window, cx);
         } else {
@@ -4235,6 +4323,7 @@ impl RatrixShell {
         self.room_header_actions_menu = None;
         self.sidebar_room_context_menu = None;
         self.voice_details_popover = None;
+        self.participant_mixer_popover = None;
         self.local_preview.close_context_menu();
         self.user_profile_target = None;
         self.emoji_picker.open_target = None;
@@ -4501,6 +4590,7 @@ impl RatrixShell {
         self.room_header_actions_menu = None;
         self.sidebar_room_context_menu = None;
         self.voice_details_popover = None;
+        self.participant_mixer_popover = None;
         self.local_preview.close_context_menu();
         self.user_profile_target = None;
         self.emoji_picker.open_target = None;
@@ -4760,6 +4850,7 @@ impl RatrixShell {
             room_header_actions_menu_open: self.room_header_actions_menu.is_some(),
             space_header_actions_menu_open: self.space_header_actions_menu.is_some(),
             voice_details_popover_open: self.voice_details_popover.is_some(),
+            participant_mixer_popover_open: self.participant_mixer_popover.is_some(),
             preview_context_menu_open: self.local_preview.context_menu_pos.is_some(),
             member_moderation_confirm_open: self
                 .member_action_popover
@@ -4794,6 +4885,7 @@ impl RatrixShell {
             EscapeAction::CloseRoomHeaderActionsMenu => self.close_room_header_actions_menu(cx),
             EscapeAction::CloseSpaceHeaderActionsMenu => self.close_space_header_actions_menu(cx),
             EscapeAction::CloseVoiceDetailsPopover => self.close_voice_details_popover(cx),
+            EscapeAction::CloseParticipantMixerPopover => self.close_participant_volume_mixer(cx),
             EscapeAction::ClosePreviewContextMenu => self.close_local_preview_context_menu(cx),
             EscapeAction::CancelMemberModeration => self.cancel_member_moderation(cx),
             EscapeAction::CloseMemberActionPopover => self.close_member_action_popover(cx),
@@ -6391,6 +6483,7 @@ impl Render for RatrixShell {
         let room_header_actions_overlay = render_room_header_actions_popover(self, window, cx);
         let space_header_actions_overlay = render_space_header_actions_popover(self, window, cx);
         let voice_details_overlay = render_voice_details_popover(self, window, cx);
+        let participant_mixer_overlay = render_participant_volume_mixer_popover(self, window, cx);
         let member_action_overlay = render_member_action_popover(self, window, cx);
         let pinned_popover_overlay = render_pinned_messages_popover(self, window, cx);
         let loading_toast = self.state.active_loading_toast();
@@ -6801,6 +6894,8 @@ impl Render for RatrixShell {
             .children(space_header_actions_overlay)
             // Optional monochrome Voice Connection Details popover
             .children(voice_details_overlay)
+            // Optional monochrome Per-User Volume Mixer popover
+            .children(participant_mixer_overlay)
             // Optional monochrome Room Member Action popover
             .children(member_action_overlay)
             // Optional monochrome Pinned Messages popover
@@ -7756,6 +7851,7 @@ mod tests {
             room_header_actions_menu_open: true,
             space_header_actions_menu_open: true,
             voice_details_popover_open: true,
+            participant_mixer_popover_open: true,
             preview_context_menu_open: true,
             member_moderation_confirm_open: true,
             member_action_popover_open: true,
@@ -7799,6 +7895,12 @@ mod tests {
             Some(EscapeAction::CloseVoiceDetailsPopover)
         );
         ctx.voice_details_popover_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::CloseParticipantMixerPopover)
+        );
+        ctx.participant_mixer_popover_open = false;
 
         assert_eq!(
             resolve_escape_action(&ctx),

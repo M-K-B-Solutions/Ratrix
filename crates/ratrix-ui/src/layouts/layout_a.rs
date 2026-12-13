@@ -21,12 +21,12 @@ use crate::{
         render_room_chat_pane, render_sidebar_section, CallUiVisibility,
     },
     shell::RatrixShell,
-    style::{
-        mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb,
-        mono_screenshare_audio_badge, mono_toggle_button,
-    },
+    style::{mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb, mono_toggle_button},
     timeline_state::derive_monogram_initials,
-    views::call_stage::{collect_call_participants, CallParticipantBadge},
+    views::{
+        call_stage::{collect_call_participants, CallParticipantBadge},
+        participant_mixer::render_sidebar_voice_participant_row,
+    },
 };
 
 pub fn render_layout_a(
@@ -154,6 +154,10 @@ pub fn render_layout_a(
         })
         .unwrap_or_else(|| "You".to_owned());
     let local_speaking = shell.mic_meter().gate_open;
+    let open_mixer_participant_id = shell
+        .participant_mixer_popover
+        .as_ref()
+        .map(|p| p.participant_id.clone());
     let room_modal_open = shell.is_room_modal_open();
 
     let pending_invites_section =
@@ -218,6 +222,7 @@ pub fn render_layout_a(
                                     call_active,
                                     active_call_room_id.as_deref(),
                                     &participants,
+                                    open_mixer_participant_id.as_deref(),
                                     cx,
                                 )
                             } else {
@@ -878,6 +883,7 @@ fn render_text_room_row(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_voice_room_row(
     room: &RoomItem,
     active_room_id: &str,
@@ -885,6 +891,7 @@ fn render_voice_room_row(
     call_active: bool,
     active_call_room_id: Option<&str>,
     participants: &[CallParticipantBadge],
+    open_mixer_participant_id: Option<&str>,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let is_active = room.id == active_room_id;
@@ -1003,83 +1010,14 @@ fn render_voice_room_row(
     let participant_rows: Vec<AnyElement> = participants
         .iter()
         .map(|p| {
-            let dot = if p.is_speaking { "●" } else { "○" };
-            let text_col = if p.is_speaking {
-                palette::PURE_WHITE
-            } else {
-                palette::TEXT_SECONDARY
-            };
-            div()
-                .id(SharedString::from(format!(
-                    "layout-a-voice-peer-{}-{}",
-                    room.id, p.key
-                )))
-                .px(px(spacing::SPACE_1))
-                .py(px(2.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(spacing::SPACE_1))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .gap(px(spacing::SPACE_1))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_2XS))
-                                .text_color(mono_rgb(text_col))
-                                .child(dot),
-                        )
-                        .child(mono_avatar_tile(p.initials.clone(), 18.0))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_XS))
-                                .when(p.is_speaking, |el| el.font_weight(FontWeight::BOLD))
-                                .text_color(mono_rgb(text_col))
-                                .child(SharedString::from(p.display_name.clone())),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(spacing::SPACE_1))
-                        .flex_shrink_0()
-                        .when(p.is_muted, |badges| {
-                            badges.child(
-                                div()
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_2XS))
-                                    .text_color(mono_rgb(palette::TEXT_MUTED))
-                                    .child("MUTED"),
-                            )
-                        })
-                        .when(p.is_sharing_screen, |badges| {
-                            badges.child(
-                                div()
-                                    .px(px(3.0))
-                                    .bg(mono_rgb(palette::PURE_WHITE))
-                                    .text_color(mono_rgb(palette::INVERT_FG))
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_2XS))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("LIVE"),
-                            )
-                        })
-                        .when(p.is_sharing_screen && p.has_screenshare_audio, |badges| {
-                            badges.child(mono_screenshare_audio_badge())
-                        }),
-                )
-                .into_any_element()
+            render_sidebar_voice_participant_row(
+                "layout-a",
+                &room.id,
+                p,
+                open_mixer_participant_id == Some(p.key.as_str()),
+                false,
+                cx,
+            )
         })
         .collect();
 

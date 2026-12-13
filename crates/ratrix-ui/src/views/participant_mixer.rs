@@ -1,0 +1,1100 @@
+//! Per-User & Per-Stream Volume Mixer Popover and shared monochrome stream controls (`SPEC.md` §4.4).
+
+use gpui::{
+    div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent,
+    MouseMoveEvent, SharedString, Window,
+};
+use ratrix_theme::{palette, spacing, typography};
+
+use crate::{
+    rtc_bridge::{
+        RtcViewBridge, RtcViewCommand, UiAudioStreamKind, UiParticipantState, UiRtcState,
+        MAX_PARTICIPANT_VOL, MIN_PARTICIPANT_VOL,
+    },
+    shell::RatrixShell,
+    style::{
+        mono_avatar_tile, mono_ghost_button, mono_hairline_h, mono_inline_audio_badge, mono_rgb,
+        mono_screenshare_audio_badge, mono_toggle_button,
+    },
+    views::call_stage::{clamp_context_menu_position, CallParticipantBadge},
+};
+
+pub const PARTICIPANT_MIXER_STEP: f32 = 0.1;
+pub const PARTICIPANT_MIXER_UNITY_GAIN: f32 = 1.0;
+pub const PARTICIPANT_MIXER_UNITY_SNAP_RADIUS: f32 = 0.03;
+pub const PARTICIPANT_MIXER_SEGMENTS: usize = 20;
+pub const PARTICIPANT_MIXER_WIDTH: f32 = 344.0;
+pub const PARTICIPANT_MIXER_HEIGHT_VOICE_ONLY: f32 = 152.0;
+pub const PARTICIPANT_MIXER_HEIGHT_WITH_STREAM: f32 = 236.0;
+
+/// Transient state for the floating per-user Volume Mixer popover.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParticipantMixerPopoverState {
+    pub participant_id: String,
+    pub anchor_pos: (f32, f32),
+}
+
+/// Returns `true` when `participant` represents the local self participant.
+#[inline]
+pub fn is_local_participant(
+    participant: &UiParticipantState,
+    rtc: &UiRtcState,
+    local_user_id: Option<&str>,
+) -> bool {
+    if rtc.local_participant_id.as_deref() == Some(participant.participant_id.as_str()) {
+        return true;
+    }
+    if let Some(uid) = local_user_id {
+        if !uid.trim().is_empty() && !participant.user_id.is_empty() && participant.user_id == uid {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when the per-user Volume Mixer may be opened for `participant`.
+#[inline]
+pub fn can_open_participant_mixer(
+    participant: &UiParticipantState,
+    rtc: &UiRtcState,
+    local_user_id: Option<&str>,
+) -> bool {
+    !is_local_participant(participant, rtc, local_user_id)
+        && !participant.participant_id.trim().is_empty()
+}
+
+/// Collects all remote participants eligible for per-user volume mixing.
+pub fn remote_participants_for_mixer<'a>(
+    rtc: &'a UiRtcState,
+    local_user_id: Option<&str>,
+) -> Vec<&'a UiParticipantState> {
+    rtc.participants
+        .values()
+        .filter(|p| can_open_participant_mixer(p, rtc, local_user_id))
+        .collect()
+}
+
+/// Returns `true` when the Screenshare Audio row should be displayed in the mixer.
+#[inline]
+pub fn should_show_screenshare_audio_row(participant: &UiParticipantState) -> bool {
+    participant.has_screenshare_audio
+        || (participant.screenshare_audio_gain() - 1.0).abs() >= 1e-4
+        || participant.screenshare_audio_locally_muted()
+}
+
+/// Returns the ordered list of audio stream rows visible in the mixer for `participant`.
+pub fn visible_mixer_streams_for_participant(
+    participant: &UiParticipantState,
+    rtc: &UiRtcState,
+    local_user_id: Option<&str>,
+) -> Vec<UiAudioStreamKind> {
+    if !can_open_participant_mixer(participant, rtc, local_user_id) {
+        return Vec::new();
+    }
+    let mut streams = vec![UiAudioStreamKind::Voice];
+    if should_show_screenshare_audio_row(participant) {
+        streams.push(UiAudioStreamKind::ScreenshareAudio);
+    }
+    streams
+}
+
+/// Closes `popover` if the call is inactive or the target participant is missing or local.
+pub fn reconcile_participant_mixer_popover(
+    popover: &mut Option<ParticipantMixerPopoverState>,
+    rtc: &UiRtcState,
+    local_user_id: Option<&str>,
+) -> bool {
+    let Some(active) = popover.as_ref() else {
+        return false;
+    };
+    let keep = rtc.connection.is_active()
+        && rtc
+            .participants
+            .get(&active.participant_id)
+            .is_some_and(|p| can_open_participant_mixer(p, rtc, local_user_id));
+    if !keep {
+        *popover = None;
+        return true;
+    }
+    false
+}
+
+/// Clamps a participant gain scalar into `MIN_PARTICIPANT_VOL..=MAX_PARTICIPANT_VOL`,
+/// defaulting non-finite values to unity `1.0`.
+#[inline]
+pub fn clamp_participant_gain(gain: f32) -> f32 {
+    if !gain.is_finite() {
+        return PARTICIPANT_MIXER_UNITY_GAIN;
+    }
+    gain.clamp(MIN_PARTICIPANT_VOL, MAX_PARTICIPANT_VOL)
+}
+
+/// Converts a participant gain scalar (`0.0..=2.0`) to a rounded integer percentage (`0..=200`).
+#[inline]
+pub fn gain_to_rounded_percent(gain: f32) -> u16 {
+    (clamp_participant_gain(gain) * 100.0).round() as u16
+}
+
+/// Formats a participant gain scalar (`0.0..=2.0`) as `"0%"`..`"200%"`.
+#[inline]
+pub fn format_gain_percent(gain: f32) -> String {
+    format!("{}%", gain_to_rounded_percent(gain))
+}
+
+/// Maps a participant gain scalar (`0.0..=2.0`) to a normalized `0.0..=1.0` slider ratio.
+#[inline]
+pub fn gain_to_slider_ratio(gain: f32) -> f32 {
+    (clamp_participant_gain(gain) / MAX_PARTICIPANT_VOL).clamp(0.0, 1.0)
+}
+
+/// Maps a normalized `0.0..=1.0` slider click ratio to a clamped `0.0..=2.0` gain,
+/// snapping cleanly to `1.0` unity within [`PARTICIPANT_MIXER_UNITY_SNAP_RADIUS`].
+#[inline]
+pub fn click_ratio_to_gain(ratio: f32) -> f32 {
+    if !ratio.is_finite() {
+        return PARTICIPANT_MIXER_UNITY_GAIN;
+    }
+    let clamped = ratio.clamp(0.0, 1.0);
+    if (clamped - 0.5).abs() <= PARTICIPANT_MIXER_UNITY_SNAP_RADIUS {
+        return PARTICIPANT_MIXER_UNITY_GAIN;
+    }
+    let raw = (clamped * MAX_PARTICIPANT_VOL).clamp(MIN_PARTICIPANT_VOL, MAX_PARTICIPANT_VOL);
+    ((raw * 100.0).round() / 100.0).clamp(MIN_PARTICIPANT_VOL, MAX_PARTICIPANT_VOL)
+}
+
+/// Applies a discrete gain step (e.g. `±0.1`) and clamps cleanly to `0.0..=2.0`.
+#[inline]
+pub fn step_participant_gain(current_gain: f32, delta: f32) -> f32 {
+    let base = clamp_participant_gain(current_gain);
+    let step = if delta.is_finite() { delta } else { 0.0 };
+    let raw = (base + step).clamp(MIN_PARTICIPANT_VOL, MAX_PARTICIPANT_VOL);
+    ((raw * 100.0).round() / 100.0).clamp(MIN_PARTICIPANT_VOL, MAX_PARTICIPANT_VOL)
+}
+
+/// Builds a unified `SetParticipantAudioGain` command with clamped gain.
+#[inline]
+pub fn build_set_gain_command(
+    participant_id: &str,
+    stream: UiAudioStreamKind,
+    gain: f32,
+) -> RtcViewCommand {
+    RtcViewCommand::SetParticipantAudioGain {
+        participant_id: participant_id.to_owned(),
+        stream,
+        gain: clamp_participant_gain(gain),
+    }
+}
+
+/// Builds a unified `SetParticipantAudioMuted` toggle command for `stream`.
+#[inline]
+pub fn build_toggle_mute_command(
+    participant: &UiParticipantState,
+    stream: UiAudioStreamKind,
+) -> RtcViewCommand {
+    RtcViewCommand::SetParticipantAudioMuted {
+        participant_id: participant.participant_id.clone(),
+        stream,
+        muted: !participant.is_stream_locally_muted(stream),
+    }
+}
+
+/// Builds a `ResetParticipantVolumes` command.
+#[inline]
+pub fn build_reset_volumes_command(participant_id: &str) -> RtcViewCommand {
+    RtcViewCommand::ResetParticipantVolumes {
+        participant_id: participant_id.to_owned(),
+    }
+}
+
+/// Formats the compact inline voice override badge for remote participant rows/tiles.
+pub fn format_remote_voice_override_badge(
+    voice_gain: f32,
+    voice_locally_muted: bool,
+) -> Option<String> {
+    if voice_locally_muted {
+        return Some("[LOCAL MUTE]".to_owned());
+    }
+    let pct = gain_to_rounded_percent(voice_gain);
+    if pct != 100 {
+        Some(format!("[{pct}%]"))
+    } else {
+        None
+    }
+}
+
+/// Formats the compact inline screenshare audio badge for remote participant rows/tiles/headers.
+pub fn format_remote_screenshare_audio_badge(
+    has_screenshare_audio: bool,
+    stream_gain: f32,
+    stream_locally_muted: bool,
+) -> Option<String> {
+    if !has_screenshare_audio {
+        return None;
+    }
+    if stream_locally_muted {
+        return Some("[AUDIO: MUTED]".to_owned());
+    }
+    let pct = gain_to_rounded_percent(stream_gain);
+    if pct != 100 {
+        Some(format!("[AUDIO {pct}%]"))
+    } else {
+        Some("[AUDIO]".to_owned())
+    }
+}
+
+/// Renders a single independent stream mixer row (`VOICE` or `SCREENSHARE AUDIO`) with
+/// `[MUTE]`/`[UNMUTE]`, tabular percentage / `MUTED` badge, `[-]`/`[+]` `10%` steppers,
+/// `[100%]` unity snap, and a 20-segment click/drag monochrome slider with a crisp `100%` tick.
+pub fn render_participant_stream_control_row(
+    id_prefix: &str,
+    participant: &UiParticipantState,
+    stream: UiAudioStreamKind,
+    deafened: bool,
+    bridge: RtcViewBridge,
+) -> AnyElement {
+    let gain = participant.stream_gain(stream);
+    let locally_muted = participant.is_stream_locally_muted(stream);
+    let slider_disabled = deafened;
+    let fill_frac = gain_to_slider_ratio(gain);
+    let filled_count = ((fill_frac * PARTICIPANT_MIXER_SEGMENTS as f32).round() as usize)
+        .min(PARTICIPANT_MIXER_SEGMENTS);
+    let unity_idx = (PARTICIPANT_MIXER_SEGMENTS / 2).saturating_sub(1);
+
+    let stream_tag = match stream {
+        UiAudioStreamKind::Voice => "VOICE",
+        UiAudioStreamKind::ScreenshareAudio => "SCREENSHARE AUDIO",
+    };
+    let stream_key = match stream {
+        UiAudioStreamKind::Voice => "voice",
+        UiAudioStreamKind::ScreenshareAudio => "screen",
+    };
+
+    let mut track_cells = Vec::with_capacity(PARTICIPANT_MIXER_SEGMENTS);
+    for idx in 0..PARTICIPANT_MIXER_SEGMENTS {
+        let seg_gain = if idx == 0 && gain > 0.0 && gain <= 0.11 {
+            0.0
+        } else {
+            click_ratio_to_gain((idx + 1) as f32 / PARTICIPANT_MIXER_SEGMENTS as f32)
+        };
+        let is_filled = idx < filled_count;
+        let is_unity = idx == unity_idx;
+        let bg = if slider_disabled || locally_muted {
+            if is_filled {
+                palette::BORDER_STRONG
+            } else {
+                palette::BG_VOID
+            }
+        } else if is_filled {
+            palette::PURE_WHITE
+        } else {
+            palette::BG_VOID
+        };
+
+        let pid_down = participant.participant_id.clone();
+        let pid_move = participant.participant_id.clone();
+        let bridge_down = bridge.clone();
+        let bridge_move = bridge.clone();
+
+        track_cells.push(
+            div()
+                .id(SharedString::from(format!(
+                    "{id_prefix}-{stream_key}-seg-{idx}"
+                )))
+                .flex_1()
+                .h(px(14.0))
+                .bg(mono_rgb(bg))
+                .when(idx + 1 < PARTICIPANT_MIXER_SEGMENTS, |el| {
+                    el.border_r_1().border_color(mono_rgb(if is_unity {
+                        palette::BORDER_BRIGHT
+                    } else {
+                        palette::BG_ELEVATED
+                    }))
+                })
+                .when(!slider_disabled, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| {
+                            s.bg(mono_rgb(if is_filled {
+                                palette::TEXT_PRIMARY
+                            } else {
+                                palette::BG_HOVER
+                            }))
+                        })
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            bridge_down.send(build_set_gain_command(&pid_down, stream, seg_gain));
+                        })
+                        .on_mouse_move(move |ev: &MouseMoveEvent, _, cx| {
+                            if ev.pressed_button == Some(MouseButton::Left) {
+                                cx.stop_propagation();
+                                bridge_move
+                                    .send(build_set_gain_command(&pid_move, stream, seg_gain));
+                            }
+                        })
+                })
+                .into_any_element(),
+        );
+    }
+
+    let pid_dec = participant.participant_id.clone();
+    let pid_inc = participant.participant_id.clone();
+    let pid_unity = participant.participant_id.clone();
+    let dec_gain = step_participant_gain(gain, -PARTICIPANT_MIXER_STEP);
+    let inc_gain = step_participant_gain(gain, PARTICIPANT_MIXER_STEP);
+    let toggle_cmd = build_toggle_mute_command(participant, stream);
+
+    let bridge_dec = bridge.clone();
+    let bridge_inc = bridge.clone();
+    let bridge_unity = bridge.clone();
+    let bridge_mute = bridge;
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_1))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_1))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                .child(stream_tag),
+                        )
+                        .when(
+                            stream == UiAudioStreamKind::Voice && participant.mic_muted_remotely,
+                            |row| {
+                                row.child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                                        .child("(MIC OFF)"),
+                                )
+                            },
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_1))
+                        .flex_shrink_0()
+                        .child(if locally_muted {
+                            div()
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .bg(mono_rgb(palette::PURE_WHITE))
+                                .text_color(mono_rgb(palette::INVERT_FG))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .child("MUTED")
+                        } else {
+                            div()
+                                .w(px(42.0))
+                                .text_right()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(if deafened {
+                                    palette::TEXT_MUTED
+                                } else {
+                                    palette::PURE_WHITE
+                                }))
+                                .child(SharedString::from(format_gain_percent(gain)))
+                        })
+                        .child(
+                            mono_toggle_button(
+                                SharedString::from(format!("{id_prefix}-{stream_key}-mute")),
+                                if locally_muted { "[UNMUTE]" } else { "[MUTE]" },
+                                locally_muted,
+                            )
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                bridge_mute.send(toggle_cmd.clone());
+                            }),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_1))
+                .child(
+                    mono_ghost_button(
+                        SharedString::from(format!("{id_prefix}-{stream_key}-dec")),
+                        "[-]",
+                    )
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .when(!slider_disabled, |btn| {
+                        btn.on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            bridge_dec.send(build_set_gain_command(&pid_dec, stream, dec_gain));
+                        })
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(100.0))
+                        .bg(mono_rgb(palette::BG_VOID))
+                        .border_1()
+                        .border_color(mono_rgb(if slider_disabled {
+                            palette::BORDER_SUBTLE
+                        } else {
+                            palette::BORDER_STRONG
+                        }))
+                        .flex()
+                        .items_center()
+                        .children(track_cells),
+                )
+                .child(
+                    mono_ghost_button(
+                        SharedString::from(format!("{id_prefix}-{stream_key}-inc")),
+                        "[+]",
+                    )
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .when(!slider_disabled, |btn| {
+                        btn.on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            bridge_inc.send(build_set_gain_command(&pid_inc, stream, inc_gain));
+                        })
+                    }),
+                )
+                .child(
+                    mono_ghost_button(
+                        SharedString::from(format!("{id_prefix}-{stream_key}-unity")),
+                        "[100%]",
+                    )
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .when(!slider_disabled, |btn| {
+                        btn.on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            bridge_unity.send(build_set_gain_command(
+                                &pid_unity,
+                                stream,
+                                PARTICIPANT_MIXER_UNITY_GAIN,
+                            ));
+                        })
+                    }),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Renders the root-level floating per-user Volume Mixer popover for a remote participant.
+pub fn render_participant_volume_mixer_popover(
+    shell: &RatrixShell,
+    window: &Window,
+    cx: &mut Context<RatrixShell>,
+) -> Option<AnyElement> {
+    let popover = shell.participant_mixer_popover.as_ref()?;
+    let rtc = shell.rtc_state();
+    if !rtc.connection.is_active() {
+        return None;
+    }
+    let own_user_id = shell.state().auth.user_id();
+    let participant = rtc.participants.get(&popover.participant_id)?;
+    if !can_open_participant_mixer(participant, rtc, own_user_id) {
+        return None;
+    }
+
+    let show_stream = should_show_screenshare_audio_row(participant);
+    let popover_h = if show_stream {
+        PARTICIPANT_MIXER_HEIGHT_WITH_STREAM
+    } else {
+        PARTICIPANT_MIXER_HEIGHT_VOICE_ONLY
+    };
+    let (raw_x, raw_y) = popover.anchor_pos;
+    let viewport = window.viewport_size();
+    let (x, y) = clamp_context_menu_position(
+        raw_x,
+        raw_y,
+        PARTICIPANT_MIXER_WIDTH,
+        popover_h,
+        f32::from(viewport.width),
+        f32::from(viewport.height),
+    );
+
+    let has_override = participant.has_custom_audio_override();
+    let reset_cmd = build_reset_volumes_command(&participant.participant_id);
+    let bridge_reset = shell.rtc_bridge();
+    let display_name = if participant.display_name.trim().is_empty() {
+        participant.user_id.clone()
+    } else {
+        participant.display_name.clone()
+    };
+    let show_mxid =
+        !participant.user_id.trim().is_empty() && participant.user_id.trim() != display_name;
+    let voice_row = render_participant_stream_control_row(
+        "pop-mix",
+        participant,
+        UiAudioStreamKind::Voice,
+        rtc.deafened,
+        shell.rtc_bridge(),
+    );
+    let stream_row = show_stream.then(|| {
+        render_participant_stream_control_row(
+            "pop-mix",
+            participant,
+            UiAudioStreamKind::ScreenshareAudio,
+            rtc.deafened,
+            shell.rtc_bridge(),
+        )
+    });
+
+    Some(
+        div()
+            .id("participant-mixer-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_participant_volume_mixer(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.close_participant_volume_mixer(cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("participant-mixer-popover")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(PARTICIPANT_MIXER_WIDTH))
+                    .bg(mono_rgb(palette::BG_BASE))
+                    .border_1()
+                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    // Header
+                    .child(
+                        div()
+                            .px(px(spacing::SPACE_3))
+                            .py(px(spacing::SPACE_2))
+                            .bg(mono_rgb(palette::BG_VOID))
+                            .border_b_1()
+                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(mono_rgb(palette::PURE_WHITE))
+                                            .child(SharedString::from(display_name)),
+                                    )
+                                    .when(show_mxid, |col| {
+                                        col.child(
+                                            div()
+                                                .truncate()
+                                                .font_family(typography::FONT_TABULAR_MONO)
+                                                .text_size(px(typography::TEXT_2XS))
+                                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                                .child(SharedString::from(
+                                                    participant.user_id.clone(),
+                                                )),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::SPACE_1))
+                                    .flex_shrink_0()
+                                    .child(if has_override {
+                                        mono_ghost_button("pop-mix-reset-btn", "[RESET]")
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                bridge_reset.send(reset_cmd.clone());
+                                            })
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .bg(mono_rgb(palette::BG_BASE))
+                                            .border_1()
+                                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_2XS))
+                                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                                            .child("[RESET]")
+                                            .into_any_element()
+                                    })
+                                    .child(
+                                        mono_ghost_button("pop-mix-close-btn", "×")
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.close_participant_volume_mixer(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    // Body
+                    .child(
+                        div()
+                            .p(px(spacing::SPACE_3))
+                            .flex()
+                            .flex_col()
+                            .gap(px(spacing::SPACE_2))
+                            .when(rtc.deafened, |body| {
+                                body.child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                                        .child("Local deafen active — playback silenced"),
+                                )
+                            })
+                            .child(voice_row)
+                            .when_some(stream_row, |body, row| {
+                                body.child(mono_hairline_h()).child(row)
+                            }),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
+/// Shared sidebar voice participant row renderer for Layout A and Layout B.
+pub fn render_sidebar_voice_participant_row(
+    id_prefix: &'static str,
+    room_id: &str,
+    badge: &CallParticipantBadge,
+    mixer_open_for_peer: bool,
+    compact: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let dot = if badge.is_speaking { "●" } else { "○" };
+    let text_col = if badge.is_speaking {
+        palette::PURE_WHITE
+    } else {
+        palette::TEXT_SECONDARY
+    };
+    let pid_ctx = badge.key.clone();
+    let pid_audio = badge.key.clone();
+    let pid_vol = badge.key.clone();
+
+    div()
+        .id(SharedString::from(format!(
+            "{id_prefix}-voice-peer-{room_id}-{}",
+            badge.key
+        )))
+        .px(px(spacing::SPACE_1))
+        .py(px(2.0))
+        .when(!badge.is_local, |row| {
+            row.hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_participant_volume_mixer(
+                            pid_ctx.clone(),
+                            f32::from(ev.position.x),
+                            f32::from(ev.position.y),
+                            cx,
+                        );
+                    }),
+                )
+        })
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(spacing::SPACE_1))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_1))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .text_color(mono_rgb(text_col))
+                        .child(dot),
+                )
+                .when(!compact, |row| {
+                    row.child(mono_avatar_tile(badge.initials.clone(), 18.0))
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(if compact {
+                            typography::TEXT_2XS
+                        } else {
+                            typography::TEXT_XS
+                        }))
+                        .when(badge.is_speaking, |el| el.font_weight(FontWeight::BOLD))
+                        .text_color(mono_rgb(text_col))
+                        .child(SharedString::from(badge.display_name.clone())),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_1))
+                .flex_shrink_0()
+                .when(
+                    if badge.is_local {
+                        badge.is_muted
+                    } else {
+                        badge.mic_muted_remotely
+                    },
+                    |badges| {
+                        badges.child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child("MUTED"),
+                        )
+                    },
+                )
+                .when_some(
+                    (!badge.is_local)
+                        .then_some(badge.voice_override_badge.clone())
+                        .flatten(),
+                    |badges, label| {
+                        badges.child(mono_inline_audio_badge(
+                            SharedString::from(format!(
+                                "{id_prefix}-voice-ovr-{room_id}-{}",
+                                badge.key
+                            )),
+                            label,
+                            badge.voice_locally_muted,
+                            false,
+                        ))
+                    },
+                )
+                .when(badge.is_sharing_screen, |badges| {
+                    badges.child(
+                        div()
+                            .px(px(3.0))
+                            .bg(mono_rgb(palette::PURE_WHITE))
+                            .text_color(mono_rgb(palette::INVERT_FG))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .font_weight(FontWeight::BOLD)
+                            .child("LIVE"),
+                    )
+                })
+                .when(
+                    badge.is_sharing_screen && badge.has_screenshare_audio,
+                    |badges| {
+                        if badge.is_local {
+                            badges.child(mono_screenshare_audio_badge())
+                        } else {
+                            let audio_label = badge
+                                .screenshare_audio_badge
+                                .clone()
+                                .unwrap_or_else(|| "[AUDIO]".to_owned());
+                            badges.child(
+                                mono_inline_audio_badge(
+                                    SharedString::from(format!(
+                                        "{id_prefix}-voice-aud-{room_id}-{}",
+                                        badge.key
+                                    )),
+                                    audio_label,
+                                    badge.screenshare_audio_locally_muted,
+                                    true,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_participant_volume_mixer(
+                                            pid_audio.clone(),
+                                            f32::from(ev.position.x),
+                                            f32::from(ev.position.y),
+                                            cx,
+                                        );
+                                    }),
+                                ),
+                            )
+                        }
+                    },
+                )
+                .when(!badge.is_local, |badges| {
+                    badges.child(
+                        mono_toggle_button(
+                            SharedString::from(format!(
+                                "{id_prefix}-voice-vol-{room_id}-{}",
+                                badge.key
+                            )),
+                            "[VOL]",
+                            mixer_open_for_peer,
+                        )
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_participant_volume_mixer(
+                                    pid_vol.clone(),
+                                    f32::from(ev.position.x),
+                                    f32::from(ev.position.y),
+                                    cx,
+                                );
+                            }),
+                        ),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rtc_bridge::{UiCallConnectionState, UiParticipantAudio};
+
+    fn make_participant(
+        participant_id: &str,
+        user_id: &str,
+        display_name: &str,
+        has_screenshare_audio: bool,
+    ) -> UiParticipantState {
+        UiParticipantState {
+            participant_id: participant_id.to_owned(),
+            user_id: user_id.to_owned(),
+            device_id: "DEV".to_owned(),
+            display_name: display_name.to_owned(),
+            audio: UiParticipantAudio::default(),
+            is_speaking: false,
+            mic_muted_remotely: false,
+            has_screenshare_video: has_screenshare_audio,
+            has_screenshare_audio,
+            e2ee_key_installed: true,
+        }
+    }
+
+    #[test]
+    fn gain_formatting_and_slider_step_math_clamp_and_snap_cleanly() {
+        assert_eq!(format_gain_percent(0.0), "0%");
+        assert_eq!(format_gain_percent(1.0), "100%");
+        assert_eq!(format_gain_percent(2.0), "200%");
+        assert_eq!(format_gain_percent(-0.5), "0%");
+        assert_eq!(format_gain_percent(3.75), "200%");
+        assert_eq!(format_gain_percent(f32::NAN), "100%");
+
+        assert_eq!(gain_to_slider_ratio(0.0), 0.0);
+        assert!((gain_to_slider_ratio(1.0) - 0.5).abs() < 1e-6);
+        assert_eq!(gain_to_slider_ratio(2.0), 1.0);
+        assert_eq!(gain_to_slider_ratio(5.0), 1.0);
+
+        assert_eq!(step_participant_gain(1.95, PARTICIPANT_MIXER_STEP), 2.0);
+        assert_eq!(step_participant_gain(0.05, -PARTICIPANT_MIXER_STEP), 0.0);
+        assert_eq!(step_participant_gain(0.9, PARTICIPANT_MIXER_STEP), 1.0);
+        assert_eq!(step_participant_gain(1.1, -PARTICIPANT_MIXER_STEP), 1.0);
+
+        assert_eq!(click_ratio_to_gain(0.0), 0.0);
+        assert_eq!(click_ratio_to_gain(0.5), 1.0);
+        assert_eq!(click_ratio_to_gain(0.48), 1.0);
+        assert_eq!(click_ratio_to_gain(0.52), 1.0);
+        assert_eq!(click_ratio_to_gain(1.0), 2.0);
+        assert_eq!(click_ratio_to_gain(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn mixer_visibility_excludes_local_and_gates_screenshare_audio_row() {
+        let mut rtc = UiRtcState {
+            connection: UiCallConnectionState::Connected,
+            active_room_id: Some("!voice:hs".to_owned()),
+            local_participant_id: Some("p-self".to_owned()),
+            ..Default::default()
+        };
+        let self_p = make_participant("p-self", "@alice:hs", "Alice", true);
+        let self_by_mxid = make_participant("p-other-dev", "@alice:hs", "Alice", true);
+        let bob_voice_only = make_participant("p-bob", "@bob:hs", "Bob", false);
+        let mut carol_override = make_participant("p-carol", "@carol:hs", "Carol", false);
+        carol_override.audio.stream_volume = 1.4;
+        let dave_share = make_participant("p-dave", "@dave:hs", "Dave", true);
+
+        rtc.participants.insert("p-self".to_owned(), self_p.clone());
+        rtc.participants
+            .insert("p-other-dev".to_owned(), self_by_mxid.clone());
+        rtc.participants
+            .insert("p-bob".to_owned(), bob_voice_only.clone());
+        rtc.participants
+            .insert("p-carol".to_owned(), carol_override.clone());
+        rtc.participants
+            .insert("p-dave".to_owned(), dave_share.clone());
+
+        assert!(!can_open_participant_mixer(
+            &self_p,
+            &rtc,
+            Some("@alice:hs")
+        ));
+        assert!(!can_open_participant_mixer(
+            &self_by_mxid,
+            &rtc,
+            Some("@alice:hs")
+        ));
+        assert!(visible_mixer_streams_for_participant(&self_p, &rtc, Some("@alice:hs")).is_empty());
+
+        assert_eq!(
+            visible_mixer_streams_for_participant(&bob_voice_only, &rtc, Some("@alice:hs")),
+            vec![UiAudioStreamKind::Voice]
+        );
+        assert_eq!(
+            visible_mixer_streams_for_participant(&carol_override, &rtc, Some("@alice:hs")),
+            vec![
+                UiAudioStreamKind::Voice,
+                UiAudioStreamKind::ScreenshareAudio
+            ]
+        );
+        assert_eq!(
+            visible_mixer_streams_for_participant(&dave_share, &rtc, Some("@alice:hs")),
+            vec![
+                UiAudioStreamKind::Voice,
+                UiAudioStreamKind::ScreenshareAudio
+            ]
+        );
+
+        let remote_ids: Vec<&str> = remote_participants_for_mixer(&rtc, Some("@alice:hs"))
+            .into_iter()
+            .map(|p| p.participant_id.as_str())
+            .collect();
+        assert_eq!(remote_ids, vec!["p-bob", "p-carol", "p-dave"]);
+
+        // Reconciliation closes popover if peer leaves or call disconnects.
+        let mut pop = Some(ParticipantMixerPopoverState {
+            participant_id: "p-bob".to_owned(),
+            anchor_pos: (100.0, 200.0),
+        });
+        assert!(!reconcile_participant_mixer_popover(
+            &mut pop,
+            &rtc,
+            Some("@alice:hs")
+        ));
+        assert!(pop.is_some());
+
+        rtc.participants.remove("p-bob");
+        assert!(reconcile_participant_mixer_popover(
+            &mut pop,
+            &rtc,
+            Some("@alice:hs")
+        ));
+        assert!(pop.is_none());
+    }
+
+    #[test]
+    fn command_builders_and_inline_badges_stay_independent_across_streams() {
+        let mut bob = make_participant("p-bob", "@bob:hs", "Bob", true);
+        bob.audio.voice_volume = 1.5;
+        bob.audio.voice_muted = false;
+        bob.audio.stream_volume = 0.6;
+        bob.audio.stream_muted = true;
+
+        assert_eq!(
+            build_set_gain_command(&bob.participant_id, UiAudioStreamKind::Voice, 1.5),
+            RtcViewCommand::SetParticipantAudioGain {
+                participant_id: "p-bob".to_owned(),
+                stream: UiAudioStreamKind::Voice,
+                gain: 1.5,
+            }
+        );
+        assert_eq!(
+            build_toggle_mute_command(&bob, UiAudioStreamKind::Voice),
+            RtcViewCommand::SetParticipantAudioMuted {
+                participant_id: "p-bob".to_owned(),
+                stream: UiAudioStreamKind::Voice,
+                muted: true,
+            }
+        );
+        assert_eq!(
+            build_toggle_mute_command(&bob, UiAudioStreamKind::ScreenshareAudio),
+            RtcViewCommand::SetParticipantAudioMuted {
+                participant_id: "p-bob".to_owned(),
+                stream: UiAudioStreamKind::ScreenshareAudio,
+                muted: false,
+            }
+        );
+        assert_eq!(
+            build_reset_volumes_command(&bob.participant_id),
+            RtcViewCommand::ResetParticipantVolumes {
+                participant_id: "p-bob".to_owned(),
+            }
+        );
+
+        assert_eq!(format_remote_voice_override_badge(1.0, false), None);
+        assert_eq!(
+            format_remote_voice_override_badge(1.5, false),
+            Some("[150%]".to_owned())
+        );
+        assert_eq!(
+            format_remote_voice_override_badge(1.5, true),
+            Some("[LOCAL MUTE]".to_owned())
+        );
+
+        assert_eq!(
+            format_remote_screenshare_audio_badge(false, 1.4, true),
+            None
+        );
+        assert_eq!(
+            format_remote_screenshare_audio_badge(true, 1.0, false),
+            Some("[AUDIO]".to_owned())
+        );
+        assert_eq!(
+            format_remote_screenshare_audio_badge(true, 1.4, false),
+            Some("[AUDIO 140%]".to_owned())
+        );
+        assert_eq!(
+            format_remote_screenshare_audio_badge(true, 1.4, true),
+            Some("[AUDIO: MUTED]".to_owned())
+        );
+    }
+}
