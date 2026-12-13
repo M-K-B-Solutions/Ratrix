@@ -22,6 +22,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -31,6 +32,24 @@ from typing import Any, Dict, List, Optional, Tuple
 
 CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+SCREENSHARE_AUDIO_PW_NODE = "ratrix-screenshare-audio"
+VOICE_NOTE_MIC_PW_NODE = "ratrix-voice-note-mic"
+
+ENCODER_FATAL_RE = re.compile(
+    r"(?i)(?:publish_screenshare_video failed|nvenc[^.\n]*fail(?:ed|ure)?|"
+    r"encoder[^.\n]*fatal|failed initializing[^.\n]*encoder|"
+    r"openh264[^.\n]*(?:error|fail)|hardware encoder[^.\n]*crash)"
+)
+ENCODER_FALLBACK_RE = re.compile(
+    r"(?i)(?:software fallback|coerced persisted rtc prefs|falling back to software encoder)"
+)
+VOICE_NOTE_ACTIVITY_RE = re.compile(
+    r"(?i)(?:ratrix-voice-note-mic|send_voice_note|voice-note\.wav|voice_note_recorded|VoiceNoteRecorder)"
+)
+VOICE_NOTE_ERROR_RE = re.compile(
+    r"(?i)(?:PipeWire voice-note stream entered Error state|"
+    r"Voice note startup task failed|send_voice_note[^.\n]*(?:fail|error))"
+)
 
 INTERACTIVE_STATES: Tuple[str, ...] = (
     "BOOTING",
@@ -313,7 +332,64 @@ def read_proc_cpu_ticks(pid: int) -> Optional[int]:
         return None
 
 
-def count_pipewire_ratrix_nodes(pid: Optional[int]) -> Optional[int]:
+def parse_pipewire_ratrix_nodes(text: str, pid: Optional[int]) -> Dict[str, Any]:
+    """Parse `pw-cli ls Node` output into total and v0.3.0-specific Ratrix PipeWire node counts."""
+    total_nodes = 0
+    screenshare_audio_nodes = 0
+    voice_note_mic_nodes = 0
+    node_names: List[str] = []
+    cur_id: Optional[str] = None
+    cur_props: Dict[str, str] = {}
+
+    def flush() -> None:
+        nonlocal total_nodes, screenshare_audio_nodes, voice_note_mic_nodes
+        if cur_id is None:
+            return
+        haystack = " ".join(
+            [
+                cur_props.get("node.name", ""),
+                cur_props.get("node.description", ""),
+                cur_props.get("application.name", ""),
+                cur_props.get("media.name", ""),
+            ]
+        ).lower()
+        pid_match = pid is not None and cur_props.get("application.process.id", "") == str(pid)
+        is_ss_audio = SCREENSHARE_AUDIO_PW_NODE in haystack
+        is_vn_mic = VOICE_NOTE_MIC_PW_NODE in haystack
+        kw_match = "ratrix" in haystack or is_ss_audio or is_vn_mic
+        if pid_match or kw_match:
+            total_nodes += 1
+            if is_ss_audio:
+                screenshare_audio_nodes += 1
+            if is_vn_mic:
+                voice_note_mic_nodes += 1
+            label = (
+                cur_props.get("node.name")
+                or cur_props.get("node.description")
+                or cur_props.get("application.name")
+                or f"node-{cur_id}"
+            )
+            node_names.append(label)
+
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("id "):
+            flush()
+            cur_id = line.split(",", 1)[0].replace("id ", "").strip()
+            cur_props = {}
+        elif "=" in line and cur_id is not None:
+            k, v = line.split("=", 1)
+            cur_props[k.strip()] = v.strip().strip('"')
+    flush()
+    return {
+        "total_nodes": total_nodes,
+        "screenshare_audio_nodes": screenshare_audio_nodes,
+        "voice_note_mic_nodes": voice_note_mic_nodes,
+        "node_names": node_names,
+    }
+
+
+def inspect_pipewire_ratrix_nodes(pid: Optional[int]) -> Optional[Dict[str, Any]]:
     if shutil.which("pw-cli") is None:
         return None
     try:
@@ -328,39 +404,14 @@ def count_pipewire_ratrix_nodes(pid: Optional[int]) -> Optional[int]:
         return None
     if res.returncode != 0:
         return None
+    return parse_pipewire_ratrix_nodes(res.stdout, pid)
 
-    count = 0
-    cur_id: Optional[str] = None
-    cur_props: Dict[str, str] = {}
 
-    def flush() -> None:
-        nonlocal count
-        if cur_id is None:
-            return
-        haystack = " ".join(
-            [
-                cur_props.get("node.name", ""),
-                cur_props.get("node.description", ""),
-                cur_props.get("application.name", ""),
-                cur_props.get("media.name", ""),
-            ]
-        ).lower()
-        pid_match = pid is not None and cur_props.get("application.process.id", "") == str(pid)
-        kw_match = "ratrix" in haystack
-        if pid_match or kw_match:
-            count += 1
-
-    for raw in res.stdout.splitlines():
-        line = raw.strip()
-        if line.startswith("id "):
-            flush()
-            cur_id = line.split(",", 1)[0].replace("id ", "").strip()
-            cur_props = {}
-        elif "=" in line and cur_id is not None:
-            k, v = line.split("=", 1)
-            cur_props[k.strip()] = v.strip().strip('"')
-    flush()
-    return count
+def count_pipewire_ratrix_nodes(pid: Optional[int]) -> Optional[int]:
+    info = inspect_pipewire_ratrix_nodes(pid)
+    if info is None:
+        return None
+    return int(info["total_nodes"])
 
 
 def sample_nvidia_smi() -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
@@ -475,6 +526,302 @@ def evaluate_per_cycle_rss_leak(
     return False, per_cycle_delta, detail
 
 
+def _path_is_within(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def build_isolated_xdg_env(
+    xdg_root: Path,
+    base_env: Optional[Dict[str, str]] = None,
+    home_dir: Optional[Path] = None,
+    create_dirs: bool = True,
+) -> Dict[str, str]:
+    """Isolate XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_CACHE_HOME & Ratrix store dirs under xdg_root."""
+    root = Path(xdg_root).resolve()
+    xdg_config = root / "config"
+    xdg_data = root / "data"
+    xdg_cache = root / "cache"
+    store_dir = xdg_data / "ratrix" / "session"
+    public_cache_dir = xdg_cache / "ratrix" / "public_media"
+
+    real_home = (home_dir or Path.home()).resolve()
+    forbidden_roots = (
+        real_home / ".config" / "ratrix",
+        real_home / ".local" / "share" / "ratrix",
+    )
+    for candidate in (root, xdg_config, xdg_data, xdg_cache, store_dir, public_cache_dir):
+        for forbidden in forbidden_roots:
+            if _path_is_within(candidate, forbidden) or _path_is_within(forbidden, candidate):
+                raise ValueError(
+                    f"Refusing non-isolated --xdg-root {candidate}: overlaps user profile {forbidden}"
+                )
+
+    if create_dirs:
+        for d in (xdg_config, xdg_data, xdg_cache, store_dir, public_cache_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+    env = dict(base_env if base_env is not None else os.environ)
+    env["XDG_CONFIG_HOME"] = str(xdg_config)
+    env["XDG_DATA_HOME"] = str(xdg_data)
+    env["XDG_CACHE_HOME"] = str(xdg_cache)
+    env["RATRIX_STORE_DIR"] = str(store_dir)
+    env["RATRIX_CACHE_DIR"] = str(public_cache_dir)
+    return env
+
+
+def new_parsed_state() -> Dict[str, Any]:
+    return {
+        "t_hw_caps_s": None,
+        "t_sliding_sync_start_s": None,
+        "t_first_sync_response_s": None,
+        "t_screenshare_stop_completed_s": None,
+        "t_shutdown_actor_s": None,
+        "decrypt_warning_count": 0,
+        "gpus": [],
+        "runtime_backends": [],
+        "encoders": [],
+        "screenshare_publishes": [],
+        "nvenc_screenshare_publish_lines": [],
+        "screenshare_stop_lines": [],
+        "encoder_fatal_errors": [],
+        "encoder_fallbacks": [],
+        "screenshare_audio_started_events": [],
+        "screenshare_audio_stopped_events": [],
+        "screenshare_audio_unavailable_events": [],
+        "voice_note_events": [],
+        "voice_note_errors": [],
+    }
+
+
+def parse_log_line_into_state(
+    clean: str,
+    redacted: str,
+    elapsed: float,
+    parsed: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Update parsed telemetry state for one log line and return matched transition hints."""
+    signals: Dict[str, Any] = {}
+
+    if "Initialized reconciled RTC hardware capabilities" in clean:
+        if parsed["t_hw_caps_s"] is None:
+            parsed["t_hw_caps_s"] = round(elapsed, 3)
+        parsed["gpus"] = parse_bracket_list(clean, "gpus")
+        parsed["runtime_backends"] = parse_bracket_list(clean, "runtime_backends")
+        parsed["encoders"] = parse_bracket_list(clean, "encoders")
+
+    if (
+        "starting native Sliding Sync" in clean
+        or "falling back to /sync v2 exclusively" in clean
+    ):
+        if parsed["t_sliding_sync_start_s"] is None:
+            parsed["t_sliding_sync_start_s"] = round(elapsed, 3)
+        signals["sync_started"] = True
+
+    if (
+        "Initial Matrix sync topology ready" in clean
+        or "initial sliding sync" in clean.lower()
+    ):
+        if parsed["t_first_sync_response_s"] is None:
+            parsed["t_first_sync_response_s"] = round(elapsed, 3)
+        signals["sync_ready"] = True
+
+    if "LiveKit call join started" in clean:
+        signals["call_join_started"] = True
+
+    if "LiveKit room connected" in clean:
+        signals["call_connected"] = True
+
+    if "ScreenCast portal session requested" in clean:
+        signals["portal_requested"] = True
+
+    if "Failed to decrypt a room event" in clean:
+        parsed["decrypt_warning_count"] += 1
+
+    if "Publishing LiveKit screenshare video track" in clean:
+        entry = parse_screenshare_publish_line(clean, redacted, elapsed)
+        parsed["screenshare_publishes"].append(entry)
+        if entry.get("backend") == "Nvenc" or "backend=Nvenc" in clean:
+            parsed["nvenc_screenshare_publish_lines"].append(redacted)
+        signals["screenshare_published"] = entry
+
+    if "StopScreenshare teardown completed" in clean:
+        if parsed["t_screenshare_stop_completed_s"] is None:
+            parsed["t_screenshare_stop_completed_s"] = round(elapsed, 3)
+        parsed["screenshare_stop_lines"].append(redacted)
+        signals["screenshare_stopped"] = True
+
+    if "ratrix-core actor executing ShutdownActor" in clean:
+        if parsed["t_shutdown_actor_s"] is None:
+            parsed["t_shutdown_actor_s"] = round(elapsed, 3)
+
+    if "screenshare_audio_started" in clean:
+        parsed["screenshare_audio_started_events"].append(
+            {
+                "elapsed_s": round(elapsed, 3),
+                "room_id": _extract_kv_str(clean, "room_id"),
+                "sample_rate_hz": _extract_kv_int(clean, "sample_rate_hz"),
+                "channels": _extract_kv_int(clean, "channels"),
+                "line": redacted,
+            }
+        )
+
+    if "screenshare_audio_stopped" in clean:
+        parsed["screenshare_audio_stopped_events"].append(
+            {
+                "elapsed_s": round(elapsed, 3),
+                "room_id": _extract_kv_str(clean, "room_id"),
+                "reason": _extract_kv_str(clean, "reason"),
+                "line": redacted,
+            }
+        )
+
+    if "screenshare_audio_unavailable" in clean:
+        parsed["screenshare_audio_unavailable_events"].append(redacted)
+
+    if ENCODER_FATAL_RE.search(clean):
+        parsed["encoder_fatal_errors"].append(redacted)
+
+    if ENCODER_FALLBACK_RE.search(clean):
+        parsed["encoder_fallbacks"].append(redacted)
+
+    if VOICE_NOTE_ERROR_RE.search(clean):
+        parsed["voice_note_errors"].append(redacted)
+    elif VOICE_NOTE_ACTIVITY_RE.search(clean):
+        parsed["voice_note_events"].append(redacted)
+
+    return signals
+
+
+def evaluate_v030_checks(
+    *,
+    parsed_snapshot: Dict[str, Any],
+    post_stop_pw_snapshots: List[Dict[str, Any]],
+    post_exit_pw_info: Optional[Dict[str, Any]],
+    expect_screenshare_audio: bool,
+    expect_voice_note: bool,
+    exit_code: Optional[int],
+    sent_signal: Optional[int],
+) -> List[Dict[str, Any]]:
+    """Evaluate v0.3.0 encoder, screenshare-audio, PipeWire teardown, voice-note & ShutdownActor checks."""
+    out: List[Dict[str, Any]] = []
+
+    def emit(name: str, passed: bool, detail: str, required: bool = True) -> None:
+        out.append(
+            {
+                "name": name,
+                "status": "PASS" if passed else ("FAIL" if required else "INFO"),
+                "required": required,
+                "detail": detail,
+            }
+        )
+
+    # 1. Encoder selection / clean software fallback + zero encoder fatal errors
+    runtime_backends: List[str] = list(parsed_snapshot.get("runtime_backends") or [])
+    encoders: List[str] = list(parsed_snapshot.get("encoders") or [])
+    hw_encoders = [e for e in encoders if not e.startswith("Software")]
+    has_usable_backend = any(
+        any(tok in b for tok in ("Nvenc", "Vaapi", "MediaFoundation", "Software"))
+        for b in runtime_backends
+    )
+    if parsed_snapshot.get("t_hw_caps_s") is not None:
+        enc_mode = (
+            f"hardware={hw_encoders}"
+            if hw_encoders
+            else f"software_fallback={encoders}"
+        )
+        emit(
+            "encoder_capabilities_valid",
+            has_usable_backend and len(encoders) > 0,
+            f"runtime_backends={runtime_backends}, {enc_mode}",
+        )
+
+    fatal_errs: List[str] = list(parsed_snapshot.get("encoder_fatal_errors") or [])
+    emit(
+        "encoder_zero_fatal_errors",
+        len(fatal_errs) == 0,
+        f"fatal_encoder_errors={len(fatal_errs)}"
+        + (f" ({fatal_errs[0][:100]})" if fatal_errs else ""),
+    )
+
+    # 2. Screenshare audio start/stop balance (explicit flag or auto-detected)
+    audio_starts = list(parsed_snapshot.get("screenshare_audio_started_events") or [])
+    audio_stops = list(parsed_snapshot.get("screenshare_audio_stopped_events") or [])
+    audio_unavail = list(parsed_snapshot.get("screenshare_audio_unavailable_events") or [])
+    if expect_screenshare_audio or audio_starts or audio_stops:
+        balanced = len(audio_starts) == len(audio_stops) and (
+            len(audio_starts) >= 1 if expect_screenshare_audio else True
+        )
+        emit(
+            "screenshare_audio_balanced",
+            balanced,
+            (
+                f"started={len(audio_starts)}, stopped={len(audio_stops)}, "
+                f"unavailable={len(audio_unavail)}"
+            ),
+        )
+
+    # 3. Post-stop PipeWire screenshare-audio node teardown
+    if post_stop_pw_snapshots:
+        max_lingering_ss_audio = max(
+            int(s.get("screenshare_audio_nodes", 0)) for s in post_stop_pw_snapshots
+        )
+        emit(
+            "post_stop_pipewire_audio_clean",
+            max_lingering_ss_audio == 0,
+            f"max_post_stop_{SCREENSHARE_AUDIO_PW_NODE}_nodes={max_lingering_ss_audio} (snapshots={len(post_stop_pw_snapshots)})",
+        )
+
+    # 4. Post-exit PipeWire checks specifically for ratrix-screenshare-audio & ratrix-voice-note-mic
+    if post_exit_pw_info is not None:
+        ss_audio_after = int(post_exit_pw_info.get("screenshare_audio_nodes", 0))
+        vn_mic_after = int(post_exit_pw_info.get("voice_note_mic_nodes", 0))
+        emit(
+            "post_exit_pw_screenshare_audio_clean",
+            ss_audio_after == 0,
+            f"post_exit_{SCREENSHARE_AUDIO_PW_NODE}_nodes={ss_audio_after}",
+        )
+        emit(
+            "post_exit_pw_voice_note_mic_clean",
+            vn_mic_after == 0,
+            f"post_exit_{VOICE_NOTE_MIC_PW_NODE}_nodes={vn_mic_after}",
+        )
+
+    # 5. Voice-note audit (explicit flag or auto-detected)
+    vn_events = list(parsed_snapshot.get("voice_note_events") or [])
+    vn_errors = list(parsed_snapshot.get("voice_note_errors") or [])
+    if expect_voice_note or vn_events or vn_errors:
+        vn_ok = len(vn_errors) == 0 and (len(vn_events) >= 1 if expect_voice_note else True)
+        emit(
+            "voice_note_audit",
+            vn_ok,
+            f"events={len(vn_events)}, errors={len(vn_errors)}",
+        )
+
+    # 6. Clean ShutdownActor observability
+    t_shutdown = parsed_snapshot.get("t_shutdown_actor_s")
+    require_shutdown = exit_code == 0 and sent_signal is None
+    emit(
+        "shutdown_actor_clean",
+        t_shutdown is not None,
+        (
+            f"ShutdownActor logged at t={t_shutdown}s"
+            if t_shutdown is not None
+            else (
+                "ShutdownActor not logged before clean exit"
+                if require_shutdown
+                else "ShutdownActor not logged (process terminated via signal)"
+            )
+        ),
+        required=require_shutdown,
+    )
+
+    return out
+
+
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Live runtime, Sliding Sync, NVENC & screenshare audit for Ratrix."
@@ -560,6 +907,36 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=6,
         help="Max allowed average open FD growth per additional screenshare cycle (default: 6)",
     )
+    p.add_argument(
+        "--xdg-root",
+        default=None,
+        help="Isolated XDG root dir (sets XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_CACHE_HOME, RATRIX_STORE_DIR)",
+    )
+    p.add_argument(
+        "--out-dir",
+        default=None,
+        help="Optional output directory for ratrix.log, metrics.csv, and report.json (default: /tmp/ratrix-audit-<timestamp>)",
+    )
+    p.add_argument(
+        "--local-stack",
+        action="store_true",
+        help="Tag audit report as running against a disposable local Matrix + LiveKit stack",
+    )
+    p.add_argument(
+        "--expect-screenshare-audio",
+        action="store_true",
+        help="Assert >=1 screenshare_audio_started event balanced with screenshare_audio_stopped",
+    )
+    p.add_argument(
+        "--expect-voice-note",
+        action="store_true",
+        help="Assert voice-note recording/send activity occurred with zero voice-note errors",
+    )
+    p.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run offline deterministic audit parser, PipeWire, RSS, and XDG-isolation self-tests",
+    )
     args = p.parse_args(argv)
     if args.share_cycles < 1:
         p.error("--share-cycles must be >= 1")
@@ -572,8 +949,212 @@ def _diff_opt(end_s: Optional[float], start_s: Optional[float]) -> Optional[floa
     return round(max(0.0, end_s - start_s), 3)
 
 
+def run_self_test() -> int:
+    """Offline deterministic self-test for v0.3.0 audit parser, PipeWire, RSS, and XDG isolation."""
+    results: List[Tuple[str, bool, str]] = []
+
+    def check(name: str, cond: bool, detail: str) -> None:
+        results.append((name, cond, detail))
+        if not cond:
+            print(f"[ratrix_live_audit --self-test] FAIL {name}: {detail}", file=sys.stderr)
+
+    # 1. Redaction & ANSI stripping
+    raw_secret = '\x1b[32mINFO\x1b[0m {"access_token":"s3cr3t","jwt":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig"}'
+    redacted = redact_line(strip_ansi(raw_secret))
+    check(
+        "redaction_and_ansi",
+        "s3cr3t" not in redacted
+        and "eyJhbGciOiJIUzI1NiJ9" not in redacted
+        and "\x1b" not in redacted,
+        redacted,
+    )
+
+    # 2. Preserve 95 MB cold-init RSS recovery & 30 MB per-cycle RSS leak tolerances
+    rec_ok, rec_delta, _ = evaluate_post_share_rss_recovery(210.0, 305.0, 95.0)
+    rec_fail, _, _ = evaluate_post_share_rss_recovery(210.0, 306.0, 95.0)
+    check(
+        "rss_recovery_95mb_budget",
+        rec_ok and rec_delta == 95.0 and not rec_fail,
+        f"ok_at_95={rec_ok}, fail_at_96={not rec_fail}",
+    )
+
+    leak_ok, leak_delta, _ = evaluate_per_cycle_rss_leak(
+        [{"post_share_rss_mb": 250.0}, {"post_share_rss_mb": 280.0}], 2, 30.0
+    )
+    leak_fail, _, _ = evaluate_per_cycle_rss_leak(
+        [{"post_share_rss_mb": 250.0}, {"post_share_rss_mb": 281.0}], 2, 30.0
+    )
+    check(
+        "per_cycle_rss_30mb_budget",
+        leak_ok and leak_delta == 30.0 and not leak_fail,
+        f"ok_at_30={leak_ok}, fail_at_31={not leak_fail}",
+    )
+
+    # 3. Synthetic v0.3.0 log fixture (NVENC + balanced screenshare audio + voice note + ShutdownActor)
+    parsed = new_parsed_state()
+    synthetic_logs = [
+        (0.42, 'INFO ratrix: Initialized reconciled RTC hardware capabilities gpus=["NVIDIA GeForce RTX 4090"] runtime_backends=[Nvenc, Software] encoders=["Nvenc[H264]", "Software[H264, Vp8, Vp9]"]'),
+        (0.85, "INFO ratrix_core: starting native Sliding Sync"),
+        (1.35, "INFO ratrix_core: Initial Matrix sync topology ready"),
+        (3.10, "INFO ratrix_rtc: LiveKit call join started"),
+        (3.90, "INFO ratrix_rtc: LiveKit room connected"),
+        (5.00, "INFO ratrix_media: ScreenCast portal session requested"),
+        (6.20, "INFO ratrix_rtc: Publishing LiveKit screenshare video track codec=H264 fps=60 bitrate_bps=6000000 backend=Nvenc simulcast=false"),
+        (6.25, 'INFO ratrix_rtc: screenshare_audio_started event="screenshare_audio_started" room_id="!lobby:localhost" sample_rate_hz=48000 channels=2'),
+        (12.40, 'INFO ratrix_rtc: screenshare_audio_stopped event="screenshare_audio_stopped" room_id="!lobby:localhost" reason="user_stop"'),
+        (12.45, 'INFO ratrix_rtc: StopScreenshare teardown completed room_id="!lobby:localhost" reason="user_stop"'),
+        (14.10, 'INFO ratrix_core: send_voice_note filename="voice-note.wav" duration_ms=1200'),
+        (16.00, "INFO ratrix_core: ratrix-core actor executing ShutdownActor"),
+    ]
+    for ts, line in synthetic_logs:
+        parse_log_line_into_state(line, redact_line(line), ts, parsed)
+
+    # 4. Synthetic PipeWire `pw-cli ls Node` fixtures (active vs clean post-stop/post-exit)
+    pw_active_fixture = """
+\tid 42, type PipeWire:Interface:Node/3
+\t\tnode.name = "ratrix-screenshare-audio"
+\t\tapplication.name = "Ratrix"
+\t\tapplication.process.id = "9999"
+\tid 43, type PipeWire:Interface:Node/3
+\t\tnode.name = "ratrix-voice-note-mic"
+\t\tapplication.name = "Ratrix"
+\t\tapplication.process.id = "9999"
+\tid 44, type PipeWire:Interface:Node/3
+\t\tnode.name = "alsa_output.pci-0000_00_1f.3.analog-stereo"
+\t\tapplication.name = "PipeWire"
+"""
+    pw_clean_fixture = """
+\tid 44, type PipeWire:Interface:Node/3
+\t\tnode.name = "alsa_output.pci-0000_00_1f.3.analog-stereo"
+\t\tapplication.name = "PipeWire"
+"""
+    pw_active = parse_pipewire_ratrix_nodes(pw_active_fixture, 9999)
+    pw_clean = parse_pipewire_ratrix_nodes(pw_clean_fixture, None)
+    check(
+        "pipewire_node_detection",
+        pw_active["total_nodes"] == 2
+        and pw_active["screenshare_audio_nodes"] == 1
+        and pw_active["voice_note_mic_nodes"] == 1
+        and pw_clean["total_nodes"] == 0
+        and pw_clean["screenshare_audio_nodes"] == 0
+        and pw_clean["voice_note_mic_nodes"] == 0,
+        f"active={pw_active}, clean={pw_clean}",
+    )
+
+    v030_pass = evaluate_v030_checks(
+        parsed_snapshot=parsed,
+        post_stop_pw_snapshots=[pw_clean],
+        post_exit_pw_info=pw_clean,
+        expect_screenshare_audio=True,
+        expect_voice_note=True,
+        exit_code=0,
+        sent_signal=None,
+    )
+    pass_map = {c["name"]: c["status"] for c in v030_pass}
+    expected_pass_names = (
+        "encoder_capabilities_valid",
+        "encoder_zero_fatal_errors",
+        "screenshare_audio_balanced",
+        "post_stop_pipewire_audio_clean",
+        "post_exit_pw_screenshare_audio_clean",
+        "post_exit_pw_voice_note_mic_clean",
+        "voice_note_audit",
+        "shutdown_actor_clean",
+    )
+    check(
+        "v030_happy_path_checks",
+        all(pass_map.get(n) == "PASS" for n in expected_pass_names),
+        f"statuses={pass_map}",
+    )
+
+    # 5. Negative fixture: software fallback, encoder fatal error, unbalanced audio, lingering PipeWire nodes, voice-note error
+    bad_parsed = new_parsed_state()
+    bad_logs = [
+        (0.30, 'INFO ratrix: Initialized reconciled RTC hardware capabilities gpus=[] runtime_backends=[Software] encoders=["Software[H264, Vp8]"]'),
+        (2.00, "ERROR ratrix_rtc: publish_screenshare_video failed: NVENC open failed"),
+        (2.10, 'INFO ratrix_rtc: screenshare_audio_started event="screenshare_audio_started" room_id="!lobby:localhost"'),
+        (3.00, "WARN ratrix_media: PipeWire voice-note stream entered Error state"),
+    ]
+    for ts, line in bad_logs:
+        parse_log_line_into_state(line, redact_line(line), ts, bad_parsed)
+
+    v030_fail = evaluate_v030_checks(
+        parsed_snapshot=bad_parsed,
+        post_stop_pw_snapshots=[pw_active],
+        post_exit_pw_info=pw_active,
+        expect_screenshare_audio=True,
+        expect_voice_note=True,
+        exit_code=0,
+        sent_signal=None,
+    )
+    fail_map = {c["name"]: c["status"] for c in v030_fail}
+    check(
+        "v030_negative_detections",
+        fail_map.get("encoder_capabilities_valid") == "PASS"  # Software fallback is valid
+        and fail_map.get("encoder_zero_fatal_errors") == "FAIL"
+        and fail_map.get("screenshare_audio_balanced") == "FAIL"
+        and fail_map.get("post_stop_pipewire_audio_clean") == "FAIL"
+        and fail_map.get("post_exit_pw_screenshare_audio_clean") == "FAIL"
+        and fail_map.get("post_exit_pw_voice_note_mic_clean") == "FAIL"
+        and fail_map.get("voice_note_audit") == "FAIL"
+        and fail_map.get("shutdown_actor_clean") == "FAIL",
+        f"statuses={fail_map}",
+    )
+
+    # 6. smaps PipeWire memfd diff check
+    snap_a = parse_smaps_text(
+        "7f000000-7f010000 rw-s 00000000 00:01 123 /memfd:pipewire-mempool (deleted)\n"
+        "Size:               1024 kB\n"
+        "Rss:                 512 kB\n"
+    )
+    snap_b = parse_smaps_text(
+        "7f000000-7f020000 rw-s 00000000 00:01 123 /memfd:pipewire-mempool (deleted)\n"
+        "Size:               2048 kB\n"
+        "Rss:                1536 kB\n"
+    )
+    sdiff = diff_smaps(snap_a, snap_b)
+    check(
+        "smaps_pipewire_memfd_diff",
+        sdiff["pipewire_memfd_delta_mb"] == 1.0,
+        f"pipewire_memfd_delta_mb={sdiff['pipewire_memfd_delta_mb']}",
+    )
+
+    # 7. --xdg-root isolation helper & user-profile protection guardrail
+    tmp_xdg = Path(tempfile.mkdtemp(prefix="ratrix-audit-selftest-xdg-", dir="/tmp"))
+    try:
+        iso_env = build_isolated_xdg_env(tmp_xdg, base_env={})
+        xdg_ok = (
+            iso_env["XDG_CONFIG_HOME"] == str((tmp_xdg / "config").resolve())
+            and iso_env["XDG_DATA_HOME"] == str((tmp_xdg / "data").resolve())
+            and iso_env["XDG_CACHE_HOME"] == str((tmp_xdg / "cache").resolve())
+            and iso_env["RATRIX_STORE_DIR"] == str((tmp_xdg / "data" / "ratrix" / "session").resolve())
+            and Path(iso_env["RATRIX_STORE_DIR"]).is_dir()
+        )
+        check("xdg_root_isolation", xdg_ok, f"xdg_root={tmp_xdg}")
+
+        blocked_real_profile = False
+        try:
+            build_isolated_xdg_env(Path.home() / ".local" / "share" / "ratrix", base_env={}, create_dirs=False)
+        except ValueError:
+            blocked_real_profile = True
+        check(
+            "xdg_guardrail_blocks_real_profile",
+            blocked_real_profile,
+            "blocked ~/.local/share/ratrix",
+        )
+    finally:
+        shutil.rmtree(tmp_xdg, ignore_errors=True)
+
+    passed = sum(1 for _, ok, _ in results if ok)
+    total = len(results)
+    print(f"[ratrix_live_audit --self-test] {passed}/{total} checks passed")
+    return 0 if passed == total else 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
+    if args.self_test:
+        return run_self_test()
 
     mode = args.mode
     if args.interactive_call_secs > 0:
@@ -603,16 +1184,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     ts_label = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    out_dir = Path(f"/tmp/ratrix-audit-{ts_label}")
+    out_dir = Path(args.out_dir) if args.out_dir else Path(f"/tmp/ratrix-audit-{ts_label}")
     out_dir.mkdir(parents=True, exist_ok=True)
     log_path = out_dir / "ratrix.log"
     csv_path = out_dir / "metrics.csv"
     report_path = out_dir / "report.json"
 
     _, _, _, baseline_vram_mb = sample_nvidia_smi()
-    baseline_pw_nodes = count_pipewire_ratrix_nodes(None)
+    baseline_pw_info = inspect_pipewire_ratrix_nodes(None)
+    baseline_pw_nodes = (
+        int(baseline_pw_info["total_nodes"]) if baseline_pw_info is not None else None
+    )
 
-    env = os.environ.copy()
+    if args.xdg_root:
+        env = build_isolated_xdg_env(Path(args.xdg_root), base_env=os.environ.copy())
+        print(f"[audit] Isolated XDG sandbox active at {Path(args.xdg_root).resolve()}", flush=True)
+    else:
+        env = os.environ.copy()
     env["RUST_LOG"] = "info"
 
     start_mono = time.monotonic()
@@ -632,20 +1220,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if mode == "interactive":
         phase_timestamps["BOOTING"] = 0.0
 
-    parsed: Dict[str, Any] = {
-        "t_hw_caps_s": None,
-        "t_sliding_sync_start_s": None,
-        "t_first_sync_response_s": None,
-        "t_screenshare_stop_completed_s": None,
-        "decrypt_warning_count": 0,
-        "gpus": [],
-        "runtime_backends": [],
-        "encoders": [],
-        "screenshare_publishes": [],
-        "nvenc_screenshare_publish_lines": [],
-        "screenshare_stop_lines": [],
-    }
+    parsed: Dict[str, Any] = new_parsed_state()
     log_lines: List[str] = []
+    post_stop_pw_snapshots: List[Dict[str, Any]] = []
+    initial_smaps: Optional[Dict[str, Dict[str, int]]] = None
+    final_smaps: Optional[Dict[str, Dict[str, int]]] = None
 
     current_state = "BOOTING" if mode == "interactive" else "idle"
     completed_share_cycles = 0
@@ -692,67 +1271,45 @@ def main(argv: Optional[List[str]] = None) -> int:
                 redacted = redact_line(clean)
                 with state_lock:
                     log_lines.append(f"[{elapsed:8.3f}s] {redacted}")
+                    signals = parse_log_line_into_state(clean, redacted, elapsed, parsed)
 
-                    if "Initialized reconciled RTC hardware capabilities" in clean:
-                        if parsed["t_hw_caps_s"] is None:
-                            parsed["t_hw_caps_s"] = round(elapsed, 3)
-                        parsed["gpus"] = parse_bracket_list(clean, "gpus")
-                        parsed["runtime_backends"] = parse_bracket_list(clean, "runtime_backends")
-                        parsed["encoders"] = parse_bracket_list(clean, "encoders")
-
-                    if (
-                        "starting native Sliding Sync" in clean
-                        or "falling back to /sync v2 exclusively" in clean
-                    ):
-                        if parsed["t_sliding_sync_start_s"] is None:
-                            parsed["t_sliding_sync_start_s"] = round(elapsed, 3)
+                    if signals.get("sync_started"):
                         transition_state_locked(
                             "SYNCING",
                             elapsed,
                             "Matrix sync started...",
                         )
 
-                    if (
-                        "Initial Matrix sync topology ready" in clean
-                        or "initial sliding sync" in clean.lower()
-                    ):
-                        if parsed["t_first_sync_response_s"] is None:
-                            parsed["t_first_sync_response_s"] = round(elapsed, 3)
+                    if signals.get("sync_ready"):
                         transition_state_locked(
                             "READY_WAIT_CALL",
                             elapsed,
                             "Sync done. Join a voice channel in Ratrix...",
                         )
 
-                    if "LiveKit call join started" in clean:
+                    if signals.get("call_join_started"):
                         transition_state_locked(
                             "CONNECTING_CALL",
                             elapsed,
                             "Joining LiveKit voice call...",
                         )
 
-                    if "LiveKit room connected" in clean:
+                    if signals.get("call_connected"):
                         transition_state_locked(
                             "IN_CALL_WAIT_SHARE",
                             elapsed,
                             "Call connected. Start screenshare in Ratrix...",
                         )
 
-                    if "ScreenCast portal session requested" in clean:
+                    if signals.get("portal_requested"):
                         transition_state_locked(
                             "PORTAL_PICKING",
                             elapsed,
                             "Choose your monitor/window in KDE...",
                         )
 
-                    if "Failed to decrypt a room event" in clean:
-                        parsed["decrypt_warning_count"] += 1
-
-                    if "Publishing LiveKit screenshare video track" in clean:
-                        entry = parse_screenshare_publish_line(clean, redacted, elapsed)
-                        parsed["screenshare_publishes"].append(entry)
-                        if entry.get("backend") == "Nvenc" or "backend=Nvenc" in clean:
-                            parsed["nvenc_screenshare_publish_lines"].append(redacted)
+                    if "screenshare_published" in signals:
+                        entry = signals["screenshare_published"]
                         if (
                             len(parsed["screenshare_publishes"]) > cycle_publish_cursor
                             and current_state in ("IN_CALL_WAIT_SHARE", "PORTAL_PICKING")
@@ -772,10 +1329,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 f"{cycle_prefix}{backend} {codec} active, sampling for {args.share_sample_secs:.1f}s...",
                             )
 
-                    if "StopScreenshare teardown completed" in clean:
-                        if parsed["t_screenshare_stop_completed_s"] is None:
-                            parsed["t_screenshare_stop_completed_s"] = round(elapsed, 3)
-                        parsed["screenshare_stop_lines"].append(redacted)
+                    if signals.get("screenshare_stopped"):
                         if (
                             check_post_share_rss
                             and len(parsed["screenshare_stop_lines"]) > cycle_stop_cursor
@@ -811,9 +1365,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     prev_wall: Optional[float] = None
 
     def collect_sample(phase: str) -> None:
-        nonlocal prev_ticks, prev_wall
+        nonlocal prev_ticks, prev_wall, initial_smaps
         now = time.monotonic()
         elapsed = now - start_mono
+        if initial_smaps is None and proc.poll() is None:
+            initial_smaps = snapshot_smaps(proc.pid)
         ticks = read_proc_cpu_ticks(proc.pid)
         cpu_pct: Optional[float] = None
         if ticks is not None and prev_ticks is not None and prev_wall is not None:
@@ -905,6 +1461,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                         ]
                         cycle_smaps = snapshot_smaps(proc.pid)
                         cycle_fds = snapshot_fds(proc.pid)
+                        pw_post_stop = inspect_pipewire_ratrix_nodes(proc.pid)
+                        if pw_post_stop is not None:
+                            post_stop_pw_snapshots.append(pw_post_stop)
                         with state_lock:
                             completed_share_cycles += 1
                             cycle_num = completed_share_cycles
@@ -968,6 +1527,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 teardown_msg = "Sampling complete; sending SIGINT for graceful exit..."
             transition_state_locked("TEARDOWN", teardown_elapsed, teardown_msg)
 
+    if proc.poll() is None:
+        final_smaps = snapshot_smaps(proc.pid)
+
     # Clean teardown: SIGINT -> wait 5s -> SIGTERM fallback
     sent_signal: Optional[int] = None
     forced_kill = False
@@ -990,7 +1552,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     reader.join(timeout=2.0)
 
     time.sleep(0.5)
-    post_exit_pw_nodes = count_pipewire_ratrix_nodes(None)
+    post_exit_pw_info = inspect_pipewire_ratrix_nodes(None)
+    post_exit_pw_nodes = (
+        int(post_exit_pw_info["total_nodes"]) if post_exit_pw_info is not None else None
+    )
     _, _, _, post_exit_vram_mb = sample_nvidia_smi()
     vram_delta_mb: Optional[float] = None
     if baseline_vram_mb is not None and post_exit_vram_mb is not None:
@@ -1324,6 +1889,56 @@ def main(argv: Optional[List[str]] = None) -> int:
                 pw_memfd_detail,
             )
 
+    checks.extend(
+        evaluate_v030_checks(
+            parsed_snapshot=parsed_snapshot,
+            post_stop_pw_snapshots=post_stop_pw_snapshots,
+            post_exit_pw_info=post_exit_pw_info,
+            expect_screenshare_audio=bool(args.expect_screenshare_audio),
+            expect_voice_note=bool(args.expect_voice_note),
+            exit_code=exit_code,
+            sent_signal=sent_signal,
+        )
+    )
+
+    rss_series = [s["rss_mb"] for s in samples if s["rss_mb"] is not None]
+    initial_rss_mb = rss_series[0] if rss_series else None
+    final_rss_mb = rss_series[-1] if rss_series else None
+    rss_delta_mb = (
+        round(final_rss_mb - initial_rss_mb, 2)
+        if initial_rss_mb is not None and final_rss_mb is not None
+        else None
+    )
+    fd_series = [s["open_fds"] for s in samples if s["open_fds"] is not None]
+    initial_open_fds = fd_series[0] if fd_series else None
+    final_open_fds = fd_series[-1] if fd_series else None
+    open_fd_delta = (
+        int(final_open_fds - initial_open_fds)
+        if initial_open_fds is not None and final_open_fds is not None
+        else None
+    )
+    pw_node_delta = (
+        int(post_exit_pw_nodes - baseline_pw_nodes)
+        if post_exit_pw_nodes is not None and baseline_pw_nodes is not None
+        else None
+    )
+    session_pw_memfd_delta_mb: Optional[float] = None
+    if initial_smaps is not None and final_smaps is not None:
+        session_pw_memfd_delta_mb = diff_smaps(initial_smaps, final_smaps)[
+            "pipewire_memfd_delta_mb"
+        ]
+    startup_to_sync_ms = (
+        round(parsed_snapshot["t_first_sync_response_s"] * 1000.0, 1)
+        if parsed_snapshot["t_first_sync_response_s"] is not None
+        else None
+    )
+    hw_encoders_detected = [
+        e for e in parsed_snapshot["encoders"] if not str(e).startswith("Software")
+    ]
+    audio_started_count = len(parsed_snapshot["screenshare_audio_started_events"])
+    audio_stopped_count = len(parsed_snapshot["screenshare_audio_stopped_events"])
+    shutdown_actor_observed = parsed_snapshot["t_shutdown_actor_s"] is not None
+
     phases_report = {
         "timestamps_s": phase_ts_snapshot,
         "durations_s": {
@@ -1381,6 +1996,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     report = {
         "timestamp": ts_label,
         "mode": mode,
+        "local_stack": bool(args.local_stack),
+        "xdg_root": str(Path(args.xdg_root).resolve()) if args.xdg_root else None,
         "binary": str(bin_path),
         "out_dir": str(out_dir),
         "exit_code": exit_code,
@@ -1392,14 +2009,34 @@ def main(argv: Optional[List[str]] = None) -> int:
         "screenshare_publishes": screenshare_publishes,
         "cycles": cycles_report,
         "leak_analysis": leak_analysis_report,
+        "pipewire": {
+            "baseline": baseline_pw_info,
+            "post_stop_snapshots": post_stop_pw_snapshots,
+            "post_exit": post_exit_pw_info,
+        },
         "summary": {
             "sample_count": len(samples),
             "boot_to_hw_s": boot_to_hw_s,
             "sync_duration_s": sync_duration_s,
+            "startup_to_sync_ms": startup_to_sync_ms,
             "call_connect_duration_s": call_connect_duration_s,
             "portal_pick_duration_s": portal_pick_duration_s,
+            "hardware_encoders_detected": hw_encoders_detected,
+            "runtime_backends": parsed_snapshot["runtime_backends"],
             "screenshare_backend": screenshare_backend,
+            "screenshare_video_started": len(screenshare_publishes),
+            "screenshare_video_stopped": len(parsed_snapshot["screenshare_stop_lines"]),
+            "screenshare_audio_started": audio_started_count,
+            "screenshare_audio_stopped": audio_stopped_count,
+            "encoder_fatal_errors": len(parsed_snapshot["encoder_fatal_errors"]),
+            "voice_note_events": len(parsed_snapshot["voice_note_events"]),
+            "voice_note_errors": len(parsed_snapshot["voice_note_errors"]),
+            "shutdown_actor_observed": shutdown_actor_observed,
+            "t_shutdown_actor_s": parsed_snapshot["t_shutdown_actor_s"],
+            "initial_rss_mb": initial_rss_mb,
             "peak_rss_mb": max_metric("rss_mb"),
+            "final_rss_mb": final_rss_mb,
+            "rss_delta_mb": rss_delta_mb,
             "in_call_baseline_rss_mb": in_call_baseline_rss_mb,
             "sharing_peak_rss_mb": sharing_peak_rss_mb,
             "stop_1_rss_mb": stop_1_rss_mb,
@@ -1408,7 +2045,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             "avg_cpu_pct": mean_metric("cpu_pct"),
             "peak_cpu_pct": max_metric("cpu_pct"),
             "peak_threads": max_metric("threads"),
+            "initial_open_fds": initial_open_fds,
             "peak_open_fds": max_metric("open_fds"),
+            "final_open_fds": final_open_fds,
+            "open_fd_delta": open_fd_delta,
+            "session_pipewire_memfd_delta_mb": session_pw_memfd_delta_mb,
+            "pw_node_delta": pw_node_delta,
             "peak_gpu_enc_pct": peak_gpu_enc_pct,
             "peak_gpu_enc_overall_pct": peak_gpu_enc_overall_pct,
             "peak_gpu_dec_pct": max_metric("gpu_dec_pct"),
@@ -1416,6 +2058,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             "post_exit_vram_mb": post_exit_vram_mb,
             "vram_delta_mb": vram_delta_mb,
             "post_exit_pw_ratrix_nodes": post_exit_pw_nodes,
+            "post_exit_pw_screenshare_audio_nodes": (
+                post_exit_pw_info["screenshare_audio_nodes"]
+                if post_exit_pw_info is not None
+                else None
+            ),
+            "post_exit_pw_voice_note_mic_nodes": (
+                post_exit_pw_info["voice_note_mic_nodes"]
+                if post_exit_pw_info is not None
+                else None
+            ),
         },
         "checks": checks,
     }
@@ -1424,13 +2076,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     def fmt_secs(val: Optional[float]) -> str:
         return f"{val}s" if val is not None else "N/A"
 
-    print("\n=== Ratrix Live Audit Scorecard ===")
-    print(f"Mode      : {mode}")
+    print("\n=== Ratrix Live Audit Scorecard (v0.3.0) ===")
+    print(f"Mode      : {mode}" + (" [local-stack]" if args.local_stack else ""))
+    if args.xdg_root:
+        print(f"XDG Root  : {Path(args.xdg_root).resolve()}")
     print(f"Artifacts : {out_dir}")
     print(f"Samples   : {len(samples)} (0.5s interval)")
     print(
         f"Phases    : boot_to_hw={fmt_secs(boot_to_hw_s)}, "
         f"sync={fmt_secs(sync_duration_s)}, "
+        f"startup_to_sync={startup_to_sync_ms if startup_to_sync_ms is not None else 'N/A'} ms, "
         f"call_connect={fmt_secs(call_connect_duration_s)}, "
         f"portal_pick={fmt_secs(portal_pick_duration_s)}"
     )
@@ -1440,11 +2095,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         f"decrypt_warns={parsed_snapshot['decrypt_warning_count']}"
     )
     print(
+        f"Encoders  : backends={parsed_snapshot['runtime_backends']}, "
+        f"hw={hw_encoders_detected or 'none (software fallback)'}, "
+        f"fatal_errors={len(parsed_snapshot['encoder_fatal_errors'])}"
+    )
+    print(
         f"Resources : peak_rss={report['summary']['peak_rss_mb']} MB, "
+        f"final_rss={final_rss_mb} MB (delta={rss_delta_mb} MB), "
         f"avg_cpu={report['summary']['avg_cpu_pct']}%, "
         f"peak_threads={report['summary']['peak_threads']}, "
-        f"peak_fds={report['summary']['peak_open_fds']}, "
-        f"post_exit_pw={post_exit_pw_nodes}"
+        f"fds={initial_open_fds}->{final_open_fds} (delta={open_fd_delta}, peak={report['summary']['peak_open_fds']})"
+    )
+    print(
+        f"PipeWire  : memfd_delta={session_pw_memfd_delta_mb} MB, "
+        f"pw_delta={pw_node_delta}, "
+        f"post_exit_total={post_exit_pw_nodes}, "
+        f"post_exit_ss_audio={report['summary']['post_exit_pw_screenshare_audio_nodes']}, "
+        f"post_exit_vn_mic={report['summary']['post_exit_pw_voice_note_mic_nodes']}"
     )
     if mode == "interactive" and check_post_share_rss:
         print(
@@ -1480,11 +2147,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
     else:
         ss_summary = "none"
-    print(f"Screenshare: backend={screenshare_backend or 'none'}, count={len(screenshare_publishes)}, publishes={ss_summary}")
+    print(
+        f"Screenshare: backend={screenshare_backend or 'none'}, "
+        f"video_cycles={len(screenshare_publishes)}/{len(parsed_snapshot['screenshare_stop_lines'])}, "
+        f"audio_cycles={audio_started_count}/{audio_stopped_count}, publishes={ss_summary}"
+    )
+    print(
+        f"Shutdown  : exit_code={exit_code}, "
+        f"ShutdownActor={'YES (t=' + str(parsed_snapshot['t_shutdown_actor_s']) + 's)' if shutdown_actor_observed else 'NO'}"
+    )
     print("-" * 72)
     all_ok = True
     for chk in checks:
-        print(f"[{chk['status']:4s}] {chk['name']:<26s} {chk['detail']}")
+        print(f"[{chk['status']:4s}] {chk['name']:<36s} {chk['detail']}")
         if chk["required"] and chk["status"] != "PASS":
             all_ok = False
     print("-" * 72)

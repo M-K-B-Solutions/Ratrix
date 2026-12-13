@@ -1,0 +1,2144 @@
+#!/usr/bin/env python3
+"""Disposable local Matrix (Continuwuity) + LiveKit SFU + MatrixRTC JWT test stack for Ratrix.
+
+Uses Python 3 standard library only (zero third-party pip packages).
+Isolates all Ratrix state inside a disposable /tmp/ratrix-local-test-* directory
+via XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_CACHE_HOME, RATRIX_STORE_DIR, and
+RATRIX_CACHE_DIR — never touching ~/.config/ratrix or ~/.local/share/ratrix.
+
+Modes:
+  --mode auto         Boot stack, provision accounts/rooms, run live API + headless
+                      Ratrix audit checks unattended, then tear down everything.
+  --mode interactive  Boot stack, provision accounts/rooms, print login credentials
+                      and manual v0.3.0 test checklist, launch ratrix_live_audit.py
+                      in interactive mode against the isolated XDG sandbox, then
+                      tear down everything on exit (including SIGINT/SIGTERM).
+  --self-test         Offline deterministic unit tests (zero containers required).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import hashlib
+import hmac
+import http.server
+import io
+import json
+import math
+import os
+import secrets
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import wave
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+
+SUPPORTED_RUNTIMES: Tuple[str, ...] = ("kiri", "docker", "podman")
+DEFAULT_CONTINUWUITY_IMAGE = "forgejo.ellis.link/continuwuation/continuwuity:latest"
+DEFAULT_LIVEKIT_IMAGE = "livekit/livekit-server:latest"
+DEFAULT_SERVER_NAME = "localhost"
+DEFAULT_BIND_HOST = "127.0.0.1"
+DEFAULT_HS_PORT = 8008
+DEFAULT_LIVEKIT_PORT = 7880
+DEFAULT_JWT_PORT = 8088
+DEFAULT_LIVEKIT_API_KEY = "devkey"
+DEFAULT_LIVEKIT_API_SECRET = "secret"
+VOICE_ROOM_CUSTOM_TYPE = "org.matrix.msc3417.call"
+DEFAULT_MATRIX_RTC_SLOT_ID = "m.call#ROOM"
+CONTAINER_PREFIX = "ratrix-test-"
+
+# Matches crates/ratrix-core/src/backend/sdk.rs build_matrix_rtc_power_level_override()
+MATRIX_RTC_POWER_LEVELS_OVERRIDE: Dict[str, Any] = {
+    "events": {
+        "m.room.name": 50,
+        "m.room.power_levels": 100,
+        "m.room.history_visibility": 100,
+        "m.room.canonical_alias": 50,
+        "m.room.avatar": 50,
+        "m.room.tombstone": 100,
+        "m.room.server_acl": 100,
+        "m.room.encryption": 100,
+        "org.matrix.msc3401.call.member": 0,
+        "m.call.member": 0,
+    }
+}
+
+
+# ---------------------------------------------------------------------------
+# Base64url & HS256 LiveKit JWT Helpers
+# ---------------------------------------------------------------------------
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(segment: str) -> bytes:
+    pad = "=" * ((4 - (len(segment) % 4)) % 4)
+    return base64.urlsafe_b64decode((segment + pad).encode("ascii"))
+
+
+def mint_livekit_jwt(
+    api_key: str,
+    api_secret: str,
+    identity: str,
+    room: str,
+    ttl_secs: int = 3600,
+    now: Optional[int] = None,
+    name: Optional[str] = None,
+) -> str:
+    """Mint a valid HS256 LiveKit access JWT granting roomJoin/publish/subscribe/data."""
+    if not api_key.strip():
+        raise ValueError("api_key must be non-empty")
+    if not api_secret.strip():
+        raise ValueError("api_secret must be non-empty")
+    if not identity.strip():
+        raise ValueError("identity must be non-empty")
+    if not room.strip():
+        raise ValueError("room must be non-empty")
+
+    issued_at = int(time.time()) if now is None else int(now)
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {
+        "iss": api_key,
+        "sub": identity,
+        "name": name or identity,
+        "jti": identity,
+        "nbf": issued_at,
+        "iat": issued_at,
+        "exp": issued_at + int(ttl_secs),
+        "video": {
+            "roomJoin": True,
+            "room": room,
+            "canPublish": True,
+            "canSubscribe": True,
+            "canPublishData": True,
+        },
+    }
+    header_b64 = _b64url_encode(
+        json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    )
+    payload_b64 = _b64url_encode(
+        json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    )
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    sig = hmac.new(api_secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    sig_b64 = _b64url_encode(sig)
+    return f"{header_b64}.{payload_b64}.{sig_b64}"
+
+
+def verify_livekit_jwt(
+    token: str,
+    api_secret: str,
+    now: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Verify an HS256 LiveKit JWT signature and expiration, returning its payload."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise ValueError("JWT must have exactly 3 dot-separated segments")
+    header_b64, payload_b64, sig_b64 = parts
+    header = json.loads(_b64url_decode(header_b64).decode("utf-8"))
+    if header.get("alg") != "HS256":
+        raise ValueError(f"Unsupported JWT alg: {header.get('alg')!r}")
+
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    expected_sig = hmac.new(
+        api_secret.encode("utf-8"), signing_input, hashlib.sha256
+    ).digest()
+    actual_sig = _b64url_decode(sig_b64)
+    if not hmac.compare_digest(expected_sig, actual_sig):
+        raise ValueError("JWT HMAC-SHA256 signature verification failed")
+
+    payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+    check_now = int(time.time()) if now is None else int(now)
+    exp = payload.get("exp")
+    if isinstance(exp, (int, float)) and check_now >= int(exp):
+        raise ValueError(f"JWT expired at {exp} (now={check_now})")
+    nbf = payload.get("nbf")
+    if isinstance(nbf, (int, float)) and check_now < int(nbf):
+        raise ValueError(f"JWT not valid before {nbf} (now={check_now})")
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# .well-known & Continuwuity Config Helpers
+# ---------------------------------------------------------------------------
+
+
+def build_well_known_client_json(
+    homeserver_url: str,
+    jwt_service_url: str,
+) -> Dict[str, Any]:
+    """Build the Matrix /.well-known/matrix/client JSON expected by Ratrix MSC4143."""
+    return {
+        "m.homeserver": {
+            "base_url": homeserver_url.rstrip("/"),
+        },
+        "org.matrix.msc4143.rtc_foci": [
+            {
+                "type": "livekit",
+                "livekit_service_url": jwt_service_url.rstrip("/"),
+            }
+        ],
+    }
+
+
+def build_continuwuity_well_known_env(
+    homeserver_url: str,
+    jwt_service_url: str,
+) -> str:
+    """Build Figment inline-table string for CONTINUWUITY_WELL_KNOWN.
+
+    Continuwuity parses CONTINUWUITY_WELL_KNOWN via Figment's TOML-like inline
+    dict syntax and serves both `m.homeserver.base_url` and MSC4143
+    `org.matrix.msc4143.rtc_foci` / `/_matrix/client/v1/rtc/transports`.
+    """
+    hs = homeserver_url.rstrip("/").replace('"', '\\"')
+    jwt = jwt_service_url.rstrip("/").replace('"', '\\"')
+    return (
+        f'{{client="{hs}",'
+        f'rtc_transports=[{{type="livekit",livekit_service_url="{jwt}"}}]}}'
+    )
+
+
+# ---------------------------------------------------------------------------
+# XDG Isolation & Manifest Helpers
+# ---------------------------------------------------------------------------
+
+
+def create_isolated_run_layout(
+    base_dir: str = "/tmp",
+    prefix: Optional[str] = None,
+) -> Dict[str, Path]:
+    """Create a disposable /tmp/ratrix-local-test-* layout with isolated XDG dirs."""
+    ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dir_prefix = prefix or f"ratrix-local-test-{ts}-"
+    run_dir = Path(tempfile.mkdtemp(prefix=dir_prefix, dir=base_dir)).resolve()
+    xdg_root = run_dir / "xdg"
+    xdg_config = xdg_root / "config"
+    xdg_data = xdg_root / "data"
+    xdg_cache = xdg_root / "cache"
+    store_dir = xdg_data / "ratrix" / "session"
+    public_cache_dir = xdg_cache / "ratrix" / "public_media"
+    db_dir = run_dir / "continuwuity-db"
+    audit_dir = run_dir / "audit"
+
+    for d in (
+        xdg_config,
+        xdg_data,
+        xdg_cache,
+        store_dir,
+        public_cache_dir,
+        db_dir,
+        audit_dir,
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Allow non-root container UIDs (e.g., Continuwuity UID 1000) to write DB files.
+    try:
+        os.chmod(run_dir, 0o755)
+        os.chmod(db_dir, 0o777)
+    except OSError:
+        pass
+
+    return {
+        "run_dir": run_dir,
+        "xdg_root": xdg_root,
+        "xdg_config": xdg_config,
+        "xdg_data": xdg_data,
+        "xdg_cache": xdg_cache,
+        "store_dir": store_dir,
+        "public_cache_dir": public_cache_dir,
+        "db_dir": db_dir,
+        "audit_dir": audit_dir,
+        "manifest_path": run_dir / "stack_manifest.json",
+    }
+
+
+def _path_is_within(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def build_isolated_xdg_env(
+    xdg_root: Path,
+    base_env: Optional[Dict[str, str]] = None,
+    home_dir: Optional[Path] = None,
+) -> Dict[str, str]:
+    """Return an environment dict pinning XDG + Ratrix store/cache strictly inside xdg_root."""
+    root = Path(xdg_root).resolve()
+    xdg_config = root / "config"
+    xdg_data = root / "data"
+    xdg_cache = root / "cache"
+    store_dir = xdg_data / "ratrix" / "session"
+    public_cache_dir = xdg_cache / "ratrix" / "public_media"
+
+    real_home = (home_dir or Path.home()).resolve()
+    forbidden_roots = (
+        real_home / ".config" / "ratrix",
+        real_home / ".local" / "share" / "ratrix",
+    )
+    for candidate in (root, xdg_config, xdg_data, xdg_cache, store_dir, public_cache_dir):
+        for forbidden in forbidden_roots:
+            if _path_is_within(candidate, forbidden) or _path_is_within(forbidden, candidate):
+                raise ValueError(
+                    f"Refusing non-isolated path {candidate}: overlaps user profile {forbidden}"
+                )
+
+    env = dict(base_env if base_env is not None else os.environ)
+    env["XDG_CONFIG_HOME"] = str(xdg_config)
+    env["XDG_DATA_HOME"] = str(xdg_data)
+    env["XDG_CACHE_HOME"] = str(xdg_cache)
+    env["RATRIX_STORE_DIR"] = str(store_dir)
+    env["RATRIX_CACHE_DIR"] = str(public_cache_dir)
+    return env
+
+
+def build_stack_manifest(
+    *,
+    runtime: str,
+    run_dir: Path,
+    xdg_root: Path,
+    homeserver_url: str,
+    server_name: str,
+    livekit_url: str,
+    jwt_service_url: str,
+    registration_token: str,
+    containers: List[str],
+    accounts: Dict[str, Dict[str, str]],
+    rooms: Dict[str, str],
+) -> Dict[str, Any]:
+    """Construct the JSON manifest written to <run_dir>/stack_manifest.json."""
+    return {
+        "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "runtime": runtime,
+        "run_dir": str(run_dir),
+        "xdg_root": str(xdg_root),
+        "homeserver_url": homeserver_url,
+        "server_name": server_name,
+        "livekit_url": livekit_url,
+        "jwt_service_url": jwt_service_url,
+        "registration_token": registration_token,
+        "well_known_client": build_well_known_client_json(
+            homeserver_url, jwt_service_url
+        ),
+        "containers": list(containers),
+        "accounts": accounts,
+        "rooms": rooms,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Container Runtime Detection & Command Builders
+# ---------------------------------------------------------------------------
+
+
+def detect_container_runtime(
+    preferred: Optional[str] = None,
+    which_fn: Callable[[str], Optional[str]] = shutil.which,
+) -> str:
+    """Detect kiri, docker, or podman on PATH (preferring kiri when present)."""
+    if preferred is not None:
+        norm = preferred.strip().lower()
+        if norm not in SUPPORTED_RUNTIMES:
+            raise ValueError(
+                f"Unsupported container runtime {preferred!r}; choose from {SUPPORTED_RUNTIMES}"
+            )
+        if which_fn(norm) is None:
+            raise RuntimeError(f"Requested container runtime '{norm}' not found on PATH")
+        return norm
+
+    for candidate in SUPPORTED_RUNTIMES:
+        if which_fn(candidate) is not None:
+            return candidate
+    raise RuntimeError(
+        "No supported container runtime found on PATH (checked: kiri, docker, podman)"
+    )
+
+
+def build_continuwuity_run_cmd(
+    *,
+    runtime: str,
+    container_name: str,
+    image: str,
+    host: str,
+    port: int,
+    db_dir: Path,
+    server_name: str,
+    registration_token: str,
+    well_known_env: str,
+    use_host_network: bool = True,
+) -> List[str]:
+    """Construct container CLI command to launch Continuwuity."""
+    if not container_name.startswith(CONTAINER_PREFIX):
+        raise ValueError(f"Container name must start with '{CONTAINER_PREFIX}': {container_name}")
+    cmd: List[str] = [runtime, "run", "-d", "--name", container_name]
+    if use_host_network:
+        cmd.extend(["--network", "host"])
+    else:
+        cmd.extend(["-p", f"{host}:{port}:{port}"])
+
+    env_pairs = [
+        ("CONTINUWUITY_SERVER_NAME", server_name),
+        ("CONTINUWUITY_ADDRESS", host),
+        ("CONTINUWUITY_PORT", str(port)),
+        ("CONTINUWUITY_DATABASE_PATH", "/var/lib/continuwuity"),
+        ("CONTINUWUITY_ALLOW_FEDERATION", "false"),
+        ("CONTINUWUITY_ALLOW_REGISTRATION", "true"),
+        ("CONTINUWUITY_REGISTRATION_TOKEN", registration_token),
+        ("CONTINUWUITY_WELL_KNOWN", well_known_env),
+    ]
+    for k, v in env_pairs:
+        cmd.extend(["-e", f"{k}={v}"])
+
+    cmd.extend(["-v", f"{Path(db_dir).resolve()}:/var/lib/continuwuity"])
+    cmd.append(image)
+    return cmd
+
+
+def build_livekit_run_cmd(
+    *,
+    runtime: str,
+    container_name: str,
+    image: str,
+    host: str,
+    port: int = DEFAULT_LIVEKIT_PORT,
+    use_host_network: bool = True,
+) -> List[str]:
+    """Construct container CLI command to launch LiveKit SFU in --dev mode."""
+    if not container_name.startswith(CONTAINER_PREFIX):
+        raise ValueError(f"Container name must start with '{CONTAINER_PREFIX}': {container_name}")
+    cmd: List[str] = [runtime, "run", "-d", "--name", container_name]
+    if use_host_network:
+        cmd.extend(["--network", "host"])
+    else:
+        cmd.extend(["-p", f"{host}:{port}:{port}"])
+    cmd.append(image)
+    cmd.extend(["--dev", "--bind", host])
+    if port != DEFAULT_LIVEKIT_PORT:
+        cmd.extend(["--port", str(port)])
+    return cmd
+
+
+def build_container_rm_cmd(runtime: str, container_name: str) -> List[str]:
+    return [runtime, "rm", "-f", container_name]
+
+
+def build_container_logs_cmd(
+    runtime: str, container_name: str, tail: int = 80
+) -> List[str]:
+    return [runtime, "logs", "--tail", str(tail), container_name]
+
+
+# ---------------------------------------------------------------------------
+# Built-In Python MatrixRTC JWT Focus Server (POST /sfu/get)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class JwtServerStats:
+    requests_total: int = 0
+    sfu_get_ok: int = 0
+    sfu_get_errors: int = 0
+    issued_rooms: List[str] = field(default_factory=list)
+    issued_identities: List[str] = field(default_factory=list)
+
+
+class MatrixRtcJwtServer:
+    """Stdlib threaded HTTP server implementing Ratrix's POST /sfu/get contract."""
+
+    def __init__(
+        self,
+        host: str = DEFAULT_BIND_HOST,
+        port: int = DEFAULT_JWT_PORT,
+        livekit_url: str = f"ws://{DEFAULT_BIND_HOST}:{DEFAULT_LIVEKIT_PORT}",
+        api_key: str = DEFAULT_LIVEKIT_API_KEY,
+        api_secret: str = DEFAULT_LIVEKIT_API_SECRET,
+        ttl_secs: int = 3600,
+    ) -> None:
+        self.host = host
+        self.requested_port = port
+        self.livekit_url = livekit_url
+        self.api_key = api_key
+        self.api_secret = api_secret
+        self.ttl_secs = ttl_secs
+        self.stats = JwtServerStats()
+        self._lock = threading.Lock()
+        self._httpd: Optional[http.server.ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def port(self) -> int:
+        if self._httpd is not None:
+            return int(self._httpd.server_address[1])
+        return self.requested_port
+
+    @property
+    def base_url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    def start(self) -> None:
+        parent = self
+
+        class _ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:
+                # Keep console clean during live audit & self-test runs.
+                return
+
+            def _send_cors_headers(self) -> None:
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header(
+                    "Access-Control-Allow-Headers", "Content-Type, Authorization"
+                )
+
+            def _send_json(self, status: int, body: Dict[str, Any]) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self._send_cors_headers()
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_OPTIONS(self) -> None:  # noqa: N802
+                self.send_response(204)
+                self._send_cors_headers()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self) -> None:  # noqa: N802
+                path = urllib.parse.urlsplit(self.path).path
+                if path == "/healthz":
+                    self._send_json(
+                        200,
+                        {
+                            "status": "ok",
+                            "livekit_url": parent.livekit_url,
+                        },
+                    )
+                    return
+                self._send_json(
+                    404, {"errcode": "M_NOT_FOUND", "error": f"Unknown path: {path}"}
+                )
+
+            def do_POST(self) -> None:  # noqa: N802
+                path = urllib.parse.urlsplit(self.path).path
+                if path != "/sfu/get":
+                    self._send_json(
+                        404, {"errcode": "M_NOT_FOUND", "error": f"Unknown path: {path}"}
+                    )
+                    return
+
+                with parent._lock:
+                    parent.stats.requests_total += 1
+
+                content_length_raw = self.headers.get("Content-Length", "0")
+                try:
+                    content_length = int(content_length_raw)
+                except ValueError:
+                    with parent._lock:
+                        parent.stats.sfu_get_errors += 1
+                    self._send_json(
+                        400,
+                        {"errcode": "M_BAD_JSON", "error": "Invalid Content-Length"},
+                    )
+                    return
+
+                raw_body = self.rfile.read(max(0, min(content_length, 1024 * 1024)))
+                try:
+                    req_json = json.loads(raw_body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    with parent._lock:
+                        parent.stats.sfu_get_errors += 1
+                    self._send_json(
+                        400, {"errcode": "M_BAD_JSON", "error": "Malformed JSON body"}
+                    )
+                    return
+
+                if not isinstance(req_json, dict):
+                    with parent._lock:
+                        parent.stats.sfu_get_errors += 1
+                    self._send_json(
+                        400,
+                        {"errcode": "M_BAD_JSON", "error": "JSON body must be an object"},
+                    )
+                    return
+
+                # Support both modern MSC4195 (`room_id`, `slot_id`, `openid_token`, `member`)
+                # and legacy lk-jwt-service (`room`, `device_id`, `openid_token`, `member`).
+                room = str(req_json.get("room_id") or req_json.get("room") or "").strip()
+                openid = req_json.get("openid_token")
+                member = req_json.get("member")
+
+                if not room:
+                    with parent._lock:
+                        parent.stats.sfu_get_errors += 1
+                    self._send_json(
+                        400,
+                        {"errcode": "M_BAD_JSON", "error": "Missing room_id or room"},
+                    )
+                    return
+
+                if (
+                    not isinstance(openid, dict)
+                    or not str(openid.get("access_token", "")).strip()
+                    or not str(openid.get("matrix_server_name", "")).strip()
+                ):
+                    with parent._lock:
+                        parent.stats.sfu_get_errors += 1
+                    self._send_json(
+                        400,
+                        {
+                            "errcode": "M_BAD_JSON",
+                            "error": "Missing or incomplete openid_token",
+                        },
+                    )
+                    return
+
+                identity = ""
+                if isinstance(member, dict):
+                    member_id = str(member.get("id", "")).strip()
+                    claimed_user = str(member.get("claimed_user_id", "")).strip()
+                    claimed_dev = str(member.get("claimed_device_id", "")).strip()
+                    if member_id:
+                        identity = member_id
+                    elif claimed_user and claimed_dev:
+                        identity = f"{claimed_user}:{claimed_dev}"
+                    elif claimed_user:
+                        identity = claimed_user
+                if not identity:
+                    legacy_dev = str(req_json.get("device_id", "")).strip()
+                    if legacy_dev:
+                        identity = legacy_dev
+
+                if not identity:
+                    with parent._lock:
+                        parent.stats.sfu_get_errors += 1
+                    self._send_json(
+                        400,
+                        {
+                            "errcode": "M_BAD_JSON",
+                            "error": "Missing member identity claim",
+                        },
+                    )
+                    return
+
+                token = mint_livekit_jwt(
+                    api_key=parent.api_key,
+                    api_secret=parent.api_secret,
+                    identity=identity,
+                    room=room,
+                    ttl_secs=parent.ttl_secs,
+                )
+                with parent._lock:
+                    parent.stats.sfu_get_ok += 1
+                    parent.stats.issued_rooms.append(room)
+                    parent.stats.issued_identities.append(identity)
+
+                self._send_json(
+                    200,
+                    {
+                        "url": parent.livekit_url,
+                        "jwt": token,
+                    },
+                )
+
+        self._httpd = _ReusableThreadingHTTPServer((self.host, self.requested_port), _Handler)
+        self._thread = threading.Thread(
+            target=self._httpd.serve_forever,
+            name="ratrix-jwt-focus-server",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._httpd is not None:
+            try:
+                self._httpd.shutdown()
+            except Exception:
+                pass
+            try:
+                self._httpd.server_close()
+            except Exception:
+                pass
+            self._httpd = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+
+# ---------------------------------------------------------------------------
+# Minimal Stdlib Matrix Client-Server API Helpers & Synthetic WAV Builder
+# ---------------------------------------------------------------------------
+
+
+def http_json_request(
+    url: str,
+    *,
+    method: str = "GET",
+    body: Optional[Any] = None,
+    raw_bytes: Optional[bytes] = None,
+    content_type: str = "application/json",
+    access_token: Optional[str] = None,
+    timeout: float = 10.0,
+) -> Tuple[int, Any]:
+    """Perform an HTTP request via urllib.request and decode JSON (or raw bytes)."""
+    headers: Dict[str, str] = {"Accept": "application/json"}
+    data: Optional[bytes] = None
+    if raw_bytes is not None:
+        data = raw_bytes
+        headers["Content-Type"] = content_type
+    elif body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = content_type
+    if access_token:
+        headers["Authorization"] = f"Bearer {access_token}"
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = int(resp.status)
+            raw = resp.read()
+            ctype = resp.headers.get("Content-Type", "")
+            if "json" in ctype.lower():
+                return status, json.loads(raw.decode("utf-8"))
+            try:
+                return status, json.loads(raw.decode("utf-8"))
+            except Exception:
+                return status, raw
+    except urllib.error.HTTPError as err:
+        raw = err.read()
+        try:
+            parsed: Any = json.loads(raw.decode("utf-8"))
+        except Exception:
+            parsed = raw.decode("utf-8", errors="replace")
+        return int(err.code), parsed
+
+
+def generate_synthetic_voice_note_wav(
+    duration_ms: int = 500,
+    sample_rate_hz: int = 16_000,
+    freq_hz: float = 440.0,
+) -> Tuple[bytes, List[int]]:
+    """Generate a valid 16 kHz mono 16-bit PCM WAV + MSC3245 waveform (0..1024)."""
+    num_samples = max(1, int(sample_rate_hz * (duration_ms / 1000.0)))
+    frames = bytearray()
+    for i in range(num_samples):
+        val = int(16000.0 * math.sin(2.0 * math.pi * freq_hz * (i / sample_rate_hz)))
+        frames.extend(struct.pack("<h", val))
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate_hz)
+        wf.writeframes(bytes(frames))
+
+    waveform = [128, 384, 640, 896, 768, 512, 384, 256]
+    return buf.getvalue(), waveform
+
+
+def build_msc3245_voice_note_content(
+    *,
+    mxc_url: str,
+    filename: str,
+    duration_ms: int,
+    size_bytes: int,
+    waveform: List[int],
+    mime_type: str = "audio/wav",
+) -> Dict[str, Any]:
+    """Build exact MSC3245 + MSC1767 m.audio event content matching Ratrix sdk.rs."""
+    return {
+        "msgtype": "m.audio",
+        "body": filename,
+        "url": mxc_url,
+        "info": {
+            "mimetype": mime_type,
+            "duration": int(duration_ms),
+            "size": int(size_bytes),
+        },
+        "org.matrix.msc1767.audio": {
+            "duration": int(duration_ms),
+            "waveform": [int(v) for v in waveform],
+        },
+        "org.matrix.msc3245.voice": {},
+    }
+
+
+def register_matrix_user(
+    homeserver_url: str,
+    username: str,
+    password: str,
+    registration_token: str,
+) -> Dict[str, str]:
+    """Register a user via /_matrix/client/v3/register with UIAA registration_token flow."""
+    base = homeserver_url.rstrip("/")
+    url = f"{base}/_matrix/client/v3/register"
+    base_payload: Dict[str, Any] = {
+        "username": username,
+        "password": password,
+        "initial_device_display_name": "Ratrix Local Audit",
+    }
+
+    status, resp = http_json_request(url, method="POST", body=base_payload)
+    if status == 200 and isinstance(resp, dict) and resp.get("access_token"):
+        return {
+            "username": username,
+            "password": password,
+            "user_id": str(resp["user_id"]),
+            "device_id": str(resp.get("device_id", "")),
+            "access_token": str(resp["access_token"]),
+        }
+
+    if status != 401 or not isinstance(resp, dict) or not resp.get("session"):
+        raise RuntimeError(
+            f"Unexpected registration UIAA initiation response for {username}: HTTP {status} {resp}"
+        )
+
+    session = str(resp["session"])
+    stage_payload = dict(base_payload)
+    stage_payload["auth"] = {
+        "type": "m.login.registration_token",
+        "token": registration_token,
+        "session": session,
+    }
+    status, resp = http_json_request(url, method="POST", body=stage_payload)
+
+    # Some Matrix homeservers require an additional `m.login.dummy` UIAA step after token check.
+    if status == 401 and isinstance(resp, dict):
+        flows = resp.get("flows") or []
+        completed = set(resp.get("completed") or [])
+        needs_dummy = any(
+            "m.login.dummy" in (f.get("stages") or [])
+            for f in flows
+            if isinstance(f, dict)
+        )
+        if needs_dummy and "m.login.dummy" not in completed:
+            dummy_payload = dict(base_payload)
+            dummy_payload["auth"] = {
+                "type": "m.login.dummy",
+                "session": str(resp.get("session", session)),
+            }
+            status, resp = http_json_request(url, method="POST", body=dummy_payload)
+
+    if status != 200 or not isinstance(resp, dict) or not resp.get("access_token"):
+        raise RuntimeError(
+            f"Failed registering user '{username}': HTTP {status} {resp}"
+        )
+
+    return {
+        "username": username,
+        "password": password,
+        "user_id": str(resp["user_id"]),
+        "device_id": str(resp.get("device_id", "")),
+        "access_token": str(resp["access_token"]),
+    }
+
+
+def matrix_create_room(
+    homeserver_url: str,
+    access_token: str,
+    payload: Dict[str, Any],
+) -> str:
+    url = f"{homeserver_url.rstrip('/')}/_matrix/client/v3/createRoom"
+    status, resp = http_json_request(
+        url, method="POST", body=payload, access_token=access_token
+    )
+    if status != 200 or not isinstance(resp, dict) or not resp.get("room_id"):
+        raise RuntimeError(f"createRoom failed: HTTP {status} {resp}")
+    return str(resp["room_id"])
+
+
+def matrix_put_state(
+    homeserver_url: str,
+    access_token: str,
+    room_id: str,
+    event_type: str,
+    state_key: str,
+    content: Dict[str, Any],
+) -> str:
+    enc_room = urllib.parse.quote(room_id, safe="")
+    enc_type = urllib.parse.quote(event_type, safe="")
+    enc_key = urllib.parse.quote(state_key, safe="")
+    url = (
+        f"{homeserver_url.rstrip('/')}/_matrix/client/v3/rooms/"
+        f"{enc_room}/state/{enc_type}/{enc_key}"
+    )
+    status, resp = http_json_request(
+        url, method="PUT", body=content, access_token=access_token
+    )
+    if status != 200 or not isinstance(resp, dict):
+        raise RuntimeError(
+            f"PUT state {event_type}/{state_key} in {room_id} failed: HTTP {status} {resp}"
+        )
+    return str(resp.get("event_id", ""))
+
+
+def matrix_get_state(
+    homeserver_url: str,
+    access_token: str,
+    room_id: str,
+    event_type: str,
+    state_key: str,
+) -> Dict[str, Any]:
+    enc_room = urllib.parse.quote(room_id, safe="")
+    enc_type = urllib.parse.quote(event_type, safe="")
+    enc_key = urllib.parse.quote(state_key, safe="")
+    url = (
+        f"{homeserver_url.rstrip('/')}/_matrix/client/v3/rooms/"
+        f"{enc_room}/state/{enc_type}/{enc_key}"
+    )
+    status, resp = http_json_request(url, method="GET", access_token=access_token)
+    if status != 200 or not isinstance(resp, dict):
+        raise RuntimeError(
+            f"GET state {event_type}/{state_key} in {room_id} failed: HTTP {status} {resp}"
+        )
+    return resp
+
+
+def matrix_join_room(
+    homeserver_url: str,
+    access_token: str,
+    room_id: str,
+) -> None:
+    enc_room = urllib.parse.quote(room_id, safe="")
+    url = f"{homeserver_url.rstrip('/')}/_matrix/client/v3/join/{enc_room}"
+    status, resp = http_json_request(
+        url, method="POST", body={}, access_token=access_token
+    )
+    if status != 200:
+        raise RuntimeError(f"join {room_id} failed: HTTP {status} {resp}")
+
+
+def matrix_set_m_direct(
+    homeserver_url: str,
+    access_token: str,
+    own_user_id: str,
+    peer_user_id: str,
+    dm_room_id: str,
+) -> None:
+    enc_user = urllib.parse.quote(own_user_id, safe="")
+    url = (
+        f"{homeserver_url.rstrip('/')}/_matrix/client/v3/user/"
+        f"{enc_user}/account_data/m.direct"
+    )
+    status, resp = http_json_request(
+        url,
+        method="PUT",
+        body={peer_user_id: [dm_room_id]},
+        access_token=access_token,
+    )
+    if status != 200:
+        raise RuntimeError(f"set m.direct failed for {own_user_id}: HTTP {status} {resp}")
+
+
+def provision_accounts_and_rooms(
+    homeserver_url: str,
+    server_name: str,
+    registration_token: str,
+    alice_password: str,
+    bob_password: str,
+) -> Tuple[Dict[str, Dict[str, str]], Dict[str, str]]:
+    """Register @alice & @bob and provision Space, #general, voice lobby, and DM."""
+    alice = register_matrix_user(
+        homeserver_url, "alice", alice_password, registration_token
+    )
+    bob = register_matrix_user(
+        homeserver_url, "bob", bob_password, registration_token
+    )
+
+    alice_tok = alice["access_token"]
+    bob_tok = bob["access_token"]
+    bob_id = bob["user_id"]
+    alice_id = alice["user_id"]
+
+    space_id = matrix_create_room(
+        homeserver_url,
+        alice_tok,
+        {
+            "name": "v030-audit-space",
+            "topic": "Ratrix v0.3.0 disposable local audit Space",
+            "preset": "private_chat",
+            "creation_content": {"type": "m.space"},
+            "invite": [bob_id],
+        },
+    )
+
+    general_id = matrix_create_room(
+        homeserver_url,
+        alice_tok,
+        {
+            "name": "general",
+            "topic": "General text channel for Ratrix v0.3.0 audit",
+            "preset": "private_chat",
+            "is_direct": False,
+            "invite": [bob_id],
+            "power_level_content_override": MATRIX_RTC_POWER_LEVELS_OVERRIDE,
+        },
+    )
+
+    lobby_id = matrix_create_room(
+        homeserver_url,
+        alice_tok,
+        {
+            "name": "lobby",
+            "topic": "Voice & screenshare channel for Ratrix v0.3.0 audit",
+            "preset": "private_chat",
+            "is_direct": False,
+            "creation_content": {"type": VOICE_ROOM_CUSTOM_TYPE},
+            "invite": [bob_id],
+            "power_level_content_override": MATRIX_RTC_POWER_LEVELS_OVERRIDE,
+        },
+    )
+
+    # Link Space children with MSC1772 `order` keys ("O" < "g") + canonical `m.space.parent`.
+    matrix_put_state(
+        homeserver_url,
+        alice_tok,
+        space_id,
+        "m.space.child",
+        general_id,
+        {"via": [server_name], "order": "O", "suggested": True},
+    )
+    matrix_put_state(
+        homeserver_url,
+        alice_tok,
+        space_id,
+        "m.space.child",
+        lobby_id,
+        {"via": [server_name], "order": "g", "suggested": True},
+    )
+    matrix_put_state(
+        homeserver_url,
+        alice_tok,
+        general_id,
+        "m.space.parent",
+        space_id,
+        {"via": [server_name], "canonical": True},
+    )
+    matrix_put_state(
+        homeserver_url,
+        alice_tok,
+        lobby_id,
+        "m.space.parent",
+        space_id,
+        {"via": [server_name], "canonical": True},
+    )
+
+    dm_id = matrix_create_room(
+        homeserver_url,
+        alice_tok,
+        {
+            "is_direct": True,
+            "preset": "trusted_private_chat",
+            "invite": [bob_id],
+        },
+    )
+
+    for rid in (space_id, general_id, lobby_id, dm_id):
+        matrix_join_room(homeserver_url, bob_tok, rid)
+
+    matrix_set_m_direct(homeserver_url, alice_tok, alice_id, bob_id, dm_id)
+    matrix_set_m_direct(homeserver_url, bob_tok, bob_id, alice_id, dm_id)
+
+    accounts = {"alice": alice, "bob": bob}
+    rooms = {
+        "space_id": space_id,
+        "general_room_id": general_id,
+        "voice_room_id": lobby_id,
+        "dm_room_id": dm_id,
+    }
+    return accounts, rooms
+
+
+# ---------------------------------------------------------------------------
+# Readiness Polling & Container Lifecycle Manager
+# ---------------------------------------------------------------------------
+
+
+def wait_for_http_ok(
+    url: str,
+    timeout_s: float = 45.0,
+    interval_s: float = 0.5,
+) -> Tuple[bool, str]:
+    deadline = time.monotonic() + timeout_s
+    last_err = "no response yet"
+    while time.monotonic() < deadline:
+        try:
+            status, body = http_json_request(url, method="GET", timeout=2.0)
+            if status == 200:
+                return True, f"HTTP 200 ({str(body)[:120]})"
+            last_err = f"HTTP {status}: {str(body)[:120]}"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+        time.sleep(interval_s)
+    return False, last_err
+
+
+def wait_for_tcp_port(
+    host: str,
+    port: int,
+    timeout_s: float = 30.0,
+    interval_s: float = 0.3,
+) -> Tuple[bool, str]:
+    deadline = time.monotonic() + timeout_s
+    last_err = "connection refused"
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=1.5):
+                return True, f"{host}:{port} reachable"
+        except OSError as exc:
+            last_err = str(exc)
+        time.sleep(interval_s)
+    return False, last_err
+
+
+class LocalTestStack:
+    """Manages Continuwuity, LiveKit SFU, built-in JWT server, and /tmp cleanup."""
+
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.runtime = detect_container_runtime(args.runtime)
+        self.suffix = f"{int(time.time())}-{secrets.token_hex(3)}"
+        self.layout = create_isolated_run_layout()
+        self.host = args.bind_host
+        self.hs_port = args.hs_port
+        self.livekit_port = args.livekit_port
+        self.jwt_port = args.jwt_port
+        self.server_name = args.server_name
+        self.registration_token = f"ratrix-reg-{secrets.token_hex(12)}"
+        self.alice_password = args.alice_password or f"alice-{secrets.token_hex(6)}"
+        self.bob_password = args.bob_password or f"bob-{secrets.token_hex(6)}"
+
+        self.homeserver_url = f"http://{self.host}:{self.hs_port}"
+        self.livekit_url = f"ws://{self.host}:{self.livekit_port}"
+        self.jwt_service_url = f"http://{self.host}:{self.jwt_port}"
+
+        self.continuwuity_container = f"{CONTAINER_PREFIX}continuwuity-{self.suffix}"
+        self.livekit_container = f"{CONTAINER_PREFIX}livekit-{self.suffix}"
+        self.started_containers: List[str] = []
+
+        self.jwt_server = MatrixRtcJwtServer(
+            host=self.host,
+            port=self.jwt_port,
+            livekit_url=self.livekit_url,
+            api_key=DEFAULT_LIVEKIT_API_KEY,
+            api_secret=DEFAULT_LIVEKIT_API_SECRET,
+        )
+        self.accounts: Dict[str, Dict[str, str]] = {}
+        self.rooms: Dict[str, str] = {}
+        self.manifest: Dict[str, Any] = {}
+        self._torn_down = False
+
+    def _run_container_cmd(self, cmd: Sequence[str], label: str) -> None:
+        print(f"[stack] Starting {label}: {' '.join(cmd)}", flush=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()
+            raise RuntimeError(
+                f"Failed to start {label} via {self.runtime} (exit={res.returncode}): {detail}"
+            )
+
+    def _dump_container_logs(self, container_name: str) -> str:
+        try:
+            res = subprocess.run(
+                build_container_logs_cmd(self.runtime, container_name, tail=80),
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            return (res.stdout + "\n" + res.stderr).strip()
+        except Exception as exc:
+            return f"<unable to read container logs: {exc}>"
+
+    def start(self) -> None:
+        use_host_network = not self.args.no_host_network and sys.platform.startswith("linux")
+
+        # 1. Start built-in Python MatrixRTC JWT focus server
+        self.jwt_server.start()
+        ok, detail = wait_for_http_ok(f"{self.jwt_service_url}/healthz", timeout_s=5.0)
+        if not ok:
+            raise RuntimeError(f"Built-in JWT server failed health check: {detail}")
+        print(f"[stack] MatrixRTC JWT focus server ready at {self.jwt_service_url}", flush=True)
+
+        # 2. Start Continuwuity Matrix homeserver
+        well_known_env = build_continuwuity_well_known_env(
+            self.homeserver_url, self.jwt_service_url
+        )
+        hs_cmd = build_continuwuity_run_cmd(
+            runtime=self.runtime,
+            container_name=self.continuwuity_container,
+            image=self.args.continuwuity_image,
+            host=self.host,
+            port=self.hs_port,
+            db_dir=self.layout["db_dir"],
+            server_name=self.server_name,
+            registration_token=self.registration_token,
+            well_known_env=well_known_env,
+            use_host_network=use_host_network,
+        )
+        self.started_containers.append(self.continuwuity_container)
+        self._run_container_cmd(hs_cmd, "Continuwuity homeserver")
+
+        versions_url = f"{self.homeserver_url}/_matrix/client/versions"
+        ok, detail = wait_for_http_ok(versions_url, timeout_s=self.args.startup_timeout)
+        if not ok:
+            logs = self._dump_container_logs(self.continuwuity_container)
+            raise RuntimeError(
+                f"Continuwuity did not become ready at {versions_url} ({detail}).\n"
+                f"--- Continuwuity logs ---\n{logs}"
+            )
+        print(f"[stack] Continuwuity ready at {self.homeserver_url} ({detail})", flush=True)
+
+        # 3. Start LiveKit SFU
+        lk_cmd = build_livekit_run_cmd(
+            runtime=self.runtime,
+            container_name=self.livekit_container,
+            image=self.args.livekit_image,
+            host=self.host,
+            port=self.livekit_port,
+            use_host_network=use_host_network,
+        )
+        self.started_containers.append(self.livekit_container)
+        self._run_container_cmd(lk_cmd, "LiveKit SFU")
+
+        ok, detail = wait_for_tcp_port(
+            self.host, self.livekit_port, timeout_s=self.args.startup_timeout
+        )
+        if not ok:
+            logs = self._dump_container_logs(self.livekit_container)
+            raise RuntimeError(
+                f"LiveKit SFU port {self.host}:{self.livekit_port} unreachable ({detail}).\n"
+                f"--- LiveKit logs ---\n{logs}"
+            )
+        print(f"[stack] LiveKit SFU ready at {self.livekit_url} ({detail})", flush=True)
+
+        # 4. Provision accounts, Space, Text channel, Voice channel, DM, and manifest
+        print("[stack] Provisioning @alice:localhost, @bob:localhost, Space, channels & DM...", flush=True)
+        self.accounts, self.rooms = provision_accounts_and_rooms(
+            homeserver_url=self.homeserver_url,
+            server_name=self.server_name,
+            registration_token=self.registration_token,
+            alice_password=self.alice_password,
+            bob_password=self.bob_password,
+        )
+        self.manifest = build_stack_manifest(
+            runtime=self.runtime,
+            run_dir=self.layout["run_dir"],
+            xdg_root=self.layout["xdg_root"],
+            homeserver_url=self.homeserver_url,
+            server_name=self.server_name,
+            livekit_url=self.livekit_url,
+            jwt_service_url=self.jwt_service_url,
+            registration_token=self.registration_token,
+            containers=self.started_containers,
+            accounts=self.accounts,
+            rooms=self.rooms,
+        )
+        self.layout["manifest_path"].write_text(
+            json.dumps(self.manifest, indent=2) + "\n", encoding="utf-8"
+        )
+        print(f"[stack] Manifest saved to {self.layout['manifest_path']}", flush=True)
+
+    def teardown(self) -> None:
+        if self._torn_down:
+            return
+        self._torn_down = True
+        print("[stack] Tearing down disposable local test stack...", flush=True)
+        self.jwt_server.stop()
+        for cname in reversed(self.started_containers):
+            try:
+                subprocess.run(
+                    build_container_rm_cmd(self.runtime, cname),
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                    check=False,
+                )
+            except Exception as exc:
+                print(
+                    f"[stack] Warning: failed removing container {cname}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        if not self.args.keep_tmp:
+            shutil.rmtree(self.layout["run_dir"], ignore_errors=True)
+            print(f"[stack] Cleaned up {self.layout['run_dir']}", flush=True)
+        else:
+            print(f"[stack] Keeping temp directory (--keep-tmp): {self.layout['run_dir']}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Auto-Mode End-to-End Verification Checks
+# ---------------------------------------------------------------------------
+
+
+def _extract_joined_room_ids(sync_resp: Dict[str, Any]) -> set[str]:
+    rooms = sync_resp.get("rooms")
+    if not isinstance(rooms, dict):
+        return set()
+    joined = rooms.get("join")
+    if not isinstance(joined, dict):
+        return set()
+    return set(joined.keys())
+
+
+def run_auto_checks(stack: LocalTestStack) -> int:
+    """Execute unattended live API + isolated Ratrix binary audit checks."""
+    checks: List[Tuple[str, bool, str]] = []
+
+    def record(name: str, ok: bool, detail: str) -> None:
+        checks.append((name, ok, detail))
+        tag = "PASS" if ok else "FAIL"
+        print(f"[auto] [{tag}] {name}: {detail}", flush=True)
+
+    hs = stack.homeserver_url
+    alice = stack.accounts["alice"]
+    bob = stack.accounts["bob"]
+    space_id = stack.rooms["space_id"]
+    general_id = stack.rooms["general_room_id"]
+    voice_id = stack.rooms["voice_room_id"]
+    dm_id = stack.rooms["dm_room_id"]
+    expected_rooms = {space_id, general_id, voice_id, dm_id}
+
+    # 0. Verify .well-known/matrix/client (and /_matrix/client/v1/rtc/transports)
+    try:
+        wk_status, wk_body = http_json_request(f"{hs}/.well-known/matrix/client")
+        foci = (
+            wk_body.get("org.matrix.msc4143.rtc_foci")
+            if isinstance(wk_body, dict)
+            else None
+        )
+        base_url = (
+            (wk_body.get("m.homeserver") or {}).get("base_url")
+            if isinstance(wk_body, dict)
+            else None
+        )
+        has_jwt_focus = isinstance(foci, list) and any(
+            isinstance(item, dict)
+            and item.get("type") == "livekit"
+            and str(item.get("livekit_service_url", "")).rstrip("/")
+            == stack.jwt_service_url.rstrip("/")
+            for item in foci
+        )
+        # Fallback check for MSC4143 /_matrix/client/v1/rtc/transports
+        if not has_jwt_focus:
+            rt_status, rt_body = http_json_request(
+                f"{hs}/_matrix/client/v1/rtc/transports",
+                access_token=alice["access_token"],
+            )
+            transports = (
+                rt_body.get("rtc_transports") or rt_body.get("foci")
+                if isinstance(rt_body, dict)
+                else None
+            )
+            has_jwt_focus = rt_status == 200 and isinstance(transports, list) and any(
+                isinstance(item, dict)
+                and item.get("type") == "livekit"
+                and str(item.get("livekit_service_url", "")).rstrip("/")
+                == stack.jwt_service_url.rstrip("/")
+                for item in transports
+            )
+        record(
+            "well_known_and_rtc_foci",
+            wk_status == 200 and bool(base_url) and has_jwt_focus,
+            f"status={wk_status}, base_url={base_url}, jwt_focus_discovered={has_jwt_focus}",
+        )
+    except Exception as exc:
+        record("well_known_and_rtc_foci", False, f"{type(exc).__name__}: {exc}")
+
+    # 1. Verify C-S Sync (and probe Simplified Sliding Sync) on @alice and @bob
+    try:
+        st_a, sync_a = http_json_request(
+            f"{hs}/_matrix/client/v3/sync?timeout=0",
+            access_token=alice["access_token"],
+        )
+        st_b, sync_b = http_json_request(
+            f"{hs}/_matrix/client/v3/sync?timeout=0",
+            access_token=bob["access_token"],
+        )
+        joined_a = _extract_joined_room_ids(sync_a) if isinstance(sync_a, dict) else set()
+        joined_b = _extract_joined_room_ids(sync_b) if isinstance(sync_b, dict) else set()
+
+        ss_status, _ = http_json_request(
+            f"{hs}/_matrix/client/unstable/org.matrix.simplified_msc3575/sync",
+            method="POST",
+            body={"lists": {"all": {"ranges": [[0, 20]]}}},
+            access_token=alice["access_token"],
+        )
+        sync_ok = (
+            st_a == 200
+            and st_b == 200
+            and expected_rooms.issubset(joined_a)
+            and expected_rooms.issubset(joined_b)
+        )
+        record(
+            "matrix_sync_alice_bob",
+            sync_ok,
+            (
+                f"v3_sync=(alice:{st_a}/{len(joined_a)} rooms, bob:{st_b}/{len(joined_b)} rooms), "
+                f"sliding_sync_status={ss_status}"
+            ),
+        )
+    except Exception as exc:
+        record("matrix_sync_alice_bob", False, f"{type(exc).__name__}: {exc}")
+
+    # 2. Verify Space MSC1772 m.space.child reorder round-trip (move Voice above Text)
+    try:
+        matrix_put_state(
+            hs,
+            alice["access_token"],
+            space_id,
+            "m.space.child",
+            voice_id,
+            {"via": [stack.server_name], "order": "8", "suggested": True},
+        )
+        voice_state = matrix_get_state(
+            hs, alice["access_token"], space_id, "m.space.child", voice_id
+        )
+        text_state = matrix_get_state(
+            hs, alice["access_token"], space_id, "m.space.child", general_id
+        )
+        voice_order = str(voice_state.get("order", ""))
+        text_order = str(text_state.get("order", ""))
+        reorder_ok = bool(voice_order) and bool(text_order) and voice_order < text_order
+        record(
+            "space_msc1772_reorder",
+            reorder_ok,
+            f"voice_order={voice_order!r} < text_order={text_order!r}",
+        )
+    except Exception as exc:
+        record("space_msc1772_reorder", False, f"{type(exc).__name__}: {exc}")
+
+    # 3. Verify MSC3245 voice-note WAV upload & message round-trip between @alice and @bob
+    try:
+        wav_bytes, waveform = generate_synthetic_voice_note_wav(duration_ms=500)
+        up_status, up_resp = http_json_request(
+            f"{hs}/_matrix/media/v3/upload?filename=voice-note.wav",
+            method="POST",
+            raw_bytes=wav_bytes,
+            content_type="audio/wav",
+            access_token=alice["access_token"],
+        )
+        if up_status != 200 or not isinstance(up_resp, dict) or not up_resp.get("content_uri"):
+            raise RuntimeError(f"WAV upload failed: HTTP {up_status} {up_resp}")
+        mxc_uri = str(up_resp["content_uri"])
+        vn_content = build_msc3245_voice_note_content(
+            mxc_url=mxc_uri,
+            filename="voice-note.wav",
+            duration_ms=500,
+            size_bytes=len(wav_bytes),
+            waveform=waveform,
+        )
+        txn_id = f"vn-{secrets.token_hex(6)}"
+        enc_room = urllib.parse.quote(general_id, safe="")
+        send_status, send_resp = http_json_request(
+            f"{hs}/_matrix/client/v3/rooms/{enc_room}/send/m.room.message/{txn_id}",
+            method="PUT",
+            body=vn_content,
+            access_token=alice["access_token"],
+        )
+        if send_status != 200 or not isinstance(send_resp, dict) or not send_resp.get("event_id"):
+            raise RuntimeError(f"Voice note send failed: HTTP {send_status} {send_resp}")
+        event_id = str(send_resp["event_id"])
+
+        # Fetch as @bob:localhost and verify MSC3245 fields + media download round-trip
+        msg_status, msg_resp = http_json_request(
+            f"{hs}/_matrix/client/v3/rooms/{enc_room}/messages?dir=b&limit=10",
+            access_token=bob["access_token"],
+        )
+        chunk = msg_resp.get("chunk", []) if isinstance(msg_resp, dict) else []
+        matched = next(
+            (ev for ev in chunk if isinstance(ev, dict) and ev.get("event_id") == event_id),
+            None,
+        )
+        ev_content = matched.get("content", {}) if isinstance(matched, dict) else {}
+        msc3245_ok = (
+            msg_status == 200
+            and isinstance(ev_content, dict)
+            and ev_content.get("msgtype") == "m.audio"
+            and ev_content.get("org.matrix.msc3245.voice") == {}
+            and (ev_content.get("org.matrix.msc1767.audio") or {}).get("duration") == 500
+        )
+
+        # Download media back as @bob (try authenticated v1 endpoint first, fallback to v3)
+        parsed_mxc = urllib.parse.urlsplit(mxc_uri)
+        mxc_server = parsed_mxc.netloc
+        mxc_media_id = parsed_mxc.path.lstrip("/")
+        dl_status, dl_body = http_json_request(
+            f"{hs}/_matrix/client/v1/media/download/{mxc_server}/{mxc_media_id}",
+            access_token=bob["access_token"],
+        )
+        if dl_status != 200 or not isinstance(dl_body, (bytes, bytearray)):
+            dl_status, dl_body = http_json_request(
+                f"{hs}/_matrix/media/v3/download/{mxc_server}/{mxc_media_id}",
+                access_token=bob["access_token"],
+            )
+        bytes_match = dl_status == 200 and bytes(dl_body) == wav_bytes
+        record(
+            "msc3245_voice_note_roundtrip",
+            msc3245_ok and bytes_match,
+            f"event_id={event_id}, mxc={mxc_uri}, wav_bytes={len(wav_bytes)}, bob_download_match={bytes_match}",
+        )
+    except Exception as exc:
+        record("msc3245_voice_note_roundtrip", False, f"{type(exc).__name__}: {exc}")
+
+    # 4. Verify MatrixRTC OpenID -> POST /sfu/get JWT minting & LiveKit token claims
+    try:
+        enc_alice = urllib.parse.quote(alice["user_id"], safe="")
+        oid_status, oid_resp = http_json_request(
+            f"{hs}/_matrix/client/v3/user/{enc_alice}/openid/request_token",
+            method="POST",
+            body={},
+            access_token=alice["access_token"],
+        )
+        if oid_status != 200 or not isinstance(oid_resp, dict):
+            raise RuntimeError(f"OpenID request_token failed: HTTP {oid_status} {oid_resp}")
+
+        expected_identity = f"{alice['user_id']}:{alice['device_id']}"
+        sfu_req = {
+            "room_id": voice_id,
+            "slot_id": DEFAULT_MATRIX_RTC_SLOT_ID,
+            "openid_token": oid_resp,
+            "member": {
+                "id": expected_identity,
+                "claimed_user_id": alice["user_id"],
+                "claimed_device_id": alice["device_id"],
+            },
+        }
+        sfu_status, sfu_resp = http_json_request(
+            f"{stack.jwt_service_url}/sfu/get",
+            method="POST",
+            body=sfu_req,
+        )
+        if sfu_status != 200 or not isinstance(sfu_resp, dict):
+            raise RuntimeError(f"POST /sfu/get failed: HTTP {sfu_status} {sfu_resp}")
+
+        claims = verify_livekit_jwt(str(sfu_resp["jwt"]), DEFAULT_LIVEKIT_API_SECRET)
+        video = claims.get("video") or {}
+        claims_ok = (
+            sfu_resp.get("url") == stack.livekit_url
+            and claims.get("iss") == DEFAULT_LIVEKIT_API_KEY
+            and claims.get("sub") == expected_identity
+            and video.get("room") == voice_id
+            and video.get("roomJoin") is True
+            and video.get("canPublish") is True
+            and video.get("canSubscribe") is True
+            and video.get("canPublishData") is True
+        )
+        record(
+            "matrixrtc_sfu_jwt_mint",
+            claims_ok,
+            f"url={sfu_resp.get('url')}, sub={claims.get('sub')}, room={video.get('room')}",
+        )
+    except Exception as exc:
+        record("matrixrtc_sfu_jwt_mint", False, f"{type(exc).__name__}: {exc}")
+
+    # 5. Isolated headless Ratrix cold-start + graceful-shutdown audit
+    bin_path = Path(stack.args.bin)
+    if not bin_path.exists():
+        record(
+            "ratrix_isolated_cold_start_audit",
+            False,
+            f"Ratrix binary not found at {bin_path} (build with `cargo build --release -p ratrix --locked` or pass --bin)",
+        )
+    else:
+        audit_script = Path(__file__).resolve().parent / "ratrix_live_audit.py"
+        audit_cmd = [
+            sys.executable,
+            str(audit_script),
+            "--binary",
+            str(bin_path),
+            "--mode",
+            "idle",
+            "--idle-secs",
+            str(stack.args.idle_secs),
+            "--xdg-root",
+            str(stack.layout["xdg_root"]),
+            "--out-dir",
+            str(stack.layout["audit_dir"]),
+            "--local-stack",
+        ]
+        if stack.args.require_nvenc:
+            audit_cmd.append("--require-nvenc")
+        print(f"[auto] Running isolated Ratrix audit: {' '.join(audit_cmd)}", flush=True)
+        audit_res = subprocess.run(audit_cmd, check=False)
+        report_file = stack.layout["audit_dir"] / "report.json"
+        audit_detail = f"exit={audit_res.returncode}"
+        if report_file.exists():
+            try:
+                rep = json.loads(report_file.read_text(encoding="utf-8"))
+                summ = rep.get("summary", {})
+                audit_detail = (
+                    f"exit={audit_res.returncode}, peak_rss={summ.get('peak_rss_mb')} MB, "
+                    f"peak_fds={summ.get('peak_open_fds')}, "
+                    f"pw_post_exit={summ.get('post_exit_pw_ratrix_nodes')}, "
+                    f"encoders={rep.get('milestones', {}).get('encoders')}"
+                )
+            except Exception:
+                pass
+        record("ratrix_isolated_cold_start_audit", audit_res.returncode == 0, audit_detail)
+
+    passed = sum(1 for _, ok, _ in checks if ok)
+    total = len(checks)
+    print("\n=== Ratrix Local Test Stack (--mode auto) Summary ===")
+    for name, ok, detail in checks:
+        print(f"[{'PASS' if ok else 'FAIL'}] {name:<34s} {detail}")
+    print("-" * 72)
+    print(f"OVERALL: {'PASS' if passed == total else 'FAIL'} ({passed}/{total} checks passed)")
+    return 0 if passed == total else 1
+
+
+# ---------------------------------------------------------------------------
+# Interactive Mode Runner
+# ---------------------------------------------------------------------------
+
+
+def print_interactive_banner(stack: LocalTestStack) -> None:
+    alice = stack.accounts["alice"]
+    bob = stack.accounts["bob"]
+    rooms = stack.rooms
+    print("\n" + "=" * 76)
+    print("  RATRIX v0.3.0 DISPOSABLE LOCAL TEST STACK — INTERACTIVE AUDIT")
+    print("=" * 76)
+    print(f"  Homeserver URL : {stack.homeserver_url}")
+    print(f"  Login Username : alice  ({alice['user_id']})")
+    print(f"  Login Password : {alice['password']}")
+    print(f"  Peer Account   : bob    ({bob['user_id']}) / {bob['password']}")
+    print(f"  Isolated XDG   : {stack.layout['xdg_root']}")
+    print(f"  LiveKit SFU    : {stack.livekit_url}  (JWT focus: {stack.jwt_service_url})")
+    print("-" * 76)
+    print("  Pre-created Matrix Fixtures:")
+    print(f"    Space         : v030-audit-space  ({rooms['space_id']})")
+    print(f"    Text Channel  : #general          ({rooms['general_room_id']})")
+    print(f"    Voice Channel : lobby             ({rooms['voice_room_id']})")
+    print(f"    Direct Msg    : @bob:localhost    ({rooms['dm_room_id']})")
+    print("-" * 76)
+    print("  Manual v0.3.0 Checklist:")
+    print("    1. Sign in with the local Homeserver URL + alice credentials above.")
+    print("    2. Verify E2EE session + Space 'v030-audit-space' (#general & lobby).")
+    print("    3. Drag/reorder channels in the Space and verify Ctrl+K quick switcher.")
+    print("    4. Record & send an MSC3245 voice note in #general (verify mic teardown).")
+    print("    5. Join 'lobby' voice channel, start screenshare via KDE Wayland portal")
+    print("       (verify NVENC H.264 + system audio toggle), then stop screenshare.")
+    print("=" * 76 + "\n", flush=True)
+
+
+def run_interactive_mode(stack: LocalTestStack) -> int:
+    print_interactive_banner(stack)
+    bin_path = Path(stack.args.bin)
+    if not bin_path.exists():
+        print(
+            f"[stack] FAIL: Ratrix binary not found at {bin_path}. "
+            "Build with `cargo build --release -p ratrix --locked` or pass --bin.",
+            file=sys.stderr,
+        )
+        return 1
+
+    audit_script = Path(__file__).resolve().parent / "ratrix_live_audit.py"
+    audit_cmd = [
+        sys.executable,
+        str(audit_script),
+        "--binary",
+        str(bin_path),
+        "--mode",
+        "interactive",
+        "--xdg-root",
+        str(stack.layout["xdg_root"]),
+        "--out-dir",
+        str(stack.layout["audit_dir"]),
+        "--local-stack",
+        "--check-post-share-rss",
+        "--share-cycles",
+        str(stack.args.share_cycles),
+        "--max-wait-secs",
+        str(stack.args.max_wait_secs),
+    ]
+    if stack.args.require_nvenc:
+        audit_cmd.append("--require-nvenc")
+    if stack.args.expect_screenshare_audio:
+        audit_cmd.append("--expect-screenshare-audio")
+    if stack.args.expect_voice_note:
+        audit_cmd.append("--expect-voice-note")
+
+    print(f"[stack] Launching interactive audit: {' '.join(audit_cmd)}", flush=True)
+    res = subprocess.run(audit_cmd, check=False)
+    return int(res.returncode)
+
+
+# ---------------------------------------------------------------------------
+# Offline Deterministic Self-Test (--self-test, zero containers required)
+# ---------------------------------------------------------------------------
+
+
+def run_self_test() -> int:
+    """Deterministically verify JWTs, .well-known, CLI builders, HTTP /sfu/get, and XDG isolation."""
+    results: List[Tuple[str, bool, str]] = []
+
+    def check(name: str, cond: bool, detail: str) -> None:
+        results.append((name, cond, detail))
+        if not cond:
+            print(f"[self-test] FAIL {name}: {detail}", file=sys.stderr)
+
+    # 1. HS256 JWT minting, verification & tamper/expiry rejection
+    now = 1_750_000_000
+    tok = mint_livekit_jwt(
+        api_key="devkey",
+        api_secret="secret",
+        identity="@alice:localhost:DEV1",
+        room="!lobby:localhost",
+        ttl_secs=600,
+        now=now,
+    )
+    claims = verify_livekit_jwt(tok, "secret", now=now + 10)
+    video = claims.get("video", {})
+    jwt_ok = (
+        claims.get("iss") == "devkey"
+        and claims.get("sub") == "@alice:localhost:DEV1"
+        and video.get("room") == "!lobby:localhost"
+        and video.get("roomJoin") is True
+        and video.get("canPublish") is True
+        and video.get("canSubscribe") is True
+        and video.get("canPublishData") is True
+    )
+    check("jwt_mint_and_verify", jwt_ok, f"sub={claims.get('sub')}, room={video.get('room')}")
+
+    wrong_secret_rejected = False
+    try:
+        verify_livekit_jwt(tok, "wrong-secret", now=now + 10)
+    except ValueError:
+        wrong_secret_rejected = True
+    check("jwt_wrong_secret_rejected", wrong_secret_rejected, "wrong secret raised ValueError")
+
+    expired_rejected = False
+    try:
+        verify_livekit_jwt(tok, "secret", now=now + 601)
+    except ValueError:
+        expired_rejected = True
+    check("jwt_expired_rejected", expired_rejected, "expired JWT raised ValueError")
+
+    # 2. Built-in MatrixRtcJwtServer live HTTP round-trip on ephemeral loopback port
+    srv = MatrixRtcJwtServer(
+        host="127.0.0.1",
+        port=0,
+        livekit_url="ws://127.0.0.1:7880",
+        api_key="devkey",
+        api_secret="secret",
+    )
+    srv.start()
+    try:
+        h_status, h_body = http_json_request(f"{srv.base_url}/healthz")
+        check(
+            "jwt_server_healthz",
+            h_status == 200 and h_body.get("status") == "ok",
+            f"status={h_status}, body={h_body}",
+        )
+
+        # OPTIONS CORS preflight
+        opt_req = urllib.request.Request(f"{srv.base_url}/sfu/get", method="OPTIONS")
+        with urllib.request.urlopen(opt_req, timeout=3.0) as opt_resp:
+            cors_ok = (
+                opt_resp.status == 204
+                and opt_resp.headers.get("Access-Control-Allow-Origin") == "*"
+            )
+        check("jwt_server_options_cors", cors_ok, "204 + Access-Control-Allow-Origin: *")
+
+        # MSC4195 POST /sfu/get
+        s1, r1 = http_json_request(
+            f"{srv.base_url}/sfu/get",
+            method="POST",
+            body={
+                "room_id": "!voice:localhost",
+                "slot_id": DEFAULT_MATRIX_RTC_SLOT_ID,
+                "openid_token": {
+                    "access_token": "oid_tok_123",
+                    "token_type": "Bearer",
+                    "matrix_server_name": "localhost",
+                    "expires_in": 3600,
+                },
+                "member": {
+                    "id": "@alice:localhost:DEV1",
+                    "claimed_user_id": "@alice:localhost",
+                    "claimed_device_id": "DEV1",
+                },
+            },
+        )
+        c1 = verify_livekit_jwt(r1["jwt"], "secret") if s1 == 200 else {}
+        check(
+            "jwt_server_sfu_get_msc4195",
+            s1 == 200
+            and r1.get("url") == "ws://127.0.0.1:7880"
+            and c1.get("sub") == "@alice:localhost:DEV1"
+            and (c1.get("video") or {}).get("room") == "!voice:localhost",
+            f"status={s1}, url={r1.get('url')}, sub={c1.get('sub')}",
+        )
+
+        # Legacy POST /sfu/get
+        s2, r2 = http_json_request(
+            f"{srv.base_url}/sfu/get",
+            method="POST",
+            body={
+                "room": "!legacy:localhost",
+                "device_id": "DEV2",
+                "openid_token": {
+                    "access_token": "oid_tok_456",
+                    "token_type": "Bearer",
+                    "matrix_server_name": "localhost",
+                    "expires_in": 3600,
+                },
+                "member": {
+                    "id": "@bob:localhost:DEV2",
+                    "claimed_user_id": "@bob:localhost",
+                    "claimed_device_id": "DEV2",
+                },
+            },
+        )
+        c2 = verify_livekit_jwt(r2["jwt"], "secret") if s2 == 200 else {}
+        check(
+            "jwt_server_sfu_get_legacy",
+            s2 == 200 and (c2.get("video") or {}).get("room") == "!legacy:localhost",
+            f"status={s2}, sub={c2.get('sub')}",
+        )
+
+        # Bad payload rejected cleanly
+        s3, r3 = http_json_request(
+            f"{srv.base_url}/sfu/get",
+            method="POST",
+            body={"room_id": "!missing-openid:localhost"},
+        )
+        check(
+            "jwt_server_bad_request_rejected",
+            s3 == 400 and isinstance(r3, dict) and r3.get("errcode") == "M_BAD_JSON",
+            f"status={s3}, body={r3}",
+        )
+    finally:
+        srv.stop()
+
+    # 3. .well-known JSON & CONTINUWUITY_WELL_KNOWN Figment env generation
+    wk = build_well_known_client_json("http://127.0.0.1:8008", "http://127.0.0.1:8088")
+    wk_ok = (
+        wk["m.homeserver"]["base_url"] == "http://127.0.0.1:8008"
+        and wk["org.matrix.msc4143.rtc_foci"]
+        == [{"type": "livekit", "livekit_service_url": "http://127.0.0.1:8088"}]
+    )
+    check("well_known_client_json", wk_ok, json.dumps(wk))
+
+    wk_env = build_continuwuity_well_known_env(
+        "http://127.0.0.1:8008", "http://127.0.0.1:8088"
+    )
+    wk_env_ok = (
+        'client="http://127.0.0.1:8008"' in wk_env
+        and 'livekit_service_url="http://127.0.0.1:8088"' in wk_env
+        and 'type="livekit"' in wk_env
+    )
+    check("continuwuity_well_known_env", wk_env_ok, wk_env)
+
+    # 4. Container runtime auto-detection & CLI builders for kiri, docker, podman
+    rt_pref_kiri = detect_container_runtime(
+        None, which_fn=lambda name: f"/usr/bin/{name}" if name in ("kiri", "docker") else None
+    )
+    rt_fallback_docker = detect_container_runtime(
+        None, which_fn=lambda name: "/usr/bin/docker" if name == "docker" else None
+    )
+    rt_override_podman = detect_container_runtime(
+        "podman", which_fn=lambda name: "/usr/bin/podman" if name == "podman" else None
+    )
+    check(
+        "runtime_auto_detection",
+        rt_pref_kiri == "kiri"
+        and rt_fallback_docker == "docker"
+        and rt_override_podman == "podman",
+        f"pref={rt_pref_kiri}, fallback={rt_fallback_docker}, override={rt_override_podman}",
+    )
+
+    for rt in SUPPORTED_RUNTIMES:
+        hs_cmd = build_continuwuity_run_cmd(
+            runtime=rt,
+            container_name=f"ratrix-test-continuwuity-{rt}",
+            image=DEFAULT_CONTINUWUITY_IMAGE,
+            host="127.0.0.1",
+            port=8008,
+            db_dir=Path("/tmp/fake-db"),
+            server_name="localhost",
+            registration_token="ephemeral-tok",
+            well_known_env=wk_env,
+            use_host_network=True,
+        )
+        lk_cmd = build_livekit_run_cmd(
+            runtime=rt,
+            container_name=f"ratrix-test-livekit-{rt}",
+            image=DEFAULT_LIVEKIT_IMAGE,
+            host="127.0.0.1",
+            port=7880,
+            use_host_network=True,
+        )
+        rm_cmd = build_container_rm_cmd(rt, f"ratrix-test-continuwuity-{rt}")
+        cli_ok = (
+            hs_cmd[0] == rt
+            and "--network" in hs_cmd
+            and "host" in hs_cmd
+            and "CONTINUWUITY_REGISTRATION_TOKEN=ephemeral-tok" in hs_cmd
+            and lk_cmd[0] == rt
+            and "--dev" in lk_cmd
+            and "--bind" in lk_cmd
+            and rm_cmd == [rt, "rm", "-f", f"ratrix-test-continuwuity-{rt}"]
+        )
+        check(f"container_cli_{rt}", cli_ok, f"hs_args={len(hs_cmd)}, lk_args={len(lk_cmd)}")
+
+    # 5. Isolated XDG layout, env guardrails, manifest, and synthetic WAV
+    layout = create_isolated_run_layout()
+    try:
+        iso_env = build_isolated_xdg_env(layout["xdg_root"], base_env={})
+        real_home = Path.home().resolve()
+        xdg_ok = (
+            str(layout["run_dir"]).startswith("/tmp/ratrix-local-test-")
+            and iso_env["XDG_CONFIG_HOME"].startswith(str(layout["xdg_root"]))
+            and iso_env["XDG_DATA_HOME"].startswith(str(layout["xdg_root"]))
+            and iso_env["XDG_CACHE_HOME"].startswith(str(layout["xdg_root"]))
+            and iso_env["RATRIX_STORE_DIR"].startswith(str(layout["xdg_root"]))
+            and not iso_env["XDG_CONFIG_HOME"].startswith(str(real_home / ".config" / "ratrix"))
+            and not iso_env["XDG_DATA_HOME"].startswith(str(real_home / ".local" / "share" / "ratrix"))
+        )
+        check("xdg_isolation_layout", xdg_ok, f"xdg_root={layout['xdg_root']}")
+
+        # Guardrail must reject real ~/.config/ratrix
+        guard_rejected = False
+        try:
+            build_isolated_xdg_env(real_home / ".config" / "ratrix", base_env={})
+        except ValueError:
+            guard_rejected = True
+        check("xdg_guardrail_rejects_real_profile", guard_rejected, "rejected ~/.config/ratrix")
+
+        manifest = build_stack_manifest(
+            runtime="kiri",
+            run_dir=layout["run_dir"],
+            xdg_root=layout["xdg_root"],
+            homeserver_url="http://127.0.0.1:8008",
+            server_name="localhost",
+            livekit_url="ws://127.0.0.1:7880",
+            jwt_service_url="http://127.0.0.1:8088",
+            registration_token="tok",
+            containers=["ratrix-test-continuwuity-1", "ratrix-test-livekit-1"],
+            accounts={"alice": {"user_id": "@alice:localhost"}},
+            rooms={"space_id": "!space:localhost", "voice_room_id": "!voice:localhost"},
+        )
+        layout["manifest_path"].write_text(json.dumps(manifest), encoding="utf-8")
+        loaded = json.loads(layout["manifest_path"].read_text(encoding="utf-8"))
+        check(
+            "manifest_roundtrip",
+            loaded["homeserver_url"] == "http://127.0.0.1:8008"
+            and loaded["well_known_client"]["org.matrix.msc4143.rtc_foci"][0]["type"] == "livekit",
+            f"keys={sorted(loaded.keys())}",
+        )
+    finally:
+        shutil.rmtree(layout["run_dir"], ignore_errors=True)
+
+    wav_bytes, waveform = generate_synthetic_voice_note_wav(duration_ms=500)
+    vn_payload = build_msc3245_voice_note_content(
+        mxc_url="mxc://localhost/test123",
+        filename="voice-note.wav",
+        duration_ms=500,
+        size_bytes=len(wav_bytes),
+        waveform=waveform,
+    )
+    wav_ok = (
+        wav_bytes[:4] == b"RIFF"
+        and wav_bytes[8:12] == b"WAVE"
+        and vn_payload["msgtype"] == "m.audio"
+        and vn_payload["org.matrix.msc3245.voice"] == {}
+        and vn_payload["org.matrix.msc1767.audio"]["duration"] == 500
+    )
+    check("synthetic_wav_and_msc3245_payload", wav_ok, f"wav_bytes={len(wav_bytes)}")
+
+    passed = sum(1 for _, ok, _ in results if ok)
+    total = len(results)
+    print(f"[local_test_stack --self-test] {passed}/{total} checks passed")
+    return 0 if passed == total else 1
+
+
+# ---------------------------------------------------------------------------
+# CLI Entry Point
+# ---------------------------------------------------------------------------
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Disposable local Matrix (Continuwuity) + LiveKit SFU + MatrixRTC JWT test stack for Ratrix."
+    )
+    p.add_argument(
+        "--mode",
+        choices=["auto", "interactive"],
+        default="auto",
+        help="Execution mode: 'auto' (unattended E2E + headless audit) or 'interactive' (manual QA with live audit)",
+    )
+    p.add_argument(
+        "--runtime",
+        choices=list(SUPPORTED_RUNTIMES),
+        default=None,
+        help="Container runtime override (default: auto-detect preferring kiri, then docker, then podman)",
+    )
+    p.add_argument(
+        "--bin",
+        default="./target/release/ratrix",
+        help="Path to Ratrix binary (default: ./target/release/ratrix)",
+    )
+    p.add_argument(
+        "--bind-host",
+        default=DEFAULT_BIND_HOST,
+        help=f"Loopback bind address (default: {DEFAULT_BIND_HOST})",
+    )
+    p.add_argument(
+        "--server-name",
+        default=DEFAULT_SERVER_NAME,
+        help=f"Matrix server_name (default: {DEFAULT_SERVER_NAME})",
+    )
+    p.add_argument(
+        "--hs-port",
+        type=int,
+        default=DEFAULT_HS_PORT,
+        help=f"Continuwuity HTTP port (default: {DEFAULT_HS_PORT})",
+    )
+    p.add_argument(
+        "--livekit-port",
+        type=int,
+        default=DEFAULT_LIVEKIT_PORT,
+        help=f"LiveKit SFU WebSocket port (default: {DEFAULT_LIVEKIT_PORT})",
+    )
+    p.add_argument(
+        "--jwt-port",
+        type=int,
+        default=DEFAULT_JWT_PORT,
+        help=f"Built-in MatrixRTC JWT focus HTTP port (default: {DEFAULT_JWT_PORT})",
+    )
+    p.add_argument(
+        "--continuwuity-image",
+        default=DEFAULT_CONTINUWUITY_IMAGE,
+        help=f"Continuwuity OCI image (default: {DEFAULT_CONTINUWUITY_IMAGE})",
+    )
+    p.add_argument(
+        "--livekit-image",
+        default=DEFAULT_LIVEKIT_IMAGE,
+        help=f"LiveKit SFU OCI image (default: {DEFAULT_LIVEKIT_IMAGE})",
+    )
+    p.add_argument(
+        "--no-host-network",
+        action="store_true",
+        help="Use explicit port mapping (-p) instead of --network host on Linux",
+    )
+    p.add_argument(
+        "--startup-timeout",
+        type=float,
+        default=60.0,
+        help="Max seconds to wait for each container service readiness (default: 60)",
+    )
+    p.add_argument(
+        "--idle-secs",
+        type=float,
+        default=5.0,
+        help="Idle sampling duration in seconds for Ratrix cold-start audit in --mode auto (default: 5)",
+    )
+    p.add_argument(
+        "--max-wait-secs",
+        type=float,
+        default=300.0,
+        help="Safety timeout in seconds for --mode interactive (default: 300)",
+    )
+    p.add_argument(
+        "--share-cycles",
+        type=int,
+        default=1,
+        help="Screenshare cycles to pass to ratrix_live_audit.py in --mode interactive (default: 1)",
+    )
+    p.add_argument(
+        "--require-nvenc",
+        action="store_true",
+        help="Require NVENC hardware encoder in ratrix_live_audit.py",
+    )
+    p.add_argument(
+        "--expect-screenshare-audio",
+        action="store_true",
+        help="Require balanced screenshare_audio_started/stopped events in --mode interactive",
+    )
+    p.add_argument(
+        "--expect-voice-note",
+        action="store_true",
+        help="Require voice-note activity with zero errors in --mode interactive",
+    )
+    p.add_argument(
+        "--alice-password",
+        default=None,
+        help="Optional explicit password for @alice:localhost (default: random ephemeral)",
+    )
+    p.add_argument(
+        "--bob-password",
+        default=None,
+        help="Optional explicit password for @bob:localhost (default: random ephemeral)",
+    )
+    p.add_argument(
+        "--keep-tmp",
+        action="store_true",
+        help="Preserve /tmp/ratrix-local-test-* directory after exit for debugging",
+    )
+    p.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run offline deterministic self-tests without starting containers",
+    )
+    return p.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv)
+    if args.self_test:
+        return run_self_test()
+
+    stack = LocalTestStack(args)
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        print(f"\n[stack] Received signal {signum}; cleaning up...", flush=True)
+        stack.teardown()
+        raise SystemExit(128 + signum)
+
+    prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+    try:
+        stack.start()
+        if args.mode == "auto":
+            return run_auto_checks(stack)
+        return run_interactive_mode(stack)
+    except Exception as exc:
+        print(f"[stack] ERROR: {exc}", file=sys.stderr, flush=True)
+        return 1
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        stack.teardown()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
