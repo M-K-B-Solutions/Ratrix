@@ -67,6 +67,7 @@ pub struct RtcState {
     pub voice_input_mode: VoiceInputMode,
     pub ptt_pressed: bool,
     pub active_screenshare: Option<ResolvedScreensharePlan>,
+    pub local_screenshare_audio_active: bool,
     pub participants: BTreeMap<String, ParticipantState>,
     pub soundboard_master_volume: f32,
     pub soundboard_muted_users: BTreeSet<String>,
@@ -89,6 +90,7 @@ impl RtcState {
             voice_input_mode: VoiceInputMode::default(),
             ptt_pressed: false,
             active_screenshare: None,
+            local_screenshare_audio_active: false,
             participants: BTreeMap::new(),
             soundboard_master_volume: DEFAULT_SOUNDBOARD_MASTER_VOLUME,
             soundboard_muted_users: BTreeSet::new(),
@@ -131,6 +133,7 @@ impl RtcState {
                 self.local_participant_id = None;
                 self.participants.clear();
                 self.active_screenshare = None;
+                self.local_screenshare_audio_active = false;
                 self.last_error = None;
                 self.telemetry = CallTelemetry::default();
 
@@ -249,6 +252,7 @@ impl RtcState {
                     Ok(plan) => {
                         let restart = self.active_screenshare.is_some();
                         self.active_screenshare = Some(plan.clone());
+                        self.local_screenshare_audio_active = false;
                         RtcReduceOutcome::with_effect(
                             true,
                             RtcEffect::StartOrUpdateScreenshare { plan, restart },
@@ -264,6 +268,7 @@ impl RtcState {
                 match validate_screenshare_config(&cfg, &self.hardware) {
                     Ok(plan) => {
                         self.active_screenshare = Some(plan.clone());
+                        self.local_screenshare_audio_active = false;
                         RtcReduceOutcome::with_effect(
                             true,
                             RtcEffect::StartOrUpdateScreenshare {
@@ -276,13 +281,49 @@ impl RtcState {
                 }
             }
             RtcCommand::StopScreenshare => {
-                if self.active_screenshare.take().is_some() {
+                let was_audio_active = self.local_screenshare_audio_active;
+                self.local_screenshare_audio_active = false;
+                if self.active_screenshare.take().is_some() || was_audio_active {
                     self.clear_video_telemetry();
                     RtcReduceOutcome::with_effect(true, RtcEffect::StopScreenshare)
                 } else if self.connection.is_active() {
                     RtcReduceOutcome::with_effect(false, RtcEffect::StopScreenshare)
                 } else {
                     RtcReduceOutcome::noop()
+                }
+            }
+            RtcCommand::SetScreenshareAudioEnabled { enabled } => {
+                if self.active_screenshare.is_none() {
+                    return self.fail_validation(
+                        "screenshare_audio",
+                        "cannot toggle screenshare audio while no screenshare is active",
+                    );
+                }
+                if !enabled {
+                    let already_off = !self.local_screenshare_audio_active
+                        && self
+                            .active_screenshare
+                            .as_ref()
+                            .is_some_and(|p| !p.config.include_system_audio);
+                    if already_off {
+                        return RtcReduceOutcome::noop();
+                    }
+                    self.local_screenshare_audio_active = false;
+                    if let Some(plan) = self.active_screenshare.as_mut() {
+                        plan.config.include_system_audio = false;
+                    }
+                    RtcReduceOutcome::with_effect(
+                        true,
+                        RtcEffect::SetScreenshareAudioEnabled { enabled: false },
+                    )
+                } else {
+                    if self.local_screenshare_audio_active {
+                        return RtcReduceOutcome::noop();
+                    }
+                    RtcReduceOutcome::with_effect(
+                        false,
+                        RtcEffect::SetScreenshareAudioEnabled { enabled: true },
+                    )
                 }
             }
             RtcCommand::SetLocalScreensharePreviewEnabled(enabled) => {
@@ -492,6 +533,24 @@ impl RtcState {
                 }
                 RtcReduceOutcome::noop()
             }
+            RtcInternalEvent::LocalScreenshareAudioState { active } => {
+                if self.active_screenshare.is_none() && active {
+                    return RtcReduceOutcome::noop();
+                }
+                let mut changed = self.local_screenshare_audio_active != active;
+                self.local_screenshare_audio_active = active;
+                if let Some(plan) = self.active_screenshare.as_mut() {
+                    if plan.config.include_system_audio != active {
+                        plan.config.include_system_audio = active;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    RtcReduceOutcome::changed()
+                } else {
+                    RtcReduceOutcome::noop()
+                }
+            }
             RtcInternalEvent::RemoteParticipantSpeaking {
                 participant_id,
                 speaking,
@@ -551,6 +610,7 @@ impl RtcState {
             }
             RtcInternalEvent::ScreenshareFailed { message } => {
                 self.active_screenshare = None;
+                self.local_screenshare_audio_active = false;
                 self.clear_video_telemetry();
                 self.last_error = Some(message.clone());
                 RtcReduceOutcome {
@@ -618,6 +678,7 @@ impl RtcState {
         self.local_participant_id = None;
         self.ptt_pressed = false;
         self.active_screenshare = None;
+        self.local_screenshare_audio_active = false;
         self.participants.clear();
         self.telemetry = CallTelemetry::default();
     }
@@ -902,5 +963,93 @@ mod tests {
             fail.edge_events,
             vec![("screenshare".to_owned(), "portal cancelled".to_owned())]
         );
+    }
+
+    #[test]
+    fn screenshare_audio_toggle_and_remote_badge_state_transitions() {
+        let mut state = test_state();
+
+        // Toggling screenshare audio while not sharing fails validation cleanly.
+        let early = state.reduce_command(RtcCommand::SetScreenshareAudioEnabled { enabled: true });
+        assert!(early.state_changed);
+        assert!(early.effects.is_empty());
+        assert_eq!(early.edge_events.len(), 1);
+        assert_eq!(early.edge_events[0].0, "screenshare_audio");
+
+        state.reduce_command(RtcCommand::JoinCall {
+            room_id: "!voice:localhost:8008".to_owned(),
+        });
+        state.reduce_internal_event(RtcInternalEvent::TransportConnected {
+            room_id: "!voice:localhost:8008".to_owned(),
+            local_participant_id: "@alice:localhost:8008:ADEV".to_owned(),
+            e2ee_status: CallE2eeStatus::Locked {
+                cipher: "AES-GCM".to_owned(),
+                peers_verified: 0,
+            },
+        });
+        state.reduce_command(RtcCommand::StartScreenshare(ScreenshareConfig {
+            include_system_audio: false,
+            ..Default::default()
+        }));
+        assert!(!state.local_screenshare_audio_active);
+
+        // Enabling mid-share emits effect without optimistically flipping state until confirmed.
+        let enable_cmd =
+            state.reduce_command(RtcCommand::SetScreenshareAudioEnabled { enabled: true });
+        assert!(!enable_cmd.state_changed);
+        assert_eq!(
+            enable_cmd.effects,
+            vec![RtcEffect::SetScreenshareAudioEnabled { enabled: true }]
+        );
+
+        let confirmed = state
+            .reduce_internal_event(RtcInternalEvent::LocalScreenshareAudioState { active: true });
+        assert!(confirmed.state_changed);
+        assert!(state.local_screenshare_audio_active);
+        assert!(
+            state
+                .active_screenshare
+                .as_ref()
+                .unwrap()
+                .config
+                .include_system_audio
+        );
+
+        // Disabling mid-share updates state immediately and emits teardown effect.
+        let disable_cmd =
+            state.reduce_command(RtcCommand::SetScreenshareAudioEnabled { enabled: false });
+        assert!(disable_cmd.state_changed);
+        assert!(!state.local_screenshare_audio_active);
+        assert_eq!(
+            disable_cmd.effects,
+            vec![RtcEffect::SetScreenshareAudioEnabled { enabled: false }]
+        );
+
+        // Re-enable and then StopScreenshare resets local_screenshare_audio_active while staying Connected.
+        state.reduce_internal_event(RtcInternalEvent::LocalScreenshareAudioState { active: true });
+        assert!(state.local_screenshare_audio_active);
+        state.reduce_command(RtcCommand::StopScreenshare);
+        assert!(!state.local_screenshare_audio_active);
+        assert!(state.active_screenshare.is_none());
+        assert_eq!(state.connection, CallConnectionState::Connected);
+
+        // Remote screenshare audio badge tracking.
+        state.reduce_internal_event(RtcInternalEvent::RemoteParticipantConnected {
+            participant_id: "@bob:localhost:8008:BDEV".to_owned(),
+            user_id: "@bob:localhost:8008".to_owned(),
+            device_id: "BDEV".to_owned(),
+            display_name: Some("Bob".to_owned()),
+        });
+        assert!(!state.participants["@bob:localhost:8008:BDEV"].has_screenshare_audio);
+        state.reduce_internal_event(RtcInternalEvent::RemoteScreenshareAudioState {
+            participant_id: "@bob:localhost:8008:BDEV".to_owned(),
+            active: true,
+        });
+        assert!(state.participants["@bob:localhost:8008:BDEV"].has_screenshare_audio);
+        state.reduce_internal_event(RtcInternalEvent::RemoteScreenshareAudioState {
+            participant_id: "@bob:localhost:8008:BDEV".to_owned(),
+            active: false,
+        });
+        assert!(!state.participants["@bob:localhost:8008:BDEV"].has_screenshare_audio);
     }
 }

@@ -15,22 +15,23 @@ use std::{
 
 use ratrix_core::{MatrixBackend, MatrixSdkBackend, SplitMediaCache};
 use ratrix_media::{
-    decode_soundboard_audio, normalize_audio_devices, AppAudioCaptureRequest,
-    AppAudioCaptureSource, AppAudioTarget, AppAudioTargetDescriptor, AudioCaptureSession,
-    AudioChannels, AudioDeviceInfo, CaptureTargetDescriptor, CaptureTargetKind, CursorMode,
-    DecodedSoundClip, EncoderBackend, EncoderCapability, GlobalPttBackend, GlobalPttSession,
-    GpuClass, GpuInfo, GpuVendor, HardwareCapabilities, PixelFormat, PlatformAppAudioCapture,
-    PlatformGlobalPtt, PlatformScreenCapture, PttEvent, PttShortcutSpec, RawVideoFrame,
+    decode_soundboard_audio, normalize_audio_devices, AppAudioCaptureSource, AppAudioTarget,
+    AppAudioTargetDescriptor, AudioChannels, AudioDeviceInfo, CaptureTargetDescriptor,
+    CaptureTargetKind, CursorMode, DecodedSoundClip, EncoderBackend, EncoderCapability,
+    FrameReceiver, GlobalPttBackend, GlobalPttSession, GpuClass, GpuInfo, GpuVendor,
+    HardwareCapabilities, MediaError, PixelFormat, PlatformAppAudioCapture, PlatformGlobalPtt,
+    PlatformScreenCapture, PttEvent, PttShortcutSpec, RawAudioFrame, RawVideoFrame,
     ScreenCaptureRequest, ScreenCaptureSession, ScreenCaptureSource, ScreenCaptureTarget,
-    StaticHardwareProbe, VideoCodec, DEFAULT_AUDIO_QUEUE_CAPACITY,
-    DEFAULT_SOUNDBOARD_MASTER_VOLUME, DEFAULT_VIDEO_QUEUE_CAPACITY,
+    ScreenshareAudioCapturer, ScreenshareAudioConfig, ScreenshareAudioHandle, StaticHardwareProbe,
+    VideoCodec, DEFAULT_AUDIO_QUEUE_CAPACITY, DEFAULT_SOUNDBOARD_MASTER_VOLUME,
+    DEFAULT_VIDEO_QUEUE_CAPACITY,
 };
 use ratrix_rtc::{
     create_rtc_bridge, enumerate_cpal_audio_devices, probe_livekit_runtime_encoders,
     reconcile_hardware_with_runtime_encoders, run_rtc_actor, sender_audio_key,
     validate_soundboard_volume, AudioDeviceSelection, CallConnectionState, CallE2eeStatus,
-    CallTelemetry, CpalAudioDevice, FrameRatePreset, LiveKitTransport, LocalAudioDevice,
-    MatrixSdkSignalling, NoopPttBackend, ParticipantAudioState, ParticipantState,
+    CallTelemetry, CapturedScreenshareAudio, CpalAudioDevice, FrameRatePreset, LiveKitTransport,
+    LocalAudioDevice, MatrixSdkSignalling, NoopPttBackend, ParticipantAudioState, ParticipantState,
     ReqwestJwtExchanger, ResolutionPreset, ResolvedScreensharePlan, RtcActorOptions, RtcCommand,
     RtcError, RtcEvent, RtcState, ScreenshareCaptureProvider, ScreenshareCaptureStopper,
     ScreenshareConfig, SoundboardPlaybackHandle, VoiceGate, VoiceInputMode, VoiceProfile,
@@ -161,49 +162,49 @@ fn needs_lazy_target_discovery(selection: &StdMutex<CaptureSelectionState>) -> b
     !lock_unpoisoned(selection).targets_discovered
 }
 
-/// Platform `ScreenshareCaptureProvider` bridging `PlatformScreenCapture` + `PlatformAppAudioCapture`.
+/// Platform `ScreenshareCaptureProvider` bridging `PlatformScreenCapture` + `ScreenshareAudioCapturer`.
 struct PlatformScreenshareProvider {
     screen_capture: PlatformScreenCapture,
-    app_audio: PlatformAppAudioCapture,
     selection: Arc<StdMutex<CaptureSelectionState>>,
 }
 
-struct PlatformScreenshareStopper {
+struct PlatformScreenshareVideoStopper {
     video_session: Option<ScreenCaptureSession>,
-    audio_session: Option<AudioCaptureSession>,
 }
 
-impl ScreenshareCaptureStopper for PlatformScreenshareStopper {
+impl ScreenshareCaptureStopper for PlatformScreenshareVideoStopper {
     fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
             let started = Instant::now();
-            let audio_opt = self.audio_session.take();
-            let video_opt = self.video_session.take();
-            tracing::info!(
-                has_audio = audio_opt.is_some(),
-                has_video = video_opt.is_some(),
-                "PlatformScreenshareStopper stopping capture streams concurrently"
-            );
-
-            let stop_audio = async {
-                if let Some(mut audio) = audio_opt {
-                    if let Err(err) = audio.stop().await {
-                        tracing::warn!(%err, "App/system audio capture stop failed");
-                    }
+            if let Some(mut video) = self.video_session.take() {
+                if let Err(err) = video.stop().await {
+                    tracing::warn!(%err, "Screen capture stop failed");
                 }
-            };
-            let stop_video = async {
-                if let Some(mut video) = video_opt {
-                    if let Err(err) = video.stop().await {
-                        tracing::warn!(%err, "Screen capture stop failed");
-                    }
-                }
-            };
-            tokio::join!(stop_audio, stop_video);
-
+            }
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                "PlatformScreenshareStopper finished stopping capture streams"
+                "PlatformScreenshareVideoStopper finished"
+            );
+        })
+    }
+}
+
+struct PlatformScreenshareAudioStopper {
+    audio_handle: Option<ScreenshareAudioHandle>,
+}
+
+impl ScreenshareCaptureStopper for PlatformScreenshareAudioStopper {
+    fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            if let Some(mut audio) = self.audio_handle.take() {
+                if let Err(err) = audio.stop().await {
+                    tracing::warn!(%err, "Screenshare audio capture stop failed");
+                }
+            }
+            tracing::info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "PlatformScreenshareAudioStopper finished"
             );
         })
     }
@@ -213,9 +214,27 @@ impl PlatformScreenshareProvider {
     fn new(selection: Arc<StdMutex<CaptureSelectionState>>) -> Self {
         Self {
             screen_capture: PlatformScreenCapture,
-            app_audio: PlatformAppAudioCapture,
             selection,
         }
+    }
+
+    async fn start_audio_capture_inner(
+        &self,
+    ) -> Result<(FrameReceiver<RawAudioFrame>, ScreenshareAudioHandle), MediaError> {
+        let target = self.resolve_audio_target();
+        let mut handle = ScreenshareAudioCapturer::start(ScreenshareAudioConfig {
+            target,
+            queue_capacity: DEFAULT_AUDIO_QUEUE_CAPACITY,
+            ..Default::default()
+        })
+        .await?;
+        let Some(rx) = handle.take_receiver() else {
+            let _ = handle.stop().await;
+            return Err(MediaError::Backend(
+                "screenshare audio capture handle missing receiver".to_owned(),
+            ));
+        };
+        Ok((rx, handle))
     }
 
     fn resolve_video_target(&self) -> (ScreenCaptureTarget, Option<String>) {
@@ -283,41 +302,64 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
             ));
         };
 
-        let (audio_rx, audio_sess_opt) = if plan.config.include_system_audio {
-            let audio_target = self.resolve_audio_target();
-            match self
-                .app_audio
-                .start_capture(AppAudioCaptureRequest {
-                    target: audio_target,
-                    channels: AudioChannels::Stereo,
-                    queue_capacity: DEFAULT_AUDIO_QUEUE_CAPACITY,
-                })
-                .await
-            {
-                Ok(mut audio_sess) => match audio_sess.take_receiver() {
-                    Some(arx) => (Some(arx), Some(audio_sess)),
-                    None => {
-                        let _ = audio_sess.stop().await;
-                        (None, None)
-                    }
-                },
+        let (audio_rx, audio_stopper, audio_warning) = if plan.config.include_system_audio {
+            match self.start_audio_capture_inner().await {
+                Ok((arx, handle)) => (
+                    Some(arx),
+                    Some(Box::new(PlatformScreenshareAudioStopper {
+                        audio_handle: Some(handle),
+                    }) as Box<dyn ScreenshareCaptureStopper>),
+                    None,
+                ),
                 Err(err) => {
-                    tracing::warn!(%err, "App/system audio capture unavailable; continuing video-only screenshare");
-                    (None, None)
+                    tracing::warn!(
+                        event = "screenshare_audio_unavailable",
+                        %err,
+                        "Screenshare system audio loopback unavailable; continuing video-only screenshare"
+                    );
+                    (
+                        None,
+                        None,
+                        Some(format!(
+                            "System audio capture unavailable ({err}); sharing video only"
+                        )),
+                    )
                 }
             }
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         Ok(ratrix_rtc::CapturedScreenshareStreams::new(
             vrx,
             audio_rx,
-            Some(Box::new(PlatformScreenshareStopper {
+            Some(Box::new(PlatformScreenshareVideoStopper {
                 video_session: Some(video_sess),
-                audio_session: audio_sess_opt,
             })),
-        ))
+        )
+        .with_audio_stopper(audio_stopper)
+        .with_audio_warning(audio_warning))
+    }
+
+    async fn start_audio_capture(&self) -> Result<CapturedScreenshareAudio, RtcError> {
+        match self.start_audio_capture_inner().await {
+            Ok((frames, handle)) => Ok(CapturedScreenshareAudio {
+                frames,
+                stopper: Some(Box::new(PlatformScreenshareAudioStopper {
+                    audio_handle: Some(handle),
+                })),
+            }),
+            Err(err) => {
+                tracing::warn!(
+                    event = "screenshare_audio_unavailable",
+                    %err,
+                    "Screenshare system audio loopback unavailable"
+                );
+                Err(RtcError::AudioDevice(format!(
+                    "System audio capture unavailable: {err}"
+                )))
+            }
+        }
     }
 }
 
@@ -721,6 +763,9 @@ async fn run_rtc_host_loop(
                             Some(&endpoints.evt_tx),
                         );
                         rtc_bridge.send(RtcCommand::StopScreenshare);
+                    }
+                    RtcViewCommand::SetScreenshareAudioEnabled { enabled } => {
+                        rtc_bridge.send(RtcCommand::SetScreenshareAudioEnabled { enabled });
                     }
                     RtcViewCommand::SetLocalScreensharePreviewEnabled(enabled) => {
                         local_preview_enabled.store(enabled, Ordering::Release);
@@ -1651,6 +1696,7 @@ fn merge_core_rtc_state(
         .active_screenshare
         .as_ref()
         .map(from_resolved_screenshare_plan);
+    ui.local_screenshare_audio_active = core.local_screenshare_audio_active;
     ui.participants = core
         .participants
         .iter()
@@ -2745,5 +2791,35 @@ mod tests {
         assert!(stale_handle.is_some());
         assert!(log2.played.lock().unwrap().is_empty());
         stale_handle.unwrap().stop_async().await;
+    }
+
+    #[test]
+    fn merge_core_rtc_state_propagates_screenshare_audio_flags() {
+        let caps = HardwareCapabilities::default();
+        let prefs = PersistedRtcPrefs::default();
+        let mut core = RtcState::new(caps.clone());
+        core.local_screenshare_audio_active = true;
+        core.participants.insert(
+            "@bob:hs:BDEV".to_owned(),
+            ParticipantState {
+                participant_id: "@bob:hs:BDEV".to_owned(),
+                user_id: "@bob:hs".to_owned(),
+                device_id: "BDEV".to_owned(),
+                display_name: "Bob".to_owned(),
+                audio: ParticipantAudioState::default(),
+                is_speaking: false,
+                mic_muted_remotely: false,
+                has_screenshare_video: true,
+                has_screenshare_audio: true,
+                e2ee_key_installed: true,
+                soundboard_muted: false,
+            },
+        );
+
+        let mut ui = UiRtcState::default();
+        assert!(!ui.local_screenshare_audio_active);
+        merge_core_rtc_state(&mut ui, &core, &caps, &prefs, &None);
+        assert!(ui.local_screenshare_audio_active);
+        assert!(ui.participants["@bob:hs:BDEV"].has_screenshare_audio);
     }
 }

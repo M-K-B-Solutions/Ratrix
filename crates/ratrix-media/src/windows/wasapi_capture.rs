@@ -51,6 +51,18 @@ impl SessionController for WasapiController {
         self.stop_flag.store(true, Ordering::Release);
     }
 
+    fn stop_blocking(&mut self) {
+        self.signal_stop();
+        let handle = self
+            .join_handle
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+
     fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = Result<(), MediaError>> + Send + '_>> {
         Box::pin(async move {
             let started = Instant::now();

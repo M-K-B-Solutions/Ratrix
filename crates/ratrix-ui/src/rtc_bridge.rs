@@ -921,6 +921,7 @@ pub struct UiRtcState {
     pub ptt_pressed: bool,
     pub ptt_config: UiPttConfig,
     pub active_screenshare: Option<UiResolvedScreensharePlan>,
+    pub local_screenshare_audio_active: bool,
     pub participants: BTreeMap<String, UiParticipantState>,
     pub telemetry: UiCallTelemetry,
     pub hardware: UiHardwareCapabilities,
@@ -947,6 +948,7 @@ impl Default for UiRtcState {
             ptt_pressed: false,
             ptt_config: UiPttConfig::default(),
             active_screenshare: None,
+            local_screenshare_audio_active: false,
             participants: BTreeMap::new(),
             telemetry: UiCallTelemetry::default(),
             hardware: UiHardwareCapabilities::default(),
@@ -1284,6 +1286,9 @@ pub enum RtcViewCommand {
     StartScreenshare(UiScreenshareConfig),
     UpdateScreenshare(UiScreenshareConfig),
     StopScreenshare,
+    SetScreenshareAudioEnabled {
+        enabled: bool,
+    },
     SetLocalScreensharePreviewEnabled(bool),
     SetParticipantVoiceVolume {
         participant_id: String,

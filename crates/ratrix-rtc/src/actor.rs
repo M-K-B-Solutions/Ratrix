@@ -66,11 +66,19 @@ pub trait ScreenshareCaptureStopper: Send + Sync {
     fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
+/// Active isolated screenshare audio capture stream + independent stopper.
+pub struct CapturedScreenshareAudio {
+    pub frames: FrameReceiver<RawAudioFrame>,
+    pub stopper: Option<Box<dyn ScreenshareCaptureStopper>>,
+}
+
 /// Active screenshare raw video + optional isolated `SCREEN_SHARE_AUDIO` capture streams.
 pub struct CapturedScreenshareStreams {
     pub video: FrameReceiver<RawVideoFrame>,
     pub audio: Option<FrameReceiver<RawAudioFrame>>,
     pub stopper: Option<Box<dyn ScreenshareCaptureStopper>>,
+    pub audio_stopper: Option<Box<dyn ScreenshareCaptureStopper>>,
+    pub audio_warning: Option<String>,
 }
 
 impl CapturedScreenshareStreams {
@@ -83,7 +91,22 @@ impl CapturedScreenshareStreams {
             video,
             audio,
             stopper,
+            audio_stopper: None,
+            audio_warning: None,
         }
+    }
+
+    pub fn with_audio_stopper(
+        mut self,
+        stopper: Option<Box<dyn ScreenshareCaptureStopper>>,
+    ) -> Self {
+        self.audio_stopper = stopper;
+        self
+    }
+
+    pub fn with_audio_warning(mut self, warning: Option<String>) -> Self {
+        self.audio_warning = warning;
+        self
     }
 }
 
@@ -93,6 +116,16 @@ pub trait ScreenshareCaptureProvider: Send + Sync + 'static {
         &self,
         plan: &ResolvedScreensharePlan,
     ) -> impl Future<Output = Result<CapturedScreenshareStreams, RtcError>> + Send;
+
+    fn start_audio_capture(
+        &self,
+    ) -> impl Future<Output = Result<CapturedScreenshareAudio, RtcError>> + Send {
+        async {
+            Err(RtcError::AudioDevice(
+                "screenshare audio capture not supported by this provider".to_owned(),
+            ))
+        }
+    }
 }
 
 /// Null/headless [`ScreenshareCaptureProvider`] returning an error if screenshare is requested
@@ -120,6 +153,7 @@ struct PendingScreenshareStreams {
 #[derive(Clone, Default)]
 pub struct ChannelScreenshareProvider {
     pending: Arc<StdMutex<Option<PendingScreenshareStreams>>>,
+    pending_audio: Arc<StdMutex<Option<FrameReceiver<RawAudioFrame>>>>,
 }
 
 impl ChannelScreenshareProvider {
@@ -132,6 +166,7 @@ impl ChannelScreenshareProvider {
                 video,
                 audio,
             }))),
+            pending_audio: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -141,6 +176,10 @@ impl ChannelScreenshareProvider {
         audio: Option<FrameReceiver<RawAudioFrame>>,
     ) {
         *lock_unpoisoned(&self.pending) = Some(PendingScreenshareStreams { video, audio });
+    }
+
+    pub fn set_audio_stream(&self, audio: FrameReceiver<RawAudioFrame>) {
+        *lock_unpoisoned(&self.pending_audio) = Some(audio);
     }
 }
 
@@ -154,6 +193,18 @@ impl ScreenshareCaptureProvider for ChannelScreenshareProvider {
                 RtcError::Transport("no pending screenshare frame receivers available".to_owned())
             })?;
         Ok(CapturedScreenshareStreams::new(video, audio, None))
+    }
+
+    async fn start_audio_capture(&self) -> Result<CapturedScreenshareAudio, RtcError> {
+        let frames = lock_unpoisoned(&self.pending_audio).take().ok_or_else(|| {
+            RtcError::AudioDevice(
+                "no pending screenshare audio frame receiver available".to_owned(),
+            )
+        })?;
+        Ok(CapturedScreenshareAudio {
+            frames,
+            stopper: None,
+        })
     }
 }
 
@@ -233,6 +284,8 @@ struct ActiveCallRuntime {
     mic_session: Option<LocalMicSession>,
     playback_session: Option<LocalPlaybackSession>,
     screenshare_stopper: Option<Box<dyn ScreenshareCaptureStopper>>,
+    screenshare_audio_stopper: Option<Box<dyn ScreenshareCaptureStopper>>,
+    local_screenshare_audio_published: bool,
     screenshare_generation: u64,
     screenshare_tee_task: Option<JoinHandle<()>>,
     local_preview_attached: bool,
@@ -403,7 +456,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                 }
                                 RtcEffect::StartOrUpdateScreenshare { plan, .. } => {
                                     if let Some(rt) = active.as_mut() {
-                                        if let Err(err) = start_or_restart_screenshare(
+                                        match start_or_restart_screenshare(
                                             rt,
                                             &plan,
                                             &options.screenshare_provider,
@@ -412,18 +465,93 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                             &endpoints.evt_tx,
                                             &mut telemetry_agg,
                                         ).await {
-                                            let out = state.reduce_internal_event(RtcInternalEvent::ScreenshareFailed {
-                                                message: err.to_string(),
-                                            });
-                                            let _ = emit_state_and_errors(&endpoints.evt_tx, &state, out.state_changed, &out.edge_events).await;
-                                            let _ = endpoints.evt_tx.send_async(RtcEvent::TelemetryTick(state.telemetry.clone())).await;
+                                            Ok(start_out) => {
+                                                let out = state.reduce_internal_event(
+                                                    RtcInternalEvent::LocalScreenshareAudioState {
+                                                        active: start_out.audio_active,
+                                                    },
+                                                );
+                                                let _ = emit_state_and_errors(
+                                                    &endpoints.evt_tx,
+                                                    &state,
+                                                    out.state_changed,
+                                                    &out.edge_events,
+                                                )
+                                                .await;
+                                                if let Some(warn_msg) = start_out.audio_warning {
+                                                    let _ = endpoints
+                                                        .evt_tx
+                                                        .send_async(RtcEvent::ErrorOccurred {
+                                                            scope: "screenshare_audio".to_owned(),
+                                                            message: warn_msg,
+                                                        })
+                                                        .await;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let out = state.reduce_internal_event(RtcInternalEvent::ScreenshareFailed {
+                                                    message: err.to_string(),
+                                                });
+                                                let _ = emit_state_and_errors(&endpoints.evt_tx, &state, out.state_changed, &out.edge_events).await;
+                                                let _ = endpoints.evt_tx.send_async(RtcEvent::TelemetryTick(state.telemetry.clone())).await;
+                                            }
                                         }
                                     }
                                 }
                                 RtcEffect::StopScreenshare => {
                                     if let Some(rt) = active.as_mut() {
-                                        stop_screenshare_streams(rt, &endpoints.evt_tx, &mut telemetry_agg, true).await;
+                                        stop_screenshare_streams(rt, &endpoints.evt_tx, &mut telemetry_agg, true, "stop_screenshare").await;
                                         let _ = endpoints.evt_tx.send_async(RtcEvent::TelemetryTick(state.telemetry.clone())).await;
+                                    }
+                                }
+                                RtcEffect::SetScreenshareAudioEnabled { enabled } => {
+                                    if let Some(rt) = active.as_mut() {
+                                        if enabled {
+                                            match enable_screenshare_audio(rt, &options.screenshare_provider).await {
+                                                Ok(()) => {
+                                                    let out = state.reduce_internal_event(
+                                                        RtcInternalEvent::LocalScreenshareAudioState {
+                                                            active: true,
+                                                        },
+                                                    );
+                                                    let _ = emit_state_and_errors(
+                                                        &endpoints.evt_tx,
+                                                        &state,
+                                                        out.state_changed,
+                                                        &out.edge_events,
+                                                    )
+                                                    .await;
+                                                }
+                                                Err(err) => {
+                                                    tracing::warn!(
+                                                        event = "screenshare_audio_unavailable",
+                                                        %err,
+                                                        "Failed enabling screenshare system audio mid-share; keeping video screenshare active"
+                                                    );
+                                                    let out = state.reduce_internal_event(
+                                                        RtcInternalEvent::LocalScreenshareAudioState {
+                                                            active: false,
+                                                        },
+                                                    );
+                                                    let _ = emit_state_and_errors(
+                                                        &endpoints.evt_tx,
+                                                        &state,
+                                                        out.state_changed,
+                                                        &out.edge_events,
+                                                    )
+                                                    .await;
+                                                    let _ = endpoints
+                                                        .evt_tx
+                                                        .send_async(RtcEvent::ErrorOccurred {
+                                                            scope: "screenshare_audio".to_owned(),
+                                                            message: err.to_string(),
+                                                        })
+                                                        .await;
+                                                }
+                                            }
+                                        } else {
+                                            stop_screenshare_audio_only(rt, "toggle_off").await;
+                                        }
                                     }
                                 }
                                 RtcEffect::SetLocalScreensharePreviewEnabled(enabled) => {
@@ -534,7 +662,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                             );
                             let out = state.reduce_command(crate::protocol::RtcCommand::StopScreenshare);
                             let _ = emit_state_and_errors(&endpoints.evt_tx, &state, out.state_changed, &out.edge_events).await;
-                            stop_screenshare_streams(rt, &endpoints.evt_tx, &mut telemetry_agg, true).await;
+                            stop_screenshare_streams(rt, &endpoints.evt_tx, &mut telemetry_agg, true, "external_stop").await;
                             let _ = endpoints.evt_tx.send_async(RtcEvent::TelemetryTick(state.telemetry.clone())).await;
                         }
                     }
@@ -811,6 +939,8 @@ where
             mic_session: cleanup_mic.take(),
             playback_session: cleanup_playback.take(),
             screenshare_stopper: None,
+            screenshare_audio_stopper: None,
+            local_screenshare_audio_published: false,
             screenshare_generation: 0,
             screenshare_tee_task: None,
             local_preview_attached: false,
@@ -1554,6 +1684,11 @@ fn spawn_screenshare_preview_tee(
     })
 }
 
+struct ScreenshareStartOutcome {
+    audio_active: bool,
+    audio_warning: Option<String>,
+}
+
 async fn start_or_restart_screenshare<C: ScreenshareCaptureProvider>(
     rt: &mut ActiveCallRuntime,
     plan: &ResolvedScreensharePlan,
@@ -1562,13 +1697,15 @@ async fn start_or_restart_screenshare<C: ScreenshareCaptureProvider>(
     screenshare_ended_tx: &flume::Sender<u64>,
     evt_tx: &flume::Sender<RtcEvent>,
     telemetry_agg: &mut TelemetryAggregator,
-) -> Result<(), RtcError> {
-    stop_screenshare_streams(rt, evt_tx, telemetry_agg, false).await;
+) -> Result<ScreenshareStartOutcome, RtcError> {
+    stop_screenshare_streams(rt, evt_tx, telemetry_agg, false, "restart").await;
     rt.screenshare_generation = rt.screenshare_generation.wrapping_add(1);
     let gen = rt.screenshare_generation;
 
     let streams = provider.start_capture(plan).await?;
     rt.screenshare_stopper = streams.stopper;
+    rt.screenshare_audio_stopper = streams.audio_stopper;
+    let audio_warning = streams.audio_warning;
 
     let (encode_tx, encode_rx) = frame_channel::<RawVideoFrame>(DEFAULT_VIDEO_QUEUE_CAPACITY);
     let (preview_tx, preview_rx) = frame_channel::<RawVideoFrame>(1);
@@ -1580,6 +1717,7 @@ async fn start_or_restart_screenshare<C: ScreenshareCaptureProvider>(
         Some((screenshare_ended_tx.clone(), gen)),
     ));
 
+    let mut audio_active = false;
     let res: Result<(), RtcError> = async {
         let Some(session) = rt.session.as_mut() else {
             return Err(RtcError::NotConnected);
@@ -1597,21 +1735,105 @@ async fn start_or_restart_screenshare<C: ScreenshareCaptureProvider>(
                 session
                     .publish_screenshare_audio(ScreenshareAudioPublishSpec { frames: audio })
                     .await?;
+                rt.local_screenshare_audio_published = true;
+                audio_active = true;
+                tracing::info!(
+                    event = "screenshare_audio_started",
+                    room_id = %rt.room_id,
+                    sample_rate_hz = CANONICAL_AUDIO_SAMPLE_RATE_HZ,
+                    channels = 2u32,
+                    "screenshare_audio_started"
+                );
             }
         }
         Ok(())
     }
     .await;
 
-    if res.is_err() {
-        stop_screenshare_streams(rt, evt_tx, telemetry_agg, true).await;
+    if let Err(err) = res {
+        stop_screenshare_streams(rt, evt_tx, telemetry_agg, true, "start_failed").await;
+        Err(err)
     } else {
         rt.local_preview_attached = true;
         let _ = evt_tx
             .send_async(RtcEvent::LocalScreensharePreviewAttached { frames: preview_rx })
             .await;
+        Ok(ScreenshareStartOutcome {
+            audio_active,
+            audio_warning,
+        })
     }
-    res
+}
+
+async fn enable_screenshare_audio<C: ScreenshareCaptureProvider>(
+    rt: &mut ActiveCallRuntime,
+    provider: &Arc<C>,
+) -> Result<(), RtcError> {
+    stop_screenshare_audio_only(rt, "restart").await;
+
+    let mut captured = provider.start_audio_capture().await?;
+    let publish_res = match rt.session.as_mut() {
+        Some(session) => {
+            session
+                .publish_screenshare_audio(ScreenshareAudioPublishSpec {
+                    frames: captured.frames,
+                })
+                .await
+        }
+        None => Err(RtcError::NotConnected),
+    };
+
+    if let Err(err) = publish_res {
+        if let Some(stopper) = captured.stopper.as_mut() {
+            stopper.stop_async().await;
+        }
+        return Err(err);
+    }
+
+    rt.screenshare_audio_stopper = captured.stopper;
+    rt.local_screenshare_audio_published = true;
+    tracing::info!(
+        event = "screenshare_audio_started",
+        room_id = %rt.room_id,
+        sample_rate_hz = CANONICAL_AUDIO_SAMPLE_RATE_HZ,
+        channels = 2u32,
+        "screenshare_audio_started"
+    );
+    Ok(())
+}
+
+async fn stop_screenshare_audio_only(rt: &mut ActiveCallRuntime, reason: &'static str) {
+    let mut audio_stopper = rt.screenshare_audio_stopper.take();
+    let had_audio =
+        audio_stopper.is_some() || std::mem::take(&mut rt.local_screenshare_audio_published);
+    let session_opt = rt.session.as_mut();
+
+    let stop_audio = async {
+        if let Some(stopper) = audio_stopper.as_mut() {
+            stopper.stop_async().await;
+        }
+    };
+    let unpublish_audio = async {
+        if let Some(session) = session_opt {
+            if tokio::time::timeout(RTC_TEARDOWN_TIMEOUT, session.unpublish_screenshare_audio())
+                .await
+                .is_err()
+            {
+                tracing::warn!("Timed out unpublishing screenshare audio track");
+            }
+        }
+    };
+    tokio::join!(stop_audio, unpublish_audio);
+    drop(audio_stopper);
+
+    if had_audio {
+        tracing::info!(
+            event = "screenshare_audio_stopped",
+            room_id = %rt.room_id,
+            reason,
+            "screenshare_audio_stopped"
+        );
+    }
 }
 
 async fn stop_screenshare_streams(
@@ -1619,16 +1841,23 @@ async fn stop_screenshare_streams(
     evt_tx: &flume::Sender<RtcEvent>,
     telemetry_agg: &mut TelemetryAggregator,
     reclaim_heap: bool,
+    reason: &'static str,
 ) {
     // Advance generation before aborting the tee so any closing capture source from this
     // controlled teardown cannot re-trigger external-stop handling.
     rt.screenshare_generation = rt.screenshare_generation.wrapping_add(1);
 
+    let mut stopper = rt.screenshare_stopper.take();
+    let mut audio_stopper = rt.screenshare_audio_stopper.take();
+    let had_audio =
+        audio_stopper.is_some() || std::mem::take(&mut rt.local_screenshare_audio_published);
+
     let had_work = rt.screenshare_tee_task.is_some()
-        || rt.screenshare_stopper.is_some()
+        || stopper.is_some()
+        || had_audio
         || rt.local_preview_attached;
     if had_work {
-        tracing::info!(room_id = %rt.room_id, "StopScreenshare teardown started");
+        tracing::info!(room_id = %rt.room_id, reason, "StopScreenshare teardown started");
     }
 
     if let Some(tee) = rt.screenshare_tee_task.take() {
@@ -1638,13 +1867,20 @@ async fn stop_screenshare_streams(
 
     // Run OS capture teardown immediately and concurrently with bounded LiveKit unpublish
     // so a dropped network connection can never stall or skip OS screencast teardown.
-    let mut stopper = rt.screenshare_stopper.take();
     let session_opt = rt.session.as_mut();
 
     let stop_capture = async {
-        if let Some(stopper) = stopper.as_mut() {
-            stopper.stop_async().await;
-        }
+        let stop_video = async {
+            if let Some(s) = stopper.as_mut() {
+                s.stop_async().await;
+            }
+        };
+        let stop_audio = async {
+            if let Some(s) = audio_stopper.as_mut() {
+                s.stop_async().await;
+            }
+        };
+        tokio::join!(stop_audio, stop_video);
     };
     let unpublish_lk = async {
         if let Some(session) = session_opt {
@@ -1664,8 +1900,18 @@ async fn stop_screenshare_streams(
     };
 
     tokio::join!(stop_capture, unpublish_lk);
+    drop(audio_stopper);
     drop(stopper);
     telemetry_agg.clear_video();
+
+    if had_audio {
+        tracing::info!(
+            event = "screenshare_audio_stopped",
+            room_id = %rt.room_id,
+            reason,
+            "screenshare_audio_stopped"
+        );
+    }
 
     if std::mem::take(&mut rt.local_preview_attached) {
         let _ = evt_tx
@@ -1678,7 +1924,7 @@ async fn stop_screenshare_streams(
     }
 
     if had_work {
-        tracing::info!(room_id = %rt.room_id, "StopScreenshare teardown completed");
+        tracing::info!(room_id = %rt.room_id, reason, "StopScreenshare teardown completed");
     }
 }
 
@@ -1705,7 +1951,7 @@ async fn teardown_active_call<S: MatrixRtcSignalling>(
         t.abort();
         let _ = tokio::time::timeout(TASK_JOIN_TIMEOUT, t).await;
     }
-    stop_screenshare_streams(&mut rt, evt_tx, telemetry_agg, false).await;
+    stop_screenshare_streams(&mut rt, evt_tx, telemetry_agg, false, "leave_call").await;
     if let Some(mut mic) = rt.mic_session.take() {
         mic.stop().await;
     }
@@ -5137,5 +5383,547 @@ mod tests {
         bridge.send(RtcCommand::LeaveCall);
         bridge.send(RtcCommand::Shutdown);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn screenshare_audio_start_mid_share_toggle_and_stop_preserves_video_and_mic() {
+        #[derive(Default)]
+        struct ToggleCounters {
+            video_pub_calls: std::sync::atomic::AtomicUsize,
+            audio_pub_calls: std::sync::atomic::AtomicUsize,
+            unpub_video_calls: std::sync::atomic::AtomicUsize,
+            unpub_audio_calls: std::sync::atomic::AtomicUsize,
+            unpub_mic_calls: std::sync::atomic::AtomicUsize,
+            video_stopper_calls: std::sync::atomic::AtomicUsize,
+            audio_stopper_calls: std::sync::atomic::AtomicUsize,
+            start_audio_calls: std::sync::atomic::AtomicUsize,
+            live_video_txs: StdMutex<Vec<FrameSender<RawVideoFrame>>>,
+            live_audio_txs: StdMutex<Vec<FrameSender<RawAudioFrame>>>,
+        }
+
+        struct ToggleStopper {
+            counters: Arc<ToggleCounters>,
+            is_audio: bool,
+        }
+        impl ScreenshareCaptureStopper for ToggleStopper {
+            fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                let c = Arc::clone(&self.counters);
+                let is_audio = self.is_audio;
+                Box::pin(async move {
+                    if is_audio {
+                        c.audio_stopper_calls.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        c.video_stopper_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            }
+        }
+
+        struct ToggleShareProvider(Arc<ToggleCounters>);
+        impl ScreenshareCaptureProvider for ToggleShareProvider {
+            async fn start_capture(
+                &self,
+                plan: &ResolvedScreensharePlan,
+            ) -> Result<CapturedScreenshareStreams, RtcError> {
+                let (vtx, vrx) = frame_channel(2);
+                lock_unpoisoned(&self.0.live_video_txs).push(vtx);
+                let (audio, audio_stopper) = if plan.config.include_system_audio {
+                    let (atx, arx) = frame_channel(8);
+                    lock_unpoisoned(&self.0.live_audio_txs).push(atx);
+                    (
+                        Some(arx),
+                        Some(Box::new(ToggleStopper {
+                            counters: Arc::clone(&self.0),
+                            is_audio: true,
+                        })
+                            as Box<dyn ScreenshareCaptureStopper>),
+                    )
+                } else {
+                    (None, None)
+                };
+                Ok(CapturedScreenshareStreams::new(
+                    vrx,
+                    audio,
+                    Some(Box::new(ToggleStopper {
+                        counters: Arc::clone(&self.0),
+                        is_audio: false,
+                    })),
+                )
+                .with_audio_stopper(audio_stopper))
+            }
+
+            async fn start_audio_capture(&self) -> Result<CapturedScreenshareAudio, RtcError> {
+                self.0.start_audio_calls.fetch_add(1, Ordering::SeqCst);
+                let (atx, arx) = frame_channel(8);
+                lock_unpoisoned(&self.0.live_audio_txs).push(atx);
+                Ok(CapturedScreenshareAudio {
+                    frames: arx,
+                    stopper: Some(Box::new(ToggleStopper {
+                        counters: Arc::clone(&self.0),
+                        is_audio: true,
+                    })),
+                })
+            }
+        }
+
+        struct ToggleSession(Arc<ToggleCounters>);
+        impl RtcTransportSession for ToggleSession {
+            fn local_identity(&self) -> &str {
+                "@alice:localhost:8008:ADEV"
+            }
+            fn is_e2ee_enabled(&self) -> bool {
+                true
+            }
+            fn is_data_encryption_enabled(&self) -> bool {
+                true
+            }
+            fn set_participant_key<'a>(
+                &'a self,
+                _: &'a str,
+                _: u8,
+                _: &'a [u8],
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn ratchet_local_key<'a>(
+                &'a self,
+                _: u8,
+                _: &'a [u8],
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn publish_microphone(
+                &mut self,
+                _: VoiceProfile,
+            ) -> Pin<
+                Box<dyn Future<Output = Result<FrameSender<RawAudioFrame>, RtcError>> + Send + '_>,
+            > {
+                Box::pin(async {
+                    let (tx, _rx) = frame_channel(8);
+                    Ok(tx)
+                })
+            }
+            fn set_microphone_muted(
+                &mut self,
+                _: bool,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn unpublish_microphone(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                self.0.unpub_mic_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+            fn publish_screenshare_video(
+                &mut self,
+                _: ScreenshareVideoPublishSpec,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                self.0.video_pub_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+            fn unpublish_screenshare_video(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                self.0.unpub_video_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+            fn publish_screenshare_audio(
+                &mut self,
+                _: ScreenshareAudioPublishSpec,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                self.0.audio_pub_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+            fn unpublish_screenshare_audio(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                self.0.unpub_audio_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+            fn collect_stats(
+                &self,
+            ) -> Pin<
+                Box<
+                    dyn Future<Output = Result<crate::telemetry::RawTransportStats, RtcError>>
+                        + Send
+                        + '_,
+                >,
+            > {
+                Box::pin(async { Ok(Default::default()) })
+            }
+            fn send_encrypted_data(
+                &self,
+                _: String,
+                _: Vec<u8>,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn disconnect(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        struct ToggleTransport(Arc<ToggleCounters>);
+        impl RtcTransport for ToggleTransport {
+            async fn connect(
+                &self,
+                _req: ConnectRequest,
+            ) -> Result<
+                (
+                    Box<dyn RtcTransportSession>,
+                    flume::Receiver<TransportEvent>,
+                ),
+                RtcError,
+            > {
+                let (_tx, rx) = flume::bounded(16);
+                Ok((Box::new(ToggleSession(Arc::clone(&self.0))), rx))
+            }
+        }
+
+        let counters = Arc::new(ToggleCounters::default());
+        let (bridge, endpoints) = create_rtc_bridge();
+        let sig = Arc::new(MockSignalling {
+            user_id: "@alice:localhost:8008".to_owned(),
+            device_id: "ADEV".to_owned(),
+            ..Default::default()
+        });
+        let probe = Arc::new(StaticHardwareProbe(HardwareCapabilities {
+            gpus: vec![],
+            encoders: vec![software_fallback_encoder()],
+            ..Default::default()
+        }));
+
+        let task = tokio::spawn(run_rtc_actor(
+            endpoints,
+            sig,
+            Arc::new(MockJwt),
+            Arc::new(ToggleTransport(Arc::clone(&counters))),
+            Arc::new(crate::traits::NullAudioDevice),
+            probe,
+            RtcActorOptions::with_screenshare(Arc::new(ToggleShareProvider(Arc::clone(&counters)))),
+        ));
+
+        bridge.send(RtcCommand::JoinCall {
+            room_id: "!r:localhost:8008".to_owned(),
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st.connection == CallConnectionState::Connected {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        bridge.send(RtcCommand::StartScreenshare(ScreenshareConfig {
+            include_system_audio: true,
+            ..Default::default()
+        }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st.active_screenshare.is_some() && st.local_screenshare_audio_active {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(counters.video_pub_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.audio_pub_calls.load(Ordering::SeqCst), 1);
+        let unpub_video_before_toggle = counters.unpub_video_calls.load(Ordering::SeqCst);
+
+        // Toggle audio off mid-share -> tears down audio only; video & mic stay untouched.
+        bridge.send(RtcCommand::SetScreenshareAudioEnabled { enabled: false });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st.active_screenshare.is_some() && !st.local_screenshare_audio_active {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        // `StateChanged` is emitted before the `SetScreenshareAudioEnabled { enabled: false }`
+        // effect finishes running `stop_screenshare_audio_only`; yield briefly so the effect runs.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(counters.audio_stopper_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.video_stopper_calls.load(Ordering::SeqCst), 0);
+        assert!(counters.unpub_audio_calls.load(Ordering::SeqCst) >= 1);
+        assert_eq!(
+            counters.unpub_video_calls.load(Ordering::SeqCst),
+            unpub_video_before_toggle
+        );
+        assert_eq!(counters.unpub_mic_calls.load(Ordering::SeqCst), 0);
+
+        // Toggle audio back on mid-share -> starts audio without restarting video.
+        bridge.send(RtcCommand::SetScreenshareAudioEnabled { enabled: true });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st.active_screenshare.is_some() && st.local_screenshare_audio_active {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(counters.start_audio_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.video_pub_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.audio_pub_calls.load(Ordering::SeqCst), 2);
+
+        // StopScreenshare tears down both video & audio while keeping call Connected and mic untouched.
+        bridge.send(RtcCommand::StopScreenshare);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st.active_screenshare.is_none() && !st.local_screenshare_audio_active {
+                        assert_eq!(st.connection, CallConnectionState::Connected);
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(counters.video_stopper_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.audio_stopper_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(counters.unpub_mic_calls.load(Ordering::SeqCst), 0);
+
+        bridge.send(RtcCommand::LeaveCall);
+        bridge.send(RtcCommand::Shutdown);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn screenshare_audio_loopback_failure_is_non_fatal_and_keeps_video_running() {
+        #[derive(Default)]
+        struct NoSinkShareProvider(StdMutex<Vec<FrameSender<RawVideoFrame>>>);
+        impl ScreenshareCaptureProvider for NoSinkShareProvider {
+            async fn start_capture(
+                &self,
+                _plan: &ResolvedScreensharePlan,
+            ) -> Result<CapturedScreenshareStreams, RtcError> {
+                let (vtx, vrx) = frame_channel(2);
+                lock_unpoisoned(&self.0).push(vtx);
+                Ok(CapturedScreenshareStreams::new(vrx, None, None)
+                    .with_audio_warning(Some("no audio sink available".to_owned())))
+            }
+
+            async fn start_audio_capture(&self) -> Result<CapturedScreenshareAudio, RtcError> {
+                Err(RtcError::AudioDevice(
+                    "no audio sink available for toggle".to_owned(),
+                ))
+            }
+        }
+
+        let (bridge, endpoints) = create_rtc_bridge();
+        let sig = Arc::new(MockSignalling {
+            user_id: "@alice:localhost:8008".to_owned(),
+            device_id: "ADEV".to_owned(),
+            ..Default::default()
+        });
+        let tr = Arc::new(MockTransport::default());
+        let probe = Arc::new(StaticHardwareProbe(HardwareCapabilities {
+            gpus: vec![],
+            encoders: vec![software_fallback_encoder()],
+            ..Default::default()
+        }));
+
+        let task = tokio::spawn(run_rtc_actor(
+            endpoints,
+            sig,
+            Arc::new(MockJwt),
+            Arc::clone(&tr),
+            Arc::new(crate::traits::NullAudioDevice),
+            probe,
+            RtcActorOptions::with_screenshare(Arc::new(NoSinkShareProvider::default())),
+        ));
+
+        bridge.send(RtcCommand::JoinCall {
+            room_id: "!r:localhost:8008".to_owned(),
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st.connection == CallConnectionState::Connected {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        bridge.send(RtcCommand::StartScreenshare(ScreenshareConfig {
+            include_system_audio: true,
+            ..Default::default()
+        }));
+        let mut saw_warning = false;
+        let mut saw_video_active = false;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                match ev {
+                    RtcEvent::ErrorOccurred { scope, .. } if scope == "screenshare_audio" => {
+                        saw_warning = true;
+                    }
+                    RtcEvent::StateChanged(st) if st.active_screenshare.is_some() => {
+                        assert!(!st.local_screenshare_audio_active);
+                        saw_video_active = true;
+                    }
+                    _ => {}
+                }
+                if saw_warning && saw_video_active {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(tr.screenshare_published.load(Ordering::SeqCst));
+
+        // Mid-share audio enable failure must also be non-fatal and keep video active.
+        bridge.send(RtcCommand::SetScreenshareAudioEnabled { enabled: true });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::ErrorOccurred { scope, message } = ev {
+                    if scope == "screenshare_audio" && message.contains("toggle") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        bridge.send(RtcCommand::LeaveCall);
+        bridge.send(RtcCommand::Shutdown);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_screenshare_audio_badge_and_independent_mixer_routing() {
+        let (bridge, endpoints) = create_rtc_bridge();
+        let sig = Arc::new(MockSignalling {
+            user_id: "@alice:localhost:8008".to_owned(),
+            device_id: "ADEV".to_owned(),
+            ..Default::default()
+        });
+        let tr = Arc::new(MockTransport::default());
+        let probe = Arc::new(StaticHardwareProbe(HardwareCapabilities {
+            gpus: vec![],
+            encoders: vec![software_fallback_encoder()],
+            ..Default::default()
+        }));
+
+        let task = tokio::spawn(run_rtc_actor(
+            endpoints,
+            sig,
+            Arc::new(MockJwt),
+            Arc::clone(&tr),
+            Arc::new(crate::traits::NullAudioDevice),
+            probe,
+            RtcActorOptions::with_screenshare(Arc::new(ChannelScreenshareProvider::default())),
+        ));
+
+        bridge.send(RtcCommand::JoinCall {
+            room_id: "!r:localhost:8008".to_owned(),
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st.connection == CallConnectionState::Connected {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let tr_tx = tr.evt_tx.lock().unwrap().clone().unwrap();
+        tr_tx
+            .send_async(TransportEvent::ParticipantConnected {
+                participant_id: "@bob:localhost:8008:BDEV".to_owned(),
+                display_name: Some("Bob".to_owned()),
+            })
+            .await
+            .unwrap();
+
+        let (_sa_tx, sa_rx) = frame_channel::<RawAudioFrame>(8);
+        tr_tx
+            .send_async(TransportEvent::RemoteAudioTrackSubscribed {
+                participant_id: "@bob:localhost:8008:BDEV".to_owned(),
+                track_id: "TR_SCREEN_AUDIO".to_owned(),
+                role: AudioTrackRole::ScreenShareAudio,
+                frames: sa_rx,
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st
+                        .participants
+                        .get("@bob:localhost:8008:BDEV")
+                        .is_some_and(|p| p.has_screenshare_audio)
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        tr_tx
+            .send_async(TransportEvent::RemoteAudioTrackUnsubscribed {
+                participant_id: "@bob:localhost:8008:BDEV".to_owned(),
+                track_id: "TR_SCREEN_AUDIO".to_owned(),
+                role: AudioTrackRole::ScreenShareAudio,
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st
+                        .participants
+                        .get("@bob:localhost:8008:BDEV")
+                        .is_some_and(|p| !p.has_screenshare_audio)
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        bridge.send(RtcCommand::LeaveCall);
+        bridge.send(RtcCommand::Shutdown);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

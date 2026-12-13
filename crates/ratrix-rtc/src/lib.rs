@@ -35,9 +35,9 @@ pub mod traits;
 pub mod voice;
 
 pub use actor::{
-    run_rtc_actor, CapturedScreenshareStreams, ChannelScreenshareProvider, NoopPttBackend,
-    RtcActorOptions, ScreenshareCaptureProvider, ScreenshareCaptureStopper,
-    UnavailableScreenshareProvider,
+    run_rtc_actor, CapturedScreenshareAudio, CapturedScreenshareStreams,
+    ChannelScreenshareProvider, NoopPttBackend, RtcActorOptions, ScreenshareCaptureProvider,
+    ScreenshareCaptureStopper, UnavailableScreenshareProvider,
 };
 #[cfg(feature = "audio-io")]
 pub use audio_io::{enumerate_cpal_audio_devices, AudioDeviceSelection, CpalAudioDevice};
@@ -50,7 +50,10 @@ pub use error::{RtcError, RtcValidationError};
 #[cfg(feature = "matrix-signalling")]
 pub use jwt::ReqwestJwtExchanger;
 #[cfg(feature = "livekit-transport")]
-pub use livekit_transport::{probe_livekit_runtime_encoders, LiveKitTransport};
+pub use livekit_transport::{
+    build_screenshare_audio_publish_options, build_screenshare_audio_source_options,
+    build_screenshare_video_publish_options, probe_livekit_runtime_encoders, LiveKitTransport,
+};
 #[cfg(feature = "matrix-signalling")]
 pub use matrix_signalling::MatrixSdkSignalling;
 pub use mixer::{

@@ -74,6 +74,9 @@ pub enum RtcCommand {
     StartScreenshare(ScreenshareConfig),
     UpdateScreenshare(ScreenshareConfig),
     StopScreenshare,
+    SetScreenshareAudioEnabled {
+        enabled: bool,
+    },
     /// Toggles zero-copy/zero-overhead cloning of local screenshare frames for UI preview.
     SetLocalScreensharePreviewEnabled(bool),
     SetParticipantVoiceVolume {
@@ -234,6 +237,9 @@ pub enum RtcEffect {
         restart: bool,
     },
     StopScreenshare,
+    SetScreenshareAudioEnabled {
+        enabled: bool,
+    },
     SetLocalScreensharePreviewEnabled(bool),
     SyncPlaybackMixerState,
     PublishSoundboardPlay {
@@ -275,6 +281,9 @@ pub enum RtcInternalEvent {
     },
     RemoteScreenshareAudioState {
         participant_id: String,
+        active: bool,
+    },
+    LocalScreenshareAudioState {
         active: bool,
     },
     RemoteParticipantSpeaking {

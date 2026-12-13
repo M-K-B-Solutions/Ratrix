@@ -116,6 +116,31 @@ pub fn build_screenshare_video_publish_options(
     }
 }
 
+/// Builds LiveKit [`AudioSourceOptions`] for system/desktop screenshare audio.
+///
+/// Explicitly disables voice-centric DSP (AEC / NS / AGC) so game, music, and desktop audio
+/// is never distorted or voice-gated.
+pub fn build_screenshare_audio_source_options() -> AudioSourceOptions {
+    AudioSourceOptions {
+        echo_cancellation: false,
+        noise_suppression: false,
+        auto_gain_control: false,
+    }
+}
+
+/// Builds LiveKit [`TrackPublishOptions`] for the dedicated `TrackSource::ScreenshareAudio` track.
+pub fn build_screenshare_audio_publish_options() -> TrackPublishOptions {
+    TrackPublishOptions {
+        source: TrackSource::ScreenshareAudio,
+        dtx: false,
+        red: true,
+        audio_encoding: Some(AudioEncoding {
+            max_bitrate: SCREENSHARE_AUDIO_BITRATE_BPS,
+        }),
+        ..Default::default()
+    }
+}
+
 /// Generates strictly positive, monotonically increasing microsecond timestamps anchored to the
 /// `NativeVideoSource` clock epoch when the screenshare pump starts (after `publish_track().await`).
 #[derive(Debug, Clone)]
@@ -851,11 +876,7 @@ impl RtcTransportSession for LiveKitSession {
             self.unpublish_screenshare_audio().await?;
 
             let source = NativeAudioSource::new(
-                AudioSourceOptions {
-                    echo_cancellation: false,
-                    noise_suppression: false,
-                    auto_gain_control: false,
-                },
+                build_screenshare_audio_source_options(),
                 CANONICAL_AUDIO_SAMPLE_RATE_HZ,
                 2,
                 120,
@@ -865,15 +886,7 @@ impl RtcTransportSession for LiveKitSession {
                 RtcAudioSource::Native(source.clone()),
             );
 
-            let pub_opts = TrackPublishOptions {
-                source: TrackSource::ScreenshareAudio,
-                dtx: false,
-                red: true,
-                audio_encoding: Some(AudioEncoding {
-                    max_bitrate: SCREENSHARE_AUDIO_BITRATE_BPS,
-                }),
-                ..Default::default()
-            };
+            let pub_opts = build_screenshare_audio_publish_options();
 
             let pub_handle = self
                 .room
@@ -1595,6 +1608,32 @@ mod tests {
         let enc = opts.video_encoding.expect("video encoding present");
         assert_eq!(enc.max_bitrate, 6_500_000);
         assert!((enc.max_framerate - 60.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn screenshare_audio_publish_options_disable_voice_dsp_and_dtx_with_screenshare_source() {
+        let src_opts = build_screenshare_audio_source_options();
+        assert!(!src_opts.echo_cancellation);
+        assert!(!src_opts.noise_suppression);
+        assert!(!src_opts.auto_gain_control);
+
+        let pub_opts = build_screenshare_audio_publish_options();
+        assert_eq!(pub_opts.source, TrackSource::ScreenshareAudio);
+        assert!(!pub_opts.dtx);
+        assert!(pub_opts.red);
+        let enc = pub_opts
+            .audio_encoding
+            .expect("screenshare audio encoding present");
+        assert_eq!(enc.max_bitrate, SCREENSHARE_AUDIO_BITRATE_BPS);
+
+        assert_eq!(
+            map_audio_role(TrackSource::ScreenshareAudio),
+            AudioTrackRole::ScreenShareAudio
+        );
+        assert_eq!(
+            map_audio_role(TrackSource::Microphone),
+            AudioTrackRole::Voice
+        );
     }
 
     #[test]
