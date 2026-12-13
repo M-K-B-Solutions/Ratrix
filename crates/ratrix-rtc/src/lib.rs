@@ -35,9 +35,9 @@ pub mod traits;
 pub mod voice;
 
 pub use actor::{
-    run_rtc_actor, CapturedScreenshareStreams, ChannelScreenshareProvider, NoopPttBackend,
-    RtcActorOptions, ScreenshareCaptureProvider, ScreenshareCaptureStopper,
-    UnavailableScreenshareProvider,
+    run_rtc_actor, CapturedScreenshareAudio, CapturedScreenshareStreams,
+    ChannelScreenshareProvider, NoopPttBackend, RtcActorOptions, ScreenshareCaptureProvider,
+    ScreenshareCaptureStopper, UnavailableScreenshareProvider,
 };
 #[cfg(feature = "audio-io")]
 pub use audio_io::{enumerate_cpal_audio_devices, AudioDeviceSelection, CpalAudioDevice};
@@ -50,13 +50,19 @@ pub use error::{RtcError, RtcValidationError};
 #[cfg(feature = "matrix-signalling")]
 pub use jwt::ReqwestJwtExchanger;
 #[cfg(feature = "livekit-transport")]
-pub use livekit_transport::{probe_livekit_runtime_encoders, LiveKitTransport};
+pub use livekit_transport::{
+    build_screenshare_audio_publish_options, build_screenshare_audio_source_options,
+    build_screenshare_video_publish_options, probe_livekit_runtime_encoders, LiveKitTransport,
+};
 #[cfg(feature = "matrix-signalling")]
 pub use matrix_signalling::MatrixSdkSignalling;
 pub use mixer::{
-    f32_to_i16_clamped, f32_to_i16_into, soft_limit_sample, AudioMixer, AudioTrackRole, MixerInput,
-    ParticipantAudioState, DEFAULT_PARTICIPANT_VOLUME, MAX_PARTICIPANT_VOLUME,
-    MIN_PARTICIPANT_VOLUME,
+    apply_gain_f32, canonical_participant_volume_key, f32_to_i16_clamped, f32_to_i16_into,
+    sanitize_participant_gain, scale_pcm_i16_in_place, scale_pcm_i16_saturating, soft_limit_sample,
+    AtomicGainSlot, AudioMixer, AudioStreamKind, AudioTrackRole, MixerGainInput, MixerInput,
+    ParticipantAudioState, ParticipantGainSlots, ParticipantVolumeOverride,
+    DEFAULT_PARTICIPANT_VOLUME, MAX_PARTICIPANT_VOLUME, MAX_PARTICIPANT_VOLUME_OVERRIDES,
+    MIN_PARTICIPANT_VOLUME, VOLUME_DEFAULT_EPSILON,
 };
 pub use protocol::{
     create_rtc_bridge, RtcCommand, RtcEffect, RtcEvent, RtcInternalEvent, RtcReduceOutcome,

@@ -7,22 +7,73 @@ use std::{
     io::Write,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ratrix_media::{
-    decode_chat_audio_attachment, AudioChannels, RawAudioFrame, CANONICAL_AUDIO_SAMPLE_RATE_HZ,
+    decode_chat_audio_attachment, AudioChannels, RawAudioFrame, VoiceNoteRecorder,
+    CANONICAL_AUDIO_SAMPLE_RATE_HZ,
 };
 use ratrix_rtc::{CpalAudioDevice, LocalAudioDevice};
-use ratrix_ui::DesktopEvent;
+use ratrix_ui::{
+    desktop_bridge::{
+        detect_staged_attachment_metadata, normalize_clipboard_image_bytes,
+        MAX_DROPPED_ATTACHMENTS_PER_BATCH, MAX_STAGED_ATTACHMENT_BYTES,
+    },
+    DesktopEvent, StagedAttachment,
+};
 
 const AUDIO_CHUNK_FRAMES_48K: usize = 960; // 20 ms at 48 kHz
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
+const VOICE_NOTE_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const PAUSE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const TAIL_DRAIN_DURATION: Duration = Duration::from_millis(60);
+
+static NEXT_STAGED_ATTACHMENT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_staged_attachment_id() -> String {
+    let seq = NEXT_STAGED_ATTACHMENT_ID.fetch_add(1, Ordering::Relaxed);
+    format!("staged-{seq}")
+}
+
+fn format_utc_timestamp_compact(now: SystemTime) -> String {
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let sod = (secs % 86_400) as u32;
+    let hour = sod / 3_600;
+    let minute = (sod % 3_600) / 60;
+    let second = sod % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (UTC).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+
+    format!("{year:04}{m:02}{d:02}-{hour:02}{minute:02}{second:02}")
+}
+
+enum VoiceNoteCommand {
+    Stop,
+    Cancel,
+}
+
+struct ActiveVoiceNoteTask {
+    cmd_tx: tokio::sync::oneshot::Sender<VoiceNoteCommand>,
+    join: tokio::task::JoinHandle<()>,
+}
 
 struct ActiveAudioTask {
     room_id: String,
@@ -32,10 +83,13 @@ struct ActiveAudioTask {
     join: tokio::task::JoinHandle<()>,
 }
 
-/// Shared host media worker handling explicit attachment saves and inline audio playback.
+/// Shared host media worker handling explicit attachment saves, composer staging,
+/// voice-note recording, and inline audio playback.
 pub struct DesktopMediaHost {
     evt_tx: flume::Sender<DesktopEvent>,
     active_audio: Option<ActiveAudioTask>,
+    active_voice_note: Option<ActiveVoiceNoteTask>,
+    draining_voice_notes: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl DesktopMediaHost {
@@ -43,6 +97,8 @@ impl DesktopMediaHost {
         Self {
             evt_tx,
             active_audio: None,
+            active_voice_note: None,
+            draining_voice_notes: Vec::new(),
         }
     }
 
@@ -76,6 +132,23 @@ impl DesktopMediaHost {
                     let _ =
                         evt_tx.try_send(DesktopEvent::AttachmentSaveFailed { filename, reason });
                 }
+            }
+        });
+    }
+
+    pub fn handle_read_space_avatar(&self, space_id: String, path: PathBuf) {
+        let evt_tx = self.evt_tx.clone();
+        tokio::task::spawn_blocking(move || match read_and_validate_space_avatar_file(&path) {
+            Ok((data, mime_type)) => {
+                let _ = evt_tx.try_send(DesktopEvent::SpaceAvatarFileLoaded {
+                    space_id,
+                    data,
+                    mime_type,
+                });
+            }
+            Err(reason) => {
+                let _ =
+                    evt_tx.try_send(DesktopEvent::SpaceAvatarFileReadFailed { space_id, reason });
             }
         });
     }
@@ -152,10 +225,89 @@ impl DesktopMediaHost {
         }
     }
 
+    pub fn handle_stage_clipboard_image(
+        &self,
+        bytes: Vec<u8>,
+        suggested_filename: Option<String>,
+        format_hint: Option<String>,
+    ) {
+        let evt_tx = self.evt_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            match stage_clipboard_image_sync(bytes, suggested_filename, format_hint) {
+                Ok(attachment) => {
+                    let _ = evt_tx.try_send(DesktopEvent::AttachmentsStaged {
+                        attachments: vec![attachment],
+                    });
+                }
+                Err(err) => {
+                    let _ =
+                        evt_tx.try_send(DesktopEvent::AttachmentStageFailed { errors: vec![err] });
+                }
+            }
+        });
+    }
+
+    pub fn handle_stage_dropped_paths(&self, paths: Vec<PathBuf>) {
+        let evt_tx = self.evt_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let (attachments, errors) = stage_dropped_paths_sync(paths);
+            if !attachments.is_empty() {
+                let _ = evt_tx.try_send(DesktopEvent::AttachmentsStaged { attachments });
+            }
+            if !errors.is_empty() {
+                let _ = evt_tx.try_send(DesktopEvent::AttachmentStageFailed { errors });
+            }
+        });
+    }
+
+    pub fn handle_start_voice_note_recording(&mut self) {
+        self.draining_voice_notes.retain(|h| !h.is_finished());
+        if let Some(ref active) = self.active_voice_note {
+            if !active.join.is_finished() {
+                let _ = self
+                    .evt_tx
+                    .try_send(DesktopEvent::VoiceNoteRecordingFailed {
+                        message: "A voice note recording is already in progress.".to_owned(),
+                    });
+                return;
+            }
+            self.active_voice_note = None;
+        }
+
+        // Pause/stop any active inline audio playback before opening the mic.
+        self.handle_stop_audio();
+
+        let (cmd_tx, cmd_rx) = tokio::sync::oneshot::channel();
+        let evt_tx = self.evt_tx.clone();
+        let join = tokio::spawn(run_voice_note_recording_task(cmd_rx, evt_tx));
+        self.active_voice_note = Some(ActiveVoiceNoteTask { cmd_tx, join });
+    }
+
+    pub fn handle_stop_voice_note_recording(&mut self) {
+        if let Some(active) = self.active_voice_note.take() {
+            let _ = active.cmd_tx.send(VoiceNoteCommand::Stop);
+            self.draining_voice_notes.push(active.join);
+        }
+    }
+
+    pub fn handle_cancel_voice_note_recording(&mut self) {
+        if let Some(active) = self.active_voice_note.take() {
+            let _ = active.cmd_tx.send(VoiceNoteCommand::Cancel);
+            self.draining_voice_notes.push(active.join);
+        }
+    }
+
     pub async fn shutdown(&mut self) {
         if let Some(active) = self.active_audio.take() {
             active.stop.store(true, Ordering::Release);
             let _ = tokio::time::timeout(Duration::from_millis(500), active.join).await;
+        }
+        if let Some(active) = self.active_voice_note.take() {
+            let _ = active.cmd_tx.send(VoiceNoteCommand::Cancel);
+            let _ = tokio::time::timeout(Duration::from_millis(2_500), active.join).await;
+        }
+        for handle in self.draining_voice_notes.drain(..) {
+            let _ = tokio::time::timeout(Duration::from_millis(2_500), handle).await;
         }
     }
 }
@@ -165,6 +317,9 @@ impl Drop for DesktopMediaHost {
         if let Some(active) = self.active_audio.take() {
             active.stop.store(true, Ordering::Release);
             active.join.abort();
+        }
+        if let Some(active) = self.active_voice_note.take() {
+            let _ = active.cmd_tx.send(VoiceNoteCommand::Cancel);
         }
     }
 }
@@ -327,6 +482,253 @@ async fn play_audio_task_with_device<D: LocalAudioDevice>(
     }
 }
 
+/// Reads and validates a local Space avatar image file (PNG, JPEG, or WebP, max 8 MiB).
+pub fn read_and_validate_space_avatar_file(
+    path: &std::path::Path,
+) -> Result<(Vec<u8>, String), String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("Failed to inspect selected avatar file: {e}"))?;
+    if meta.len() > ratrix_core::MAX_SPACE_AVATAR_BYTES as u64 {
+        return Err(format!(
+            "Space avatar image must be {} MiB or smaller.",
+            ratrix_core::MAX_SPACE_AVATAR_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("Failed to read selected avatar file: {e}"))?;
+    let mime_type = ratrix_core::validate_space_avatar_bytes(&bytes)?;
+    Ok((bytes, mime_type.to_owned()))
+}
+
+/// Validates and normalizes clipboard image bytes to PNG, returning a [`StagedAttachment`].
+pub fn stage_clipboard_image_sync(
+    bytes: Vec<u8>,
+    suggested_filename: Option<String>,
+    format_hint: Option<String>,
+) -> Result<StagedAttachment, String> {
+    let normalized = normalize_clipboard_image_bytes(
+        &bytes,
+        format_hint.as_deref(),
+        MAX_STAGED_ATTACHMENT_BYTES,
+    )?;
+    let filename = sanitize_clipboard_png_filename(suggested_filename.as_deref());
+    let size_bytes = normalized.png_bytes.len() as u64;
+    Ok(StagedAttachment {
+        id: next_staged_attachment_id(),
+        filename,
+        mime_type: "image/png".to_owned(),
+        size_bytes,
+        width: Some(normalized.width),
+        height: Some(normalized.height),
+        data: Arc::from(normalized.png_bytes.into_boxed_slice()),
+        is_image: true,
+    })
+}
+
+fn sanitize_clipboard_png_filename(suggested: Option<&str>) -> String {
+    if let Some(raw) = suggested.map(str::trim).filter(|s| !s.is_empty()) {
+        let base = std::path::Path::new(raw)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(stem) = base {
+            let clean: String = stem
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            if !clean.is_empty() {
+                return format!("{clean}.png");
+            }
+        }
+    }
+    format!(
+        "paste-{}.png",
+        format_utc_timestamp_compact(SystemTime::now())
+    )
+}
+
+/// Validates and stages a batch of dropped file paths off the UI thread.
+/// Caps batches to [`MAX_DROPPED_ATTACHMENTS_PER_BATCH`] and reports clear per-file errors.
+pub fn stage_dropped_paths_sync(paths: Vec<PathBuf>) -> (Vec<StagedAttachment>, Vec<String>) {
+    let mut staged = Vec::new();
+    let mut errors = Vec::new();
+
+    if paths.is_empty() {
+        return (staged, errors);
+    }
+    if paths.len() > MAX_DROPPED_ATTACHMENTS_PER_BATCH {
+        errors.push(format!(
+            "Too many files dropped at once (max {MAX_DROPPED_ATTACHMENTS_PER_BATCH} per batch; extra files ignored)."
+        ));
+    }
+
+    for path in paths.into_iter().take(MAX_DROPPED_ATTACHMENTS_PER_BATCH) {
+        let display_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| path.display().to_string());
+
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(err) => {
+                errors.push(format!("Failed to inspect `{display_name}`: {err}"));
+                continue;
+            }
+        };
+        if meta.is_dir() {
+            errors.push(format!(
+                "`{display_name}` is a directory (only files can be attached)."
+            ));
+            continue;
+        }
+        if !meta.is_file() {
+            errors.push(format!("`{display_name}` is not a regular file."));
+            continue;
+        }
+        if meta.len() == 0 {
+            errors.push(format!("`{display_name}` is empty (0 bytes)."));
+            continue;
+        }
+        if meta.len() > MAX_STAGED_ATTACHMENT_BYTES as u64 {
+            errors.push(format!(
+                "`{display_name}` exceeds {} MiB attachment limit.",
+                MAX_STAGED_ATTACHMENT_BYTES / (1024 * 1024)
+            ));
+            continue;
+        }
+
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(err) => {
+                errors.push(format!("Failed reading `{display_name}`: {err}"));
+                continue;
+            }
+        };
+        if bytes.is_empty() {
+            errors.push(format!("`{display_name}` is empty (0 bytes)."));
+            continue;
+        }
+        if bytes.len() > MAX_STAGED_ATTACHMENT_BYTES {
+            errors.push(format!(
+                "`{display_name}` exceeds {} MiB attachment limit.",
+                MAX_STAGED_ATTACHMENT_BYTES / (1024 * 1024)
+            ));
+            continue;
+        }
+
+        let (mime_type, dims, is_image) = detect_staged_attachment_metadata(&path, &bytes);
+        let size_bytes = bytes.len() as u64;
+        staged.push(StagedAttachment {
+            id: next_staged_attachment_id(),
+            filename: display_name,
+            mime_type,
+            size_bytes,
+            width: dims.map(|(w, _)| w),
+            height: dims.map(|(_, h)| h),
+            data: Arc::from(bytes.into_boxed_slice()),
+            is_image,
+        });
+    }
+
+    (staged, errors)
+}
+
+async fn run_voice_note_recording_task(
+    mut cmd_rx: tokio::sync::oneshot::Receiver<VoiceNoteCommand>,
+    evt_tx: flume::Sender<DesktopEvent>,
+) {
+    let recorder = match tokio::task::spawn_blocking(VoiceNoteRecorder::start).await {
+        Ok(Ok(rec)) => rec,
+        Ok(Err(err)) => {
+            let _ = evt_tx.try_send(DesktopEvent::VoiceNoteRecordingFailed {
+                message: err.to_string(),
+            });
+            return;
+        }
+        Err(err) => {
+            let _ = evt_tx.try_send(DesktopEvent::VoiceNoteRecordingFailed {
+                message: format!("Voice note startup task failed: {err}"),
+            });
+            return;
+        }
+    };
+
+    let mut ticker = tokio::time::interval(VOICE_NOTE_PROGRESS_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+
+    enum Outcome {
+        Stop,
+        Cancel,
+    }
+
+    let outcome = loop {
+        tokio::select! {
+            cmd = &mut cmd_rx => {
+                match cmd {
+                    Ok(VoiceNoteCommand::Stop) => break Outcome::Stop,
+                    Ok(VoiceNoteCommand::Cancel) | Err(_) => break Outcome::Cancel,
+                }
+            }
+            _ = ticker.tick() => {
+                let tel = recorder.telemetry();
+                let _ = evt_tx.try_send(DesktopEvent::VoiceNoteRecordingProgress {
+                    elapsed_ms: tel.elapsed_ms,
+                    peak_level: tel.peak_level,
+                    preview_bars: tel.preview_bars,
+                });
+                if tel.reached_max_duration {
+                    break Outcome::Stop;
+                }
+            }
+        }
+    };
+
+    match outcome {
+        Outcome::Cancel => {
+            let _ = tokio::task::spawn_blocking(move || recorder.cancel()).await;
+            let _ = evt_tx.try_send(DesktopEvent::VoiceNoteRecordingCancelled);
+        }
+        Outcome::Stop => {
+            let res = tokio::task::spawn_blocking(move || recorder.stop()).await;
+            match res {
+                Ok(Ok(note)) => {
+                    let filename = format!(
+                        "voice-note-{}.wav",
+                        format_utc_timestamp_compact(SystemTime::now())
+                    );
+                    let _ = evt_tx.try_send(DesktopEvent::VoiceNoteRecorded {
+                        filename,
+                        mime_type: note.mime_type,
+                        duration_ms: note.duration_ms,
+                        waveform: note.waveform,
+                        data: note.data,
+                    });
+                }
+                Ok(Err(err)) => {
+                    let _ = evt_tx.try_send(DesktopEvent::VoiceNoteRecordingFailed {
+                        message: err.to_string(),
+                    });
+                }
+                Err(err) => {
+                    let _ = evt_tx.try_send(DesktopEvent::VoiceNoteRecordingFailed {
+                        message: format!("Voice note finalize task failed: {err}"),
+                    });
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{atomic::AtomicBool, Arc};
@@ -458,5 +860,126 @@ mod tests {
             err_evt,
             DesktopEvent::AudioPlaybackFinished { error: Some(_), .. }
         ));
+    }
+
+    #[test]
+    fn read_and_validate_space_avatar_file_accepts_png_and_rejects_invalid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let valid_path = dir.path().join("avatar.png");
+        let mut png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png_bytes.extend_from_slice(&[0u8; 16]);
+        std::fs::write(&valid_path, &png_bytes).expect("write png");
+
+        let (bytes, mime) =
+            super::read_and_validate_space_avatar_file(&valid_path).expect("valid png");
+        assert_eq!(bytes, png_bytes);
+        assert_eq!(mime, "image/png");
+
+        let invalid_path = dir.path().join("not_image.txt");
+        std::fs::write(&invalid_path, b"not an image").expect("write txt");
+        assert!(super::read_and_validate_space_avatar_file(&invalid_path).is_err());
+    }
+
+    const TINY_1X1_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60,
+        0x60, 0x60, 0xF8, 0x0F, 0x00, 0x01, 0x04, 0x01, 0x00, 0x5F, 0xE5, 0xC3, 0x4B, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn stage_clipboard_image_validates_and_normalizes_filename() {
+        let staged_png = super::stage_clipboard_image_sync(
+            TINY_1X1_PNG.to_vec(),
+            None,
+            Some("image/png".to_owned()),
+        )
+        .expect("stage png clipboard image");
+        assert_eq!(staged_png.mime_type, "image/png");
+        assert_eq!(staged_png.width, Some(1));
+        assert_eq!(staged_png.height, Some(1));
+        assert!(staged_png.is_image);
+        assert!(staged_png.filename.starts_with("paste-"));
+        assert!(staged_png.filename.ends_with(".png"));
+        assert!(staged_png.data.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let staged_named = super::stage_clipboard_image_sync(
+            TINY_1X1_PNG.to_vec(),
+            Some("screenshot.jpg".to_owned()),
+            None,
+        )
+        .expect("stage named clipboard image");
+        assert_eq!(staged_named.filename, "screenshot.png");
+        let cmd = staged_named.into_send_command("!r1:example.org".to_owned(), None);
+        assert!(matches!(
+            cmd,
+            ratrix_core::CoreCommand::SendAttachment { filename, mime_type, .. }
+                if filename == "screenshot.png" && mime_type == "image/png"
+        ));
+
+        // Rejects empty and corrupt bytes.
+        assert!(super::stage_clipboard_image_sync(Vec::new(), None, None).is_err());
+        assert!(super::stage_clipboard_image_sync(b"not-an-image".to_vec(), None, None).is_err());
+    }
+
+    #[test]
+    fn stage_dropped_paths_validates_files_rejects_dirs_and_caps_batch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let subdir = dir.path().join("folder");
+        std::fs::create_dir_all(&subdir).expect("create subdir");
+
+        let txt_path = dir.path().join("notes.txt");
+        std::fs::write(&txt_path, b"hello attachment").expect("write txt");
+
+        let png_path = dir.path().join("photo.png");
+        std::fs::write(&png_path, TINY_1X1_PNG).expect("write png");
+
+        let empty_path = dir.path().join("empty.bin");
+        std::fs::write(&empty_path, b"").expect("write empty");
+
+        let missing_path = dir.path().join("missing.bin");
+
+        let (staged, errors) = super::stage_dropped_paths_sync(vec![
+            txt_path,
+            png_path,
+            subdir,
+            empty_path,
+            missing_path,
+        ]);
+        assert_eq!(staged.len(), 2);
+        assert_eq!(errors.len(), 3);
+        assert_eq!(staged[0].filename, "notes.txt");
+        assert!(!staged[0].is_image);
+        assert_eq!(staged[0].mime_type, "text/plain");
+        assert_eq!(staged[1].filename, "photo.png");
+        assert!(staged[1].is_image);
+        assert_eq!(staged[1].width, Some(1));
+        assert_eq!(staged[1].height, Some(1));
+
+        // Oversize file rejection using sparse file metadata check.
+        let huge_path = dir.path().join("huge.bin");
+        let huge_file = std::fs::File::create(&huge_path).expect("create huge");
+        huge_file
+            .set_len(ratrix_ui::MAX_STAGED_ATTACHMENT_BYTES as u64 + 1)
+            .expect("set_len");
+        let (staged_huge, huge_errors) = super::stage_dropped_paths_sync(vec![huge_path]);
+        assert!(staged_huge.is_empty());
+        assert_eq!(huge_errors.len(), 1);
+        assert!(huge_errors[0].contains("exceeds"));
+
+        // Batch cap (> 8 files) stages first 8 and emits a batch error.
+        let mut batch = Vec::new();
+        for i in 0..10 {
+            let p = dir.path().join(format!("f{i}.txt"));
+            std::fs::write(&p, b"ok").expect("write batch file");
+            batch.push(p);
+        }
+        let (batch_staged, batch_errors) = super::stage_dropped_paths_sync(batch);
+        assert_eq!(
+            batch_staged.len(),
+            ratrix_ui::MAX_DROPPED_ATTACHMENTS_PER_BATCH
+        );
+        assert_eq!(batch_errors.len(), 1);
     }
 }

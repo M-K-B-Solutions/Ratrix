@@ -2,7 +2,7 @@
 
 ## Beta Security Disclaimer
 
-Ratrix `v0.2.1` is a solo open-source release. **It has not yet undergone a formal third-party cryptographic or security audit.** While Ratrix delegates core Matrix cryptography and transport primitives to audited upstream libraries (`matrix-sdk`, `vodozemac`, `rustls`, `livekit`) and enforces strict validation boundaries in application code, please evaluate your threat model accordingly before relying on it for high-risk communications.
+Ratrix `v0.3.0` is a solo open-source release. **It has not yet undergone a formal third-party cryptographic or security audit.** While Ratrix delegates core Matrix cryptography and transport primitives to audited upstream libraries (`matrix-sdk`, `vodozemac`, `rustls`, `livekit`) and enforces strict validation boundaries in application code, please evaluate your threat model accordingly before relying on it for high-risk communications.
 
 ---
 
@@ -10,7 +10,7 @@ Ratrix `v0.2.1` is a solo open-source release. **It has not yet undergone a form
 
 Ratrix is engineered around defense-in-depth and strict separation between UI rendering and cryptographic/network state:
 
-- **Matrix Messaging E2EE (`vodozemac`):** Olm/Megolm end-to-end encryption, cross-signing, SAS emoji/decimal verification, and recovery-key restore are provided by `matrix-sdk` (`0.19`) and `vodozemac`. Unverified states are surfaced explicitly (`[E2EE: UNVERIFIED]`) rather than hidden.
+- **Matrix Messaging E2EE (`vodozemac`):** Olm/Megolm end-to-end encryption, cross-signing, interactive SAS emoji/decimal verification, and Secret Storage (4S) key recovery/reset are provided by `matrix-sdk` (`0.20`) and `vodozemac`. Unverified states are surfaced explicitly (`[E2EE: UNVERIFIED]`) based on truthful own-device cross-signing state rather than hidden.
 - **MatrixRTC / LiveKit Media E2EE & Key Ratcheting:** Calls use per-participant 256-bit AES-GCM media encryption over LiveKit with RTP `FrameCryptor` key-index ratcheting (`mod 16` key ring) triggered automatically whenever a participant leaves a call, re-asserted across active local RTP senders.
 - **Olm Signalling & Membership Validation:** Inbound MatrixRTC encryption keys are accepted only when decrypted via Olm with an authenticated `sender_device` matching the payload `device_id` and verified against active room `m.call.member` state (`created_ts` forged-timestamp clamping included).
 - **Strict Focus & SFU URL Validation:** MSC4143 focus `service_url` values and `lk-jwt-service` LiveKit SFU URLs require `https://` / `wss://`. Plaintext `http://` / `ws://` is permitted strictly on explicit loopback hosts (`localhost`, `127.0.0.1`, `[::1]`) for local development.
@@ -22,12 +22,10 @@ Ratrix is engineered around defense-in-depth and strict separation between UI re
 
 ---
 
-## Upstream Dependency Advisory Note (`RUSTSEC-2026-0459`)
+## Dependency Security Notes (`v0.3.0`)
 
-Locked builds currently resolve `libsqlite3-sys 0.38.2`, which is pinned transitively by upstream `matrix-sdk-sqlite 0.19.1` and flagged by `RUSTSEC-2026-0459` for its bundled SQLite C source.
-
-- **Linux impact:** Ratrix does **not** enable `libsqlite3-sys`'s `bundled` feature. Linux builds link dynamically against the host operating system's `libsqlite3.so` via `pkg-config` (`libsqlite3-dev`) rather than compiling the affected bundled C amalgamation. Keep your Linux distribution's `sqlite` package up to date.
-- We track upstream `matrix-sdk` releases to pick up newer `libsqlite3-sys` bounds as soon as they land.
+- **Dynamic Host SQLite Linking (`libsqlite3-sys 0.39.1`):** Locked builds resolve `libsqlite3-sys 0.39.1` via `matrix-sdk-sqlite 0.20.0` (updating past `0.38.2` / `RUSTSEC-2026-0459`). In addition, Ratrix does **not** enable `libsqlite3-sys`'s `bundled` feature on Linux; Linux builds link dynamically against the host operating system's `libsqlite3.so` via `pkg-config` (`libsqlite3-dev`). Keep your Linux distribution's `sqlite` package up to date.
+- **Eliminated `grid` (`CVE-2026-42199`):** Upgrading to `gpui 0.3.0` and `taffy 0.16.1` completely removed the `grid` crate from `Cargo.lock`.
 
 ---
 

@@ -4,6 +4,7 @@
 pub mod probe;
 pub mod ptt;
 pub mod wasapi_capture;
+pub(crate) mod wasapi_voice_note;
 pub mod wgc;
 
 pub use probe::WindowsHardwareProbe;

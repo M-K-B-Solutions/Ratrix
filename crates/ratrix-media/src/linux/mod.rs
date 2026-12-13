@@ -3,6 +3,7 @@
 
 pub mod memory;
 pub mod pipewire_capture;
+pub(crate) mod pipewire_voice_note;
 pub mod portal;
 pub mod probe;
 

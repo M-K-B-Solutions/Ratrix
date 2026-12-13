@@ -9,9 +9,10 @@ use thiserror::Error;
 
 use crate::{
     domain::{
-        AccountDeviceItem, AccountProfileSnapshot, HomeserverAuthDiscovery, RoomAliasAction,
-        RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot,
-        RoomSearchResult, RoomSettingsSnapshot, SecretString, SessionMeta, SpaceChildPreview,
+        AccountDeviceItem, AccountProfileSnapshot, HomeserverAuthDiscovery, RecoveryStatusSnapshot,
+        RedactedSecret, RoomAliasAction, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot,
+        RoomNotificationMode, RoomPinnedSnapshot, RoomSearchResult, RoomSettingsSnapshot,
+        SecretString, SessionMeta, SpaceChannelKind, SpaceChildPreview, SpaceSettingsSnapshot,
         TimelineEventItem, UserSearchResult,
     },
     image_pack::ImagePack,
@@ -21,6 +22,42 @@ use crate::{
 
 #[cfg(feature = "sdk")]
 pub use sdk::MatrixSdkBackend;
+
+/// Computes whether the current/own Matrix device is genuinely verified.
+///
+/// `matrix-sdk-crypto`'s `Device::is_verified()` returns `true` for our own local device via
+/// `is_locally_trusted()` even when cross-signing is missing/incomplete or the device has not
+/// been signed by our self-signing key. For the current session, only cross-signing trust counts,
+/// and only when cross-signing keys are complete locally.
+#[inline]
+#[cfg_attr(not(feature = "sdk"), allow(dead_code))]
+pub(crate) fn compute_own_device_verified(
+    cross_signing_ready: bool,
+    verified_with_cross_signing: bool,
+) -> bool {
+    cross_signing_ready && verified_with_cross_signing
+}
+
+/// Computes the `AccountDeviceItem::is_verified` flag for either the current session or a remote
+/// device on the same account.
+///
+/// - Current device: requires `cross_signing_ready && verified_with_cross_signing` (ignoring
+///   `Device::is_verified()`'s local-only self-trust).
+/// - Remote device: uses `is_verified` (cross-signed or locally trusted by this session).
+#[inline]
+#[cfg_attr(not(feature = "sdk"), allow(dead_code))]
+pub(crate) fn compute_account_device_verified(
+    is_current: bool,
+    cross_signing_ready: bool,
+    verified_with_cross_signing: bool,
+    is_verified: bool,
+) -> bool {
+    if is_current {
+        compute_own_device_verified(cross_signing_ready, verified_with_cross_signing)
+    } else {
+        is_verified
+    }
+}
 
 /// Errors surfaced by [`MatrixBackend`] operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -81,6 +118,16 @@ pub struct CreateRoomRequest {
 }
 
 #[derive(Debug, Clone)]
+pub struct CreateSpaceChannelRequest {
+    pub space_id: String,
+    pub name: String,
+    pub topic: Option<String>,
+    pub kind: SpaceChannelKind,
+    pub encrypted: bool,
+    pub suggested: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct SendMessageRequest {
     pub room_id: String,
     pub client_txn_id: String,
@@ -117,6 +164,17 @@ pub struct SendAttachmentRequest {
     pub mime_type: String,
     pub bytes: Arc<[u8]>,
     pub thread_root_event_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SendVoiceNoteRequest {
+    pub room_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub duration_ms: u64,
+    pub waveform: Vec<u16>,
+    pub data: Vec<u8>,
+    pub reply_to_event_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +264,64 @@ pub trait MatrixBackend: Send + Sync + 'static {
         &self,
         space_id: &str,
     ) -> impl Future<Output = Result<Vec<SpaceChildPreview>, BackendError>> + Send;
+
+    fn fetch_space_settings(
+        &self,
+        _space_id: &str,
+    ) -> impl Future<Output = Result<SpaceSettingsSnapshot, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn update_space_avatar(
+        &self,
+        _space_id: &str,
+        _data: Vec<u8>,
+        _mime_type: String,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn create_space_channel(
+        &self,
+        _req: CreateSpaceChannelRequest,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn add_space_child(
+        &self,
+        _space_id: &str,
+        _child_room_id: &str,
+        _suggested: bool,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn remove_space_child(
+        &self,
+        _space_id: &str,
+        _child_room_id: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn reorder_space_child(
+        &self,
+        _space_id: &str,
+        _child_room_id: &str,
+        _new_index: usize,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn set_space_child_suggested(
+        &self,
+        _space_id: &str,
+        _child_room_id: &str,
+        _suggested: bool,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
 
     fn create_room(
         &self,
@@ -341,6 +457,13 @@ pub trait MatrixBackend: Send + Sync + 'static {
         req: SendAttachmentRequest,
     ) -> impl Future<Output = Result<String, BackendError>> + Send;
 
+    fn send_voice_note(
+        &self,
+        _req: SendVoiceNoteRequest,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
     fn download_attachment(
         &self,
         room_id: &str,
@@ -357,6 +480,25 @@ pub trait MatrixBackend: Send + Sync + 'static {
         &self,
         passphrase: Option<SecretString>,
     ) -> impl Future<Output = Result<SecretString, BackendError>> + Send;
+
+    fn fetch_encryption_recovery_state(
+        &self,
+    ) -> impl Future<Output = Result<RecoveryStatusSnapshot, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn recover_with_key(
+        &self,
+        _recovery_key: RedactedSecret,
+    ) -> impl Future<Output = Result<RecoveryStatusSnapshot, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn reset_recovery_key(
+        &self,
+    ) -> impl Future<Output = Result<RecoveryStatusSnapshot, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
 
     fn bootstrap_cross_signing(
         &self,
@@ -649,6 +791,64 @@ impl MatrixBackend for NoopMatrixBackend {
         Err(BackendError::NotAuthenticated)
     }
 
+    async fn fetch_space_settings(
+        &self,
+        _space_id: &str,
+    ) -> Result<SpaceSettingsSnapshot, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn update_space_avatar(
+        &self,
+        _space_id: &str,
+        _data: Vec<u8>,
+        _mime_type: String,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn create_space_channel(
+        &self,
+        _req: CreateSpaceChannelRequest,
+    ) -> Result<String, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn add_space_child(
+        &self,
+        _space_id: &str,
+        _child_room_id: &str,
+        _suggested: bool,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn remove_space_child(
+        &self,
+        _space_id: &str,
+        _child_room_id: &str,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn reorder_space_child(
+        &self,
+        _space_id: &str,
+        _child_room_id: &str,
+        _new_index: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn set_space_child_suggested(
+        &self,
+        _space_id: &str,
+        _child_room_id: &str,
+        _suggested: bool,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
     async fn create_room(&self, _req: CreateRoomRequest) -> Result<String, BackendError> {
         Err(BackendError::NotAuthenticated)
     }
@@ -804,6 +1004,10 @@ impl MatrixBackend for NoopMatrixBackend {
         Err(BackendError::NotAuthenticated)
     }
 
+    async fn send_voice_note(&self, _req: SendVoiceNoteRequest) -> Result<String, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
     async fn download_attachment(
         &self,
         _room_id: &str,
@@ -824,6 +1028,23 @@ impl MatrixBackend for NoopMatrixBackend {
         &self,
         _passphrase: Option<SecretString>,
     ) -> Result<SecretString, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn fetch_encryption_recovery_state(
+        &self,
+    ) -> Result<RecoveryStatusSnapshot, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn recover_with_key(
+        &self,
+        _recovery_key: RedactedSecret,
+    ) -> Result<RecoveryStatusSnapshot, BackendError> {
+        Err(BackendError::NotAuthenticated)
+    }
+
+    async fn reset_recovery_key(&self) -> Result<RecoveryStatusSnapshot, BackendError> {
         Err(BackendError::NotAuthenticated)
     }
 
@@ -904,8 +1125,30 @@ impl MatrixBackend for NoopMatrixBackend {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{LoginConfig, RestoreConfig};
+    use super::{
+        compute_account_device_verified, compute_own_device_verified, LoginConfig, RestoreConfig,
+    };
     use crate::domain::SecretString;
+
+    #[test]
+    fn own_device_verified_requires_cross_signing_and_rejects_local_only_trust() {
+        // Local-only trust (device.is_verified() == true) without cross-signing must be false.
+        assert!(!compute_own_device_verified(false, false));
+        assert!(!compute_own_device_verified(false, true));
+        assert!(!compute_own_device_verified(true, false));
+        assert!(compute_own_device_verified(true, true));
+
+        // Account device list: current device ignores local-only trust (`is_verified = true`).
+        assert!(!compute_account_device_verified(true, false, false, true));
+        assert!(!compute_account_device_verified(true, false, true, true));
+        assert!(!compute_account_device_verified(true, true, false, true));
+        assert!(compute_account_device_verified(true, true, true, true));
+
+        // Remote devices trust `is_verified` (e.g. false before cross-signing, true once trusted).
+        assert!(!compute_account_device_verified(false, false, false, false));
+        assert!(compute_account_device_verified(false, false, false, true));
+        assert!(compute_account_device_verified(false, true, true, true));
+    }
 
     #[test]
     fn login_and_restore_configs_redact_debug_output() {

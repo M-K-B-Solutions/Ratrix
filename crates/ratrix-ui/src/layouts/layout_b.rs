@@ -10,26 +10,33 @@ use gpui::{
     div, prelude::*, px, AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent,
     SharedString, Window,
 };
-use ratrix_core::{CoreCommand, RoomItem, RoomKind, RoomNotificationMode, SYNTHETIC_DM_SPACE_ID};
+use ratrix_core::{
+    mxid_localpart, CoreCommand, RoomItem, RoomKind, RoomNotificationMode, SYNTHETIC_DM_SPACE_ID,
+};
 use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
+    composer_state::should_show_room_draft_badge,
     layouts::{
         layout_a::{
-            partition_sidebar_sections_with_unjoined, render_empty_section_note,
-            render_unjoined_space_room_row, resolve_sidebar_space_title,
+            ordered_rooms_for_space, partition_sidebar_sections_with_unjoined,
+            render_empty_section_note, render_unjoined_space_room_row, resolve_sidebar_space_title,
             should_show_customize_space_button,
         },
         shared::{
             format_room_label, render_bottom_user_bar, render_pending_invites_section,
-            render_room_chat_pane, render_sidebar_section, CallUiVisibility,
+            render_room_chat_pane, render_sidebar_quick_switcher_trigger, render_sidebar_section,
+            CallUiVisibility,
         },
     },
     rtc_bridge::UiCallConnectionState,
     shell::RatrixShell,
     style::{mono_avatar_tile, mono_rgb, mono_toggle_button},
     timeline_state::derive_monogram_initials,
-    views::call_stage::render_call_stage,
+    views::{
+        call_stage::{collect_call_participants, render_call_stage},
+        participant_mixer::render_sidebar_voice_participant_row,
+    },
 };
 
 /// Returns `true` when Layout B should display the central Call Stage + collapsible drawer split,
@@ -52,12 +59,29 @@ pub fn render_layout_b(
     let active_call_room_id = rtc.active_room_id.clone();
     let call_active = rtc.connection.is_active();
     let show_call_stage = layout_b_shows_call_stage(&rtc.connection);
+    let own_user_id = state.auth.user_id().map(str::to_owned);
+    let local_display_name = own_user_id
+        .as_deref()
+        .and_then(|uid| {
+            state
+                .known_display_name_for_sender(&active_room_id, uid)
+                .or_else(|| Some(mxid_localpart(uid).to_owned()))
+        })
+        .unwrap_or_else(|| "You".to_owned());
+    let local_speaking = shell.mic_meter().gate_open;
+    let open_mixer_participant_id = shell
+        .participant_mixer_popover
+        .as_ref()
+        .map(|p| p.participant_id.clone());
 
     let active_space_title = resolve_sidebar_space_title(&active_space_id, state.active_space());
+    let active_space_title_for_menu = active_space_title.clone();
+    let active_space_id_for_menu = active_space_id.clone();
     let show_customize_space =
         should_show_customize_space_button(&active_space_id, state.active_space());
     let create_space_modal_open = shell.is_create_space_modal_open();
-    let customize_space_modal_open = shell.is_customize_space_modal_open();
+    let space_header_active = shell.is_space_header_actions_menu_open(&active_space_id)
+        || shell.is_space_settings_modal_open();
     let dm_modal_open = shell.is_dm_modal_open();
     let room_modal_open = shell.is_room_modal_open();
 
@@ -105,9 +129,14 @@ pub fn render_layout_b(
         .iter()
         .map(|inv| inv.room_id.as_str())
         .collect();
-    let active_space_rooms = state
-        .rooms_for_active_space()
-        .filter(|r| !(r.is_invited && pending_invite_ids.contains(r.id.as_str())));
+    let active_space_rooms = ordered_rooms_for_space(
+        &active_space_id,
+        state.active_space(),
+        &state.rooms,
+        is_dm_view,
+    )
+    .into_iter()
+    .filter(|r| !(r.is_invited && pending_invite_ids.contains(r.id.as_str())));
 
     let unjoined_previews = state.unjoined_rooms_for_space(&active_space_id);
     let section_specs = partition_sidebar_sections_with_unjoined(
@@ -144,6 +173,12 @@ pub fn render_layout_b(
             call_active && active_call_room_id.as_deref() == Some(room.id.as_str());
         let is_muted = !room.is_invited
             && state.room_notification_mode_for(&room.id) == RoomNotificationMode::Muted;
+        let has_draft = should_show_room_draft_badge(
+            &room.id,
+            &active_room_id,
+            room.is_invited,
+            state.room_draft_for(&room.id),
+        );
         let right_tag = if is_live_call_room {
             "LIVE".to_owned()
         } else if room.is_invited {
@@ -154,7 +189,7 @@ pub fn render_layout_b(
             String::new()
         };
 
-        div()
+        let row = div()
             .id(SharedString::from(format!("layout-b-room-{}", room.id)))
             .cursor_pointer()
             .pr(px(spacing::SPACE_2))
@@ -227,13 +262,25 @@ pub fn render_layout_b(
                             .child(SharedString::from(label)),
                     ),
             )
-            .when(is_muted || !right_tag.is_empty(), |row| {
+            .when(has_draft || is_muted || !right_tag.is_empty(), |row| {
                 row.child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(spacing::SPACE_1))
                         .flex_shrink_0()
+                        .when(has_draft, |meta| {
+                            meta.child(
+                                div()
+                                    .px(px(spacing::SPACE_MICRO))
+                                    .border_1()
+                                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                    .child("[DRAFT]"),
+                            )
+                        })
                         .when(is_muted, |meta| {
                             meta.child(
                                 div()
@@ -253,8 +300,50 @@ pub fn render_layout_b(
                             )
                         }),
                 )
-            })
-            .into_any_element()
+            });
+
+        if is_voice && !is_invited {
+            let participants = collect_call_participants(
+                &room.id,
+                rtc,
+                own_user_id.as_deref(),
+                &local_display_name,
+                local_speaking,
+            );
+            if !participants.is_empty() {
+                let participant_rows: Vec<AnyElement> = participants
+                    .iter()
+                    .map(|p| {
+                        render_sidebar_voice_participant_row(
+                            "layout-b",
+                            &room.id,
+                            p,
+                            open_mixer_participant_id.as_deref() == Some(p.key.as_str()),
+                            true,
+                            cx,
+                        )
+                    })
+                    .collect();
+                return div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(row)
+                    .child(
+                        div()
+                            .pl(px(spacing::SPACE_3))
+                            .pr(px(spacing::SPACE_1))
+                            .py(px(1.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .children(participant_rows),
+                    )
+                    .into_any_element();
+            }
+        }
+
+        row.into_any_element()
     };
 
     let section_elements: Vec<AnyElement> = section_specs
@@ -264,6 +353,8 @@ pub fn render_layout_b(
             let rows: Vec<AnyElement> = if section.is_empty() {
                 let empty_label = if header == "DIRECT MESSAGES" {
                     "No direct messages yet"
+                } else if header == "CHANNELS" {
+                    "No channels yet"
                 } else {
                     "No rooms yet"
                 };
@@ -295,7 +386,7 @@ pub fn render_layout_b(
                         }))
                         .into_any_element(),
                 ),
-                "ROOMS" => Some(
+                "ROOMS" | "CHANNELS" => Some(
                     mono_toggle_button("layout-b-add-room-btn", "+", room_modal_open)
                         .px(px(6.0))
                         .py(px(1.0))
@@ -322,6 +413,7 @@ pub fn render_layout_b(
         is_voice_room,
     );
     let bottom_bar = render_bottom_user_bar(shell, "layout-b", call_vis, cx);
+    let quick_switcher_open = shell.is_quick_jump_open();
 
     let main_workspace: Vec<AnyElement> = if show_call_stage {
         let drawer_toggle_btn = mono_toggle_button("layout-b-toggle-drawer", "Chat", drawer_open)
@@ -438,19 +530,32 @@ pub fn render_layout_b(
                                 mono_toggle_button(
                                     "layout-b-customize-space-btn",
                                     "[*]",
-                                    customize_space_modal_open,
+                                    space_header_active,
                                 )
                                 .px(px(6.0))
                                 .py(px(1.0))
                                 .flex_shrink_0()
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.open_customize_space_modal(window, cx);
-                                    },
-                                )),
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_space_header_actions_menu(
+                                            active_space_id_for_menu.clone(),
+                                            active_space_title_for_menu.clone(),
+                                            f32::from(ev.position.x),
+                                            f32::from(ev.position.y),
+                                            cx,
+                                        );
+                                    }),
+                                ),
                             )
                         }),
                 )
+                .child(render_sidebar_quick_switcher_trigger(
+                    "layout-b-quick-switcher-btn",
+                    quick_switcher_open,
+                    cx,
+                ))
                 .child(
                     div()
                         .id("layout-b-compact-rooms")

@@ -4,6 +4,49 @@ All notable changes to Ratrix are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.3.0] - 2026-12-13
+
+Interactive E2EE verification and key recovery, Space management and MSC1772 channel ordering, screenshare system audio, per-stream participant volume mixing, composer drafts/attachments/voice notes, global `Ctrl+K` quick switcher, and core SDK/security modernization.
+
+### Added
+- **Interactive E2EE Verification & Key Recovery:**
+  - Full interactive SAS emoji and decimal verification modal for cross-verifying own devices and other Matrix users.
+  - Dedicated `Settings -> Security` panel with Secret Storage (4S) recovery-key backup, restore, and reset workflows plus explicit cross-signing and recovery status reporting.
+- **Space Management & MSC1772 Channel Ordering:**
+  - Dedicated Space Settings modal for editing Space profile/avatar, managing child rooms, and reordering Space channels via MSC1772 lexicographical order keys.
+- **Screenshare System Audio:**
+  - Captures system audio during screensharing (PipeWire sink-monitor on Linux; WASAPI loopback on Windows) onto a dedicated `48 kHz` stereo LiveKit screenshare-audio track with AEC, NS, and AGC bypassed.
+  - Pre-share and live mid-share system-audio toggles alongside remote `[AUDIO]` indicators for streams publishing audio.
+- **Per-User & Per-Stream Volume Mixer:**
+  - Lock-free `0%–200%` saturating volume gain and independent local mute controls for each participant's `Voice` and `Screenshare Audio` streams via a participant mixer popover, persisted automatically across sessions.
+- **Composer Power Features:**
+  - Per-room persistent message drafts with sidebar `[DRAFT]` indicators.
+  - `Ctrl+V` clipboard image paste and native file drag-and-drop into an attachment staging tray before sending.
+  - `16 kHz` WAV voice-note recording with live recorder controls and MSC3245 waveform metadata.
+- **Global Quick Switcher (`Ctrl+K`):**
+  - Instant monochrome navigation palette across Spaces, rooms, DMs, and voice channels with `@` (DMs), `#` (rooms), `!` (Spaces), and `*` (unread) prefix filters, deterministic fuzzy ranking, recency history, and safe voice-channel activation.
+- **Automated Integration & Local Live-Audit Stack:**
+  - Added cross-crate `v0.3.0` end-to-end feature and regression test suite (`tests/v030_feature_matrix.rs`).
+  - Added a disposable local Matrix (Continuwuity) + LiveKit SFU + MatrixRTC JWT test stack (`scripts/local_test_stack.py`) and upgraded `scripts/ratrix_live_audit.py` for encoder, screenshare-audio, voice-note, and PipeWire leak checks.
+
+### Changed
+- **Unified Space Channel Sidebar Ordering:** Space text and voice channels now render in deterministic MSC1772 order across the sidebar.
+- **Strict Cross-Signing Status Reporting:** Own-device verification badges (`[E2EE: VERIFIED]` / `[E2EE: UNVERIFIED]`) now reflect truthful cross-signing verification state rather than assuming local trust.
+
+### Fixed
+- **Pinned Active Space on Channel Creation:** Creating a new text or voice channel inside a Space keeps that Space active instead of switching back to Direct Messages.
+- **Deterministic PipeWire Audio Teardown:** Stopping screenshare audio or ending a screenshare cleanly tears down PipeWire sink-monitor nodes with zero leaked streams or lingering file descriptors.
+
+### Security
+- **Eliminated `grid` (`CVE-2026-42199`):** Upgraded `gpui` to `0.3.0` and `taffy` to `0.16.1`, removing the `grid` transitive dependency completely from `Cargo.lock`.
+- **Updated SQLite Native Binding:** Upgrading to `matrix-sdk 0.20.0` updated transitive `libsqlite3-sys` to `0.39.1` (Linux builds continue linking dynamically against system `libsqlite3.so`).
+
+### Dependencies
+- Upgraded core dependencies to `livekit 0.13.0` (`libwebrtc 0.5.0`, `webrtc-sys 0.4.0`), `matrix-sdk 0.20.0`, `ruma 0.18.0`, `gpui 0.3.0`, and `taffy 0.16.1`.
+- Removed the legacy `vendor/xattr-compat` compatibility crate from the workspace and dependency graph.
+
 ## [0.2.1] - 2026-12-11
 
 Warm Sliding Sync latency improvements, Megolm UTD decryption retry controls, PipeWire/GPUI screenshare teardown & memory reclamation polish, audio device hot-fallback, and live audit tooling upgrades.
@@ -121,3 +164,10 @@ First public beta release of Ratrix — a pure-Rust, monochrome Matrix & MatrixR
 - **Windows:** Windows (`WGC + WASAPI`) support has **not been tested yet** and is not included in `v0.1.0-beta` release artifacts; tested Windows builds are planned post-beta.
 - **Packaging:** Arch Linux AUR (`ratrix-bin`) packaging is planned post-beta.
 - **Audit Status:** `v0.1.0-beta` has not undergone a formal third-party cryptographic audit (see [SECURITY.md](SECURITY.md)).
+
+[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.2.1...v0.3.0
+[0.2.1]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.1.0-beta...v0.1.1
+[0.1.0-beta]: https://github.com/M-K-B-Solutions/Ratrix/releases/tag/v0.1.0-beta

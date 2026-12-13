@@ -1,6 +1,7 @@
 # Rust / Cargo build outputs (Cargo.lock remains tracked)
 /target/
 **/*.rs.bk
+*.pdb
 *.profraw
 *.profdata
 cargo-timing*.html
@@ -21,6 +22,12 @@ dist/
 *.exe
 *.msi
 ratrix-audit-*
+ratrix-perf-*
+ratrix-local-test-*/
+perf-reports/
+continuwuity-db/
+metrics.csv
+report.json
 *.log
 
 # Local runtime / test artifacts
@@ -50,3 +57,4 @@ core.*
 *~
 .DS_Store
 Thumbs.db
+.agents/

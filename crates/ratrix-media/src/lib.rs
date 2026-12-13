@@ -11,9 +11,11 @@ pub mod channel;
 pub mod error;
 pub mod frame;
 pub mod hardware;
+pub mod screenshare_audio;
 pub mod soundboard_decode;
 pub mod soundboard_mixer;
 pub mod traits;
+pub mod voice_note;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -41,6 +43,15 @@ pub use hardware::{
     AudioDeviceDirection, AudioDeviceInfo, EncoderBackend, EncoderCapability, GpuClass, GpuInfo,
     GpuVendor, HardwareCapabilities, ResolvedAudioDevice, VideoCodec,
 };
+pub use screenshare_audio::{
+    f32_to_i16_stereo_clamped, f32_to_i16_with_gain_into, validate_screenshare_audio_gain,
+    BoundedPcmRingBuffer, ScreenshareAudioCapturer, ScreenshareAudioConfig, ScreenshareAudioHandle,
+    ScreenshareAudioNormalizer, ScreenshareAudioPcmFrame, DEFAULT_PCM_RING_CAPACITY_SAMPLES,
+    DEFAULT_SCREENSHARE_AUDIO_GAIN, MAX_SCREENSHARE_AUDIO_GAIN, MIN_SCREENSHARE_AUDIO_GAIN,
+    SCREENSHARE_AUDIO_CHANNELS, SCREENSHARE_AUDIO_FRAME_SAMPLES,
+    SCREENSHARE_AUDIO_FRAME_SAMPLES_PER_CHANNEL, SCREENSHARE_AUDIO_NODE_NAME,
+    SCREENSHARE_AUDIO_SAMPLE_RATE_HZ,
+};
 pub use soundboard_decode::{
     decode_chat_audio_attachment, decode_soundboard_audio, parse_opus_head, DecodedSoundClip,
     ParsedOpusHead, SoundboardDecodeError, MAX_CHAT_AUDIO_COMPRESSED_BYTES,
@@ -60,6 +71,13 @@ pub use traits::{
     GlobalPttSession, HardwareProbe, PttEvent, PttShortcutSpec, ScreenCaptureMetadata,
     ScreenCaptureRequest, ScreenCaptureSession, ScreenCaptureSource, ScreenCaptureTarget,
     StaticHardwareProbe,
+};
+pub use voice_note::{
+    compute_msc3245_waveform, encode_voice_note_wav, finalize_voice_note_samples,
+    RecordedVoiceNote, VoiceNoteError, VoiceNoteRecorder, VoiceNoteTelemetry,
+    VOICE_NOTE_MAX_DURATION_MS, VOICE_NOTE_MAX_SAMPLES, VOICE_NOTE_MIME_TYPE,
+    VOICE_NOTE_MIN_DURATION_MS, VOICE_NOTE_PIPEWIRE_NODE_NAME, VOICE_NOTE_PREVIEW_BARS,
+    VOICE_NOTE_SAMPLE_RATE_HZ, VOICE_NOTE_WAVEFORM_MAX_AMPLITUDE, VOICE_NOTE_WAVEFORM_SAMPLES,
 };
 
 #[cfg(target_os = "linux")]

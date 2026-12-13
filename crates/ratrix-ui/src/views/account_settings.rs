@@ -70,6 +70,53 @@ pub fn validate_ignore_user_input(
     Ok(normalized)
 }
 
+/// Pure verification action eligibility for an [`AccountDeviceItem`] row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceVerifyAction {
+    VerifyOtherDevice { device_id: String },
+    VerifyCurrentSession,
+}
+
+impl DeviceVerifyAction {
+    #[inline]
+    pub const fn button_label(&self) -> &'static str {
+        match self {
+            Self::VerifyOtherDevice { .. } => "[VERIFY]",
+            Self::VerifyCurrentSession => "[VERIFY THIS SESSION]",
+        }
+    }
+
+    pub fn into_command(self, own_user_id: &str) -> Option<CoreCommand> {
+        let user_id = own_user_id.trim();
+        if user_id.is_empty() {
+            return None;
+        }
+        let device_id = match self {
+            Self::VerifyOtherDevice { device_id } => device_id,
+            Self::VerifyCurrentSession => String::new(),
+        };
+        Some(CoreCommand::RequestDeviceVerification {
+            user_id: user_id.to_owned(),
+            device_id,
+        })
+    }
+}
+
+/// Returns the verification action for `device`, or `None` if already verified or invalid.
+pub fn device_verify_action(device: &AccountDeviceItem) -> Option<DeviceVerifyAction> {
+    let trimmed_id = device.device_id.trim();
+    if device.is_verified || trimmed_id.is_empty() {
+        return None;
+    }
+    if device.is_current {
+        Some(DeviceVerifyAction::VerifyCurrentSession)
+    } else {
+        Some(DeviceVerifyAction::VerifyOtherDevice {
+            device_id: trimmed_id.to_owned(),
+        })
+    }
+}
+
 /// Pure form, hydration, and validation state for the Account Profile editor.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AccountProfileFormState {
@@ -388,6 +435,7 @@ pub fn render_account_devices_section(
     let state = shell.state();
     let devices = &state.account_devices;
     let is_loading = state.loading_account_devices;
+    let own_user_id = state.auth.user_id().unwrap_or("");
     let form = &shell.account_settings_form;
     let header = format!("ACTIVE SESSIONS ({})", devices.len());
 
@@ -411,6 +459,10 @@ pub fn render_account_devices_section(
         };
         let is_armed = form.device_revoke.is_armed_for(&device.device_id);
         let device_for_arm = device.clone();
+        let verify_trigger = device_verify_action(device).and_then(|action| {
+            let label = action.button_label();
+            action.into_command(own_user_id).map(|cmd| (label, cmd))
+        });
 
         device_rows.push(
             div()
@@ -486,18 +538,51 @@ pub fn render_account_devices_section(
                                         .child(SharedString::from(meta_line)),
                                 ),
                         )
-                        .when(!device.is_current, |row| {
+                        .when(verify_trigger.is_some() || !device.is_current, |row| {
                             row.child(
-                                mono_ghost_button(
-                                    SharedString::from(format!("account-device-revoke-btn-{idx}")),
-                                    "[REVOKE]",
-                                )
-                                .flex_shrink_0()
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.arm_device_revoke(device_for_arm.clone(), window, cx);
-                                    },
-                                )),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::SPACE_1))
+                                    .flex_shrink_0()
+                                    .when_some(verify_trigger, |actions, (label, cmd)| {
+                                        actions.child(
+                                            mono_framed_action_button(
+                                                SharedString::from(format!(
+                                                    "account-device-verify-btn-{idx}"
+                                                )),
+                                                label,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.request_device_verification_and_open_modal(
+                                                    cmd.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .when(!device.is_current, |actions| {
+                                        actions.child(
+                                            mono_ghost_button(
+                                                SharedString::from(format!(
+                                                    "account-device-revoke-btn-{idx}"
+                                                )),
+                                                "[REVOKE]",
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.arm_device_revoke(
+                                                        device_for_arm.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                    }),
                             )
                         }),
                 )
@@ -949,6 +1034,57 @@ mod tests {
         assert_eq!(
             format_room_notification_mode_long(RoomNotificationMode::Muted),
             "MUTED"
+        );
+    }
+
+    #[test]
+    fn device_verify_action_eligibility_and_command_generation() {
+        let mut verified_other = sample_device("DEV_VER", false);
+        verified_other.is_verified = true;
+        assert_eq!(device_verify_action(&verified_other), None);
+
+        let mut verified_current = sample_device("DEV_CURR_VER", true);
+        verified_current.is_verified = true;
+        assert_eq!(device_verify_action(&verified_current), None);
+
+        let mut blank_id = sample_device("   ", false);
+        blank_id.is_verified = false;
+        assert_eq!(device_verify_action(&blank_id), None);
+
+        let mut unverified_other = sample_device("DEV_OTHER", false);
+        unverified_other.is_verified = false;
+        let action_other = device_verify_action(&unverified_other).expect("eligible");
+        assert_eq!(
+            action_other,
+            DeviceVerifyAction::VerifyOtherDevice {
+                device_id: "DEV_OTHER".to_owned(),
+            }
+        );
+        assert_eq!(action_other.button_label(), "[VERIFY]");
+        assert_eq!(
+            action_other.clone().into_command("  "),
+            None,
+            "empty user_id must not produce command"
+        );
+        assert_eq!(
+            action_other.into_command("@alice:example.org"),
+            Some(CoreCommand::RequestDeviceVerification {
+                user_id: "@alice:example.org".to_owned(),
+                device_id: "DEV_OTHER".to_owned(),
+            })
+        );
+
+        let mut unverified_current = sample_device("DEV_CURR", true);
+        unverified_current.is_verified = false;
+        let action_curr = device_verify_action(&unverified_current).expect("eligible");
+        assert_eq!(action_curr, DeviceVerifyAction::VerifyCurrentSession);
+        assert_eq!(action_curr.button_label(), "[VERIFY THIS SESSION]");
+        assert_eq!(
+            action_curr.into_command("@alice:example.org"),
+            Some(CoreCommand::RequestDeviceVerification {
+                user_id: "@alice:example.org".to_owned(),
+                device_id: String::new(),
+            })
         );
     }
 }

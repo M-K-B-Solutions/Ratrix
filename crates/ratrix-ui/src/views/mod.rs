@@ -6,6 +6,7 @@ pub mod emoji_picker;
 pub mod encoder_rack;
 pub mod login_view;
 pub mod members_panel;
+pub mod participant_mixer;
 pub mod search_and_pins;
 pub mod soundboard_panel;
 pub mod thread_drawer;

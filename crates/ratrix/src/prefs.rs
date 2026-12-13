@@ -3,25 +3,100 @@
 //! Windows (`HKCU\Software\Microsoft\DirectX\UserGpuPreferences`).
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
 };
 
+use ratrix_core::{sanitize_room_drafts, RoomDraft};
 use ratrix_media::{
     EncoderBackend, GpuClass, HardwareCapabilities, VideoCodec, DEFAULT_SOUNDBOARD_MASTER_VOLUME,
 };
-use ratrix_rtc::{VoiceInputMode, VoiceProfile};
+use ratrix_rtc::{
+    canonical_participant_volume_key, sanitize_participant_gain, AudioTrackRole,
+    ParticipantVolumeOverride, VoiceInputMode, VoiceProfile, DEFAULT_PARTICIPANT_VOLUME,
+    MAX_PARTICIPANT_VOLUME_OVERRIDES,
+};
 use serde::{Deserialize, Serialize};
 
 const RTC_PREFS_FILENAME: &str = "rtc_prefs.json";
 const RTC_PREFS_TMP_FILENAME: &str = "rtc_prefs.json.tmp";
+
+/// Maximum persisted per-user volume overrides retained in `rtc_prefs.json`.
+pub const MAX_PERSISTED_PARTICIPANT_VOLUMES: usize = MAX_PARTICIPANT_VOLUME_OVERRIDES;
 
 #[cfg(target_os = "linux")]
 const LINUX_DRM_CLASS_DIR: &str = "/sys/class/drm";
 
 fn default_soundboard_master_volume() -> f32 {
     DEFAULT_SOUNDBOARD_MASTER_VOLUME
+}
+
+fn default_participant_gain() -> f32 {
+    DEFAULT_PARTICIPANT_VOLUME
+}
+
+/// Persisted per-user Voice & ScreenshareAudio gain and local-mute state.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PersistedParticipantVolume {
+    #[serde(default = "default_participant_gain")]
+    pub voice_gain: f32,
+    #[serde(default)]
+    pub voice_muted: bool,
+    #[serde(default = "default_participant_gain")]
+    pub screenshare_gain: f32,
+    #[serde(default)]
+    pub screenshare_muted: bool,
+}
+
+impl Default for PersistedParticipantVolume {
+    fn default() -> Self {
+        Self {
+            voice_gain: DEFAULT_PARTICIPANT_VOLUME,
+            voice_muted: false,
+            screenshare_gain: DEFAULT_PARTICIPANT_VOLUME,
+            screenshare_muted: false,
+        }
+    }
+}
+
+impl PersistedParticipantVolume {
+    #[inline]
+    pub fn sanitized(self) -> Self {
+        Self {
+            voice_gain: sanitize_participant_gain(self.voice_gain),
+            voice_muted: self.voice_muted,
+            screenshare_gain: sanitize_participant_gain(self.screenshare_gain),
+            screenshare_muted: self.screenshare_muted,
+        }
+    }
+
+    #[inline]
+    pub fn is_default(&self) -> bool {
+        self.to_rtc_override().is_default()
+    }
+
+    #[inline]
+    pub fn to_rtc_override(self) -> ParticipantVolumeOverride {
+        ParticipantVolumeOverride {
+            voice_gain: self.voice_gain,
+            voice_muted: self.voice_muted,
+            screenshare_gain: self.screenshare_gain,
+            screenshare_muted: self.screenshare_muted,
+        }
+        .sanitized()
+    }
+
+    #[inline]
+    pub fn from_rtc_override(ov: ParticipantVolumeOverride) -> Self {
+        let clean = ov.sanitized();
+        Self {
+            voice_gain: clean.voice_gain,
+            voice_muted: clean.voice_muted,
+            screenshare_gain: clean.screenshare_gain,
+            screenshare_muted: clean.screenshare_muted,
+        }
+    }
 }
 
 /// Persisted user preferences for UI GPU renderer, default screenshare encoder, and voice DSP.
@@ -53,6 +128,10 @@ pub struct PersistedRtcPrefs {
     pub soundboard_master_volume: f32,
     #[serde(default)]
     pub soundboard_muted_users: BTreeSet<String>,
+    #[serde(default)]
+    pub participant_volumes: BTreeMap<String, PersistedParticipantVolume>,
+    #[serde(default)]
+    pub room_drafts: BTreeMap<String, RoomDraft>,
 }
 
 impl Default for PersistedRtcPrefs {
@@ -71,7 +150,131 @@ impl Default for PersistedRtcPrefs {
             selected_audio_output: None,
             soundboard_master_volume: DEFAULT_SOUNDBOARD_MASTER_VOLUME,
             soundboard_muted_users: BTreeSet::new(),
+            participant_volumes: BTreeMap::new(),
+            room_drafts: BTreeMap::new(),
         }
+    }
+}
+
+impl PersistedRtcPrefs {
+    /// Normalizes keys, clamps out-of-range gains, prunes default entries, and enforces the 512-entry cap.
+    pub fn sanitize_participant_volumes(&mut self) {
+        let mut cleaned = BTreeMap::new();
+        for (raw_key, entry) in std::mem::take(&mut self.participant_volumes) {
+            let key = canonical_participant_volume_key(&raw_key);
+            if key.is_empty() {
+                continue;
+            }
+            let sanitized = entry.sanitized();
+            if sanitized.is_default() {
+                continue;
+            }
+            cleaned.insert(key, sanitized);
+        }
+        while cleaned.len() > MAX_PERSISTED_PARTICIPANT_VOLUMES {
+            if let Some(first_key) = cleaned.keys().next().cloned() {
+                cleaned.remove(&first_key);
+            } else {
+                break;
+            }
+        }
+        self.participant_volumes = cleaned;
+    }
+
+    /// Exports persisted overrides for hydration into `RtcActor`.
+    pub fn rtc_volume_overrides(&self) -> HashMap<String, ParticipantVolumeOverride> {
+        self.participant_volumes
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_rtc_override()))
+            .collect()
+    }
+
+    /// Updates a participant's stream gain and prunes the entry if it returns to defaults.
+    pub fn update_participant_stream_volume(
+        &mut self,
+        participant_or_user_id: &str,
+        stream: AudioTrackRole,
+        gain: f32,
+    ) -> bool {
+        self.mutate_participant_volume(participant_or_user_id, |ov| {
+            ov.set_gain(stream, gain);
+        })
+    }
+
+    /// Updates a participant's stream local-mute state and prunes the entry if it returns to defaults.
+    pub fn update_participant_stream_muted(
+        &mut self,
+        participant_or_user_id: &str,
+        stream: AudioTrackRole,
+        muted: bool,
+    ) -> bool {
+        self.mutate_participant_volume(participant_or_user_id, |ov| {
+            ov.set_muted(stream, muted);
+        })
+    }
+
+    /// Removes any saved volume overrides for `participant_or_user_id`.
+    pub fn reset_participant_volumes(&mut self, participant_or_user_id: &str) -> bool {
+        let key = canonical_participant_volume_key(participant_or_user_id);
+        if key.is_empty() {
+            return false;
+        }
+        let mut removed = self.participant_volumes.remove(&key).is_some();
+        if key != participant_or_user_id {
+            removed |= self
+                .participant_volumes
+                .remove(participant_or_user_id)
+                .is_some();
+        }
+        removed
+    }
+
+    fn mutate_participant_volume<F>(&mut self, participant_or_user_id: &str, mutate: F) -> bool
+    where
+        F: FnOnce(&mut ParticipantVolumeOverride),
+    {
+        let key = canonical_participant_volume_key(participant_or_user_id);
+        if key.is_empty() {
+            return false;
+        }
+        let mut ov = self
+            .participant_volumes
+            .get(&key)
+            .map(|e| e.to_rtc_override())
+            .unwrap_or_default();
+        mutate(&mut ov);
+        let ov = ov.sanitized();
+
+        if ov.is_default() {
+            self.participant_volumes.remove(&key).is_some()
+        } else {
+            if !self.participant_volumes.contains_key(&key)
+                && self.participant_volumes.len() >= MAX_PERSISTED_PARTICIPANT_VOLUMES
+            {
+                if let Some(first_key) = self.participant_volumes.keys().next().cloned() {
+                    self.participant_volumes.remove(&first_key);
+                }
+            }
+            let persisted = PersistedParticipantVolume::from_rtc_override(ov);
+            let prev = self.participant_volumes.insert(key, persisted);
+            prev != Some(persisted)
+        }
+    }
+
+    /// Normalizes, prunes empty entries, truncates oversized bodies, and enforces the 256-room cap.
+    pub fn sanitize_room_drafts(&mut self) {
+        let taken = std::mem::take(&mut self.room_drafts);
+        self.room_drafts = sanitize_room_drafts(taken);
+    }
+
+    /// Replaces persisted room drafts with a sanitized map; returns `true` if anything changed.
+    pub fn replace_room_drafts(&mut self, drafts: BTreeMap<String, RoomDraft>) -> bool {
+        let cleaned = sanitize_room_drafts(drafts);
+        if self.room_drafts == cleaned {
+            return false;
+        }
+        self.room_drafts = cleaned;
+        true
     }
 }
 
@@ -88,7 +291,11 @@ pub fn load_rtc_prefs(store_dir: &Path) -> PersistedRtcPrefs {
         return PersistedRtcPrefs::default();
     };
     match serde_json::from_slice::<PersistedRtcPrefs>(&bytes) {
-        Ok(prefs) => prefs,
+        Ok(mut prefs) => {
+            prefs.sanitize_participant_volumes();
+            prefs.sanitize_room_drafts();
+            prefs
+        }
         Err(err) => {
             tracing::warn!(%err, path = %path.display(), "Failed parsing rtc_prefs.json; using defaults");
             PersistedRtcPrefs::default()
@@ -337,6 +544,7 @@ pub fn coerce_persisted_prefs_for_hardware(
 
 #[cfg(test)]
 mod tests {
+    use ratrix_core::RoomDraft;
     use ratrix_media::{GpuInfo, GpuVendor};
     use tempfile::TempDir;
 
@@ -366,6 +574,22 @@ mod tests {
             selected_audio_output: Some("Studio Headphones".to_owned()),
             soundboard_master_volume: 0.65,
             soundboard_muted_users: BTreeSet::from(["@spam:example.org".to_owned()]),
+            participant_volumes: BTreeMap::from([(
+                "@bob:example.org".to_owned(),
+                PersistedParticipantVolume {
+                    voice_gain: 1.5,
+                    voice_muted: false,
+                    screenshare_gain: 0.75,
+                    screenshare_muted: true,
+                },
+            )]),
+            room_drafts: BTreeMap::from([(
+                "!general:example.org".to_owned(),
+                RoomDraft {
+                    body: "draft message".to_owned(),
+                    reply_to_event_id: Some("$ev1".to_owned()),
+                },
+            )]),
         };
 
         save_rtc_prefs(dir.path(), &saved).expect("save prefs");
@@ -504,5 +728,151 @@ mod tests {
 
         // Re-running is idempotent.
         assert!(!coerce_persisted_prefs_for_hardware(&mut prefs, &caps));
+    }
+
+    #[test]
+    fn participant_volumes_backwards_compatible_load_clamp_prune_and_cap() {
+        let dir = TempDir::new().expect("tempdir");
+
+        // Legacy JSON without `participant_volumes` loads cleanly.
+        let legacy_json = r#"{
+            "gpu_prompt_completed": true,
+            "soundboard_master_volume": 0.8
+        }"#;
+        fs::write(rtc_prefs_path(dir.path()), legacy_json).expect("write legacy");
+        let legacy = load_rtc_prefs(dir.path());
+        assert!(legacy.gpu_prompt_completed);
+        assert!(legacy.participant_volumes.is_empty());
+
+        // Corrupted / manually edited out-of-range values clamp on load, and defaults prune.
+        let dirty_json = r#"{
+            "participant_volumes": {
+                "@bob:example.org:BDEV": {
+                    "voice_gain": 4.2,
+                    "voice_muted": false,
+                    "screenshare_gain": -0.7,
+                    "screenshare_muted": true
+                },
+                "@alice:example.org": {
+                    "voice_gain": 1.00001,
+                    "voice_muted": false,
+                    "screenshare_gain": 1.0,
+                    "screenshare_muted": false
+                },
+                "@nan:example.org": {
+                    "voice_gain": 1e40,
+                    "voice_muted": false,
+                    "screenshare_gain": 1.0,
+                    "screenshare_muted": false
+                }
+            }
+        }"#;
+        fs::write(rtc_prefs_path(dir.path()), dirty_json).expect("write dirty");
+        let mut loaded = load_rtc_prefs(dir.path());
+        assert_eq!(loaded.participant_volumes.len(), 1);
+        assert_eq!(
+            loaded.participant_volumes.get("@bob:example.org"),
+            Some(&PersistedParticipantVolume {
+                voice_gain: 2.0,
+                voice_muted: false,
+                screenshare_gain: 0.0,
+                screenshare_muted: true,
+            })
+        );
+
+        // Returning Bob to defaults prunes the entry out completely.
+        assert!(loaded.update_participant_stream_volume(
+            "@bob:example.org:OTHERDEV",
+            AudioTrackRole::Voice,
+            1.0,
+        ));
+        assert!(loaded.update_participant_stream_volume(
+            "@bob:example.org",
+            AudioTrackRole::ScreenShareAudio,
+            1.0,
+        ));
+        assert!(loaded.update_participant_stream_muted(
+            "@bob:example.org",
+            AudioTrackRole::ScreenShareAudio,
+            false,
+        ));
+        assert!(loaded.participant_volumes.is_empty());
+
+        // Cap enforcement at MAX_PERSISTED_PARTICIPANT_VOLUMES (512).
+        for idx in 0..(MAX_PERSISTED_PARTICIPANT_VOLUMES + 25) {
+            loaded.update_participant_stream_volume(
+                &format!("@user{idx:04}:example.org"),
+                AudioTrackRole::Voice,
+                1.25,
+            );
+        }
+        assert_eq!(
+            loaded.participant_volumes.len(),
+            MAX_PERSISTED_PARTICIPANT_VOLUMES
+        );
+    }
+
+    #[test]
+    fn room_drafts_backwards_compatible_load_prune_truncate_and_cap() {
+        use ratrix_core::{MAX_ROOM_DRAFTS, MAX_ROOM_DRAFT_BODY_BYTES};
+
+        let dir = TempDir::new().expect("tempdir");
+
+        // Legacy JSON without `room_drafts` loads cleanly.
+        let legacy_json = r#"{ "gpu_prompt_completed": true }"#;
+        fs::write(rtc_prefs_path(dir.path()), legacy_json).expect("write legacy");
+        let legacy = load_rtc_prefs(dir.path());
+        assert!(legacy.room_drafts.is_empty());
+
+        // Dirty JSON with whitespace-only drafts, oversized body, and valid reply-only draft.
+        let huge_body = "é".repeat(10_000);
+        let dirty_json = serde_json::json!({
+            "room_drafts": {
+                " !r1:example.org ": { "body": "hello", "reply_to_event_id": " $ev1 " },
+                "!empty:example.org": { "body": "   \n ", "reply_to_event_id": null },
+                "!reply_only:example.org": { "body": "  ", "reply_to_event_id": "$ev2" },
+                "!huge:example.org": { "body": huge_body, "reply_to_event_id": null }
+            }
+        });
+        fs::write(
+            rtc_prefs_path(dir.path()),
+            serde_json::to_vec(&dirty_json).unwrap(),
+        )
+        .expect("write dirty");
+
+        let mut loaded = load_rtc_prefs(dir.path());
+        assert_eq!(loaded.room_drafts.len(), 3);
+        assert_eq!(
+            loaded.room_drafts.get("!r1:example.org"),
+            Some(&RoomDraft {
+                body: "hello".to_owned(),
+                reply_to_event_id: Some("$ev1".to_owned()),
+            })
+        );
+        assert_eq!(
+            loaded.room_drafts.get("!reply_only:example.org"),
+            Some(&RoomDraft {
+                body: String::new(),
+                reply_to_event_id: Some("$ev2".to_owned()),
+            })
+        );
+        let huge_loaded = loaded.room_drafts.get("!huge:example.org").unwrap();
+        assert!(huge_loaded.body.len() <= MAX_ROOM_DRAFT_BODY_BYTES);
+        assert!(huge_loaded.body.is_char_boundary(huge_loaded.body.len()));
+
+        // Cap enforcement at MAX_ROOM_DRAFTS (256).
+        let mut many = BTreeMap::new();
+        for idx in 0..(MAX_ROOM_DRAFTS + 20) {
+            many.insert(
+                format!("!r{idx:04}:example.org"),
+                RoomDraft {
+                    body: "x".to_owned(),
+                    reply_to_event_id: None,
+                },
+            );
+        }
+        assert!(loaded.replace_room_drafts(many));
+        assert_eq!(loaded.room_drafts.len(), MAX_ROOM_DRAFTS);
+        assert!(!loaded.replace_room_drafts(loaded.room_drafts.clone()));
     }
 }

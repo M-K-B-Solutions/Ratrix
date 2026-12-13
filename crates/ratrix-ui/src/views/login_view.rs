@@ -243,7 +243,12 @@ impl LoginFormState {
                 false
             }
             InputEvent::Submit => true,
-            InputEvent::MoveUp | InputEvent::MoveDown | InputEvent::CursorMoved => false,
+            InputEvent::ShiftSubmit
+            | InputEvent::MoveUp
+            | InputEvent::MoveDown
+            | InputEvent::CursorMoved
+            | InputEvent::PasteImage { .. }
+            | InputEvent::PasteFiles(_) => false,
         }
     }
 

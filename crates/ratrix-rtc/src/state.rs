@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     encoder::{validate_screenshare_config, ResolvedScreensharePlan},
-    mixer::ParticipantAudioState,
+    mixer::{
+        canonical_participant_volume_key, sanitize_participant_gain, AudioTrackRole,
+        ParticipantAudioState, ParticipantVolumeOverride, MAX_PARTICIPANT_VOLUME_OVERRIDES,
+    },
     protocol::{RtcEffect, RtcInternalEvent, RtcReduceOutcome},
     signalling::LivekitFocusSpec,
     soundboard::{validate_soundboard_volume, SoundboardPlayPayload},
@@ -45,12 +48,28 @@ pub struct ParticipantState {
     pub device_id: String,
     pub display_name: String,
     pub audio: ParticipantAudioState,
+    pub voice_gain: f32,
+    pub voice_locally_muted: bool,
+    pub screenshare_audio_gain: f32,
+    pub screenshare_audio_locally_muted: bool,
     pub is_speaking: bool,
     pub mic_muted_remotely: bool,
     pub has_screenshare_video: bool,
     pub has_screenshare_audio: bool,
     pub e2ee_key_installed: bool,
     pub soundboard_muted: bool,
+}
+
+impl ParticipantState {
+    /// Applies a [`ParticipantVolumeOverride`] onto both `audio` and the direct per-stream fields.
+    pub fn apply_volume_override(&mut self, ov: ParticipantVolumeOverride) {
+        let clean = ov.sanitized();
+        self.audio = ParticipantAudioState::from(clean);
+        self.voice_gain = clean.voice_gain;
+        self.voice_locally_muted = clean.voice_muted;
+        self.screenshare_audio_gain = clean.screenshare_gain;
+        self.screenshare_audio_locally_muted = clean.screenshare_muted;
+    }
 }
 
 /// Deterministic RTC call state owned by `RtcActor` and mirrored to `ratrix-ui` over `RtcEvent`.
@@ -67,7 +86,9 @@ pub struct RtcState {
     pub voice_input_mode: VoiceInputMode,
     pub ptt_pressed: bool,
     pub active_screenshare: Option<ResolvedScreensharePlan>,
+    pub local_screenshare_audio_active: bool,
     pub participants: BTreeMap<String, ParticipantState>,
+    pub participant_volume_overrides: BTreeMap<String, ParticipantVolumeOverride>,
     pub soundboard_master_volume: f32,
     pub soundboard_muted_users: BTreeSet<String>,
     pub telemetry: CallTelemetry,
@@ -89,13 +110,42 @@ impl RtcState {
             voice_input_mode: VoiceInputMode::default(),
             ptt_pressed: false,
             active_screenshare: None,
+            local_screenshare_audio_active: false,
             participants: BTreeMap::new(),
+            participant_volume_overrides: BTreeMap::new(),
             soundboard_master_volume: DEFAULT_SOUNDBOARD_MASTER_VOLUME,
             soundboard_muted_users: BTreeSet::new(),
             telemetry: CallTelemetry::default(),
             hardware,
             last_error: None,
         }
+    }
+
+    /// Resolves the canonical per-user volume key for `participant_or_user_id`.
+    pub fn resolve_volume_key(&self, participant_or_user_id: &str) -> String {
+        if let Some(p) = self.participants.get(participant_or_user_id) {
+            if !p.user_id.trim().is_empty() {
+                return canonical_participant_volume_key(&p.user_id);
+            }
+        }
+        canonical_participant_volume_key(participant_or_user_id)
+    }
+
+    /// Returns the stored [`ParticipantVolumeOverride`] for `participant_or_user_id`, or defaults.
+    pub fn volume_override_for_identity(
+        &self,
+        participant_or_user_id: &str,
+    ) -> ParticipantVolumeOverride {
+        let key = self.resolve_volume_key(participant_or_user_id);
+        self.participant_volume_overrides
+            .get(&key)
+            .or_else(|| {
+                self.participant_volume_overrides
+                    .get(participant_or_user_id)
+            })
+            .copied()
+            .unwrap_or_default()
+            .sanitized()
     }
 
     pub fn update_hardware_capabilities(&mut self, hardware: HardwareCapabilities) {
@@ -131,6 +181,7 @@ impl RtcState {
                 self.local_participant_id = None;
                 self.participants.clear();
                 self.active_screenshare = None;
+                self.local_screenshare_audio_active = false;
                 self.last_error = None;
                 self.telemetry = CallTelemetry::default();
 
@@ -249,6 +300,7 @@ impl RtcState {
                     Ok(plan) => {
                         let restart = self.active_screenshare.is_some();
                         self.active_screenshare = Some(plan.clone());
+                        self.local_screenshare_audio_active = false;
                         RtcReduceOutcome::with_effect(
                             true,
                             RtcEffect::StartOrUpdateScreenshare { plan, restart },
@@ -264,6 +316,7 @@ impl RtcState {
                 match validate_screenshare_config(&cfg, &self.hardware) {
                     Ok(plan) => {
                         self.active_screenshare = Some(plan.clone());
+                        self.local_screenshare_audio_active = false;
                         RtcReduceOutcome::with_effect(
                             true,
                             RtcEffect::StartOrUpdateScreenshare {
@@ -276,13 +329,49 @@ impl RtcState {
                 }
             }
             RtcCommand::StopScreenshare => {
-                if self.active_screenshare.take().is_some() {
+                let was_audio_active = self.local_screenshare_audio_active;
+                self.local_screenshare_audio_active = false;
+                if self.active_screenshare.take().is_some() || was_audio_active {
                     self.clear_video_telemetry();
                     RtcReduceOutcome::with_effect(true, RtcEffect::StopScreenshare)
                 } else if self.connection.is_active() {
                     RtcReduceOutcome::with_effect(false, RtcEffect::StopScreenshare)
                 } else {
                     RtcReduceOutcome::noop()
+                }
+            }
+            RtcCommand::SetScreenshareAudioEnabled { enabled } => {
+                if self.active_screenshare.is_none() {
+                    return self.fail_validation(
+                        "screenshare_audio",
+                        "cannot toggle screenshare audio while no screenshare is active",
+                    );
+                }
+                if !enabled {
+                    let already_off = !self.local_screenshare_audio_active
+                        && self
+                            .active_screenshare
+                            .as_ref()
+                            .is_some_and(|p| !p.config.include_system_audio);
+                    if already_off {
+                        return RtcReduceOutcome::noop();
+                    }
+                    self.local_screenshare_audio_active = false;
+                    if let Some(plan) = self.active_screenshare.as_mut() {
+                        plan.config.include_system_audio = false;
+                    }
+                    RtcReduceOutcome::with_effect(
+                        true,
+                        RtcEffect::SetScreenshareAudioEnabled { enabled: false },
+                    )
+                } else {
+                    if self.local_screenshare_audio_active {
+                        return RtcReduceOutcome::noop();
+                    }
+                    RtcReduceOutcome::with_effect(
+                        false,
+                        RtcEffect::SetScreenshareAudioEnabled { enabled: true },
+                    )
                 }
             }
             RtcCommand::SetLocalScreensharePreviewEnabled(enabled) => {
@@ -294,27 +383,33 @@ impl RtcState {
             RtcCommand::SetParticipantVoiceVolume {
                 participant_id,
                 volume,
-            } => self
-                .update_participant_audio(&participant_id, |audio| audio.set_voice_volume(volume)),
+            } => self.update_participant_stream_volume(
+                &participant_id,
+                AudioTrackRole::Voice,
+                volume,
+            ),
             RtcCommand::SetParticipantVoiceMuted {
                 participant_id,
                 muted,
-            } => self.update_participant_audio(&participant_id, |audio| {
-                audio.voice_muted = muted;
-                Ok(())
-            }),
+            } => {
+                self.update_participant_stream_muted(&participant_id, AudioTrackRole::Voice, muted)
+            }
             RtcCommand::SetParticipantStreamVolume {
                 participant_id,
-                volume,
-            } => self
-                .update_participant_audio(&participant_id, |audio| audio.set_stream_volume(volume)),
+                stream,
+                gain,
+            } => self.update_participant_stream_volume(&participant_id, stream, gain),
             RtcCommand::SetParticipantStreamMuted {
                 participant_id,
+                stream,
                 muted,
-            } => self.update_participant_audio(&participant_id, |audio| {
-                audio.stream_muted = muted;
-                Ok(())
-            }),
+            } => self.update_participant_stream_muted(&participant_id, stream, muted),
+            RtcCommand::ResetParticipantVolumes { participant_id } => {
+                self.reset_participant_volumes(&participant_id)
+            }
+            RtcCommand::HydrateParticipantVolumes { overrides } => {
+                self.hydrate_participant_volumes(overrides)
+            }
             RtcCommand::PlaySoundboardClip { url, shortcode } => {
                 if self.connection != CallConnectionState::Connected {
                     return self.fail_validation(
@@ -442,6 +537,18 @@ impl RtcState {
             } => {
                 let soundboard_muted = self.soundboard_muted_users.contains(&user_id)
                     || self.soundboard_muted_users.contains(&participant_id);
+                let vol_key = if !user_id.trim().is_empty() {
+                    canonical_participant_volume_key(&user_id)
+                } else {
+                    canonical_participant_volume_key(&participant_id)
+                };
+                let ov = self
+                    .participant_volume_overrides
+                    .get(&vol_key)
+                    .or_else(|| self.participant_volume_overrides.get(&participant_id))
+                    .copied()
+                    .unwrap_or_default()
+                    .sanitized();
                 let entry = self
                     .participants
                     .entry(participant_id.clone())
@@ -450,7 +557,11 @@ impl RtcState {
                         user_id: user_id.clone(),
                         device_id,
                         display_name: display_name.unwrap_or_else(|| user_id.clone()),
-                        audio: ParticipantAudioState::default(),
+                        audio: ParticipantAudioState::from(ov),
+                        voice_gain: ov.voice_gain,
+                        voice_locally_muted: ov.voice_muted,
+                        screenshare_audio_gain: ov.screenshare_gain,
+                        screenshare_audio_locally_muted: ov.screenshare_muted,
                         is_speaking: false,
                         mic_muted_remotely: false,
                         has_screenshare_video: false,
@@ -458,8 +569,8 @@ impl RtcState {
                         e2ee_key_installed: false,
                         soundboard_muted,
                     });
-                let _ = entry;
-                RtcReduceOutcome::changed()
+                entry.apply_volume_override(ov);
+                RtcReduceOutcome::with_effect(true, RtcEffect::SyncPlaybackMixerState)
             }
             RtcInternalEvent::RemoteParticipantDisconnected { participant_id } => {
                 if self.participants.remove(&participant_id).is_some() {
@@ -491,6 +602,24 @@ impl RtcState {
                     }
                 }
                 RtcReduceOutcome::noop()
+            }
+            RtcInternalEvent::LocalScreenshareAudioState { active } => {
+                if self.active_screenshare.is_none() && active {
+                    return RtcReduceOutcome::noop();
+                }
+                let mut changed = self.local_screenshare_audio_active != active;
+                self.local_screenshare_audio_active = active;
+                if let Some(plan) = self.active_screenshare.as_mut() {
+                    if plan.config.include_system_audio != active {
+                        plan.config.include_system_audio = active;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    RtcReduceOutcome::changed()
+                } else {
+                    RtcReduceOutcome::noop()
+                }
             }
             RtcInternalEvent::RemoteParticipantSpeaking {
                 participant_id,
@@ -551,6 +680,7 @@ impl RtcState {
             }
             RtcInternalEvent::ScreenshareFailed { message } => {
                 self.active_screenshare = None;
+                self.local_screenshare_audio_active = false;
                 self.clear_video_telemetry();
                 self.last_error = Some(message.clone());
                 RtcReduceOutcome {
@@ -579,17 +709,208 @@ impl RtcState {
         }
     }
 
-    fn update_participant_audio<F>(&mut self, participant_id: &str, f: F) -> RtcReduceOutcome
+    fn update_participant_stream_volume(
+        &mut self,
+        participant_id: &str,
+        stream: AudioTrackRole,
+        gain: f32,
+    ) -> RtcReduceOutcome {
+        let clean_gain = sanitize_participant_gain(gain);
+        self.mutate_participant_override(participant_id, |ov| {
+            ov.set_gain(stream, clean_gain);
+        })
+    }
+
+    fn update_participant_stream_muted(
+        &mut self,
+        participant_id: &str,
+        stream: AudioTrackRole,
+        muted: bool,
+    ) -> RtcReduceOutcome {
+        self.mutate_participant_override(participant_id, |ov| {
+            ov.set_muted(stream, muted);
+        })
+    }
+
+    fn mutate_participant_override<F>(
+        &mut self,
+        participant_id: &str,
+        mutate: F,
+    ) -> RtcReduceOutcome
     where
-        F: FnOnce(&mut ParticipantAudioState) -> Result<(), crate::error::RtcValidationError>,
+        F: FnOnce(&mut ParticipantVolumeOverride),
     {
-        let Some(participant) = self.participants.get_mut(participant_id) else {
+        let key = self.resolve_volume_key(participant_id);
+        if key.is_empty() {
             return RtcReduceOutcome::noop();
-        };
-        if let Err(err) = f(&mut participant.audio) {
-            return self.fail_validation("participant_audio", err.to_string());
         }
+        let mut ov = self
+            .participant_volume_overrides
+            .get(&key)
+            .copied()
+            .unwrap_or_default()
+            .sanitized();
+        let prev = ov;
+        mutate(&mut ov);
+        ov = ov.sanitized();
+
+        let override_changed = if ov.is_default() {
+            self.participant_volume_overrides.remove(&key).is_some()
+        } else {
+            if !self.participant_volume_overrides.contains_key(&key)
+                && self.participant_volume_overrides.len() >= MAX_PARTICIPANT_VOLUME_OVERRIDES
+            {
+                if let Some(first_key) = self.participant_volume_overrides.keys().next().cloned() {
+                    self.participant_volume_overrides.remove(&first_key);
+                }
+            }
+            let prev_stored = self.participant_volume_overrides.insert(key.clone(), ov);
+            prev_stored != Some(ov)
+        };
+
+        let mut participant_changed = false;
+        for (pid, p) in &mut self.participants {
+            let p_key = if !p.user_id.trim().is_empty() {
+                canonical_participant_volume_key(&p.user_id)
+            } else {
+                canonical_participant_volume_key(pid)
+            };
+            if p_key == key || pid == participant_id {
+                let before = (
+                    p.voice_gain,
+                    p.voice_locally_muted,
+                    p.screenshare_audio_gain,
+                    p.screenshare_audio_locally_muted,
+                );
+                p.apply_volume_override(ov);
+                let after = (
+                    p.voice_gain,
+                    p.voice_locally_muted,
+                    p.screenshare_audio_gain,
+                    p.screenshare_audio_locally_muted,
+                );
+                if before != after {
+                    participant_changed = true;
+                }
+            }
+        }
+
+        if !override_changed && !participant_changed && prev == ov {
+            return RtcReduceOutcome::noop();
+        }
+
         RtcReduceOutcome::with_effect(true, RtcEffect::SyncPlaybackMixerState)
+    }
+
+    fn reset_participant_volumes(&mut self, participant_id: &str) -> RtcReduceOutcome {
+        let key = self.resolve_volume_key(participant_id);
+        if key.is_empty() {
+            return RtcReduceOutcome::noop();
+        }
+        let mut changed = self.participant_volume_overrides.remove(&key).is_some();
+        if key != participant_id {
+            changed |= self
+                .participant_volume_overrides
+                .remove(participant_id)
+                .is_some();
+        }
+        let def = ParticipantVolumeOverride::default();
+        for (pid, p) in &mut self.participants {
+            let p_key = if !p.user_id.trim().is_empty() {
+                canonical_participant_volume_key(&p.user_id)
+            } else {
+                canonical_participant_volume_key(pid)
+            };
+            if p_key == key || pid == participant_id {
+                let before = (
+                    p.voice_gain,
+                    p.voice_locally_muted,
+                    p.screenshare_audio_gain,
+                    p.screenshare_audio_locally_muted,
+                );
+                p.apply_volume_override(def);
+                let after = (
+                    p.voice_gain,
+                    p.voice_locally_muted,
+                    p.screenshare_audio_gain,
+                    p.screenshare_audio_locally_muted,
+                );
+                if before != after {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            RtcReduceOutcome::with_effect(true, RtcEffect::SyncPlaybackMixerState)
+        } else {
+            RtcReduceOutcome::noop()
+        }
+    }
+
+    fn hydrate_participant_volumes(
+        &mut self,
+        overrides: std::collections::HashMap<String, ParticipantVolumeOverride>,
+    ) -> RtcReduceOutcome {
+        let mut next: BTreeMap<String, ParticipantVolumeOverride> = BTreeMap::new();
+        for (raw_key, ov) in overrides {
+            let key = canonical_participant_volume_key(&raw_key);
+            if key.is_empty() {
+                continue;
+            }
+            let clean = ov.sanitized();
+            if clean.is_default() {
+                continue;
+            }
+            next.insert(key, clean);
+        }
+        while next.len() > MAX_PARTICIPANT_VOLUME_OVERRIDES {
+            if let Some(first) = next.keys().next().cloned() {
+                next.remove(&first);
+            } else {
+                break;
+            }
+        }
+
+        let overrides_changed = self.participant_volume_overrides != next;
+        self.participant_volume_overrides = next;
+
+        let mut participant_changed = false;
+        for (pid, p) in &mut self.participants {
+            let p_key = if !p.user_id.trim().is_empty() {
+                canonical_participant_volume_key(&p.user_id)
+            } else {
+                canonical_participant_volume_key(pid)
+            };
+            let ov = self
+                .participant_volume_overrides
+                .get(&p_key)
+                .or_else(|| self.participant_volume_overrides.get(pid))
+                .copied()
+                .unwrap_or_default()
+                .sanitized();
+            let before = (
+                p.voice_gain,
+                p.voice_locally_muted,
+                p.screenshare_audio_gain,
+                p.screenshare_audio_locally_muted,
+            );
+            p.apply_volume_override(ov);
+            let after = (
+                p.voice_gain,
+                p.voice_locally_muted,
+                p.screenshare_audio_gain,
+                p.screenshare_audio_locally_muted,
+            );
+            if before != after {
+                participant_changed = true;
+            }
+        }
+
+        if overrides_changed || participant_changed {
+            RtcReduceOutcome::with_effect(true, RtcEffect::SyncPlaybackMixerState)
+        } else {
+            RtcReduceOutcome::noop()
+        }
     }
 
     fn fail_validation(&mut self, scope: &str, message: impl Into<String>) -> RtcReduceOutcome {
@@ -618,6 +939,7 @@ impl RtcState {
         self.local_participant_id = None;
         self.ptt_pressed = false;
         self.active_screenshare = None;
+        self.local_screenshare_audio_active = false;
         self.participants.clear();
         self.telemetry = CallTelemetry::default();
     }
@@ -713,14 +1035,18 @@ mod tests {
         assert_eq!(v.effects, vec![RtcEffect::SyncPlaybackMixerState]);
         let s = state.reduce_command(RtcCommand::SetParticipantStreamMuted {
             participant_id: "@bob:localhost:8008:BDEV".to_owned(),
+            stream: AudioTrackRole::ScreenShareAudio,
             muted: true,
         });
         assert_eq!(s.effects, vec![RtcEffect::SyncPlaybackMixerState]);
 
         let bob = &state.participants["@bob:localhost:8008:BDEV"];
         assert_eq!(bob.audio.voice_volume, 1.5);
+        assert_eq!(bob.voice_gain, 1.5);
         assert!(!bob.audio.voice_muted);
+        assert!(!bob.voice_locally_muted);
         assert!(bob.audio.stream_muted);
+        assert!(bob.screenshare_audio_locally_muted);
 
         // Leave resets cleanly.
         let leave = state.reduce_command(RtcCommand::LeaveCall);
@@ -902,5 +1228,180 @@ mod tests {
             fail.edge_events,
             vec![("screenshare".to_owned(), "portal cancelled".to_owned())]
         );
+    }
+
+    #[test]
+    fn screenshare_audio_toggle_and_remote_badge_state_transitions() {
+        let mut state = test_state();
+
+        // Toggling screenshare audio while not sharing fails validation cleanly.
+        let early = state.reduce_command(RtcCommand::SetScreenshareAudioEnabled { enabled: true });
+        assert!(early.state_changed);
+        assert!(early.effects.is_empty());
+        assert_eq!(early.edge_events.len(), 1);
+        assert_eq!(early.edge_events[0].0, "screenshare_audio");
+
+        state.reduce_command(RtcCommand::JoinCall {
+            room_id: "!voice:localhost:8008".to_owned(),
+        });
+        state.reduce_internal_event(RtcInternalEvent::TransportConnected {
+            room_id: "!voice:localhost:8008".to_owned(),
+            local_participant_id: "@alice:localhost:8008:ADEV".to_owned(),
+            e2ee_status: CallE2eeStatus::Locked {
+                cipher: "AES-GCM".to_owned(),
+                peers_verified: 0,
+            },
+        });
+        state.reduce_command(RtcCommand::StartScreenshare(ScreenshareConfig {
+            include_system_audio: false,
+            ..Default::default()
+        }));
+        assert!(!state.local_screenshare_audio_active);
+
+        // Enabling mid-share emits effect without optimistically flipping state until confirmed.
+        let enable_cmd =
+            state.reduce_command(RtcCommand::SetScreenshareAudioEnabled { enabled: true });
+        assert!(!enable_cmd.state_changed);
+        assert_eq!(
+            enable_cmd.effects,
+            vec![RtcEffect::SetScreenshareAudioEnabled { enabled: true }]
+        );
+
+        let confirmed = state
+            .reduce_internal_event(RtcInternalEvent::LocalScreenshareAudioState { active: true });
+        assert!(confirmed.state_changed);
+        assert!(state.local_screenshare_audio_active);
+        assert!(
+            state
+                .active_screenshare
+                .as_ref()
+                .unwrap()
+                .config
+                .include_system_audio
+        );
+
+        // Disabling mid-share updates state immediately and emits teardown effect.
+        let disable_cmd =
+            state.reduce_command(RtcCommand::SetScreenshareAudioEnabled { enabled: false });
+        assert!(disable_cmd.state_changed);
+        assert!(!state.local_screenshare_audio_active);
+        assert_eq!(
+            disable_cmd.effects,
+            vec![RtcEffect::SetScreenshareAudioEnabled { enabled: false }]
+        );
+
+        // Re-enable and then StopScreenshare resets local_screenshare_audio_active while staying Connected.
+        state.reduce_internal_event(RtcInternalEvent::LocalScreenshareAudioState { active: true });
+        assert!(state.local_screenshare_audio_active);
+        state.reduce_command(RtcCommand::StopScreenshare);
+        assert!(!state.local_screenshare_audio_active);
+        assert!(state.active_screenshare.is_none());
+        assert_eq!(state.connection, CallConnectionState::Connected);
+
+        // Remote screenshare audio badge tracking.
+        state.reduce_internal_event(RtcInternalEvent::RemoteParticipantConnected {
+            participant_id: "@bob:localhost:8008:BDEV".to_owned(),
+            user_id: "@bob:localhost:8008".to_owned(),
+            device_id: "BDEV".to_owned(),
+            display_name: Some("Bob".to_owned()),
+        });
+        assert!(!state.participants["@bob:localhost:8008:BDEV"].has_screenshare_audio);
+        state.reduce_internal_event(RtcInternalEvent::RemoteScreenshareAudioState {
+            participant_id: "@bob:localhost:8008:BDEV".to_owned(),
+            active: true,
+        });
+        assert!(state.participants["@bob:localhost:8008:BDEV"].has_screenshare_audio);
+        state.reduce_internal_event(RtcInternalEvent::RemoteScreenshareAudioState {
+            participant_id: "@bob:localhost:8008:BDEV".to_owned(),
+            active: false,
+        });
+        assert!(!state.participants["@bob:localhost:8008:BDEV"].has_screenshare_audio);
+    }
+
+    #[test]
+    fn volume_overrides_sanitize_isolate_hydrate_and_survive_rejoin() {
+        let mut state = test_state();
+
+        // Hydrate saved overrides before joining a call.
+        let mut saved = std::collections::HashMap::new();
+        saved.insert(
+            "@bob:localhost:8008:OLDDEV".to_owned(),
+            ParticipantVolumeOverride {
+                voice_gain: 3.5, // clamped to 2.0
+                voice_muted: false,
+                screenshare_gain: -0.5, // clamped to 0.0
+                screenshare_muted: false,
+            },
+        );
+        saved.insert(
+            "@default:localhost:8008".to_owned(),
+            ParticipantVolumeOverride::default(), // pruned
+        );
+        let hydrated =
+            state.reduce_command(RtcCommand::HydrateParticipantVolumes { overrides: saved });
+        assert!(hydrated.state_changed);
+        assert_eq!(hydrated.effects, vec![RtcEffect::SyncPlaybackMixerState]);
+        assert_eq!(state.participant_volume_overrides.len(), 1);
+        assert_eq!(
+            state.participant_volume_overrides["@bob:localhost:8008"],
+            ParticipantVolumeOverride {
+                voice_gain: 2.0,
+                voice_muted: false,
+                screenshare_gain: 0.0,
+                screenshare_muted: false,
+            }
+        );
+
+        // Join call and connect Bob on a brand-new device ID -> hydrated override applies automatically.
+        state.reduce_command(RtcCommand::JoinCall {
+            room_id: "!voice:localhost:8008".to_owned(),
+        });
+        state.reduce_internal_event(RtcInternalEvent::RemoteParticipantConnected {
+            participant_id: "@bob:localhost:8008:NEWDEV".to_owned(),
+            user_id: "@bob:localhost:8008".to_owned(),
+            device_id: "NEWDEV".to_owned(),
+            display_name: Some("Bob".to_owned()),
+        });
+        let bob = &state.participants["@bob:localhost:8008:NEWDEV"];
+        assert_eq!(bob.voice_gain, 2.0);
+        assert_eq!(bob.screenshare_audio_gain, 0.0);
+
+        // Adjust streams independently & sanitize NaN -> 1.0.
+        state.reduce_command(RtcCommand::SetParticipantStreamVolume {
+            participant_id: "@bob:localhost:8008:NEWDEV".to_owned(),
+            stream: AudioTrackRole::Voice,
+            gain: f32::NAN,
+        });
+        state.reduce_command(RtcCommand::SetParticipantStreamVolume {
+            participant_id: "@bob:localhost:8008:NEWDEV".to_owned(),
+            stream: AudioTrackRole::ScreenShareAudio,
+            gain: 0.45,
+        });
+        state.reduce_command(RtcCommand::SetParticipantStreamMuted {
+            participant_id: "@bob:localhost:8008:NEWDEV".to_owned(),
+            stream: AudioTrackRole::Voice,
+            muted: true,
+        });
+        let bob = &state.participants["@bob:localhost:8008:NEWDEV"];
+        assert_eq!(bob.voice_gain, 1.0);
+        assert!(bob.voice_locally_muted);
+        assert_eq!(bob.screenshare_audio_gain, 0.45);
+        assert!(!bob.screenshare_audio_locally_muted);
+
+        // LeaveCall preserves participant_volume_overrides across sessions.
+        state.reduce_command(RtcCommand::LeaveCall);
+        assert!(state.participants.is_empty());
+        assert!(state
+            .participant_volume_overrides
+            .contains_key("@bob:localhost:8008"));
+
+        // ResetParticipantVolumes prunes the override.
+        let reset = state.reduce_command(RtcCommand::ResetParticipantVolumes {
+            participant_id: "@bob:localhost:8008:NEWDEV".to_owned(),
+        });
+        assert!(reset.state_changed);
+        assert!(!state
+            .participant_volume_overrides
+            .contains_key("@bob:localhost:8008"));
     }
 }

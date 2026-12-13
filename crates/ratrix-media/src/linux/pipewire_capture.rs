@@ -48,8 +48,8 @@ use pw::{
 
 use crate::{
     audio::{
-        convert_interleaved_channels, pcm_le_f32_bytes_to_vec, AudioChannels, LinearResampler,
-        RawAudioFrame, CANONICAL_AUDIO_SAMPLE_RATE_HZ,
+        convert_interleaved_channels, pcm_i16_to_f32, pcm_le_f32_bytes_to_vec, pcm_s32_to_f32,
+        AudioChannels, LinearResampler, RawAudioFrame, CANONICAL_AUDIO_SAMPLE_RATE_HZ,
     },
     channel::{frame_channel, FrameSender},
     error::MediaError,
@@ -128,6 +128,18 @@ struct PipeWireSessionController {
 impl SessionController for PipeWireSessionController {
     fn signal_stop(&self) {
         send_pw_stop_once(&self.ctrl_tx, &self.stop_flag, &self.stop_sent);
+    }
+
+    fn stop_blocking(&mut self) {
+        self.signal_stop();
+        let handle = self
+            .join_handle
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
     }
 
     fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = Result<(), MediaError>> + Send + '_>> {
@@ -1080,16 +1092,23 @@ fn run_audio_loop(
         *pw::keys::MEDIA_CATEGORY => "Capture",
         *pw::keys::MEDIA_ROLE => "Screen",
     };
-    match &target {
+    let stream_name = match &target {
         AppAudioTarget::SystemLoopback => {
             props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true");
+            props.insert(
+                *pw::keys::NODE_NAME,
+                crate::screenshare_audio::SCREENSHARE_AUDIO_NODE_NAME,
+            );
+            crate::screenshare_audio::SCREENSHARE_AUDIO_NODE_NAME
         }
         AppAudioTarget::Application { id, .. } => {
             props.insert(*pw::keys::TARGET_OBJECT, id.as_str());
+            props.insert(*pw::keys::NODE_NAME, "ratrix-app-audio-capture");
+            "ratrix-app-audio-capture"
         }
-    }
+    };
 
-    let stream = match StreamBox::new(&core, "ratrix-app-audio-capture", props) {
+    let stream = match StreamBox::new(&core, stream_name, props) {
         Ok(s) => s,
         Err(err) => {
             let _ = ready_tx.send(Err(format!("PipeWire audio StreamBox failed: {err}")));
@@ -1111,7 +1130,8 @@ fn run_audio_loop(
     let _listener = match stream
         .add_local_listener_with_user_data(state)
         .state_changed(move |_, _, old, new| {
-            if matches!(new, StreamState::Error(_)) {
+            if let StreamState::Error(ref err) = new {
+                tracing::warn!(%err, "PipeWire audio stream entered Error state; quitting mainloop");
                 mainloop_err.quit();
             } else if matches!(old, StreamState::Streaming | StreamState::Paused)
                 && matches!(new, StreamState::Unconnected)
@@ -1191,7 +1211,7 @@ fn run_audio_loop(
             let Some(bytes) = raw.get(offset..end) else {
                 return;
             };
-            let Ok(samples) = pcm_le_f32_bytes_to_vec(bytes) else {
+            let Ok(samples) = decode_pipewire_audio_bytes(state.info.format(), bytes) else {
                 return;
             };
             let Ok(converted) = convert_interleaved_channels(&samples, src_channels, dst_channels)
@@ -1254,7 +1274,7 @@ fn run_audio_loop(
     if let Err(err) = stream.connect(
         pw::spa::utils::Direction::Input,
         None,
-        StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS,
+        StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
         &mut params,
     ) {
         let _ = ready_tx.send(Err(format!("PipeWire audio stream.connect failed: {err}")));
@@ -1277,6 +1297,37 @@ fn run_audio_loop(
     drop(core);
     drop(context);
     drop(mainloop);
+}
+
+#[inline]
+pub(crate) fn decode_pipewire_audio_bytes(
+    format: AudioFormat,
+    bytes: &[u8],
+) -> Result<Vec<f32>, crate::error::MediaValidationError> {
+    match format {
+        AudioFormat::F32LE => pcm_le_f32_bytes_to_vec(bytes),
+        AudioFormat::S16LE => {
+            if !bytes.len().is_multiple_of(2) {
+                return Err(crate::error::MediaValidationError::UnalignedByteSlice {
+                    len: bytes.len(),
+                });
+            }
+            let (chunks, _) = bytes.as_chunks::<2>();
+            let i16_samples: Vec<i16> = chunks.iter().map(|&c| i16::from_le_bytes(c)).collect();
+            Ok(pcm_i16_to_f32(&i16_samples))
+        }
+        AudioFormat::S32LE => {
+            if !bytes.len().is_multiple_of(4) {
+                return Err(crate::error::MediaValidationError::UnalignedByteSlice {
+                    len: bytes.len(),
+                });
+            }
+            let (chunks, _) = bytes.as_chunks::<4>();
+            let i32_samples: Vec<i32> = chunks.iter().map(|&c| i32::from_le_bytes(c)).collect();
+            Ok(pcm_s32_to_f32(&i32_samples))
+        }
+        _ => pcm_le_f32_bytes_to_vec(bytes),
+    }
 }
 
 #[inline]

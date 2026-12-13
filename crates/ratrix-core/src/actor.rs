@@ -1,19 +1,25 @@
 //! Bounded `flume` channel bridge and background Tokio `CoreActor<B>`.
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, watch},
     task::{JoinHandle, JoinSet},
 };
 
 use crate::{
     backend::{
-        BackendError, CreateRoomRequest, EditMessageRequest, LoginConfig, MatrixBackend,
-        OAuthLoginConfig, RestoreConfig, SendAttachmentRequest, SendMessageRequest,
-        SendStickerRequest,
+        BackendError, CreateRoomRequest, CreateSpaceChannelRequest, EditMessageRequest,
+        LoginConfig, MatrixBackend, OAuthLoginConfig, RestoreConfig, SendAttachmentRequest,
+        SendMessageRequest, SendStickerRequest, SendVoiceNoteRequest,
     },
     cache::SplitMediaCache,
+    domain::RoomDraft,
     image_pack::{ImagePack, ImagePackEntry},
     protocol::{BackendEffect, BackendEvent, CoreCommand, CoreEvent, ReduceOutcome},
     soundboard_pack::{SoundboardClipEntry, SoundboardPack},
@@ -88,10 +94,22 @@ pub async fn run_core_actor<B: MatrixBackend>(
 
 /// Runs the background core actor loop with an explicit [`SplitMediaCache`] instance.
 pub async fn run_core_actor_with_cache<B: MatrixBackend>(
+    state: AppState,
+    backend: Arc<B>,
+    media_cache: Arc<SplitMediaCache>,
+    endpoints: CoreWorkerEndpoints,
+) {
+    run_core_actor_with_cache_and_draft_sink(state, backend, media_cache, endpoints, None).await;
+}
+
+/// Runs the background core actor loop with an explicit [`SplitMediaCache`] and an optional
+/// `watch::Sender` notified whenever `state.room_drafts` changes for debounced persistence.
+pub async fn run_core_actor_with_cache_and_draft_sink<B: MatrixBackend>(
     mut state: AppState,
     backend: Arc<B>,
     media_cache: Arc<SplitMediaCache>,
     endpoints: CoreWorkerEndpoints,
+    draft_sink: Option<watch::Sender<BTreeMap<String, RoomDraft>>>,
 ) {
     let (backend_evt_tx, backend_evt_rx) = flume::bounded::<BackendEvent>(BACKEND_EVENT_CAPACITY);
     let mut effect_tasks: JoinSet<()> = JoinSet::new();
@@ -106,6 +124,7 @@ pub async fn run_core_actor_with_cache<B: MatrixBackend>(
         pack_rx,
     )));
     let mut pack_coord = PackCoordinator::default();
+    let mut last_synced_drafts = state.room_drafts.clone();
 
     tracing::info!(
         layout = state.layout.code(),
@@ -114,11 +133,15 @@ pub async fn run_core_actor_with_cache<B: MatrixBackend>(
     );
 
     loop {
+        let mut is_hydrate_drafts = false;
         let outcome = tokio::select! {
             biased;
             cmd_res = endpoints.cmd_rx.recv_async() => {
                 match cmd_res {
-                    Ok(cmd) => state.reduce_command(cmd),
+                    Ok(cmd) => {
+                        is_hydrate_drafts = matches!(cmd, CoreCommand::HydrateRoomDrafts { .. });
+                        state.reduce_command(cmd)
+                    }
                     Err(_) => {
                         tracing::info!("UI command sender closed; shutting down ratrix-core actor");
                         drop(pack_msg_rx);
@@ -164,6 +187,15 @@ pub async fn run_core_actor_with_cache<B: MatrixBackend>(
                 continue;
             }
         };
+
+        if state.room_drafts != last_synced_drafts {
+            last_synced_drafts = state.room_drafts.clone();
+            if !is_hydrate_drafts {
+                if let Some(ref sink) = draft_sink {
+                    let _ = sink.send_replace(last_synced_drafts.clone());
+                }
+            }
+        }
 
         let Some(keep_running) = publish_outcome(
             &state,
@@ -858,8 +890,11 @@ fn spawn_backend_effect<B: MatrixBackend>(
                 space_id,
                 name,
                 topic,
-            } => {
-                if let Err(err) = backend.update_space_profile(&space_id, name, topic).await {
+            } => match backend.update_space_profile(&space_id, name, topic).await {
+                Ok(()) => {
+                    refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                }
+                Err(err) => {
                     let _ = evt_tx
                         .send_async(BackendEvent::Error {
                             scope: "update_space_profile".to_owned(),
@@ -867,35 +902,50 @@ fn spawn_backend_effect<B: MatrixBackend>(
                         })
                         .await;
                 }
-            }
+            },
             BackendEffect::SetSpaceAvatar { space_id, path } => {
-                if let Err(err) = backend.set_space_avatar(&space_id, path).await {
-                    let _ = evt_tx
-                        .send_async(BackendEvent::Error {
-                            scope: "set_space_avatar".to_owned(),
-                            message: err.to_string(),
-                        })
-                        .await;
+                match backend.set_space_avatar(&space_id, path).await {
+                    Ok(()) => {
+                        refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "set_space_avatar".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
                 }
             }
             BackendEffect::AddRoomToSpace { space_id, room_id } => {
-                if let Err(err) = backend.add_room_to_space(&space_id, &room_id).await {
-                    let _ = evt_tx
-                        .send_async(BackendEvent::Error {
-                            scope: "add_room_to_space".to_owned(),
-                            message: err.to_string(),
-                        })
-                        .await;
+                match backend.add_room_to_space(&space_id, &room_id).await {
+                    Ok(()) => {
+                        refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "add_room_to_space".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
                 }
             }
             BackendEffect::RemoveRoomFromSpace { space_id, room_id } => {
-                if let Err(err) = backend.remove_room_from_space(&space_id, &room_id).await {
-                    let _ = evt_tx
-                        .send_async(BackendEvent::Error {
-                            scope: "remove_room_from_space".to_owned(),
-                            message: err.to_string(),
-                        })
-                        .await;
+                match backend.remove_room_from_space(&space_id, &room_id).await {
+                    Ok(()) => {
+                        refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "remove_room_from_space".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
                 }
             }
             BackendEffect::LeaveSpace { space_id } => {
@@ -927,6 +977,141 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     }
                 }
             }
+            BackendEffect::FetchSpaceSettings { space_id } => {
+                refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+            }
+            BackendEffect::UpdateSpaceAvatar {
+                space_id,
+                data,
+                mime_type,
+            } => match backend
+                .update_space_avatar(&space_id, data, mime_type)
+                .await
+            {
+                Ok(()) => {
+                    refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "update_space_avatar".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
+            BackendEffect::CreateSpaceChannel {
+                space_id,
+                name,
+                topic,
+                kind,
+                encrypted,
+                suggested,
+            } => {
+                let req = CreateSpaceChannelRequest {
+                    space_id: space_id.clone(),
+                    name,
+                    topic,
+                    kind,
+                    encrypted,
+                    suggested,
+                };
+                match backend.create_space_channel(req).await {
+                    Ok(room_id) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::SpaceChannelCreated {
+                                space_id: space_id.clone(),
+                                room_id,
+                            })
+                            .await;
+                        refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "create_space_channel".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::AddSpaceChild {
+                space_id,
+                child_room_id,
+                suggested,
+            } => match backend
+                .add_space_child(&space_id, &child_room_id, suggested)
+                .await
+            {
+                Ok(()) => {
+                    refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "add_space_child".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
+            BackendEffect::RemoveSpaceChild {
+                space_id,
+                child_room_id,
+            } => match backend.remove_space_child(&space_id, &child_room_id).await {
+                Ok(()) => {
+                    refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "remove_space_child".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
+            BackendEffect::ReorderSpaceChild {
+                space_id,
+                child_room_id,
+                new_index,
+            } => match backend
+                .reorder_space_child(&space_id, &child_room_id, new_index)
+                .await
+            {
+                Ok(()) => {
+                    refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "reorder_space_child".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
+            BackendEffect::SetSpaceChildSuggested {
+                space_id,
+                child_room_id,
+                suggested,
+            } => match backend
+                .set_space_child_suggested(&space_id, &child_room_id, suggested)
+                .await
+            {
+                Ok(()) => {
+                    refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id).await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "set_space_child_suggested".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
             BackendEffect::CreateRoom {
                 name,
                 topic,
@@ -1544,6 +1729,60 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     }
                 }
             }
+            BackendEffect::SendVoiceNote {
+                room_id,
+                filename,
+                mime_type,
+                duration_ms,
+                waveform,
+                data,
+                reply_to_event_id,
+            } => {
+                let r_seed = room_id.clone();
+                let f_seed = filename.clone();
+                let m_seed = mime_type.clone();
+                let d_seed = if data.len() <= MAX_PRIVATE_IMAGE_PREVIEW_BYTES {
+                    Some(Arc::<[u8]>::from(data.as_slice()))
+                } else {
+                    None
+                };
+                match backend
+                    .send_voice_note(SendVoiceNoteRequest {
+                        room_id,
+                        filename,
+                        mime_type,
+                        duration_ms,
+                        waveform,
+                        data,
+                        reply_to_event_id,
+                    })
+                    .await
+                {
+                    Ok(event_id) => {
+                        if let Some(b_seed) = d_seed {
+                            let cache_for_seed = Arc::clone(&media_cache);
+                            if let Ok(stats) = tokio::task::spawn_blocking(move || {
+                                cache_for_seed
+                                    .put_private(&r_seed, &event_id, &f_seed, &m_seed, &b_seed)
+                            })
+                            .await
+                            {
+                                let _ = evt_tx
+                                    .send_async(BackendEvent::CacheStatsUpdated(stats))
+                                    .await;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "send_voice_note".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
             BackendEffect::DownloadAttachment { room_id, event_id } => {
                 let cache_for_get = Arc::clone(&media_cache);
                 let r_get = room_id.clone();
@@ -1763,6 +2002,55 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     }
                 }
             }
+            BackendEffect::FetchEncryptionRecoveryState => {
+                match backend.fetch_encryption_recovery_state().await {
+                    Ok(snapshot) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RecoveryStatusUpdated(snapshot))
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "recovery".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::RecoverWithKey { recovery_key } => {
+                match backend.recover_with_key(recovery_key).await {
+                    Ok(snapshot) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RecoveryStatusUpdated(snapshot))
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "recovery".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::ResetRecoveryKey => match backend.reset_recovery_key().await {
+                Ok(snapshot) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::RecoveryStatusUpdated(snapshot))
+                        .await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "recovery".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
             BackendEffect::BootstrapCrossSigning { password } => {
                 if let Err(err) = backend.bootstrap_cross_signing(password).await {
                     let _ = evt_tx
@@ -1788,6 +2076,23 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     .request_device_verification(&user_id, &device_id)
                     .await
                 {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "request_device_verification".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
+            BackendEffect::RequestDeviceVerification { user_id, device_id } => {
+                let res = if device_id.trim().is_empty() {
+                    backend.request_user_verification(&user_id).await
+                } else {
+                    backend
+                        .request_device_verification(&user_id, &device_id)
+                        .await
+                };
+                if let Err(err) = res {
                     let _ = evt_tx
                         .send_async(BackendEvent::Error {
                             scope: "request_device_verification".to_owned(),
@@ -2158,6 +2463,28 @@ async fn refresh_and_emit_room_settings<B: MatrixBackend>(
     }
 }
 
+async fn refresh_and_emit_space_settings<B: MatrixBackend>(
+    backend: &B,
+    evt_tx: &flume::Sender<BackendEvent>,
+    space_id: String,
+) {
+    match backend.fetch_space_settings(&space_id).await {
+        Ok(snapshot) => {
+            let _ = evt_tx
+                .send_async(BackendEvent::SpaceSettingsLoaded(snapshot))
+                .await;
+        }
+        Err(err) => {
+            let _ = evt_tx
+                .send_async(BackendEvent::Error {
+                    scope: "fetch_space_settings".to_owned(),
+                    message: err.to_string(),
+                })
+                .await;
+        }
+    }
+}
+
 async fn refresh_and_emit_pinned_messages<B: MatrixBackend>(
     backend: &B,
     evt_tx: &flume::Sender<BackendEvent>,
@@ -2260,9 +2587,10 @@ mod tests {
             PackActorMsg, PackCoordinator, PackWriteOp, MAX_PRIVATE_IMAGE_PREVIEW_BYTES,
         },
         backend::{
-            BackendError, CreateRoomRequest, DownloadedAttachment, EditMessageRequest, LoginConfig,
-            MatrixBackend, OAuthLoginConfig, PaginatedBatch, RestoreConfig, SendAttachmentRequest,
-            SendMessageRequest, SendStickerRequest,
+            BackendError, CreateRoomRequest, CreateSpaceChannelRequest, DownloadedAttachment,
+            EditMessageRequest, LoginConfig, MatrixBackend, OAuthLoginConfig, PaginatedBatch,
+            RestoreConfig, SendAttachmentRequest, SendMessageRequest, SendStickerRequest,
+            SendVoiceNoteRequest,
         },
         cache::SplitMediaCache,
         domain::{AuthState, E2eeBannerState, LayoutMode, SessionMeta, SyncLifecycle},
@@ -2296,12 +2624,18 @@ mod tests {
         mock_room_settings:
             StdMutex<std::collections::HashMap<String, crate::domain::RoomSettingsSnapshot>>,
         fail_room_settings_op: StdMutex<Option<String>>,
+        mock_space_settings:
+            StdMutex<std::collections::HashMap<String, crate::domain::SpaceSettingsSnapshot>>,
+        fail_space_settings_op: StdMutex<Option<String>>,
+        next_space_channel_seq: AtomicUsize,
         recorded_typing: StdMutex<Vec<(String, bool)>>,
         recorded_read_marks: StdMutex<Vec<(String, Option<String>)>>,
+        recorded_voice_notes: StdMutex<Vec<SendVoiceNoteRequest>>,
         mock_search_results: StdMutex<MockSearchResultsMap>,
         mock_pinned: StdMutex<std::collections::HashMap<String, Vec<String>>>,
         mock_notification_modes:
             StdMutex<std::collections::HashMap<String, crate::domain::RoomNotificationMode>>,
+        recorded_e2ee_ops: StdMutex<Vec<String>>,
         mock_profile: StdMutex<Option<crate::domain::AccountProfileSnapshot>>,
         mock_devices: StdMutex<Vec<crate::domain::AccountDeviceItem>>,
         mock_ignored_users: StdMutex<Vec<String>>,
@@ -2477,6 +2811,290 @@ mod tests {
                 .get(space_id)
                 .cloned()
                 .unwrap_or_default())
+        }
+
+        async fn fetch_space_settings(
+            &self,
+            space_id: &str,
+        ) -> Result<crate::domain::SpaceSettingsSnapshot, BackendError> {
+            if let Some(ref msg) = *self
+                .fail_space_settings_op
+                .lock()
+                .expect("lock fail_space_settings_op")
+            {
+                return Err(BackendError::Protocol(msg.clone()));
+            }
+            let map = self
+                .mock_space_settings
+                .lock()
+                .expect("lock mock_space_settings");
+            Ok(map
+                .get(space_id)
+                .cloned()
+                .unwrap_or_else(|| crate::domain::SpaceSettingsSnapshot {
+                    space_id: space_id.to_owned(),
+                    name: "Mock Space".to_owned(),
+                    topic: String::new(),
+                    avatar_url: None,
+                    can_edit_profile: true,
+                    can_manage_children: true,
+                    children: Vec::new(),
+                    busy: false,
+                    last_error: None,
+                }))
+        }
+
+        async fn update_space_avatar(
+            &self,
+            space_id: &str,
+            data: Vec<u8>,
+            mime_type: String,
+        ) -> Result<(), BackendError> {
+            if let Some(ref msg) = *self
+                .fail_space_settings_op
+                .lock()
+                .expect("lock fail_space_settings_op")
+            {
+                return Err(BackendError::Protocol(msg.clone()));
+            }
+            self.recorded_space_ops
+                .lock()
+                .expect("lock recorded_space_ops")
+                .push(format!(
+                    "update_avatar:{space_id}:{mime_type}:{}",
+                    data.len()
+                ));
+            if let Some(snap) = self
+                .mock_space_settings
+                .lock()
+                .expect("lock mock_space_settings")
+                .get_mut(space_id)
+            {
+                snap.avatar_url = Some(format!("mxc://localhost:8008/avatar-{}", data.len()));
+            }
+            Ok(())
+        }
+
+        async fn create_space_channel(
+            &self,
+            req: CreateSpaceChannelRequest,
+        ) -> Result<String, BackendError> {
+            if let Some(ref msg) = *self
+                .fail_space_settings_op
+                .lock()
+                .expect("lock fail_space_settings_op")
+            {
+                return Err(BackendError::Protocol(msg.clone()));
+            }
+            let seq = self.next_space_channel_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let room_id = format!("!chan{seq}:localhost:8008");
+            self.recorded_space_ops
+                .lock()
+                .expect("lock recorded_space_ops")
+                .push(format!(
+                    "create_channel:{}:{}:{:?}:{}:{}",
+                    req.space_id, req.name, req.kind, req.encrypted, req.suggested
+                ));
+            let mut map = self
+                .mock_space_settings
+                .lock()
+                .expect("lock mock_space_settings");
+            let snap = map.entry(req.space_id.clone()).or_insert_with(|| {
+                crate::domain::SpaceSettingsSnapshot {
+                    space_id: req.space_id.clone(),
+                    name: "Mock Space".to_owned(),
+                    topic: String::new(),
+                    avatar_url: None,
+                    can_edit_profile: true,
+                    can_manage_children: true,
+                    children: Vec::new(),
+                    busy: false,
+                    last_error: None,
+                }
+            });
+            let order_refs: Vec<Option<&str>> =
+                snap.children.iter().map(|c| c.order.as_deref()).collect();
+            let order = crate::space_order::next_append_order_key(&order_refs);
+            snap.children.push(crate::domain::SpaceChildInfo {
+                room_id: room_id.clone(),
+                name: req.name,
+                is_voice: req.kind == crate::domain::SpaceChannelKind::Voice,
+                order,
+                suggested: req.suggested,
+                via: vec!["localhost:8008".to_owned()],
+            });
+            Ok(room_id)
+        }
+
+        async fn add_space_child(
+            &self,
+            space_id: &str,
+            child_room_id: &str,
+            suggested: bool,
+        ) -> Result<(), BackendError> {
+            if let Some(ref msg) = *self
+                .fail_space_settings_op
+                .lock()
+                .expect("lock fail_space_settings_op")
+            {
+                return Err(BackendError::Protocol(msg.clone()));
+            }
+            self.recorded_space_ops
+                .lock()
+                .expect("lock recorded_space_ops")
+                .push(format!("add_child:{space_id}:{child_room_id}:{suggested}"));
+            let mut map = self
+                .mock_space_settings
+                .lock()
+                .expect("lock mock_space_settings");
+            let snap = map.entry(space_id.to_owned()).or_insert_with(|| {
+                crate::domain::SpaceSettingsSnapshot {
+                    space_id: space_id.to_owned(),
+                    name: "Mock Space".to_owned(),
+                    topic: String::new(),
+                    avatar_url: None,
+                    can_edit_profile: true,
+                    can_manage_children: true,
+                    children: Vec::new(),
+                    busy: false,
+                    last_error: None,
+                }
+            });
+            if let Some(existing) = snap
+                .children
+                .iter_mut()
+                .find(|c| c.room_id == child_room_id)
+            {
+                existing.suggested = suggested;
+            } else {
+                let order_refs: Vec<Option<&str>> =
+                    snap.children.iter().map(|c| c.order.as_deref()).collect();
+                let order = crate::space_order::next_append_order_key(&order_refs);
+                snap.children.push(crate::domain::SpaceChildInfo {
+                    room_id: child_room_id.to_owned(),
+                    name: child_room_id.to_owned(),
+                    is_voice: false,
+                    order,
+                    suggested,
+                    via: vec!["localhost:8008".to_owned()],
+                });
+            }
+            Ok(())
+        }
+
+        async fn remove_space_child(
+            &self,
+            space_id: &str,
+            child_room_id: &str,
+        ) -> Result<(), BackendError> {
+            if let Some(ref msg) = *self
+                .fail_space_settings_op
+                .lock()
+                .expect("lock fail_space_settings_op")
+            {
+                return Err(BackendError::Protocol(msg.clone()));
+            }
+            self.recorded_space_ops
+                .lock()
+                .expect("lock recorded_space_ops")
+                .push(format!("remove_child:{space_id}:{child_room_id}"));
+            if let Some(snap) = self
+                .mock_space_settings
+                .lock()
+                .expect("lock mock_space_settings")
+                .get_mut(space_id)
+            {
+                snap.children.retain(|c| c.room_id != child_room_id);
+            }
+            Ok(())
+        }
+
+        async fn reorder_space_child(
+            &self,
+            space_id: &str,
+            child_room_id: &str,
+            new_index: usize,
+        ) -> Result<(), BackendError> {
+            if let Some(ref msg) = *self
+                .fail_space_settings_op
+                .lock()
+                .expect("lock fail_space_settings_op")
+            {
+                return Err(BackendError::Protocol(msg.clone()));
+            }
+            self.recorded_space_ops
+                .lock()
+                .expect("lock recorded_space_ops")
+                .push(format!(
+                    "reorder_child:{space_id}:{child_room_id}:{new_index}"
+                ));
+            let mut map = self
+                .mock_space_settings
+                .lock()
+                .expect("lock mock_space_settings");
+            let Some(snap) = map.get_mut(space_id) else {
+                return Err(BackendError::RoomNotFound(space_id.to_owned()));
+            };
+            let entries: Vec<crate::space_order::SpaceOrderEntry<'_>> = snap
+                .children
+                .iter()
+                .map(|c| crate::space_order::SpaceOrderEntry {
+                    room_id: c.room_id.as_str(),
+                    order: c.order.as_deref(),
+                })
+                .collect();
+            let updates =
+                crate::space_order::compute_reorder_updates(&entries, child_room_id, new_index);
+            for upd in updates {
+                if let Some(child) = snap.children.iter_mut().find(|c| c.room_id == upd.room_id) {
+                    child.order = Some(upd.order);
+                }
+            }
+            snap.children.sort_by(|a, b| {
+                crate::space_order::compare_space_child_order(
+                    a.order.as_deref(),
+                    &a.room_id,
+                    b.order.as_deref(),
+                    &b.room_id,
+                )
+            });
+            Ok(())
+        }
+
+        async fn set_space_child_suggested(
+            &self,
+            space_id: &str,
+            child_room_id: &str,
+            suggested: bool,
+        ) -> Result<(), BackendError> {
+            if let Some(ref msg) = *self
+                .fail_space_settings_op
+                .lock()
+                .expect("lock fail_space_settings_op")
+            {
+                return Err(BackendError::Protocol(msg.clone()));
+            }
+            self.recorded_space_ops
+                .lock()
+                .expect("lock recorded_space_ops")
+                .push(format!(
+                    "set_suggested:{space_id}:{child_room_id}:{suggested}"
+                ));
+            if let Some(snap) = self
+                .mock_space_settings
+                .lock()
+                .expect("lock mock_space_settings")
+                .get_mut(space_id)
+            {
+                if let Some(child) = snap
+                    .children
+                    .iter_mut()
+                    .find(|c| c.room_id == child_room_id)
+                {
+                    child.suggested = suggested;
+                }
+            }
+            Ok(())
         }
 
         async fn create_room(&self, _req: CreateRoomRequest) -> Result<String, BackendError> {
@@ -2851,6 +3469,14 @@ mod tests {
             Ok("$srv_att".to_owned())
         }
 
+        async fn send_voice_note(&self, req: SendVoiceNoteRequest) -> Result<String, BackendError> {
+            self.recorded_voice_notes
+                .lock()
+                .expect("lock voice notes")
+                .push(req);
+            Ok("$srv_voice".to_owned())
+        }
+
         async fn download_attachment(
             &self,
             room_id: &str,
@@ -2896,6 +3522,63 @@ mod tests {
             Ok(crate::domain::SecretString::new("EsTc-mock-recovery-key"))
         }
 
+        async fn fetch_encryption_recovery_state(
+            &self,
+        ) -> Result<crate::domain::RecoveryStatusSnapshot, BackendError> {
+            self.recorded_e2ee_ops
+                .lock()
+                .expect("lock")
+                .push("fetch_encryption_recovery_state".to_owned());
+            Ok(crate::domain::RecoveryStatusSnapshot {
+                state: crate::domain::RecoveryStateKind::Incomplete,
+                is_cross_signing_ready: true,
+                is_backup_enabled: false,
+                is_current_device_verified: false,
+                busy: false,
+                last_error: None,
+                generated_recovery_key: None,
+            })
+        }
+
+        async fn recover_with_key(
+            &self,
+            _recovery_key: crate::domain::RedactedSecret,
+        ) -> Result<crate::domain::RecoveryStatusSnapshot, BackendError> {
+            self.recorded_e2ee_ops
+                .lock()
+                .expect("lock")
+                .push("recover_with_key".to_owned());
+            Ok(crate::domain::RecoveryStatusSnapshot {
+                state: crate::domain::RecoveryStateKind::Enabled,
+                is_cross_signing_ready: true,
+                is_backup_enabled: true,
+                is_current_device_verified: true,
+                busy: false,
+                last_error: None,
+                generated_recovery_key: None,
+            })
+        }
+
+        async fn reset_recovery_key(
+            &self,
+        ) -> Result<crate::domain::RecoveryStatusSnapshot, BackendError> {
+            self.recorded_e2ee_ops
+                .lock()
+                .expect("lock")
+                .push("reset_recovery_key".to_owned());
+            Ok(crate::domain::RecoveryStatusSnapshot {
+                state: crate::domain::RecoveryStateKind::Enabled,
+                is_cross_signing_ready: true,
+                is_backup_enabled: true,
+                is_current_device_verified: true,
+                busy: false,
+                last_error: None,
+                generated_recovery_key: Some(crate::domain::RedactedSecret::new(
+                    "EsTc-mock-reset-key",
+                )),
+            })
+        }
+
         async fn bootstrap_cross_signing(
             &self,
             _password: Option<crate::domain::SecretString>,
@@ -2903,23 +3586,39 @@ mod tests {
             Ok(())
         }
 
-        async fn request_user_verification(&self, _user_id: &str) -> Result<String, BackendError> {
+        async fn request_user_verification(&self, user_id: &str) -> Result<String, BackendError> {
+            self.recorded_e2ee_ops
+                .lock()
+                .expect("lock")
+                .push(format!("request_user_verification:{user_id}"));
             Ok("flow-mock".to_owned())
         }
 
         async fn request_device_verification(
             &self,
-            _user_id: &str,
-            _device_id: &str,
+            user_id: &str,
+            device_id: &str,
         ) -> Result<String, BackendError> {
+            self.recorded_e2ee_ops
+                .lock()
+                .expect("lock")
+                .push(format!("request_device_verification:{user_id}:{device_id}"));
             Ok("flow-mock".to_owned())
         }
 
-        async fn accept_verification(&self, _flow_id: &str) -> Result<(), BackendError> {
+        async fn accept_verification(&self, flow_id: &str) -> Result<(), BackendError> {
+            self.recorded_e2ee_ops
+                .lock()
+                .expect("lock")
+                .push(format!("accept_verification:{flow_id}"));
             Ok(())
         }
 
-        async fn confirm_sas(&self, _flow_id: &str) -> Result<(), BackendError> {
+        async fn confirm_sas(&self, flow_id: &str) -> Result<(), BackendError> {
+            self.recorded_e2ee_ops
+                .lock()
+                .expect("lock")
+                .push(format!("confirm_sas:{flow_id}"));
             Ok(())
         }
 
@@ -2927,7 +3626,11 @@ mod tests {
             Ok(())
         }
 
-        async fn cancel_verification(&self, _flow_id: &str) -> Result<(), BackendError> {
+        async fn cancel_verification(&self, flow_id: &str) -> Result<(), BackendError> {
+            self.recorded_e2ee_ops
+                .lock()
+                .expect("lock")
+                .push(format!("cancel_verification:{flow_id}"));
             Ok(())
         }
 
@@ -5009,6 +5712,465 @@ mod tests {
         })
         .await;
         assert!(state.last_error.is_none());
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits cleanly");
+    }
+
+    #[tokio::test]
+    async fn actor_dispatches_pass7a_verification_and_recovery_commands() {
+        let backend = Arc::new(MockMatrixBackend::default());
+        let (bridge, endpoints) = create_bridge();
+        let actor_handle = tokio::spawn(run_core_actor(
+            AppState::empty_logged_out(),
+            Arc::clone(&backend),
+            endpoints,
+        ));
+
+        // Login first
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Login {
+                homeserver_url: "https://matrix.org".to_owned(),
+                username: "alice".to_owned(),
+                password: crate::domain::SecretString::new("pw"),
+                store_dir: std::path::PathBuf::from("/tmp/ratrix-pass7a-test"),
+                store_passphrase: crate::domain::SecretString::new("store-pw"),
+            })
+            .await
+            .expect("send Login");
+        let _ = wait_for_actor_state(&bridge.evt_rx, |s| {
+            matches!(s.auth, crate::domain::AuthState::LoggedIn(_))
+        })
+        .await;
+
+        // 1. FetchEncryptionRecoveryState -> Incomplete
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::FetchEncryptionRecoveryState)
+            .await
+            .expect("send FetchEncryptionRecoveryState");
+        let state = wait_for_actor_state(&bridge.evt_rx, |s| {
+            !s.recovery_status.busy
+                && s.recovery_status.state == crate::domain::RecoveryStateKind::Incomplete
+        })
+        .await;
+        assert!(state.recovery_status.is_cross_signing_ready);
+
+        // 2. RecoverWithKey -> Enabled
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::RecoverWithKey {
+                recovery_key: crate::domain::RedactedSecret::new("EsTc-actor-key"),
+            })
+            .await
+            .expect("send RecoverWithKey");
+        let state = wait_for_actor_state(&bridge.evt_rx, |s| {
+            !s.recovery_status.busy
+                && s.recovery_status.state == crate::domain::RecoveryStateKind::Enabled
+                && s.recovery_status.is_backup_enabled
+                && s.recovery_status.is_current_device_verified
+        })
+        .await;
+        assert!(state.session_verified);
+
+        // 3. ResetRecoveryKey -> surfaces generated_recovery_key
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::ResetRecoveryKey)
+            .await
+            .expect("send ResetRecoveryKey");
+        let state = wait_for_actor_state(&bridge.evt_rx, |s| {
+            !s.recovery_status.busy
+                && s.recovery_status
+                    .generated_recovery_key
+                    .as_ref()
+                    .is_some_and(|k| k.as_str() == "EsTc-mock-reset-key")
+        })
+        .await;
+        assert_eq!(
+            state
+                .recovery_status
+                .generated_recovery_key
+                .as_ref()
+                .map(|k| k.as_str()),
+            Some("EsTc-mock-reset-key")
+        );
+
+        // 4. RequestDeviceVerification (device + user-level), AcceptVerification, ConfirmSasMatch, CancelVerification
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::RequestDeviceVerification {
+                user_id: "@alice:matrix.org".to_owned(),
+                device_id: "OTHERDEV".to_owned(),
+            })
+            .await
+            .expect("send RequestDeviceVerification");
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::RequestDeviceVerification {
+                user_id: "@bob:matrix.org".to_owned(),
+                device_id: String::new(),
+            })
+            .await
+            .expect("send RequestDeviceVerification empty device");
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::AcceptVerification {
+                flow_id: "flow-actor-1".to_owned(),
+            })
+            .await
+            .expect("send AcceptVerification");
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::ConfirmSasMatch {
+                flow_id: "flow-actor-1".to_owned(),
+            })
+            .await
+            .expect("send ConfirmSasMatch");
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::CancelVerification {
+                flow_id: "flow-actor-1".to_owned(),
+            })
+            .await
+            .expect("send CancelVerification");
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits cleanly");
+
+        let ops = backend.recorded_e2ee_ops.lock().expect("lock").clone();
+        assert_eq!(
+            ops,
+            vec![
+                "fetch_encryption_recovery_state",
+                "recover_with_key",
+                "reset_recovery_key",
+                "request_device_verification:@alice:matrix.org:OTHERDEV",
+                "request_user_verification:@bob:matrix.org",
+                "accept_verification:flow-actor-1",
+                "confirm_sas:flow-actor-1",
+                "cancel_verification:flow-actor-1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn actor_dispatches_space_settings_and_channel_organization_commands() {
+        let space_id = "!ops:localhost:8008".to_owned();
+        let backend = Arc::new(MockMatrixBackend::default());
+        backend.mock_space_settings.lock().expect("lock").insert(
+            space_id.clone(),
+            crate::domain::SpaceSettingsSnapshot {
+                space_id: space_id.clone(),
+                name: "Ops".to_owned(),
+                topic: "Infra".to_owned(),
+                avatar_url: None,
+                can_edit_profile: true,
+                can_manage_children: true,
+                children: Vec::new(),
+                busy: false,
+                last_error: None,
+            },
+        );
+
+        let (bridge, endpoints) = create_bridge();
+        let actor_handle = tokio::spawn(run_core_actor(
+            AppState::empty_logged_out(),
+            Arc::clone(&backend),
+            endpoints,
+        ));
+
+        // 1. FetchSpaceSettings
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::FetchSpaceSettings {
+                space_id: space_id.clone(),
+            })
+            .await
+            .expect("send FetchSpaceSettings");
+        let s1 = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.space_settings_for(&space_id).is_some_and(|ss| !ss.busy)
+        })
+        .await;
+        assert_eq!(s1.space_settings_for(&space_id).unwrap().name, "Ops");
+
+        // 2. UpdateSpaceAvatar
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::UpdateSpaceAvatar {
+                space_id: space_id.clone(),
+                data: png_bytes,
+                mime_type: "image/png".to_owned(),
+            })
+            .await
+            .expect("send UpdateSpaceAvatar");
+        let s2 = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.space_settings_for(&space_id)
+                .is_some_and(|ss| !ss.busy && ss.avatar_url.is_some())
+        })
+        .await;
+        assert!(s2
+            .space_settings_for(&space_id)
+            .unwrap()
+            .avatar_url
+            .is_some());
+
+        // 3. CreateSpaceChannel (Text + Voice)
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::CreateSpaceChannel {
+                space_id: space_id.clone(),
+                name: "general".to_owned(),
+                topic: Some("Main".to_owned()),
+                kind: crate::domain::SpaceChannelKind::Text,
+                encrypted: true,
+                suggested: true,
+            })
+            .await
+            .expect("send CreateSpaceChannel text");
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::CreateSpaceChannel {
+                space_id: space_id.clone(),
+                name: "lounge".to_owned(),
+                topic: None,
+                kind: crate::domain::SpaceChannelKind::Voice,
+                encrypted: false,
+                suggested: false,
+            })
+            .await
+            .expect("send CreateSpaceChannel voice");
+
+        // 4. AddSpaceChild
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::AddSpaceChild {
+                space_id: space_id.clone(),
+                child_room_id: "!alerts:localhost:8008".to_owned(),
+                suggested: false,
+            })
+            .await
+            .expect("send AddSpaceChild");
+
+        let s3 = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.space_settings_for(&space_id)
+                .is_some_and(|ss| !ss.busy && ss.children.len() == 3)
+        })
+        .await;
+        let ids_before: Vec<String> = s3
+            .space_settings_for(&space_id)
+            .unwrap()
+            .children
+            .iter()
+            .map(|c| c.room_id.clone())
+            .collect();
+        assert_eq!(
+            ids_before,
+            vec![
+                "!chan1:localhost:8008",
+                "!chan2:localhost:8008",
+                "!alerts:localhost:8008"
+            ]
+        );
+
+        // 5. SetSpaceChildSuggested + ReorderSpaceChild (move !alerts to index 0)
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::SetSpaceChildSuggested {
+                space_id: space_id.clone(),
+                child_room_id: "!alerts:localhost:8008".to_owned(),
+                suggested: true,
+            })
+            .await
+            .expect("send SetSpaceChildSuggested");
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::ReorderSpaceChild {
+                space_id: space_id.clone(),
+                child_room_id: "!alerts:localhost:8008".to_owned(),
+                new_index: 0,
+            })
+            .await
+            .expect("send ReorderSpaceChild");
+
+        let s4 = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.space_settings_for(&space_id).is_some_and(|ss| {
+                !ss.busy
+                    && ss
+                        .children
+                        .first()
+                        .is_some_and(|c| c.room_id == "!alerts:localhost:8008" && c.suggested)
+            })
+        })
+        .await;
+        let ids_after: Vec<String> = s4
+            .space_settings_for(&space_id)
+            .unwrap()
+            .children
+            .iter()
+            .map(|c| c.room_id.clone())
+            .collect();
+        assert_eq!(
+            ids_after,
+            vec![
+                "!alerts:localhost:8008",
+                "!chan1:localhost:8008",
+                "!chan2:localhost:8008"
+            ]
+        );
+
+        // 6. RemoveSpaceChild
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::RemoveSpaceChild {
+                space_id: space_id.clone(),
+                child_room_id: "!alerts:localhost:8008".to_owned(),
+            })
+            .await
+            .expect("send RemoveSpaceChild");
+        let s5 = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.space_settings_for(&space_id)
+                .is_some_and(|ss| !ss.busy && ss.children.len() == 2)
+        })
+        .await;
+        assert_eq!(s5.space_settings_for(&space_id).unwrap().children.len(), 2);
+
+        // 7. Backend failure sets last_error and clears busy
+        *backend.fail_space_settings_op.lock().expect("lock") =
+            Some("M_FORBIDDEN: cannot edit space".to_owned());
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::RemoveSpaceChild {
+                space_id: space_id.clone(),
+                child_room_id: "!chan1:localhost:8008".to_owned(),
+            })
+            .await
+            .expect("send failing RemoveSpaceChild");
+        let s_err = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.space_settings_for(&space_id)
+                .is_some_and(|ss| !ss.busy && ss.last_error.is_some())
+        })
+        .await;
+        assert!(s_err
+            .space_settings_for(&space_id)
+            .unwrap()
+            .last_error
+            .is_some());
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits cleanly");
+    }
+
+    #[tokio::test]
+    async fn core_actor_dispatches_room_drafts_to_sink_and_send_voice_note() {
+        let mut initial = AppState::empty_logged_out();
+        initial.auth = AuthState::LoggedIn(SessionMeta {
+            homeserver_url: "https://example.org".to_owned(),
+            user_id: "@alice:example.org".to_owned(),
+            device_id: "DEV1".to_owned(),
+            cross_signing_ready: true,
+        });
+
+        let (bridge, endpoints) = create_bridge();
+        let backend = Arc::new(MockMatrixBackend::default());
+        let media_cache = SplitMediaCache::new_ephemeral_ram_only();
+        let (draft_tx, mut draft_rx) =
+            tokio::sync::watch::channel(std::collections::BTreeMap::new());
+        let actor_handle = tokio::spawn(super::run_core_actor_with_cache_and_draft_sink(
+            initial,
+            Arc::clone(&backend),
+            media_cache,
+            endpoints,
+            Some(draft_tx),
+        ));
+
+        // 1. HydrateRoomDrafts updates AppState without triggering a redundant sink write.
+        let mut hydrated = std::collections::BTreeMap::new();
+        hydrated.insert(
+            "!r1:example.org".to_owned(),
+            crate::domain::RoomDraft {
+                body: "hydrated draft".to_owned(),
+                reply_to_event_id: None,
+            },
+        );
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::HydrateRoomDrafts { drafts: hydrated })
+            .await
+            .expect("send HydrateRoomDrafts");
+        let s1 = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_draft_for("!r1:example.org")
+                .is_some_and(|d| d.body == "hydrated draft")
+        })
+        .await;
+        assert_eq!(s1.room_drafts.len(), 1);
+        assert!(!draft_rx.has_changed().unwrap());
+
+        // 2. SetRoomDraft updates AppState and notifies the watch sink.
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::SetRoomDraft {
+                room_id: "!r1:example.org".to_owned(),
+                body: "updated draft".to_owned(),
+                reply_to_event_id: Some("$ev1".to_owned()),
+            })
+            .await
+            .expect("send SetRoomDraft");
+        draft_rx.changed().await.expect("draft sink updated");
+        assert_eq!(
+            draft_rx.borrow().get("!r1:example.org").unwrap().body,
+            "updated draft"
+        );
+
+        // 3. SendVoiceNote clears the room draft, notifies sink, and invokes backend.send_voice_note.
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::SendVoiceNote {
+                room_id: "!r1:example.org".to_owned(),
+                filename: "voice-note.wav".to_owned(),
+                mime_type: "audio/wav".to_owned(),
+                duration_ms: 1_200,
+                waveform: vec![100, 500, 1024],
+                data: vec![0x52, 0x49, 0x46, 0x46],
+                reply_to_event_id: Some("$ev1".to_owned()),
+            })
+            .await
+            .expect("send SendVoiceNote");
+        draft_rx
+            .changed()
+            .await
+            .expect("draft sink cleared on SendVoiceNote");
+        assert!(!draft_rx.borrow().contains_key("!r1:example.org"));
+
+        // Wait briefly for the spawned effect to complete.
+        for _ in 0..40 {
+            if !backend.recorded_voice_notes.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        {
+            let sent = backend.recorded_voice_notes.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].room_id, "!r1:example.org");
+            assert_eq!(sent[0].duration_ms, 1_200);
+            assert_eq!(sent[0].waveform, vec![100, 500, 1024]);
+            assert_eq!(sent[0].reply_to_event_id.as_deref(), Some("$ev1"));
+        }
 
         bridge
             .cmd_tx

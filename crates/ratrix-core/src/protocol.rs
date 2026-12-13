@@ -12,11 +12,13 @@ use std::{
 use crate::{
     cache::{CacheStats, PrivateCacheMode},
     domain::{
-        AccountDeviceItem, AccountProfileSnapshot, DmPeerStatus, HomeserverAuthDiscovery,
-        LayoutMode, PendingInvite, RecoveryState, RoomAliasAction, RoomItem, RoomJoinRuleMode,
-        RoomKind, RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomSearchResult,
-        RoomSettingsSnapshot, SecretString, SessionMeta, SpaceChildPreview, SpaceItem,
-        SyncLifecycle, TimelineEventItem, TypingUser, UserSearchResult, VerificationSession,
+        AccountDeviceItem, AccountProfileSnapshot, ActiveVerificationState, DmPeerStatus,
+        HomeserverAuthDiscovery, LayoutMode, PendingInvite, RecoveryState, RecoveryStatusSnapshot,
+        RedactedSecret, RoomAliasAction, RoomDraft, RoomItem, RoomJoinRuleMode, RoomKind,
+        RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomSearchResult,
+        RoomSettingsSnapshot, SecretString, SessionMeta, SpaceChannelKind, SpaceChildPreview,
+        SpaceItem, SpaceSettingsSnapshot, SyncLifecycle, TimelineEventItem, TypingUser,
+        UserSearchResult, VerificationSession,
     },
     image_pack::{ImagePack, ImagePackUsage},
     soundboard_pack::SoundboardPack,
@@ -98,6 +100,41 @@ pub enum CoreCommand {
     },
     FetchSpaceHierarchy {
         space_id: String,
+    },
+    FetchSpaceSettings {
+        space_id: String,
+    },
+    UpdateSpaceAvatar {
+        space_id: String,
+        data: Vec<u8>,
+        mime_type: String,
+    },
+    CreateSpaceChannel {
+        space_id: String,
+        name: String,
+        topic: Option<String>,
+        kind: SpaceChannelKind,
+        encrypted: bool,
+        suggested: bool,
+    },
+    AddSpaceChild {
+        space_id: String,
+        child_room_id: String,
+        suggested: bool,
+    },
+    RemoveSpaceChild {
+        space_id: String,
+        child_room_id: String,
+    },
+    ReorderSpaceChild {
+        space_id: String,
+        child_room_id: String,
+        new_index: usize,
+    },
+    SetSpaceChildSuggested {
+        space_id: String,
+        child_room_id: String,
+        suggested: bool,
     },
     CreateRoom {
         name: String,
@@ -205,6 +242,23 @@ pub enum CoreCommand {
         mime_type: String,
         bytes: Arc<[u8]>,
         thread_root_event_id: Option<String>,
+    },
+    SendVoiceNote {
+        room_id: String,
+        filename: String,
+        mime_type: String,
+        duration_ms: u64,
+        waveform: Vec<u16>,
+        data: Vec<u8>,
+        reply_to_event_id: Option<String>,
+    },
+    SetRoomDraft {
+        room_id: String,
+        body: String,
+        reply_to_event_id: Option<String>,
+    },
+    HydrateRoomDrafts {
+        drafts: BTreeMap<String, RoomDraft>,
     },
     DownloadAttachment {
         room_id: String,
@@ -375,6 +429,20 @@ pub enum CoreCommand {
     CancelVerification {
         flow_id: String,
     },
+    RequestDeviceVerification {
+        user_id: String,
+        device_id: String,
+    },
+    ConfirmSasMatch {
+        flow_id: String,
+    },
+    FetchEncryptionRecoveryState,
+    RecoverWithKey {
+        recovery_key: RedactedSecret,
+    },
+    ResetRecoveryKey,
+    ClearActiveVerification,
+    ClearGeneratedRecoveryKey,
 
     // --- Actor Lifecycle ---
     Shutdown,
@@ -416,8 +484,13 @@ pub enum BackendEvent {
         space_id: String,
         unjoined_rooms: Vec<SpaceChildPreview>,
     },
+    SpaceSettingsLoaded(SpaceSettingsSnapshot),
     SpaceReady {
         space_id: String,
+    },
+    SpaceChannelCreated {
+        space_id: String,
+        room_id: String,
     },
     RoomEntered {
         room_id: String,
@@ -500,11 +573,16 @@ pub enum BackendEvent {
         reason: String,
     },
     VerificationUpdated(VerificationSession),
+    ActiveVerificationUpdated {
+        state: ActiveVerificationState,
+        initiated_by_us: bool,
+    },
     EncryptionStatusChanged {
         cross_signing_ready: bool,
         verified: bool,
     },
     RecoveryStateChanged(RecoveryState),
+    RecoveryStatusUpdated(RecoveryStatusSnapshot),
     RecoveryCompleted {
         generated_key: Option<SecretString>,
     },
@@ -623,6 +701,41 @@ pub enum BackendEffect {
     },
     FetchSpaceHierarchy {
         space_id: String,
+    },
+    FetchSpaceSettings {
+        space_id: String,
+    },
+    UpdateSpaceAvatar {
+        space_id: String,
+        data: Vec<u8>,
+        mime_type: String,
+    },
+    CreateSpaceChannel {
+        space_id: String,
+        name: String,
+        topic: Option<String>,
+        kind: SpaceChannelKind,
+        encrypted: bool,
+        suggested: bool,
+    },
+    AddSpaceChild {
+        space_id: String,
+        child_room_id: String,
+        suggested: bool,
+    },
+    RemoveSpaceChild {
+        space_id: String,
+        child_room_id: String,
+    },
+    ReorderSpaceChild {
+        space_id: String,
+        child_room_id: String,
+        new_index: usize,
+    },
+    SetSpaceChildSuggested {
+        space_id: String,
+        child_room_id: String,
+        suggested: bool,
     },
     CreateRoom {
         name: String,
@@ -764,6 +877,15 @@ pub enum BackendEffect {
         bytes: Arc<[u8]>,
         thread_root_event_id: Option<String>,
     },
+    SendVoiceNote {
+        room_id: String,
+        filename: String,
+        mime_type: String,
+        duration_ms: u64,
+        waveform: Vec<u16>,
+        data: Vec<u8>,
+        reply_to_event_id: Option<String>,
+    },
     DownloadAttachment {
         room_id: String,
         event_id: String,
@@ -865,6 +987,15 @@ pub enum BackendEffect {
     CancelVerification {
         flow_id: String,
     },
+    RequestDeviceVerification {
+        user_id: String,
+        device_id: String,
+    },
+    FetchEncryptionRecoveryState,
+    RecoverWithKey {
+        recovery_key: RedactedSecret,
+    },
+    ResetRecoveryKey,
     SetPrivateCacheMode(PrivateCacheMode),
     SetPublicCacheMaxMb(u32),
     ClearPublicCache,
@@ -1033,5 +1164,45 @@ mod tests {
         let dbg_eff_del_dev = format!("{eff_del_dev:?}");
         assert!(!dbg_eff_del_dev.contains("eff-delete-device-secret-pw"));
         assert!(dbg_eff_del_dev.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redacted_secret_and_recovery_snapshot_redact_debug_and_skip_serde() {
+        use crate::domain::{RecoveryStateKind, RecoveryStatusSnapshot, RedactedSecret};
+
+        let secret = RedactedSecret::new("EsTc-super-secret-recovery-key");
+        assert_eq!(secret.as_str(), "EsTc-super-secret-recovery-key");
+        assert_eq!(format!("{secret:?}"), "[REDACTED]");
+
+        let cmd_recover = CoreCommand::RecoverWithKey {
+            recovery_key: secret.clone(),
+        };
+        let dbg_cmd = format!("{cmd_recover:?}");
+        assert!(!dbg_cmd.contains("EsTc-super-secret-recovery-key"));
+        assert!(dbg_cmd.contains("[REDACTED]"));
+
+        let eff_recover = BackendEffect::RecoverWithKey {
+            recovery_key: secret.clone(),
+        };
+        let dbg_eff = format!("{eff_recover:?}");
+        assert!(!dbg_eff.contains("EsTc-super-secret-recovery-key"));
+        assert!(dbg_eff.contains("[REDACTED]"));
+
+        let snap = RecoveryStatusSnapshot {
+            state: RecoveryStateKind::Enabled,
+            is_cross_signing_ready: true,
+            is_backup_enabled: true,
+            is_current_device_verified: true,
+            busy: false,
+            last_error: None,
+            generated_recovery_key: Some(secret),
+        };
+        let dbg_snap = format!("{snap:?}");
+        assert!(!dbg_snap.contains("EsTc-super-secret-recovery-key"));
+        assert!(dbg_snap.contains("[REDACTED]"));
+
+        let json = serde_json::to_string(&snap).expect("serialize RecoveryStatusSnapshot");
+        assert!(!json.contains("EsTc-super-secret-recovery-key"));
+        assert!(!json.contains("generated_recovery_key"));
     }
 }

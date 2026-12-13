@@ -10,7 +10,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Scrubs a mutable string buffer's backing bytes in place.
 #[inline]
@@ -71,6 +71,75 @@ impl Zeroize for SecretString {
 
 impl Drop for SecretString {
     fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// Redacting, drop-zeroizing secret wrapper for 4S recovery keys and passphrases.
+///
+/// Wraps [`Zeroizing<String>`] so backing memory is scrubbed on drop, intentionally
+/// omits `Serialize`/`Deserialize`/`Display`, and always formats as `[REDACTED]` in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedactedSecret(Zeroizing<String>);
+
+impl RedactedSecret {
+    #[inline]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(Zeroizing::new(value.into()))
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    #[inline]
+    pub fn expose(&self) -> &str {
+        self.0.as_str()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<String> for RedactedSecret {
+    #[inline]
+    fn from(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+}
+
+impl From<&str> for RedactedSecret {
+    #[inline]
+    fn from(value: &str) -> Self {
+        Self(Zeroizing::new(value.to_owned()))
+    }
+}
+
+impl From<SecretString> for RedactedSecret {
+    #[inline]
+    fn from(value: SecretString) -> Self {
+        Self::new(value.expose())
+    }
+}
+
+impl From<RedactedSecret> for SecretString {
+    #[inline]
+    fn from(value: RedactedSecret) -> Self {
+        Self::new(value.as_str())
+    }
+}
+
+impl fmt::Debug for RedactedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl Zeroize for RedactedSecret {
+    fn zeroize(&mut self) {
         self.0.zeroize();
     }
 }
@@ -204,6 +273,65 @@ impl RecoveryState {
     }
 }
 
+/// Canonical Matrix 4S Secret Storage & Key Backup state kind.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RecoveryStateKind {
+    #[default]
+    Unknown,
+    Enabled,
+    Disabled,
+    Incomplete,
+}
+
+impl RecoveryStateKind {
+    #[inline]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Unknown => "RECOVERY: UNKNOWN",
+            Self::Enabled => "RECOVERY: ENABLED",
+            Self::Disabled => "RECOVERY: DISABLED",
+            Self::Incomplete => "RECOVERY: INCOMPLETE",
+        }
+    }
+}
+
+impl From<RecoveryState> for RecoveryStateKind {
+    #[inline]
+    fn from(value: RecoveryState) -> Self {
+        match value {
+            RecoveryState::Unknown => Self::Unknown,
+            RecoveryState::Enabled => Self::Enabled,
+            RecoveryState::Disabled => Self::Disabled,
+            RecoveryState::Incomplete => Self::Incomplete,
+        }
+    }
+}
+
+impl From<RecoveryStateKind> for RecoveryState {
+    #[inline]
+    fn from(value: RecoveryStateKind) -> Self {
+        match value {
+            RecoveryStateKind::Unknown => Self::Unknown,
+            RecoveryStateKind::Enabled => Self::Enabled,
+            RecoveryStateKind::Disabled => Self::Disabled,
+            RecoveryStateKind::Incomplete => Self::Incomplete,
+        }
+    }
+}
+
+/// Unified 4S Secret Storage, Cross-Signing, and Key Backup status snapshot for UI modals.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryStatusSnapshot {
+    pub state: RecoveryStateKind,
+    pub is_cross_signing_ready: bool,
+    pub is_backup_enabled: bool,
+    pub is_current_device_verified: bool,
+    pub busy: bool,
+    pub last_error: Option<String>,
+    #[serde(skip)]
+    pub generated_recovery_key: Option<RedactedSecret>,
+}
+
 /// Single-account authentication state machine.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthState {
@@ -322,6 +450,63 @@ pub struct VerificationSession {
     pub stage: VerificationStage,
 }
 
+/// Canonical phase of an interactive SAS / cross-signing verification flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerificationPhase {
+    Requested,
+    Ready,
+    Started,
+    Confirmed,
+    Done,
+    Cancelled { reason: String },
+}
+
+/// UI-ready interactive verification state tracked on [`AppState::active_verification`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveVerificationState {
+    pub flow_id: String,
+    pub other_user_id: String,
+    pub other_device_id: Option<String>,
+    pub is_self_verification: bool,
+    pub phase: VerificationPhase,
+    pub emojis: Vec<SasEmoji>,
+    pub decimals: Option<[u16; 3]>,
+}
+
+impl ActiveVerificationState {
+    /// Projects this state into the legacy [`VerificationSession`] representation.
+    pub fn to_verification_session(&self, initiated_by_us: bool) -> VerificationSession {
+        let stage = match &self.phase {
+            VerificationPhase::Requested => VerificationStage::Requested { initiated_by_us },
+            VerificationPhase::Ready => VerificationStage::Ready,
+            VerificationPhase::Started => {
+                let emojis = if self.emojis.len() == 7 {
+                    let arr: Result<[SasEmoji; 7], _> = self.emojis.clone().try_into();
+                    arr.ok().map(Box::new)
+                } else {
+                    None
+                };
+                let decimals = self
+                    .decimals
+                    .map(|[a, b, c]| (a, b, c))
+                    .unwrap_or((0, 0, 0));
+                VerificationStage::KeysExchanged { emojis, decimals }
+            }
+            VerificationPhase::Confirmed => VerificationStage::ConfirmedWaitingPeer,
+            VerificationPhase::Done => VerificationStage::Done,
+            VerificationPhase::Cancelled { reason } => VerificationStage::Cancelled {
+                reason: reason.clone(),
+            },
+        };
+        VerificationSession {
+            flow_id: self.flow_id.clone(),
+            other_user_id: self.other_user_id.clone(),
+            other_device_id: self.other_device_id.clone(),
+            stage,
+        }
+    }
+}
+
 /// Matrix Space (or synthetic DM/ungrouped container) in the navigation rail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceItem {
@@ -372,6 +557,33 @@ pub enum RoomKind {
     Voice,
 }
 
+/// Channel modality when creating a new channel inside a Space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SpaceChannelKind {
+    Text,
+    Voice,
+}
+
+impl From<SpaceChannelKind> for RoomKind {
+    #[inline]
+    fn from(kind: SpaceChannelKind) -> Self {
+        match kind {
+            SpaceChannelKind::Text => Self::Text,
+            SpaceChannelKind::Voice => Self::Voice,
+        }
+    }
+}
+
+impl From<RoomKind> for SpaceChannelKind {
+    #[inline]
+    fn from(kind: RoomKind) -> Self {
+        match kind {
+            RoomKind::Text => Self::Text,
+            RoomKind::Voice => Self::Voice,
+        }
+    }
+}
+
 /// Membership status of the remote peer in a joined 1:1 Direct Message room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DmPeerStatus {
@@ -408,6 +620,31 @@ pub struct SpaceChildPreview {
     pub is_voice: bool,
     pub via: Vec<String>,
     pub member_count: Option<u64>,
+}
+
+/// Active `m.space.child` entry surfaced in [`SpaceSettingsSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceChildInfo {
+    pub room_id: String,
+    pub name: String,
+    pub is_voice: bool,
+    pub order: Option<String>,
+    pub suggested: bool,
+    pub via: Vec<String>,
+}
+
+/// Cached per-Space settings & child channel organization snapshot for Space Settings UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceSettingsSnapshot {
+    pub space_id: String,
+    pub name: String,
+    pub topic: String,
+    pub avatar_url: Option<String>,
+    pub can_edit_profile: bool,
+    pub can_manage_children: bool,
+    pub children: Vec<SpaceChildInfo>,
+    pub busy: bool,
+    pub last_error: Option<String>,
 }
 
 /// Extracts the localpart from a Matrix MXID (`@alice:example.org` -> `alice`).
@@ -501,6 +738,81 @@ pub fn format_user_facing_error(raw: &str) -> String {
 
 /// Maximum byte size allowed when uploading a Space avatar image (8 MiB).
 pub const MAX_SPACE_AVATAR_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum number of per-room composer drafts retained in `AppState` and persisted prefs.
+pub const MAX_ROOM_DRAFTS: usize = 256;
+
+/// Maximum UTF-8 byte length retained for a single room draft body.
+pub const MAX_ROOM_DRAFT_BODY_BYTES: usize = 16_384;
+
+/// Per-room composer draft (unsent message text + optional reply target event ID).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RoomDraft {
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub reply_to_event_id: Option<String>,
+}
+
+impl RoomDraft {
+    /// Returns `true` when the draft has no non-whitespace body and no reply target.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.body.trim().is_empty()
+            && self
+                .reply_to_event_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+    }
+
+    /// Normalizes reply target, clears whitespace-only bodies, and enforces `MAX_ROOM_DRAFT_BODY_BYTES`.
+    /// Returns `None` if the resulting draft is empty.
+    pub fn sanitized(mut self) -> Option<Self> {
+        self.reply_to_event_id = self
+            .reply_to_event_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+
+        if self.body.trim().is_empty() {
+            self.body.clear();
+        } else if self.body.len() > MAX_ROOM_DRAFT_BODY_BYTES {
+            let mut end = MAX_ROOM_DRAFT_BODY_BYTES;
+            while end > 0 && !self.body.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.body.truncate(end);
+        }
+
+        if self.body.is_empty() && self.reply_to_event_id.is_none() {
+            None
+        } else {
+            Some(self)
+        }
+    }
+}
+
+/// Normalizes a map of room drafts: trims room IDs, prunes empty entries, and caps at `MAX_ROOM_DRAFTS`.
+pub fn sanitize_room_drafts(drafts: BTreeMap<String, RoomDraft>) -> BTreeMap<String, RoomDraft> {
+    let mut cleaned = BTreeMap::new();
+    for (raw_room_id, draft) in drafts {
+        let room_id = raw_room_id.trim().to_owned();
+        if room_id.is_empty() {
+            continue;
+        }
+        if let Some(sanitized) = draft.sanitized() {
+            cleaned.insert(room_id, sanitized);
+        }
+    }
+    while cleaned.len() > MAX_ROOM_DRAFTS {
+        if let Some(first_key) = cleaned.keys().next().cloned() {
+            cleaned.remove(&first_key);
+        } else {
+            break;
+        }
+    }
+    cleaned
+}
 
 /// Maximum number of characters accepted for a user directory search term.
 pub const MAX_USER_SEARCH_QUERY_CHARS: usize = 128;
@@ -1259,6 +1571,30 @@ pub fn compute_room_settings_permissions(
         can_edit_aliases: can_send_state("m.room.canonical_alias"),
         can_enable_encryption: can_send_state("m.room.encryption"),
     }
+}
+
+/// Computes `(can_edit_profile, can_manage_children)` for a Space from the local user's
+/// power level, `state_default`, and per-state-event overrides.
+///
+/// - `can_edit_profile`: power to send `m.room.name`, `m.room.topic`, or `m.room.avatar`.
+/// - `can_manage_children`: power to send `m.space.child`.
+pub fn compute_space_settings_permissions(
+    local_power_level: i64,
+    state_default: i64,
+    event_levels: &BTreeMap<String, i64>,
+) -> (bool, bool) {
+    let can_send_state = |event_type: &str| {
+        let required = event_levels
+            .get(event_type)
+            .copied()
+            .unwrap_or(state_default);
+        local_power_level >= required
+    };
+    let can_edit_profile = can_send_state("m.room.name")
+        || can_send_state("m.room.topic")
+        || can_send_state("m.room.avatar");
+    let can_manage_children = can_send_state("m.space.child");
+    (can_edit_profile, can_manage_children)
 }
 
 /// Active typing participant in a room (`m.typing`).
@@ -2263,6 +2599,53 @@ mod tests {
         };
         let json = serde_json::to_string(&snapshot).unwrap();
         let decoded: RoomSettingsSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, snapshot);
+    }
+
+    #[test]
+    fn space_settings_snapshot_serde_and_permissions() {
+        let mut overrides = BTreeMap::new();
+        assert_eq!(
+            compute_space_settings_permissions(50, 50, &overrides),
+            (true, true)
+        );
+        assert_eq!(
+            compute_space_settings_permissions(0, 50, &overrides),
+            (false, false)
+        );
+        overrides.insert("m.space.child".to_owned(), 75);
+        assert_eq!(
+            compute_space_settings_permissions(50, 50, &overrides),
+            (true, false)
+        );
+        overrides.insert("m.room.name".to_owned(), 100);
+        overrides.insert("m.room.topic".to_owned(), 100);
+        overrides.insert("m.room.avatar".to_owned(), 50);
+        assert_eq!(
+            compute_space_settings_permissions(50, 50, &overrides),
+            (true, false)
+        );
+
+        let snapshot = SpaceSettingsSnapshot {
+            space_id: "!space:matrix.org".to_owned(),
+            name: "Ops".to_owned(),
+            topic: "Infra".to_owned(),
+            avatar_url: Some("mxc://matrix.org/space".to_owned()),
+            can_edit_profile: true,
+            can_manage_children: true,
+            children: vec![SpaceChildInfo {
+                room_id: "!general:matrix.org".to_owned(),
+                name: "general".to_owned(),
+                is_voice: false,
+                order: Some("O".to_owned()),
+                suggested: true,
+                via: vec!["matrix.org".to_owned()],
+            }],
+            busy: false,
+            last_error: None,
+        };
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let decoded: SpaceSettingsSnapshot = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, snapshot);
     }
 

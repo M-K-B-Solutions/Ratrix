@@ -53,6 +53,9 @@ pub enum MediaValidationError {
 
     #[error("bounded frame queue capacity must be at least 1")]
     InvalidQueueCapacity,
+
+    #[error("screenshare audio gain must be finite and within 0.0..=2.0 (got {gain_str})")]
+    InvalidGain { gain_str: String },
 }
 
 /// Runtime errors surfaced by capture, portal, hotkey, and probing backends.

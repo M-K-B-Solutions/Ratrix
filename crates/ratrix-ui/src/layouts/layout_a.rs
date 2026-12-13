@@ -16,14 +16,19 @@ use ratrix_core::{
 use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
+    composer_state::should_show_room_draft_badge,
     layouts::shared::{
         format_room_label, render_bottom_user_bar, render_pending_invites_section,
-        render_room_chat_pane, render_sidebar_section, CallUiVisibility,
+        render_room_chat_pane, render_sidebar_quick_switcher_trigger, render_sidebar_section,
+        CallUiVisibility,
     },
     shell::RatrixShell,
     style::{mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb, mono_toggle_button},
     timeline_state::derive_monogram_initials,
-    views::call_stage::{collect_call_participants, CallParticipantBadge},
+    views::{
+        call_stage::{collect_call_participants, CallParticipantBadge},
+        participant_mixer::render_sidebar_voice_participant_row,
+    },
 };
 
 pub fn render_layout_a(
@@ -35,11 +40,14 @@ pub fn render_layout_a(
     let active_space_id = state.active_space_id.clone();
     let active_room_id = state.active_room_id.clone();
     let active_space_title = resolve_sidebar_space_title(&active_space_id, state.active_space());
+    let active_space_title_for_menu = active_space_title.clone();
+    let active_space_id_for_menu = active_space_id.clone();
 
     let has_pending_invites = !state.pending_invites.is_empty();
     let dm_modal_open = shell.is_dm_modal_open();
     let create_space_modal_open = shell.is_create_space_modal_open();
-    let customize_space_modal_open = shell.is_customize_space_modal_open();
+    let space_header_active = shell.is_space_header_actions_menu_open(&active_space_id)
+        || shell.is_space_settings_modal_open();
     let show_customize_space =
         should_show_customize_space_button(&active_space_id, state.active_space());
 
@@ -148,6 +156,10 @@ pub fn render_layout_a(
         })
         .unwrap_or_else(|| "You".to_owned());
     let local_speaking = shell.mic_meter().gate_open;
+    let open_mixer_participant_id = shell
+        .participant_mixer_popover
+        .as_ref()
+        .map(|p| p.participant_id.clone());
     let room_modal_open = shell.is_room_modal_open();
 
     let pending_invites_section =
@@ -158,9 +170,14 @@ pub fn render_layout_a(
         .iter()
         .map(|inv| inv.room_id.as_str())
         .collect();
-    let active_space_rooms = state
-        .rooms_for_active_space()
-        .filter(|r| !(r.is_invited && pending_invite_ids.contains(r.id.as_str())));
+    let active_space_rooms = ordered_rooms_for_space(
+        &active_space_id,
+        state.active_space(),
+        &state.rooms,
+        is_dm_view,
+    )
+    .into_iter()
+    .filter(|r| !(r.is_invited && pending_invite_ids.contains(r.id.as_str())));
 
     let unjoined_previews = state.unjoined_rooms_for_space(&active_space_id);
     let section_specs = partition_sidebar_sections_with_unjoined(
@@ -176,6 +193,8 @@ pub fn render_layout_a(
             let rows: Vec<AnyElement> = if section.is_empty() {
                 let empty_label = if header == "DIRECT MESSAGES" {
                     "No direct messages yet"
+                } else if header == "CHANNELS" {
+                    "No channels yet"
                 } else {
                     "No rooms yet"
                 };
@@ -190,6 +209,12 @@ pub fn render_layout_a(
                         } else {
                             let is_muted = state.room_notification_mode_for(&room.id)
                                 == RoomNotificationMode::Muted;
+                            let has_draft = should_show_room_draft_badge(
+                                &room.id,
+                                &active_room_id,
+                                room.is_invited,
+                                state.room_draft_for(&room.id),
+                            );
                             if room.kind == RoomKind::Voice {
                                 let participants = collect_call_participants(
                                     &room.id,
@@ -202,13 +227,15 @@ pub fn render_layout_a(
                                     room,
                                     &active_room_id,
                                     is_muted,
+                                    has_draft,
                                     call_active,
                                     active_call_room_id.as_deref(),
                                     &participants,
+                                    open_mixer_participant_id.as_deref(),
                                     cx,
                                 )
                             } else {
-                                render_text_room_row(room, &active_room_id, is_muted, cx)
+                                render_text_room_row(room, &active_room_id, is_muted, has_draft, cx)
                             }
                         }
                     })
@@ -228,7 +255,7 @@ pub fn render_layout_a(
                 "DIRECT MESSAGES" if is_dm_view => {
                     Some(render_new_dm_plus_button(dm_modal_open, cx))
                 }
-                "ROOMS" => Some(render_add_room_plus_button(room_modal_open, cx)),
+                "ROOMS" | "CHANNELS" => Some(render_add_room_plus_button(room_modal_open, cx)),
                 _ => None,
             };
             render_sidebar_section(header, trailing, rows)
@@ -248,6 +275,7 @@ pub fn render_layout_a(
         is_voice_room,
     );
     let bottom_bar = render_bottom_user_bar(shell, "layout-a", call_vis, cx);
+    let quick_switcher_open = shell.is_quick_jump_open();
     let main_chat_pane = render_room_chat_pane(shell, false, window, cx);
 
     div()
@@ -334,19 +362,32 @@ pub fn render_layout_a(
                                 mono_toggle_button(
                                     "layout-a-customize-space-btn",
                                     "[*]",
-                                    customize_space_modal_open,
+                                    space_header_active,
                                 )
                                 .px(px(6.0))
                                 .py(px(1.0))
                                 .flex_shrink_0()
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.open_customize_space_modal(window, cx);
-                                    },
-                                )),
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_space_header_actions_menu(
+                                            active_space_id_for_menu.clone(),
+                                            active_space_title_for_menu.clone(),
+                                            f32::from(ev.position.x),
+                                            f32::from(ev.position.y),
+                                            cx,
+                                        );
+                                    }),
+                                ),
                             )
                         }),
                 )
+                .child(render_sidebar_quick_switcher_trigger(
+                    "layout-a-quick-switcher-btn",
+                    quick_switcher_open,
+                    cx,
+                ))
                 // Channel tree scroll container
                 .child(
                     div()
@@ -521,6 +562,40 @@ fn render_create_space_tile(is_open: bool, cx: &mut Context<RatrixShell>) -> Any
         .into_any_element()
 }
 
+/// Orders rooms for the active Space sidebar in exact MSC1772 `SpaceItem::child_room_ids` order,
+/// appending any fallback rooms whose `space_id == active_space_id` if not already listed.
+pub fn ordered_rooms_for_space<'a>(
+    active_space_id: &str,
+    active_space: Option<&SpaceItem>,
+    rooms: &'a [RoomItem],
+    is_dm_view: bool,
+) -> Vec<&'a RoomItem> {
+    if is_dm_view || active_space_id.is_empty() || active_space_id == SYNTHETIC_DM_SPACE_ID {
+        return rooms
+            .iter()
+            .filter(|r| r.space_id == active_space_id)
+            .collect();
+    }
+
+    let mut ordered = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(space) = active_space {
+        for child_id in &space.child_room_ids {
+            if let Some(room) = rooms.iter().find(|r| &r.id == child_id) {
+                if seen.insert(room.id.as_str()) {
+                    ordered.push(room);
+                }
+            }
+        }
+    }
+    for room in rooms {
+        if room.space_id == active_space_id && seen.insert(room.id.as_str()) {
+            ordered.push(room);
+        }
+    }
+    ordered
+}
+
 fn partition_space_rail(spaces: &[SpaceItem]) -> (Vec<&SpaceItem>, Vec<&SpaceItem>) {
     let mut dm_spaces = Vec::new();
     let mut regular_spaces = Vec::new();
@@ -536,42 +611,32 @@ fn partition_space_rail(spaces: &[SpaceItem]) -> (Vec<&SpaceItem>, Vec<&SpaceIte
 
 /// Partitioned sidebar section pairing joined rooms with optional unjoined Space child previews.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct SidebarSection<'a> {
-    pub(crate) header: &'static str,
-    pub(crate) joined: Vec<&'a RoomItem>,
-    pub(crate) unjoined: Vec<&'a SpaceChildPreview>,
+pub struct SidebarSection<'a> {
+    pub header: &'static str,
+    pub joined: Vec<&'a RoomItem>,
+    pub unjoined: Vec<&'a SpaceChildPreview>,
 }
 
 impl SidebarSection<'_> {
     #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.joined.is_empty() && self.unjoined.is_empty()
     }
 }
 
-/// Splits unjoined Space child previews into `(text_previews, voice_previews)` for a real Space.
+/// Returns unjoined Space child previews for a real Space in server/MSC1772 order.
 ///
-/// Returns empty vectors when viewing Direct Messages (`SYNTHETIC_DM_SPACE_ID` or synthetic DM
+/// Returns an empty vector when viewing Direct Messages (`SYNTHETIC_DM_SPACE_ID` or synthetic DM
 /// bucket) or when `active_space_id` is empty.
-pub(crate) fn partition_unjoined_space_previews<'a>(
+pub(crate) fn collect_unjoined_space_previews<'a>(
     active_space_id: &str,
     is_dm_view: bool,
     previews: &'a [SpaceChildPreview],
-) -> (Vec<&'a SpaceChildPreview>, Vec<&'a SpaceChildPreview>) {
+) -> Vec<&'a SpaceChildPreview> {
     if is_dm_view || active_space_id.is_empty() || active_space_id == SYNTHETIC_DM_SPACE_ID {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
-
-    let mut text = Vec::new();
-    let mut voice = Vec::new();
-    for preview in previews {
-        if preview.is_voice {
-            voice.push(preview);
-        } else {
-            text.push(preview);
-        }
-    }
-    (text, voice)
+    previews.iter().collect()
 }
 
 #[inline]
@@ -583,7 +648,7 @@ pub(crate) fn format_unjoined_preview_label(preview: &SpaceChildPreview) -> Stri
     }
 }
 
-pub(crate) fn partition_sidebar_sections_with_unjoined<'a>(
+pub fn partition_sidebar_sections_with_unjoined<'a>(
     active_space_id: &str,
     is_dm_view: bool,
     rooms: impl Iterator<Item = &'a RoomItem>,
@@ -602,15 +667,10 @@ pub(crate) fn partition_sidebar_sections_with_unjoined<'a>(
             } else {
                 second_group.push(room);
             }
-        } else if room.kind == RoomKind::Text {
-            first_group.push(room);
         } else {
-            second_group.push(room);
+            first_group.push(room);
         }
     }
-
-    let (unjoined_text, unjoined_voice) =
-        partition_unjoined_space_previews(active_space_id, is_dm_view, unjoined_previews);
 
     let mut sections = Vec::new();
     if !invited.is_empty() {
@@ -636,17 +696,14 @@ pub(crate) fn partition_sidebar_sections_with_unjoined<'a>(
         }
     } else {
         sections.push(SidebarSection {
-            header: "ROOMS",
+            header: "CHANNELS",
             joined: first_group,
-            unjoined: unjoined_text,
+            unjoined: collect_unjoined_space_previews(
+                active_space_id,
+                is_dm_view,
+                unjoined_previews,
+            ),
         });
-        if !second_group.is_empty() || !unjoined_voice.is_empty() {
-            sections.push(SidebarSection {
-                header: "VOICE",
-                joined: second_group,
-                unjoined: unjoined_voice,
-            });
-        }
     }
     sections
 }
@@ -708,6 +765,7 @@ fn render_text_room_row(
     room: &RoomItem,
     active_room_id: &str,
     is_muted: bool,
+    has_draft: bool,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let is_active = room.id == active_room_id;
@@ -808,6 +866,18 @@ fn render_text_room_row(
                             .child("Plain"),
                     )
                 })
+                .when(has_draft, |meta| {
+                    meta.child(
+                        div()
+                            .px(px(spacing::SPACE_MICRO))
+                            .border_1()
+                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                            .child("[DRAFT]"),
+                    )
+                })
                 .when(is_muted, |meta| {
                     meta.child(
                         div()
@@ -841,13 +911,16 @@ fn render_text_room_row(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_voice_room_row(
     room: &RoomItem,
     active_room_id: &str,
     is_muted: bool,
+    has_draft: bool,
     call_active: bool,
     active_call_room_id: Option<&str>,
     participants: &[CallParticipantBadge],
+    open_mixer_participant_id: Option<&str>,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let is_active = room.id == active_room_id;
@@ -929,6 +1002,19 @@ fn render_voice_room_row(
                 })
                 .child(SharedString::from(label)),
         )
+        .when(has_draft, |row| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(spacing::SPACE_MICRO))
+                    .border_1()
+                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_2XS))
+                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                    .child("[DRAFT]"),
+            )
+        })
         .when(is_muted, |row| {
             row.child(
                 div()
@@ -966,80 +1052,14 @@ fn render_voice_room_row(
     let participant_rows: Vec<AnyElement> = participants
         .iter()
         .map(|p| {
-            let dot = if p.is_speaking { "●" } else { "○" };
-            let text_col = if p.is_speaking {
-                palette::PURE_WHITE
-            } else {
-                palette::TEXT_SECONDARY
-            };
-            div()
-                .id(SharedString::from(format!(
-                    "layout-a-voice-peer-{}-{}",
-                    room.id, p.key
-                )))
-                .px(px(spacing::SPACE_1))
-                .py(px(2.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(spacing::SPACE_1))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .gap(px(spacing::SPACE_1))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_2XS))
-                                .text_color(mono_rgb(text_col))
-                                .child(dot),
-                        )
-                        .child(mono_avatar_tile(p.initials.clone(), 18.0))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_XS))
-                                .when(p.is_speaking, |el| el.font_weight(FontWeight::BOLD))
-                                .text_color(mono_rgb(text_col))
-                                .child(SharedString::from(p.display_name.clone())),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(spacing::SPACE_1))
-                        .flex_shrink_0()
-                        .when(p.is_muted, |badges| {
-                            badges.child(
-                                div()
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_2XS))
-                                    .text_color(mono_rgb(palette::TEXT_MUTED))
-                                    .child("MUTED"),
-                            )
-                        })
-                        .when(p.is_sharing_screen, |badges| {
-                            badges.child(
-                                div()
-                                    .px(px(3.0))
-                                    .bg(mono_rgb(palette::PURE_WHITE))
-                                    .text_color(mono_rgb(palette::INVERT_FG))
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_2XS))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("LIVE"),
-                            )
-                        }),
-                )
-                .into_any_element()
+            render_sidebar_voice_participant_row(
+                "layout-a",
+                &room.id,
+                p,
+                open_mixer_participant_id == Some(p.key.as_str()),
+                false,
+                cx,
+            )
         })
         .collect();
 
@@ -1235,40 +1255,85 @@ mod tests {
     }
 
     #[test]
-    fn space_view_always_exposes_rooms_section_and_separates_voice() {
-        // 0 rooms still exposes ROOMS cleanly so users can click '+'.
+    fn space_view_renders_single_unified_channels_section_preserving_order() {
+        // 0 rooms still exposes CHANNELS cleanly so users can click '+'.
         let empty: [RoomItem; 0] = [];
         let empty_sections = partition_sidebar_sections(false, empty.iter());
         assert_eq!(empty_sections.len(), 1);
-        assert_eq!(empty_sections[0].0, "ROOMS");
+        assert_eq!(empty_sections[0].0, "CHANNELS");
         assert!(empty_sections[0].1.is_empty());
 
-        // Text-only space omits empty VOICE section.
+        // Text-only space uses CHANNELS.
         let text_only = [make_room("general", RoomKind::Text, false, false)];
         let sections_text = partition_sidebar_sections(false, text_only.iter());
         let headers_text: Vec<&str> = sections_text.iter().map(|(h, _)| *h).collect();
-        assert_eq!(headers_text, vec!["ROOMS"]);
+        assert_eq!(headers_text, vec!["CHANNELS"]);
         assert_eq!(sections_text[0].1.len(), 1);
 
-        // Voice-only space still exposes empty ROOMS above VOICE.
+        // Voice-only space uses CHANNELS.
         let voice_only = [make_room("Lounge", RoomKind::Voice, false, false)];
         let sections_voice = partition_sidebar_sections(false, voice_only.iter());
         let headers_voice: Vec<&str> = sections_voice.iter().map(|(h, _)| *h).collect();
-        assert_eq!(headers_voice, vec!["ROOMS", "VOICE"]);
-        assert!(sections_voice[0].1.is_empty());
-        assert_eq!(sections_voice[1].1.len(), 1);
+        assert_eq!(headers_voice, vec!["CHANNELS"]);
+        assert_eq!(sections_voice[0].1.len(), 1);
 
-        // Mixed text and voice cleanly separate into ROOMS and VOICE.
+        // Mixed text and voice remain in exact input order inside a single CHANNELS section.
         let mixed = [
-            make_room("general", RoomKind::Text, false, false),
             make_room("Lounge", RoomKind::Voice, false, false),
+            make_room("general", RoomKind::Text, false, false),
             make_room("dev", RoomKind::Text, false, false),
         ];
         let sections_mixed = partition_sidebar_sections(false, mixed.iter());
         let headers_mixed: Vec<&str> = sections_mixed.iter().map(|(h, _)| *h).collect();
-        assert_eq!(headers_mixed, vec!["ROOMS", "VOICE"]);
-        assert_eq!(sections_mixed[0].1.len(), 2);
-        assert_eq!(sections_mixed[1].1.len(), 1);
+        assert_eq!(headers_mixed, vec!["CHANNELS"]);
+        let names: Vec<&str> = sections_mixed[0]
+            .1
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Lounge", "general", "dev"]);
+    }
+
+    #[test]
+    fn space_unified_channels_preserves_msc1772_voice_before_text_order() {
+        let mut space = make_space("!ops:example.org", "Ops", "OP", false);
+        space.child_room_ids = vec![
+            "!voice-stage:example.org".to_owned(),
+            "!general:example.org".to_owned(),
+        ];
+
+        let mut text_room = make_room("general", RoomKind::Text, false, false);
+        text_room.id = "!general:example.org".to_owned();
+        text_room.space_id = "!ops:example.org".to_owned();
+
+        let mut voice_room = make_room("Voice Stage", RoomKind::Voice, false, false);
+        voice_room.id = "!voice-stage:example.org".to_owned();
+        voice_room.space_id = "!ops:example.org".to_owned();
+
+        // Store rooms as [Text, Voice] in `state.rooms` to prove `child_room_ids` governs order.
+        let rooms = vec![text_room, voice_room];
+        let ordered = ordered_rooms_for_space("!ops:example.org", Some(&space), &rooms, false);
+        let sections = partition_sidebar_sections_with_unjoined(
+            "!ops:example.org",
+            false,
+            ordered.into_iter(),
+            &[],
+        );
+
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].header, "CHANNELS");
+        let channel_kinds_and_ids: Vec<(RoomKind, &str)> = sections[0]
+            .joined
+            .iter()
+            .map(|r| (r.kind, r.id.as_str()))
+            .collect();
+        assert_eq!(
+            channel_kinds_and_ids,
+            vec![
+                (RoomKind::Voice, "!voice-stage:example.org"),
+                (RoomKind::Text, "!general:example.org"),
+            ]
+        );
     }
 
     #[test]
@@ -1311,25 +1376,51 @@ mod tests {
     }
 
     #[test]
-    fn real_space_unjoined_previews_split_text_and_voice_and_control_section_visibility() {
+    fn ordered_rooms_for_space_follows_msc1772_child_room_ids_order() {
+        let mut space = make_space("!ops:example.org", "Ops", "OP", false);
+        space.child_room_ids = vec![
+            "!second:example.org".to_owned(),
+            "!first:example.org".to_owned(),
+        ];
+
+        let mut r1 = make_room("first", RoomKind::Text, false, false);
+        r1.id = "!first:example.org".to_owned();
+        r1.space_id = "!ops:example.org".to_owned();
+        let mut r2 = make_room("second", RoomKind::Text, false, false);
+        r2.id = "!second:example.org".to_owned();
+        r2.space_id = "!ops:example.org".to_owned();
+        let mut r3 = make_room("extra", RoomKind::Voice, false, false);
+        r3.id = "!extra:example.org".to_owned();
+        r3.space_id = "!ops:example.org".to_owned();
+
+        let rooms = vec![r1, r2, r3];
+        let ordered = ordered_rooms_for_space("!ops:example.org", Some(&space), &rooms, false);
+        let ids: Vec<&str> = ordered.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "!second:example.org",
+                "!first:example.org",
+                "!extra:example.org"
+            ]
+        );
+    }
+
+    #[test]
+    fn real_space_unjoined_previews_populate_unified_channels_section_in_order() {
         let space_id = "!ops:example.org";
         let previews = [
-            make_preview(space_id, "general", false),
             make_preview(space_id, "lounge", true),
+            make_preview(space_id, "general", false),
             make_preview(space_id, "alerts", false),
         ];
 
-        let (unjoined_text, unjoined_voice) =
-            partition_unjoined_space_previews(space_id, false, &previews);
-        assert_eq!(unjoined_text.len(), 2);
-        assert_eq!(unjoined_text[0].name, "general");
-        assert_eq!(unjoined_text[1].name, "alerts");
-        assert_eq!(format_unjoined_preview_label(unjoined_text[0]), "# general");
-        assert_eq!(unjoined_voice.len(), 1);
-        assert_eq!(unjoined_voice[0].name, "lounge");
-        assert_eq!(format_unjoined_preview_label(unjoined_voice[0]), "◈ lounge");
+        let collected = collect_unjoined_space_previews(space_id, false, &previews);
+        assert_eq!(collected.len(), 3);
+        assert_eq!(format_unjoined_preview_label(collected[0]), "◈ lounge");
+        assert_eq!(format_unjoined_preview_label(collected[1]), "# general");
+        assert_eq!(format_unjoined_preview_label(collected[2]), "# alerts");
 
-        // When only unjoined voice previews exist, VOICE stays visible and ROOMS remains empty.
         let empty_joined: [RoomItem; 0] = [];
         let voice_only_previews = [make_preview(space_id, "war-room", true)];
         let voice_sections = partition_sidebar_sections_with_unjoined(
@@ -1339,14 +1430,11 @@ mod tests {
             &voice_only_previews,
         );
         let voice_headers: Vec<&str> = voice_sections.iter().map(|s| s.header).collect();
-        assert_eq!(voice_headers, vec!["ROOMS", "VOICE"]);
-        assert!(voice_sections[0].is_empty());
-        assert!(voice_sections[1].joined.is_empty());
-        assert_eq!(voice_sections[1].unjoined.len(), 1);
-        assert_eq!(voice_sections[1].unjoined[0].name, "war-room");
+        assert_eq!(voice_headers, vec!["CHANNELS"]);
+        assert!(voice_sections[0].joined.is_empty());
+        assert_eq!(voice_sections[0].unjoined.len(), 1);
+        assert_eq!(voice_sections[0].unjoined[0].name, "war-room");
 
-        // When unjoined text previews exist with zero joined text rooms, ROOMS is non-empty
-        // (hiding the "No rooms yet" empty-state note) and VOICE stays hidden.
         let text_only_previews = [make_preview(space_id, "announcements", false)];
         let text_sections = partition_sidebar_sections_with_unjoined(
             space_id,
@@ -1355,7 +1443,7 @@ mod tests {
             &text_only_previews,
         );
         let text_headers: Vec<&str> = text_sections.iter().map(|s| s.header).collect();
-        assert_eq!(text_headers, vec!["ROOMS"]);
+        assert_eq!(text_headers, vec!["CHANNELS"]);
         assert!(text_sections[0].joined.is_empty());
         assert_eq!(text_sections[0].unjoined.len(), 1);
         assert!(!text_sections[0].is_empty());
@@ -1368,21 +1456,17 @@ mod tests {
             make_preview(SYNTHETIC_DM_SPACE_ID, "lounge", true),
         ];
 
-        let (dm_text, dm_voice) =
-            partition_unjoined_space_previews(SYNTHETIC_DM_SPACE_ID, true, &previews);
-        assert!(dm_text.is_empty());
-        assert!(dm_voice.is_empty());
+        let dm_previews = collect_unjoined_space_previews(SYNTHETIC_DM_SPACE_ID, true, &previews);
+        assert!(dm_previews.is_empty());
 
         // Even if is_dm_view were passed as false, SYNTHETIC_DM_SPACE_ID and empty space IDs
         // never expose unjoined Space previews.
-        let (synthetic_text, synthetic_voice) =
-            partition_unjoined_space_previews(SYNTHETIC_DM_SPACE_ID, false, &previews);
-        assert!(synthetic_text.is_empty());
-        assert!(synthetic_voice.is_empty());
+        let synthetic_previews =
+            collect_unjoined_space_previews(SYNTHETIC_DM_SPACE_ID, false, &previews);
+        assert!(synthetic_previews.is_empty());
 
-        let (empty_text, empty_voice) = partition_unjoined_space_previews("", false, &previews);
-        assert!(empty_text.is_empty());
-        assert!(empty_voice.is_empty());
+        let empty_previews = collect_unjoined_space_previews("", false, &previews);
+        assert!(empty_previews.is_empty());
 
         let dms = [make_room("Sam", RoomKind::Text, true, false)];
         let sections = partition_sidebar_sections_with_unjoined(

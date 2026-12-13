@@ -1,12 +1,13 @@
 //! Bounded channel protocol enums (`RtcCommand`, `RtcEvent`, `RtcEffect`, `RtcInternalEvent`)
 //! connecting `ratrix-ui` (GPUI foreground) and `ratrix-rtc` (background Tokio runtime).
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use ratrix_media::{AudioLevel, FrameReceiver, RawVideoFrame};
 
 use crate::{
     encoder::{ResolvedScreensharePlan, ScreenshareConfig},
+    mixer::{AudioTrackRole, ParticipantVolumeOverride},
     signalling::{CallMemberRecord, LivekitFocusSpec},
     soundboard::SoundboardPlayPayload,
     state::RtcState,
@@ -74,6 +75,9 @@ pub enum RtcCommand {
     StartScreenshare(ScreenshareConfig),
     UpdateScreenshare(ScreenshareConfig),
     StopScreenshare,
+    SetScreenshareAudioEnabled {
+        enabled: bool,
+    },
     /// Toggles zero-copy/zero-overhead cloning of local screenshare frames for UI preview.
     SetLocalScreensharePreviewEnabled(bool),
     SetParticipantVoiceVolume {
@@ -86,11 +90,19 @@ pub enum RtcCommand {
     },
     SetParticipantStreamVolume {
         participant_id: String,
-        volume: f32,
+        stream: AudioTrackRole,
+        gain: f32,
     },
     SetParticipantStreamMuted {
         participant_id: String,
+        stream: AudioTrackRole,
         muted: bool,
+    },
+    ResetParticipantVolumes {
+        participant_id: String,
+    },
+    HydrateParticipantVolumes {
+        overrides: HashMap<String, ParticipantVolumeOverride>,
     },
     PlaySoundboardClip {
         url: String,
@@ -234,6 +246,9 @@ pub enum RtcEffect {
         restart: bool,
     },
     StopScreenshare,
+    SetScreenshareAudioEnabled {
+        enabled: bool,
+    },
     SetLocalScreensharePreviewEnabled(bool),
     SyncPlaybackMixerState,
     PublishSoundboardPlay {
@@ -275,6 +290,9 @@ pub enum RtcInternalEvent {
     },
     RemoteScreenshareAudioState {
         participant_id: String,
+        active: bool,
+    },
+    LocalScreenshareAudioState {
         active: bool,
     },
     RemoteParticipantSpeaking {

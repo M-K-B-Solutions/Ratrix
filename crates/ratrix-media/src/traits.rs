@@ -23,6 +23,11 @@ pub(crate) trait SessionController: Send + Sync {
     /// Must never block (safe inside `Drop`).
     fn signal_stop(&self);
 
+    /// Synchronously signals stop and joins any worker thread (for non-async teardown / Drop outside Tokio).
+    fn stop_blocking(&mut self) {
+        self.signal_stop();
+    }
+
     /// Asynchronously stops the OS stream / portal session and joins worker threads.
     fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = Result<(), MediaError>> + Send + '_>>;
 }
@@ -277,6 +282,14 @@ impl AudioCaptureSession {
             ctrl.stop_async().await
         } else {
             Ok(())
+        }
+    }
+
+    /// Synchronously signals stop and joins the capture worker thread (do not call from Tokio/GPUI foreground threads).
+    pub fn stop_blocking(&mut self) {
+        self.receiver.take();
+        if let Some(mut ctrl) = self.controller.take() {
+            ctrl.stop_blocking();
         }
     }
 }
