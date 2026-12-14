@@ -1,4 +1,4 @@
-id: dev.ratrix.Ratrix
+id: io.github.m_k_b_solutions.Ratrix
 runtime: org.freedesktop.Platform
 runtime-version: '24.08'
 sdk: org.freedesktop.Sdk
@@ -18,15 +18,15 @@ modules:
     buildsystem: simple
     build-commands:
       - install -Dm755 ratrix /app/bin/ratrix
-      - install -Dm644 dev.ratrix.Ratrix.desktop /app/share/applications/dev.ratrix.Ratrix.desktop
-      - install -Dm644 dev.ratrix.Ratrix.metainfo.xml /app/share/metainfo/dev.ratrix.Ratrix.metainfo.xml
-      - install -Dm644 assets/icons/ratrix.svg /app/share/icons/hicolor/scalable/apps/dev.ratrix.Ratrix.svg
+      - install -Dm644 io.github.m_k_b_solutions.Ratrix.desktop /app/share/applications/io.github.m_k_b_solutions.Ratrix.desktop
+      - install -Dm644 io.github.m_k_b_solutions.Ratrix.metainfo.xml /app/share/metainfo/io.github.m_k_b_solutions.Ratrix.metainfo.xml
+      - install -Dm644 assets/icons/ratrix.svg /app/share/icons/hicolor/scalable/apps/io.github.m_k_b_solutions.Ratrix.svg
       - |
         for size in 16 24 32 48 64 128 256 512; do
-          install -Dm644 "assets/icons/ratrix-${size}.png" "/app/share/icons/hicolor/${size}x${size}/apps/dev.ratrix.Ratrix.png"
+          install -Dm644 "assets/icons/ratrix-${size}.png" "/app/share/icons/hicolor/${size}x${size}/apps/io.github.m_k_b_solutions.Ratrix.png"
         done
-      - install -Dm644 LICENSE-MIT /app/share/licenses/ratrix/LICENSE-MIT
-      - install -Dm644 LICENSE-APACHE /app/share/licenses/ratrix/LICENSE-APACHE
+      - install -Dm644 LICENSE-MIT "$FLATPAK_DEST/share/licenses/$FLATPAK_ID/ratrix/LICENSE-MIT"
+      - install -Dm644 LICENSE-APACHE "$FLATPAK_DEST/share/licenses/$FLATPAK_ID/ratrix/LICENSE-APACHE"
     sources:
       - type: archive
         url: https://github.com/M-K-B-Solutions/Ratrix/releases/download/v0.3.2/ratrix-v0.3.2-x86_64-linux.tar.gz
@@ -38,6 +38,6 @@ modules:
           url-query: .assets[] | select(.name | test("^ratrix-v.*-x86_64-linux\\.tar\\.gz$")) | .browser_download_url
           is-main-source: true
       - type: file
-        path: dev.ratrix.Ratrix.desktop
+        path: io.github.m_k_b_solutions.Ratrix.desktop
       - type: file
-        path: dev.ratrix.Ratrix.metainfo.xml
+        path: io.github.m_k_b_solutions.Ratrix.metainfo.xml

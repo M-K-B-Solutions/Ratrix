@@ -88,18 +88,26 @@ Profiled on Linux (Wayland + PipeWire) with `scripts/perf_profile.py` and `scrip
 - **Keyring:** Secret Service daemon (`gnome-keyring` or `kwallet`) for encrypted session and private media storage.
 - **Optional NVIDIA NVENC:** Proprietary NVIDIA driver (`libcuda` / `libnvcuvid`, loaded dynamically at runtime; pre-built Linux release binaries ship with NVENC enabled).
 
-### Arch / CachyOS (AUR)
+### Flatpak (Flathub)
 
 ```bash
-paru -S ratrix-bin
-# or: yay -S ratrix-bin
+flatpak install flathub io.github.m_k_b_solutions.Ratrix
+flatpak run io.github.m_k_b_solutions.Ratrix
 ```
 
 ### Ubuntu / Debian (`apt`)
 
 ```bash
-curl -fsSL https://m-k-b-solutions.github.io/Ratrix/apt/public.gpg | sudo gpg --dearmor -o /usr/share/keyrings/ratrix-archive-keyring.gpg
-echo "deb [arch=amd64 signed-by=/usr/share/keyrings/ratrix-archive-keyring.gpg] https://m-k-b-solutions.github.io/Ratrix/apt stable main" | sudo tee /etc/apt/sources.list.d/ratrix.list
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://m-k-b-solutions.github.io/Ratrix/apt/public.gpg | sudo gpg --dearmor -o /etc/apt/keyrings/ratrix.gpg
+sudo tee /etc/apt/sources.list.d/ratrix.sources >/dev/null <<'EOF'
+Types: deb
+URIs: https://m-k-b-solutions.github.io/Ratrix/apt
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/ratrix.gpg
+EOF
 sudo apt update && sudo apt install ratrix
 ```
 
@@ -108,18 +116,11 @@ Or download `ratrix_0.3.2_amd64.deb` directly from [GitHub Releases](https://git
 ### Fedora (`dnf`)
 
 ```bash
-sudo curl -fsSL https://m-k-b-solutions.github.io/Ratrix/rpm/ratrix.repo -o /etc/yum.repos.d/ratrix.repo
+sudo dnf config-manager addrepo --from-repofile=https://m-k-b-solutions.github.io/Ratrix/rpm/ratrix.repo
 sudo dnf install ratrix
 ```
 
 Or download `ratrix-0.3.2-1.x86_64.rpm` directly from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo dnf install ./ratrix-0.3.2-1.x86_64.rpm`.
-
-### Flatpak (Flathub)
-
-```bash
-flatpak install flathub dev.ratrix.Ratrix
-flatpak run dev.ratrix.Ratrix
-```
 
 ### NixOS (`nix run`)
 
@@ -146,6 +147,16 @@ Or add `github:M-K-B-Solutions/Ratrix` as a flake input and reference `ratrix.pa
    ```bash
    ./assets/linux/install.sh --uninstall
    ```
+
+### Arch / CachyOS (AUR — coming soon)
+
+> [!NOTE]
+> Optional: AUR `ratrix-bin` publishing is wired in CI and will be available once AUR package registration reopens.
+
+```bash
+paru -S ratrix-bin
+# or: yay -S ratrix-bin
+```
 
 ### Option 2 — Build from Source
 

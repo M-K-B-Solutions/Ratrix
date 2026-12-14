@@ -49,6 +49,15 @@ cp -fL "${RPM_FILE}" "${PAGES_DIR}/rpm/packages/"
     release dists/stable > dists/stable/Release
 )
 
+cat > "${PAGES_DIR}/apt/ratrix.sources" <<EOF
+Types: deb
+URIs: ${REPO_BASE_URL}/apt
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/ratrix.gpg
+EOF
+
 # --- DNF / RPM metadata ---
 createrepo_c "${PAGES_DIR}/rpm"
 
@@ -128,12 +137,13 @@ cat > "${PAGES_DIR}/index.html" <<EOF
     <p>Signed APT and DNF packages for <strong>Ratrix</strong> (x86_64 Linux).</p>
 
     <h2>Ubuntu / Debian (APT)</h2>
-    <pre>curl -fsSL ${REPO_BASE_URL}/apt/public.gpg | sudo gpg --dearmor -o /usr/share/keyrings/ratrix-archive-keyring.gpg
-echo "deb [arch=amd64 signed-by=/usr/share/keyrings/ratrix-archive-keyring.gpg] ${REPO_BASE_URL}/apt stable main" | sudo tee /etc/apt/sources.list.d/ratrix.list
+    <pre>sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL ${REPO_BASE_URL}/apt/public.gpg | sudo gpg --dearmor -o /etc/apt/keyrings/ratrix.gpg
+curl -fsSL ${REPO_BASE_URL}/apt/ratrix.sources | sudo tee /etc/apt/sources.list.d/ratrix.sources &gt;/dev/null
 sudo apt update &amp;&amp; sudo apt install ratrix</pre>
 
     <h2>Fedora (DNF)</h2>
-    <pre>sudo curl -fsSL ${REPO_BASE_URL}/rpm/ratrix.repo -o /etc/yum.repos.d/ratrix.repo
+    <pre>sudo dnf config-manager addrepo --from-repofile=${REPO_BASE_URL}/rpm/ratrix.repo
 sudo dnf install ratrix</pre>
 
     <p><a href="https://github.com/M-K-B-Solutions/Ratrix">GitHub Repository</a></p>
