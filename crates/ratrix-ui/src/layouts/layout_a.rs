@@ -18,9 +18,9 @@ use ratrix_theme::{palette, spacing, typography};
 use crate::{
     composer_state::should_show_room_draft_badge,
     layouts::shared::{
-        format_room_label, render_bottom_user_bar, render_pending_invites_section,
-        render_room_chat_pane, render_sidebar_quick_switcher_trigger, render_sidebar_section,
-        CallUiVisibility,
+        format_live_call_badge, format_room_label, render_bottom_user_bar,
+        render_pending_invites_section, render_room_chat_pane,
+        render_sidebar_quick_switcher_trigger, render_sidebar_section, CallUiVisibility,
     },
     shell::RatrixShell,
     style::{mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb, mono_toggle_button},
@@ -53,10 +53,13 @@ pub fn render_layout_a(
 
     let space_has_attention = |space: &SpaceItem| -> bool {
         (space.is_synthetic_dm_bucket && has_pending_invites)
-            || state
-                .rooms
-                .iter()
-                .any(|r| r.space_id == space.id && (r.unread_count > 0 || r.is_invited))
+            || state.rooms.iter().any(|r| {
+                r.space_id == space.id
+                    && (r.is_invited
+                        || (r.unread_count > 0
+                            && state.room_notification_mode_for(&r.id)
+                                != RoomNotificationMode::Muted))
+            })
     };
 
     let render_space_tile = |space: &SpaceItem| -> AnyElement {
@@ -223,6 +226,16 @@ pub fn render_layout_a(
                                     &local_display_name,
                                     local_speaking,
                                 );
+                                let live_call_count = if call_active
+                                    && active_call_room_id.as_deref() == Some(room.id.as_str())
+                                {
+                                    participants
+                                        .len()
+                                        .max(state.active_call_member_count(&room.id))
+                                        .max(1)
+                                } else {
+                                    state.active_call_member_count(&room.id)
+                                };
                                 render_voice_room_row(
                                     room,
                                     &active_room_id,
@@ -230,12 +243,27 @@ pub fn render_layout_a(
                                     has_draft,
                                     call_active,
                                     active_call_room_id.as_deref(),
+                                    live_call_count,
                                     &participants,
                                     open_mixer_participant_id.as_deref(),
                                     cx,
                                 )
                             } else {
-                                render_text_room_row(room, &active_room_id, is_muted, has_draft, cx)
+                                let live_call_count = if call_active
+                                    && active_call_room_id.as_deref() == Some(room.id.as_str())
+                                {
+                                    state.active_call_member_count(&room.id).max(1)
+                                } else {
+                                    state.active_call_member_count(&room.id)
+                                };
+                                render_text_room_row(
+                                    room,
+                                    &active_room_id,
+                                    is_muted,
+                                    has_draft,
+                                    live_call_count,
+                                    cx,
+                                )
                             }
                         }
                     })
@@ -268,7 +296,7 @@ pub fn render_layout_a(
     let call_vis = CallUiVisibility::compute_with_media(
         state.layout,
         call_active,
-        shell.call_stage_expanded,
+        shell.call_stage_override,
         shell.has_active_call_video(),
         &active_room_id,
         active_call_room_id.as_deref(),
@@ -766,8 +794,10 @@ fn render_text_room_row(
     active_room_id: &str,
     is_muted: bool,
     has_draft: bool,
+    live_call_count: usize,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
+    let live_badge = format_live_call_badge(live_call_count);
     let is_active = room.id == active_room_id;
     let room_id = room.id.clone();
     let room_id_ctx = room.id.clone();
@@ -878,6 +908,18 @@ fn render_text_room_row(
                             .child("[DRAFT]"),
                     )
                 })
+                .when_some(live_badge, |meta, badge| {
+                    meta.child(
+                        div()
+                            .px(px(spacing::SPACE_1))
+                            .bg(mono_rgb(palette::PURE_WHITE))
+                            .text_color(mono_rgb(palette::INVERT_FG))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .font_weight(FontWeight::BOLD)
+                            .child(SharedString::from(badge)),
+                    )
+                })
                 .when(is_muted, |meta| {
                     meta.child(
                         div()
@@ -919,6 +961,7 @@ fn render_voice_room_row(
     has_draft: bool,
     call_active: bool,
     active_call_room_id: Option<&str>,
+    live_call_count: usize,
     participants: &[CallParticipantBadge],
     open_mixer_participant_id: Option<&str>,
     cx: &mut Context<RatrixShell>,
@@ -930,13 +973,7 @@ fn render_voice_room_row(
     let is_direct = room.is_direct;
     let label = format!("◈ {}", room.name);
     let label_ctx = format_room_label(room);
-    let peers_tag = if is_call_live {
-        format!("● {}", participants.len())
-    } else if room.active_participants > 0 {
-        format!("● {}", room.active_participants)
-    } else {
-        String::new()
-    };
+    let peers_tag = format_live_call_badge(live_call_count).unwrap_or_default();
 
     let (bg, fg) = if is_active {
         (palette::BG_HOVER, palette::PURE_WHITE)

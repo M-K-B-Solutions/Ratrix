@@ -1,0 +1,826 @@
+//! Distribution-aware adaptive update notifier, ETag-cached GitHub Release checker,
+//! and interactive terminal confirmation launcher.
+
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use ratrix_ui::shell::{UpdateUiBridge, UpdateUiCommand, UpdateUiEvent, UpdateUiStatus};
+use serde::{Deserialize, Serialize};
+
+use crate::prefs::{load_rtc_prefs, save_rtc_prefs};
+
+/// GitHub Releases API endpoint for the latest Ratrix release.
+pub const GITHUB_LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/M-K-B-Solutions/Ratrix/releases/latest";
+
+/// Minimum interval between automatic network checks (24 hours).
+pub const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
+/// Detected installation source used to tailor the update command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallMethod {
+    GitSource { repo_dir: PathBuf },
+    Apt,
+    Dnf,
+    PacmanAur,
+    Flatpak,
+    Nix,
+    StandaloneBinary,
+}
+
+impl InstallMethod {
+    /// Human-readable label shown in `Settings -> General`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::GitSource { .. } => "Git Source",
+            Self::Apt => "APT (Debian/Ubuntu)",
+            Self::Dnf => "DNF (Fedora)",
+            Self::PacmanAur => "Pacman / AUR",
+            Self::Flatpak => "Flatpak",
+            Self::Nix => "Nix",
+            Self::StandaloneBinary => "Standalone Binary",
+        }
+    }
+
+    /// Exact shell command to update Ratrix for this installation method.
+    pub fn update_command(&self) -> String {
+        match self {
+            Self::GitSource { repo_dir } => format!(
+                "cd {} && git fetch --tags && git pull --ff-only && cargo build --release --locked",
+                shell_quote_path(repo_dir)
+            ),
+            Self::Apt => "sudo apt update && sudo apt install --only-upgrade ratrix".to_owned(),
+            Self::Dnf => "sudo dnf upgrade ratrix".to_owned(),
+            Self::PacmanAur => "yay -Syu ratrix-bin".to_owned(),
+            Self::Flatpak => "flatpak update dev.ratrix.Ratrix".to_owned(),
+            Self::Nix => "nix profile upgrade ratrix".to_owned(),
+            Self::StandaloneBinary => {
+                "curl -fsSL https://raw.githubusercontent.com/M-K-B-Solutions/Ratrix/main/assets/linux/install.sh | bash"
+                    .to_owned()
+            }
+        }
+    }
+}
+
+/// Persisted `ETag` and 24-hour throttle cache stored at `$XDG_CACHE_HOME/ratrix/update_check.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateCheckCache {
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub last_checked_epoch: u64,
+    #[serde(default)]
+    pub latest_tag: Option<String>,
+    #[serde(default)]
+    pub release_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubReleasePayload {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+}
+
+/// Quotes a filesystem path safely for POSIX `sh`/`bash`.
+pub fn shell_quote_path(path: &Path) -> String {
+    shell_quote_str(&path.to_string_lossy())
+}
+
+/// Single-quotes an arbitrary string safely for POSIX `sh`/`bash`.
+pub fn shell_quote_str(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Parses a strict `MAJOR.MINOR.PATCH` semantic version (optional leading `v`/`V`).
+/// Rejects draft/pre-release suffixes (`-alpha`, `+build`, etc.) and invalid components.
+pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+
+    if stripped.is_empty() || stripped.contains('-') || stripped.contains('+') {
+        return None;
+    }
+
+    let mut parts = stripped.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Returns `Some("vX.Y.Z")` if `latest_tag` is a valid semver strictly greater than `current_version`.
+pub fn is_newer_version(latest_tag: &str, current_version: &str) -> Option<String> {
+    let latest = parse_semver(latest_tag)?;
+    let current = parse_semver(current_version)?;
+    if latest > current {
+        Some(format!("v{}.{}.{}", latest.0, latest.1, latest.2))
+    } else {
+        None
+    }
+}
+
+/// Detects the current installation method using runtime executable/env inspection.
+pub fn detect_install_method() -> InstallMethod {
+    let exe_path = env::current_exe().ok();
+    let cur_dir = env::current_dir().ok();
+    let flatpak_id = env::var("FLATPAK_ID").ok();
+    detect_install_method_with(
+        exe_path.as_deref(),
+        cur_dir.as_deref(),
+        flatpak_id.as_deref(),
+        probe_system_package,
+    )
+}
+
+/// Pure, deterministic core of [`detect_install_method`] for unit testing.
+pub fn detect_install_method_with<F>(
+    exe_path: Option<&Path>,
+    current_dir: Option<&Path>,
+    flatpak_id: Option<&str>,
+    pkg_probe: F,
+) -> InstallMethod
+where
+    F: Fn(&Path) -> Option<InstallMethod>,
+{
+    for candidate in [exe_path, current_dir].into_iter().flatten() {
+        if let Some(repo_dir) = find_git_cargo_root(candidate) {
+            return InstallMethod::GitSource { repo_dir };
+        }
+    }
+
+    if flatpak_id.is_some_and(|id| !id.trim().is_empty()) {
+        return InstallMethod::Flatpak;
+    }
+
+    if let Some(exe) = exe_path {
+        if exe.starts_with("/nix/store") {
+            return InstallMethod::Nix;
+        }
+        if exe.starts_with("/usr") {
+            if let Some(pkg) = pkg_probe(exe) {
+                return pkg;
+            }
+        }
+    }
+
+    InstallMethod::StandaloneBinary
+}
+
+fn find_git_cargo_root(start: &Path) -> Option<PathBuf> {
+    for dir in start.ancestors() {
+        if dir.join(".git").exists() && dir.join("Cargo.toml").is_file() {
+            return Some(dir.to_path_buf());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn probe_system_package(exe: &Path) -> Option<InstallMethod> {
+    let exe_str = exe.to_string_lossy();
+    if Command::new("dpkg")
+        .args(["-S", exe_str.as_ref()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return Some(InstallMethod::Apt);
+    }
+    if Command::new("rpm")
+        .args(["-qf", exe_str.as_ref()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return Some(InstallMethod::Dnf);
+    }
+    if Command::new("pacman")
+        .args(["-Qo", exe_str.as_ref()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return Some(InstallMethod::PacmanAur);
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn probe_system_package(_exe: &Path) -> Option<InstallMethod> {
+    None
+}
+
+/// Resolves `$XDG_CACHE_HOME/ratrix/update_check.json` (or platform cache fallback).
+pub fn resolve_update_cache_path() -> PathBuf {
+    let base = env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::cache_dir)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    base.join("ratrix").join("update_check.json")
+}
+
+/// Returns `true` when the 24-hour cache window is still fresh and `force` is `false`.
+pub fn should_skip_network_check(cache: &UpdateCheckCache, now_epoch: u64, force: bool) -> bool {
+    !force
+        && cache.last_checked_epoch > 0
+        && now_epoch.saturating_sub(cache.last_checked_epoch) < UPDATE_CHECK_INTERVAL_SECS
+}
+
+fn load_update_cache(path: &Path) -> UpdateCheckCache {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<UpdateCheckCache>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_update_cache(path: &Path, cache: &UpdateCheckCache) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_vec_pretty(cache) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+}
+
+fn current_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Parses a GitHub Releases HTTP response (`304 Not Modified` or `200 OK`) into an updated cache.
+pub fn parse_github_release_response(
+    status: u16,
+    headers_raw: &str,
+    body: &str,
+    prev_cache: &UpdateCheckCache,
+    now_epoch: u64,
+) -> Result<UpdateCheckCache, String> {
+    if status == 304 {
+        let mut next = prev_cache.clone();
+        next.last_checked_epoch = now_epoch;
+        if let Some(etag) = extract_header_ci(headers_raw, "etag") {
+            next.etag = Some(etag);
+        }
+        return Ok(next);
+    }
+
+    if !(200..300).contains(&status) {
+        return Err(format!("GitHub Releases returned HTTP {status}"));
+    }
+
+    let payload: GitHubReleasePayload =
+        serde_json::from_str(body).map_err(|e| format!("Invalid release JSON: {e}"))?;
+
+    let mut next = UpdateCheckCache {
+        etag: extract_header_ci(headers_raw, "etag").or_else(|| prev_cache.etag.clone()),
+        last_checked_epoch: now_epoch,
+        latest_tag: prev_cache.latest_tag.clone(),
+        release_url: prev_cache.release_url.clone(),
+    };
+
+    if !payload.draft && !payload.prerelease && parse_semver(&payload.tag_name).is_some() {
+        next.latest_tag = Some(payload.tag_name);
+        if !payload.html_url.trim().is_empty() {
+            next.release_url = Some(payload.html_url);
+        }
+    }
+
+    Ok(next)
+}
+
+fn extract_header_ci(headers_raw: &str, name: &str) -> Option<String> {
+    for line in headers_raw.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(name) {
+                let val = v.trim();
+                if !val.is_empty() {
+                    return Some(val.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Checks GitHub Releases using `curl` with `ETag` and 24-hour cache throttling.
+pub fn check_for_updates_sync(
+    cache_path: &Path,
+    current_version: &str,
+    force: bool,
+) -> Result<(Option<String>, Option<String>), String> {
+    let now_epoch = current_epoch_secs();
+    let cache = load_update_cache(cache_path);
+
+    if should_skip_network_check(&cache, now_epoch, force) {
+        let available = cache
+            .latest_tag
+            .as_deref()
+            .and_then(|tag| is_newer_version(tag, current_version));
+        return Ok((available, cache.release_url));
+    }
+
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-sS",
+        "-i",
+        "--max-time",
+        "10",
+        "--connect-timeout",
+        "5",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        &format!("User-Agent: ratrix/{current_version}"),
+    ]);
+    if let Some(etag) = cache.etag.as_deref() {
+        cmd.args(["-H", &format!("If-None-Match: {etag}")]);
+    }
+    cmd.arg(GITHUB_LATEST_RELEASE_URL);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Update check unavailable: {e}"))?;
+    if !output.status.success() {
+        return Err("Update check failed (offline or rate-limited)".to_owned());
+    }
+
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let (headers_raw, body) = split_http_headers_and_body(&raw);
+    let status = parse_http_status(headers_raw)
+        .ok_or_else(|| "Unable to parse HTTP status from release check".to_owned())?;
+
+    let updated = parse_github_release_response(status, headers_raw, body, &cache, now_epoch)?;
+    save_update_cache(cache_path, &updated);
+
+    let available = updated
+        .latest_tag
+        .as_deref()
+        .and_then(|tag| is_newer_version(tag, current_version));
+    Ok((available, updated.release_url))
+}
+
+fn split_http_headers_and_body(raw: &str) -> (&str, &str) {
+    // Handle optional HTTP proxy/redirect blocks by taking the final header block before body.
+    if let Some(idx) = raw.find("\r\n\r\n") {
+        (&raw[..idx], &raw[idx + 4..])
+    } else if let Some(idx) = raw.find("\n\n") {
+        (&raw[..idx], &raw[idx + 2..])
+    } else {
+        (raw, "")
+    }
+}
+
+fn parse_http_status(headers_raw: &str) -> Option<u16> {
+    let first_line = headers_raw.lines().next()?;
+    let code_str = first_line.split_whitespace().nth(1)?;
+    code_str.parse::<u16>().ok()
+}
+
+/// Builds the interactive shell script displayed in the user's terminal emulator.
+/// Never auto-executes the update command; requires pressing `Enter` (or `Ctrl+C` to cancel).
+pub fn build_interactive_update_shell_script(cmd: &str) -> String {
+    let quoted_cmd = shell_quote_str(cmd);
+    format!(
+        "RATRIX_CMD={quoted_cmd}\n\
+         printf '\\nRatrix Update\\n'\n\
+         printf 'The following command has been copied to your clipboard and is ready to run:\\n\\n'\n\
+         printf '  %s\\n\\n' \"$RATRIX_CMD\"\n\
+         printf 'Press [Enter] to run it now, or [Ctrl+C] to cancel: '\n\
+         IFS= read -r _ratrix_confirm\n\
+         printf '\\nRunning update...\\n\\n'\n\
+         eval \"$RATRIX_CMD\"\n\
+         _ratrix_rc=$?\n\
+         printf '\\nFinished (exit %s). Press [Enter] to close...' \"$_ratrix_rc\"\n\
+         IFS= read -r _ratrix_close\n\
+         exit \"$_ratrix_rc\""
+    )
+}
+
+/// Maps a terminal emulator binary name/path to its CLI args for running `sh -c <shell_script>`.
+pub fn terminal_launch_args(term_bin: &str, shell_script: &str) -> Vec<String> {
+    let base = Path::new(term_bin)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(term_bin);
+
+    match base {
+        "kitty" | "foot" | "gnome-terminal" => vec![
+            "--".to_owned(),
+            "sh".to_owned(),
+            "-c".to_owned(),
+            shell_script.to_owned(),
+        ],
+        "wezterm" => vec![
+            "start".to_owned(),
+            "--".to_owned(),
+            "sh".to_owned(),
+            "-c".to_owned(),
+            shell_script.to_owned(),
+        ],
+        "xfce4-terminal" => vec![
+            "-x".to_owned(),
+            "sh".to_owned(),
+            "-c".to_owned(),
+            shell_script.to_owned(),
+        ],
+        // konsole, alacritty, xterm, and generic $TERMINAL
+        _ => vec![
+            "-e".to_owned(),
+            "sh".to_owned(),
+            "-c".to_owned(),
+            shell_script.to_owned(),
+        ],
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn find_executable_in_path(name: &str) -> Option<PathBuf> {
+    let candidate = Path::new(name);
+    if candidate.components().count() > 1 {
+        return candidate.is_file().then(|| candidate.to_path_buf());
+    }
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let full = dir.join(name);
+        if full.is_file() {
+            return Some(full);
+        }
+    }
+    None
+}
+
+/// Launches the user's preferred terminal emulator with an interactive confirmation prompt.
+/// Returns `true` if a terminal emulator was spawned, or `false` if none was found.
+#[cfg(target_os = "linux")]
+pub fn launch_terminal_with_confirmation(cmd: &str) -> bool {
+    let shell_script = build_interactive_update_shell_script(cmd);
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(term_env) = env::var("TERMINAL") {
+        let trimmed = term_env.trim();
+        if !trimmed.is_empty() {
+            candidates.push(trimmed.to_owned());
+        }
+    }
+    for fallback in [
+        "konsole",
+        "kitty",
+        "alacritty",
+        "foot",
+        "wezterm",
+        "gnome-terminal",
+        "xfce4-terminal",
+        "xterm",
+    ] {
+        if !candidates.iter().any(|c| c == fallback) {
+            candidates.push(fallback.to_owned());
+        }
+    }
+
+    for term in candidates {
+        if let Some(exe) = find_executable_in_path(&term) {
+            let args = terminal_launch_args(&term, &shell_script);
+            if Command::new(&exe)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+pub fn launch_terminal_with_confirmation(cmd: &str) -> bool {
+    let prompt_cmd = format!(
+        "echo Ratrix Update & echo. & echo Command copied to clipboard: & echo   {cmd} & echo. & pause & {cmd}"
+    );
+    Command::new("cmd.exe")
+        .args(["/C", "start", "Ratrix Update", "cmd.exe", "/K", &prompt_cmd])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+/// Starts the background update-check actor and returns the initial UI status + bridge.
+pub fn start_updater_host(
+    bg_runtime: &tokio::runtime::Runtime,
+    store_dir: PathBuf,
+    auto_check_updates: bool,
+) -> (UpdateUiStatus, UpdateUiBridge, tokio::task::JoinHandle<()>) {
+    let current_version = env!("CARGO_PKG_VERSION").to_owned();
+    let install_method = detect_install_method();
+    let update_command = install_method.update_command();
+    let cache_path = resolve_update_cache_path();
+
+    let mut initial_status = UpdateUiStatus {
+        current_version: current_version.clone(),
+        install_method_label: install_method.label().to_owned(),
+        update_command: update_command.clone(),
+        auto_check_updates,
+        checking: false,
+        available_version: None,
+        release_url: None,
+        last_check_error: None,
+    };
+
+    // Hydrate any cached available version immediately without network I/O.
+    let cached = load_update_cache(&cache_path);
+    if let Some(avail) = cached
+        .latest_tag
+        .as_deref()
+        .and_then(|tag| is_newer_version(tag, &current_version))
+    {
+        initial_status.available_version = Some(avail);
+        initial_status.release_url = cached.release_url;
+    }
+
+    let (cmd_tx, cmd_rx) = flume::bounded::<UpdateUiCommand>(16);
+    let (evt_tx, evt_rx) = flume::bounded::<UpdateUiEvent>(16);
+
+    let mut actor_status = initial_status.clone();
+    let handle = bg_runtime.spawn(async move {
+        if actor_status.auto_check_updates {
+            let cp = cache_path.clone();
+            let cv = current_version.clone();
+            if let Ok(Ok((avail, url))) =
+                tokio::task::spawn_blocking(move || check_for_updates_sync(&cp, &cv, false)).await
+            {
+                actor_status.available_version = avail;
+                actor_status.release_url = url;
+                let _ = evt_tx
+                    .send_async(UpdateUiEvent::StatusUpdated(actor_status.clone()))
+                    .await;
+            }
+        }
+
+        while let Ok(cmd) = cmd_rx.recv_async().await {
+            match cmd {
+                UpdateUiCommand::CheckNow => {
+                    actor_status.checking = true;
+                    actor_status.last_check_error = None;
+                    let _ = evt_tx
+                        .send_async(UpdateUiEvent::StatusUpdated(actor_status.clone()))
+                        .await;
+
+                    let cp = cache_path.clone();
+                    let cv = current_version.clone();
+                    let res =
+                        tokio::task::spawn_blocking(move || check_for_updates_sync(&cp, &cv, true))
+                            .await;
+
+                    actor_status.checking = false;
+                    match res {
+                        Ok(Ok((avail, url))) => {
+                            actor_status.available_version = avail;
+                            actor_status.release_url = url;
+                            actor_status.last_check_error = None;
+                        }
+                        Ok(Err(err)) => {
+                            actor_status.last_check_error = Some(err);
+                        }
+                        Err(join_err) => {
+                            actor_status.last_check_error =
+                                Some(format!("Update check task error: {join_err}"));
+                        }
+                    }
+                    let _ = evt_tx
+                        .send_async(UpdateUiEvent::StatusUpdated(actor_status.clone()))
+                        .await;
+                }
+                UpdateUiCommand::SetAutoCheck(enabled) => {
+                    actor_status.auto_check_updates = enabled;
+                    let sd = store_dir.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let mut prefs = load_rtc_prefs(&sd);
+                        prefs.auto_check_updates = enabled;
+                        if let Err(err) = save_rtc_prefs(&sd, &prefs) {
+                            tracing::warn!(%err, "Failed saving auto_check_updates preference");
+                        }
+                    })
+                    .await;
+                    let _ = evt_tx
+                        .send_async(UpdateUiEvent::StatusUpdated(actor_status.clone()))
+                        .await;
+                }
+                UpdateUiCommand::LaunchTerminalUpdate => {
+                    let cmd_to_run = actor_status.update_command.clone();
+                    let launched = tokio::task::spawn_blocking(move || {
+                        launch_terminal_with_confirmation(&cmd_to_run)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    let _ = evt_tx
+                        .send_async(UpdateUiEvent::TerminalLaunchResult {
+                            launched,
+                            command: actor_status.update_command.clone(),
+                        })
+                        .await;
+                }
+            }
+        }
+    });
+
+    (initial_status, UpdateUiBridge { cmd_tx, evt_rx }, handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn semver_comparison_accepts_upgrades_and_rejects_same_downgrade_or_prerelease() {
+        assert_eq!(
+            is_newer_version("v0.3.1", "0.3.0"),
+            Some("v0.3.1".to_owned())
+        );
+        assert_eq!(
+            is_newer_version("0.4.0", "0.3.1"),
+            Some("v0.4.0".to_owned())
+        );
+        assert_eq!(is_newer_version("v0.3.0", "0.3.0"), None);
+        assert_eq!(is_newer_version("0.3.0", "0.3.1"), None);
+        assert_eq!(is_newer_version("v0.3.2-rc.1", "0.3.0"), None);
+        assert_eq!(is_newer_version("draft-tag", "0.3.0"), None);
+    }
+
+    #[test]
+    fn detect_install_method_identifies_git_flatpak_nix_and_standalone() {
+        let dir = TempDir::new().expect("tempdir");
+        fs::create_dir_all(dir.path().join(".git")).expect("create .git");
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"ratrix\"\n",
+        )
+        .expect("write Cargo.toml");
+        let nested_exe = dir.path().join("target/release/ratrix");
+        fs::create_dir_all(nested_exe.parent().expect("parent")).expect("create target/release");
+        fs::write(&nested_exe, b"").expect("write exe");
+
+        assert_eq!(
+            detect_install_method_with(Some(&nested_exe), None, None, |_| None),
+            InstallMethod::GitSource {
+                repo_dir: dir.path().to_path_buf(),
+            }
+        );
+
+        let usr_exe = Path::new("/usr/bin/ratrix");
+        assert_eq!(
+            detect_install_method_with(Some(usr_exe), None, Some("dev.ratrix.Ratrix"), |_| None),
+            InstallMethod::Flatpak
+        );
+
+        let nix_exe = Path::new("/nix/store/abc123-ratrix-0.3.1/bin/ratrix");
+        assert_eq!(
+            detect_install_method_with(Some(nix_exe), None, None, |_| None),
+            InstallMethod::Nix
+        );
+
+        let local_exe = Path::new("/home/user/.local/bin/ratrix");
+        assert_eq!(
+            detect_install_method_with(Some(local_exe), None, None, |_| None),
+            InstallMethod::StandaloneBinary
+        );
+    }
+
+    #[test]
+    fn command_builder_covers_all_seven_variants_and_never_auto_executes() {
+        let git = InstallMethod::GitSource {
+            repo_dir: PathBuf::from("/tmp/my 'repo'/ratrix"),
+        };
+        assert_eq!(
+            git.update_command(),
+            "cd '/tmp/my '\\''repo'\\''/ratrix' && git fetch --tags && git pull --ff-only && cargo build --release --locked"
+        );
+        assert_eq!(
+            InstallMethod::Apt.update_command(),
+            "sudo apt update && sudo apt install --only-upgrade ratrix"
+        );
+        assert_eq!(
+            InstallMethod::Dnf.update_command(),
+            "sudo dnf upgrade ratrix"
+        );
+        assert_eq!(
+            InstallMethod::PacmanAur.update_command(),
+            "yay -Syu ratrix-bin"
+        );
+        assert_eq!(
+            InstallMethod::Flatpak.update_command(),
+            "flatpak update dev.ratrix.Ratrix"
+        );
+        assert_eq!(
+            InstallMethod::Nix.update_command(),
+            "nix profile upgrade ratrix"
+        );
+        assert_eq!(
+            InstallMethod::StandaloneBinary.update_command(),
+            "curl -fsSL https://raw.githubusercontent.com/M-K-B-Solutions/Ratrix/main/assets/linux/install.sh | bash"
+        );
+
+        let script = build_interactive_update_shell_script(&InstallMethod::Apt.update_command());
+        let read_pos = script.find("read -r").expect("must prompt before running");
+        let eval_pos = script
+            .find("eval \"$RATRIX_CMD\"")
+            .expect("must eval after prompt");
+        assert!(read_pos < eval_pos);
+        assert!(script.contains("Press [Enter] to run it now, or [Ctrl+C] to cancel"));
+
+        assert_eq!(
+            terminal_launch_args("kitty", "echo hi"),
+            vec!["--", "sh", "-c", "echo hi"]
+        );
+        assert_eq!(
+            terminal_launch_args("konsole", "echo hi"),
+            vec!["-e", "sh", "-c", "echo hi"]
+        );
+        assert_eq!(
+            terminal_launch_args("wezterm", "echo hi"),
+            vec!["start", "--", "sh", "-c", "echo hi"]
+        );
+    }
+
+    #[test]
+    fn etag_and_24h_cache_throttle_skips_redundant_checks() {
+        let cache = UpdateCheckCache {
+            etag: Some("\"abc123\"".to_owned()),
+            last_checked_epoch: 1_700_000_000,
+            latest_tag: Some("v0.3.1".to_owned()),
+            release_url: Some(
+                "https://github.com/M-K-B-Solutions/Ratrix/releases/tag/v0.3.1".to_owned(),
+            ),
+        };
+
+        // Within 24h window -> skip network unless forced.
+        assert!(should_skip_network_check(
+            &cache,
+            1_700_000_000 + UPDATE_CHECK_INTERVAL_SECS - 1,
+            false
+        ));
+        assert!(!should_skip_network_check(
+            &cache,
+            1_700_000_000 + UPDATE_CHECK_INTERVAL_SECS - 1,
+            true
+        ));
+        // Past 24h window -> do not skip.
+        assert!(!should_skip_network_check(
+            &cache,
+            1_700_000_000 + UPDATE_CHECK_INTERVAL_SECS,
+            false
+        ));
+
+        // 304 Not Modified preserves cached tag and advances timestamp.
+        let after_304 = parse_github_release_response(
+            304,
+            "HTTP/2 304\r\netag: \"def456\"\r\n",
+            "",
+            &cache,
+            1_700_090_000,
+        )
+        .expect("304 parse");
+        assert_eq!(after_304.latest_tag.as_deref(), Some("v0.3.1"));
+        assert_eq!(after_304.etag.as_deref(), Some("\"def456\""));
+        assert_eq!(after_304.last_checked_epoch, 1_700_090_000);
+    }
+}

@@ -406,9 +406,19 @@ pub fn start_rtc_host(
 
     let (view_bridge, view_endpoints) = create_rtc_view_bridge();
 
+    let (last_vad_threshold_dbfs, last_vad_holdover_ms) = match prefs.voice_input_mode {
+        VoiceInputMode::VoiceActivity {
+            threshold_dbfs,
+            holdover_ms,
+        } => (threshold_dbfs, holdover_ms),
+        _ => (-42.0, 250),
+    };
+
     let mut initial_ui_state = UiRtcState {
         voice_profile: from_voice_profile(prefs.voice_profile),
         voice_input_mode: from_voice_input_mode(prefs.voice_input_mode),
+        last_vad_threshold_dbfs,
+        last_vad_holdover_ms,
         hardware: from_hardware_caps(&hardware_caps),
         graphics_prefs: from_graphics_prefs(&prefs, active_startup_gpu_id.clone()),
         selected_audio_input: prefs.selected_audio_input.clone(),
@@ -589,7 +599,7 @@ async fn run_rtc_host_loop(
                         rtc_bridge.send(RtcCommand::JoinCall { room_id });
                         sync_host_ptt_session(
                             prefs.voice_input_mode,
-                            false,
+                            true,
                             &mut ui_state.ptt_config,
                             &mut ptt_session,
                         ).await;
@@ -641,10 +651,20 @@ async fn run_rtc_host_loop(
                             continue;
                         }
                         prefs.voice_input_mode = core_mode;
-                        lock_unpoisoned(&idle_voice_gate).set_mode(core_mode);
-                        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
-                            tracing::warn!(%err, "Failed persisting voice_input_mode");
+                        if let UiVoiceInputMode::VoiceActivity {
+                            threshold_dbfs,
+                            holdover_ms,
+                        } = mode
+                        {
+                            ui_state.last_vad_threshold_dbfs = threshold_dbfs;
+                            ui_state.last_vad_holdover_ms = holdover_ms;
                         }
+                        lock_unpoisoned(&idle_voice_gate).set_mode(core_mode);
+                        volume_prefs_dirty = true;
+                        volume_prefs_flush_deadline = Some(
+                            tokio::time::Instant::now()
+                                + std::time::Duration::from_millis(VOLUME_PREFS_DEBOUNCE_MS),
+                        );
                         ui_state.voice_input_mode = mode;
                         rtc_bridge.send(RtcCommand::SetVoiceInputMode(core_mode));
                         sync_host_ptt_session(
@@ -688,6 +708,7 @@ async fn run_rtc_host_loop(
                                 Arc::clone(&audio_selection),
                                 Arc::clone(&idle_voice_gate),
                                 idle_meter_tx.clone(),
+                                endpoints.evt_tx.clone(),
                             ).await {
                                 Ok((stop_tx, task)) => {
                                     idle_mic_stop_tx = Some(stop_tx);
@@ -719,16 +740,18 @@ async fn run_rtc_host_loop(
                             .filter(|s| !s.is_empty());
                         prefs.selected_audio_input = normalized.clone();
                         lock_unpoisoned(&audio_selection).input_device = normalized.clone();
-                        ui_state.selected_audio_input = normalized;
+                        ui_state.selected_audio_input = normalized.clone();
                         if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
                             tracing::warn!(%err, "Failed persisting selected_audio_input");
                         }
+                        rtc_bridge.send(RtcCommand::SetAudioInputDevice(normalized));
                         if idle_mic_task.is_some() {
                             stop_idle_mic_test(&mut idle_mic_stop_tx, &mut idle_mic_task, &endpoints.evt_tx).await;
                             match start_idle_mic_test(
                                 Arc::clone(&audio_selection),
                                 Arc::clone(&idle_voice_gate),
                                 idle_meter_tx.clone(),
+                                endpoints.evt_tx.clone(),
                             ).await {
                                 Ok((stop_tx, task)) => {
                                     idle_mic_stop_tx = Some(stop_tx);
@@ -754,6 +777,7 @@ async fn run_rtc_host_loop(
                         if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
                             tracing::warn!(%err, "Failed persisting selected_audio_output");
                         }
+                        rtc_bridge.send(RtcCommand::SetAudioOutputDevice(normalized.clone()));
                         if soundboard_slot.update_output_device(normalized).await {
                             spawn_soundboard_open(&mut soundboard_slot, &sb_open_tx);
                         }
@@ -767,6 +791,60 @@ async fn run_rtc_host_loop(
                             &mut ui_state,
                         )
                         .await;
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::ResetAudioDefaults => {
+                        prefs.reset_audio_defaults();
+                        volume_prefs_dirty = false;
+                        volume_prefs_flush_deadline = None;
+                        flush_volume_prefs_blocking(&store_dir, &prefs).await;
+                        {
+                            let mut sel = lock_unpoisoned(&audio_selection);
+                            sel.input_device = None;
+                            sel.output_device = None;
+                        }
+                        lock_unpoisoned(&idle_voice_gate).set_mode(prefs.voice_input_mode);
+                        ui_state.selected_audio_input = None;
+                        ui_state.selected_audio_output = None;
+                        ui_state.voice_profile = from_voice_profile(prefs.voice_profile);
+                        ui_state.voice_input_mode = from_voice_input_mode(prefs.voice_input_mode);
+                        ui_state.last_vad_threshold_dbfs = -42.0;
+                        ui_state.last_vad_holdover_ms = 250;
+                        ui_state.ptt_config = UiPttConfig::default();
+                        ui_state.soundboard_master_volume = prefs.soundboard_master_volume;
+
+                        soundboard_slot.set_master_volume(prefs.soundboard_master_volume);
+                        if soundboard_slot.update_output_device(None).await {
+                            spawn_soundboard_open(&mut soundboard_slot, &sb_open_tx);
+                        }
+                        stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
+
+                        if idle_mic_task.is_some() {
+                            stop_idle_mic_test(&mut idle_mic_stop_tx, &mut idle_mic_task, &endpoints.evt_tx).await;
+                            match start_idle_mic_test(
+                                Arc::clone(&audio_selection),
+                                Arc::clone(&idle_voice_gate),
+                                idle_meter_tx.clone(),
+                                endpoints.evt_tx.clone(),
+                            ).await {
+                                Ok((stop_tx, task)) => {
+                                    idle_mic_stop_tx = Some(stop_tx);
+                                    idle_mic_task = Some(task);
+                                }
+                                Err(err) => {
+                                    let _ = endpoints.evt_tx.try_send(RtcViewEvent::ErrorOccurred {
+                                        scope: "mic_test".to_owned(),
+                                        message: err,
+                                    });
+                                }
+                            }
+                        }
+
+                        rtc_bridge.send(RtcCommand::SetVoiceProfile(prefs.voice_profile));
+                        rtc_bridge.send(RtcCommand::SetVoiceInputMode(prefs.voice_input_mode));
+                        rtc_bridge.send(RtcCommand::SetSoundboardMasterVolume(prefs.soundboard_master_volume));
+                        rtc_bridge.send(RtcCommand::SetAudioInputDevice(None));
+                        rtc_bridge.send(RtcCommand::SetAudioOutputDevice(None));
                         let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
                     RtcViewCommand::RefreshCaptureTargets => {
@@ -899,9 +977,11 @@ async fn run_rtc_host_loop(
                         let clamped = validate_soundboard_volume(volume)
                             .unwrap_or(DEFAULT_SOUNDBOARD_MASTER_VOLUME);
                         prefs.soundboard_master_volume = clamped;
-                        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
-                            tracing::warn!(%err, "Failed persisting soundboard_master_volume");
-                        }
+                        volume_prefs_dirty = true;
+                        volume_prefs_flush_deadline = Some(
+                            tokio::time::Instant::now()
+                                + std::time::Duration::from_millis(VOLUME_PREFS_DEBOUNCE_MS),
+                        );
                         ui_state.soundboard_master_volume = clamped;
                         soundboard_slot.set_master_volume(clamped);
                         rtc_bridge.send(RtcCommand::SetSoundboardMasterVolume(clamped));
@@ -1009,6 +1089,15 @@ async fn run_rtc_host_loop(
                         );
                         let is_connected =
                             matches!(ui_state.connection, UiCallConnectionState::Connected);
+                        if is_connected && !was_connected {
+                            sync_host_ptt_session(
+                                prefs.voice_input_mode,
+                                true,
+                                &mut ui_state.ptt_config,
+                                &mut ptt_session,
+                            )
+                            .await;
+                        }
 
                         // SoundboardPlaybackHandle stays unopened until the first clip plays.
                         // Keep latest deafened/volume state synced even while Unopened.
@@ -1147,6 +1236,15 @@ async fn run_rtc_host_loop(
                         if !is_local && ui_state.soundboard_muted_users.contains(&sender_user_id) {
                             continue;
                         }
+                        if let Some(mut dead) = soundboard_slot.reset_if_dead() {
+                            tokio::spawn(async move {
+                                dead.stop_async().await;
+                            });
+                            let _ = endpoints.evt_tx.try_send(RtcViewEvent::ErrorOccurred {
+                                scope: "soundboard_audio".to_owned(),
+                                message: "Soundboard audio output disconnected; reopening on available device.".to_owned(),
+                            });
+                        }
                         if soundboard_slot.needs_open() {
                             spawn_soundboard_open(&mut soundboard_slot, &sb_open_tx);
                         }
@@ -1262,6 +1360,15 @@ async fn run_rtc_host_loop(
                 if matches!(ui_state.connection, UiCallConnectionState::Connected)
                     && (job.is_local || !ui_state.soundboard_muted_users.contains(&job.sender_user_id))
                 {
+                    if let Some(mut dead) = soundboard_slot.reset_if_dead() {
+                        tokio::spawn(async move {
+                            dead.stop_async().await;
+                        });
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::ErrorOccurred {
+                            scope: "soundboard_audio".to_owned(),
+                            message: "Soundboard audio output disconnected; reopening on available device.".to_owned(),
+                        });
+                    }
                     if soundboard_slot.needs_open() {
                         spawn_soundboard_open(&mut soundboard_slot, &sb_open_tx);
                     }
@@ -1471,11 +1578,65 @@ fn app_audio_target_id(target: &AppAudioTarget) -> String {
     }
 }
 
+trait HostPttSessionHandle: Send + 'static {
+    fn bound_trigger(&self) -> Option<&str>;
+    fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+impl HostPttSessionHandle for GlobalPttSession {
+    fn bound_trigger(&self) -> Option<&str> {
+        GlobalPttSession::bound_trigger(self)
+    }
+
+    fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let _ = self.stop().await;
+        })
+    }
+}
+
+trait HostPttBackend: Send + Sync {
+    type Session: HostPttSessionHandle;
+
+    fn start(
+        &self,
+        shortcut: PttShortcutSpec,
+    ) -> impl Future<Output = Result<Self::Session, MediaError>> + Send;
+}
+
+impl HostPttBackend for PlatformGlobalPtt {
+    type Session = GlobalPttSession;
+
+    fn start(
+        &self,
+        shortcut: PttShortcutSpec,
+    ) -> impl Future<Output = Result<Self::Session, MediaError>> + Send {
+        GlobalPttBackend::start(self, shortcut)
+    }
+}
+
 async fn sync_host_ptt_session(
     mode: VoiceInputMode,
     should_run: bool,
     ptt_config: &mut UiPttConfig,
     ptt_session: &mut Option<GlobalPttSession>,
+) {
+    sync_host_ptt_session_with(
+        &PlatformGlobalPtt,
+        mode,
+        should_run,
+        ptt_config,
+        ptt_session,
+    )
+    .await;
+}
+
+async fn sync_host_ptt_session_with<P: HostPttBackend>(
+    backend: &P,
+    mode: VoiceInputMode,
+    should_run: bool,
+    ptt_config: &mut UiPttConfig,
+    ptt_session: &mut Option<P::Session>,
 ) {
     if should_run && matches!(mode, VoiceInputMode::PushToTalk { .. }) {
         if ptt_session.is_none() {
@@ -1484,7 +1645,7 @@ async fn sync_host_ptt_session(
                 description: "Ratrix Push-to-Talk".to_owned(),
                 preferred_trigger: Some(ptt_config.preferred_trigger.clone()),
             };
-            match PlatformGlobalPtt.start(spec).await {
+            match backend.start(spec).await {
                 Ok(sess) => {
                     ptt_config.bound_trigger = sess.bound_trigger().map(str::to_owned);
                     ptt_config.backend_status = "ACTIVE".to_owned();
@@ -1497,13 +1658,20 @@ async fn sync_host_ptt_session(
             }
         }
     } else {
-        stop_host_ptt(ptt_session, ptt_config).await;
+        stop_host_ptt_with(ptt_session, ptt_config).await;
     }
 }
 
 async fn stop_host_ptt(ptt_session: &mut Option<GlobalPttSession>, ptt_config: &mut UiPttConfig) {
+    stop_host_ptt_with(ptt_session, ptt_config).await;
+}
+
+async fn stop_host_ptt_with<S: HostPttSessionHandle>(
+    ptt_session: &mut Option<S>,
+    ptt_config: &mut UiPttConfig,
+) {
     if let Some(mut sess) = ptt_session.take() {
-        let _ = sess.stop().await;
+        sess.stop_async().await;
     }
     ptt_config.backend_status = "STANDBY".to_owned();
 }
@@ -1532,6 +1700,7 @@ async fn start_idle_mic_test(
     audio_selection: Arc<StdMutex<AudioDeviceSelection>>,
     voice_gate: Arc<StdMutex<VoiceGate>>,
     meter_tx: flume::Sender<UiMicMeter>,
+    evt_tx: flume::Sender<RtcViewEvent>,
 ) -> Result<(oneshot::Sender<()>, JoinHandle<()>), String> {
     let mut mic_sess = CpalAudioDevice::with_selection(audio_selection)
         .start_mic_capture(AudioChannels::Mono)
@@ -1549,7 +1718,14 @@ async fn start_idle_mic_test(
                 biased;
                 _ = &mut stop_rx => break,
                 maybe_frame = rx.recv() => {
-                    let Some(frame) = maybe_frame else { break; };
+                    let Some(frame) = maybe_frame else {
+                        let _ = evt_tx.try_send(RtcViewEvent::MicLevelUpdated(UiMicMeter::default()));
+                        let _ = evt_tx.try_send(RtcViewEvent::ErrorOccurred {
+                            scope: "mic_test".to_owned(),
+                            message: "Microphone audio device disconnected during mic test.".to_owned(),
+                        });
+                        break;
+                    };
                     let ts_ms = now_ms();
                     let decision = lock_unpoisoned(&voice_gate).evaluate(
                         frame.samples(),
@@ -1624,6 +1800,9 @@ trait SoundboardOutputBackend: Send + 'static {
     fn stop_all(&self);
     fn set_master_volume(&self, volume: f32);
     fn set_deafened(&self, deafened: bool);
+    fn is_alive(&self) -> bool {
+        true
+    }
     fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
@@ -1646,6 +1825,10 @@ impl SoundboardOutputBackend for SoundboardPlaybackHandle {
 
     fn set_deafened(&self, deafened: bool) {
         SoundboardPlaybackHandle::set_deafened(self, deafened);
+    }
+
+    fn is_alive(&self) -> bool {
+        SoundboardPlaybackHandle::is_alive(self)
     }
 
     fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
@@ -1827,9 +2010,28 @@ impl<H: SoundboardOutputBackend> LazySoundboardSlot<H> {
                     %err,
                     "Failed starting lazy soundboard audio stream; continuing without local SFX playback"
                 );
+                let _ = evt_tx.try_send(RtcViewEvent::ErrorOccurred {
+                    scope: "soundboard_audio".to_owned(),
+                    message: format!("Soundboard audio output unavailable: {err}"),
+                });
             }
         }
         None
+    }
+
+    fn reset_if_dead(&mut self) -> Option<H> {
+        let is_dead = matches!(&self.state, LazySoundboardState::Ready(h) if !h.is_alive());
+        if !is_dead {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        match std::mem::replace(&mut self.state, LazySoundboardState::Unopened) {
+            LazySoundboardState::Ready(h) => Some(h),
+            other => {
+                self.state = other;
+                None
+            }
+        }
     }
 
     async fn reset(&mut self) {
@@ -1918,6 +2120,14 @@ fn merge_core_rtc_state(
     ui.deafened = core.deafened;
     ui.voice_profile = from_voice_profile(core.voice_profile);
     ui.voice_input_mode = from_voice_input_mode(core.voice_input_mode);
+    if let UiVoiceInputMode::VoiceActivity {
+        threshold_dbfs,
+        holdover_ms,
+    } = ui.voice_input_mode
+    {
+        ui.last_vad_threshold_dbfs = threshold_dbfs;
+        ui.last_vad_holdover_ms = holdover_ms;
+    }
     ui.ptt_pressed = core.ptt_pressed;
     ui.active_screenshare = core
         .active_screenshare
@@ -3057,5 +3267,140 @@ mod tests {
         merge_core_rtc_state(&mut ui, &core, &caps, &prefs, &None);
         assert!(ui.local_screenshare_audio_active);
         assert!(ui.participants["@bob:hs:BDEV"].has_screenshare_audio);
+    }
+
+    #[tokio::test]
+    async fn sync_host_ptt_session_activates_on_join_and_connected_when_ptt_configured() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct MockPttBackend {
+            starts: AtomicUsize,
+            stops: Arc<AtomicUsize>,
+        }
+
+        struct MockPttSession {
+            bound: Option<String>,
+            stops: Arc<AtomicUsize>,
+        }
+
+        impl HostPttSessionHandle for MockPttSession {
+            fn bound_trigger(&self) -> Option<&str> {
+                self.bound.as_deref()
+            }
+
+            fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                let stops = Arc::clone(&self.stops);
+                Box::pin(async move {
+                    stops.fetch_add(1, Ordering::SeqCst);
+                })
+            }
+        }
+
+        impl HostPttBackend for MockPttBackend {
+            type Session = MockPttSession;
+
+            async fn start(&self, shortcut: PttShortcutSpec) -> Result<Self::Session, MediaError> {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+                Ok(MockPttSession {
+                    bound: shortcut.preferred_trigger,
+                    stops: Arc::clone(&self.stops),
+                })
+            }
+        }
+
+        let backend = MockPttBackend {
+            starts: AtomicUsize::new(0),
+            stops: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut ptt_config = UiPttConfig::default();
+        let mut ptt_session = None;
+
+        // VAD mode does not start PTT even when should_run = true.
+        sync_host_ptt_session_with(
+            &backend,
+            VoiceInputMode::VoiceActivity {
+                threshold_dbfs: -42.0,
+                holdover_ms: 250,
+            },
+            true,
+            &mut ptt_config,
+            &mut ptt_session,
+        )
+        .await;
+        assert!(ptt_session.is_none());
+        assert_eq!(backend.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(ptt_config.backend_status, "STANDBY");
+
+        // JoinCall / Connected with PushToTalk activates PTT listener immediately.
+        let ptt_mode = VoiceInputMode::PushToTalk {
+            release_delay_ms: 120,
+        };
+        sync_host_ptt_session_with(&backend, ptt_mode, true, &mut ptt_config, &mut ptt_session)
+            .await;
+        assert!(ptt_session.is_some());
+        assert_eq!(backend.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(ptt_config.backend_status, "ACTIVE");
+
+        // Connected transition while already active does not double-start.
+        sync_host_ptt_session_with(&backend, ptt_mode, true, &mut ptt_config, &mut ptt_session)
+            .await;
+        assert_eq!(backend.starts.load(Ordering::SeqCst), 1);
+
+        // LeaveCall / mode switch stops PTT cleanly.
+        sync_host_ptt_session_with(&backend, ptt_mode, false, &mut ptt_config, &mut ptt_session)
+            .await;
+        assert!(ptt_session.is_none());
+        assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(ptt_config.backend_status, "STANDBY");
+    }
+
+    #[tokio::test]
+    async fn lazy_soundboard_slot_resets_when_ready_handle_dies() {
+        struct DyingSoundboard {
+            alive: Arc<AtomicBool>,
+            stopped: Arc<AtomicBool>,
+        }
+
+        impl SoundboardOutputBackend for DyingSoundboard {
+            fn play_clip(&self, _clip: Arc<DecodedSoundClip>, _sender_key: u64) {}
+            fn mute_sender_now(&self, _sender_key: u64) {}
+            fn stop_all(&self) {}
+            fn set_master_volume(&self, _volume: f32) {}
+            fn set_deafened(&self, _deafened: bool) {}
+            fn is_alive(&self) -> bool {
+                self.alive.load(Ordering::Acquire)
+            }
+            fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                let s = Arc::clone(&self.stopped);
+                Box::pin(async move {
+                    s.store(true, Ordering::Release);
+                })
+            }
+        }
+
+        let (evt_tx, _evt_rx) = flume::bounded::<RtcViewEvent>(8);
+        let mut slot = LazySoundboardSlot::<DyingSoundboard>::new(0.8, false, None);
+        let (open_gen, _, _, _) = slot.begin_open().unwrap();
+        let alive = Arc::new(AtomicBool::new(true));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let handle = DyingSoundboard {
+            alive: Arc::clone(&alive),
+            stopped: Arc::clone(&stopped),
+        };
+        let muted = std::collections::BTreeSet::new();
+        assert!(slot
+            .on_open_completed(open_gen, Ok(handle), true, &muted, &evt_tx)
+            .is_none());
+        assert!(!slot.needs_open());
+        assert!(slot.reset_if_dead().is_none());
+
+        // Simulate audio device disconnect killing the background soundboard thread.
+        alive.store(false, Ordering::Release);
+        let mut dead = slot
+            .reset_if_dead()
+            .expect("dead Ready handle must reset slot to Unopened");
+        assert!(slot.needs_open());
+        dead.stop_async().await;
+        assert!(stopped.load(Ordering::Acquire));
     }
 }

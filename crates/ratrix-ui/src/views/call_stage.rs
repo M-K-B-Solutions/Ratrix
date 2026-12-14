@@ -30,6 +30,14 @@ use crate::{
     },
 };
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CallStageOverride {
+    #[default]
+    Auto,
+    Expanded,
+    Collapsed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallStagePresentation {
     Hidden,
@@ -53,28 +61,65 @@ pub fn resolve_call_stage_presentation(
     call_active: bool,
     viewing_call_room: bool,
     has_active_video_or_screenshare: bool,
-    manually_expanded: bool,
+    stage_override: CallStageOverride,
 ) -> CallStagePresentation {
     match layout {
-        LayoutMode::LayoutB => CallStagePresentation::ExpandedVideoStage,
+        LayoutMode::LayoutB => {
+            if call_active {
+                CallStagePresentation::ExpandedVideoStage
+            } else {
+                CallStagePresentation::Hidden
+            }
+        }
         LayoutMode::LayoutA => {
             if !call_active || !viewing_call_room {
                 CallStagePresentation::Hidden
-            } else if has_active_video_or_screenshare || manually_expanded {
-                CallStagePresentation::ExpandedVideoStage
             } else {
-                CallStagePresentation::CompactAudioBar
+                match stage_override {
+                    CallStageOverride::Expanded => CallStagePresentation::ExpandedVideoStage,
+                    CallStageOverride::Collapsed => CallStagePresentation::CompactAudioBar,
+                    CallStageOverride::Auto => {
+                        if has_active_video_or_screenshare {
+                            CallStagePresentation::ExpandedVideoStage
+                        } else {
+                            CallStagePresentation::CompactAudioBar
+                        }
+                    }
+                }
             }
         }
         LayoutMode::LayoutC => {
             if !call_active || !viewing_call_room {
                 CallStagePresentation::Hidden
-            } else if has_active_video_or_screenshare || manually_expanded {
-                CallStagePresentation::ExpandedVideoStage
             } else {
-                CallStagePresentation::Hidden
+                match stage_override {
+                    CallStageOverride::Expanded => CallStagePresentation::ExpandedVideoStage,
+                    CallStageOverride::Collapsed => CallStagePresentation::Hidden,
+                    CallStageOverride::Auto => {
+                        if has_active_video_or_screenshare {
+                            CallStagePresentation::ExpandedVideoStage
+                        } else {
+                            CallStagePresentation::Hidden
+                        }
+                    }
+                }
             }
         }
+    }
+}
+
+/// Formats the Call Stage empty-peer status label, showing `"Ringing {peer}..."` for outbound
+/// 1:1 DM calls while awaiting the peer.
+pub fn format_stage_waiting_label(
+    is_direct: bool,
+    peer_label: &str,
+    outgoing_ringing: bool,
+) -> String {
+    let trimmed = peer_label.trim();
+    if outgoing_ringing && is_direct && !trimmed.is_empty() {
+        format!("Ringing {trimmed}...")
+    } else {
+        "Waiting for peers to join or publish video".to_owned()
     }
 }
 
@@ -605,6 +650,14 @@ pub fn render_call_stage(
         app_state,
         rtc.active_room_id.as_deref().filter(|_| is_active),
     );
+    let call_room_is_direct = rtc
+        .active_room_id
+        .as_deref()
+        .and_then(|cid| app_state.rooms.iter().find(|r| r.id == cid))
+        .is_some_and(|r| r.is_direct);
+    let outgoing_ringing = is_active
+        && shell.outgoing_ringing_room_id.as_deref() == rtc.active_room_id.as_deref()
+        && rtc.active_room_id.is_some();
     let standby_room_label = resolve_call_room_display_name(app_state, None);
 
     let compact_summary = rtc.telemetry.format_compact_summary();
@@ -668,6 +721,15 @@ pub fn render_call_stage(
             .w_full()
             .overflow_hidden()
             .bg(mono_rgb(palette::BG_VOID))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    if ev.click_count >= 2 {
+                        cx.stop_propagation();
+                        this.toggle_stage_fullscreen(window, cx);
+                    }
+                }),
+            )
             .child(shell.video_viewport.clone())
             .when(is_local_preview, |canvas| {
                 canvas
@@ -1067,12 +1129,17 @@ pub fn render_call_stage(
                 )
             })
             .when(participant_cards.is_empty(), |col| {
+                let waiting_label = format_stage_waiting_label(
+                    call_room_is_direct,
+                    &call_room_label,
+                    outgoing_ringing,
+                );
                 col.child(
                     div()
                         .font_family(typography::FONT_TABULAR_MONO)
                         .text_size(px(typography::TEXT_XS))
                         .text_color(mono_rgb(palette::TEXT_MUTED))
-                        .child("Waiting for peers to join or publish video"),
+                        .child(SharedString::from(waiting_label)),
                 )
             })
             .when(!participant_cards.is_empty(), |col| {
@@ -1314,6 +1381,25 @@ pub fn render_call_stage(
                                 cx.notify();
                             })),
                         )
+                        .when(is_active, |row| {
+                            let fs_active = shell.stage_fullscreen;
+                            row.child(
+                                mono_toggle_button(
+                                    "stage-fullscreen-btn",
+                                    if fs_active {
+                                        "[EXIT FS]"
+                                    } else {
+                                        "[FULLSCREEN]"
+                                    },
+                                    fs_active,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.toggle_stage_fullscreen(window, cx);
+                                    },
+                                )),
+                            )
+                        })
                         .children(right_hud_control),
                 ),
         )
@@ -1441,6 +1527,7 @@ pub fn render_call_stage(
             col.child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .flex_shrink_0()
                     .px(px(spacing::SPACE_3))
                     .py(px(spacing::SPACE_1))
@@ -1448,6 +1535,7 @@ pub fn render_call_stage(
                     .border_b_1()
                     .border_color(mono_rgb(palette::BORDER_SUBTLE))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(spacing::SPACE_1))
                     .children(chips),
@@ -1455,22 +1543,25 @@ pub fn render_call_stage(
         })
         // 2. Full-bleed #000000 video canvas
         .child(stage_canvas)
-        // 3. Bottom Call Control Strip (`44px` compact single-row Swiss control bar)
+        // 3. Bottom Call Control Strip (`44px` min-height wrapping single/multi-row Swiss control bar)
         .child(
             div()
-                .h(px(spacing::CALL_CONTROL_BAR_HEIGHT))
+                .min_h(px(spacing::CALL_CONTROL_BAR_HEIGHT))
                 .flex_shrink_0()
                 .px(px(spacing::SPACE_3))
+                .py(px(spacing::SPACE_1))
                 .bg(mono_rgb(palette::BG_ELEVATED))
                 .border_t_1()
                 .border_color(mono_rgb(palette::BORDER_SUBTLE))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(spacing::SPACE_2))
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(spacing::SPACE_1))
                         .min_w_0()
@@ -1738,8 +1829,9 @@ mod tests {
     use ratrix_core::LayoutMode;
 
     use super::{
-        clamp_context_menu_position, collect_call_participants, has_active_call_video,
-        resolve_call_stage_presentation, CallStagePresentation,
+        clamp_context_menu_position, collect_call_participants, format_stage_waiting_label,
+        has_active_call_video, resolve_call_stage_presentation, CallStageOverride,
+        CallStagePresentation,
     };
     use crate::rtc_bridge::{
         UiCallConnectionState, UiEncoderBackend, UiParticipantAudio, UiParticipantState,
@@ -1765,48 +1857,147 @@ mod tests {
 
     #[test]
     fn call_stage_presentation_auto_collapses_and_distinguishes_audio_from_video() {
-        // Idle / disconnected or viewing a different text room -> Hidden (even if manually_expanded).
+        // Idle / disconnected or viewing a different text room -> Hidden (even if Expanded).
         assert_eq!(
-            resolve_call_stage_presentation(LayoutMode::LayoutA, false, true, false, false),
+            resolve_call_stage_presentation(
+                LayoutMode::LayoutA,
+                false,
+                true,
+                false,
+                CallStageOverride::Auto
+            ),
             CallStagePresentation::Hidden
         );
         assert_eq!(
-            resolve_call_stage_presentation(LayoutMode::LayoutA, false, true, false, true),
+            resolve_call_stage_presentation(
+                LayoutMode::LayoutA,
+                false,
+                true,
+                false,
+                CallStageOverride::Expanded
+            ),
             CallStagePresentation::Hidden
         );
         assert_eq!(
-            resolve_call_stage_presentation(LayoutMode::LayoutA, true, false, true, true),
+            resolve_call_stage_presentation(
+                LayoutMode::LayoutA,
+                true,
+                false,
+                true,
+                CallStageOverride::Expanded
+            ),
             CallStagePresentation::Hidden
         );
 
         // Audio-only call in the call room -> CompactAudioBar.
         assert_eq!(
-            resolve_call_stage_presentation(LayoutMode::LayoutA, true, true, false, false),
+            resolve_call_stage_presentation(
+                LayoutMode::LayoutA,
+                true,
+                true,
+                false,
+                CallStageOverride::Auto
+            ),
             CallStagePresentation::CompactAudioBar
         );
 
         // Manual expand or active video/screenshare -> ExpandedVideoStage.
         assert_eq!(
-            resolve_call_stage_presentation(LayoutMode::LayoutA, true, true, false, true),
+            resolve_call_stage_presentation(
+                LayoutMode::LayoutA,
+                true,
+                true,
+                false,
+                CallStageOverride::Expanded
+            ),
             CallStagePresentation::ExpandedVideoStage
         );
         assert_eq!(
-            resolve_call_stage_presentation(LayoutMode::LayoutA, true, true, true, false),
+            resolve_call_stage_presentation(
+                LayoutMode::LayoutA,
+                true,
+                true,
+                true,
+                CallStageOverride::Auto
+            ),
             CallStagePresentation::ExpandedVideoStage
         );
 
-        // Layout B always shows ExpandedVideoStage; Layout C hides when audio-only unless expanded.
+        // Explicit Collapsed overrides active screenshare/video!
         assert_eq!(
-            resolve_call_stage_presentation(LayoutMode::LayoutB, false, false, false, false),
-            CallStagePresentation::ExpandedVideoStage
+            resolve_call_stage_presentation(
+                LayoutMode::LayoutA,
+                true,
+                true,
+                true,
+                CallStageOverride::Collapsed
+            ),
+            CallStagePresentation::CompactAudioBar
         );
         assert_eq!(
-            resolve_call_stage_presentation(LayoutMode::LayoutC, true, true, false, false),
+            resolve_call_stage_presentation(
+                LayoutMode::LayoutC,
+                true,
+                true,
+                true,
+                CallStageOverride::Collapsed
+            ),
+            CallStagePresentation::Hidden
+        );
+
+        // Layout B shows ExpandedVideoStage ONLY when call_active; idle returns Hidden.
+        assert_eq!(
+            resolve_call_stage_presentation(
+                LayoutMode::LayoutB,
+                false,
+                false,
+                false,
+                CallStageOverride::Auto
+            ),
             CallStagePresentation::Hidden
         );
         assert_eq!(
-            resolve_call_stage_presentation(LayoutMode::LayoutC, true, true, true, false),
+            resolve_call_stage_presentation(
+                LayoutMode::LayoutB,
+                true,
+                false,
+                false,
+                CallStageOverride::Auto
+            ),
             CallStagePresentation::ExpandedVideoStage
+        );
+        assert_eq!(
+            resolve_call_stage_presentation(
+                LayoutMode::LayoutC,
+                true,
+                true,
+                false,
+                CallStageOverride::Auto
+            ),
+            CallStagePresentation::Hidden
+        );
+        assert_eq!(
+            resolve_call_stage_presentation(
+                LayoutMode::LayoutC,
+                true,
+                true,
+                true,
+                CallStageOverride::Auto
+            ),
+            CallStagePresentation::ExpandedVideoStage
+        );
+
+        assert_eq!(
+            format_stage_waiting_label(true, "Bob", true),
+            "Ringing Bob..."
+        );
+        assert_eq!(
+            format_stage_waiting_label(false, "general", true),
+            "Waiting for peers to join or publish video"
+        );
+        assert_eq!(
+            format_stage_waiting_label(true, "Bob", false),
+            "Waiting for peers to join or publish video"
         );
 
         let mut rtc = UiRtcState::default();

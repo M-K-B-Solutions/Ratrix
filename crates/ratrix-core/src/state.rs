@@ -4,7 +4,10 @@
 //! timeline, thread, reaction, and SAS verification transition is unit-tested
 //! directly with mock commands and `BackendEvent`s.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +41,145 @@ use crate::{
     },
 };
 
+pub const REMOTE_TYPING_EXPIRY_TTL: Duration = Duration::from_secs(35);
+pub const INCOMING_CALL_DEFAULT_LIFETIME_MS: u64 = 60_000;
+pub const MAX_CALL_MEMBER_FUTURE_SKEW_MS: u64 = 30_000;
+pub const MAX_CALL_NOTIFICATION_SENDER_TS_SKEW_MS: u64 = 20_000;
+pub const MSC4075_RTC_NOTIFICATION_EVENT_TYPE: &str = "org.matrix.msc4075.rtc.notification";
+pub const STABLE_RTC_NOTIFICATION_EVENT_TYPE: &str = "m.rtc.notification";
+pub const LEGACY_CALL_NOTIFY_EVENT_TYPE: &str = "m.call.notify";
+
+/// MSC4075 notification delivery mode (`ring` for 1:1 DMs, `notification` for group rooms).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallNotificationType {
+    Ring,
+    Notify,
+}
+
+/// Active deduplicated `m.call.member` / `org.matrix.msc3401.call.member` participant record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveCallMember {
+    pub user_id: String,
+    pub device_id: String,
+    pub created_ts_ms: u64,
+    pub expires_ms: u64,
+}
+
+/// Raw `m.call.member` membership candidate prior to validation and deduplication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveCallMemberCandidate {
+    pub sender: String,
+    pub device_id: String,
+    pub is_room_call: bool,
+    pub origin_ts_ms: u64,
+    pub client_created_ts_ms: Option<u64>,
+    pub expires_ms: u64,
+}
+
+/// Active incoming MSC4075 / legacy `m.call.notify` call prompt tracked by [`AppState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncomingCallState {
+    pub event_id: String,
+    pub room_id: String,
+    pub room_name: String,
+    pub is_direct: bool,
+    pub caller_user_id: String,
+    pub caller_display_name: String,
+    pub notification_type: CallNotificationType,
+    pub received_ts_ms: u64,
+    pub expires_at_ms: u64,
+    pub silenced: bool,
+}
+
+/// Validates, filters (`is_room_call`, expired, forged future timestamps), and deduplicates
+/// MatrixRTC call members by `(sender, device_id)`.
+pub fn deduplicate_active_call_members(
+    candidates: &[ActiveCallMemberCandidate],
+    now_ms: u64,
+) -> Vec<ActiveCallMember> {
+    let max_allowed_ts = now_ms.saturating_add(MAX_CALL_MEMBER_FUTURE_SKEW_MS);
+    let mut deduped: BTreeMap<(String, String), ActiveCallMember> = BTreeMap::new();
+
+    for cand in candidates {
+        if !cand.is_room_call || cand.expires_ms == 0 {
+            continue;
+        }
+        let sender = cand.sender.trim();
+        let device_id = cand.device_id.trim();
+        if sender.is_empty() || device_id.is_empty() {
+            continue;
+        }
+        if cand
+            .client_created_ts_ms
+            .is_some_and(|ts| ts > max_allowed_ts)
+        {
+            continue;
+        }
+        if cand.origin_ts_ms > max_allowed_ts {
+            continue;
+        }
+        let effective_ts = if cand.origin_ts_ms > 0 {
+            cand.origin_ts_ms
+        } else {
+            match cand.client_created_ts_ms {
+                Some(ts) if ts > 0 => ts,
+                _ => continue,
+            }
+        };
+        if now_ms > effective_ts.saturating_add(cand.expires_ms) {
+            continue;
+        }
+
+        let key = (sender.to_owned(), device_id.to_owned());
+        let replace = match deduped.get(&key) {
+            Some(existing) => effective_ts > existing.created_ts_ms,
+            None => true,
+        };
+        if replace {
+            deduped.insert(
+                key,
+                ActiveCallMember {
+                    user_id: sender.to_owned(),
+                    device_id: device_id.to_owned(),
+                    created_ts_ms: effective_ts,
+                    expires_ms: cand.expires_ms,
+                },
+            );
+        }
+    }
+
+    let mut out: Vec<ActiveCallMember> = deduped.into_values().collect();
+    out.sort_by(|a, b| {
+        a.created_ts_ms
+            .cmp(&b.created_ts_ms)
+            .then_with(|| a.user_id.cmp(&b.user_id))
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+    out
+}
+
+/// Computes the MSC4075 expiration timestamp in ms, preferring `origin_server_ts` if
+/// `sender_ts` diverges by more than 20s and clamping `lifetime_ms` to 60s max.
+pub fn compute_msc4075_expiration_ms(
+    origin_ts_ms: u64,
+    sender_ts_ms: Option<u64>,
+    lifetime_ms: u64,
+) -> u64 {
+    let clamped_lifetime = lifetime_ms.clamp(1_000, INCOMING_CALL_DEFAULT_LIFETIME_MS);
+    let start_ts = match (origin_ts_ms, sender_ts_ms) {
+        (origin, Some(sender)) if origin > 0 => {
+            if sender.abs_diff(origin) <= MAX_CALL_NOTIFICATION_SENDER_TS_SKEW_MS {
+                sender
+            } else {
+                origin
+            }
+        }
+        (origin, None) => origin,
+        (_, Some(sender)) => sender,
+    };
+    start_ts.saturating_add(clamped_lifetime)
+}
+
 /// Complete immutable-friendly UI state snapshot owned and reduced by `ratrix-core`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppState {
@@ -48,6 +190,8 @@ pub struct AppState {
     pub auth: AuthState,
     #[serde(default)]
     pub auth_discovery: Option<HomeserverAuthDiscovery>,
+    #[serde(default)]
+    pub oauth_generation: u64,
     pub sync: SyncLifecycle,
     pub e2ee: E2eeBannerState,
     pub session_verified: bool,
@@ -115,6 +259,10 @@ pub struct AppState {
     pub loading_account_devices: bool,
     #[serde(default)]
     pub ignored_users: Vec<String>,
+    #[serde(default)]
+    pub active_call_members: BTreeMap<String, Vec<ActiveCallMember>>,
+    #[serde(default)]
+    pub incoming_call: Option<IncomingCallState>,
     pub active_space_id: String,
     pub active_room_id: String,
     pub active_thread_root_id: Option<String>,
@@ -146,6 +294,8 @@ pub struct AppState {
     leaving_room_ids: BTreeSet<String>,
     #[serde(default, skip)]
     local_typing_room_id: Option<String>,
+    #[serde(default, skip)]
+    typing_updated_at: BTreeMap<String, Instant>,
 }
 
 impl Default for AppState {
@@ -164,6 +314,7 @@ impl AppState {
             cache_stats: CacheStats::default(),
             auth: AuthState::LoggedOut,
             auth_discovery: None,
+            oauth_generation: 0,
             sync: SyncLifecycle::Offline,
             e2ee: E2eeBannerState::Offline,
             session_verified: false,
@@ -202,6 +353,8 @@ impl AppState {
             account_devices: Vec::new(),
             loading_account_devices: false,
             ignored_users: Vec::new(),
+            active_call_members: BTreeMap::new(),
+            incoming_call: None,
             active_space_id: String::new(),
             active_room_id: String::new(),
             active_thread_root_id: None,
@@ -222,6 +375,7 @@ impl AppState {
             pending_room_parent_space: None,
             leaving_room_ids: BTreeSet::new(),
             local_typing_room_id: None,
+            typing_updated_at: BTreeMap::new(),
         }
     }
 
@@ -395,6 +549,7 @@ impl AppState {
             cache_stats: CacheStats::default(),
             auth: AuthState::LoggedOut,
             auth_discovery: None,
+            oauth_generation: 0,
             sync: SyncLifecycle::Offline,
             e2ee: E2eeBannerState::Offline,
             session_verified: false,
@@ -433,6 +588,8 @@ impl AppState {
             account_devices: Vec::new(),
             loading_account_devices: false,
             ignored_users: Vec::new(),
+            active_call_members: BTreeMap::new(),
+            incoming_call: None,
             active_space_id: "space-ratrix".to_owned(),
             active_room_id: "room-general".to_owned(),
             active_thread_root_id: None,
@@ -453,6 +610,7 @@ impl AppState {
             pending_room_parent_space: None,
             leaving_room_ids: BTreeSet::new(),
             local_typing_room_id: None,
+            typing_updated_at: BTreeMap::new(),
         }
     }
 
@@ -535,6 +693,27 @@ impl AppState {
             .get(room_id)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// Prunes remote `typing_users` entries whose last update is at least `ttl` old.
+    pub fn prune_expired_typing_users(&mut self, now: Instant, ttl: Duration) -> bool {
+        let expired_rooms: Vec<String> = self
+            .typing_updated_at
+            .iter()
+            .filter(|&(_, &updated_at)| now.saturating_duration_since(updated_at) >= ttl)
+            .map(|(room_id, _)| room_id.clone())
+            .collect();
+        if expired_rooms.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for room_id in expired_rooms {
+            self.typing_updated_at.remove(&room_id);
+            if self.typing_users.remove(&room_id).is_some() {
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn room_read_state_for(&self, room_id: &str) -> Option<&RoomReadState> {
@@ -772,6 +951,7 @@ impl AppState {
     }
 
     fn maybe_freeze_unread_divider(&mut self, room_id: &str, force_if_has_last_read: bool) -> bool {
+        let own_user = self.auth.user_id().map(str::to_owned);
         let Some(rs) = self.room_read_states.get_mut(room_id) else {
             return false;
         };
@@ -781,15 +961,55 @@ impl AppState {
         let Some(ref last_read) = rs.last_read_event_id else {
             return false;
         };
-        let should_freeze = force_if_has_last_read
-            || self.timelines.get(room_id).is_some_and(|tl| {
-                tl.items
-                    .iter()
-                    .position(|item| item.event_id == *last_read)
-                    .is_some_and(|idx| idx + 1 < tl.items.len())
-            });
+        let has_unread_remote_main = self.timelines.get(room_id).is_some_and(|tl| {
+            tl.items
+                .iter()
+                .position(|item| item.event_id == *last_read)
+                .is_some_and(|idx| {
+                    tl.items[idx + 1..].iter().any(|item| {
+                        own_user.as_deref().is_none_or(|me| item.sender != me)
+                            && !matches!(item.delivery, DeliveryState::Sending { .. })
+                            && item.thread_root_id.is_none()
+                    })
+                })
+        });
+        let should_freeze = force_if_has_last_read || has_unread_remote_main;
         if should_freeze {
             rs.unread_divider_after_event_id = Some(last_read.clone());
+            tracing::info!(
+                room_id = %room_id,
+                last_read = %last_read,
+                has_remote_after_last_read = has_unread_remote_main || force_if_has_last_read,
+                "unread_divider_frozen"
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the number of live deduplicated call members in `room_id`, falling back to
+    /// `RoomItem::active_participants` from the latest topology snapshot.
+    pub fn active_call_member_count(&self, room_id: &str) -> usize {
+        if let Some(members) = self.active_call_members.get(room_id) {
+            members.len()
+        } else {
+            self.rooms
+                .iter()
+                .find(|r| r.id == room_id)
+                .map(|r| r.active_participants)
+                .unwrap_or(0)
+        }
+    }
+
+    /// Clears `incoming_call` if its `expires_at_ms` deadline has passed at `now_ms`.
+    pub fn expire_incoming_call_if_needed(&mut self, now_ms: u64) -> bool {
+        let expired = self
+            .incoming_call
+            .as_ref()
+            .is_some_and(|call| now_ms >= call.expires_at_ms);
+        if expired {
+            self.incoming_call = None;
             true
         } else {
             false
@@ -963,6 +1183,7 @@ impl AppState {
                 ReduceOutcome::changed()
             }
             CoreCommand::DiscoverHomeserverAuth { homeserver_input } => {
+                self.oauth_generation = self.oauth_generation.wrapping_add(1);
                 self.auth = AuthState::Discovering {
                     homeserver_input: homeserver_input.clone(),
                 };
@@ -979,10 +1200,17 @@ impl AppState {
                 homeserver_input,
                 store_dir,
                 store_passphrase,
+                prompt_create,
             } => {
+                self.oauth_generation = self.oauth_generation.wrapping_add(1);
+                let generation = self.oauth_generation;
                 self.auth = AuthState::Authenticating {
                     homeserver_url: homeserver_input.clone(),
-                    username: "Starting OAuth 2.0 browser flow...".to_owned(),
+                    username: if prompt_create {
+                        "Starting account registration in browser...".to_owned()
+                    } else {
+                        "Starting OAuth 2.0 browser flow...".to_owned()
+                    },
                 };
                 self.sync = SyncLifecycle::Connecting;
                 self.last_error = None;
@@ -994,10 +1222,13 @@ impl AppState {
                         homeserver_input,
                         store_dir,
                         store_passphrase,
+                        prompt_create,
+                        generation,
                     },
                 )
             }
             CoreCommand::CancelOAuthLogin => {
+                self.oauth_generation = self.oauth_generation.wrapping_add(1);
                 self.auth = AuthState::LoggedOut;
                 self.sync = SyncLifecycle::Offline;
                 self.has_received_topology = false;
@@ -1014,6 +1245,7 @@ impl AppState {
                 store_dir,
                 store_passphrase,
             } => {
+                self.oauth_generation = self.oauth_generation.wrapping_add(1);
                 self.auth = AuthState::Authenticating {
                     homeserver_url: homeserver_url.clone(),
                     username: username.clone(),
@@ -1037,6 +1269,7 @@ impl AppState {
                 store_dir,
                 store_passphrase,
             } => {
+                self.oauth_generation = self.oauth_generation.wrapping_add(1);
                 self.auth = AuthState::Authenticating {
                     homeserver_url: String::new(),
                     username: "Restoring encrypted session...".to_owned(),
@@ -1053,7 +1286,21 @@ impl AppState {
                     },
                 )
             }
-            CoreCommand::Logout => ReduceOutcome::with_effect(false, BackendEffect::Logout),
+            CoreCommand::Logout => {
+                let mut effects = Vec::new();
+                if let Some(prev_room_id) = self.local_typing_room_id.take() {
+                    effects.push(BackendEffect::SetTyping {
+                        room_id: prev_room_id,
+                        typing: false,
+                    });
+                }
+                effects.push(BackendEffect::Logout);
+                ReduceOutcome {
+                    state_changed: false,
+                    effects,
+                    edge_events: Vec::new(),
+                }
+            }
             CoreCommand::CreateSpace {
                 name,
                 topic,
@@ -2271,16 +2518,28 @@ impl AppState {
                 mime_type,
                 bytes,
                 thread_root_event_id,
-            } => ReduceOutcome::with_effect(
-                false,
-                BackendEffect::SendAttachment {
+            } => {
+                let mut effects = Vec::new();
+                if self.local_typing_room_id.as_deref() == Some(room_id.as_str()) {
+                    self.local_typing_room_id = None;
+                    effects.push(BackendEffect::SetTyping {
+                        room_id: room_id.clone(),
+                        typing: false,
+                    });
+                }
+                effects.push(BackendEffect::SendAttachment {
                     room_id,
                     filename,
                     mime_type,
                     bytes,
                     thread_root_event_id,
-                },
-            ),
+                });
+                ReduceOutcome {
+                    state_changed: false,
+                    effects,
+                    edge_events: Vec::new(),
+                }
+            }
             CoreCommand::SendVoiceNote {
                 room_id,
                 filename,
@@ -2762,19 +3021,29 @@ impl AppState {
                 };
 
                 self.upsert_timeline_items(&room_id, vec![optimistic_item], false, None);
-                ReduceOutcome::with_effect(
-                    true,
-                    BackendEffect::SendSticker {
-                        room_id,
-                        client_txn_id,
-                        body,
-                        mxc_uri,
-                        mime_type,
-                        width,
-                        height,
-                        thread_root_event_id,
-                    },
-                )
+                let mut effects = Vec::new();
+                if self.local_typing_room_id.as_deref() == Some(room_id.as_str()) {
+                    self.local_typing_room_id = None;
+                    effects.push(BackendEffect::SetTyping {
+                        room_id: room_id.clone(),
+                        typing: false,
+                    });
+                }
+                effects.push(BackendEffect::SendSticker {
+                    room_id,
+                    client_txn_id,
+                    body,
+                    mxc_uri,
+                    mime_type,
+                    width,
+                    height,
+                    thread_root_event_id,
+                });
+                ReduceOutcome {
+                    state_changed: true,
+                    effects,
+                    edge_events: Vec::new(),
+                }
             }
             CoreCommand::CreateImagePack {
                 target_id,
@@ -3291,6 +3560,45 @@ impl AppState {
                     ReduceOutcome::noop()
                 }
             }
+            CoreCommand::SendCallNotification {
+                room_id,
+                notification_type,
+            } => {
+                let trimmed = room_id.trim().to_owned();
+                if trimmed.is_empty() || !matches!(self.auth, AuthState::LoggedIn(_)) {
+                    return ReduceOutcome::noop();
+                }
+                ReduceOutcome::with_effect(
+                    false,
+                    BackendEffect::SendCallNotification {
+                        room_id: trimmed,
+                        notification_type,
+                        lifetime_ms: INCOMING_CALL_DEFAULT_LIFETIME_MS,
+                    },
+                )
+            }
+            CoreCommand::DismissIncomingCall { room_id } => {
+                let should_clear = match (&self.incoming_call, room_id.as_deref()) {
+                    (Some(call), Some(rid)) => call.room_id == rid.trim(),
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if should_clear {
+                    self.incoming_call = None;
+                    ReduceOutcome::changed()
+                } else {
+                    ReduceOutcome::noop()
+                }
+            }
+            CoreCommand::SilenceIncomingCall => {
+                if let Some(ref mut call) = self.incoming_call {
+                    if !call.silenced {
+                        call.silenced = true;
+                        return ReduceOutcome::changed();
+                    }
+                }
+                ReduceOutcome::noop()
+            }
             CoreCommand::Shutdown => {
                 ReduceOutcome::with_effect(false, BackendEffect::ShutdownActor)
             }
@@ -3328,7 +3636,10 @@ impl AppState {
                     }],
                 }
             }
-            BackendEvent::OAuthCancelled => {
+            BackendEvent::OAuthCancelled { generation } => {
+                if generation != self.oauth_generation {
+                    return ReduceOutcome::noop();
+                }
                 self.auth = AuthState::LoggedOut;
                 self.sync = SyncLifecycle::Offline;
                 self.has_received_topology = false;
@@ -3340,6 +3651,7 @@ impl AppState {
             }
             BackendEvent::SessionEstablished(meta) => {
                 let cross_signing_ready = meta.cross_signing_ready;
+                self.oauth_generation = self.oauth_generation.wrapping_add(1);
                 self.session_verified = false;
                 self.auth = AuthState::LoggedIn(meta);
                 self.auth_discovery = None;
@@ -3376,11 +3688,13 @@ impl AppState {
                 self.room_pinned_messages.clear();
                 self.loading_pinned_room_id = None;
                 self.room_notification_modes.clear();
-                self.room_drafts.clear();
+                // Preserve persisted `room_drafts` across session restore / establishment.
                 self.account_profile = None;
                 self.account_devices.clear();
                 self.loading_account_devices = false;
                 self.ignored_users.clear();
+                self.active_call_members.clear();
+                self.incoming_call = None;
                 self.local_typing_room_id = None;
                 self.active_space_id.clear();
                 self.active_room_id.clear();
@@ -3415,6 +3729,7 @@ impl AppState {
                 let preserved_layout = self.layout;
                 let preserved_system = self.system;
                 let preserved_cache = self.cache;
+                let preserved_oauth_gen = self.oauth_generation.wrapping_add(1);
                 let mut preserved_stats = self.cache_stats;
                 preserved_stats.private_disk_bytes_used = 0;
                 preserved_stats.private_ram_bytes_used = 0;
@@ -3423,6 +3738,7 @@ impl AppState {
                 self.system = preserved_system;
                 self.cache = preserved_cache;
                 self.cache_stats = preserved_stats;
+                self.oauth_generation = preserved_oauth_gen;
                 let formatted = if soft_logout {
                     format!("Session expired (soft logout): {reason}")
                 } else {
@@ -3449,11 +3765,12 @@ impl AppState {
                 username,
                 reason,
             } => {
+                let formatted_reason = format_user_facing_error(&reason);
                 self.recovery_busy = false;
                 self.auth = AuthState::Failed {
                     homeserver_url,
                     username,
-                    reason: reason.clone(),
+                    reason: formatted_reason.clone(),
                 };
                 self.sync = SyncLifecycle::Offline;
                 self.session_verified = false;
@@ -3476,20 +3793,22 @@ impl AppState {
                 self.room_pinned_messages.clear();
                 self.loading_pinned_room_id = None;
                 self.room_notification_modes.clear();
-                self.room_drafts.clear();
+                // Preserve persisted `room_drafts` when login/restore fails so drafts on disk are never wiped.
                 self.account_profile = None;
                 self.account_devices.clear();
                 self.loading_account_devices = false;
                 self.ignored_users.clear();
+                self.active_call_members.clear();
+                self.incoming_call = None;
                 self.local_typing_room_id = None;
-                self.last_error = Some(reason.clone());
+                self.last_error = Some(formatted_reason.clone());
                 self.recompute_e2ee_banner();
                 ReduceOutcome {
                     state_changed: true,
                     effects: Vec::new(),
                     edge_events: vec![CoreEvent::ErrorOccurred {
                         scope: "auth".to_owned(),
-                        message: reason,
+                        message: formatted_reason,
                     }],
                 }
             }
@@ -3497,6 +3816,7 @@ impl AppState {
                 let preserved_layout = self.layout;
                 let preserved_system = self.system;
                 let preserved_cache = self.cache;
+                let preserved_oauth_gen = self.oauth_generation.wrapping_add(1);
                 let mut preserved_stats = self.cache_stats;
                 preserved_stats.private_disk_bytes_used = 0;
                 preserved_stats.private_ram_bytes_used = 0;
@@ -3505,6 +3825,7 @@ impl AppState {
                 self.system = preserved_system;
                 self.cache = preserved_cache;
                 self.cache_stats = preserved_stats;
+                self.oauth_generation = preserved_oauth_gen;
                 ReduceOutcome::changed()
             }
             BackendEvent::SyncLifecycleChanged(lifecycle) => {
@@ -3512,6 +3833,14 @@ impl AppState {
                     return ReduceOutcome::noop();
                 }
                 self.sync = lifecycle;
+                if matches!(
+                    lifecycle,
+                    SyncLifecycle::Offline | SyncLifecycle::Reconnecting
+                ) {
+                    self.typing_users.clear();
+                    self.typing_updated_at.clear();
+                    self.local_typing_room_id = None;
+                }
                 self.reconcile_loading_toast();
                 ReduceOutcome::changed()
             }
@@ -3645,6 +3974,18 @@ impl AppState {
                 self.room_pinned_messages
                     .retain(|room_id, _| active_room_ids.contains(room_id.as_str()));
                 let pinned_pruned = self.room_pinned_messages.len() != prev_pinned_len;
+
+                let prev_call_members_len = self.active_call_members.len();
+                self.active_call_members
+                    .retain(|room_id, _| active_room_ids.contains(room_id.as_str()));
+                let call_members_pruned = self.active_call_members.len() != prev_call_members_len;
+                let incoming_call_pruned = self
+                    .incoming_call
+                    .as_ref()
+                    .is_some_and(|c| !active_room_ids.contains(c.room_id.as_str()));
+                if incoming_call_pruned {
+                    self.incoming_call = None;
+                }
                 let prev_notif_len = self.room_notification_modes.len();
                 self.room_notification_modes
                     .retain(|room_id, _| active_room_ids.contains(room_id.as_str()));
@@ -3749,6 +4090,19 @@ impl AppState {
                     self.space_unjoined_rooms = reconciled_unjoined;
                     changed = true;
                 }
+                for room in &mut rooms {
+                    if let Some(members) = self.active_call_members.get(&room.id) {
+                        room.active_participants = room.active_participants.max(members.len());
+                    }
+                    if room.id == self.active_room_id
+                        && self
+                            .room_read_states
+                            .get(&room.id)
+                            .is_none_or(|rs| rs.unread_divider_after_event_id.is_none())
+                    {
+                        room.unread_count = 0;
+                    }
+                }
                 if self.rooms != rooms {
                     self.rooms = rooms;
                     changed = true;
@@ -3768,6 +4122,8 @@ impl AppState {
                     || notification_modes_pruned
                     || loading_pinned_cleared
                     || search_cleared
+                    || call_members_pruned
+                    || incoming_call_pruned
                 {
                     changed = true;
                 }
@@ -3828,6 +4184,7 @@ impl AppState {
 
                 // If SpaceChannelCreated (or RoomEntered with parent space) arrived before TopologyUpdated,
                 // select the newly created channel inside its Space once it appears.
+                let mut effects = Vec::new();
                 if let Some((pending_room_id, maybe_space_id)) = self.pending_select_room.clone() {
                     if let Some(room_space_id) = self
                         .rooms
@@ -3843,7 +4200,11 @@ impl AppState {
                                     .any(|s| s.id == *sid && !s.is_synthetic_dm_bucket)
                             })
                             .unwrap_or(room_space_id);
-                        if self.select_room_in_space(&pending_room_id, &target_space_id) {
+                        if self.select_room_in_space(
+                            &pending_room_id,
+                            &target_space_id,
+                            &mut effects,
+                        ) {
                             changed = true;
                         }
                     }
@@ -3885,8 +4246,12 @@ impl AppState {
                     changed = true;
                 }
 
-                if changed {
-                    ReduceOutcome::changed()
+                if changed || !effects.is_empty() {
+                    ReduceOutcome {
+                        state_changed: changed,
+                        effects,
+                        edge_events: Vec::new(),
+                    }
                 } else {
                     ReduceOutcome::noop()
                 }
@@ -4005,6 +4370,7 @@ impl AppState {
                         .iter()
                         .any(|s| s.id == trimmed_space && !s.is_synthetic_dm_bucket);
 
+                let mut effects = Vec::new();
                 if !trimmed_room.is_empty() {
                     if valid_space {
                         repair_room_space_assignment(
@@ -4026,7 +4392,8 @@ impl AppState {
                         } else {
                             room_space_id
                         };
-                        if self.select_room_in_space(&trimmed_room, &target_space_id) {
+                        if self.select_room_in_space(&trimmed_room, &target_space_id, &mut effects)
+                        {
                             changed = true;
                         }
                     } else {
@@ -4049,8 +4416,12 @@ impl AppState {
                 if self.reconcile_loading_toast() {
                     changed = true;
                 }
-                if changed {
-                    ReduceOutcome::changed()
+                if changed || !effects.is_empty() {
+                    ReduceOutcome {
+                        state_changed: changed,
+                        effects,
+                        edge_events: Vec::new(),
+                    }
                 } else {
                     ReduceOutcome::noop()
                 }
@@ -4087,6 +4458,7 @@ impl AppState {
                         parent_sid,
                     );
                 }
+                let mut effects = Vec::new();
                 if let Some(room_space_id) = self
                     .rooms
                     .iter()
@@ -4102,7 +4474,7 @@ impl AppState {
                                     .any(|s| s.id == *sid && !s.is_synthetic_dm_bucket)
                         })
                         .unwrap_or(room_space_id);
-                    if self.select_room_in_space(&room_id, &target_space_id) {
+                    if self.select_room_in_space(&room_id, &target_space_id, &mut effects) {
                         changed = true;
                     }
                 } else if let Some(space) = self
@@ -4176,8 +4548,12 @@ impl AppState {
                 if self.reconcile_loading_toast() {
                     changed = true;
                 }
-                if changed {
-                    ReduceOutcome::changed()
+                if changed || !effects.is_empty() {
+                    ReduceOutcome {
+                        state_changed: changed,
+                        effects,
+                        edge_events: Vec::new(),
+                    }
                 } else {
                     ReduceOutcome::noop()
                 }
@@ -4264,9 +4640,46 @@ impl AppState {
             } => {
                 let mut notifications = Vec::new();
                 let own_user = self.auth.user_id().map(str::to_owned);
+                let had_existing_timeline = self
+                    .timelines
+                    .get(&room_id)
+                    .is_some_and(|tl| !tl.items.is_empty());
+                let is_initial_history_burst =
+                    !had_existing_timeline && (items.len() > 1 || has_more_back == Some(true));
                 let should_notify = self.system.desktop_notifications
                     && self.sync == SyncLifecycle::Syncing
-                    && !prepend_history;
+                    && !prepend_history
+                    && !is_initial_history_burst;
+
+                let mut typing_cleared = false;
+                let mut latest_own_main_event_id: Option<String> = None;
+
+                if !prepend_history {
+                    if let Some(typing_list) = self.typing_users.get_mut(&room_id) {
+                        let senders: BTreeSet<&str> =
+                            items.iter().map(|i| i.sender.as_str()).collect();
+                        let before = typing_list.len();
+                        typing_list.retain(|u| !senders.contains(u.user_id.as_str()));
+                        if typing_list.len() != before {
+                            typing_cleared = true;
+                        }
+                        if typing_list.is_empty() {
+                            self.typing_users.remove(&room_id);
+                            self.typing_updated_at.remove(&room_id);
+                        }
+                    }
+                    if let Some(ref me) = own_user {
+                        for item in &items {
+                            if item.sender == *me
+                                && item.thread_root_id.is_none()
+                                && !matches!(item.delivery, DeliveryState::Sending { .. })
+                                && item.event_id.starts_with('$')
+                            {
+                                latest_own_main_event_id = Some(item.event_id.clone());
+                            }
+                        }
+                    }
+                }
 
                 if should_notify {
                     let room_name = self
@@ -4284,13 +4697,25 @@ impl AppState {
                         .filter(|s| !s.trim().is_empty());
 
                     for item in &items {
+                        if matches!(
+                            item.payload,
+                            TimelinePayload::UnableToDecrypt { .. } | TimelinePayload::Redacted
+                        ) {
+                            continue;
+                        }
                         let is_remote = own_user
                             .as_deref()
                             .is_none_or(|me| me != item.sender.as_str());
-                        let already_present = self
+                        let existing_item = self
                             .timelines
                             .get(&room_id)
-                            .is_some_and(|tl| tl.items.iter().any(|e| e.event_id == item.event_id));
+                            .and_then(|tl| tl.items.iter().find(|e| e.event_id == item.event_id));
+                        let is_newly_visible = match existing_item {
+                            None => true,
+                            Some(prev) => {
+                                matches!(prev.payload, TimelinePayload::UnableToDecrypt { .. })
+                            }
+                        };
                         let body = match &item.payload {
                             TimelinePayload::Text { body, .. } => body.as_str(),
                             TimelinePayload::Sticker(meta) => meta.body.as_str(),
@@ -4300,7 +4725,7 @@ impl AppState {
                             }
                         };
                         if is_remote
-                            && !already_present
+                            && is_newly_visible
                             && !self.is_user_ignored(&item.sender)
                             && should_emit_desktop_notification(
                                 room_mode,
@@ -4312,7 +4737,10 @@ impl AppState {
                             notifications.push(CoreEvent::DesktopNotification {
                                 room_id: room_id.clone(),
                                 room_name: room_name.clone(),
-                                sender: item.sender.clone(),
+                                sender: item
+                                    .sender_display_name
+                                    .clone()
+                                    .unwrap_or_else(|| item.sender.clone()),
                                 summary: item.payload.short_snippet(),
                             });
                         }
@@ -4321,6 +4749,16 @@ impl AppState {
 
                 let mut changed =
                     self.upsert_timeline_items(&room_id, items, prepend_history, has_more_back);
+                if typing_cleared {
+                    changed = true;
+                }
+                if let Some(own_eid) = latest_own_main_event_id {
+                    let rs = self.room_read_states.entry(room_id.clone()).or_default();
+                    if rs.last_read_event_id.as_ref() != Some(&own_eid) {
+                        rs.last_read_event_id = Some(own_eid);
+                        changed = true;
+                    }
+                }
                 if self.active_room_id == room_id
                     && self.maybe_freeze_unread_divider(&room_id, false)
                 {
@@ -4850,16 +5288,21 @@ impl AppState {
                     .filter(|u| own_user.is_none_or(|me| me != u.user_id.as_str()))
                     .collect();
                 if filtered.is_empty() {
+                    self.typing_updated_at.remove(&room_id);
                     if self.typing_users.remove(&room_id).is_some() {
                         ReduceOutcome::changed()
                     } else {
                         ReduceOutcome::noop()
                     }
-                } else if self.typing_users.get(&room_id) == Some(&filtered) {
-                    ReduceOutcome::noop()
                 } else {
-                    self.typing_users.insert(room_id, filtered);
-                    ReduceOutcome::changed()
+                    self.typing_updated_at
+                        .insert(room_id.clone(), Instant::now());
+                    if self.typing_users.get(&room_id) == Some(&filtered) {
+                        ReduceOutcome::noop()
+                    } else {
+                        self.typing_users.insert(room_id, filtered);
+                        ReduceOutcome::changed()
+                    }
                 }
             }
             BackendEvent::RoomReadStateUpdated {
@@ -4869,6 +5312,25 @@ impl AppState {
             } => {
                 const MAX_RECEIPT_EVENTS_PER_ROOM: usize = 64;
                 let own_user = self.auth.user_id().map(str::to_owned);
+                let effective_last_read = last_read_event_id.clone().or_else(|| {
+                    self.room_read_states
+                        .get(&room_id)
+                        .and_then(|rs| rs.last_read_event_id.clone())
+                });
+                let divider_caught_up = effective_last_read.as_deref().is_some_and(|lr| {
+                    self.timelines.get(&room_id).is_some_and(|tl| {
+                        tl.items
+                            .iter()
+                            .position(|item| item.event_id == lr)
+                            .is_some_and(|idx| {
+                                !tl.items[idx + 1..].iter().any(|item| {
+                                    own_user.as_deref().is_none_or(|me| item.sender != me)
+                                        && !matches!(item.delivery, DeliveryState::Sending { .. })
+                                        && item.thread_root_id.is_none()
+                                })
+                            })
+                    })
+                });
                 let entry = self.room_read_states.entry(room_id).or_default();
                 let mut changed = false;
 
@@ -4877,6 +5339,9 @@ impl AppState {
                         entry.last_read_event_id = Some(eid);
                         changed = true;
                     }
+                }
+                if divider_caught_up && entry.unread_divider_after_event_id.take().is_some() {
+                    changed = true;
                 }
 
                 if let Some(incoming) = receipts_by_event {
@@ -5129,6 +5594,128 @@ impl AppState {
                 effects: Vec::new(),
                 edge_events: vec![CoreEvent::PublicMediaFailed { mxc_uri, reason }],
             },
+            BackendEvent::RoomCallMembersUpdated { room_id, members } => {
+                let mut changed = false;
+                let existing = self
+                    .active_call_members
+                    .get(&room_id)
+                    .cloned()
+                    .unwrap_or_default();
+                if existing != members {
+                    if members.is_empty() {
+                        self.active_call_members.remove(&room_id);
+                    } else {
+                        self.active_call_members
+                            .insert(room_id.clone(), members.clone());
+                    }
+                    changed = true;
+                }
+                if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id) {
+                    if room.active_participants != members.len() {
+                        room.active_participants = members.len();
+                        changed = true;
+                    }
+                }
+                let own_user_id = self.auth.user_id().map(str::to_owned);
+                let dismiss_incoming = self.incoming_call.as_ref().is_some_and(|inc| {
+                    inc.room_id == room_id
+                        && (members.is_empty()
+                            || !members.iter().any(|m| m.user_id == inc.caller_user_id)
+                            || own_user_id
+                                .as_deref()
+                                .is_some_and(|me| members.iter().any(|m| m.user_id == me)))
+                });
+                if dismiss_incoming {
+                    self.incoming_call = None;
+                    changed = true;
+                }
+                if changed {
+                    ReduceOutcome::changed()
+                } else {
+                    ReduceOutcome::noop()
+                }
+            }
+            BackendEvent::IncomingCallNotification {
+                event_id,
+                room_id,
+                sender,
+                sender_device_id,
+                sender_display_name,
+                notification_type,
+                origin_ts_ms,
+                sender_ts_ms,
+                lifetime_ms,
+                now_ms,
+            } => {
+                let AuthState::LoggedIn(ref meta) = self.auth else {
+                    return ReduceOutcome::noop();
+                };
+                if sender == meta.user_id
+                    || sender_device_id.as_deref() == Some(meta.device_id.as_str())
+                {
+                    return ReduceOutcome::noop();
+                }
+                if self.ignored_users.iter().any(|u| u == &sender) {
+                    return ReduceOutcome::noop();
+                }
+                if self.room_notification_mode_for(&room_id) == RoomNotificationMode::Muted {
+                    return ReduceOutcome::noop();
+                }
+                let expires_at_ms =
+                    compute_msc4075_expiration_ms(origin_ts_ms, sender_ts_ms, lifetime_ms);
+                if (origin_ts_ms > 0
+                    && now_ms.saturating_sub(origin_ts_ms) > INCOMING_CALL_DEFAULT_LIFETIME_MS)
+                    || now_ms >= expires_at_ms
+                {
+                    return ReduceOutcome::noop();
+                }
+                if self
+                    .incoming_call
+                    .as_ref()
+                    .is_some_and(|inc| inc.event_id == event_id)
+                {
+                    return ReduceOutcome::noop();
+                }
+                let (room_name, is_direct) = self
+                    .rooms
+                    .iter()
+                    .find(|r| r.id == room_id)
+                    .map(|r| (r.name.clone(), r.is_direct))
+                    .unwrap_or_else(|| (sender_display_name.clone(), false));
+
+                self.incoming_call = Some(IncomingCallState {
+                    event_id,
+                    room_id: room_id.clone(),
+                    room_name: room_name.clone(),
+                    is_direct,
+                    caller_user_id: sender.clone(),
+                    caller_display_name: sender_display_name.clone(),
+                    notification_type,
+                    received_ts_ms: now_ms,
+                    expires_at_ms,
+                    silenced: false,
+                });
+                tracing::info!(
+                    room_id = %room_id,
+                    caller = %sender,
+                    notification_type = ?notification_type,
+                    "incoming_call_ring"
+                );
+                let mut edge_events = Vec::new();
+                if self.system.desktop_notifications {
+                    edge_events.push(CoreEvent::DesktopNotification {
+                        room_id,
+                        room_name,
+                        sender: sender_display_name,
+                        summary: "Incoming call".to_owned(),
+                    });
+                }
+                ReduceOutcome {
+                    state_changed: true,
+                    effects: Vec::new(),
+                    edge_events,
+                }
+            }
             BackendEvent::Error { scope, message } => {
                 let formatted = format_user_facing_error(&message);
                 if scope == "recovery" {
@@ -5188,9 +5775,27 @@ impl AppState {
         }
     }
 
-    fn select_room_in_space(&mut self, room_id: &str, space_id: &str) -> bool {
+    fn select_room_in_space(
+        &mut self,
+        room_id: &str,
+        space_id: &str,
+        effects: &mut Vec<BackendEffect>,
+    ) -> bool {
         if self.active_room_id == room_id && self.active_space_id == space_id {
             return false;
+        }
+        let prev_room_id = self.active_room_id.clone();
+        if !prev_room_id.is_empty() && prev_room_id != room_id {
+            if let Some(prev_rs) = self.room_read_states.get_mut(&prev_room_id) {
+                prev_rs.unread_divider_after_event_id = None;
+            }
+            if self.local_typing_room_id.as_deref() == Some(prev_room_id.as_str()) {
+                self.local_typing_room_id = None;
+                effects.push(BackendEffect::SetTyping {
+                    room_id: prev_room_id,
+                    typing: false,
+                });
+            }
         }
         self.active_space_id = space_id.to_owned();
         self.active_room_id = room_id.to_owned();
@@ -6396,6 +7001,8 @@ mod tests {
                 resolved_homeserver_url: "https://matrix-client.matrix.org".to_owned(),
                 oauth_supported: true,
                 oauth_issuer: Some("https://account.matrix.org".to_owned()),
+                oauth_create_account_supported: true,
+                account_management_url: Some("https://account.matrix.org/account".to_owned()),
                 password_supported: false,
             },
         ));
@@ -6410,6 +7017,7 @@ mod tests {
             homeserver_input: "matrix.org".to_owned(),
             store_dir: std::path::PathBuf::from("/tmp/store"),
             store_passphrase: crate::domain::SecretString::new("secret"),
+            prompt_create: false,
         });
         assert!(start_out.state_changed);
         assert!(matches!(state.sync, SyncLifecycle::Connecting));
@@ -11132,5 +11740,740 @@ mod tests {
         });
         assert!(bad_vn.effects.is_empty());
         assert!(state.last_error.is_some());
+    }
+
+    #[test]
+    fn session_established_and_auth_failed_preserve_hydrated_room_drafts() {
+        use crate::domain::RoomDraft;
+
+        let mut state = AppState::empty_logged_out();
+        let mut hydrated = BTreeMap::new();
+        hydrated.insert(
+            "!general:example.org".to_owned(),
+            RoomDraft {
+                body: "unsent launch draft".to_owned(),
+                reply_to_event_id: Some("$reply1".to_owned()),
+            },
+        );
+        state.reduce_command(CoreCommand::HydrateRoomDrafts {
+            drafts: hydrated.clone(),
+        });
+        assert_eq!(state.room_drafts, hydrated);
+
+        // AuthFailed (e.g. wrong passphrase or temporary offline restore failure) must NOT wipe drafts.
+        let fail_out = state.reduce_backend_event(BackendEvent::AuthFailed {
+            homeserver_url: "https://example.org".to_owned(),
+            username: "@alice:example.org".to_owned(),
+            reason: "Session restore failed: store error: store passphrase unlock failed: bad key"
+                .to_owned(),
+        });
+        assert!(fail_out.state_changed);
+        assert_eq!(state.room_drafts, hydrated);
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Incorrect local store passphrase")),
+            "AuthFailed should route raw backend error through format_user_facing_error"
+        );
+
+        // SessionEstablished (startup restore or login) must NOT wipe drafts.
+        let est_out = state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            homeserver_url: "https://example.org".to_owned(),
+            user_id: "@alice:example.org".to_owned(),
+            device_id: "DEV1".to_owned(),
+            cross_signing_ready: true,
+        }));
+        assert!(est_out.state_changed);
+        assert_eq!(state.room_drafts, hydrated);
+    }
+
+    #[test]
+    fn oauth_generation_guard_drops_stale_cancelled_events_and_wires_prompt_create() {
+        let mut state = AppState::empty_logged_out();
+
+        // Start OAuth attempt #1 with `prompt_create: true` (account creation).
+        let out1 = state.reduce_command(CoreCommand::StartOAuthLogin {
+            homeserver_input: "matrix.org".to_owned(),
+            store_dir: std::path::PathBuf::from("/tmp/store"),
+            store_passphrase: crate::domain::SecretString::new("secret"),
+            prompt_create: true,
+        });
+        let gen1 = match out1.effects.as_slice() {
+            [BackendEffect::StartOAuthLogin {
+                prompt_create: true,
+                generation,
+                ..
+            }] => *generation,
+            other => panic!("expected StartOAuthLogin with prompt_create=true, got {other:?}"),
+        };
+
+        // Start OAuth attempt #2 before attempt #1's cancellation arrives.
+        let out2 = state.reduce_command(CoreCommand::StartOAuthLogin {
+            homeserver_input: "matrix.org".to_owned(),
+            store_dir: std::path::PathBuf::from("/tmp/store"),
+            store_passphrase: crate::domain::SecretString::new("secret"),
+            prompt_create: false,
+        });
+        let gen2 = match out2.effects.as_slice() {
+            [BackendEffect::StartOAuthLogin {
+                prompt_create: false,
+                generation,
+                ..
+            }] => *generation,
+            other => panic!("expected StartOAuthLogin gen2, got {other:?}"),
+        };
+        assert_ne!(gen1, gen2);
+
+        state.reduce_backend_event(BackendEvent::OAuthBrowserReady {
+            homeserver_url: "https://matrix-client.matrix.org".to_owned(),
+            authorization_url: "https://account.matrix.org/authorize?state=gen2".to_owned(),
+            redirect_uri: "http://127.0.0.1:41234/oauth/callback".to_owned(),
+        });
+        assert!(matches!(state.auth, AuthState::AwaitingOAuthBrowser { .. }));
+
+        // Stale OAuthCancelled from attempt #1 must be ignored!
+        let stale = state.reduce_backend_event(BackendEvent::OAuthCancelled { generation: gen1 });
+        assert!(!stale.state_changed);
+        assert!(matches!(state.auth, AuthState::AwaitingOAuthBrowser { .. }));
+
+        // Matching-generation OAuthCancelled from attempt #2 transitions cleanly to LoggedOut.
+        let current = state.reduce_backend_event(BackendEvent::OAuthCancelled { generation: gen2 });
+        assert!(current.state_changed);
+        assert_eq!(state.auth, AuthState::LoggedOut);
+    }
+
+    #[test]
+    fn typing_teardown_clears_on_message_arrival_disconnect_expiry_and_sends() {
+        use crate::state::{Duration, Instant, REMOTE_TYPING_EXPIRY_TTL};
+        let mut state = AppState::empty_logged_out();
+        state.auth = AuthState::LoggedIn(SessionMeta {
+            user_id: "@me:hs".to_owned(),
+            homeserver_url: "https://hs".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: true,
+        });
+        state.sync = SyncLifecycle::Syncing;
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![],
+            rooms: vec![
+                RoomItem {
+                    id: "!r1:hs".to_owned(),
+                    space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                    name: "r1".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    unread_count: 0,
+                    is_encrypted: false,
+                    is_direct: false,
+                    is_invited: false,
+                    dm_peer_mxid: None,
+                    active_participants: 0,
+                },
+                RoomItem {
+                    id: "!r2:hs".to_owned(),
+                    space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                    name: "r2".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    unread_count: 0,
+                    is_encrypted: false,
+                    is_direct: false,
+                    is_invited: false,
+                    dm_peer_mxid: None,
+                    active_participants: 0,
+                },
+            ],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        state.reduce_command(CoreCommand::SelectRoom("!r1:hs".to_owned()));
+
+        // Remote typing cleared immediately when a message from that sender arrives
+        state.reduce_backend_event(BackendEvent::TypingUsersUpdated {
+            room_id: "!r1:hs".to_owned(),
+            users: vec![
+                TypingUser {
+                    user_id: "@bob:hs".to_owned(),
+                    display_name: "Bob".to_owned(),
+                },
+                TypingUser {
+                    user_id: "@carol:hs".to_owned(),
+                    display_name: "Carol".to_owned(),
+                },
+            ],
+        });
+        assert_eq!(state.typing_users_for("!r1:hs").len(), 2);
+
+        let mut bob_msg = AppState::seed_msg("$m1", "!r1:hs", 1000, "00:00:01", "@bob:hs", "yo");
+        bob_msg.delivery = DeliveryState::Sent;
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!r1:hs".to_owned(),
+            items: vec![bob_msg],
+            prepend_history: false,
+            has_more_back: Some(false),
+        });
+        assert_eq!(state.typing_users_for("!r1:hs").len(), 1);
+        assert_eq!(state.typing_users_for("!r1:hs")[0].user_id, "@carol:hs");
+
+        // 35s client-side expiry safety net prunes stale typing users
+        assert!(!state.prune_expired_typing_users(
+            Instant::now() + Duration::from_secs(10),
+            REMOTE_TYPING_EXPIRY_TTL
+        ));
+        assert!(state.prune_expired_typing_users(
+            Instant::now() + Duration::from_secs(36),
+            REMOTE_TYPING_EXPIRY_TTL
+        ));
+        assert!(state.typing_users_for("!r1:hs").is_empty());
+
+        // Reconnecting / Offline clears typing_users
+        state.reduce_backend_event(BackendEvent::TypingUsersUpdated {
+            room_id: "!r1:hs".to_owned(),
+            users: vec![TypingUser {
+                user_id: "@bob:hs".to_owned(),
+                display_name: "Bob".to_owned(),
+            }],
+        });
+        state.reduce_backend_event(BackendEvent::SyncLifecycleChanged(
+            SyncLifecycle::Reconnecting,
+        ));
+        assert!(state.typing_users.is_empty());
+
+        // SendSticker, SendAttachment, and Logout emit SetTyping(false)
+        state.reduce_command(CoreCommand::SetTyping {
+            room_id: "!r1:hs".to_owned(),
+            typing: true,
+        });
+        let stk_out = state.reduce_command(CoreCommand::SendSticker {
+            room_id: "!r1:hs".to_owned(),
+            client_txn_id: "txn-stk".to_owned(),
+            shortcode: "wave".to_owned(),
+            body: "wave".to_owned(),
+            mxc_uri: "mxc://hs/stk".to_owned(),
+            mime_type: "image/png".to_owned(),
+            width: None,
+            height: None,
+            thread_root_event_id: None,
+        });
+        assert!(stk_out.effects.contains(&BackendEffect::SetTyping {
+            room_id: "!r1:hs".to_owned(),
+            typing: false,
+        }));
+
+        state.reduce_command(CoreCommand::SetTyping {
+            room_id: "!r1:hs".to_owned(),
+            typing: true,
+        });
+        let att_out = state.reduce_command(CoreCommand::SendAttachment {
+            room_id: "!r1:hs".to_owned(),
+            filename: "a.txt".to_owned(),
+            mime_type: "text/plain".to_owned(),
+            bytes: std::sync::Arc::from(b"hi".as_slice()),
+            thread_root_event_id: None,
+        });
+        assert!(att_out.effects.contains(&BackendEffect::SetTyping {
+            room_id: "!r1:hs".to_owned(),
+            typing: false,
+        }));
+
+        state.reduce_command(CoreCommand::SetTyping {
+            room_id: "!r1:hs".to_owned(),
+            typing: true,
+        });
+        let logout_out = state.reduce_command(CoreCommand::Logout);
+        assert_eq!(
+            logout_out.effects,
+            vec![
+                BackendEffect::SetTyping {
+                    room_id: "!r1:hs".to_owned(),
+                    typing: false,
+                },
+                BackendEffect::Logout,
+            ]
+        );
+    }
+
+    #[test]
+    fn own_message_echo_before_receipt_never_triggers_unread_divider_and_receipt_clears_frozen_divider(
+    ) {
+        use crate::StickerMeta;
+        let mut state = AppState::empty_logged_out();
+        state.auth = AuthState::LoggedIn(SessionMeta {
+            user_id: "@me:hs".to_owned(),
+            homeserver_url: "https://hs".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: true,
+        });
+        state.sync = SyncLifecycle::Syncing;
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![],
+            rooms: vec![
+                RoomItem {
+                    id: "!r1:hs".to_owned(),
+                    space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                    name: "r1".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    unread_count: 0,
+                    is_encrypted: false,
+                    is_direct: false,
+                    is_invited: false,
+                    dm_peer_mxid: None,
+                    active_participants: 0,
+                },
+                RoomItem {
+                    id: "!r2:hs".to_owned(),
+                    space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                    name: "r2".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    unread_count: 2,
+                    is_encrypted: false,
+                    is_direct: false,
+                    is_invited: false,
+                    dm_peer_mxid: None,
+                    active_participants: 0,
+                },
+            ],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        state.reduce_command(CoreCommand::SelectRoom("!r1:hs".to_owned()));
+
+        let mut remote1 = AppState::seed_msg("$e1", "!r1:hs", 1000, "00:00:01", "@bob:hs", "hi");
+        remote1.delivery = DeliveryState::Sent;
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!r1:hs".to_owned(),
+            items: vec![remote1],
+            prepend_history: false,
+            has_more_back: Some(false),
+        });
+        state.reduce_backend_event(BackendEvent::RoomReadStateUpdated {
+            room_id: "!r1:hs".to_owned(),
+            last_read_event_id: Some("$e1".to_owned()),
+            receipts_by_event: None,
+        });
+
+        // Own message echo arrives via TimelineDiff BEFORE RoomReadStateUpdated (text, sticker, attachment, voice, thread)
+        let mut own_text = AppState::seed_msg("$e2", "!r1:hs", 2000, "00:00:02", "@me:hs", "mine");
+        own_text.delivery = DeliveryState::Sent;
+        let mut own_stk = AppState::seed_msg("$e3", "!r1:hs", 2001, "00:00:02", "@me:hs", "stk");
+        own_stk.payload = TimelinePayload::Sticker(StickerMeta {
+            body: "wave".to_owned(),
+            mxc_uri: "mxc://hs/stk".to_owned(),
+            mime_type: "image/png".to_owned(),
+            width: None,
+            height: None,
+        });
+        own_stk.delivery = DeliveryState::Sent;
+        let mut own_thread =
+            AppState::seed_msg("$e4", "!r1:hs", 2002, "00:00:02", "@me:hs", "thread");
+        own_thread.thread_root_id = Some("$e1".to_owned());
+        own_thread.delivery = DeliveryState::Sent;
+
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!r1:hs".to_owned(),
+            items: vec![own_text, own_stk, own_thread],
+            prepend_history: false,
+            has_more_back: Some(false),
+        });
+        assert_eq!(
+            state
+                .room_read_state_for("!r1:hs")
+                .and_then(|rs| rs.unread_divider_after_event_id.as_deref()),
+            None
+        );
+
+        // Remote message freezes divider after $e3; RoomReadStateUpdated catching up clears it
+        let mut remote2 = AppState::seed_msg("$e5", "!r1:hs", 3000, "00:00:03", "@bob:hs", "new");
+        remote2.delivery = DeliveryState::Sent;
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!r1:hs".to_owned(),
+            items: vec![remote2],
+            prepend_history: false,
+            has_more_back: Some(false),
+        });
+        assert_eq!(
+            state
+                .room_read_state_for("!r1:hs")
+                .and_then(|rs| rs.unread_divider_after_event_id.as_deref()),
+            Some("$e3")
+        );
+
+        state.reduce_backend_event(BackendEvent::RoomReadStateUpdated {
+            room_id: "!r1:hs".to_owned(),
+            last_read_event_id: Some("$e5".to_owned()),
+            receipts_by_event: None,
+        });
+        assert_eq!(
+            state
+                .room_read_state_for("!r1:hs")
+                .and_then(|rs| rs.unread_divider_after_event_id.as_deref()),
+            None
+        );
+
+        // TopologyUpdated does not resurrect unread_count on active_room_id
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![],
+            rooms: vec![RoomItem {
+                id: "!r1:hs".to_owned(),
+                space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                name: "r1".to_owned(),
+                topic: String::new(),
+                kind: RoomKind::Text,
+                unread_count: 5,
+                is_encrypted: false,
+                is_direct: false,
+                is_invited: false,
+                dm_peer_mxid: None,
+                active_participants: 0,
+            }],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        assert_eq!(state.active_room().map(|r| r.unread_count), Some(0));
+    }
+
+    #[test]
+    fn desktop_notifications_suppress_initial_burst_utd_redacted_and_notify_on_utd_decrypt() {
+        let mut state = AppState::empty_logged_out();
+        state.auth = AuthState::LoggedIn(SessionMeta {
+            user_id: "@me:hs".to_owned(),
+            homeserver_url: "https://hs".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: true,
+        });
+        state.system.desktop_notifications = true;
+        state.sync = SyncLifecycle::Syncing;
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![],
+            rooms: vec![RoomItem {
+                id: "!r1:hs".to_owned(),
+                space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                name: "general".to_owned(),
+                topic: String::new(),
+                kind: RoomKind::Text,
+                unread_count: 0,
+                is_encrypted: true,
+                is_direct: false,
+                is_invited: false,
+                dm_peer_mxid: None,
+                active_participants: 0,
+            }],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        state.reduce_backend_event(BackendEvent::RoomNotificationModeUpdated {
+            room_id: "!r1:hs".to_owned(),
+            mode: RoomNotificationMode::MentionsOnly,
+        });
+
+        // 1. Initial room hydration burst while SyncLifecycle::Syncing -> suppressed (no historical burst)
+        let mut hist1 =
+            AppState::seed_msg("$h1", "!r1:hs", 100, "00:00:01", "@bob:hs", "hey @me:hs");
+        hist1.delivery = DeliveryState::Sent;
+        let mut hist2 =
+            AppState::seed_msg("$h2", "!r1:hs", 101, "00:00:01", "@bob:hs", "ping @me:hs");
+        hist2.delivery = DeliveryState::Sent;
+        let out_hist = state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!r1:hs".to_owned(),
+            items: vec![hist1, hist2],
+            prepend_history: false,
+            has_more_back: Some(false),
+        });
+        assert!(out_hist.edge_events.is_empty());
+
+        // 2. UnableToDecrypt and Redacted -> suppressed even in All mode
+        state.reduce_backend_event(BackendEvent::RoomNotificationModeUpdated {
+            room_id: "!r1:hs".to_owned(),
+            mode: RoomNotificationMode::All,
+        });
+        let mut utd = AppState::seed_msg("$u1", "!r1:hs", 200, "00:00:02", "@bob:hs", "");
+        utd.payload = TimelinePayload::UnableToDecrypt {
+            session_id: Some("sess1".to_owned()),
+        };
+        let mut red = AppState::seed_msg("$red1", "!r1:hs", 201, "00:00:02", "@bob:hs", "");
+        red.payload = TimelinePayload::Redacted;
+        let out_utd = state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!r1:hs".to_owned(),
+            items: vec![utd, red],
+            prepend_history: false,
+            has_more_back: Some(false),
+        });
+        assert!(out_utd.edge_events.is_empty());
+
+        // 3. Previously UTD event later decrypts with a mention -> notifies properly
+        state.reduce_backend_event(BackendEvent::RoomNotificationModeUpdated {
+            room_id: "!r1:hs".to_owned(),
+            mode: RoomNotificationMode::MentionsOnly,
+        });
+        let mut decrypted =
+            AppState::seed_msg("$u1", "!r1:hs", 200, "00:00:02", "@bob:hs", "ping @me:hs");
+        decrypted.delivery = DeliveryState::Sent;
+        let out_dec = state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!r1:hs".to_owned(),
+            items: vec![decrypted],
+            prepend_history: false,
+            has_more_back: Some(false),
+        });
+        assert_eq!(out_dec.edge_events.len(), 1);
+    }
+
+    #[test]
+    fn deduplicate_active_call_members_filters_room_call_forged_future_ts_and_expired() {
+        use super::{
+            deduplicate_active_call_members, ActiveCallMemberCandidate,
+            MAX_CALL_MEMBER_FUTURE_SKEW_MS,
+        };
+        let now = 1_733_130_100_000u64;
+        let candidates = vec![
+            // Duplicate (sender, device) from MSC3401 + stable m.call.member -> keeps latest ts
+            ActiveCallMemberCandidate {
+                sender: "@bob:hs".to_owned(),
+                device_id: "BDEV1".to_owned(),
+                is_room_call: true,
+                origin_ts_ms: now - 5_000,
+                client_created_ts_ms: Some(now - 5_000),
+                expires_ms: 60_000,
+            },
+            ActiveCallMemberCandidate {
+                sender: "@bob:hs".to_owned(),
+                device_id: "BDEV1".to_owned(),
+                is_room_call: true,
+                origin_ts_ms: now - 2_000,
+                client_created_ts_ms: Some(now - 2_000),
+                expires_ms: 60_000,
+            },
+            // Non-room call -> ignored
+            ActiveCallMemberCandidate {
+                sender: "@carol:hs".to_owned(),
+                device_id: "CDEV".to_owned(),
+                is_room_call: false,
+                origin_ts_ms: now - 1_000,
+                client_created_ts_ms: None,
+                expires_ms: 60_000,
+            },
+            // Forged future client created_ts -> rejected
+            ActiveCallMemberCandidate {
+                sender: "@mallory:hs".to_owned(),
+                device_id: "MDEV".to_owned(),
+                is_room_call: true,
+                origin_ts_ms: now - 1_000,
+                client_created_ts_ms: Some(now + MAX_CALL_MEMBER_FUTURE_SKEW_MS + 10_000),
+                expires_ms: 60_000,
+            },
+            // Expired -> rejected
+            ActiveCallMemberCandidate {
+                sender: "@old:hs".to_owned(),
+                device_id: "ODEV".to_owned(),
+                is_room_call: true,
+                origin_ts_ms: now - 120_000,
+                client_created_ts_ms: None,
+                expires_ms: 60_000,
+            },
+        ];
+
+        let out = deduplicate_active_call_members(&candidates, now);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].user_id, "@bob:hs");
+        assert_eq!(out[0].device_id, "BDEV1");
+        assert_eq!(out[0].created_ts_ms, now - 2_000);
+    }
+
+    #[test]
+    fn incoming_call_notification_filters_and_auto_dismisses() {
+        use super::{ActiveCallMember, CallNotificationType};
+
+        let mut state = AppState::empty_logged_out();
+        state.auth = AuthState::LoggedIn(SessionMeta {
+            user_id: "@alice:hs".to_owned(),
+            homeserver_url: "https://hs".to_owned(),
+            device_id: "ADEV".to_owned(),
+            cross_signing_ready: true,
+        });
+        state.system.desktop_notifications = true;
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![],
+            rooms: vec![
+                RoomItem {
+                    id: "!dm:hs".to_owned(),
+                    space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                    name: "Bob".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: true,
+                    dm_peer_mxid: Some("@bob:hs".to_owned()),
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+                RoomItem {
+                    id: "!muted:hs".to_owned(),
+                    space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                    name: "Muted".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+            ],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        state.reduce_backend_event(BackendEvent::IgnoredUsersUpdated {
+            user_ids: vec!["@ignored:hs".to_owned()],
+        });
+        state.reduce_backend_event(BackendEvent::RoomNotificationModeUpdated {
+            room_id: "!muted:hs".to_owned(),
+            mode: RoomNotificationMode::Muted,
+        });
+
+        let now = 1_733_130_100_000u64;
+        // Own user -> ignored
+        state.reduce_backend_event(BackendEvent::IncomingCallNotification {
+            event_id: "$self".to_owned(),
+            room_id: "!dm:hs".to_owned(),
+            sender: "@alice:hs".to_owned(),
+            sender_device_id: Some("OTHER".to_owned()),
+            sender_display_name: "Alice".to_owned(),
+            notification_type: CallNotificationType::Ring,
+            origin_ts_ms: now,
+            sender_ts_ms: Some(now),
+            lifetime_ms: 60_000,
+            now_ms: now,
+        });
+        assert!(state.incoming_call.is_none());
+
+        // Ignored user -> ignored
+        state.reduce_backend_event(BackendEvent::IncomingCallNotification {
+            event_id: "$ign".to_owned(),
+            room_id: "!dm:hs".to_owned(),
+            sender: "@ignored:hs".to_owned(),
+            sender_device_id: None,
+            sender_display_name: "Ignored".to_owned(),
+            notification_type: CallNotificationType::Ring,
+            origin_ts_ms: now,
+            sender_ts_ms: Some(now),
+            lifetime_ms: 60_000,
+            now_ms: now,
+        });
+        assert!(state.incoming_call.is_none());
+
+        // Muted room -> ignored
+        state.reduce_backend_event(BackendEvent::IncomingCallNotification {
+            event_id: "$mut".to_owned(),
+            room_id: "!muted:hs".to_owned(),
+            sender: "@bob:hs".to_owned(),
+            sender_device_id: None,
+            sender_display_name: "Bob".to_owned(),
+            notification_type: CallNotificationType::Ring,
+            origin_ts_ms: now,
+            sender_ts_ms: Some(now),
+            lifetime_ms: 60_000,
+            now_ms: now,
+        });
+        assert!(state.incoming_call.is_none());
+
+        // Stale (>60s old) -> ignored
+        state.reduce_backend_event(BackendEvent::IncomingCallNotification {
+            event_id: "$old".to_owned(),
+            room_id: "!dm:hs".to_owned(),
+            sender: "@bob:hs".to_owned(),
+            sender_device_id: None,
+            sender_display_name: "Bob".to_owned(),
+            notification_type: CallNotificationType::Ring,
+            origin_ts_ms: now - 70_000,
+            sender_ts_ms: Some(now - 70_000),
+            lifetime_ms: 60_000,
+            now_ms: now,
+        });
+        assert!(state.incoming_call.is_none());
+
+        // Valid incoming ring -> accepted + DesktopNotification emitted
+        let out = state.reduce_backend_event(BackendEvent::IncomingCallNotification {
+            event_id: "$ok1".to_owned(),
+            room_id: "!dm:hs".to_owned(),
+            sender: "@bob:hs".to_owned(),
+            sender_device_id: Some("BDEV".to_owned()),
+            sender_display_name: "Bob".to_owned(),
+            notification_type: CallNotificationType::Ring,
+            origin_ts_ms: now - 1_000,
+            sender_ts_ms: Some(now - 1_000),
+            lifetime_ms: 60_000,
+            now_ms: now,
+        });
+        assert!(state.incoming_call.is_some());
+        assert_eq!(out.edge_events.len(), 1);
+
+        // Silence toggles silenced without dismissing
+        state.reduce_command(CoreCommand::SilenceIncomingCall);
+        assert!(state.incoming_call.as_ref().unwrap().silenced);
+
+        // Caller hangup (empty m.call.member) auto-dismisses
+        state.reduce_backend_event(BackendEvent::RoomCallMembersUpdated {
+            room_id: "!dm:hs".to_owned(),
+            members: vec![],
+        });
+        assert!(state.incoming_call.is_none());
+
+        // Another own device answering in m.call.member auto-dismisses
+        state.reduce_backend_event(BackendEvent::IncomingCallNotification {
+            event_id: "$ok2".to_owned(),
+            room_id: "!dm:hs".to_owned(),
+            sender: "@bob:hs".to_owned(),
+            sender_device_id: Some("BDEV".to_owned()),
+            sender_display_name: "Bob".to_owned(),
+            notification_type: CallNotificationType::Ring,
+            origin_ts_ms: now,
+            sender_ts_ms: Some(now),
+            lifetime_ms: 60_000,
+            now_ms: now,
+        });
+        assert!(state.incoming_call.is_some());
+        state.reduce_backend_event(BackendEvent::RoomCallMembersUpdated {
+            room_id: "!dm:hs".to_owned(),
+            members: vec![
+                ActiveCallMember {
+                    user_id: "@bob:hs".to_owned(),
+                    device_id: "BDEV".to_owned(),
+                    created_ts_ms: now,
+                    expires_ms: 60_000,
+                },
+                ActiveCallMember {
+                    user_id: "@alice:hs".to_owned(),
+                    device_id: "OTHER_OWN".to_owned(),
+                    created_ts_ms: now + 500,
+                    expires_ms: 60_000,
+                },
+            ],
+        });
+        assert!(state.incoming_call.is_none());
+
+        // Timeout expiry
+        state.reduce_backend_event(BackendEvent::IncomingCallNotification {
+            event_id: "$ok3".to_owned(),
+            room_id: "!dm:hs".to_owned(),
+            sender: "@bob:hs".to_owned(),
+            sender_device_id: Some("BDEV".to_owned()),
+            sender_display_name: "Bob".to_owned(),
+            notification_type: CallNotificationType::Ring,
+            origin_ts_ms: now,
+            sender_ts_ms: Some(now),
+            lifetime_ms: 60_000,
+            now_ms: now,
+        });
+        assert!(state.expire_incoming_call_if_needed(now + 60_000));
+        assert!(state.incoming_call.is_none());
     }
 }

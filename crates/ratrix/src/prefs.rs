@@ -36,6 +36,10 @@ fn default_participant_gain() -> f32 {
     DEFAULT_PARTICIPANT_VOLUME
 }
 
+fn default_auto_check_updates() -> bool {
+    true
+}
+
 /// Persisted per-user Voice & ScreenshareAudio gain and local-mute state.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PersistedParticipantVolume {
@@ -132,6 +136,8 @@ pub struct PersistedRtcPrefs {
     pub participant_volumes: BTreeMap<String, PersistedParticipantVolume>,
     #[serde(default)]
     pub room_drafts: BTreeMap<String, RoomDraft>,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for PersistedRtcPrefs {
@@ -152,6 +158,7 @@ impl Default for PersistedRtcPrefs {
             soundboard_muted_users: BTreeSet::new(),
             participant_volumes: BTreeMap::new(),
             room_drafts: BTreeMap::new(),
+            auto_check_updates: true,
         }
     }
 }
@@ -275,6 +282,18 @@ impl PersistedRtcPrefs {
         }
         self.room_drafts = cleaned;
         true
+    }
+
+    /// Resets audio input/output devices, voice profile/mode, PTT shortcut, and soundboard master
+    /// volume back to defaults while preserving GPU/encoder prefs, `room_drafts`, and per-user
+    /// mixer overrides/mutes.
+    pub fn reset_audio_defaults(&mut self) {
+        self.voice_profile = VoiceProfile::default();
+        self.voice_input_mode = VoiceInputMode::default();
+        self.ptt_preferred_trigger = None;
+        self.selected_audio_input = None;
+        self.selected_audio_output = None;
+        self.soundboard_master_volume = DEFAULT_SOUNDBOARD_MASTER_VOLUME;
     }
 }
 
@@ -590,6 +609,7 @@ mod tests {
                     reply_to_event_id: Some("$ev1".to_owned()),
                 },
             )]),
+            auto_check_updates: false,
         };
 
         save_rtc_prefs(dir.path(), &saved).expect("save prefs");
@@ -874,5 +894,66 @@ mod tests {
         assert!(loaded.replace_room_drafts(many));
         assert_eq!(loaded.room_drafts.len(), MAX_ROOM_DRAFTS);
         assert!(!loaded.replace_room_drafts(loaded.room_drafts.clone()));
+    }
+
+    #[test]
+    fn reset_audio_defaults_resets_audio_and_preserves_gpu_drafts_and_mixer() {
+        let mut prefs = PersistedRtcPrefs {
+            selected_ui_gpu_id: Some("vk-0-8086:9a49".to_owned()),
+            selected_ui_gpu_device_id: Some(0x9a49),
+            selected_ui_gpu_class: Some(GpuClass::Integrated),
+            gpu_prompt_completed: true,
+            default_encoder_backend: Some(EncoderBackend::Vaapi),
+            default_screenshare_codec: Some(VideoCodec::Vp9),
+            voice_profile: VoiceProfile::Balanced,
+            voice_input_mode: VoiceInputMode::PushToTalk {
+                release_delay_ms: 400,
+            },
+            ptt_preferred_trigger: Some("F13".to_owned()),
+            selected_audio_input: Some("USB Studio Mic".to_owned()),
+            selected_audio_output: Some("Reference Headphones".to_owned()),
+            soundboard_master_volume: 0.35,
+            soundboard_muted_users: BTreeSet::from(["@spam:example.org".to_owned()]),
+            participant_volumes: BTreeMap::from([(
+                "@bob:example.org".to_owned(),
+                PersistedParticipantVolume {
+                    voice_gain: 1.6,
+                    voice_muted: false,
+                    screenshare_gain: 0.4,
+                    screenshare_muted: true,
+                },
+            )]),
+            room_drafts: BTreeMap::from([(
+                "!general:example.org".to_owned(),
+                RoomDraft {
+                    body: "unsent draft".to_owned(),
+                    reply_to_event_id: Some("$ev9".to_owned()),
+                },
+            )]),
+            auto_check_updates: true,
+        };
+
+        prefs.reset_audio_defaults();
+
+        assert_eq!(prefs.voice_profile, VoiceProfile::default());
+        assert_eq!(prefs.voice_input_mode, VoiceInputMode::default());
+        assert_eq!(prefs.ptt_preferred_trigger, None);
+        assert_eq!(prefs.selected_audio_input, None);
+        assert_eq!(prefs.selected_audio_output, None);
+        assert!((prefs.soundboard_master_volume - DEFAULT_SOUNDBOARD_MASTER_VOLUME).abs() < 1e-6);
+
+        // Non-audio & per-user mixer state preserved.
+        assert_eq!(prefs.selected_ui_gpu_id.as_deref(), Some("vk-0-8086:9a49"));
+        assert_eq!(prefs.selected_ui_gpu_device_id, Some(0x9a49));
+        assert_eq!(prefs.selected_ui_gpu_class, Some(GpuClass::Integrated));
+        assert!(prefs.gpu_prompt_completed);
+        assert_eq!(prefs.default_encoder_backend, Some(EncoderBackend::Vaapi));
+        assert_eq!(prefs.default_screenshare_codec, Some(VideoCodec::Vp9));
+        assert_eq!(
+            prefs.soundboard_muted_users,
+            BTreeSet::from(["@spam:example.org".to_owned()])
+        );
+        assert_eq!(prefs.participant_volumes.len(), 1);
+        assert_eq!(prefs.room_drafts.len(), 1);
     }
 }

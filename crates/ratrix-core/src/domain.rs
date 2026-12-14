@@ -248,6 +248,10 @@ pub struct HomeserverAuthDiscovery {
     pub resolved_homeserver_url: String,
     pub oauth_supported: bool,
     pub oauth_issuer: Option<String>,
+    #[serde(default)]
+    pub oauth_create_account_supported: bool,
+    #[serde(default)]
+    pub account_management_url: Option<String>,
     pub password_supported: bool,
 }
 
@@ -686,6 +690,20 @@ pub fn format_user_facing_error(raw: &str) -> String {
     }
 
     let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("store passphrase unlock failed")
+        || lower.contains("session envelope decryption failed")
+        || lower.contains("file is not a database")
+        || lower.contains("wrong passphrase")
+        || lower.contains("incorrect passphrase")
+    {
+        return "Incorrect local store passphrase. Enter the local encryption password created for this device, or reset the local store to sign in fresh.".to_owned();
+    }
+    if lower.contains("mismatchedaccount") || lower.contains("account in the store doesn't match") {
+        return "Local session store belonged to a different account or device — please sign in again.".to_owned();
+    }
+    if lower.contains("m_user_deactivated") {
+        return "This Matrix account has been deactivated on the homeserver.".to_owned();
+    }
     if lower.contains("m_forbidden") {
         if lower.contains("not in room") {
             return "Cannot send message: you are not a member of this room.".to_owned();
@@ -719,6 +737,10 @@ pub fn format_user_facing_error(raw: &str) -> String {
         "Matrix protocol error: the server returned an error: ",
         "Matrix protocol error: ",
         "the server returned an error: ",
+        "Session restore failed: store error: ",
+        "Session restore failed: ",
+        "store error: ",
+        "authentication error: ",
     ] {
         if let Some(rest) = cleaned.strip_prefix(prefix) {
             cleaned = rest.trim();
@@ -2293,6 +2315,18 @@ mod tests {
             format_user_facing_error("request timed out after 30s"),
             "Network error communicating with homeserver."
         );
+        assert!(format_user_facing_error(
+            "Session restore failed: store error: store passphrase unlock failed: decryption error"
+        )
+        .contains("Incorrect local store passphrase"));
+        assert!(format_user_facing_error(
+            "Session restore failed: store error: file is not a database"
+        )
+        .contains("Incorrect local store passphrase"));
+        assert!(format_user_facing_error(
+            "CryptoStoreError::MismatchedAccount: account in the store doesn't match"
+        )
+        .contains("different account or device"));
         assert_eq!(
             format_user_facing_error(
                 "Matrix protocol error: the server returned an error: Room alias already taken"

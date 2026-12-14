@@ -98,6 +98,7 @@ pub struct OAuthLoginConfig {
     pub homeserver_input: String,
     pub store_dir: PathBuf,
     pub store_passphrase: SecretString,
+    pub prompt_create: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -699,6 +700,15 @@ pub trait MatrixBackend: Send + Sync + 'static {
         _event_id: &str,
     ) -> impl Future<Output = Result<bool, BackendError>> + Send {
         async { Ok(false) }
+    }
+
+    fn send_call_notification(
+        &self,
+        _room_id: &str,
+        _is_ring: bool,
+        _lifetime_ms: u64,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Ok(()) }
     }
 }
 

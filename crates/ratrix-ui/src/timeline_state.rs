@@ -526,6 +526,7 @@ pub fn short_hhmm(formatted_time: &str) -> &str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineRowFingerprint {
     pub event_id: String,
+    pub sender: String,
     pub sender_display_name: Option<String>,
     pub grouping: TimelineRowGrouping,
     pub date_divider: Option<String>,
@@ -549,6 +550,7 @@ impl TimelineRowFingerprint {
     pub fn from_item(item: &TimelineEventItem) -> Self {
         Self {
             event_id: item.event_id.clone(),
+            sender: item.sender.clone(),
             sender_display_name: item.sender_display_name.clone(),
             grouping: TimelineRowGrouping::FirstRow,
             date_divider: None,
@@ -741,6 +743,7 @@ pub struct TimelineScrollAnchorUpdate {
 /// - When scrolled up reading history (`was_scrolled_up`), typing indicator changes and new
 ///   arrivals NEVER yank the viewport back to the bottom (`PreservePosition`); only true tail
 ///   appends (not backward pagination prepends) increment `unread_while_scrolled`.
+#[allow(clippy::too_many_arguments)]
 pub fn reconcile_timeline_scroll_anchor(
     room_changed: bool,
     was_scrolled_up: bool,
@@ -749,6 +752,7 @@ pub fn reconcile_timeline_scroll_anchor(
     next_rows: &[TimelineRowFingerprint],
     prev_has_typing_strip: bool,
     next_has_typing_strip: bool,
+    own_user_id: Option<&str>,
 ) -> TimelineScrollAnchorUpdate {
     if room_changed {
         return TimelineScrollAnchorUpdate {
@@ -799,7 +803,14 @@ pub fn reconcile_timeline_scroll_anchor(
             .zip(next_rows.first())
             .is_some_and(|(a, b)| a.event_id == b.event_id);
         if same_head {
-            next_rows.len() - prev_rows.len()
+            next_rows[prev_rows.len()..]
+                .iter()
+                .filter(|row| {
+                    own_user_id.is_none_or(|me| row.sender != me)
+                        && !matches!(row.delivery, DeliveryState::Sending { .. })
+                        && !prev_rows.iter().any(|p| p.event_id == row.event_id)
+                })
+                .count()
         } else {
             0
         }
@@ -1375,6 +1386,7 @@ mod tests {
             &[fp1.clone(), fp2.clone()],
             false,
             true,
+            Some("@me:hs"),
         );
         assert_eq!(
             typing_on,
@@ -1393,6 +1405,7 @@ mod tests {
             &[fp1.clone(), fp2.clone()],
             true,
             false,
+            Some("@me:hs"),
         );
         assert_eq!(
             typing_off.action,
@@ -1408,6 +1421,7 @@ mod tests {
             &[fp1.clone(), fp2.clone(), fp3.clone()],
             false,
             false,
+            Some("@me:hs"),
         );
         assert_eq!(
             tail_append_bottom.action,
@@ -1423,6 +1437,7 @@ mod tests {
             &[fp1.clone(), fp2.clone()],
             false,
             true,
+            Some("@me:hs"),
         );
         assert_eq!(
             scrolled_typing,
@@ -1442,6 +1457,7 @@ mod tests {
             &[fp1.clone(), fp2.clone(), fp3.clone()],
             false,
             false,
+            Some("@me:hs"),
         );
         assert_eq!(
             scrolled_tail,
@@ -1461,6 +1477,7 @@ mod tests {
             &[fp0, fp1.clone(), fp2.clone()],
             false,
             false,
+            Some("@me:hs"),
         );
         assert_eq!(
             scrolled_prepend,
@@ -1480,6 +1497,7 @@ mod tests {
             &[fp2, fp3],
             true,
             false,
+            Some("@me:hs"),
         );
         assert_eq!(
             room_switch,
@@ -1533,5 +1551,69 @@ mod tests {
             super::resolve_timeline_jump_target_index(&after_prepend, "  "),
             None
         );
+    }
+
+    #[test]
+    fn scrolled_up_unread_pill_ignores_own_messages_optimistic_and_echo_duplicates() {
+        use std::collections::BTreeMap;
+        let mk = |eid: &str, sender: &str, delivery: DeliveryState| {
+            TimelineRowFingerprint::from_item(&TimelineEventItem {
+                event_id: eid.to_owned(),
+                room_id: "!r:hs".to_owned(),
+                sender: sender.to_owned(),
+                sender_display_name: None,
+                timestamp_ms: 1000,
+                formatted_time: "00:00:01".to_owned(),
+                payload: TimelinePayload::Text {
+                    body: "msg".to_owned(),
+                    inline_emotes: BTreeMap::new(),
+                },
+                in_reply_to: None,
+                thread_root_id: None,
+                thread_summary: None,
+                reactions: Vec::new(),
+                is_encrypted: false,
+                delivery,
+                is_edited: false,
+                latest_edit_ts_ms: None,
+            })
+        };
+
+        let fp1 = mk("$e1", "@bob:hs", DeliveryState::Sent);
+        let fp_own_sending = mk(
+            "txn-1",
+            "@me:hs",
+            DeliveryState::Sending {
+                client_txn_id: "txn-1".to_owned(),
+            },
+        );
+        let fp_own_echo = mk("$e2", "@me:hs", DeliveryState::Sent);
+        let fp_remote = mk("$e3", "@bob:hs", DeliveryState::Sent);
+
+        // Own optimistic + own echo while scrolled up -> unread_while_scrolled stays 0
+        let res_own = super::reconcile_timeline_scroll_anchor(
+            false,
+            true,
+            0,
+            std::slice::from_ref(&fp1),
+            &[fp1.clone(), fp_own_sending, fp_own_echo.clone()],
+            false,
+            false,
+            Some("@me:hs"),
+        );
+        assert_eq!(res_own.unread_while_scrolled, 0);
+
+        // Remote message increments unread_while_scrolled to 1
+        let res_remote = super::reconcile_timeline_scroll_anchor(
+            false,
+            true,
+            0,
+            &[fp1.clone(), fp_own_echo.clone()],
+            &[fp1, fp_own_echo, fp_remote],
+            false,
+            false,
+            Some("@me:hs"),
+        );
+        assert_eq!(res_remote.unread_while_scrolled, 1);
     }
 }

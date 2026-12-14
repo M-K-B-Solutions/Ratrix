@@ -92,6 +92,8 @@ impl MatrixBackend for MatrixFeatureMockBackend {
             resolved_homeserver_url: format!("https://{input}"),
             oauth_supported: false,
             oauth_issuer: None,
+            oauth_create_account_supported: false,
+            account_management_url: None,
             password_supported: true,
         })
     }

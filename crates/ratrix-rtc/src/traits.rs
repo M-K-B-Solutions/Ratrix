@@ -540,6 +540,16 @@ pub trait AudioDeviceStopper: Send + Sync {
 
 /// Local microphone capture and playback output abstraction (`cpal` in production, [`NullAudioDevice`] in CI/E2E).
 pub trait LocalAudioDevice: Send + Sync + 'static {
+    fn set_input_device(&self, _device: Option<String>) {}
+
+    fn set_output_device(&self, _device: Option<String>) {}
+
+    /// Returns `true` for real hardware backends where unexpected stream exit should surface as a
+    /// non-fatal `ErrorOccurred` event to the UI.
+    fn reports_device_loss(&self) -> bool {
+        false
+    }
+
     fn start_mic_capture(
         &self,
         channels: AudioChannels,

@@ -22,7 +22,7 @@ use crate::{
     },
     image_pack::{ImagePack, ImagePackUsage},
     soundboard_pack::SoundboardPack,
-    state::AppState,
+    state::{ActiveCallMember, AppState, CallNotificationType},
 };
 
 /// Commands sent non-blockingly from `ratrix-ui` (GPUI foreground) to `ratrix-core` (Tokio).
@@ -57,6 +57,7 @@ pub enum CoreCommand {
         homeserver_input: String,
         store_dir: PathBuf,
         store_passphrase: SecretString,
+        prompt_create: bool,
     },
     CancelOAuthLogin,
     Login {
@@ -444,6 +445,16 @@ pub enum CoreCommand {
     ClearActiveVerification,
     ClearGeneratedRecoveryKey,
 
+    // --- Calling & Ringing (MSC4075) ---
+    SendCallNotification {
+        room_id: String,
+        notification_type: CallNotificationType,
+    },
+    DismissIncomingCall {
+        room_id: Option<String>,
+    },
+    SilenceIncomingCall,
+
     // --- Actor Lifecycle ---
     Shutdown,
 }
@@ -460,7 +471,9 @@ pub enum BackendEvent {
         authorization_url: String,
         redirect_uri: String,
     },
-    OAuthCancelled,
+    OAuthCancelled {
+        generation: u64,
+    },
     SessionEstablished(SessionMeta),
     SessionExpired {
         reason: String,
@@ -644,6 +657,22 @@ pub enum BackendEvent {
     IgnoredUsersUpdated {
         user_ids: Vec<String>,
     },
+    RoomCallMembersUpdated {
+        room_id: String,
+        members: Vec<ActiveCallMember>,
+    },
+    IncomingCallNotification {
+        event_id: String,
+        room_id: String,
+        sender: String,
+        sender_device_id: Option<String>,
+        sender_display_name: String,
+        notification_type: CallNotificationType,
+        origin_ts_ms: u64,
+        sender_ts_ms: Option<u64>,
+        lifetime_ms: u64,
+        now_ms: u64,
+    },
     Error {
         scope: String,
         message: String,
@@ -660,6 +689,8 @@ pub enum BackendEffect {
         homeserver_input: String,
         store_dir: PathBuf,
         store_passphrase: SecretString,
+        prompt_create: bool,
+        generation: u64,
     },
     CancelOAuthLogin,
     Login {
@@ -1001,6 +1032,11 @@ pub enum BackendEffect {
     ClearPublicCache,
     WipePrivateCache,
     WipePrivateRamCache,
+    SendCallNotification {
+        room_id: String,
+        notification_type: CallNotificationType,
+        lifetime_ms: u64,
+    },
     ShutdownActor,
 }
 

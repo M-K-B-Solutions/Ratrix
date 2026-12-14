@@ -150,7 +150,7 @@ pub fn start_windows_host(
                     ..
                 } => {
                     tokio::task::spawn_blocking(move || {
-                        let title = format!("{sender} in #{room_name}");
+                        let title = format_notification_title(&sender, &room_name);
                         if let Err(err) = notify_rust::Notification::new()
                             .appname("Ratrix")
                             .summary(&title)
@@ -205,6 +205,12 @@ pub fn start_windows_host(
                 DesktopCommand::CancelVoiceNoteRecording => {
                     media_host.handle_cancel_voice_note_recording();
                 }
+                DesktopCommand::StartRingtone { kind } => {
+                    media_host.handle_start_ringtone(kind);
+                }
+                DesktopCommand::StopRingtone => {
+                    media_host.handle_stop_ringtone();
+                }
                 DesktopCommand::Shutdown => {
                     media_host.shutdown().await;
                     active_flag.store(false, Ordering::Release);
@@ -220,4 +226,19 @@ pub fn start_windows_host(
     });
 
     (bridge, Some(init_fn), cmd_handle)
+}
+
+fn format_notification_title(sender: &str, room_name: &str) -> String {
+    let trimmed_sender = sender.trim();
+    let display_sender = if let Some(rest) = trimmed_sender.strip_prefix('@') {
+        rest.split(':').next().unwrap_or(trimmed_sender)
+    } else {
+        trimmed_sender
+    };
+    let clean_room = room_name.trim().trim_start_matches('#');
+    if clean_room.is_empty() {
+        display_sender.to_owned()
+    } else {
+        format!("{display_sender} in #{clean_room}")
+    }
 }

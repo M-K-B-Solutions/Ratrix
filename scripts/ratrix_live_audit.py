@@ -105,6 +105,77 @@ def redact_line(text: str) -> str:
     return out
 
 
+def evaluate_v031_checks(
+    *,
+    parsed_snapshot: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Evaluate v0.3.1 typing TTL, unread divider, mic profile republish, restore & ring checks."""
+    out: List[Dict[str, Any]] = []
+
+    def emit(name: str, passed: bool, detail: str, required: bool = True) -> None:
+        out.append(
+            {
+                "name": name,
+                "status": "PASS" if passed else ("FAIL" if required else "INFO"),
+                "required": required,
+                "detail": detail,
+            }
+        )
+
+    typing_events = list(parsed_snapshot.get("typing_notice_sent_events") or [])
+    active_typing = [ev for ev in typing_events if ev.get("typing") is not False]
+    if active_typing:
+        bad_ttl = [
+            ev
+            for ev in active_typing
+            if ev.get("timeout_ms") is None or int(ev["timeout_ms"]) <= 5000
+        ]
+        emit(
+            "v031_typing_notice_ttl_gt_5s",
+            len(bad_ttl) == 0,
+            f"active_typing={len(active_typing)}, bad_ttl={len(bad_ttl)}",
+        )
+
+    divider_events = list(parsed_snapshot.get("unread_divider_frozen_events") or [])
+    if divider_events:
+        bad_divider = [
+            ev for ev in divider_events if ev.get("has_remote_after_last_read") is not True
+        ]
+        emit(
+            "v031_unread_divider_remote_only",
+            len(bad_divider) == 0,
+            f"divider_events={len(divider_events)}, false_own_only={len(bad_divider)}",
+        )
+
+    mic_repubs = list(parsed_snapshot.get("mic_profile_republished_events") or [])
+    if mic_repubs:
+        emit(
+            "v031_mic_profile_republished",
+            True,
+            f"republish_events={len(mic_repubs)}",
+        )
+
+    restores = list(parsed_snapshot.get("session_auto_restored_events") or [])
+    if restores:
+        valid_restores = [ev for ev in restores if ev.get("user_id") and ev.get("device_id")]
+        emit(
+            "v031_session_auto_restored",
+            len(valid_restores) == len(restores),
+            f"restored={len(valid_restores)}/{len(restores)}",
+        )
+
+    rings = list(parsed_snapshot.get("incoming_call_ring_events") or [])
+    if rings:
+        valid_rings = [ev for ev in rings if ev.get("room_id") and ev.get("caller")]
+        emit(
+            "v031_incoming_call_ring",
+            len(valid_rings) == len(rings),
+            f"rings={len(valid_rings)}/{len(rings)}",
+        )
+
+    return out
+
+
 def parse_bracket_list(line: str, key: str) -> List[str]:
     m = re.search(rf"\b{re.escape(key)}\s*=\s*\[", line)
     if not m:
@@ -467,6 +538,13 @@ def _extract_kv_int(line: str, key: str) -> Optional[int]:
         return None
 
 
+def _extract_kv_bool(line: str, key: str) -> Optional[bool]:
+    m = re.search(rf"\b{re.escape(key)}=(true|false)\b", line, re.IGNORECASE)
+    if not m:
+        return None
+    return m.group(1).lower() == "true"
+
+
 def parse_screenshare_publish_line(
     clean: str, redacted: str, elapsed_s: float
 ) -> Dict[str, Any]:
@@ -594,6 +672,11 @@ def new_parsed_state() -> Dict[str, Any]:
         "screenshare_audio_unavailable_events": [],
         "voice_note_events": [],
         "voice_note_errors": [],
+        "typing_notice_sent_events": [],
+        "unread_divider_frozen_events": [],
+        "mic_profile_republished_events": [],
+        "session_auto_restored_events": [],
+        "incoming_call_ring_events": [],
     }
 
 
@@ -692,6 +775,60 @@ def parse_log_line_into_state(
         parsed["voice_note_errors"].append(redacted)
     elif VOICE_NOTE_ACTIVITY_RE.search(clean):
         parsed["voice_note_events"].append(redacted)
+
+    if "typing_notice_sent" in clean:
+        parsed["typing_notice_sent_events"].append(
+            {
+                "elapsed_s": round(elapsed, 3),
+                "room_id": _extract_kv_str(clean, "room_id"),
+                "typing": _extract_kv_bool(clean, "typing"),
+                "timeout_ms": _extract_kv_int(clean, "timeout_ms"),
+                "line": redacted,
+            }
+        )
+
+    if "unread_divider_frozen" in clean:
+        parsed["unread_divider_frozen_events"].append(
+            {
+                "elapsed_s": round(elapsed, 3),
+                "room_id": _extract_kv_str(clean, "room_id"),
+                "last_read": _extract_kv_str(clean, "last_read"),
+                "has_remote_after_last_read": _extract_kv_bool(
+                    clean, "has_remote_after_last_read"
+                ),
+                "line": redacted,
+            }
+        )
+
+    if "mic_profile_republished" in clean:
+        parsed["mic_profile_republished_events"].append(
+            {
+                "elapsed_s": round(elapsed, 3),
+                "profile": _extract_kv_str(clean, "profile"),
+                "line": redacted,
+            }
+        )
+
+    if "session_auto_restored" in clean:
+        parsed["session_auto_restored_events"].append(
+            {
+                "elapsed_s": round(elapsed, 3),
+                "user_id": _extract_kv_str(clean, "user_id"),
+                "device_id": _extract_kv_str(clean, "device_id"),
+                "line": redacted,
+            }
+        )
+
+    if "incoming_call_ring" in clean:
+        parsed["incoming_call_ring_events"].append(
+            {
+                "elapsed_s": round(elapsed, 3),
+                "room_id": _extract_kv_str(clean, "room_id"),
+                "caller": _extract_kv_str(clean, "caller"),
+                "notification_type": _extract_kv_str(clean, "notification_type"),
+                "line": redacted,
+            }
+        )
 
     return signals
 
@@ -818,6 +955,77 @@ def evaluate_v030_checks(
         ),
         required=require_shutdown,
     )
+
+    return out
+
+
+def evaluate_v031_checks(
+    *,
+    parsed_snapshot: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Evaluate v0.3.1 typing TTL, unread divider, mic profile republish, restore & ring checks."""
+    out: List[Dict[str, Any]] = []
+
+    def emit(name: str, passed: bool, detail: str, required: bool = True) -> None:
+        out.append(
+            {
+                "name": name,
+                "status": "PASS" if passed else ("FAIL" if required else "INFO"),
+                "required": required,
+                "detail": detail,
+            }
+        )
+
+    typing_events = list(parsed_snapshot.get("typing_notice_sent_events") or [])
+    active_typing = [ev for ev in typing_events if ev.get("typing") is not False]
+    if active_typing:
+        bad_ttl = [
+            ev
+            for ev in active_typing
+            if ev.get("timeout_ms") is None or int(ev["timeout_ms"]) <= 5000
+        ]
+        emit(
+            "v031_typing_notice_ttl_gt_5s",
+            len(bad_ttl) == 0,
+            f"active_typing={len(active_typing)}, bad_ttl={len(bad_ttl)}",
+        )
+
+    divider_events = list(parsed_snapshot.get("unread_divider_frozen_events") or [])
+    if divider_events:
+        bad_divider = [
+            ev for ev in divider_events if ev.get("has_remote_after_last_read") is not True
+        ]
+        emit(
+            "v031_unread_divider_remote_only",
+            len(bad_divider) == 0,
+            f"divider_events={len(divider_events)}, false_own_only={len(bad_divider)}",
+        )
+
+    mic_repubs = list(parsed_snapshot.get("mic_profile_republished_events") or [])
+    if mic_repubs:
+        emit(
+            "v031_mic_profile_republished",
+            True,
+            f"republish_events={len(mic_repubs)}",
+        )
+
+    restores = list(parsed_snapshot.get("session_auto_restored_events") or [])
+    if restores:
+        valid_restores = [ev for ev in restores if ev.get("user_id") and ev.get("device_id")]
+        emit(
+            "v031_session_auto_restored",
+            len(valid_restores) == len(restores),
+            f"restored={len(valid_restores)}/{len(restores)}",
+        )
+
+    rings = list(parsed_snapshot.get("incoming_call_ring_events") or [])
+    if rings:
+        valid_rings = [ev for ev in rings if ev.get("room_id") and ev.get("caller")]
+        emit(
+            "v031_incoming_call_ring",
+            len(valid_rings) == len(rings),
+            f"rings={len(valid_rings)}/{len(rings)}",
+        )
 
     return out
 
@@ -1004,6 +1212,11 @@ def run_self_test() -> int:
         (12.40, 'INFO ratrix_rtc: screenshare_audio_stopped event="screenshare_audio_stopped" room_id="!lobby:localhost" reason="user_stop"'),
         (12.45, 'INFO ratrix_rtc: StopScreenshare teardown completed room_id="!lobby:localhost" reason="user_stop"'),
         (14.10, 'INFO ratrix_core: send_voice_note filename="voice-note.wav" duration_ms=1200'),
+        (14.50, 'INFO ratrix_core: session_auto_restored user_id="@alice:localhost" device_id="DEV1"'),
+        (14.70, 'INFO ratrix_core: typing_notice_sent room_id="!lobby:localhost" typing=true timeout_ms=30000'),
+        (14.80, 'INFO ratrix_core: unread_divider_frozen room_id="!lobby:localhost" last_read="$e1" has_remote_after_last_read=true'),
+        (15.00, 'INFO ratrix_rtc: mic_profile_republished profile="StudioPure"'),
+        (15.20, 'INFO ratrix_core: incoming_call_ring room_id="!dm:localhost" caller="@bob:localhost" notification_type=Ring'),
         (16.00, "INFO ratrix_core: ratrix-core actor executing ShutdownActor"),
     ]
     for ts, line in synthetic_logs:
@@ -1067,12 +1280,29 @@ def run_self_test() -> int:
         f"statuses={pass_map}",
     )
 
+    v031_pass = evaluate_v031_checks(parsed_snapshot=parsed)
+    v031_pass_map = {c["name"]: c["status"] for c in v031_pass}
+    expected_v031_names = (
+        "v031_typing_notice_ttl_gt_5s",
+        "v031_unread_divider_remote_only",
+        "v031_mic_profile_republished",
+        "v031_session_auto_restored",
+        "v031_incoming_call_ring",
+    )
+    check(
+        "v031_happy_path_checks",
+        all(v031_pass_map.get(n) == "PASS" for n in expected_v031_names),
+        f"statuses={v031_pass_map}",
+    )
+
     # 5. Negative fixture: software fallback, encoder fatal error, unbalanced audio, lingering PipeWire nodes, voice-note error
     bad_parsed = new_parsed_state()
     bad_logs = [
         (0.30, 'INFO ratrix: Initialized reconciled RTC hardware capabilities gpus=[] runtime_backends=[Software] encoders=["Software[H264, Vp8]"]'),
         (2.00, "ERROR ratrix_rtc: publish_screenshare_video failed: NVENC open failed"),
         (2.10, 'INFO ratrix_rtc: screenshare_audio_started event="screenshare_audio_started" room_id="!lobby:localhost"'),
+        (2.40, 'INFO ratrix_core: typing_notice_sent room_id="!lobby:localhost" typing=true timeout_ms=5000'),
+        (2.60, 'INFO ratrix_core: unread_divider_frozen room_id="!lobby:localhost" last_read="$own" has_remote_after_last_read=false'),
         (3.00, "WARN ratrix_media: PipeWire voice-note stream entered Error state"),
     ]
     for ts, line in bad_logs:
@@ -1099,6 +1329,15 @@ def run_self_test() -> int:
         and fail_map.get("voice_note_audit") == "FAIL"
         and fail_map.get("shutdown_actor_clean") == "FAIL",
         f"statuses={fail_map}",
+    )
+
+    v031_fail = evaluate_v031_checks(parsed_snapshot=bad_parsed)
+    v031_fail_map = {c["name"]: c["status"] for c in v031_fail}
+    check(
+        "v031_negative_detections",
+        v031_fail_map.get("v031_typing_notice_ttl_gt_5s") == "FAIL"
+        and v031_fail_map.get("v031_unread_divider_remote_only") == "FAIL",
+        f"statuses={v031_fail_map}",
     )
 
     # 6. smaps PipeWire memfd diff check
@@ -1898,6 +2137,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             expect_voice_note=bool(args.expect_voice_note),
             exit_code=exit_code,
             sent_signal=sent_signal,
+        )
+    )
+    checks.extend(
+        evaluate_v031_checks(
+            parsed_snapshot=parsed_snapshot,
         )
     )
 

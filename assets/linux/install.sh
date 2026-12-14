@@ -137,6 +137,14 @@ do_install() {
             echo "  export PATH=\"${BIN_DIR}:\$PATH\""
             ;;
     esac
+
+    if [[ -f /etc/NIXOS ]]; then
+        echo ""
+        echo "NixOS detected: prebuilt dynamically linked binaries require an FHS or nix-ld runtime."
+        echo "Run with steam-run-free:"
+        echo "  nix run nixpkgs#steam-run-free -- ${BIN_TARGET}"
+        echo "Or enable programs.nix-ld with: dbus, pipewire, vulkan-loader, wayland, libxkbcommon."
+    fi
 }
 
 case "${1:-}" in

@@ -35,7 +35,7 @@ use crate::{
         evaluate_incoming_soundboard_packet, SoundboardRateLimiter, SoundboardRejectReason,
         SOUNDBOARD_DATA_TOPIC,
     },
-    state::RtcState,
+    state::{CallConnectionState, RtcState},
     telemetry::{CallE2eeStatus, TelemetryAggregator},
     traits::{
         ConnectRequest, LocalAudioDevice, LocalMicSession, LocalPlaybackSession,
@@ -331,11 +331,13 @@ struct ActiveCallRuntime {
     delayed_leave_id: Option<String>,
     heartbeat_task: Option<JoinHandle<()>>,
     mic_pump_task: Option<JoinHandle<()>>,
-    mic_sfu_tx_slot: Arc<StdMutex<FrameSender<RawAudioFrame>>>,
+    mic_sfu_tx_slot: Arc<StdMutex<Option<FrameSender<RawAudioFrame>>>>,
+    pending_mic_profile_republish: Option<VoiceProfile>,
     mixer_task: Option<JoinHandle<()>>,
     mixer_cmd_tx: flume::Sender<MixerTrackCmd>,
     mic_session: Option<LocalMicSession>,
     playback_session: Option<LocalPlaybackSession>,
+    playback_tx_slot: Arc<StdMutex<Option<FrameSender<RawAudioFrame>>>>,
     screenshare_stopper: Option<Box<dyn ScreenshareCaptureStopper>>,
     screenshare_audio_stopper: Option<Box<dyn ScreenshareCaptureStopper>>,
     local_screenshare_audio_published: bool,
@@ -485,15 +487,25 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                 }
                                 RtcEffect::UpdateMicrophoneProcessing { profile } => {
                                     if let Some(rt) = active.as_mut() {
-                                        if let Err(err) = republish_mic_track(
-                                            rt,
-                                            profile,
-                                            state.mic_muted || state.deafened,
-                                        ).await {
-                                            let _ = endpoints.evt_tx.send_async(RtcEvent::ErrorOccurred {
-                                                scope: "voice_profile".to_owned(),
-                                                message: err.to_string(),
-                                            }).await;
+                                        if state.connection == CallConnectionState::Reconnecting {
+                                            rt.pending_mic_profile_republish = Some(profile);
+                                        } else {
+                                            rt.pending_mic_profile_republish = None;
+                                            if let Err(err) = republish_mic_track(
+                                                rt,
+                                                profile,
+                                                state.mic_muted || state.deafened,
+                                            )
+                                            .await
+                                            {
+                                                let _ = endpoints
+                                                    .evt_tx
+                                                    .send_async(RtcEvent::ErrorOccurred {
+                                                        scope: "voice_profile".to_owned(),
+                                                        message: err.to_string(),
+                                                    })
+                                                    .await;
+                                            }
                                         }
                                     }
                                 }
@@ -501,6 +513,77 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                     lock_unpoisoned(&voice_gate).set_mode(mode);
                                     if active.is_some() {
                                         sync_ptt_session(mode, &options.ptt_backend, &options.ptt_shortcut, &mut ptt_session).await;
+                                    }
+                                }
+                                RtcEffect::RebindAudioInputDevice { device } => {
+                                    audio_device.set_input_device(device);
+                                    if let Some(rt) = active.as_mut() {
+                                        if let Some(t) = rt.mic_pump_task.take() {
+                                            t.abort();
+                                            let _ = tokio::time::timeout(TASK_JOIN_TIMEOUT, t).await;
+                                        }
+                                        if let Some(mut mic) = rt.mic_session.take() {
+                                            mic.stop().await;
+                                        }
+                                        match audio_device.start_mic_capture(AudioChannels::Mono).await {
+                                            Ok(mut new_mic) => {
+                                                if let Some(new_rx) = new_mic.take_receiver() {
+                                                    rt.mic_session = Some(new_mic);
+                                                    rt.mic_pump_task = Some(spawn_mic_gate_pump(
+                                                        new_rx,
+                                                        Arc::clone(&rt.mic_sfu_tx_slot),
+                                                        Arc::clone(&voice_gate),
+                                                        Arc::clone(&mute_deafen),
+                                                        endpoints.evt_tx.clone(),
+                                                        audio_device.reports_device_loss(),
+                                                    ));
+                                                } else {
+                                                    new_mic.stop().await;
+                                                    let _ = endpoints
+                                                        .evt_tx
+                                                        .send_async(RtcEvent::ErrorOccurred {
+                                                            scope: "audio_input".to_owned(),
+                                                            message: "mic session missing receiver".to_owned(),
+                                                        })
+                                                        .await;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let _ = endpoints
+                                                    .evt_tx
+                                                    .send_async(RtcEvent::ErrorOccurred {
+                                                        scope: "audio_input".to_owned(),
+                                                        message: err.to_string(),
+                                                    })
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                }
+                                RtcEffect::RebindAudioOutputDevice { device } => {
+                                    audio_device.set_output_device(device);
+                                    if let Some(rt) = active.as_mut() {
+                                        *lock_unpoisoned(&rt.playback_tx_slot) = None;
+                                        if let Some(mut pb) = rt.playback_session.take() {
+                                            pb.stop().await;
+                                        }
+                                        match audio_device.start_playback_output().await {
+                                            Ok(new_pb) => {
+                                                new_pb.set_output_muted(state.deafened);
+                                                *lock_unpoisoned(&rt.playback_tx_slot) =
+                                                    Some(new_pb.frames.clone());
+                                                rt.playback_session = Some(new_pb);
+                                            }
+                                            Err(err) => {
+                                                let _ = endpoints
+                                                    .evt_tx
+                                                    .send_async(RtcEvent::ErrorOccurred {
+                                                        scope: "audio_output".to_owned(),
+                                                        message: err.to_string(),
+                                                    })
+                                                    .await;
+                                            }
+                                        }
                                     }
                                 }
                                 RtcEffect::SetPttGate { pressed } => {
@@ -837,41 +920,15 @@ where
         .schedule_delayed_leave(room_id, DELAYED_LEAVE_TIMEOUT_MS)
         .await?;
 
-    let heartbeat_task = match delayed_leave_id.clone() {
-        Some(delay_id) => {
-            let sig = Arc::clone(signalling);
-            Some(tokio::spawn(async move {
-                let mut interval =
-                    tokio::time::interval(Duration::from_secs(DELAYED_LEAVE_HEARTBEAT_SECS));
-                loop {
-                    interval.tick().await;
-                    let _ = sig.restart_delayed_leave(&delay_id).await;
-                }
-            }))
-        }
-        None => {
-            // When MSC4140 delayed events are unavailable, periodically renew `m.call.member` `expires`.
-            let sig = Arc::clone(signalling);
-            let room_id_renew = room_id.to_owned();
-            let focus_renew = focus.clone();
-            Some(tokio::spawn(async move {
-                let period = Duration::from_secs(MEMBERSHIP_RENEWAL_INTERVAL_SECS);
-                let mut interval =
-                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-                loop {
-                    interval.tick().await;
-                    let _ = sig
-                        .publish_membership(
-                            &room_id_renew,
-                            vec![focus_renew.clone()],
-                            Some(ts_ms),
-                            DEFAULT_MEMBERSHIP_EXPIRES_MS,
-                        )
-                        .await;
-                }
-            }))
-        }
-    };
+    let heartbeat_task = Some(spawn_membership_heartbeat_task(
+        Arc::clone(signalling),
+        room_id.to_owned(),
+        focus.clone(),
+        delayed_leave_id.clone(),
+        ts_ms,
+        Duration::from_secs(DELAYED_LEAVE_HEARTBEAT_SECS),
+        Duration::from_secs(MEMBERSHIP_RENEWAL_INTERVAL_SECS),
+    ));
 
     signalling
         .publish_membership(
@@ -941,22 +998,27 @@ where
 
         let playback_session = audio_device.start_playback_output().await?;
         playback_session.set_output_muted(state.deafened);
-        let playback_tx = playback_session.frames.clone();
+        let playback_tx_slot = Arc::new(StdMutex::new(Some(playback_session.frames.clone())));
         cleanup_playback = Some(playback_session);
 
         let (mixer_cmd_tx, mixer_cmd_rx) = flume::bounded::<MixerTrackCmd>(64);
-        let mixer_task =
-            spawn_playback_mixer_task(Arc::clone(shared_mixer), mixer_cmd_rx, playback_tx);
+        let mixer_task = spawn_playback_mixer_task(
+            Arc::clone(shared_mixer),
+            mixer_cmd_rx,
+            Arc::clone(&playback_tx_slot),
+            evt_tx.clone(),
+            audio_device.reports_device_loss(),
+        );
         cleanup_mixer = Some(mixer_task);
 
-        let (mic_rx, mic_session) = match override_mic_rx {
-            Some(rx) => (rx, None),
+        let (mic_rx, mic_session, report_mic_device_loss) = match override_mic_rx {
+            Some(rx) => (rx, None, false),
             None => {
                 let mut sess = audio_device.start_mic_capture(AudioChannels::Mono).await?;
                 let rx = sess.take_receiver().ok_or_else(|| {
                     RtcError::AudioDevice("mic session missing receiver".to_owned())
                 })?;
-                (rx, Some(sess))
+                (rx, Some(sess), audio_device.reports_device_loss())
             }
         };
         cleanup_mic = mic_session;
@@ -966,7 +1028,7 @@ where
         if state.mic_muted || state.deafened {
             let _ = session_ref.set_microphone_muted(true).await;
         }
-        let mic_sfu_tx_slot = Arc::new(StdMutex::new(mic_sfu_tx));
+        let mic_sfu_tx_slot = Arc::new(StdMutex::new(Some(mic_sfu_tx)));
 
         let mic_pump_task = spawn_mic_gate_pump(
             mic_rx,
@@ -974,6 +1036,7 @@ where
             Arc::clone(voice_gate),
             Arc::clone(mute_deafen),
             evt_tx.clone(),
+            report_mic_device_loss,
         );
 
         Ok(ActiveCallRuntime {
@@ -987,10 +1050,12 @@ where
             heartbeat_task: cleanup_heartbeat.take(),
             mic_pump_task: Some(mic_pump_task),
             mic_sfu_tx_slot,
+            pending_mic_profile_republish: None,
             mixer_task: cleanup_mixer.take(),
             mixer_cmd_tx,
             mic_session: cleanup_mic.take(),
             playback_session: cleanup_playback.take(),
+            playback_tx_slot,
             screenshare_stopper: None,
             screenshare_audio_stopper: None,
             local_screenshare_audio_published: false,
@@ -1301,6 +1366,18 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
             tracing::info!(room_id = %rt.room_id, "LiveKit transport reconnected");
             let out = state.reduce_internal_event(RtcInternalEvent::TransportReconnected);
             let _ = emit_state_and_errors(evt_tx, state, out.state_changed, &out.edge_events).await;
+            if let Some(profile) = rt.pending_mic_profile_republish.take() {
+                if let Err(err) =
+                    republish_mic_track(rt, profile, state.mic_muted || state.deafened).await
+                {
+                    let _ = evt_tx
+                        .send_async(RtcEvent::ErrorOccurred {
+                            scope: "voice_profile".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            }
             false
         }
         TransportEvent::Disconnected { reason } => {
@@ -1668,6 +1745,73 @@ fn compute_e2ee_status(
     }
 }
 
+fn next_membership_renewal_params(initial_created_ts_ms: u64, renewal_now_ms: u64) -> (u64, u64) {
+    (
+        renewal_now_ms.max(initial_created_ts_ms),
+        DEFAULT_MEMBERSHIP_EXPIRES_MS,
+    )
+}
+
+fn spawn_membership_heartbeat_task<S: MatrixRtcSignalling>(
+    signalling: Arc<S>,
+    room_id: String,
+    focus: LivekitFocusSpec,
+    delayed_leave_id: Option<String>,
+    initial_ts_ms: u64,
+    delayed_leave_period: Duration,
+    renewal_period: Duration,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut renewal_interval =
+            tokio::time::interval_at(tokio::time::Instant::now() + renewal_period, renewal_period);
+        renewal_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        if let Some(delay_id) = delayed_leave_id {
+            let mut delayed_interval = tokio::time::interval(delayed_leave_period);
+            delayed_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = delayed_interval.tick() => {
+                        let _ = signalling.restart_delayed_leave(&delay_id).await;
+                    }
+                    _ = renewal_interval.tick() => {
+                        let (refreshed_ts_ms, expires_ms) =
+                            next_membership_renewal_params(initial_ts_ms, now_ms());
+                        if let Err(err) = signalling
+                            .publish_membership(
+                                &room_id,
+                                vec![focus.clone()],
+                                Some(refreshed_ts_ms),
+                                expires_ms,
+                            )
+                            .await
+                        {
+                            tracing::warn!(%err, room_id = %room_id, "Periodic m.call.member renewal failed");
+                        }
+                    }
+                }
+            }
+        } else {
+            loop {
+                renewal_interval.tick().await;
+                let (refreshed_ts_ms, expires_ms) =
+                    next_membership_renewal_params(initial_ts_ms, now_ms());
+                if let Err(err) = signalling
+                    .publish_membership(
+                        &room_id,
+                        vec![focus.clone()],
+                        Some(refreshed_ts_ms),
+                        expires_ms,
+                    )
+                    .await
+                {
+                    tracing::warn!(%err, room_id = %room_id, "Periodic m.call.member renewal failed");
+                }
+            }
+        }
+    })
+}
+
 async fn republish_mic_track(
     rt: &mut ActiveCallRuntime,
     profile: VoiceProfile,
@@ -1676,11 +1820,16 @@ async fn republish_mic_track(
     let Some(session) = rt.session.as_mut() else {
         return Ok(());
     };
+    // Clear the shared sender BEFORE awaiting unpublish/publish so `spawn_mic_gate_pump`
+    // observes `None` instead of sending into a dropped receiver, and mute before teardown
+    // so there is no unmuted flash.
+    *lock_unpoisoned(&rt.mic_sfu_tx_slot) = None;
+    let _ = session.set_microphone_muted(true).await;
     let mic_sfu_tx = session.publish_microphone(profile).await?;
     if muted {
         let _ = session.set_microphone_muted(true).await;
     }
-    *lock_unpoisoned(&rt.mic_sfu_tx_slot) = mic_sfu_tx;
+    *lock_unpoisoned(&rt.mic_sfu_tx_slot) = Some(mic_sfu_tx);
     Ok(())
 }
 
@@ -2048,10 +2197,11 @@ async fn teardown_active_call<S: MatrixRtcSignalling>(
 
 fn spawn_mic_gate_pump(
     mic_rx: FrameReceiver<RawAudioFrame>,
-    sfu_tx_slot: Arc<StdMutex<FrameSender<RawAudioFrame>>>,
+    sfu_tx_slot: Arc<StdMutex<Option<FrameSender<RawAudioFrame>>>>,
     voice_gate: Arc<StdMutex<VoiceGate>>,
     mute_deafen: Arc<StdMutex<(bool, bool)>>,
     evt_tx: flume::Sender<RtcEvent>,
+    report_device_loss: bool,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut last_meter_ms = 0u64;
@@ -2079,10 +2229,17 @@ fn spawn_mic_gate_pump(
                 }
             };
 
-            let tx = lock_unpoisoned(&sfu_tx_slot).clone();
-            if tx.send_drop_oldest(out_frame).is_err() {
-                break;
+            let maybe_tx = lock_unpoisoned(&sfu_tx_slot).clone();
+            if let Some(tx) = maybe_tx {
+                // Transient `ChannelClosed` during republish/reconnect must not kill the capture loop.
+                let _ = tx.send_drop_oldest(out_frame);
             }
+        }
+        if report_device_loss {
+            let _ = evt_tx.try_send(RtcEvent::ErrorOccurred {
+                scope: "audio_input".to_owned(),
+                message: "Microphone audio device disconnected and could not be recovered. Select another input device in Settings → Audio.".to_owned(),
+            });
         }
     })
 }
@@ -2090,7 +2247,9 @@ fn spawn_mic_gate_pump(
 fn spawn_playback_mixer_task(
     shared_mixer: Arc<SharedMixerGains>,
     cmd_rx: flume::Receiver<MixerTrackCmd>,
-    playback_tx: FrameSender<RawAudioFrame>,
+    playback_tx_slot: Arc<StdMutex<Option<FrameSender<RawAudioFrame>>>>,
+    evt_tx: flume::Sender<RtcEvent>,
+    report_device_loss: bool,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         struct OwnedTrackEntry {
@@ -2116,9 +2275,6 @@ fn spawn_playback_mixer_task(
 
         loop {
             interval.tick().await;
-            if playback_tx.is_closed() {
-                break;
-            }
             active_chunks.clear();
 
             while let Ok(cmd) = cmd_rx.try_recv() {
@@ -2234,12 +2390,21 @@ fn spawn_playback_mixer_task(
                 .collect();
 
             let mixed = mixer.mix_gains_into(STEREO_10MS_SAMPLES, deafened, inputs);
-            if let Ok(frame) =
-                RawAudioFrame::new_48khz(AudioChannels::Stereo, mixed.to_vec(), ts_us)
-            {
-                ts_us = ts_us.saturating_add(10_000);
-                if playback_tx.send_drop_oldest(frame).is_err() {
-                    break;
+            let maybe_playback_tx = lock_unpoisoned(&playback_tx_slot).clone();
+            if let Some(playback_tx) = maybe_playback_tx {
+                if let Ok(frame) =
+                    RawAudioFrame::new_48khz(AudioChannels::Stereo, mixed.to_vec(), ts_us)
+                {
+                    ts_us = ts_us.saturating_add(10_000);
+                    if playback_tx.send_drop_oldest(frame).is_err() {
+                        *lock_unpoisoned(&playback_tx_slot) = None;
+                        if report_device_loss {
+                            let _ = evt_tx.try_send(RtcEvent::ErrorOccurred {
+                                scope: "audio_output".to_owned(),
+                                message: "Audio output device disconnected and could not be recovered. Select another output device in Settings → Audio.".to_owned(),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -6245,5 +6410,615 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn republish_mic_track_race_keeps_frames_and_meter_alive_across_profile_switches_and_reconnect(
+    ) {
+        use crate::traits::NullAudioDevice;
+
+        #[derive(Clone, Default)]
+        struct RacyMicTransport {
+            evt_tx: Arc<StdMutex<Option<flume::Sender<TransportEvent>>>>,
+            published_profiles: Arc<StdMutex<Vec<VoiceProfile>>>,
+            active_rx: Arc<tokio::sync::Mutex<Option<FrameReceiver<RawAudioFrame>>>>,
+            muted_calls: Arc<StdMutex<Vec<bool>>>,
+        }
+
+        struct RacyMicSession {
+            local_id: String,
+            published_profiles: Arc<StdMutex<Vec<VoiceProfile>>>,
+            active_rx: Arc<tokio::sync::Mutex<Option<FrameReceiver<RawAudioFrame>>>>,
+            muted_calls: Arc<StdMutex<Vec<bool>>>,
+        }
+
+        impl RtcTransportSession for RacyMicSession {
+            fn local_identity(&self) -> &str {
+                &self.local_id
+            }
+            fn is_e2ee_enabled(&self) -> bool {
+                true
+            }
+            fn is_data_encryption_enabled(&self) -> bool {
+                true
+            }
+            fn set_participant_key<'a>(
+                &'a self,
+                _participant_identity: &'a str,
+                _key_index: u8,
+                _key: &'a [u8],
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn ratchet_local_key<'a>(
+                &'a self,
+                _key_index: u8,
+                _new_key: &'a [u8],
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn publish_microphone(
+                &mut self,
+                profile: VoiceProfile,
+            ) -> Pin<
+                Box<dyn Future<Output = Result<FrameSender<RawAudioFrame>, RtcError>> + Send + '_>,
+            > {
+                Box::pin(async move {
+                    // Drop the previous FrameReceiver BEFORE yielding across .await, reproducing the exact
+                    // LiveKit unpublish/republish race window where 10 ms frames continue arriving.
+                    drop(self.active_rx.lock().await.take());
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                    let (tx, rx) = frame_channel(16);
+                    *self.active_rx.lock().await = Some(rx);
+                    self.published_profiles.lock().unwrap().push(profile);
+                    Ok(tx)
+                })
+            }
+            fn set_microphone_muted(
+                &mut self,
+                muted: bool,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async move {
+                    self.muted_calls.lock().unwrap().push(muted);
+                    Ok(())
+                })
+            }
+            fn unpublish_microphone(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async move {
+                    drop(self.active_rx.lock().await.take());
+                    Ok(())
+                })
+            }
+            fn publish_screenshare_video(
+                &mut self,
+                _spec: ScreenshareVideoPublishSpec,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn unpublish_screenshare_video(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn publish_screenshare_audio(
+                &mut self,
+                _spec: ScreenshareAudioPublishSpec,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn unpublish_screenshare_audio(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn collect_stats(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = Result<RawTransportStats, RtcError>> + Send + '_>>
+            {
+                Box::pin(async { Ok(RawTransportStats::default()) })
+            }
+            fn send_encrypted_data(
+                &self,
+                _topic: String,
+                _payload: Vec<u8>,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn disconnect(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        impl RtcTransport for RacyMicTransport {
+            async fn connect(
+                &self,
+                req: ConnectRequest,
+            ) -> Result<
+                (
+                    Box<dyn RtcTransportSession>,
+                    flume::Receiver<TransportEvent>,
+                ),
+                RtcError,
+            > {
+                let (tx, rx) = flume::bounded(32);
+                *self.evt_tx.lock().unwrap() = Some(tx);
+                Ok((
+                    Box::new(RacyMicSession {
+                        local_id: req.local_sfu_identity.clone(),
+                        published_profiles: Arc::clone(&self.published_profiles),
+                        active_rx: Arc::clone(&self.active_rx),
+                        muted_calls: Arc::clone(&self.muted_calls),
+                    }),
+                    rx,
+                ))
+            }
+        }
+
+        let (bridge, endpoints) = create_rtc_bridge();
+        let sig = Arc::new(MockSignalling {
+            user_id: "@alice:localhost:8008".to_owned(),
+            device_id: "DEV1".to_owned(),
+            ..Default::default()
+        });
+        let tr = Arc::new(RacyMicTransport::default());
+        let probe = Arc::new(StaticHardwareProbe(HardwareCapabilities {
+            encoders: vec![software_fallback_encoder()],
+            ..Default::default()
+        }));
+
+        let (mic_tx, mic_rx) = frame_channel::<RawAudioFrame>(32);
+        let producer_stop = Arc::new(AtomicBool::new(false));
+        let producer_stop_bg = Arc::clone(&producer_stop);
+        let producer_task = tokio::spawn(async move {
+            let mut ts_us = 0u64;
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            while !producer_stop_bg.load(Ordering::Acquire) {
+                tick.tick().await;
+                let frame =
+                    RawAudioFrame::new_48khz(AudioChannels::Mono, vec![0.25_f32; 480], ts_us)
+                        .unwrap();
+                ts_us += 10_000;
+                if mic_tx.send_drop_oldest(frame).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut opts =
+            RtcActorOptions::with_screenshare(Arc::new(ChannelScreenshareProvider::default()));
+        opts.override_mic_rx = Some(mic_rx);
+
+        let actor_task = tokio::spawn(run_rtc_actor(
+            endpoints,
+            sig,
+            Arc::new(MockJwt),
+            Arc::clone(&tr),
+            Arc::new(NullAudioDevice),
+            probe,
+            opts,
+        ));
+
+        bridge.send(RtcCommand::SetVoiceInputMode(VoiceInputMode::OpenMic));
+        bridge.send(RtcCommand::JoinCall {
+            room_id: "!r:localhost:8008".to_owned(),
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st.connection == CallConnectionState::Connected {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // 1. StudioPure -> Balanced
+        bridge.send(RtcCommand::SetVoiceProfile(VoiceProfile::Balanced));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if tr.published_profiles.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let balanced_frame = {
+            let guard = tr.active_rx.lock().await;
+            let rx = guard.as_ref().expect("Balanced FrameReceiver present");
+            tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("Balanced FrameReceiver must receive frames after switch")
+                .expect("Balanced FrameReceiver must stay open")
+        };
+        assert!(balanced_frame.samples().iter().any(|&s| s.abs() > 0.1));
+
+        // 2. Balanced -> StudioPure
+        bridge.send(RtcCommand::SetVoiceProfile(VoiceProfile::StudioPure));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if tr.published_profiles.lock().unwrap().len() >= 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let studio_frame = {
+            let guard = tr.active_rx.lock().await;
+            let rx = guard.as_ref().expect("StudioPure FrameReceiver present");
+            tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("StudioPure FrameReceiver must receive frames after switch")
+                .expect("StudioPure FrameReceiver must stay open")
+        };
+        assert!(studio_frame.samples().iter().any(|&s| s.abs() > 0.1));
+
+        // 3. Switch VoiceProfile while Reconnecting -> deferred until Reconnected without killing pump.
+        let tr_tx = tr.evt_tx.lock().unwrap().clone().unwrap();
+        tr_tx
+            .send_async(TransportEvent::Reconnecting)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st.connection == CallConnectionState::Reconnecting {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        bridge.send(RtcCommand::SetVoiceProfile(VoiceProfile::Balanced));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            tr.published_profiles.lock().unwrap().len(),
+            3,
+            "profile switch during Reconnecting must wait for Reconnected"
+        );
+
+        tr_tx.send_async(TransportEvent::Reconnected).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if tr.published_profiles.lock().unwrap().len() >= 4 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let reconn_prof = tr.published_profiles.lock().unwrap()[3];
+        assert_eq!(reconn_prof, VoiceProfile::Balanced);
+        let reconn_frame = {
+            let guard = tr.active_rx.lock().await;
+            let rx = guard.as_ref().expect("Reconnected FrameReceiver present");
+            tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("FrameReceiver after Reconnected must receive frames")
+                .expect("FrameReceiver after Reconnected must stay open")
+        };
+        assert!(reconn_frame.samples().iter().any(|&s| s.abs() > 0.1));
+
+        // Verify MicLevelUpdated keeps arriving after all switches!
+        while bridge.evt_rx.try_recv().is_ok() {}
+        let saw_meter = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if matches!(ev, RtcEvent::MicLevelUpdated { .. }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(
+            saw_meter,
+            "MicLevelUpdated must remain alive after profile switches"
+        );
+
+        producer_stop.store(true, Ordering::Release);
+        bridge.send(RtcCommand::LeaveCall);
+        bridge.send(RtcCommand::Shutdown);
+        tokio::time::timeout(Duration::from_secs(2), actor_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = producer_task.await;
+    }
+
+    #[tokio::test]
+    async fn mid_call_audio_device_switch_rebinds_mic_and_playback_streams() {
+        #[derive(Clone, Default)]
+        struct RebindingAudioDevice {
+            selected_input: Arc<StdMutex<Option<String>>>,
+            selected_output: Arc<StdMutex<Option<String>>>,
+            mic_senders: Arc<StdMutex<Vec<FrameSender<RawAudioFrame>>>>,
+            playback_receivers: Arc<StdMutex<Vec<FrameReceiver<RawAudioFrame>>>>,
+        }
+
+        struct NoopStopper;
+        impl crate::traits::AudioDeviceStopper for NoopStopper {
+            fn signal_stop(&self) {}
+            fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                Box::pin(async {})
+            }
+        }
+
+        impl LocalAudioDevice for RebindingAudioDevice {
+            fn set_input_device(&self, device: Option<String>) {
+                *lock_unpoisoned(&self.selected_input) = device;
+            }
+            fn set_output_device(&self, device: Option<String>) {
+                *lock_unpoisoned(&self.selected_output) = device;
+            }
+            async fn start_mic_capture(
+                &self,
+                _channels: AudioChannels,
+            ) -> Result<LocalMicSession, RtcError> {
+                let (tx, rx) = frame_channel(16);
+                lock_unpoisoned(&self.mic_senders).push(tx);
+                Ok(LocalMicSession::new(rx, Box::new(NoopStopper)))
+            }
+            async fn start_playback_output(&self) -> Result<LocalPlaybackSession, RtcError> {
+                let (tx, rx) = frame_channel(16);
+                lock_unpoisoned(&self.playback_receivers).push(rx);
+                Ok(LocalPlaybackSession::new(tx, Box::new(NoopStopper)))
+            }
+        }
+
+        let (bridge, endpoints) = create_rtc_bridge();
+        let sig = Arc::new(MockSignalling {
+            user_id: "@alice:localhost:8008".to_owned(),
+            device_id: "DEV1".to_owned(),
+            ..Default::default()
+        });
+        let tr = Arc::new(MockTransport::default());
+        let audio = Arc::new(RebindingAudioDevice::default());
+        let probe = Arc::new(StaticHardwareProbe(HardwareCapabilities {
+            encoders: vec![software_fallback_encoder()],
+            ..Default::default()
+        }));
+
+        let actor_task = tokio::spawn(run_rtc_actor(
+            endpoints,
+            sig,
+            Arc::new(MockJwt),
+            Arc::clone(&tr),
+            Arc::clone(&audio),
+            probe,
+            RtcActorOptions::with_screenshare(Arc::new(ChannelScreenshareProvider::default())),
+        ));
+
+        bridge.send(RtcCommand::SetVoiceInputMode(VoiceInputMode::OpenMic));
+        bridge.send(RtcCommand::JoinCall {
+            room_id: "!r:localhost:8008".to_owned(),
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::StateChanged(st) = ev {
+                    if st.connection == CallConnectionState::Connected {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(lock_unpoisoned(&audio.mic_senders).len(), 1);
+        assert_eq!(lock_unpoisoned(&audio.playback_receivers).len(), 1);
+
+        bridge.send(RtcCommand::SetAudioInputDevice(Some(
+            "USB Studio Mic".to_owned(),
+        )));
+        bridge.send(RtcCommand::SetAudioOutputDevice(Some(
+            "Reference DAC".to_owned(),
+        )));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if lock_unpoisoned(&audio.mic_senders).len() >= 2
+                    && lock_unpoisoned(&audio.playback_receivers).len() >= 2
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            lock_unpoisoned(&audio.selected_input).as_deref(),
+            Some("USB Studio Mic")
+        );
+        assert_eq!(
+            lock_unpoisoned(&audio.selected_output).as_deref(),
+            Some("Reference DAC")
+        );
+
+        // Verify the newly rebound mic sender updates the mic meter and the newly rebound
+        // playback receiver receives mixed audio from the mixer task.
+        while bridge.evt_rx.try_recv().is_ok() {}
+        let new_mic_tx = lock_unpoisoned(&audio.mic_senders)[1].clone();
+        let mic_frame =
+            RawAudioFrame::new_48khz(AudioChannels::Mono, vec![0.35_f32; 480], 0).unwrap();
+        new_mic_tx.send_drop_oldest(mic_frame).unwrap();
+
+        let saw_new_meter = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Ok(ev) = bridge.evt_rx.recv_async().await {
+                if let RtcEvent::MicLevelUpdated { level, .. } = ev {
+                    if level.rms_dbfs > -30.0 {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(
+            saw_new_meter,
+            "rebound mic capture must drive MicLevelUpdated"
+        );
+
+        let new_pb_rx = lock_unpoisoned(&audio.playback_receivers).pop().unwrap();
+        let pb_frame = tokio::time::timeout(Duration::from_secs(1), new_pb_rx.recv())
+            .await
+            .expect("rebound playback stream must receive mixer frames");
+        assert!(pb_frame.is_some());
+
+        bridge.send(RtcCommand::LeaveCall);
+        bridge.send(RtcCommand::Shutdown);
+        tokio::time::timeout(Duration::from_secs(2), actor_task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn call_member_renewal_refreshes_timestamps_for_calls_past_four_hours() {
+        #[derive(Default)]
+        struct RecordingSignalling {
+            publishes: StdMutex<Vec<(String, Option<u64>, u64)>>,
+            delayed_restarts: AtomicUsize,
+        }
+
+        impl MatrixRtcSignalling for RecordingSignalling {
+            async fn local_identity(&self) -> Result<(String, String), RtcError> {
+                Ok(("@alice:hs".to_owned(), "DEV1".to_owned()))
+            }
+            async fn discover_livekit_foci(&self) -> Result<Vec<LivekitFocusSpec>, RtcError> {
+                Ok(vec![])
+            }
+            async fn fetch_room_members(
+                &self,
+                _room_id: &str,
+            ) -> Result<Vec<CallMemberRecord>, RtcError> {
+                Ok(vec![])
+            }
+            async fn publish_membership(
+                &self,
+                room_id: &str,
+                _foci_preferred: Vec<LivekitFocusSpec>,
+                created_ts_ms: Option<u64>,
+                expires_ms: u64,
+            ) -> Result<(), RtcError> {
+                self.publishes.lock().unwrap().push((
+                    room_id.to_owned(),
+                    created_ts_ms,
+                    expires_ms,
+                ));
+                Ok(())
+            }
+            async fn clear_membership(&self, _room_id: &str) -> Result<(), RtcError> {
+                Ok(())
+            }
+            async fn schedule_delayed_leave(
+                &self,
+                _room_id: &str,
+                _delay_ms: u64,
+            ) -> Result<Option<String>, RtcError> {
+                Ok(None)
+            }
+            async fn restart_delayed_leave(&self, _delay_id: &str) -> Result<(), RtcError> {
+                self.delayed_restarts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn cancel_delayed_leave(&self, _delay_id: &str) -> Result<(), RtcError> {
+                Ok(())
+            }
+            async fn request_openid_token(&self) -> Result<OpenIdTokenPayload, RtcError> {
+                unreachable!()
+            }
+            async fn send_encrypted_call_keys(
+                &self,
+                _room_id: &str,
+                _recipients: &[(String, String)],
+                _payload: &EncryptionKeysPayload,
+            ) -> Result<Vec<(String, String)>, RtcError> {
+                Ok(vec![])
+            }
+            async fn subscribe_signalling_events(
+                &self,
+                _room_id: &str,
+            ) -> Result<SignallingSubscription, RtcError> {
+                let (_tx, rx) = flume::bounded(1);
+                Ok(SignallingSubscription::new(rx, None))
+            }
+        }
+
+        // Pure renewal timestamp helper keeps membership valid past the 4-hour mark.
+        let initial_ts = 1_700_000_000_000u64;
+        let two_hours_later = initial_ts + (DEFAULT_MEMBERSHIP_EXPIRES_MS / 2);
+        let (renewed_ts, renewed_expires) =
+            next_membership_renewal_params(initial_ts, two_hours_later);
+        assert_eq!(renewed_ts, two_hours_later);
+        assert_eq!(renewed_expires, DEFAULT_MEMBERSHIP_EXPIRES_MS);
+
+        let record = CallMemberRecord {
+            user_id: "@alice:hs".to_owned(),
+            device_id: "DEV1".to_owned(),
+            state_key: "_@alice:hs_DEV1_m.call".to_owned(),
+            created_ts_ms: renewed_ts,
+            expires_ms: renewed_expires,
+            foci_preferred: vec![],
+        };
+        // 5 hours after initial join (> 4h initial expiry), renewed membership is still active.
+        let five_hours_after_join = initial_ts + DEFAULT_MEMBERSHIP_EXPIRES_MS + 3_600_000;
+        assert!(!record.is_expired(five_hours_after_join));
+
+        // Heartbeat task renews m.call.member both when delayed_leave_id is Some and None.
+        let sig = Arc::new(RecordingSignalling::default());
+        let focus = LivekitFocusSpec {
+            alias: "!r:hs".to_owned(),
+            service_url: "https://lk.example.org".to_owned(),
+        };
+        let handle = spawn_membership_heartbeat_task(
+            Arc::clone(&sig),
+            "!r:hs".to_owned(),
+            focus,
+            Some("delay-1".to_owned()),
+            1_000,
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if !sig.publishes.lock().unwrap().is_empty()
+                    && sig.delayed_restarts.load(Ordering::SeqCst) > 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        handle.abort();
+        let _ = handle.await;
+
+        let publishes = sig.publishes.lock().unwrap();
+        assert_eq!(publishes[0].0, "!r:hs");
+        assert!(publishes[0].1.unwrap() > 1_000);
+        assert_eq!(publishes[0].2, DEFAULT_MEMBERSHIP_EXPIRES_MS);
     }
 }

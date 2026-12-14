@@ -5,8 +5,11 @@ use std::{
     io::Read as _,
     path::{Path, PathBuf},
     pin::pin,
-    sync::{Arc, Mutex as StdMutex},
-    time::{Duration, Instant},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex as StdMutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use futures_util::StreamExt;
@@ -32,7 +35,7 @@ use matrix_sdk::{
     notification_settings::{
         IsEncrypted, IsOneToOne, RoomNotificationMode as SdkRoomNotificationMode,
     },
-    reqwest::{Response as ReqwestResponse, Url},
+    reqwest::Url,
     room::{
         edit::EditedContent,
         reply::{EnforceThread, Reply},
@@ -41,6 +44,9 @@ use matrix_sdk::{
     ruma::{
         api::{
             client::{
+                discovery::get_authorization_server_metadata::v1::{
+                    AuthorizationServerMetadata, Prompt as OAuthPrompt,
+                },
                 receipt::create_receipt::v3::ReceiptType as CreateReceiptType,
                 room::create_room::{
                     v3::{CreationContent, Request as CreateRoomApiRequest, RoomPreset},
@@ -50,13 +56,14 @@ use matrix_sdk::{
                 session::get_login_types::v3::LoginType,
                 space::get_hierarchy::v1 as space_hierarchy_v1,
                 sync::sync_events::msc4186 as sliding_sync_v5,
+                typing::create_typing_event::v3 as create_typing_event_v3,
                 uiaa,
             },
             error::ErrorKind,
-            Metadata, SupportedVersions,
+            SupportedVersions,
         },
         events::{
-            call::member::CallMemberEventContent,
+            call::member::{CallMemberEventContent, MembershipData},
             fully_read::FullyReadEventContent,
             ignored_user_list::IgnoredUserListEventContent,
             key::verification::{
@@ -110,9 +117,9 @@ use matrix_sdk::{
 use mime::Mime;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{watch, RwLock},
-    task::{AbortHandle, JoinHandle},
+    task::{AbortHandle, JoinHandle, JoinSet},
 };
 
 use crate::{
@@ -166,16 +173,23 @@ use crate::{
         compare_space_child_order, compute_reorder_updates, next_append_order_key,
         sort_topology_rooms_by_space_order, SpaceOrderEntry,
     },
+    state::{
+        deduplicate_active_call_members, ActiveCallMember, ActiveCallMemberCandidate,
+        CallNotificationType, INCOMING_CALL_DEFAULT_LIFETIME_MS, LEGACY_CALL_NOTIFY_EVENT_TYPE,
+        MSC4075_RTC_NOTIFICATION_EVENT_TYPE, STABLE_RTC_NOTIFICATION_EVENT_TYPE,
+    },
 };
 
 const VOICE_ROOM_CUSTOM_TYPE: &str = "org.matrix.msc3417.call";
 const SYNC_SHUTDOWN_GRACE_SECS: u64 = 3;
 const MAX_CACHED_UTD_EVENTS: usize = 512;
 const OAUTH_LOGIN_TIMEOUT_SECS: u64 = 300;
+const MAX_CONCURRENT_OAUTH_CALLBACK_CONNS: usize = 16;
 const PUBLIC_MEDIA_DOWNLOAD_TIMEOUT_SECS: u64 = 15;
 const SPACE_HIERARCHY_CACHE_TTL_SECS: u64 = 30;
 const SPACE_HIERARCHY_ERROR_COOLDOWN_SECS: u64 = 10;
 const TYPING_DEBOUNCE_WINDOW: Duration = Duration::from_secs(4);
+const TYPING_SERVER_TTL: Duration = Duration::from_secs(30);
 const MAX_RECEIPT_EVENTS_PER_ROOM: usize = 64;
 const TOPOLOGY_BURST_MIN_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_MEMBER_DISPLAY_NAME_CACHE_ENTRIES: usize = 2048;
@@ -190,8 +204,31 @@ const UTD_RETRY_BACKOFFS: [Duration; 3] = [
 const UTD_RETRY_TRACKER_MAX_ENTRIES: usize = 512;
 
 #[inline]
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[inline]
 fn is_voice_room_type(room_type: Option<&RoomType>) -> bool {
     room_type.is_some_and(|rt| rt.as_str() == VOICE_ROOM_CUSTOM_TYPE)
+}
+
+fn build_typing_request(
+    user_id: OwnedUserId,
+    room_id: OwnedRoomId,
+    typing: bool,
+) -> create_typing_event_v3::Request {
+    let state = if typing {
+        create_typing_event_v3::Typing::Yes(create_typing_event_v3::TypingInfo::new(
+            TYPING_SERVER_TTL,
+        ))
+    } else {
+        create_typing_event_v3::Typing::No
+    };
+    create_typing_event_v3::Request::new(user_id, room_id, state)
 }
 
 #[inline]
@@ -718,8 +755,9 @@ impl SdkRuntimeMaps {
 }
 
 struct PendingOAuthState {
+    generation: u64,
     cancel_tx: watch::Sender<bool>,
-    client: Client,
+    client: Option<Client>,
     csrf_state: Option<CsrfToken>,
 }
 
@@ -776,6 +814,7 @@ impl Drop for ActiveSdkSession {
 pub struct MatrixSdkBackend {
     active: Arc<RwLock<Option<ActiveSdkSession>>>,
     pending_oauth: Arc<RwLock<Option<PendingOAuthState>>>,
+    oauth_generation: Arc<AtomicU64>,
     typing_debounce: Arc<StdMutex<HashMap<String, (bool, Instant)>>>,
 }
 
@@ -1097,112 +1136,165 @@ fn build_oauth_registration_data(
     Ok(ClientRegistrationData::from(raw_meta))
 }
 
+fn homeserver_discovery_from_oauth_metadata(
+    input: &str,
+    resolved_homeserver_url: String,
+    meta: &AuthorizationServerMetadata,
+    password_supported: bool,
+) -> HomeserverAuthDiscovery {
+    let oauth_create_account_supported =
+        meta.prompt_values_supported.contains(&OAuthPrompt::Create);
+    let account_management_url = meta
+        .account_management_uri
+        .as_ref()
+        .map(ToString::to_string);
+    HomeserverAuthDiscovery {
+        input: input.to_owned(),
+        resolved_homeserver_url,
+        oauth_supported: true,
+        oauth_issuer: Some(meta.issuer.to_string()),
+        oauth_create_account_supported,
+        account_management_url,
+        password_supported,
+    }
+}
+
+async fn handle_oauth_callback_connection(
+    mut stream: TcpStream,
+    expected_state: String,
+) -> Option<(SecretString, CallbackOutcome)> {
+    let mut buf = vec![0u8; MAX_CALLBACK_REQUEST_BYTES + 1];
+    let mut total = 0usize;
+    let read_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while total < MAX_CALLBACK_REQUEST_BYTES + 1 {
+        let n = match tokio::time::timeout_at(read_deadline, stream.read(&mut buf[total..])).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) => break,
+        };
+        total += n;
+        if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+
+    // Idle browser preconnect sockets send zero bytes and must be discarded silently.
+    if total == 0 {
+        let _ = stream.shutdown().await;
+        return None;
+    }
+
+    match parse_http_callback_request(&buf[..total]) {
+        CallbackParseResult::IgnoreProbe => {
+            let _ = stream
+                .write_all(&build_plain_http_status_response(404, "Not Found"))
+                .await;
+            let _ = stream.shutdown().await;
+            None
+        }
+        CallbackParseResult::Reject { status, reason } => {
+            let _ = stream
+                .write_all(&build_plain_http_status_response(status, reason))
+                .await;
+            let _ = stream.shutdown().await;
+            None
+        }
+        CallbackParseResult::Callback { raw_query, outcome } => {
+            let callback_state = match &outcome {
+                CallbackOutcome::Code { state, .. } => Some(state.expose()),
+                CallbackOutcome::Error { state, .. } => state.as_ref().map(SecretString::expose),
+                CallbackOutcome::MissingParams => None,
+            };
+            if !callback_state.is_some_and(|s| oauth_state_matches(s, &expected_state)) {
+                tracing::warn!(
+                    "Ignored OAuth loopback callback with missing or mismatched CSRF state"
+                );
+                let _ = stream
+                    .write_all(&build_plain_http_status_response(
+                        400,
+                        "Invalid or mismatched OAuth state",
+                    ))
+                    .await;
+                let _ = stream.shutdown().await;
+                return None;
+            }
+
+            let (ok, headline, detail) = match &outcome {
+                CallbackOutcome::Code { .. } => (
+                    true,
+                    "Return to Ratrix Desktop",
+                    "Authorization complete. You may close this tab and return to Ratrix Desktop."
+                        .to_owned(),
+                ),
+                CallbackOutcome::Error {
+                    error,
+                    error_description,
+                    ..
+                } => {
+                    let desc = error_description.as_deref().unwrap_or(error.as_str());
+                    (
+                        false,
+                        "Authorization failed",
+                        format!("Authorization was not completed: {desc}"),
+                    )
+                }
+                CallbackOutcome::MissingParams => (
+                    false,
+                    "Missing callback parameters",
+                    "Callback missing authorization parameters. Please retry in Ratrix.".to_owned(),
+                ),
+            };
+            let resp = build_monochrome_callback_html_response(ok, headline, &detail);
+            let _ = stream.write_all(&resp).await;
+            let _ = stream.shutdown().await;
+            Some((raw_query, outcome))
+        }
+    }
+}
+
 async fn wait_for_oauth_callback(
     listener: TcpListener,
     expected_state: &str,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<(SecretString, CallbackOutcome), BackendError> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(OAUTH_LOGIN_TIMEOUT_SECS);
+    let mut conn_tasks: JoinSet<Option<(SecretString, CallbackOutcome)>> = JoinSet::new();
+
     loop {
         if *cancel_rx.borrow() {
+            conn_tasks.abort_all();
             return Err(BackendError::Cancelled);
         }
-        let accept_res = tokio::select! {
+
+        tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    conn_tasks.abort_all();
+                    return Err(BackendError::Cancelled);
+                }
+            }
             _ = tokio::time::sleep_until(deadline) => {
+                conn_tasks.abort_all();
                 return Err(BackendError::Auth("OAuth browser authorization timed out".to_owned()));
             }
-            _ = cancel_rx.changed() => {
-                return Err(BackendError::Cancelled);
-            }
-            res = listener.accept() => res,
-        };
-
-        let Ok((mut stream, _addr)) = accept_res else {
-            continue;
-        };
-
-        let mut buf = vec![0u8; MAX_CALLBACK_REQUEST_BYTES + 1];
-        let mut total = 0usize;
-        let read_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while total < MAX_CALLBACK_REQUEST_BYTES + 1 {
-            let n = match tokio::time::timeout_at(read_deadline, stream.read(&mut buf[total..]))
-                .await
-            {
-                Ok(Ok(0)) | Err(_) => break,
-                Ok(Ok(n)) => n,
-                Ok(Err(_)) => break,
-            };
-            total += n;
-            if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
-                break;
-            }
-        }
-
-        match parse_http_callback_request(&buf[..total]) {
-            CallbackParseResult::IgnoreProbe => {
-                let _ = stream
-                    .write_all(&build_plain_http_status_response(404, "Not Found"))
-                    .await;
-                let _ = stream.shutdown().await;
-            }
-            CallbackParseResult::Reject { status, reason } => {
-                let _ = stream
-                    .write_all(&build_plain_http_status_response(status, reason))
-                    .await;
-                let _ = stream.shutdown().await;
-            }
-            CallbackParseResult::Callback { raw_query, outcome } => {
-                let callback_state = match &outcome {
-                    CallbackOutcome::Code { state, .. } => Some(state.expose()),
-                    CallbackOutcome::Error { state, .. } => {
-                        state.as_ref().map(SecretString::expose)
-                    }
-                    CallbackOutcome::MissingParams => None,
-                };
-                if !callback_state.is_some_and(|s| oauth_state_matches(s, expected_state)) {
-                    tracing::warn!(
-                        "Ignored OAuth loopback callback with missing or mismatched CSRF state"
-                    );
-                    let _ = stream
-                        .write_all(&build_plain_http_status_response(
-                            400,
-                            "Invalid or mismatched OAuth state",
-                        ))
-                        .await;
-                    let _ = stream.shutdown().await;
-                    continue;
+            Some(done) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {
+                if let Ok(Some(valid)) = done {
+                    conn_tasks.abort_all();
+                    return Ok(valid);
                 }
-
-                let (ok, headline, detail) = match &outcome {
-                    CallbackOutcome::Code { .. } => (
-                        true,
-                        "Return to Ratrix Desktop",
-                        "Authorization complete. You may close this tab and return to Ratrix Desktop."
-                            .to_owned(),
-                    ),
-                    CallbackOutcome::Error {
-                        error,
-                        error_description,
-                        ..
-                    } => {
-                        let desc = error_description.as_deref().unwrap_or(error.as_str());
-                        (
-                            false,
-                            "Authorization failed",
-                            format!("Authorization was not completed: {desc}"),
-                        )
+            }
+            accept_res = listener.accept() => {
+                if let Ok((stream, _addr)) = accept_res {
+                    if conn_tasks.len() < MAX_CONCURRENT_OAUTH_CALLBACK_CONNS {
+                        conn_tasks.spawn(handle_oauth_callback_connection(
+                            stream,
+                            expected_state.to_owned(),
+                        ));
+                    } else {
+                        drop(stream);
                     }
-                    CallbackOutcome::MissingParams => (
-                        false,
-                        "Missing callback parameters",
-                        "Callback missing authorization parameters. Please retry in Ratrix."
-                            .to_owned(),
-                    ),
-                };
-                let resp = build_monochrome_callback_html_response(ok, headline, &detail);
-                let _ = stream.write_all(&resp).await;
-                let _ = stream.shutdown().await;
-                return Ok((raw_query, outcome));
+                }
             }
         }
     }
@@ -1210,6 +1302,8 @@ async fn wait_for_oauth_callback(
 
 fn spawn_session_change_watcher(
     client: Client,
+    active: Arc<RwLock<Option<ActiveSdkSession>>>,
+    store_dir: PathBuf,
     persistence_guard: Arc<StdMutex<SessionPersistenceGuard>>,
     sync_shutdown_tx: watch::Sender<bool>,
     evt_tx: flume::Sender<BackendEvent>,
@@ -1224,12 +1318,35 @@ fn spawn_session_change_watcher(
                         g.mark_logged_out();
                     }
                     let _ = sync_shutdown_tx.send(true);
-                    let _ = evt_tx
-                        .send_async(BackendEvent::SessionExpired {
-                            reason: "Access and refresh tokens rejected by homeserver".to_owned(),
-                            soft_logout: data.soft_logout,
-                        })
-                        .await;
+                    let soft_logout = data.soft_logout;
+                    // Drop our own `Client` clone before spawning detached cleanup so all
+                    // SQLite file handles are released prior to deleting stale store files.
+                    drop(rx);
+                    drop(client);
+                    tokio::spawn(async move {
+                        let prev = {
+                            let mut guard = active.write().await;
+                            guard.take()
+                        };
+                        if let Some(mut session) = prev {
+                            session.stop_background_tasks().await;
+                            drop(session);
+                        }
+                        if !soft_logout {
+                            let dir = store_dir;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                clean_session_store_files(&dir);
+                            })
+                            .await;
+                        }
+                        let _ = evt_tx
+                            .send_async(BackendEvent::SessionExpired {
+                                reason: "Access and refresh tokens rejected by homeserver"
+                                    .to_owned(),
+                                soft_logout,
+                            })
+                            .await;
+                    });
                     break;
                 }
                 Ok(SessionChange::TokensRefreshed) => {
@@ -1419,6 +1536,8 @@ impl MatrixSdkBackend {
         let (sync_shutdown_tx, sync_shutdown_rx) = watch::channel(false);
         let session_change_abort = spawn_session_change_watcher(
             client.clone(),
+            Arc::clone(&self.active),
+            store_dir.clone(),
             Arc::clone(&persistence_guard),
             sync_shutdown_tx.clone(),
             evt_tx.clone(),
@@ -1463,6 +1582,13 @@ impl MatrixSdkBackend {
         });
 
         Ok(meta)
+    }
+
+    async fn clear_pending_oauth_if_generation(&self, generation: u64) {
+        let mut guard = self.pending_oauth.write().await;
+        if guard.as_ref().is_some_and(|p| p.generation == generation) {
+            *guard = None;
+        }
     }
 
     async fn stop_existing_session(&self) {
@@ -1542,13 +1668,12 @@ impl MatrixBackend for MatrixSdkBackend {
         match client.oauth().server_metadata().await {
             Ok(meta) => {
                 let password_supported = check_password_login_supported(&client).await;
-                Ok(HomeserverAuthDiscovery {
-                    input: trimmed.to_owned(),
+                Ok(homeserver_discovery_from_oauth_metadata(
+                    trimmed,
                     resolved_homeserver_url,
-                    oauth_supported: true,
-                    oauth_issuer: Some(meta.issuer.to_string()),
+                    &meta,
                     password_supported,
-                })
+                ))
             }
             Err(err) if err.is_not_supported() => {
                 let password_supported = check_password_login_supported(&client).await;
@@ -1557,10 +1682,34 @@ impl MatrixBackend for MatrixSdkBackend {
                     resolved_homeserver_url,
                     oauth_supported: false,
                     oauth_issuer: None,
+                    oauth_create_account_supported: false,
+                    account_management_url: None,
                     password_supported,
                 })
             }
-            Err(err) => Err(BackendError::Auth(format!("OAuth discovery failed: {err}"))),
+            Err(err) => {
+                // Self-hosted proxies often return non-404 errors (403/405/500/HTML) for OAuth
+                // discovery; probe legacy password login flows before failing discovery.
+                let password_supported = check_password_login_supported(&client).await;
+                if password_supported {
+                    tracing::info!(
+                        ?err,
+                        homeserver = %resolved_homeserver_url,
+                        "OAuth metadata discovery returned non-404 error; falling back to password login"
+                    );
+                    Ok(HomeserverAuthDiscovery {
+                        input: trimmed.to_owned(),
+                        resolved_homeserver_url,
+                        oauth_supported: false,
+                        oauth_issuer: None,
+                        oauth_create_account_supported: false,
+                        account_management_url: None,
+                        password_supported: true,
+                    })
+                } else {
+                    Err(BackendError::Auth(format!("OAuth discovery failed: {err}")))
+                }
+            }
         }
     }
 
@@ -1569,23 +1718,80 @@ impl MatrixBackend for MatrixSdkBackend {
         cfg: OAuthLoginConfig,
         evt_tx: flume::Sender<BackendEvent>,
     ) -> Result<SessionMeta, BackendError> {
-        self.cancel_oauth_login().await?;
+        // Register pending OAuth with a monotonic generation ID BEFORE any awaitable setup
+        // (listener bind, SDK client build, or `oauth.login().build().await`) so an early
+        // cancel cannot race past registration.
+        let generation = self.oauth_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let prior_pending = {
+            let mut guard = self.pending_oauth.write().await;
+            guard.replace(PendingOAuthState {
+                generation,
+                cancel_tx,
+                client: None,
+                csrf_state: None,
+            })
+        };
+        if let Some(prev) = prior_pending {
+            let _ = prev.cancel_tx.send(true);
+            if let (Some(prev_client), Some(prev_state)) = (prev.client, prev.csrf_state) {
+                prev_client.oauth().abort_login(&prev_state).await;
+            }
+        }
+
+        // Stop any active session and remove stale store files before opening a fresh store
+        // so a new device_id never hits `CryptoStoreError::MismatchedAccount`.
+        self.stop_existing_session().await;
+        if *cancel_rx.borrow() {
+            self.clear_pending_oauth_if_generation(generation).await;
+            return Err(BackendError::Cancelled);
+        }
 
         std::fs::create_dir_all(&cfg.store_dir)
             .map_err(|e| BackendError::Store(format!("failed to create store dir: {e}")))?;
+        let store_dir_for_clean = cfg.store_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            clean_session_store_files(&store_dir_for_clean);
+        })
+        .await;
 
-        let (listener, port) = bind_loopback_listener().await?;
+        let (listener, port) = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                self.clear_pending_oauth_if_generation(generation).await;
+                return Err(BackendError::Cancelled);
+            }
+            res = bind_loopback_listener() => match res {
+                Ok(bound) => bound,
+                Err(err) => {
+                    self.clear_pending_oauth_if_generation(generation).await;
+                    return Err(err);
+                }
+            },
+        };
         let runtime_redirect_uri = build_runtime_loopback_uri(port);
         let runtime_redirect_url = Url::parse(&runtime_redirect_uri)
             .map_err(|e| BackendError::InvalidInput(format!("invalid redirect URI: {e}")))?;
 
-        let client = build_sdk_client(
-            cfg.homeserver_input.trim(),
-            false,
-            &cfg.store_dir,
-            cfg.store_passphrase.expose(),
-        )
-        .await?;
+        let client = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                self.clear_pending_oauth_if_generation(generation).await;
+                return Err(BackendError::Cancelled);
+            }
+            res = build_sdk_client(
+                cfg.homeserver_input.trim(),
+                false,
+                &cfg.store_dir,
+                cfg.store_passphrase.expose(),
+            ) => match res {
+                Ok(client) => client,
+                Err(err) => {
+                    self.clear_pending_oauth_if_generation(generation).await;
+                    return Err(err);
+                }
+            },
+        };
 
         let resolved_homeserver_url = client.homeserver().to_string();
         let persistence_guard = Arc::new(StdMutex::new(SessionPersistenceGuard::new(
@@ -1604,41 +1810,72 @@ impl MatrixBackend for MatrixSdkBackend {
             build_oauth_registration_data(&build_registered_loopback_uri(), &client_uri)?;
         let oauth = client.oauth();
 
-        let auth_data = match oauth
-            .login(runtime_redirect_url.clone(), None, Some(portless_reg), None)
-            .build()
-            .await
-        {
-            Ok(data) => data,
-            Err(err)
-                if err
-                    .to_string()
-                    .to_ascii_lowercase()
-                    .contains("invalid_redirect_uri") =>
-            {
-                let exact_reg = build_oauth_registration_data(&runtime_redirect_uri, &client_uri)?;
-                oauth
-                    .login(runtime_redirect_url.clone(), None, Some(exact_reg), None)
-                    .build()
-                    .await
-                    .map_err(|e| BackendError::Auth(format!("OAuth login init failed: {e}")))?
+        let build_auth_fut = async {
+            let mut primary =
+                oauth.login(runtime_redirect_url.clone(), None, Some(portless_reg), None);
+            if cfg.prompt_create {
+                primary = primary.prompt(vec![OAuthPrompt::Create]);
             }
-            Err(err) => {
-                return Err(BackendError::Auth(format!(
+            match primary.build().await {
+                Ok(data) => Ok(data),
+                Err(err)
+                    if err
+                        .to_string()
+                        .to_ascii_lowercase()
+                        .contains("invalid_redirect_uri") =>
+                {
+                    let exact_reg =
+                        build_oauth_registration_data(&runtime_redirect_uri, &client_uri)?;
+                    let mut fallback =
+                        oauth.login(runtime_redirect_url.clone(), None, Some(exact_reg), None);
+                    if cfg.prompt_create {
+                        fallback = fallback.prompt(vec![OAuthPrompt::Create]);
+                    }
+                    fallback
+                        .build()
+                        .await
+                        .map_err(|e| BackendError::Auth(format!("OAuth login init failed: {e}")))
+                }
+                Err(err) => Err(BackendError::Auth(format!(
                     "OAuth login init failed: {e}",
                     e = err
-                )));
+                ))),
             }
         };
 
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        {
+        let auth_data = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                self.clear_pending_oauth_if_generation(generation).await;
+                return Err(BackendError::Cancelled);
+            }
+            res = build_auth_fut => match res {
+                Ok(data) => data,
+                Err(err) => {
+                    self.clear_pending_oauth_if_generation(generation).await;
+                    return Err(err);
+                }
+            },
+        };
+
+        let still_current = {
             let mut guard = self.pending_oauth.write().await;
-            *guard = Some(PendingOAuthState {
-                cancel_tx,
-                client: client.clone(),
-                csrf_state: Some(auth_data.state.clone()),
-            });
+            if let Some(pending) = guard.as_mut().filter(|p| p.generation == generation) {
+                if *cancel_rx.borrow() {
+                    *guard = None;
+                    false
+                } else {
+                    pending.client = Some(client.clone());
+                    pending.csrf_state = Some(auth_data.state.clone());
+                    true
+                }
+            } else {
+                false
+            }
+        };
+        if !still_current {
+            oauth.abort_login(&auth_data.state).await;
+            return Err(BackendError::Cancelled);
         }
 
         let _ = evt_tx
@@ -1651,10 +1888,7 @@ impl MatrixBackend for MatrixSdkBackend {
 
         let callback_res =
             wait_for_oauth_callback(listener, auth_data.state.secret(), cancel_rx).await;
-        {
-            let mut guard = self.pending_oauth.write().await;
-            *guard = None;
-        }
+        self.clear_pending_oauth_if_generation(generation).await;
 
         let (raw_query, outcome) = match callback_res {
             Ok(pair) => pair,
@@ -1709,8 +1943,8 @@ impl MatrixBackend for MatrixSdkBackend {
         };
         if let Some(p) = pending {
             let _ = p.cancel_tx.send(true);
-            if let Some(state) = p.csrf_state {
-                p.client.oauth().abort_login(&state).await;
+            if let (Some(client), Some(state)) = (p.client, p.csrf_state) {
+                client.oauth().abort_login(&state).await;
             }
         }
         Ok(())
@@ -1721,8 +1955,18 @@ impl MatrixBackend for MatrixSdkBackend {
         cfg: LoginConfig,
         evt_tx: flume::Sender<BackendEvent>,
     ) -> Result<SessionMeta, BackendError> {
+        let _ = self.cancel_oauth_login().await;
+        // Stop any active session and clean stale SQLite/session files before fresh login
+        // so a new device_id or account never triggers `CryptoStoreError::MismatchedAccount`.
+        self.stop_existing_session().await;
+
         std::fs::create_dir_all(&cfg.store_dir)
             .map_err(|e| BackendError::Store(format!("failed to create store dir: {e}")))?;
+        let store_dir_for_clean = cfg.store_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            clean_session_store_files(&store_dir_for_clean);
+        })
+        .await;
 
         let client = build_sdk_client(
             cfg.homeserver_url.trim(),
@@ -1847,14 +2091,21 @@ impl MatrixBackend for MatrixSdkBackend {
             .await
             .map_err(|e| BackendError::Store(format!("failed to restore session: {e}")))?;
 
-        self.install_session(
-            client,
-            envelope.homeserver_url.clone(),
-            cfg.store_dir,
-            persistence_guard,
-            evt_tx,
-        )
-        .await
+        let meta = self
+            .install_session(
+                client,
+                envelope.homeserver_url.clone(),
+                cfg.store_dir,
+                persistence_guard,
+                evt_tx,
+            )
+            .await?;
+        tracing::info!(
+            user_id = %meta.user_id,
+            device_id = %meta.device_id,
+            "session_auto_restored"
+        );
+        Ok(meta)
     }
 
     async fn logout(&self) -> Result<(), BackendError> {
@@ -3847,28 +4098,31 @@ impl MatrixBackend for MatrixSdkBackend {
                 }
             }
 
-            let mut last_read_event_id = room
+            let fully_read_eid = room
                 .account_data_static::<FullyReadEventContent>()
                 .await
                 .ok()
                 .flatten()
                 .and_then(|raw| raw.deserialize().ok())
                 .map(|ev| ev.content.event_id.to_string());
-            if last_read_event_id.is_none() {
-                if let Some(me) = client.user_id() {
-                    if let Ok(Some((eid, _))) = room
-                        .load_user_receipt(ReceiptType::Read, &ReceiptThread::Unthreaded, me)
-                        .await
-                    {
-                        last_read_event_id = Some(eid.to_string());
-                    } else if let Ok(Some((eid, _))) = room
-                        .load_user_receipt(ReceiptType::ReadPrivate, &ReceiptThread::Unthreaded, me)
-                        .await
-                    {
-                        last_read_event_id = Some(eid.to_string());
-                    }
+            let mut public_read: Option<(String, Option<u64>)> = None;
+            let mut private_read: Option<(String, Option<u64>)> = None;
+            if let Some(me) = client.user_id() {
+                if let Ok(Some((eid, receipt))) = room
+                    .load_user_receipt(ReceiptType::Read, &ReceiptThread::Unthreaded, me)
+                    .await
+                {
+                    public_read = Some((eid.to_string(), receipt.ts.map(|t| u64::from(t.0))));
+                }
+                if let Ok(Some((eid, receipt))) = room
+                    .load_user_receipt(ReceiptType::ReadPrivate, &ReceiptThread::Unthreaded, me)
+                    .await
+                {
+                    private_read = Some((eid.to_string(), receipt.ts.map(|t| u64::from(t.0))));
                 }
             }
+            let last_read_event_id =
+                resolve_newer_last_read_event_id(&items, fully_read_eid, public_read, private_read);
             if let Some(last_read) = last_read_event_id {
                 let _ = evt_tx
                     .send_async(BackendEvent::RoomReadStateUpdated {
@@ -4867,12 +5121,29 @@ impl MatrixBackend for MatrixSdkBackend {
             let parsed_room = RoomId::parse(&room_id_for_call).map_err(|e| {
                 BackendError::InvalidInput(format!("invalid room_id `{room_id_for_call}`: {e}"))
             })?;
-            let room = client
+            let _room = client
                 .get_room(&parsed_room)
                 .ok_or_else(|| BackendError::RoomNotFound(room_id_for_call.clone()))?;
-            room.typing_notice(typing)
+            let own_user = client
+                .user_id()
+                .ok_or(BackendError::NotAuthenticated)?
+                .to_owned();
+            let req = build_typing_request(own_user, parsed_room, typing);
+            client
+                .send(req)
                 .await
                 .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            let timeout_ms = if typing {
+                TYPING_SERVER_TTL.as_millis() as u64
+            } else {
+                0
+            };
+            tracing::info!(
+                room_id = %room_id_for_call,
+                typing,
+                timeout_ms,
+                "typing_notice_sent"
+            );
             Ok(())
         })
         .await?;
@@ -4889,50 +5160,8 @@ impl MatrixBackend for MatrixSdkBackend {
         room_id: &str,
         event_id: Option<&str>,
     ) -> Result<Option<String>, BackendError> {
-        let room_id_owned = room_id.trim().to_owned();
-        let event_id_owned = event_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        self.with_client(|client, maps, evt_tx, _hs| async move {
-            let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
-                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
-            })?;
-            let room = client
-                .get_room(&parsed_room)
-                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
-
-            let target_event_id: Option<OwnedEventId> = match event_id_owned {
-                Some(raw) => Some(EventId::parse(&raw).map_err(|e| {
-                    BackendError::InvalidInput(format!("invalid event_id `{raw}`: {e}"))
-                })?),
-                None => room.latest_event().event_id(),
-            };
-
-            let Some(eid) = target_event_id else {
-                return Ok(None);
-            };
-
-            room.send_single_receipt(
-                CreateReceiptType::Read,
-                ReceiptThread::Unthreaded,
-                eid.clone(),
-            )
+        self.mark_room_as_read_with_receipt_kind(room_id, event_id, false)
             .await
-            .map_err(|e| BackendError::Protocol(e.to_string()))?;
-
-            let _ = room
-                .send_single_receipt(
-                    CreateReceiptType::FullyRead,
-                    ReceiptThread::Unthreaded,
-                    eid.clone(),
-                )
-                .await;
-
-            emit_topology_snapshot(&client, &maps, &evt_tx).await;
-            Ok(Some(eid.to_string()))
-        })
-        .await
     }
 
     async fn search_room_messages(
@@ -5503,6 +5732,197 @@ impl MatrixBackend for MatrixSdkBackend {
         })
         .await
     }
+
+    async fn send_call_notification(
+        &self,
+        room_id: &str,
+        is_ring: bool,
+        lifetime_ms: u64,
+    ) -> Result<(), BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        if room_id_owned.is_empty() {
+            return Err(BackendError::InvalidInput("room_id is required".to_owned()));
+        }
+        let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
+            BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+        })?;
+        let now_ms = current_unix_ms();
+        let clamped_lifetime = lifetime_ms.clamp(1_000, INCOMING_CALL_DEFAULT_LIFETIME_MS);
+        let notification_type = if is_ring { "ring" } else { "notification" };
+        let content = serde_json::json!({
+            "sender_ts": now_ms,
+            "lifetime": clamped_lifetime,
+            "notification_type": notification_type,
+            "m.call.intent": "audio",
+            "m.mentions": { "room": true },
+        });
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+            room.send_raw(MSC4075_RTC_NOTIFICATION_EVENT_TYPE, content)
+                .await
+                .map_err(|e| BackendError::Protocol(format!("send_raw MSC4075 failed: {e}")))?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+impl MatrixSdkBackend {
+    async fn mark_room_as_read_with_receipt_kind(
+        &self,
+        room_id: &str,
+        event_id: Option<&str>,
+        private_receipt: bool,
+    ) -> Result<Option<String>, BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        let event_id_owned = event_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+
+            let target_event_id: Option<OwnedEventId> = match event_id_owned {
+                Some(raw) => Some(EventId::parse(&raw).map_err(|e| {
+                    BackendError::InvalidInput(format!("invalid event_id `{raw}`: {e}"))
+                })?),
+                None => room.latest_event().event_id(),
+            };
+
+            let Some(eid) = target_event_id else {
+                return Ok(None);
+            };
+
+            room.send_single_receipt(
+                read_receipt_type(private_receipt),
+                ReceiptThread::Unthreaded,
+                eid.clone(),
+            )
+            .await
+            .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            let _ = room
+                .send_single_receipt(
+                    CreateReceiptType::FullyRead,
+                    ReceiptThread::Unthreaded,
+                    eid.clone(),
+                )
+                .await;
+
+            Ok(Some(eid.to_string()))
+        })
+        .await
+    }
+}
+
+#[inline]
+fn read_receipt_type(private_receipt: bool) -> CreateReceiptType {
+    if private_receipt {
+        CreateReceiptType::ReadPrivate
+    } else {
+        CreateReceiptType::Read
+    }
+}
+
+fn resolve_newer_last_read_event_id(
+    items: &[TimelineEventItem],
+    fully_read: Option<String>,
+    public_read: Option<(String, Option<u64>)>,
+    private_read: Option<(String, Option<u64>)>,
+) -> Option<String> {
+    let newer_receipt = match (public_read, private_read) {
+        (Some((pub_id, pub_ts)), Some((priv_id, priv_ts))) => {
+            let pub_pos = items.iter().position(|i| i.event_id == pub_id);
+            let priv_pos = items.iter().position(|i| i.event_id == priv_id);
+            match (pub_pos, priv_pos) {
+                (Some(a), Some(b)) => {
+                    if b > a {
+                        Some(priv_id)
+                    } else {
+                        Some(pub_id)
+                    }
+                }
+                (None, Some(_)) => Some(priv_id),
+                (Some(_), None) => Some(pub_id),
+                (None, None) => match (pub_ts, priv_ts) {
+                    (Some(a), Some(b)) if b > a => Some(priv_id),
+                    (None, Some(_)) => Some(priv_id),
+                    _ => Some(pub_id),
+                },
+            }
+        }
+        (Some((id, _)), None) | (None, Some((id, _))) => Some(id),
+        (None, None) => None,
+    };
+
+    match (fully_read, newer_receipt) {
+        (Some(fr), Some(rc)) => {
+            if fr == rc {
+                return Some(fr);
+            }
+            let fr_pos = items.iter().position(|i| i.event_id == fr);
+            let rc_pos = items.iter().position(|i| i.event_id == rc);
+            match (fr_pos, rc_pos) {
+                (Some(a), Some(b)) => {
+                    if b >= a {
+                        Some(rc)
+                    } else {
+                        Some(fr)
+                    }
+                }
+                (None, Some(_)) => Some(rc),
+                (Some(_), None) => Some(fr),
+                (None, None) => Some(rc),
+            }
+        }
+        (Some(fr), None) => Some(fr),
+        (None, Some(rc)) => Some(rc),
+        (None, None) => None,
+    }
+}
+
+async fn emit_initial_room_notification_modes(
+    client: &Client,
+    evt_tx: &flume::Sender<BackendEvent>,
+) {
+    let settings = client.notification_settings().await;
+    for room in client.rooms() {
+        if room.state() != RoomState::Joined || room.is_space() {
+            continue;
+        }
+        let sdk_mode = match settings
+            .get_user_defined_room_notification_mode(room.room_id())
+            .await
+        {
+            Some(mode) => mode,
+            None => {
+                let is_encrypted = IsEncrypted::from(matches!(
+                    room.encryption_state(),
+                    EncryptionState::Encrypted
+                ));
+                let is_one_to_one = IsOneToOne::from(
+                    room.is_direct().await.unwrap_or(false) || room.active_members_count() == 2,
+                );
+                settings
+                    .get_default_room_notification_mode(is_encrypted, is_one_to_one)
+                    .await
+            }
+        };
+        let mode = map_sdk_notification_mode(sdk_mode);
+        let _ = evt_tx
+            .send_async(BackendEvent::RoomNotificationModeUpdated {
+                room_id: room.room_id().to_string(),
+                mode,
+            })
+            .await;
+    }
 }
 
 fn map_sdk_notification_mode(mode: SdkRoomNotificationMode) -> RoomNotificationMode {
@@ -5971,6 +6391,34 @@ fn register_client_handlers(
                                 state_key,
                                 pack,
                             })
+                            .await;
+                    } else if ev_type == "org.matrix.msc3401.call.member"
+                        || ev_type == "m.call.member"
+                    {
+                        let members = collect_active_call_members(&room).await;
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomCallMembersUpdated {
+                                room_id: room.room_id().to_string(),
+                                members,
+                            })
+                            .await;
+                    }
+                }
+            }
+        });
+    }
+
+    // 5b. Live MSC4075 (`org.matrix.msc4075.rtc.notification` / `m.rtc.notification`) and legacy `m.call.notify`
+    {
+        let maps = Arc::clone(maps);
+        let evt_tx = evt_tx.clone();
+        client.add_event_handler(move |ev: Raw<AnySyncMessageLikeEvent>, room: Room| {
+            let maps = Arc::clone(&maps);
+            let evt_tx = evt_tx.clone();
+            async move {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(ev.json().get()) {
+                    if let Some(parsed) = parse_incoming_call_notification_json(&val) {
+                        emit_parsed_incoming_call_notification(Some(&room), parsed, &maps, &evt_tx)
                             .await;
                     }
                 }
@@ -6568,6 +7016,7 @@ async fn run_native_sliding_sync_loop(
                         if !first_sync_logged {
                             first_sync_logged = true;
                             tracing::info!("Initial Matrix sync topology ready");
+                            emit_initial_room_notification_modes(client, evt_tx).await;
                         }
                         emit_initial_image_packs(client, maps, evt_tx).await;
                         emit_encryption_status(client, evt_tx).await;
@@ -6689,6 +7138,7 @@ async fn run_legacy_sync_v2_loop(
                 if !first_sync_logged {
                     first_sync_logged = true;
                     tracing::info!("Initial Matrix sync topology ready");
+                    emit_initial_room_notification_modes(client, evt_tx).await;
                 }
                 emit_initial_image_packs(client, maps, evt_tx).await;
                 emit_encryption_status(client, evt_tx).await;
@@ -6733,6 +7183,7 @@ async fn build_native_sliding_sync(
             (StateEventType::RoomTopic, String::new()),
             (StateEventType::RoomTombstone, String::new()),
             (StateEventType::CallMember, "*".to_owned()),
+            (StateEventType::from("m.call.member"), "*".to_owned()),
             (StateEventType::from("m.room.image_pack"), "*".to_owned()),
             (
                 StateEventType::from("im.ponies.room_emotes"),
@@ -7206,31 +7657,228 @@ async fn emit_pending_invites_snapshot(client: &Client, evt_tx: &flume::Sender<B
         .await;
 }
 
-async fn count_active_call_participants(room: &Room) -> usize {
-    if room.state() != RoomState::Joined {
-        return 0;
+fn extract_call_member_candidates(
+    sender: &str,
+    origin_ts_ms: u64,
+    content: &CallMemberEventContent,
+    out: &mut Vec<ActiveCallMemberCandidate>,
+) {
+    for m in content.memberships() {
+        let expires_ms = match m {
+            MembershipData::Legacy(data) => {
+                u64::try_from(data.expires.as_millis()).unwrap_or(14_400_000)
+            }
+            MembershipData::Session(data) => {
+                u64::try_from(data.expires.as_millis()).unwrap_or(14_400_000)
+            }
+            #[allow(unreachable_patterns)]
+            _ => 14_400_000,
+        };
+        out.push(ActiveCallMemberCandidate {
+            sender: sender.to_owned(),
+            device_id: m.device_id().to_string(),
+            is_room_call: m.is_room_call(),
+            origin_ts_ms,
+            client_created_ts_ms: m.created_ts().map(|t| u64::from(t.0)),
+            expires_ms,
+        });
     }
-    let Ok(raw_members) = room
+}
+
+async fn collect_active_call_members(room: &Room) -> Vec<ActiveCallMember> {
+    if room.state() != RoomState::Joined {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+
+    if let Ok(raw_members) = room
         .get_state_events_static::<CallMemberEventContent>()
         .await
-    else {
-        return 0;
-    };
-
-    let mut count = 0usize;
-    for raw_ev in raw_members {
-        if let Ok(SyncOrStrippedState::Sync(sync_ev)) = raw_ev.deserialize() {
-            if let Some(original) = sync_ev.as_original() {
-                count = count.saturating_add(
-                    original
-                        .content
-                        .active_memberships(Some(original.origin_server_ts))
-                        .len(),
-                );
+    {
+        for raw_ev in raw_members {
+            if let Ok(SyncOrStrippedState::Sync(sync_ev)) = raw_ev.deserialize() {
+                if let Some(original) = sync_ev.as_original() {
+                    extract_call_member_candidates(
+                        original.sender.as_str(),
+                        u64::from(original.origin_server_ts.0),
+                        &original.content,
+                        &mut candidates,
+                    );
+                }
             }
         }
     }
-    count
+
+    if let Ok(raw_stable_events) = room
+        .get_state_events(StateEventType::from("m.call.member"))
+        .await
+    {
+        for raw_ev in raw_stable_events {
+            let RawAnySyncOrStrippedState::Sync(raw) = raw_ev else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.json().get()) else {
+                continue;
+            };
+            let Some(sender) = val.get("sender").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let origin_ts_ms = val
+                .get("origin_server_ts")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let Some(content_val) = val.get("content") else {
+                continue;
+            };
+            let Ok(content) = serde_json::from_value::<CallMemberEventContent>(content_val.clone())
+            else {
+                continue;
+            };
+            extract_call_member_candidates(sender, origin_ts_ms, &content, &mut candidates);
+        }
+    }
+
+    deduplicate_active_call_members(&candidates, current_unix_ms())
+}
+
+async fn count_active_call_participants(room: &Room) -> usize {
+    collect_active_call_members(room).await.len()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedCallNotification {
+    event_id: String,
+    sender: String,
+    sender_device_id: Option<String>,
+    notification_type: CallNotificationType,
+    origin_ts_ms: u64,
+    sender_ts_ms: Option<u64>,
+    lifetime_ms: u64,
+}
+
+fn parse_incoming_call_notification_json(
+    val: &serde_json::Value,
+) -> Option<ParsedCallNotification> {
+    let ev_type = val.get("type").and_then(|v| v.as_str())?;
+    if ev_type != MSC4075_RTC_NOTIFICATION_EVENT_TYPE
+        && ev_type != STABLE_RTC_NOTIFICATION_EVENT_TYPE
+        && ev_type != LEGACY_CALL_NOTIFY_EVENT_TYPE
+    {
+        return None;
+    }
+    let event_id = val
+        .get("event_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let sender = val
+        .get("sender")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let origin_ts_ms = val
+        .get("origin_server_ts")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let content = val.get("content")?.as_object()?;
+
+    if ev_type == LEGACY_CALL_NOTIFY_EVENT_TYPE {
+        if content.get("application").and_then(|v| v.as_str()) != Some("m.call") {
+            return None;
+        }
+        let notify_type = match content
+            .get("notify_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ring")
+        {
+            "ring" => CallNotificationType::Ring,
+            "notify" | "notification" => CallNotificationType::Notify,
+            _ => return None,
+        };
+        let sender_device_id = content
+            .get("device_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        return Some(ParsedCallNotification {
+            event_id,
+            sender,
+            sender_device_id,
+            notification_type: notify_type,
+            origin_ts_ms,
+            sender_ts_ms: None,
+            lifetime_ms: INCOMING_CALL_DEFAULT_LIFETIME_MS,
+        });
+    }
+
+    let notification_type = match content
+        .get("notification_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ring")
+    {
+        "ring" => CallNotificationType::Ring,
+        "notification" | "notify" => CallNotificationType::Notify,
+        _ => return None,
+    };
+    let sender_ts_ms = content.get("sender_ts").and_then(|v| v.as_u64());
+    let lifetime_ms = content
+        .get("lifetime")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(INCOMING_CALL_DEFAULT_LIFETIME_MS);
+    let sender_device_id = content
+        .get("device_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    Some(ParsedCallNotification {
+        event_id,
+        sender,
+        sender_device_id,
+        notification_type,
+        origin_ts_ms,
+        sender_ts_ms,
+        lifetime_ms,
+    })
+}
+
+async fn emit_parsed_incoming_call_notification(
+    room: Option<&Room>,
+    parsed: ParsedCallNotification,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+    evt_tx: &flume::Sender<BackendEvent>,
+) {
+    let Some(room) = room else {
+        return;
+    };
+    if room.state() != RoomState::Joined {
+        return;
+    }
+    let sender_display_name = if let Ok(uid) = UserId::parse(&parsed.sender) {
+        resolve_member_display_name(Some(room), &uid, maps)
+            .await
+            .unwrap_or_else(|| format_display_label(None, &parsed.sender))
+    } else {
+        format_display_label(None, &parsed.sender)
+    };
+    let _ = evt_tx
+        .send_async(BackendEvent::IncomingCallNotification {
+            event_id: parsed.event_id,
+            room_id: room.room_id().to_string(),
+            sender: parsed.sender,
+            sender_device_id: parsed.sender_device_id,
+            sender_display_name,
+            notification_type: parsed.notification_type,
+            origin_ts_ms: parsed.origin_ts_ms,
+            sender_ts_ms: parsed.sender_ts_ms,
+            lifetime_ms: parsed.lifetime_ms,
+            now_ms: current_unix_ms(),
+        })
+        .await;
 }
 
 async fn emit_encryption_status(client: &Client, evt_tx: &flume::Sender<BackendEvent>) {
@@ -7891,7 +8539,18 @@ async fn dispatch_decrypted_timeline_event(
             true
         }
         Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomEncrypted(_))) => false,
-        Ok(_) => true,
+        Ok(_) => {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(tl_ev.raw().json().get()) {
+                if let Some(parsed) = parse_incoming_call_notification_json(&val) {
+                    let room = RoomId::parse(room_id)
+                        .ok()
+                        .and_then(|rid| client.get_room(&rid));
+                    emit_parsed_incoming_call_notification(room.as_ref(), parsed, maps, evt_tx)
+                        .await;
+                }
+            }
+            true
+        }
         Err(_) => false,
     }
 }
@@ -8576,6 +9235,7 @@ async fn emit_account_pack_content(
     }
 }
 
+#[cfg(test)]
 fn build_mxc_download_url(
     homeserver: &Url,
     mxc_uri: &MxcUri,
@@ -8616,8 +9276,9 @@ fn build_mxc_download_url(
     Ok(url)
 }
 
+#[cfg(test)]
 async fn read_bounded_response_bytes(
-    mut resp: ReqwestResponse,
+    mut resp: matrix_sdk::reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, BackendError> {
     let status = resp.status();
@@ -8661,30 +9322,23 @@ async fn stream_bounded_mxc_download(
     mxc_uri: &MxcUri,
     max_bytes: usize,
 ) -> Result<Vec<u8>, BackendError> {
-    let supported_versions = client
-        .supported_versions()
-        .await
-        .map_err(|e| BackendError::Protocol(e.to_string()))?;
-    let use_auth =
-        matrix_sdk::ruma::api::client::authenticated_media::get_content::v1::Request::PATH_BUILDER
-            .is_supported(&supported_versions);
-    let url = build_mxc_download_url(&client.homeserver(), mxc_uri, use_auth)?;
-    let mut req = client
-        .http_client()
-        .raw()
-        .get(url)
-        .timeout(Duration::from_secs(PUBLIC_MEDIA_DOWNLOAD_TIMEOUT_SECS));
-    if use_auth {
-        let token = client
-            .access_token()
-            .ok_or(BackendError::NotAuthenticated)?;
-        req = req.bearer_auth(token);
+    let request = MediaRequestParameters {
+        source: MediaSource::Plain(mxc_uri.to_owned()),
+        format: MediaFormat::File,
+    };
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(PUBLIC_MEDIA_DOWNLOAD_TIMEOUT_SECS),
+        client.media().get_media_content(&request, true),
+    )
+    .await
+    .map_err(|_| BackendError::Protocol("public media request timed out".to_owned()))?
+    .map_err(|e| BackendError::Protocol(format!("public media request failed: {e}")))?;
+    if bytes.len() > max_bytes {
+        return Err(BackendError::InvalidInput(format!(
+            "Downloaded media exceeds maximum allowed size ({max_bytes} bytes)"
+        )));
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| BackendError::Protocol(format!("public media request failed: {e}")))?;
-    read_bounded_response_bytes(resp, max_bytes).await
+    Ok(bytes)
 }
 
 fn sniff_media_mime(bytes: &[u8]) -> &'static str {
@@ -9955,5 +10609,248 @@ mod tests {
             json["org.matrix.msc1767.audio"]["waveform"],
             serde_json::json!([0, 512, 1024, 1024])
         );
+    }
+
+    #[test]
+    fn homeserver_discovery_parses_prompt_create_and_account_management_uri() {
+        let meta_with_create: AuthorizationServerMetadata =
+            serde_json::from_value(serde_json::json!({
+                "issuer": "https://account.matrix.org/",
+                "authorization_endpoint": "https://account.matrix.org/oauth2/authorize",
+                "token_endpoint": "https://account.matrix.org/oauth2/token",
+                "registration_endpoint": "https://account.matrix.org/oauth2/registration",
+                "response_types_supported": ["code"],
+                "response_modes_supported": ["query", "fragment"],
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "revocation_endpoint": "https://account.matrix.org/oauth2/revoke",
+                "code_challenge_methods_supported": ["S256"],
+                "account_management_uri": "https://account.matrix.org/account",
+                "prompt_values_supported": ["create"]
+            }))
+            .expect("deserialize metadata with create prompt");
+
+        let disc = homeserver_discovery_from_oauth_metadata(
+            "matrix.org",
+            "https://matrix-client.matrix.org".to_owned(),
+            &meta_with_create,
+            false,
+        );
+        assert!(disc.oauth_supported);
+        assert!(disc.oauth_create_account_supported);
+        assert_eq!(
+            disc.account_management_url.as_deref(),
+            Some("https://account.matrix.org/account")
+        );
+
+        let meta_without_create: AuthorizationServerMetadata =
+            serde_json::from_value(serde_json::json!({
+                "issuer": "https://auth.example.org/",
+                "authorization_endpoint": "https://auth.example.org/authorize",
+                "token_endpoint": "https://auth.example.org/token",
+                "response_types_supported": ["code"],
+                "response_modes_supported": ["query", "fragment"],
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "revocation_endpoint": "https://auth.example.org/revoke",
+                "code_challenge_methods_supported": ["S256"]
+            }))
+            .expect("deserialize metadata without create prompt");
+
+        let disc2 = homeserver_discovery_from_oauth_metadata(
+            "example.org",
+            "https://matrix.example.org".to_owned(),
+            &meta_without_create,
+            true,
+        );
+        assert!(disc2.oauth_supported);
+        assert!(!disc2.oauth_create_account_supported);
+        assert_eq!(disc2.account_management_url, None);
+    }
+
+    #[tokio::test]
+    async fn wait_for_oauth_callback_does_not_stall_on_idle_preconnect_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let server_task = tokio::spawn(async move {
+            wait_for_oauth_callback(listener, "expected-csrf-state-123", cancel_rx).await
+        });
+
+        // Open an idle browser preconnect socket that sends zero bytes and stays open.
+        let _idle_preconnect = TcpStream::connect(addr).await.expect("preconnect");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Open a second socket delivering the real OAuth redirect callback.
+        let mut callback_sock = TcpStream::connect(addr).await.expect("callback connect");
+        callback_sock
+            .write_all(
+                b"GET /oauth/callback?code=authcode999&state=expected-csrf-state-123 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+            .await
+            .expect("write callback");
+
+        let result = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("callback must complete without 5s preconnect stall")
+            .expect("join server task")
+            .expect("valid oauth callback");
+
+        assert!(matches!(result.1, CallbackOutcome::Code { .. }));
+    }
+
+    #[test]
+    fn clean_session_store_files_removes_stale_store_while_preserving_drafts_prefs() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let enc = dir.path().join(SESSION_ENVELOPE_FILENAME);
+        let crypto_db = dir.path().join("matrix-sdk-crypto.sqlite3");
+        let state_wal = dir.path().join("matrix-sdk-state.sqlite3-wal");
+        let prefs = dir.path().join("rtc_prefs.json");
+        std::fs::write(&enc, b"enc").expect("write enc");
+        std::fs::write(&crypto_db, b"db").expect("write db");
+        std::fs::write(&state_wal, b"wal").expect("write wal");
+        std::fs::write(
+            &prefs,
+            b"{\"room_drafts\":{\"!r:hs\":{\"body\":\"draft\"}}}",
+        )
+        .expect("write prefs");
+
+        clean_session_store_files(dir.path());
+
+        assert!(!enc.exists());
+        assert!(!crypto_db.exists());
+        assert!(!state_wal.exists());
+        assert!(
+            prefs.is_file(),
+            "rtc_prefs.json with room_drafts must remain intact"
+        );
+    }
+
+    #[test]
+    fn typing_request_sets_30s_ttl_and_read_receipt_helpers_resolve_newer_event() {
+        assert!(TYPING_DEBOUNCE_WINDOW < Duration::from_secs(15));
+        assert!(Duration::from_secs(15) < TYPING_SERVER_TTL);
+        assert_eq!(TYPING_SERVER_TTL, Duration::from_secs(30));
+
+        let uid = matrix_sdk::ruma::user_id!("@alice:matrix.org").to_owned();
+        let rid = matrix_sdk::ruma::room_id!("!room1:matrix.org").to_owned();
+
+        let yes_req = build_typing_request(uid.clone(), rid.clone(), true);
+        match yes_req.state {
+            create_typing_event_v3::Typing::Yes(info) => {
+                assert_eq!(info.timeout, Duration::from_secs(30));
+            }
+            other => panic!("expected Typing::Yes(30s), got {other:?}"),
+        }
+
+        let no_req = build_typing_request(uid, rid, false);
+        assert!(matches!(no_req.state, create_typing_event_v3::Typing::No));
+
+        assert_eq!(read_receipt_type(true), CreateReceiptType::ReadPrivate);
+        assert_eq!(read_receipt_type(false), CreateReceiptType::Read);
+
+        let mk_item = |eid: &str| TimelineEventItem {
+            event_id: eid.to_owned(),
+            room_id: "!r:hs".to_owned(),
+            sender: "@bob:hs".to_owned(),
+            sender_display_name: None,
+            timestamp_ms: 1000,
+            formatted_time: "00:00:01".to_owned(),
+            payload: TimelinePayload::Text {
+                body: "hi".to_owned(),
+                inline_emotes: BTreeMap::new(),
+            },
+            in_reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: Vec::new(),
+            is_encrypted: false,
+            delivery: DeliveryState::Sent,
+            is_edited: false,
+            latest_edit_ts_ms: None,
+        };
+        let items = vec![mk_item("$e1"), mk_item("$e2"), mk_item("$e3")];
+        assert_eq!(
+            resolve_newer_last_read_event_id(
+                &items,
+                Some("$e1".to_owned()),
+                Some(("$e2".to_owned(), Some(100))),
+                Some(("$e3".to_owned(), Some(200))),
+            ),
+            Some("$e3".to_owned())
+        );
+        assert_eq!(
+            resolve_newer_last_read_event_id(
+                &items,
+                Some("$e3".to_owned()),
+                Some(("$e1".to_owned(), Some(100))),
+                None,
+            ),
+            Some("$e3".to_owned())
+        );
+    }
+
+    #[test]
+    fn parse_incoming_call_notification_json_handles_msc4075_and_legacy_call_notify() {
+        let msc4075_ring = serde_json::json!({
+            "type": MSC4075_RTC_NOTIFICATION_EVENT_TYPE,
+            "event_id": "$call1",
+            "sender": "@bob:matrix.org",
+            "origin_server_ts": 1_733_130_000_000u64,
+            "content": {
+                "sender_ts": 1_733_130_001_000u64,
+                "lifetime": 60_000u64,
+                "notification_type": "ring",
+                "m.mentions": { "room": true }
+            }
+        });
+        let parsed = parse_incoming_call_notification_json(&msc4075_ring).expect("msc4075 ring");
+        assert_eq!(parsed.event_id, "$call1");
+        assert_eq!(parsed.sender, "@bob:matrix.org");
+        assert_eq!(parsed.notification_type, CallNotificationType::Ring);
+        assert_eq!(parsed.lifetime_ms, 60_000);
+
+        let stable_notify = serde_json::json!({
+            "type": STABLE_RTC_NOTIFICATION_EVENT_TYPE,
+            "event_id": "$call2",
+            "sender": "@carol:matrix.org",
+            "origin_server_ts": 1_733_130_000_000u64,
+            "content": {
+                "sender_ts": 1_733_130_000_500u64,
+                "lifetime": 30_000u64,
+                "notification_type": "notification"
+            }
+        });
+        let parsed_stable =
+            parse_incoming_call_notification_json(&stable_notify).expect("stable notify");
+        assert_eq!(
+            parsed_stable.notification_type,
+            CallNotificationType::Notify
+        );
+        assert_eq!(parsed_stable.lifetime_ms, 30_000);
+
+        let legacy = serde_json::json!({
+            "type": LEGACY_CALL_NOTIFY_EVENT_TYPE,
+            "event_id": "$call3",
+            "sender": "@dave:matrix.org",
+            "origin_server_ts": 1_733_130_000_000u64,
+            "content": {
+                "call_id": "abc",
+                "application": "m.call",
+                "notify_type": "ring",
+                "m.mentions": { "room": true }
+            }
+        });
+        let parsed_legacy = parse_incoming_call_notification_json(&legacy).expect("legacy notify");
+        assert_eq!(parsed_legacy.notification_type, CallNotificationType::Ring);
+
+        let unrelated = serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$msg1",
+            "sender": "@bob:matrix.org",
+            "content": { "msgtype": "m.text", "body": "hi" }
+        });
+        assert!(parse_incoming_call_notification_json(&unrelated).is_none());
     }
 }

@@ -144,10 +144,34 @@ impl UiImageCache {
         }
     }
 
-    /// Records a fetch or decode failure so rows fall back cleanly without retrying every frame.
-    pub fn mark_failed(&mut self, mxc_uri: &str, reason: String) {
-        if let Some(MediaAssetEntry::Ready { approx_bytes, .. }) = self.entries.remove(mxc_uri) {
+    /// Records a fetch or decode failure so rows fall back cleanly without retrying every frame,
+    /// evicting any previously ready GPU texture via `cx.drop_image`.
+    pub fn mark_failed(
+        &mut self,
+        mxc_uri: &str,
+        reason: String,
+        window: Option<&mut Window>,
+        cx: &mut App,
+    ) {
+        self.mark_failed_with(mxc_uri, reason, |image| {
+            cx.drop_image(image, window);
+        });
+    }
+
+    fn mark_failed_with(
+        &mut self,
+        mxc_uri: &str,
+        reason: String,
+        drop_fn: impl FnOnce(Arc<RenderImage>),
+    ) {
+        if let Some(MediaAssetEntry::Ready {
+            image,
+            approx_bytes,
+            ..
+        }) = self.entries.remove(mxc_uri)
+        {
             self.total_bytes = self.total_bytes.saturating_sub(approx_bytes);
+            drop_fn(image);
         }
         self.entries
             .insert(mxc_uri.to_owned(), MediaAssetEntry::Failed(reason));
@@ -597,5 +621,34 @@ mod tests {
             })),
             None
         );
+    }
+
+    #[test]
+    fn mark_failed_evicts_ready_render_image_via_drop_callback() {
+        let png = encode_test_png(8, 8, 255, 255, 255, 255);
+        let (render_img, approx_bytes) = decode_bytes_to_render_image(&png, 64).expect("decode");
+        let mut cache = UiImageCache::new();
+        cache.total_bytes = approx_bytes;
+        cache.entries.insert(
+            "mxc://matrix.org/av1".to_owned(),
+            MediaAssetEntry::Ready {
+                image: render_img.clone(),
+                approx_bytes,
+                last_used: 1,
+            },
+        );
+
+        let mut dropped = Vec::new();
+        cache.mark_failed_with("mxc://matrix.org/av1", "network err".to_owned(), |img| {
+            dropped.push(img);
+        });
+
+        assert_eq!(dropped.len(), 1);
+        assert!(Arc::ptr_eq(&dropped[0], &render_img));
+        assert_eq!(cache.total_bytes, 0);
+        assert!(matches!(
+            cache.lookup("mxc://matrix.org/av1"),
+            MediaAssetView::Failed("network err")
+        ));
     }
 }

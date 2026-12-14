@@ -7,8 +7,8 @@
 use std::collections::HashSet;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent,
-    SharedString, Window,
+    div, prelude::*, px, AnyElement, ClickEvent, Context, CursorStyle, FontWeight, MouseButton,
+    MouseDownEvent, SharedString, Window,
 };
 use ratrix_core::{
     mxid_localpart, CoreCommand, RoomItem, RoomKind, RoomNotificationMode, SYNTHETIC_DM_SPACE_ID,
@@ -24,9 +24,10 @@ use crate::{
             should_show_customize_space_button,
         },
         shared::{
-            format_room_label, render_bottom_user_bar, render_pending_invites_section,
-            render_room_chat_pane, render_sidebar_quick_switcher_trigger, render_sidebar_section,
-            CallUiVisibility,
+            clamp_layout_b_drawer_width, format_live_call_badge, format_room_label,
+            render_bottom_user_bar, render_pending_invites_section, render_room_chat_pane,
+            render_sidebar_quick_switcher_trigger, render_sidebar_section, CallUiVisibility,
+            RESIZE_SPLITTER_THICKNESS_PX,
         },
     },
     rtc_bridge::UiCallConnectionState,
@@ -171,6 +172,11 @@ pub fn render_layout_b(
 
         let is_live_call_room =
             call_active && active_call_room_id.as_deref() == Some(room.id.as_str());
+        let live_call_count = if is_live_call_room {
+            state.active_call_member_count(&room.id).max(1)
+        } else {
+            state.active_call_member_count(&room.id)
+        };
         let is_muted = !room.is_invited
             && state.room_notification_mode_for(&room.id) == RoomNotificationMode::Muted;
         let has_draft = should_show_room_draft_badge(
@@ -179,8 +185,8 @@ pub fn render_layout_b(
             room.is_invited,
             state.room_draft_for(&room.id),
         );
-        let right_tag = if is_live_call_room {
-            "LIVE".to_owned()
+        let right_tag = if let Some(live_badge) = format_live_call_badge(live_call_count) {
+            live_badge
         } else if room.is_invited {
             "INV".to_owned()
         } else if room.unread_count > 0 {
@@ -404,14 +410,17 @@ pub fn render_layout_b(
     let is_voice_room = state
         .active_room()
         .is_some_and(|r| r.kind == RoomKind::Voice);
-    let call_vis = CallUiVisibility::compute(
+    let call_vis = CallUiVisibility::compute_with_media(
         state.layout,
         call_active,
-        shell.call_stage_expanded,
+        shell.call_stage_override,
+        shell.has_active_call_video(),
         &active_room_id,
         active_call_room_id.as_deref(),
         is_voice_room,
     );
+    let drawer_width_px = clamp_layout_b_drawer_width(shell.layout_b_drawer_width_px);
+    let drawer_dragging = shell.is_dragging_layout_b_drawer();
     let bottom_bar = render_bottom_user_bar(shell, "layout-b", call_vis, cx);
     let quick_switcher_open = shell.is_quick_jump_open();
 
@@ -426,7 +435,29 @@ pub fn render_layout_b(
         if drawer_open {
             panes.push(
                 div()
-                    .w(px(spacing::CHAT_DRAWER_WIDTH))
+                    .id("layout-b-drawer-resize-splitter")
+                    .w(px(RESIZE_SPLITTER_THICKNESS_PX))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor(CursorStyle::ResizeColumn)
+                    .bg(mono_rgb(if drawer_dragging {
+                        palette::PURE_WHITE
+                    } else {
+                        palette::BORDER_STRONG
+                    }))
+                    .hover(|s| s.bg(mono_rgb(palette::PURE_WHITE)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.start_layout_b_drawer_resize(f32::from(ev.position.x), cx);
+                        }),
+                    )
+                    .into_any_element(),
+            );
+            panes.push(
+                div()
+                    .w(px(drawer_width_px))
                     .flex_shrink_0()
                     .h_full()
                     .border_l_1()

@@ -17,6 +17,7 @@ mod desktop;
 mod prefs;
 mod rtc_host;
 mod session_store;
+mod updater;
 
 use std::sync::Arc;
 
@@ -25,7 +26,7 @@ use ratrix_core::{
     MatrixSdkBackend, SplitMediaCache,
 };
 use ratrix_media::{HardwareProbe, PlatformHardwareProbe};
-use ratrix_ui::{DesktopCommand, RtcViewCommand};
+use ratrix_ui::{DesktopCommand, RtcViewCommand, ShellLaunchOptions};
 use tracing_subscriber::EnvFilter;
 
 use ratrix_theme as _;
@@ -37,9 +38,10 @@ use crate::{
     },
     rtc_host::start_rtc_host,
     session_store::{
-        resolve_private_cache_dir, resolve_public_cache_dir, resolve_store_dir,
-        KeyringMediaKeyProvider, OsKeyringSecretStore, SessionBootstrap,
+        canonicalize_store_path, resolve_private_cache_dir, resolve_public_cache_dir,
+        resolve_store_dir, KeyringMediaKeyProvider, OsKeyringSecretStore, SessionBootstrap,
     },
+    updater::start_updater_host,
 };
 
 fn main() {
@@ -54,7 +56,9 @@ fn main() {
         .with_target(true)
         .init();
 
-    let store_dir = resolve_store_dir();
+    let raw_store_dir = resolve_store_dir();
+    let _ = std::fs::create_dir_all(&raw_store_dir);
+    let store_dir = canonicalize_store_path(&raw_store_dir);
 
     // Guard 3: Validate and apply persisted startup UI GPU preference strictly single-threaded
     // BEFORE PlatformHardwareProbe::probe() loads Vulkan or spawns any background threads.
@@ -79,16 +83,21 @@ fn main() {
     };
 
     let secret_store = Arc::new(OsKeyringSecretStore);
+    // Probe the OS keyring ONCE on the main thread and reuse the result for media cache init.
+    let bootstrap = SessionBootstrap::prepare(store_dir.clone(), secret_store.clone());
+    let cache_prefs_path = store_dir.join("cache_prefs.json");
+    let media_probe_hint = bootstrap.startup_media_probe_hint(&cache_prefs_path);
     let public_cache_dir = resolve_public_cache_dir(&store_dir);
     let private_cache_dir = resolve_private_cache_dir(&store_dir);
-    let media_key_provider = Arc::new(KeyringMediaKeyProvider::new(
+    let media_key_provider = Arc::new(KeyringMediaKeyProvider::new_with_startup_probe(
         secret_store.clone(),
         &store_dir,
+        media_probe_hint,
     ));
     let media_cache = SplitMediaCache::open(
         public_cache_dir,
         private_cache_dir,
-        Some(store_dir.join("cache_prefs.json")),
+        Some(cache_prefs_path),
         media_key_provider,
     );
 
@@ -115,6 +124,7 @@ fn main() {
         });
     }
 
+    let auto_check_updates = rtc_prefs.auto_check_updates;
     let (rtc_bridge, initial_rtc_state, rtc_handle) = start_rtc_host(
         &bg_runtime,
         store_dir.clone(),
@@ -126,7 +136,6 @@ fn main() {
         draft_watch_rx,
     );
 
-    let bootstrap = SessionBootstrap::prepare(store_dir, secret_store);
     if let Some(restore_cmd) = bootstrap.startup_restore {
         tracing::info!(
             "Found encrypted session envelope + OS keyring passphrase; restoring session"
@@ -135,9 +144,11 @@ fn main() {
     }
 
     let (desktop_bridge, foreground_tray_init, desktop_handle) = start_desktop_host(&bg_runtime);
+    let (initial_update_status, update_bridge, updater_handle) =
+        start_updater_host(&bg_runtime, store_dir, auto_check_updates);
 
     tracing::info!("Launching foreground GPUI shell (Layout A default)");
-    ratrix_ui::run_app(
+    ratrix_ui::shell::run_app_with_updater(
         initial_state,
         ui_bridge.clone(),
         desktop_bridge.clone(),
@@ -145,6 +156,9 @@ fn main() {
         initial_rtc_state,
         bootstrap.ui_info,
         foreground_tray_init,
+        ShellLaunchOptions::default(),
+        Some(initial_update_status),
+        Some(update_bridge),
     );
 
     // Ordered clean shutdown once the foreground GPUI event loop exits:
@@ -154,6 +168,7 @@ fn main() {
     desktop_bridge.send(DesktopCommand::Shutdown);
     let _ = bg_runtime.block_on(rtc_handle);
     let _ = bg_runtime.block_on(desktop_handle);
+    let _ = bg_runtime.block_on(updater_handle);
 
     // 2. Drain core actor (wipes RamOnly private cache, stops Sliding Sync, and flushes
     //    SQLite cleanly before the Tokio runtime drops).

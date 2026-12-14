@@ -282,6 +282,26 @@ impl RtcState {
                 }
                 RtcReduceOutcome::with_effect(true, RtcEffect::UpdateVoiceInputMode { mode })
             }
+            RtcCommand::SetAudioInputDevice(device) => {
+                if self.connection.is_active() {
+                    RtcReduceOutcome::with_effect(
+                        false,
+                        RtcEffect::RebindAudioInputDevice { device },
+                    )
+                } else {
+                    RtcReduceOutcome::noop()
+                }
+            }
+            RtcCommand::SetAudioOutputDevice(device) => {
+                if self.connection.is_active() {
+                    RtcReduceOutcome::with_effect(
+                        false,
+                        RtcEffect::RebindAudioOutputDevice { device },
+                    )
+                } else {
+                    RtcReduceOutcome::noop()
+                }
+            }
             RtcCommand::SetPttPressed(pressed) => {
                 if self.ptt_pressed == pressed {
                     return RtcReduceOutcome::noop();

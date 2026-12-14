@@ -2,7 +2,7 @@
 //! per-participant AES-GCM frame + data-channel E2EE (`KeyProvider`).
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     future::Future,
     pin::Pin,
     sync::Arc,
@@ -225,6 +225,28 @@ impl FrameDeadlinePacer {
 
 type RemoteStreamTaskMap = Arc<StdMutex<HashMap<(String, String), JoinHandle<()>>>>;
 
+/// Computes speaking-state transitions between `previous` and `current` remote speaker sets,
+/// emitting `(participant_id, false)` for participants that stopped speaking and `(participant_id, true)`
+/// for participants that started speaking.
+fn diff_active_speakers(
+    previous: &mut BTreeSet<String>,
+    current: BTreeSet<String>,
+) -> Vec<(String, bool)> {
+    let mut transitions = Vec::new();
+    for pid in previous.iter() {
+        if !current.contains(pid) {
+            transitions.push((pid.clone(), false));
+        }
+    }
+    for pid in &current {
+        if !previous.contains(pid) {
+            transitions.push((pid.clone(), true));
+        }
+    }
+    *previous = current;
+    transitions
+}
+
 /// Production [`RtcTransport`] backed by `livekit` (`0.13`, Apache-2.0).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LiveKitTransport;
@@ -329,6 +351,7 @@ impl RtcTransport for LiveKitTransport {
         let remote_stream_tasks_ev = Arc::clone(&remote_stream_tasks);
         let event_task = tokio::spawn(async move {
             let mut sent_disconnected = false;
+            let mut active_speakers = BTreeSet::<String>::new();
             while let Some(ev) = lk_events.recv().await {
                 match ev {
                     RoomEvent::ParticipantConnected(p) => {
@@ -341,6 +364,7 @@ impl RtcTransport for LiveKitTransport {
                     }
                     RoomEvent::ParticipantDisconnected(p) => {
                         let pid = p.identity().to_string();
+                        active_speakers.remove(&pid);
                         abort_participant_remote_streams(&remote_stream_tasks_ev, &pid);
                         let _ = evt_tx
                             .send_async(TransportEvent::ParticipantDisconnected {
@@ -416,15 +440,22 @@ impl RtcTransport for LiveKitTransport {
                             .await;
                     }
                     RoomEvent::ActiveSpeakersChanged { speakers } => {
-                        for speaker in speakers {
-                            if let Participant::Remote(remote) = speaker {
-                                let _ = evt_tx
-                                    .send_async(TransportEvent::ParticipantSpeakingChanged {
-                                        participant_id: remote.identity().to_string(),
-                                        speaking: true,
-                                    })
-                                    .await;
-                            }
+                        let current: BTreeSet<String> = speakers
+                            .into_iter()
+                            .filter_map(|speaker| match speaker {
+                                Participant::Remote(remote) => Some(remote.identity().to_string()),
+                                Participant::Local(_) => None,
+                            })
+                            .collect();
+                        for (participant_id, speaking) in
+                            diff_active_speakers(&mut active_speakers, current)
+                        {
+                            let _ = evt_tx
+                                .send_async(TransportEvent::ParticipantSpeakingChanged {
+                                    participant_id,
+                                    speaking,
+                                })
+                                .await;
                         }
                     }
                     RoomEvent::E2eeStateChanged { participant, state } => {
@@ -706,6 +737,9 @@ impl RtcTransportSession for LiveKitSession {
         &mut self,
     ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
         Box::pin(async move {
+            if let Some(track) = &self.mic_track {
+                track.mute();
+            }
             if let Some(pump) = self.mic_pump.take() {
                 pump.abort();
                 let _ = tokio::time::timeout(LIVEKIT_TEARDOWN_TIMEOUT, pump).await;
@@ -1875,5 +1909,22 @@ mod tests {
         let (ra, rb) = tokio::join!(task_a, task_b);
         ra.expect("task A");
         rb.expect("task B");
+    }
+
+    #[test]
+    fn active_speakers_diff_clears_stopped_speakers() {
+        let mut active = BTreeSet::new();
+
+        let step1 = diff_active_speakers(&mut active, BTreeSet::from(["peer-a".to_owned()]));
+        assert_eq!(step1, vec![("peer-a".to_owned(), true)]);
+
+        let step2 = diff_active_speakers(&mut active, BTreeSet::from(["peer-b".to_owned()]));
+        assert_eq!(
+            step2,
+            vec![("peer-a".to_owned(), false), ("peer-b".to_owned(), true),]
+        );
+
+        let step3 = diff_active_speakers(&mut active, BTreeSet::new());
+        assert_eq!(step3, vec![("peer-b".to_owned(), false)]);
     }
 }

@@ -168,7 +168,7 @@ pub fn start_linux_host(
                     ..
                 } => {
                     tokio::spawn(async move {
-                        let title = format!("{sender} in #{room_name}");
+                        let title = format_notification_title(&sender, &room_name);
                         if let Err(err) = notify_rust::Notification::new()
                             .appname("Ratrix")
                             .summary(&title)
@@ -224,6 +224,12 @@ pub fn start_linux_host(
                 DesktopCommand::CancelVoiceNoteRecording => {
                     media_host.handle_cancel_voice_note_recording();
                 }
+                DesktopCommand::StartRingtone { kind } => {
+                    media_host.handle_start_ringtone(kind);
+                }
+                DesktopCommand::StopRingtone => {
+                    media_host.handle_stop_ringtone();
+                }
                 DesktopCommand::Shutdown => {
                     media_host.shutdown().await;
                     if let Some(ref h) = tray_handle {
@@ -237,4 +243,35 @@ pub fn start_linux_host(
     });
 
     (bridge, None, handle)
+}
+
+fn format_notification_title(sender: &str, room_name: &str) -> String {
+    let trimmed_sender = sender.trim();
+    let display_sender = if let Some(rest) = trimmed_sender.strip_prefix('@') {
+        rest.split(':').next().unwrap_or(trimmed_sender)
+    } else {
+        trimmed_sender
+    };
+    let clean_room = room_name.trim().trim_start_matches('#');
+    if clean_room.is_empty() {
+        display_sender.to_owned()
+    } else {
+        format!("{display_sender} in #{clean_room}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_notification_title;
+
+    #[test]
+    fn dm_notification_omits_hash_prefix_and_raw_mxid() {
+        assert_eq!(format_notification_title("@alice:matrix.org", ""), "alice");
+        assert_eq!(format_notification_title("Alice", ""), "Alice");
+        assert_eq!(
+            format_notification_title("Alice", "general"),
+            "Alice in #general"
+        );
+        assert_eq!(format_notification_title("@bob:hs", "#dev"), "bob in #dev");
+    }
 }

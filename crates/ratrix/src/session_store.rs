@@ -1,12 +1,15 @@
 //! OS keyring passphrase management and encrypted SQLite session bootstrap (`crates/ratrix`).
 
 use std::{
+    ffi::OsString,
     fmt,
-    path::{Path, PathBuf},
-    sync::Arc,
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
-use ratrix_core::{CoreCommand, MediaKeyLookup, MediaKeyProvider, SecretString};
+use ratrix_core::{
+    CacheSettings, CoreCommand, MediaKeyLookup, MediaKeyProvider, PrivateCacheMode, SecretString,
+};
 use ratrix_ui::SessionBootstrapInfo;
 use zeroize::Zeroizing;
 
@@ -24,6 +27,9 @@ pub trait SessionSecretStore: Send + Sync {
 pub enum KeyringLookup {
     Found(Zeroizing<String>),
     EmptyButAvailable,
+    /// OS Secret Service / Credential Manager is locked, uninitialized, or refused access
+    /// (`keyring::Error::NoStorageAccess`). Saved sessions on disk must NOT be discarded.
+    Locked(String),
     Unavailable(String),
 }
 
@@ -32,8 +38,18 @@ impl fmt::Debug for KeyringLookup {
         match self {
             Self::Found(_) => f.debug_tuple("Found").field(&"[REDACTED]").finish(),
             Self::EmptyButAvailable => f.write_str("EmptyButAvailable"),
+            Self::Locked(reason) => f.debug_tuple("Locked").field(reason).finish(),
             Self::Unavailable(reason) => f.debug_tuple("Unavailable").field(reason).finish(),
         }
+    }
+}
+
+/// Maps a raw `keyring::Error` into our structured [`KeyringLookup`] state.
+pub fn classify_keyring_error(err: keyring::Error) -> KeyringLookup {
+    match err {
+        keyring::Error::NoEntry => KeyringLookup::EmptyButAvailable,
+        keyring::Error::NoStorageAccess(inner) => KeyringLookup::Locked(inner.to_string()),
+        other => KeyringLookup::Unavailable(other.to_string()),
     }
 }
 
@@ -44,12 +60,11 @@ impl SessionSecretStore for OsKeyringSecretStore {
     fn probe_and_load(&self, account_key: &str) -> KeyringLookup {
         let entry = match keyring::Entry::new(KEYRING_SERVICE, account_key) {
             Ok(e) => e,
-            Err(err) => return KeyringLookup::Unavailable(err.to_string()),
+            Err(err) => return classify_keyring_error(err),
         };
         match entry.get_password() {
             Ok(secret) => KeyringLookup::Found(Zeroizing::new(secret)),
-            Err(keyring::Error::NoEntry) => KeyringLookup::EmptyButAvailable,
-            Err(err) => KeyringLookup::Unavailable(err.to_string()),
+            Err(err) => classify_keyring_error(err),
         }
     }
 
@@ -102,8 +117,68 @@ pub fn derive_media_cache_account_key(store_dir: &Path) -> String {
     format!("media-cache-key-{:016x}", fnv1a_store_hash(store_dir))
 }
 
+/// Canonicalizes `store_dir` deterministically even before the directory exists on disk.
+///
+/// Resolves relative paths, strips trailing slashes and `.`/`..` segments, and canonicalizes
+/// the longest existing ancestor so symlinked parents and pre-/post-creation lookups always
+/// produce the exact same keyring account hash.
+pub fn canonicalize_store_path(store_dir: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(store_dir) {
+        return canon;
+    }
+
+    let absolute = if store_dir.is_absolute() {
+        store_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(store_dir)
+    };
+
+    // Lexically normalize `.` / `..` / trailing slashes first.
+    let mut normalized = PathBuf::new();
+    for comp in absolute.components() {
+        match comp {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+
+    // Walk upward until we find the longest existing ancestor and canonicalize it.
+    let mut ancestor = normalized.clone();
+    let mut missing_tail: Vec<OsString> = Vec::new();
+    while !ancestor.as_os_str().is_empty() {
+        if let Ok(canon_ancestor) = std::fs::canonicalize(&ancestor) {
+            let mut resolved = canon_ancestor;
+            for part in missing_tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        let Some(name) = ancestor.file_name().map(OsString::from) else {
+            break;
+        };
+        missing_tail.push(name);
+        if !ancestor.pop() {
+            break;
+        }
+    }
+
+    normalized
+}
+
 fn fnv1a_store_hash(store_dir: &Path) -> u64 {
-    let normalized = std::fs::canonicalize(store_dir).unwrap_or_else(|_| store_dir.to_path_buf());
+    let normalized = canonicalize_store_path(store_dir);
     let raw = normalized.to_string_lossy();
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in raw.as_bytes() {
@@ -142,26 +217,51 @@ pub fn resolve_private_cache_dir(store_dir: &Path) -> PathBuf {
 pub struct KeyringMediaKeyProvider {
     secret_store: Arc<dyn SessionSecretStore>,
     account_key: String,
+    startup_probe_hint: Mutex<Option<MediaKeyLookup>>,
 }
 
 impl KeyringMediaKeyProvider {
+    #[cfg(test)]
     pub fn new(secret_store: Arc<dyn SessionSecretStore>, store_dir: &Path) -> Self {
+        Self::new_with_startup_probe(secret_store, store_dir, None)
+    }
+
+    /// Constructs a media key provider seeded with a one-shot startup probe result so
+    /// startup `SplitMediaCache::open` reuses the single main-thread keyring probe instead
+    /// of issuing a duplicate D-Bus round-trip.
+    pub fn new_with_startup_probe(
+        secret_store: Arc<dyn SessionSecretStore>,
+        store_dir: &Path,
+        startup_probe_hint: Option<MediaKeyLookup>,
+    ) -> Self {
+        let canonical = canonicalize_store_path(store_dir);
         Self {
             secret_store,
-            account_key: derive_media_cache_account_key(store_dir),
+            account_key: derive_media_cache_account_key(&canonical),
+            startup_probe_hint: Mutex::new(startup_probe_hint),
         }
     }
 }
 
 impl MediaKeyProvider for KeyringMediaKeyProvider {
     fn probe_and_load(&self) -> MediaKeyLookup {
+        if let Some(hint) = self
+            .startup_probe_hint
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            return hint;
+        }
         match self.secret_store.probe_and_load(&self.account_key) {
             KeyringLookup::Found(hex_str) => match decode_hex_32(&hex_str) {
                 Some(key) => MediaKeyLookup::Found(key),
                 None => MediaKeyLookup::EmptyButAvailable,
             },
             KeyringLookup::EmptyButAvailable => MediaKeyLookup::EmptyButAvailable,
-            KeyringLookup::Unavailable(reason) => MediaKeyLookup::Unavailable(reason),
+            KeyringLookup::Locked(reason) | KeyringLookup::Unavailable(reason) => {
+                MediaKeyLookup::Unavailable(reason)
+            }
         }
     }
 
@@ -208,14 +308,43 @@ pub fn generate_random_passphrase() -> Result<String, String> {
     Ok(hex)
 }
 
+/// Removes `ratrix_session.enc*` and `.sqlite*` files in `store_dir` while preserving
+/// preferences (`rtc_prefs.json`, `cache_prefs.json`) and media caches.
+pub fn clean_local_session_store_files(store_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(store_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with(SESSION_ENVELOPE_FILENAME) || name.contains(".sqlite") {
+            if let Err(err) = std::fs::remove_file(&path) {
+                tracing::warn!(
+                    ?err,
+                    path = %path.display(),
+                    "Failed to remove local session/SQLite file during reset"
+                );
+            }
+        }
+    }
+}
+
 /// Output of probing local session envelope & OS keyring at startup.
 pub struct SessionBootstrap {
     pub ui_info: SessionBootstrapInfo,
     pub startup_restore: Option<CoreCommand>,
+    startup_keyring_error: Option<String>,
 }
 
 impl SessionBootstrap {
     pub fn prepare(store_dir: PathBuf, secret_store: Arc<dyn SessionSecretStore>) -> Self {
+        let _ = std::fs::create_dir_all(&store_dir);
+        let store_dir = canonicalize_store_path(&store_dir);
         let account_key = derive_account_key(&store_dir);
         let has_saved_session = store_dir.join(SESSION_ENVELOPE_FILENAME).is_file();
         let default_homeserver = std::env::var("RATRIX_SYNAPSE_URL")
@@ -223,12 +352,26 @@ impl SessionBootstrap {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "https://matrix.org".to_owned());
 
-        let (keyring_available, cached_secret) = match secret_store.probe_and_load(&account_key) {
-            KeyringLookup::Found(secret) => (true, Some(secret)),
-            KeyringLookup::EmptyButAvailable => (true, None),
+        let (keyring_available, cached_secret, startup_keyring_error) = match secret_store
+            .probe_and_load(&account_key)
+        {
+            KeyringLookup::Found(secret) => (true, Some(secret), None),
+            KeyringLookup::EmptyButAvailable => (true, None, None),
+            KeyringLookup::Locked(reason) => {
+                tracing::info!(
+                    %reason,
+                    has_saved_session,
+                    "OS keyring is locked or uninitialized (NoStorageAccess); falling back to manual passphrase without discarding saved session"
+                );
+                (false, None, Some(reason))
+            }
             KeyringLookup::Unavailable(reason) => {
-                tracing::info!(%reason, "OS keyring unavailable; falling back to explicit passphrase prompt");
-                (false, None)
+                tracing::info!(
+                    %reason,
+                    has_saved_session,
+                    "OS keyring unavailable; falling back to explicit passphrase prompt"
+                );
+                (false, None, Some(reason))
             }
         };
 
@@ -241,27 +384,47 @@ impl SessionBootstrap {
             None
         };
 
-        let store_for_closure = Arc::clone(&secret_store);
-        let key_for_closure = account_key.clone();
+        // Shared mutex serializes keyring read/write/delete operations for this store_dir so
+        // logout deletion can never race an immediate re-login.
+        let keyring_op_lock = Arc::new(Mutex::new(()));
+
+        let store_for_resolve = Arc::clone(&secret_store);
+        let key_for_resolve = account_key.clone();
+        let lock_for_resolve = Arc::clone(&keyring_op_lock);
         let resolve_or_create_passphrase: Arc<dyn Fn() -> Result<String, String> + Send + Sync> =
-            Arc::new(
-                move || match store_for_closure.probe_and_load(&key_for_closure) {
+            Arc::new(move || {
+                let _guard = lock_for_resolve.lock().unwrap_or_else(|p| p.into_inner());
+                match store_for_resolve.probe_and_load(&key_for_resolve) {
                     KeyringLookup::Found(existing) => Ok((*existing).clone()),
                     KeyringLookup::EmptyButAvailable => {
                         let generated = generate_random_passphrase()?;
-                        store_for_closure.save_passphrase(&key_for_closure, &generated)?;
+                        store_for_resolve.save_passphrase(&key_for_resolve, &generated)?;
                         Ok(generated)
                     }
-                    KeyringLookup::Unavailable(reason) => Err(format!(
-                        "OS keyring became unavailable ({reason}); enter a manual passphrase."
+                    KeyringLookup::Locked(reason) => Err(format!(
+                        "OS keyring is locked or inaccessible ({reason}). Enter a local store passphrase below to continue."
                     )),
-                },
-            );
+                    KeyringLookup::Unavailable(reason) => Err(format!(
+                        "OS keyring became unavailable ({reason}). Enter a local store passphrase below to continue."
+                    )),
+                }
+            });
 
+        let store_for_clear = Arc::clone(&secret_store);
+        let key_for_clear = account_key.clone();
+        let lock_for_clear = Arc::clone(&keyring_op_lock);
         let clear_saved_passphrase: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if let Err(err) = secret_store.delete_passphrase(&account_key) {
+            let _guard = lock_for_clear.lock().unwrap_or_else(|p| p.into_inner());
+            if let Err(err) = store_for_clear.delete_passphrase(&key_for_clear) {
                 tracing::debug!(%err, "Non-fatal error clearing OS keyring passphrase on logout");
             }
+        });
+
+        let store_dir_for_reset = store_dir.clone();
+        let clear_for_reset = Arc::clone(&clear_saved_passphrase);
+        let clear_local_session_store: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            clear_for_reset();
+            clean_local_session_store_files(&store_dir_for_reset);
         });
 
         Self {
@@ -272,8 +435,29 @@ impl SessionBootstrap {
                 default_homeserver,
                 resolve_or_create_passphrase,
                 clear_saved_passphrase,
+                clear_local_session_store,
             },
             startup_restore,
+            startup_keyring_error,
+        }
+    }
+
+    /// Computes a one-shot startup hint for [`KeyringMediaKeyProvider`] so `SplitMediaCache::open`
+    /// reuses the single main-thread keyring probe instead of issuing a second D-Bus call.
+    pub fn startup_media_probe_hint(&self, cache_prefs_path: &Path) -> Option<MediaKeyLookup> {
+        if let Some(ref reason) = self.startup_keyring_error {
+            return Some(MediaKeyLookup::Unavailable(reason.clone()));
+        }
+        let settings = std::fs::read(cache_prefs_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<CacheSettings>(&raw).ok())
+            .unwrap_or_default();
+        if settings.private_mode == PrivateCacheMode::RamOnly {
+            // In RamOnly mode, SplitMediaCache only checks keyring availability at startup.
+            Some(MediaKeyLookup::EmptyButAvailable)
+        } else {
+            // EncryptedAtRest requires reading the domain-separated 32-byte media key.
+            None
         }
     }
 }
@@ -282,7 +466,7 @@ impl SessionBootstrap {
 mod tests {
     use std::{
         collections::HashMap,
-        path::Path,
+        path::{Path, PathBuf},
         sync::{Arc, Mutex},
     };
 
@@ -441,5 +625,135 @@ mod tests {
         let dbg = format!("{lookup:?}");
         assert!(!dbg.contains("super-secret-hex-key-999"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn fnv1a_store_hash_stable_before_and_after_dir_creation_trailing_slash_and_symlink() {
+        let base = TempDir::new().expect("tempdir");
+        let target_dir = base.path().join("nested").join("session");
+        let with_trailing = PathBuf::from(format!("{}/", target_dir.display()));
+        let with_dot = base.path().join("nested").join(".").join("session");
+
+        // Before `store_dir` exists on disk:
+        let key_before = derive_account_key(&target_dir);
+        let key_trailing_before = derive_account_key(&with_trailing);
+        let key_dot_before = derive_account_key(&with_dot);
+        let media_before = derive_media_cache_account_key(&target_dir);
+
+        assert_eq!(key_before, key_trailing_before);
+        assert_eq!(key_before, key_dot_before);
+
+        // Symlinked ancestor before creation (Linux):
+        #[cfg(target_os = "linux")]
+        let link_session = {
+            let link_parent = base.path().join("alias_link");
+            std::os::unix::fs::symlink(base.path(), &link_parent).expect("create symlink");
+            let linked = link_parent.join("nested").join("session");
+            assert_eq!(derive_account_key(&linked), key_before);
+            linked
+        };
+
+        // Create `store_dir` on disk (as login does) and re-hash:
+        std::fs::create_dir_all(&target_dir).expect("create_dir_all");
+        assert_eq!(derive_account_key(&target_dir), key_before);
+        assert_eq!(derive_account_key(&with_trailing), key_before);
+        assert_eq!(derive_account_key(&with_dot), key_before);
+        assert_eq!(derive_media_cache_account_key(&target_dir), media_before);
+
+        #[cfg(target_os = "linux")]
+        assert_eq!(derive_account_key(&link_session), key_before);
+    }
+
+    #[test]
+    fn no_storage_access_locked_keyring_preserves_saved_session_and_triggers_manual_unlock() {
+        use super::classify_keyring_error;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1. `keyring::Error::NoStorageAccess` maps explicitly to `KeyringLookup::Locked`.
+        let locked_lookup = classify_keyring_error(keyring::Error::NoStorageAccess(Box::new(
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "collection locked"),
+        )));
+        assert!(matches!(locked_lookup, KeyringLookup::Locked(ref msg) if msg.contains("locked")));
+
+        // 2. Startup with a Locked keyring preserves `has_saved_session` and keeps `ratrix_session.enc`.
+        struct CountingLockedStore {
+            probes: AtomicUsize,
+            locked: AtomicBool,
+            entries: Mutex<HashMap<String, String>>,
+        }
+        impl SessionSecretStore for CountingLockedStore {
+            fn probe_and_load(&self, account_key: &str) -> KeyringLookup {
+                self.probes.fetch_add(1, Ordering::SeqCst);
+                if self.locked.load(Ordering::SeqCst) {
+                    return KeyringLookup::Locked("Secret Service locked".to_owned());
+                }
+                match self.entries.lock().unwrap().get(account_key).cloned() {
+                    Some(pw) => KeyringLookup::Found(Zeroizing::new(pw)),
+                    None => KeyringLookup::EmptyButAvailable,
+                }
+            }
+            fn save_passphrase(&self, account_key: &str, passphrase: &str) -> Result<(), String> {
+                if self.locked.load(Ordering::SeqCst) {
+                    return Err("locked".to_owned());
+                }
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .insert(account_key.to_owned(), passphrase.to_owned());
+                Ok(())
+            }
+            fn delete_passphrase(&self, account_key: &str) -> Result<(), String> {
+                self.entries.lock().unwrap().remove(account_key);
+                Ok(())
+            }
+        }
+
+        let dir = TempDir::new().expect("tempdir");
+        let envelope_path = dir.path().join(SESSION_ENVELOPE_FILENAME);
+        let prefs_path = dir.path().join("rtc_prefs.json");
+        std::fs::write(&envelope_path, b"encrypted-envelope").expect("write envelope");
+        std::fs::write(&prefs_path, b"{\"room_drafts\":{}}").expect("write prefs");
+
+        let store = Arc::new(CountingLockedStore {
+            probes: AtomicUsize::new(0),
+            locked: AtomicBool::new(true),
+            entries: Mutex::new(HashMap::new()),
+        });
+
+        let boot = SessionBootstrap::prepare(dir.path().to_path_buf(), store.clone());
+        assert!(!boot.ui_info.keyring_available);
+        assert!(boot.ui_info.has_saved_session);
+        assert!(boot.startup_restore.is_none());
+        assert!(
+            envelope_path.is_file(),
+            "saved session must not be discarded"
+        );
+
+        // Media cache startup reuses the single startup probe instead of probing D-Bus again.
+        let hint = boot.startup_media_probe_hint(&dir.path().join("cache_prefs.json"));
+        let provider =
+            KeyringMediaKeyProvider::new_with_startup_probe(store.clone(), dir.path(), hint);
+        assert!(matches!(
+            provider.probe_and_load(),
+            MediaKeyLookup::Unavailable(_)
+        ));
+        assert_eq!(
+            store.probes.load(Ordering::SeqCst),
+            1,
+            "startup should probe OS keyring only once"
+        );
+
+        // Runtime failure during resolve_or_create_passphrase returns an actionable error.
+        let err = (boot.ui_info.resolve_or_create_passphrase)()
+            .expect_err("locked keyring must error on resolve");
+        assert!(err.contains("locked"));
+
+        // Explicit local store reset removes ratrix_session.enc while preserving rtc_prefs.json.
+        (boot.ui_info.clear_local_session_store)();
+        assert!(!envelope_path.exists());
+        assert!(
+            prefs_path.is_file(),
+            "rtc_prefs.json/drafts must be preserved"
+        );
     }
 }

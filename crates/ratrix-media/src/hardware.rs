@@ -169,7 +169,12 @@ pub fn is_virtual_or_pseudo_audio_device(name: &str) -> bool {
         || lower == "oss"
         || lower == "lavrate"
         || lower == "samplerate"
+        || lower == "speex"
+        || lower.starts_with("speex:")
+        || lower.starts_with("speex ")
         || lower == "speexrate"
+        || lower.contains("speex resampler")
+        || lower.contains("speex dsp")
         || lower == "upmix"
         || lower == "vdownmix"
         || lower == "jack"
@@ -982,5 +987,31 @@ mod tests {
                 fell_back: true,
             })
         );
+    }
+
+    #[test]
+    fn virtual_audio_device_filter_handles_speex_consistently() {
+        for pseudo in [
+            "speex",
+            "speexrate",
+            "speex:rate",
+            "Speex DSP",
+            "Speex Resampler",
+        ] {
+            assert!(
+                is_virtual_or_pseudo_audio_device(pseudo),
+                "expected `{pseudo}` to be filtered as virtual/pseudo"
+            );
+        }
+        for physical in [
+            "USB Condenser Mic",
+            "Front Headphone Jack",
+            "Speexy Audio DAC",
+        ] {
+            assert!(
+                !is_virtual_or_pseudo_audio_device(physical),
+                "expected `{physical}` to be kept as physical"
+            );
+        }
     }
 }
