@@ -100,6 +100,7 @@ pub struct MonoTextInput {
     monospace: bool,
     multiline: bool,
     bordered: bool,
+    error_highlight: bool,
     accepts_image_paste: bool,
     last_layout: Option<ShapedLine>,
     last_lines: Vec<(Range<usize>, ShapedLine)>,
@@ -123,6 +124,7 @@ impl MonoTextInput {
             monospace,
             multiline: false,
             bordered: true,
+            error_highlight: false,
             accepts_image_paste: false,
             last_layout: None,
             last_lines: Vec::new(),
@@ -145,6 +147,7 @@ impl MonoTextInput {
             monospace,
             multiline: true,
             bordered: true,
+            error_highlight: false,
             accepts_image_paste: false,
             last_layout: None,
             last_lines: Vec::new(),
@@ -169,6 +172,7 @@ impl MonoTextInput {
             monospace,
             multiline: false,
             bordered: true,
+            error_highlight: false,
             accepts_image_paste: false,
             last_layout: None,
             last_lines: Vec::new(),
@@ -183,6 +187,25 @@ impl MonoTextInput {
     pub fn with_border(mut self, bordered: bool) -> Self {
         self.bordered = bordered;
         self
+    }
+
+    /// Highlights the input frame with a high-contrast `2px` `#FFFFFF` monochrome border to
+    /// signal validation errors without using color.
+    pub fn with_error_highlight(mut self, highlighted: bool) -> Self {
+        self.error_highlight = highlighted;
+        self
+    }
+
+    #[inline]
+    pub fn has_error_highlight(&self) -> bool {
+        self.error_highlight
+    }
+
+    pub fn set_error_highlight(&mut self, highlighted: bool, cx: &mut Context<Self>) {
+        if self.error_highlight != highlighted {
+            self.error_highlight = highlighted;
+            cx.notify();
+        }
     }
 
     /// Enables emitting [`InputEvent::PasteImage`] / [`InputEvent::PasteFiles`] when `Ctrl+V`
@@ -1149,16 +1172,24 @@ impl Render for MonoTextInput {
             .child(MonoTextElement { input: cx.entity() });
 
         if self.bordered {
-            let border_color = if is_focused {
-                palette::BORDER_BRIGHT
+            if self.error_highlight {
+                base.bg(mono_rgb(palette::BG_BASE))
+                    .border_2()
+                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                    .px(px(spacing::SPACE_2))
+                    .py(px(spacing::SPACE_1))
             } else {
-                palette::BORDER_STRONG
-            };
-            base.bg(mono_rgb(palette::BG_BASE))
-                .border_1()
-                .border_color(mono_rgb(border_color))
-                .px(px(spacing::SPACE_2))
-                .py(px(spacing::SPACE_1))
+                let border_color = if is_focused {
+                    palette::BORDER_BRIGHT
+                } else {
+                    palette::BORDER_STRONG
+                };
+                base.bg(mono_rgb(palette::BG_BASE))
+                    .border_1()
+                    .border_color(mono_rgb(border_color))
+                    .px(px(spacing::SPACE_2))
+                    .py(px(spacing::SPACE_1))
+            }
         } else {
             base.px(px(spacing::SPACE_1)).py(px(spacing::SPACE_1))
         }

@@ -37,8 +37,8 @@ use crate::{
     },
     rtc_host::start_rtc_host,
     session_store::{
-        resolve_private_cache_dir, resolve_public_cache_dir, resolve_store_dir,
-        KeyringMediaKeyProvider, OsKeyringSecretStore, SessionBootstrap,
+        canonicalize_store_path, resolve_private_cache_dir, resolve_public_cache_dir,
+        resolve_store_dir, KeyringMediaKeyProvider, OsKeyringSecretStore, SessionBootstrap,
     },
 };
 
@@ -54,7 +54,9 @@ fn main() {
         .with_target(true)
         .init();
 
-    let store_dir = resolve_store_dir();
+    let raw_store_dir = resolve_store_dir();
+    let _ = std::fs::create_dir_all(&raw_store_dir);
+    let store_dir = canonicalize_store_path(&raw_store_dir);
 
     // Guard 3: Validate and apply persisted startup UI GPU preference strictly single-threaded
     // BEFORE PlatformHardwareProbe::probe() loads Vulkan or spawns any background threads.
@@ -79,16 +81,21 @@ fn main() {
     };
 
     let secret_store = Arc::new(OsKeyringSecretStore);
+    // Probe the OS keyring ONCE on the main thread and reuse the result for media cache init.
+    let bootstrap = SessionBootstrap::prepare(store_dir.clone(), secret_store.clone());
+    let cache_prefs_path = store_dir.join("cache_prefs.json");
+    let media_probe_hint = bootstrap.startup_media_probe_hint(&cache_prefs_path);
     let public_cache_dir = resolve_public_cache_dir(&store_dir);
     let private_cache_dir = resolve_private_cache_dir(&store_dir);
-    let media_key_provider = Arc::new(KeyringMediaKeyProvider::new(
+    let media_key_provider = Arc::new(KeyringMediaKeyProvider::new_with_startup_probe(
         secret_store.clone(),
         &store_dir,
+        media_probe_hint,
     ));
     let media_cache = SplitMediaCache::open(
         public_cache_dir,
         private_cache_dir,
-        Some(store_dir.join("cache_prefs.json")),
+        Some(cache_prefs_path),
         media_key_provider,
     );
 
@@ -126,7 +133,6 @@ fn main() {
         draft_watch_rx,
     );
 
-    let bootstrap = SessionBootstrap::prepare(store_dir, secret_store);
     if let Some(restore_cmd) = bootstrap.startup_restore {
         tracing::info!(
             "Found encrypted session envelope + OS keyring passphrase; restoring session"

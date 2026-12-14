@@ -110,8 +110,10 @@ use crate::{
             EncoderRackFormState, EncoderRackTab,
         },
         login_view::{
-            render_login_screen, validate_homeserver_input, validate_login_form, LoginAuthMode,
-            LoginFormState, SessionBootstrapInfo,
+            is_allowed_browser_url, render_login_screen, resolve_create_account_action,
+            resolve_login_submit_action, validate_homeserver_input, validate_login_form_detailed,
+            CreateAccountAction, LoginAuthMode, LoginField, LoginFormState, LoginSubmitAction,
+            SessionBootstrapInfo,
         },
         members_panel::{
             render_member_action_popover, MemberActionPopoverState, ModerationActionKind,
@@ -1080,55 +1082,56 @@ impl RatrixShell {
                     if *event == InputEvent::Changed && idx == 0 {
                         cx.notify();
                     }
-                    if this.login_form.handle_field_event(idx, event, window, cx)
-                        && !matches!(
-                            this.state.auth,
-                            AuthState::Discovering { .. }
-                                | AuthState::Authenticating { .. }
-                                | AuthState::AwaitingOAuthBrowser { .. }
-                        )
-                        && !this.login_form.pending_keyring_lookup
+                    let current_hs = this
+                        .login_form
+                        .homeserver_input
+                        .read(cx)
+                        .text()
+                        .trim()
+                        .to_owned();
+                    let matching_disc = this
+                        .state
+                        .auth_discovery
+                        .as_ref()
+                        .filter(|d| d.input == current_hs)
+                        .cloned();
+                    let show_password_fields = match this.login_form.auth_mode {
+                        LoginAuthMode::Password => true,
+                        LoginAuthMode::AutoOAuth => {
+                            matching_disc.as_ref().is_some_and(|d| !d.oauth_supported)
+                        }
+                    };
+                    if this.login_form.handle_field_event(
+                        idx,
+                        event,
+                        show_password_fields,
+                        window,
+                        cx,
+                    ) && !matches!(
+                        this.state.auth,
+                        AuthState::Discovering { .. }
+                            | AuthState::Authenticating { .. }
+                            | AuthState::AwaitingOAuthBrowser { .. }
+                    ) && !this.login_form.pending_keyring_lookup
                     {
-                        if idx == 0 && this.login_form.auth_mode == LoginAuthMode::AutoOAuth {
-                            let current_hs = this
-                                .login_form
-                                .homeserver_input
-                                .read(cx)
-                                .text()
-                                .trim()
-                                .to_owned();
-                            let disc = this
-                                .state
-                                .auth_discovery
-                                .as_ref()
-                                .filter(|d| d.input == current_hs)
-                                .cloned();
-                            match disc {
-                                None => this.discover_homeserver_auth(cx),
-                                Some(d) if d.oauth_supported => this.start_oauth_login(cx),
-                                Some(_) => this.submit_login_form(cx),
+                        match resolve_login_submit_action(
+                            this.login_form.is_unlock_saved_mode(),
+                            LoginField::from_index(idx),
+                            this.login_form.auth_mode,
+                            matching_disc.as_ref(),
+                        ) {
+                            LoginSubmitAction::UnlockSavedSession => {
+                                this.submit_restore_with_passphrase(Some(window), cx);
                             }
-                        } else if idx == 3 && this.login_form.auth_mode == LoginAuthMode::AutoOAuth
-                        {
-                            let current_hs = this
-                                .login_form
-                                .homeserver_input
-                                .read(cx)
-                                .text()
-                                .trim()
-                                .to_owned();
-                            if this
-                                .state
-                                .auth_discovery
-                                .as_ref()
-                                .is_some_and(|d| d.input == current_hs && d.oauth_supported)
-                            {
-                                this.start_oauth_login(cx);
-                            } else {
-                                this.submit_login_form(cx);
+                            LoginSubmitAction::DiscoverHomeserver => {
+                                this.discover_homeserver_auth(Some(window), cx);
                             }
-                        } else {
-                            this.submit_login_form(cx);
+                            LoginSubmitAction::StartOAuthLogin => {
+                                this.start_oauth_login(Some(window), cx);
+                            }
+                            LoginSubmitAction::SubmitPasswordLogin => {
+                                this.submit_login_form(Some(window), cx);
+                            }
                         }
                     }
                 },
@@ -3811,14 +3814,19 @@ impl RatrixShell {
         }
 
         // 5. Auth transition focus management & secret scrubbing
+        if !matches!(self.state.auth, AuthState::AwaitingOAuthBrowser { .. }) {
+            self.login_form.oauth_url_copied = false;
+        }
         if !was_logged_in && is_logged_in {
             self.login_form.clear_sensitive(cx);
-            self.login_form.validation_error = None;
             if self.active_modal.is_none() {
                 self.composer_input
                     .update(cx, |input, cx| input.focus(window, cx));
             }
         } else if was_logged_in && !is_logged_in {
+            self.login_form.bootstrap.mark_session_cleared();
+            self.login_form.confirm_reset_store = false;
+            self.login_form.oauth_url_copied = false;
             self.active_modal = None;
             self.dm_modal_form.reset(cx);
             self.create_space_form.reset(cx);
@@ -5975,7 +5983,7 @@ impl RatrixShell {
         cx.notify();
     }
 
-    pub fn submit_login_form(&mut self, cx: &mut Context<Self>) {
+    pub fn submit_login_form(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let hs = self.login_form.homeserver_input.read(cx).text().to_owned();
         let user = self.login_form.username_input.read(cx).text().to_owned();
         let pw = self.login_form.password_input.read(cx).text().to_owned();
@@ -5991,16 +5999,17 @@ impl RatrixShell {
             )
         };
 
-        let validated = match validate_login_form(&hs, &user, &pw, passphrase_opt.as_deref()) {
-            Ok(v) => v,
-            Err(err) => {
-                self.login_form.validation_error = Some(err);
-                cx.notify();
-                return;
-            }
-        };
+        let validated =
+            match validate_login_form_detailed(&hs, &user, &pw, passphrase_opt.as_deref()) {
+                Ok(v) => v,
+                Err((field, err)) => {
+                    self.login_form
+                        .set_validation_error(Some(field), err, window, cx);
+                    return;
+                }
+            };
 
-        self.login_form.validation_error = None;
+        self.login_form.clear_validation_error(cx);
         let store_dir = self.login_form.bootstrap.store_dir.clone();
 
         if let Some(manual_passphrase) = validated.store_passphrase {
@@ -6015,12 +6024,18 @@ impl RatrixShell {
         }
 
         let resolver = Arc::clone(&self.login_form.bootstrap.resolve_or_create_passphrase);
+        let prior_clear = self.login_form.pending_keyring_clear.take();
+        let window_handle = window.map(|w| w.window_handle());
         self.login_form.pending_keyring_lookup = true;
         cx.notify();
 
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
+            if let Some(rx) = prior_clear {
+                let _ = rx.recv_async().await;
+            }
             let res = bg.spawn(async move { resolver() }).await;
+            let mut focus_passphrase_handle = None;
             let _ = this.update(cx, |shell, cx| {
                 shell.login_form.pending_keyring_lookup = false;
                 match res {
@@ -6034,16 +6049,39 @@ impl RatrixShell {
                         });
                     }
                     Err(err) => {
-                        shell.login_form.validation_error = Some(err);
-                        cx.notify();
+                        // Flip keyring_available = false so the manual passphrase input
+                        // immediately appears instead of stranding the user.
+                        shell.login_form.bootstrap.apply_runtime_keyring_failure();
+                        shell.login_form.set_validation_error(
+                            Some(LoginField::StorePassphrase),
+                            err,
+                            None,
+                            cx,
+                        );
+                        focus_passphrase_handle = Some(
+                            shell
+                                .login_form
+                                .store_passphrase_input
+                                .read(cx)
+                                .focus_handle(cx),
+                        );
                     }
                 }
             });
+            if let (Some(wh), Some(fh)) = (window_handle, focus_passphrase_handle) {
+                let _ = wh.update(cx, |_, window, cx| {
+                    window.focus(&fh, cx);
+                });
+            }
         })
         .detach();
     }
 
-    pub fn submit_restore_with_passphrase(&mut self, cx: &mut Context<Self>) {
+    pub fn submit_restore_with_passphrase(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let passphrase = self
             .login_form
             .store_passphrase_input
@@ -6051,41 +6089,57 @@ impl RatrixShell {
             .text()
             .to_owned();
         if passphrase.is_empty() {
-            self.login_form.validation_error =
-                Some("Enter your store passphrase to unlock the saved session.".to_owned());
-            cx.notify();
+            self.login_form.set_validation_error(
+                Some(LoginField::StorePassphrase),
+                "Enter your local store passphrase to unlock the saved session.".to_owned(),
+                window,
+                cx,
+            );
             return;
         }
-        self.login_form.validation_error = None;
+        self.login_form.clear_validation_error(cx);
         self.dispatch(CoreCommand::RestoreSession {
             store_dir: self.login_form.bootstrap.store_dir.clone(),
             store_passphrase: SecretString::new(passphrase),
         });
     }
 
-    pub fn discover_homeserver_auth(&mut self, cx: &mut Context<Self>) {
+    pub fn discover_homeserver_auth(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let raw_hs = self.login_form.homeserver_input.read(cx).text().to_owned();
         let validated_hs = match validate_homeserver_input(&raw_hs) {
             Ok(v) => v,
             Err(err) => {
-                self.login_form.validation_error = Some(err);
-                cx.notify();
+                self.login_form
+                    .set_validation_error(Some(LoginField::Homeserver), err, window, cx);
                 return;
             }
         };
-        self.login_form.validation_error = None;
+        self.login_form.clear_validation_error(cx);
         self.dispatch(CoreCommand::DiscoverHomeserverAuth {
             homeserver_input: validated_hs,
         });
     }
 
-    pub fn start_oauth_login(&mut self, cx: &mut Context<Self>) {
+    pub fn start_oauth_login(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.start_oauth_login_with_prompt(false, window, cx);
+    }
+
+    pub fn start_oauth_login_with_prompt(
+        &mut self,
+        prompt_create: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let raw_hs = self.login_form.homeserver_input.read(cx).text().to_owned();
         let validated_hs = match validate_homeserver_input(&raw_hs) {
             Ok(v) => v,
             Err(err) => {
-                self.login_form.validation_error = Some(err);
-                cx.notify();
+                self.login_form
+                    .set_validation_error(Some(LoginField::Homeserver), err, window, cx);
                 return;
             }
         };
@@ -6099,29 +6153,39 @@ impl RatrixShell {
                 .text()
                 .to_owned();
             if pass.is_empty() {
-                self.login_form.validation_error = Some(
-                    "Store passphrase is required when the OS keyring is unavailable.".to_owned(),
+                self.login_form.set_validation_error(
+                    Some(LoginField::StorePassphrase),
+                    "Local store passphrase is required when the OS keyring is unavailable."
+                        .to_owned(),
+                    window,
+                    cx,
                 );
-                cx.notify();
                 return;
             }
-            self.login_form.validation_error = None;
+            self.login_form.clear_validation_error(cx);
             self.dispatch(CoreCommand::StartOAuthLogin {
                 homeserver_input: validated_hs,
                 store_dir,
                 store_passphrase: SecretString::new(pass),
+                prompt_create,
             });
             return;
         }
 
-        self.login_form.validation_error = None;
+        self.login_form.clear_validation_error(cx);
         let resolver = Arc::clone(&self.login_form.bootstrap.resolve_or_create_passphrase);
+        let prior_clear = self.login_form.pending_keyring_clear.take();
+        let window_handle = window.map(|w| w.window_handle());
         self.login_form.pending_keyring_lookup = true;
         cx.notify();
 
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
+            if let Some(rx) = prior_clear {
+                let _ = rx.recv_async().await;
+            }
             let res = bg.spawn(async move { resolver() }).await;
+            let mut focus_passphrase_handle = None;
             let _ = this.update(cx, |shell, cx| {
                 shell.login_form.pending_keyring_lookup = false;
                 match res {
@@ -6130,12 +6194,105 @@ impl RatrixShell {
                             homeserver_input: validated_hs,
                             store_dir,
                             store_passphrase: SecretString::new(passphrase),
+                            prompt_create,
                         });
                     }
                     Err(err) => {
-                        shell.login_form.validation_error = Some(err);
-                        cx.notify();
+                        shell.login_form.bootstrap.apply_runtime_keyring_failure();
+                        shell.login_form.set_validation_error(
+                            Some(LoginField::StorePassphrase),
+                            err,
+                            None,
+                            cx,
+                        );
+                        focus_passphrase_handle = Some(
+                            shell
+                                .login_form
+                                .store_passphrase_input
+                                .read(cx)
+                                .focus_handle(cx),
+                        );
                     }
+                }
+            });
+            if let (Some(wh), Some(fh)) = (window_handle, focus_passphrase_handle) {
+                let _ = wh.update(cx, |_, window, cx| {
+                    window.focus(&fh, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn trigger_create_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current_hs = self
+            .login_form
+            .homeserver_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_owned();
+        let matching_disc = self
+            .state
+            .auth_discovery
+            .as_ref()
+            .filter(|d| d.input == current_hs)
+            .cloned();
+        match resolve_create_account_action(&current_hs, matching_disc.as_ref()) {
+            CreateAccountAction::StartOAuthCreate => {
+                self.start_oauth_login_with_prompt(true, Some(window), cx);
+            }
+            CreateAccountAction::OpenUrl(url) => {
+                if is_allowed_browser_url(&url) {
+                    cx.open_url(&url);
+                }
+            }
+        }
+    }
+
+    pub fn reset_local_store_for_fresh_login(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.login_form.bootstrap.mark_session_cleared();
+        self.login_form.confirm_reset_store = false;
+        self.login_form.clear_sensitive(cx);
+        self.dispatch(CoreCommand::DismissError);
+
+        let prior_clear = self.login_form.pending_keyring_clear.take();
+        let reset_fn = Arc::clone(&self.login_form.bootstrap.clear_local_session_store);
+        let (done_tx, done_rx) = flume::bounded::<()>(1);
+        self.login_form.pending_keyring_clear = Some(done_rx);
+        cx.background_executor()
+            .spawn(async move {
+                if let Some(rx) = prior_clear {
+                    let _ = rx.recv_async().await;
+                }
+                reset_fn();
+                let _ = done_tx.send(());
+            })
+            .detach();
+
+        self.login_form.focus_initial(window, cx);
+        cx.notify();
+    }
+
+    pub fn mark_oauth_url_copied(&mut self, cx: &mut Context<Self>) {
+        self.login_form.oauth_url_copied = true;
+        self.login_form.oauth_url_copied_gen = self.login_form.oauth_url_copied_gen.wrapping_add(1);
+        let expected_gen = self.login_form.oauth_url_copied_gen;
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            bg.timer(std::time::Duration::from_secs(2)).await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.login_form.oauth_url_copied_gen == expected_gen
+                    && shell.login_form.oauth_url_copied
+                {
+                    shell.login_form.oauth_url_copied = false;
+                    cx.notify();
                 }
             });
         })
@@ -6154,10 +6311,24 @@ impl RatrixShell {
                 .attached_video_streams
                 .clear();
         }
+        // Keep `has_saved_session` synchronized immediately on Logout.
+        self.login_form.bootstrap.mark_session_cleared();
+        self.login_form.confirm_reset_store = false;
+        self.login_form.oauth_url_copied = false;
+
+        // Serialize `clear_saved_passphrase` via completion channel so an immediate re-login
+        // cannot race with the background keyring deletion.
+        let prior_clear = self.login_form.pending_keyring_clear.take();
         let clear_fn = Arc::clone(&self.login_form.bootstrap.clear_saved_passphrase);
+        let (done_tx, done_rx) = flume::bounded::<()>(1);
+        self.login_form.pending_keyring_clear = Some(done_rx);
         cx.background_executor()
             .spawn(async move {
+                if let Some(rx) = prior_clear {
+                    let _ = rx.recv_async().await;
+                }
                 clear_fn();
+                let _ = done_tx.send(());
             })
             .detach();
         self.dispatch(CoreCommand::Logout);
@@ -7737,9 +7908,7 @@ pub fn run_app_with_options(
                         });
                     }
                     CoreEvent::OpenBrowserUrl { url } => {
-                        if (url.starts_with("https://") || url.starts_with("http://127.0.0.1"))
-                            && !url.chars().any(|c| c.is_whitespace() || c.is_control())
-                        {
+                        if is_allowed_browser_url(&url) {
                             cx.update(|cx| {
                                 cx.open_url(&url);
                             });

@@ -133,13 +133,13 @@ pub async fn run_core_actor_with_cache_and_draft_sink<B: MatrixBackend>(
     );
 
     loop {
-        let mut is_hydrate_drafts = false;
+        let mut suppress_draft_sink = false;
         let outcome = tokio::select! {
             biased;
             cmd_res = endpoints.cmd_rx.recv_async() => {
                 match cmd_res {
                     Ok(cmd) => {
-                        is_hydrate_drafts = matches!(cmd, CoreCommand::HydrateRoomDrafts { .. });
+                        suppress_draft_sink = matches!(cmd, CoreCommand::HydrateRoomDrafts { .. });
                         state.reduce_command(cmd)
                     }
                     Err(_) => {
@@ -168,6 +168,12 @@ pub async fn run_core_actor_with_cache_and_draft_sink<B: MatrixBackend>(
                         ) {
                             pack_coord.clear();
                         }
+                        if matches!(
+                            bevt,
+                            BackendEvent::SessionEstablished(_) | BackendEvent::AuthFailed { .. }
+                        ) {
+                            suppress_draft_sink = true;
+                        }
                         state.reduce_backend_event(bevt)
                     }
                     Err(_) => continue,
@@ -190,7 +196,7 @@ pub async fn run_core_actor_with_cache_and_draft_sink<B: MatrixBackend>(
 
         if state.room_drafts != last_synced_drafts {
             last_synced_drafts = state.room_drafts.clone();
-            if !is_hydrate_drafts {
+            if !suppress_draft_sink {
                 if let Some(ref sink) = draft_sink {
                     let _ = sink.send_replace(last_synced_drafts.clone());
                 }
@@ -732,6 +738,8 @@ fn spawn_backend_effect<B: MatrixBackend>(
                 homeserver_input,
                 store_dir,
                 store_passphrase,
+                prompt_create,
+                generation,
             } => {
                 let hs_clone = homeserver_input.clone();
                 match backend
@@ -740,6 +748,7 @@ fn spawn_backend_effect<B: MatrixBackend>(
                             homeserver_input,
                             store_dir,
                             store_passphrase,
+                            prompt_create,
                         },
                         evt_tx.clone(),
                     )
@@ -751,7 +760,9 @@ fn spawn_backend_effect<B: MatrixBackend>(
                             .await;
                     }
                     Err(BackendError::Cancelled) => {
-                        let _ = evt_tx.send_async(BackendEvent::OAuthCancelled).await;
+                        let _ = evt_tx
+                            .send_async(BackendEvent::OAuthCancelled { generation })
+                            .await;
                     }
                     Err(err) => {
                         let _ = evt_tx
@@ -2655,6 +2666,10 @@ mod tests {
                 oauth_issuer: input
                     .contains("matrix.org")
                     .then(|| "https://account.matrix.org".to_owned()),
+                oauth_create_account_supported: input.contains("matrix.org"),
+                account_management_url: input
+                    .contains("matrix.org")
+                    .then(|| "https://account.matrix.org/account".to_owned()),
                 password_supported: !input.contains("matrix.org"),
             })
         }
@@ -6171,6 +6186,100 @@ mod tests {
             assert_eq!(sent[0].waveform, vec![100, 500, 1024]);
             assert_eq!(sent[0].reply_to_event_id.as_deref(), Some("$ev1"));
         }
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits cleanly");
+    }
+
+    #[tokio::test]
+    async fn core_actor_preserves_persisted_draft_sink_across_auth_failed_and_session_established()
+    {
+        use std::collections::BTreeMap;
+
+        use crate::domain::{RoomDraft, SecretString};
+
+        let mut initial_drafts = BTreeMap::new();
+        initial_drafts.insert(
+            "!persisted:example.org".to_owned(),
+            RoomDraft {
+                body: "keep me across restart".to_owned(),
+                reply_to_event_id: None,
+            },
+        );
+
+        let mut initial_state = AppState::empty_logged_out();
+        initial_state.room_drafts = initial_drafts.clone();
+
+        let (bridge, endpoints) = create_bridge();
+        let backend = Arc::new(MockMatrixBackend::default());
+        let (draft_tx, draft_rx) = tokio::sync::watch::channel(initial_drafts.clone());
+        let actor_handle = tokio::spawn(super::run_core_actor_with_cache_and_draft_sink(
+            initial_state,
+            Arc::clone(&backend),
+            SplitMediaCache::new_ephemeral_ram_only(),
+            endpoints,
+            Some(draft_tx),
+        ));
+
+        // 1. Failed restore emits AuthFailed -> must NOT wipe draft_sink.
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::RestoreSession {
+                store_dir: PathBuf::from("/tmp/missing"),
+                store_passphrase: SecretString::new("wrong"),
+            })
+            .await
+            .expect("send RestoreSession");
+
+        let mut saw_failed = false;
+        for _ in 0..8 {
+            if let Ok(CoreEvent::StateChanged(snap)) = bridge.evt_rx.recv_async().await {
+                if matches!(snap.auth, AuthState::Failed { .. }) {
+                    assert_eq!(snap.room_drafts, initial_drafts);
+                    saw_failed = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_failed);
+        assert!(
+            !draft_rx.has_changed().unwrap_or(false),
+            "AuthFailed must not push an overwrite to draft_sink"
+        );
+        assert_eq!(*draft_rx.borrow(), initial_drafts);
+
+        // 2. Successful OAuth login emits SessionEstablished -> must NOT wipe draft_sink.
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::StartOAuthLogin {
+                homeserver_input: "matrix.org".to_owned(),
+                store_dir: PathBuf::from("/tmp/store"),
+                store_passphrase: SecretString::new("pass"),
+                prompt_create: true,
+            })
+            .await
+            .expect("send StartOAuthLogin");
+
+        let mut saw_logged_in = false;
+        for _ in 0..8 {
+            if let Ok(CoreEvent::StateChanged(snap)) = bridge.evt_rx.recv_async().await {
+                if matches!(snap.auth, AuthState::LoggedIn(_)) {
+                    assert_eq!(snap.room_drafts, initial_drafts);
+                    saw_logged_in = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_logged_in);
+        assert!(
+            !draft_rx.has_changed().unwrap_or(false),
+            "SessionEstablished must not push an overwrite to draft_sink"
+        );
+        assert_eq!(*draft_rx.borrow(), initial_drafts);
 
         bridge
             .cmd_tx

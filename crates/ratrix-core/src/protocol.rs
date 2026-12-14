@@ -57,6 +57,7 @@ pub enum CoreCommand {
         homeserver_input: String,
         store_dir: PathBuf,
         store_passphrase: SecretString,
+        prompt_create: bool,
     },
     CancelOAuthLogin,
     Login {
@@ -460,7 +461,9 @@ pub enum BackendEvent {
         authorization_url: String,
         redirect_uri: String,
     },
-    OAuthCancelled,
+    OAuthCancelled {
+        generation: u64,
+    },
     SessionEstablished(SessionMeta),
     SessionExpired {
         reason: String,
@@ -660,6 +663,8 @@ pub enum BackendEffect {
         homeserver_input: String,
         store_dir: PathBuf,
         store_passphrase: SecretString,
+        prompt_create: bool,
+        generation: u64,
     },
     CancelOAuthLogin,
     Login {

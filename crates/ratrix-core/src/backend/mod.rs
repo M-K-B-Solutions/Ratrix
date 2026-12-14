@@ -98,6 +98,7 @@ pub struct OAuthLoginConfig {
     pub homeserver_input: String,
     pub store_dir: PathBuf,
     pub store_passphrase: SecretString,
+    pub prompt_create: bool,
 }
 
 #[derive(Debug, Clone)]

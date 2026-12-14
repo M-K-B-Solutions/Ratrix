@@ -48,6 +48,8 @@ pub struct AppState {
     pub auth: AuthState,
     #[serde(default)]
     pub auth_discovery: Option<HomeserverAuthDiscovery>,
+    #[serde(default)]
+    pub oauth_generation: u64,
     pub sync: SyncLifecycle,
     pub e2ee: E2eeBannerState,
     pub session_verified: bool,
@@ -164,6 +166,7 @@ impl AppState {
             cache_stats: CacheStats::default(),
             auth: AuthState::LoggedOut,
             auth_discovery: None,
+            oauth_generation: 0,
             sync: SyncLifecycle::Offline,
             e2ee: E2eeBannerState::Offline,
             session_verified: false,
@@ -395,6 +398,7 @@ impl AppState {
             cache_stats: CacheStats::default(),
             auth: AuthState::LoggedOut,
             auth_discovery: None,
+            oauth_generation: 0,
             sync: SyncLifecycle::Offline,
             e2ee: E2eeBannerState::Offline,
             session_verified: false,
@@ -963,6 +967,7 @@ impl AppState {
                 ReduceOutcome::changed()
             }
             CoreCommand::DiscoverHomeserverAuth { homeserver_input } => {
+                self.oauth_generation = self.oauth_generation.wrapping_add(1);
                 self.auth = AuthState::Discovering {
                     homeserver_input: homeserver_input.clone(),
                 };
@@ -979,10 +984,17 @@ impl AppState {
                 homeserver_input,
                 store_dir,
                 store_passphrase,
+                prompt_create,
             } => {
+                self.oauth_generation = self.oauth_generation.wrapping_add(1);
+                let generation = self.oauth_generation;
                 self.auth = AuthState::Authenticating {
                     homeserver_url: homeserver_input.clone(),
-                    username: "Starting OAuth 2.0 browser flow...".to_owned(),
+                    username: if prompt_create {
+                        "Starting account registration in browser...".to_owned()
+                    } else {
+                        "Starting OAuth 2.0 browser flow...".to_owned()
+                    },
                 };
                 self.sync = SyncLifecycle::Connecting;
                 self.last_error = None;
@@ -994,10 +1006,13 @@ impl AppState {
                         homeserver_input,
                         store_dir,
                         store_passphrase,
+                        prompt_create,
+                        generation,
                     },
                 )
             }
             CoreCommand::CancelOAuthLogin => {
+                self.oauth_generation = self.oauth_generation.wrapping_add(1);
                 self.auth = AuthState::LoggedOut;
                 self.sync = SyncLifecycle::Offline;
                 self.has_received_topology = false;
@@ -1014,6 +1029,7 @@ impl AppState {
                 store_dir,
                 store_passphrase,
             } => {
+                self.oauth_generation = self.oauth_generation.wrapping_add(1);
                 self.auth = AuthState::Authenticating {
                     homeserver_url: homeserver_url.clone(),
                     username: username.clone(),
@@ -1037,6 +1053,7 @@ impl AppState {
                 store_dir,
                 store_passphrase,
             } => {
+                self.oauth_generation = self.oauth_generation.wrapping_add(1);
                 self.auth = AuthState::Authenticating {
                     homeserver_url: String::new(),
                     username: "Restoring encrypted session...".to_owned(),
@@ -3328,7 +3345,10 @@ impl AppState {
                     }],
                 }
             }
-            BackendEvent::OAuthCancelled => {
+            BackendEvent::OAuthCancelled { generation } => {
+                if generation != self.oauth_generation {
+                    return ReduceOutcome::noop();
+                }
                 self.auth = AuthState::LoggedOut;
                 self.sync = SyncLifecycle::Offline;
                 self.has_received_topology = false;
@@ -3340,6 +3360,7 @@ impl AppState {
             }
             BackendEvent::SessionEstablished(meta) => {
                 let cross_signing_ready = meta.cross_signing_ready;
+                self.oauth_generation = self.oauth_generation.wrapping_add(1);
                 self.session_verified = false;
                 self.auth = AuthState::LoggedIn(meta);
                 self.auth_discovery = None;
@@ -3376,7 +3397,7 @@ impl AppState {
                 self.room_pinned_messages.clear();
                 self.loading_pinned_room_id = None;
                 self.room_notification_modes.clear();
-                self.room_drafts.clear();
+                // Preserve persisted `room_drafts` across session restore / establishment.
                 self.account_profile = None;
                 self.account_devices.clear();
                 self.loading_account_devices = false;
@@ -3415,6 +3436,7 @@ impl AppState {
                 let preserved_layout = self.layout;
                 let preserved_system = self.system;
                 let preserved_cache = self.cache;
+                let preserved_oauth_gen = self.oauth_generation.wrapping_add(1);
                 let mut preserved_stats = self.cache_stats;
                 preserved_stats.private_disk_bytes_used = 0;
                 preserved_stats.private_ram_bytes_used = 0;
@@ -3423,6 +3445,7 @@ impl AppState {
                 self.system = preserved_system;
                 self.cache = preserved_cache;
                 self.cache_stats = preserved_stats;
+                self.oauth_generation = preserved_oauth_gen;
                 let formatted = if soft_logout {
                     format!("Session expired (soft logout): {reason}")
                 } else {
@@ -3449,11 +3472,12 @@ impl AppState {
                 username,
                 reason,
             } => {
+                let formatted_reason = format_user_facing_error(&reason);
                 self.recovery_busy = false;
                 self.auth = AuthState::Failed {
                     homeserver_url,
                     username,
-                    reason: reason.clone(),
+                    reason: formatted_reason.clone(),
                 };
                 self.sync = SyncLifecycle::Offline;
                 self.session_verified = false;
@@ -3476,20 +3500,20 @@ impl AppState {
                 self.room_pinned_messages.clear();
                 self.loading_pinned_room_id = None;
                 self.room_notification_modes.clear();
-                self.room_drafts.clear();
+                // Preserve persisted `room_drafts` when login/restore fails so drafts on disk are never wiped.
                 self.account_profile = None;
                 self.account_devices.clear();
                 self.loading_account_devices = false;
                 self.ignored_users.clear();
                 self.local_typing_room_id = None;
-                self.last_error = Some(reason.clone());
+                self.last_error = Some(formatted_reason.clone());
                 self.recompute_e2ee_banner();
                 ReduceOutcome {
                     state_changed: true,
                     effects: Vec::new(),
                     edge_events: vec![CoreEvent::ErrorOccurred {
                         scope: "auth".to_owned(),
-                        message: reason,
+                        message: formatted_reason,
                     }],
                 }
             }
@@ -3497,6 +3521,7 @@ impl AppState {
                 let preserved_layout = self.layout;
                 let preserved_system = self.system;
                 let preserved_cache = self.cache;
+                let preserved_oauth_gen = self.oauth_generation.wrapping_add(1);
                 let mut preserved_stats = self.cache_stats;
                 preserved_stats.private_disk_bytes_used = 0;
                 preserved_stats.private_ram_bytes_used = 0;
@@ -3505,6 +3530,7 @@ impl AppState {
                 self.system = preserved_system;
                 self.cache = preserved_cache;
                 self.cache_stats = preserved_stats;
+                self.oauth_generation = preserved_oauth_gen;
                 ReduceOutcome::changed()
             }
             BackendEvent::SyncLifecycleChanged(lifecycle) => {
@@ -6396,6 +6422,8 @@ mod tests {
                 resolved_homeserver_url: "https://matrix-client.matrix.org".to_owned(),
                 oauth_supported: true,
                 oauth_issuer: Some("https://account.matrix.org".to_owned()),
+                oauth_create_account_supported: true,
+                account_management_url: Some("https://account.matrix.org/account".to_owned()),
                 password_supported: false,
             },
         ));
@@ -6410,6 +6438,7 @@ mod tests {
             homeserver_input: "matrix.org".to_owned(),
             store_dir: std::path::PathBuf::from("/tmp/store"),
             store_passphrase: crate::domain::SecretString::new("secret"),
+            prompt_create: false,
         });
         assert!(start_out.state_changed);
         assert!(matches!(state.sync, SyncLifecycle::Connecting));
@@ -11132,5 +11161,106 @@ mod tests {
         });
         assert!(bad_vn.effects.is_empty());
         assert!(state.last_error.is_some());
+    }
+
+    #[test]
+    fn session_established_and_auth_failed_preserve_hydrated_room_drafts() {
+        use crate::domain::RoomDraft;
+
+        let mut state = AppState::empty_logged_out();
+        let mut hydrated = BTreeMap::new();
+        hydrated.insert(
+            "!general:example.org".to_owned(),
+            RoomDraft {
+                body: "unsent launch draft".to_owned(),
+                reply_to_event_id: Some("$reply1".to_owned()),
+            },
+        );
+        state.reduce_command(CoreCommand::HydrateRoomDrafts {
+            drafts: hydrated.clone(),
+        });
+        assert_eq!(state.room_drafts, hydrated);
+
+        // AuthFailed (e.g. wrong passphrase or temporary offline restore failure) must NOT wipe drafts.
+        let fail_out = state.reduce_backend_event(BackendEvent::AuthFailed {
+            homeserver_url: "https://example.org".to_owned(),
+            username: "@alice:example.org".to_owned(),
+            reason: "Session restore failed: store error: store passphrase unlock failed: bad key"
+                .to_owned(),
+        });
+        assert!(fail_out.state_changed);
+        assert_eq!(state.room_drafts, hydrated);
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Incorrect local store passphrase")),
+            "AuthFailed should route raw backend error through format_user_facing_error"
+        );
+
+        // SessionEstablished (startup restore or login) must NOT wipe drafts.
+        let est_out = state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            homeserver_url: "https://example.org".to_owned(),
+            user_id: "@alice:example.org".to_owned(),
+            device_id: "DEV1".to_owned(),
+            cross_signing_ready: true,
+        }));
+        assert!(est_out.state_changed);
+        assert_eq!(state.room_drafts, hydrated);
+    }
+
+    #[test]
+    fn oauth_generation_guard_drops_stale_cancelled_events_and_wires_prompt_create() {
+        let mut state = AppState::empty_logged_out();
+
+        // Start OAuth attempt #1 with `prompt_create: true` (account creation).
+        let out1 = state.reduce_command(CoreCommand::StartOAuthLogin {
+            homeserver_input: "matrix.org".to_owned(),
+            store_dir: std::path::PathBuf::from("/tmp/store"),
+            store_passphrase: crate::domain::SecretString::new("secret"),
+            prompt_create: true,
+        });
+        let gen1 = match out1.effects.as_slice() {
+            [BackendEffect::StartOAuthLogin {
+                prompt_create: true,
+                generation,
+                ..
+            }] => *generation,
+            other => panic!("expected StartOAuthLogin with prompt_create=true, got {other:?}"),
+        };
+
+        // Start OAuth attempt #2 before attempt #1's cancellation arrives.
+        let out2 = state.reduce_command(CoreCommand::StartOAuthLogin {
+            homeserver_input: "matrix.org".to_owned(),
+            store_dir: std::path::PathBuf::from("/tmp/store"),
+            store_passphrase: crate::domain::SecretString::new("secret"),
+            prompt_create: false,
+        });
+        let gen2 = match out2.effects.as_slice() {
+            [BackendEffect::StartOAuthLogin {
+                prompt_create: false,
+                generation,
+                ..
+            }] => *generation,
+            other => panic!("expected StartOAuthLogin gen2, got {other:?}"),
+        };
+        assert_ne!(gen1, gen2);
+
+        state.reduce_backend_event(BackendEvent::OAuthBrowserReady {
+            homeserver_url: "https://matrix-client.matrix.org".to_owned(),
+            authorization_url: "https://account.matrix.org/authorize?state=gen2".to_owned(),
+            redirect_uri: "http://127.0.0.1:41234/oauth/callback".to_owned(),
+        });
+        assert!(matches!(state.auth, AuthState::AwaitingOAuthBrowser { .. }));
+
+        // Stale OAuthCancelled from attempt #1 must be ignored!
+        let stale = state.reduce_backend_event(BackendEvent::OAuthCancelled { generation: gen1 });
+        assert!(!stale.state_changed);
+        assert!(matches!(state.auth, AuthState::AwaitingOAuthBrowser { .. }));
+
+        // Matching-generation OAuthCancelled from attempt #2 transitions cleanly to LoggedOut.
+        let current = state.reduce_backend_event(BackendEvent::OAuthCancelled { generation: gen2 });
+        assert!(current.state_changed);
+        assert_eq!(state.auth, AuthState::LoggedOut);
     }
 }

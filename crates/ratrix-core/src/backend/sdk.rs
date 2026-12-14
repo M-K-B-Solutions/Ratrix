@@ -5,7 +5,10 @@ use std::{
     io::Read as _,
     path::{Path, PathBuf},
     pin::pin,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex as StdMutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -41,6 +44,9 @@ use matrix_sdk::{
     ruma::{
         api::{
             client::{
+                discovery::get_authorization_server_metadata::v1::{
+                    AuthorizationServerMetadata, Prompt as OAuthPrompt,
+                },
                 receipt::create_receipt::v3::ReceiptType as CreateReceiptType,
                 room::create_room::{
                     v3::{CreationContent, Request as CreateRoomApiRequest, RoomPreset},
@@ -110,9 +116,9 @@ use matrix_sdk::{
 use mime::Mime;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{watch, RwLock},
-    task::{AbortHandle, JoinHandle},
+    task::{AbortHandle, JoinHandle, JoinSet},
 };
 
 use crate::{
@@ -172,6 +178,7 @@ const VOICE_ROOM_CUSTOM_TYPE: &str = "org.matrix.msc3417.call";
 const SYNC_SHUTDOWN_GRACE_SECS: u64 = 3;
 const MAX_CACHED_UTD_EVENTS: usize = 512;
 const OAUTH_LOGIN_TIMEOUT_SECS: u64 = 300;
+const MAX_CONCURRENT_OAUTH_CALLBACK_CONNS: usize = 16;
 const PUBLIC_MEDIA_DOWNLOAD_TIMEOUT_SECS: u64 = 15;
 const SPACE_HIERARCHY_CACHE_TTL_SECS: u64 = 30;
 const SPACE_HIERARCHY_ERROR_COOLDOWN_SECS: u64 = 10;
@@ -718,8 +725,9 @@ impl SdkRuntimeMaps {
 }
 
 struct PendingOAuthState {
+    generation: u64,
     cancel_tx: watch::Sender<bool>,
-    client: Client,
+    client: Option<Client>,
     csrf_state: Option<CsrfToken>,
 }
 
@@ -776,6 +784,7 @@ impl Drop for ActiveSdkSession {
 pub struct MatrixSdkBackend {
     active: Arc<RwLock<Option<ActiveSdkSession>>>,
     pending_oauth: Arc<RwLock<Option<PendingOAuthState>>>,
+    oauth_generation: Arc<AtomicU64>,
     typing_debounce: Arc<StdMutex<HashMap<String, (bool, Instant)>>>,
 }
 
@@ -1097,112 +1106,165 @@ fn build_oauth_registration_data(
     Ok(ClientRegistrationData::from(raw_meta))
 }
 
+fn homeserver_discovery_from_oauth_metadata(
+    input: &str,
+    resolved_homeserver_url: String,
+    meta: &AuthorizationServerMetadata,
+    password_supported: bool,
+) -> HomeserverAuthDiscovery {
+    let oauth_create_account_supported =
+        meta.prompt_values_supported.contains(&OAuthPrompt::Create);
+    let account_management_url = meta
+        .account_management_uri
+        .as_ref()
+        .map(ToString::to_string);
+    HomeserverAuthDiscovery {
+        input: input.to_owned(),
+        resolved_homeserver_url,
+        oauth_supported: true,
+        oauth_issuer: Some(meta.issuer.to_string()),
+        oauth_create_account_supported,
+        account_management_url,
+        password_supported,
+    }
+}
+
+async fn handle_oauth_callback_connection(
+    mut stream: TcpStream,
+    expected_state: String,
+) -> Option<(SecretString, CallbackOutcome)> {
+    let mut buf = vec![0u8; MAX_CALLBACK_REQUEST_BYTES + 1];
+    let mut total = 0usize;
+    let read_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while total < MAX_CALLBACK_REQUEST_BYTES + 1 {
+        let n = match tokio::time::timeout_at(read_deadline, stream.read(&mut buf[total..])).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) => break,
+        };
+        total += n;
+        if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+
+    // Idle browser preconnect sockets send zero bytes and must be discarded silently.
+    if total == 0 {
+        let _ = stream.shutdown().await;
+        return None;
+    }
+
+    match parse_http_callback_request(&buf[..total]) {
+        CallbackParseResult::IgnoreProbe => {
+            let _ = stream
+                .write_all(&build_plain_http_status_response(404, "Not Found"))
+                .await;
+            let _ = stream.shutdown().await;
+            None
+        }
+        CallbackParseResult::Reject { status, reason } => {
+            let _ = stream
+                .write_all(&build_plain_http_status_response(status, reason))
+                .await;
+            let _ = stream.shutdown().await;
+            None
+        }
+        CallbackParseResult::Callback { raw_query, outcome } => {
+            let callback_state = match &outcome {
+                CallbackOutcome::Code { state, .. } => Some(state.expose()),
+                CallbackOutcome::Error { state, .. } => state.as_ref().map(SecretString::expose),
+                CallbackOutcome::MissingParams => None,
+            };
+            if !callback_state.is_some_and(|s| oauth_state_matches(s, &expected_state)) {
+                tracing::warn!(
+                    "Ignored OAuth loopback callback with missing or mismatched CSRF state"
+                );
+                let _ = stream
+                    .write_all(&build_plain_http_status_response(
+                        400,
+                        "Invalid or mismatched OAuth state",
+                    ))
+                    .await;
+                let _ = stream.shutdown().await;
+                return None;
+            }
+
+            let (ok, headline, detail) = match &outcome {
+                CallbackOutcome::Code { .. } => (
+                    true,
+                    "Return to Ratrix Desktop",
+                    "Authorization complete. You may close this tab and return to Ratrix Desktop."
+                        .to_owned(),
+                ),
+                CallbackOutcome::Error {
+                    error,
+                    error_description,
+                    ..
+                } => {
+                    let desc = error_description.as_deref().unwrap_or(error.as_str());
+                    (
+                        false,
+                        "Authorization failed",
+                        format!("Authorization was not completed: {desc}"),
+                    )
+                }
+                CallbackOutcome::MissingParams => (
+                    false,
+                    "Missing callback parameters",
+                    "Callback missing authorization parameters. Please retry in Ratrix.".to_owned(),
+                ),
+            };
+            let resp = build_monochrome_callback_html_response(ok, headline, &detail);
+            let _ = stream.write_all(&resp).await;
+            let _ = stream.shutdown().await;
+            Some((raw_query, outcome))
+        }
+    }
+}
+
 async fn wait_for_oauth_callback(
     listener: TcpListener,
     expected_state: &str,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<(SecretString, CallbackOutcome), BackendError> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(OAUTH_LOGIN_TIMEOUT_SECS);
+    let mut conn_tasks: JoinSet<Option<(SecretString, CallbackOutcome)>> = JoinSet::new();
+
     loop {
         if *cancel_rx.borrow() {
+            conn_tasks.abort_all();
             return Err(BackendError::Cancelled);
         }
-        let accept_res = tokio::select! {
+
+        tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    conn_tasks.abort_all();
+                    return Err(BackendError::Cancelled);
+                }
+            }
             _ = tokio::time::sleep_until(deadline) => {
+                conn_tasks.abort_all();
                 return Err(BackendError::Auth("OAuth browser authorization timed out".to_owned()));
             }
-            _ = cancel_rx.changed() => {
-                return Err(BackendError::Cancelled);
-            }
-            res = listener.accept() => res,
-        };
-
-        let Ok((mut stream, _addr)) = accept_res else {
-            continue;
-        };
-
-        let mut buf = vec![0u8; MAX_CALLBACK_REQUEST_BYTES + 1];
-        let mut total = 0usize;
-        let read_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while total < MAX_CALLBACK_REQUEST_BYTES + 1 {
-            let n = match tokio::time::timeout_at(read_deadline, stream.read(&mut buf[total..]))
-                .await
-            {
-                Ok(Ok(0)) | Err(_) => break,
-                Ok(Ok(n)) => n,
-                Ok(Err(_)) => break,
-            };
-            total += n;
-            if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
-                break;
-            }
-        }
-
-        match parse_http_callback_request(&buf[..total]) {
-            CallbackParseResult::IgnoreProbe => {
-                let _ = stream
-                    .write_all(&build_plain_http_status_response(404, "Not Found"))
-                    .await;
-                let _ = stream.shutdown().await;
-            }
-            CallbackParseResult::Reject { status, reason } => {
-                let _ = stream
-                    .write_all(&build_plain_http_status_response(status, reason))
-                    .await;
-                let _ = stream.shutdown().await;
-            }
-            CallbackParseResult::Callback { raw_query, outcome } => {
-                let callback_state = match &outcome {
-                    CallbackOutcome::Code { state, .. } => Some(state.expose()),
-                    CallbackOutcome::Error { state, .. } => {
-                        state.as_ref().map(SecretString::expose)
-                    }
-                    CallbackOutcome::MissingParams => None,
-                };
-                if !callback_state.is_some_and(|s| oauth_state_matches(s, expected_state)) {
-                    tracing::warn!(
-                        "Ignored OAuth loopback callback with missing or mismatched CSRF state"
-                    );
-                    let _ = stream
-                        .write_all(&build_plain_http_status_response(
-                            400,
-                            "Invalid or mismatched OAuth state",
-                        ))
-                        .await;
-                    let _ = stream.shutdown().await;
-                    continue;
+            Some(done) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {
+                if let Ok(Some(valid)) = done {
+                    conn_tasks.abort_all();
+                    return Ok(valid);
                 }
-
-                let (ok, headline, detail) = match &outcome {
-                    CallbackOutcome::Code { .. } => (
-                        true,
-                        "Return to Ratrix Desktop",
-                        "Authorization complete. You may close this tab and return to Ratrix Desktop."
-                            .to_owned(),
-                    ),
-                    CallbackOutcome::Error {
-                        error,
-                        error_description,
-                        ..
-                    } => {
-                        let desc = error_description.as_deref().unwrap_or(error.as_str());
-                        (
-                            false,
-                            "Authorization failed",
-                            format!("Authorization was not completed: {desc}"),
-                        )
+            }
+            accept_res = listener.accept() => {
+                if let Ok((stream, _addr)) = accept_res {
+                    if conn_tasks.len() < MAX_CONCURRENT_OAUTH_CALLBACK_CONNS {
+                        conn_tasks.spawn(handle_oauth_callback_connection(
+                            stream,
+                            expected_state.to_owned(),
+                        ));
+                    } else {
+                        drop(stream);
                     }
-                    CallbackOutcome::MissingParams => (
-                        false,
-                        "Missing callback parameters",
-                        "Callback missing authorization parameters. Please retry in Ratrix."
-                            .to_owned(),
-                    ),
-                };
-                let resp = build_monochrome_callback_html_response(ok, headline, &detail);
-                let _ = stream.write_all(&resp).await;
-                let _ = stream.shutdown().await;
-                return Ok((raw_query, outcome));
+                }
             }
         }
     }
@@ -1210,6 +1272,8 @@ async fn wait_for_oauth_callback(
 
 fn spawn_session_change_watcher(
     client: Client,
+    active: Arc<RwLock<Option<ActiveSdkSession>>>,
+    store_dir: PathBuf,
     persistence_guard: Arc<StdMutex<SessionPersistenceGuard>>,
     sync_shutdown_tx: watch::Sender<bool>,
     evt_tx: flume::Sender<BackendEvent>,
@@ -1224,12 +1288,35 @@ fn spawn_session_change_watcher(
                         g.mark_logged_out();
                     }
                     let _ = sync_shutdown_tx.send(true);
-                    let _ = evt_tx
-                        .send_async(BackendEvent::SessionExpired {
-                            reason: "Access and refresh tokens rejected by homeserver".to_owned(),
-                            soft_logout: data.soft_logout,
-                        })
-                        .await;
+                    let soft_logout = data.soft_logout;
+                    // Drop our own `Client` clone before spawning detached cleanup so all
+                    // SQLite file handles are released prior to deleting stale store files.
+                    drop(rx);
+                    drop(client);
+                    tokio::spawn(async move {
+                        let prev = {
+                            let mut guard = active.write().await;
+                            guard.take()
+                        };
+                        if let Some(mut session) = prev {
+                            session.stop_background_tasks().await;
+                            drop(session);
+                        }
+                        if !soft_logout {
+                            let dir = store_dir;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                clean_session_store_files(&dir);
+                            })
+                            .await;
+                        }
+                        let _ = evt_tx
+                            .send_async(BackendEvent::SessionExpired {
+                                reason: "Access and refresh tokens rejected by homeserver"
+                                    .to_owned(),
+                                soft_logout,
+                            })
+                            .await;
+                    });
                     break;
                 }
                 Ok(SessionChange::TokensRefreshed) => {
@@ -1419,6 +1506,8 @@ impl MatrixSdkBackend {
         let (sync_shutdown_tx, sync_shutdown_rx) = watch::channel(false);
         let session_change_abort = spawn_session_change_watcher(
             client.clone(),
+            Arc::clone(&self.active),
+            store_dir.clone(),
             Arc::clone(&persistence_guard),
             sync_shutdown_tx.clone(),
             evt_tx.clone(),
@@ -1463,6 +1552,13 @@ impl MatrixSdkBackend {
         });
 
         Ok(meta)
+    }
+
+    async fn clear_pending_oauth_if_generation(&self, generation: u64) {
+        let mut guard = self.pending_oauth.write().await;
+        if guard.as_ref().is_some_and(|p| p.generation == generation) {
+            *guard = None;
+        }
     }
 
     async fn stop_existing_session(&self) {
@@ -1542,13 +1638,12 @@ impl MatrixBackend for MatrixSdkBackend {
         match client.oauth().server_metadata().await {
             Ok(meta) => {
                 let password_supported = check_password_login_supported(&client).await;
-                Ok(HomeserverAuthDiscovery {
-                    input: trimmed.to_owned(),
+                Ok(homeserver_discovery_from_oauth_metadata(
+                    trimmed,
                     resolved_homeserver_url,
-                    oauth_supported: true,
-                    oauth_issuer: Some(meta.issuer.to_string()),
+                    &meta,
                     password_supported,
-                })
+                ))
             }
             Err(err) if err.is_not_supported() => {
                 let password_supported = check_password_login_supported(&client).await;
@@ -1557,10 +1652,34 @@ impl MatrixBackend for MatrixSdkBackend {
                     resolved_homeserver_url,
                     oauth_supported: false,
                     oauth_issuer: None,
+                    oauth_create_account_supported: false,
+                    account_management_url: None,
                     password_supported,
                 })
             }
-            Err(err) => Err(BackendError::Auth(format!("OAuth discovery failed: {err}"))),
+            Err(err) => {
+                // Self-hosted proxies often return non-404 errors (403/405/500/HTML) for OAuth
+                // discovery; probe legacy password login flows before failing discovery.
+                let password_supported = check_password_login_supported(&client).await;
+                if password_supported {
+                    tracing::info!(
+                        ?err,
+                        homeserver = %resolved_homeserver_url,
+                        "OAuth metadata discovery returned non-404 error; falling back to password login"
+                    );
+                    Ok(HomeserverAuthDiscovery {
+                        input: trimmed.to_owned(),
+                        resolved_homeserver_url,
+                        oauth_supported: false,
+                        oauth_issuer: None,
+                        oauth_create_account_supported: false,
+                        account_management_url: None,
+                        password_supported: true,
+                    })
+                } else {
+                    Err(BackendError::Auth(format!("OAuth discovery failed: {err}")))
+                }
+            }
         }
     }
 
@@ -1569,23 +1688,80 @@ impl MatrixBackend for MatrixSdkBackend {
         cfg: OAuthLoginConfig,
         evt_tx: flume::Sender<BackendEvent>,
     ) -> Result<SessionMeta, BackendError> {
-        self.cancel_oauth_login().await?;
+        // Register pending OAuth with a monotonic generation ID BEFORE any awaitable setup
+        // (listener bind, SDK client build, or `oauth.login().build().await`) so an early
+        // cancel cannot race past registration.
+        let generation = self.oauth_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let prior_pending = {
+            let mut guard = self.pending_oauth.write().await;
+            guard.replace(PendingOAuthState {
+                generation,
+                cancel_tx,
+                client: None,
+                csrf_state: None,
+            })
+        };
+        if let Some(prev) = prior_pending {
+            let _ = prev.cancel_tx.send(true);
+            if let (Some(prev_client), Some(prev_state)) = (prev.client, prev.csrf_state) {
+                prev_client.oauth().abort_login(&prev_state).await;
+            }
+        }
+
+        // Stop any active session and remove stale store files before opening a fresh store
+        // so a new device_id never hits `CryptoStoreError::MismatchedAccount`.
+        self.stop_existing_session().await;
+        if *cancel_rx.borrow() {
+            self.clear_pending_oauth_if_generation(generation).await;
+            return Err(BackendError::Cancelled);
+        }
 
         std::fs::create_dir_all(&cfg.store_dir)
             .map_err(|e| BackendError::Store(format!("failed to create store dir: {e}")))?;
+        let store_dir_for_clean = cfg.store_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            clean_session_store_files(&store_dir_for_clean);
+        })
+        .await;
 
-        let (listener, port) = bind_loopback_listener().await?;
+        let (listener, port) = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                self.clear_pending_oauth_if_generation(generation).await;
+                return Err(BackendError::Cancelled);
+            }
+            res = bind_loopback_listener() => match res {
+                Ok(bound) => bound,
+                Err(err) => {
+                    self.clear_pending_oauth_if_generation(generation).await;
+                    return Err(err);
+                }
+            },
+        };
         let runtime_redirect_uri = build_runtime_loopback_uri(port);
         let runtime_redirect_url = Url::parse(&runtime_redirect_uri)
             .map_err(|e| BackendError::InvalidInput(format!("invalid redirect URI: {e}")))?;
 
-        let client = build_sdk_client(
-            cfg.homeserver_input.trim(),
-            false,
-            &cfg.store_dir,
-            cfg.store_passphrase.expose(),
-        )
-        .await?;
+        let client = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                self.clear_pending_oauth_if_generation(generation).await;
+                return Err(BackendError::Cancelled);
+            }
+            res = build_sdk_client(
+                cfg.homeserver_input.trim(),
+                false,
+                &cfg.store_dir,
+                cfg.store_passphrase.expose(),
+            ) => match res {
+                Ok(client) => client,
+                Err(err) => {
+                    self.clear_pending_oauth_if_generation(generation).await;
+                    return Err(err);
+                }
+            },
+        };
 
         let resolved_homeserver_url = client.homeserver().to_string();
         let persistence_guard = Arc::new(StdMutex::new(SessionPersistenceGuard::new(
@@ -1604,41 +1780,72 @@ impl MatrixBackend for MatrixSdkBackend {
             build_oauth_registration_data(&build_registered_loopback_uri(), &client_uri)?;
         let oauth = client.oauth();
 
-        let auth_data = match oauth
-            .login(runtime_redirect_url.clone(), None, Some(portless_reg), None)
-            .build()
-            .await
-        {
-            Ok(data) => data,
-            Err(err)
-                if err
-                    .to_string()
-                    .to_ascii_lowercase()
-                    .contains("invalid_redirect_uri") =>
-            {
-                let exact_reg = build_oauth_registration_data(&runtime_redirect_uri, &client_uri)?;
-                oauth
-                    .login(runtime_redirect_url.clone(), None, Some(exact_reg), None)
-                    .build()
-                    .await
-                    .map_err(|e| BackendError::Auth(format!("OAuth login init failed: {e}")))?
+        let build_auth_fut = async {
+            let mut primary =
+                oauth.login(runtime_redirect_url.clone(), None, Some(portless_reg), None);
+            if cfg.prompt_create {
+                primary = primary.prompt(vec![OAuthPrompt::Create]);
             }
-            Err(err) => {
-                return Err(BackendError::Auth(format!(
+            match primary.build().await {
+                Ok(data) => Ok(data),
+                Err(err)
+                    if err
+                        .to_string()
+                        .to_ascii_lowercase()
+                        .contains("invalid_redirect_uri") =>
+                {
+                    let exact_reg =
+                        build_oauth_registration_data(&runtime_redirect_uri, &client_uri)?;
+                    let mut fallback =
+                        oauth.login(runtime_redirect_url.clone(), None, Some(exact_reg), None);
+                    if cfg.prompt_create {
+                        fallback = fallback.prompt(vec![OAuthPrompt::Create]);
+                    }
+                    fallback
+                        .build()
+                        .await
+                        .map_err(|e| BackendError::Auth(format!("OAuth login init failed: {e}")))
+                }
+                Err(err) => Err(BackendError::Auth(format!(
                     "OAuth login init failed: {e}",
                     e = err
-                )));
+                ))),
             }
         };
 
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        {
+        let auth_data = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                self.clear_pending_oauth_if_generation(generation).await;
+                return Err(BackendError::Cancelled);
+            }
+            res = build_auth_fut => match res {
+                Ok(data) => data,
+                Err(err) => {
+                    self.clear_pending_oauth_if_generation(generation).await;
+                    return Err(err);
+                }
+            },
+        };
+
+        let still_current = {
             let mut guard = self.pending_oauth.write().await;
-            *guard = Some(PendingOAuthState {
-                cancel_tx,
-                client: client.clone(),
-                csrf_state: Some(auth_data.state.clone()),
-            });
+            if let Some(pending) = guard.as_mut().filter(|p| p.generation == generation) {
+                if *cancel_rx.borrow() {
+                    *guard = None;
+                    false
+                } else {
+                    pending.client = Some(client.clone());
+                    pending.csrf_state = Some(auth_data.state.clone());
+                    true
+                }
+            } else {
+                false
+            }
+        };
+        if !still_current {
+            oauth.abort_login(&auth_data.state).await;
+            return Err(BackendError::Cancelled);
         }
 
         let _ = evt_tx
@@ -1651,10 +1858,7 @@ impl MatrixBackend for MatrixSdkBackend {
 
         let callback_res =
             wait_for_oauth_callback(listener, auth_data.state.secret(), cancel_rx).await;
-        {
-            let mut guard = self.pending_oauth.write().await;
-            *guard = None;
-        }
+        self.clear_pending_oauth_if_generation(generation).await;
 
         let (raw_query, outcome) = match callback_res {
             Ok(pair) => pair,
@@ -1709,8 +1913,8 @@ impl MatrixBackend for MatrixSdkBackend {
         };
         if let Some(p) = pending {
             let _ = p.cancel_tx.send(true);
-            if let Some(state) = p.csrf_state {
-                p.client.oauth().abort_login(&state).await;
+            if let (Some(client), Some(state)) = (p.client, p.csrf_state) {
+                client.oauth().abort_login(&state).await;
             }
         }
         Ok(())
@@ -1721,8 +1925,18 @@ impl MatrixBackend for MatrixSdkBackend {
         cfg: LoginConfig,
         evt_tx: flume::Sender<BackendEvent>,
     ) -> Result<SessionMeta, BackendError> {
+        let _ = self.cancel_oauth_login().await;
+        // Stop any active session and clean stale SQLite/session files before fresh login
+        // so a new device_id or account never triggers `CryptoStoreError::MismatchedAccount`.
+        self.stop_existing_session().await;
+
         std::fs::create_dir_all(&cfg.store_dir)
             .map_err(|e| BackendError::Store(format!("failed to create store dir: {e}")))?;
+        let store_dir_for_clean = cfg.store_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            clean_session_store_files(&store_dir_for_clean);
+        })
+        .await;
 
         let client = build_sdk_client(
             cfg.homeserver_url.trim(),
@@ -9954,6 +10168,122 @@ mod tests {
         assert_eq!(
             json["org.matrix.msc1767.audio"]["waveform"],
             serde_json::json!([0, 512, 1024, 1024])
+        );
+    }
+
+    #[test]
+    fn homeserver_discovery_parses_prompt_create_and_account_management_uri() {
+        let meta_with_create: AuthorizationServerMetadata =
+            serde_json::from_value(serde_json::json!({
+                "issuer": "https://account.matrix.org/",
+                "authorization_endpoint": "https://account.matrix.org/oauth2/authorize",
+                "token_endpoint": "https://account.matrix.org/oauth2/token",
+                "registration_endpoint": "https://account.matrix.org/oauth2/registration",
+                "response_types_supported": ["code"],
+                "response_modes_supported": ["query", "fragment"],
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "revocation_endpoint": "https://account.matrix.org/oauth2/revoke",
+                "code_challenge_methods_supported": ["S256"],
+                "account_management_uri": "https://account.matrix.org/account",
+                "prompt_values_supported": ["create"]
+            }))
+            .expect("deserialize metadata with create prompt");
+
+        let disc = homeserver_discovery_from_oauth_metadata(
+            "matrix.org",
+            "https://matrix-client.matrix.org".to_owned(),
+            &meta_with_create,
+            false,
+        );
+        assert!(disc.oauth_supported);
+        assert!(disc.oauth_create_account_supported);
+        assert_eq!(
+            disc.account_management_url.as_deref(),
+            Some("https://account.matrix.org/account")
+        );
+
+        let meta_without_create: AuthorizationServerMetadata =
+            serde_json::from_value(serde_json::json!({
+                "issuer": "https://auth.example.org/",
+                "authorization_endpoint": "https://auth.example.org/authorize",
+                "token_endpoint": "https://auth.example.org/token",
+                "response_types_supported": ["code"],
+                "response_modes_supported": ["query", "fragment"],
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "revocation_endpoint": "https://auth.example.org/revoke",
+                "code_challenge_methods_supported": ["S256"]
+            }))
+            .expect("deserialize metadata without create prompt");
+
+        let disc2 = homeserver_discovery_from_oauth_metadata(
+            "example.org",
+            "https://matrix.example.org".to_owned(),
+            &meta_without_create,
+            true,
+        );
+        assert!(disc2.oauth_supported);
+        assert!(!disc2.oauth_create_account_supported);
+        assert_eq!(disc2.account_management_url, None);
+    }
+
+    #[tokio::test]
+    async fn wait_for_oauth_callback_does_not_stall_on_idle_preconnect_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let server_task = tokio::spawn(async move {
+            wait_for_oauth_callback(listener, "expected-csrf-state-123", cancel_rx).await
+        });
+
+        // Open an idle browser preconnect socket that sends zero bytes and stays open.
+        let _idle_preconnect = TcpStream::connect(addr).await.expect("preconnect");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Open a second socket delivering the real OAuth redirect callback.
+        let mut callback_sock = TcpStream::connect(addr).await.expect("callback connect");
+        callback_sock
+            .write_all(
+                b"GET /oauth/callback?code=authcode999&state=expected-csrf-state-123 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+            .await
+            .expect("write callback");
+
+        let result = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("callback must complete without 5s preconnect stall")
+            .expect("join server task")
+            .expect("valid oauth callback");
+
+        assert!(matches!(result.1, CallbackOutcome::Code { .. }));
+    }
+
+    #[test]
+    fn clean_session_store_files_removes_stale_store_while_preserving_drafts_prefs() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let enc = dir.path().join(SESSION_ENVELOPE_FILENAME);
+        let crypto_db = dir.path().join("matrix-sdk-crypto.sqlite3");
+        let state_wal = dir.path().join("matrix-sdk-state.sqlite3-wal");
+        let prefs = dir.path().join("rtc_prefs.json");
+        std::fs::write(&enc, b"enc").expect("write enc");
+        std::fs::write(&crypto_db, b"db").expect("write db");
+        std::fs::write(&state_wal, b"wal").expect("write wal");
+        std::fs::write(
+            &prefs,
+            b"{\"room_drafts\":{\"!r:hs\":{\"body\":\"draft\"}}}",
+        )
+        .expect("write prefs");
+
+        clean_session_store_files(dir.path());
+
+        assert!(!enc.exists());
+        assert!(!crypto_db.exists());
+        assert!(!state_wal.exists());
+        assert!(
+            prefs.is_file(),
+            "rtc_prefs.json with room_drafts must remain intact"
         );
     }
 }
