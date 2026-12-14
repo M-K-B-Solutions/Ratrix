@@ -19,13 +19,18 @@ use cpal::{
 };
 use ratrix_media::{DecodedSoundClip, FixedStereoOutputResampler, SoundboardMixerEngine};
 
-use crate::{audio_io::resolve_cpal_output_device, error::RtcError};
+use crate::{
+    audio_io::{
+        find_enumerated_fallback_output_device, resolve_cpal_output_device,
+        stream_reopen_backoff_ms,
+    },
+    error::RtcError,
+};
 
 const CMD_RING_CAPACITY: usize = 64;
 const RECYCLE_RING_CAPACITY: usize = 256;
 const FEEDER_POLL_INTERVAL: Duration = Duration::from_millis(20);
-const STREAM_REOPEN_MAX_ATTEMPTS: usize = 4;
-const STREAM_REOPEN_DELAY_MS: u64 = 250;
+const STREAM_REOPEN_MAX_ATTEMPTS: usize = 8;
 const STREAM_REOPEN_POLL_MS: u64 = 25;
 
 enum SoundboardWorkerCmd {
@@ -46,12 +51,13 @@ enum SoundboardRtCmd {
     StopAll,
 }
 
-/// Handle to the dedicated soundboard playback thread and real-time `cpal::Stream`.
+/// Handle to the dedicated soundboard thread and real-time `cpal::Stream`.
 pub struct SoundboardPlaybackHandle {
     cmd_tx: Option<flume::Sender<SoundboardWorkerCmd>>,
     master_volume_bits: Arc<AtomicU32>,
     deafened: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -75,12 +81,14 @@ impl SoundboardPlaybackHandle {
         let master_volume_bits = Arc::new(AtomicU32::new(clamped_vol.to_bits()));
         let deafened = Arc::new(AtomicBool::new(initial_deafened));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
         let (cmd_tx, cmd_rx) = flume::bounded::<SoundboardWorkerCmd>(CMD_RING_CAPACITY);
         let (init_tx, init_rx) = flume::bounded::<Result<(), String>>(1);
 
         let vol_worker = Arc::clone(&master_volume_bits);
         let deaf_worker = Arc::clone(&deafened);
         let stop_worker = Arc::clone(&stop_flag);
+        let alive_worker = Arc::clone(&alive);
 
         let join = thread::Builder::new()
             .name("ratrix-soundboard-io".to_owned())
@@ -91,6 +99,7 @@ impl SoundboardPlaybackHandle {
                     vol_worker,
                     deaf_worker,
                     stop_worker,
+                    alive_worker,
                     init_tx,
                 );
             })
@@ -104,6 +113,7 @@ impl SoundboardPlaybackHandle {
                 master_volume_bits,
                 deafened,
                 stop_flag,
+                alive,
                 join: Some(join),
             }),
             Ok(Err(msg)) => {
@@ -148,6 +158,12 @@ impl SoundboardPlaybackHandle {
 
     pub fn set_deafened(&self, deafened: bool) {
         self.deafened.store(deafened, Ordering::Relaxed);
+    }
+
+    /// Returns `false` once the soundboard audio I/O thread has exited (e.g. unrecoverable device loss).
+    #[inline]
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
     }
 
     /// Signals non-blocking shutdown and joins the OS thread via `spawn_blocking`.
@@ -263,11 +279,19 @@ fn open_soundboard_stream_with_fallback(
         }
     }
 
-    if let Some(first_valid) = resolve_cpal_output_device(host, None) {
+    if let Some(first_valid) = find_enumerated_fallback_output_device(host) {
         return try_open_soundboard_device(&first_valid, volume_bits, deafened, stream_errored);
     }
 
     Err("no default output device for soundboard".to_owned())
+}
+
+struct AliveExitGuard(Arc<AtomicBool>);
+
+impl Drop for AliveExitGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 fn run_soundboard_io_thread(
@@ -276,8 +300,10 @@ fn run_soundboard_io_thread(
     volume_bits: Arc<AtomicU32>,
     deafened: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
     init_tx: flume::Sender<Result<(), String>>,
 ) {
+    let _alive_guard = AliveExitGuard(alive);
     let host = cpal::default_host();
     let stream_errored = Arc::new(AtomicBool::new(false));
     let opened = match open_soundboard_stream_with_fallback(
@@ -306,7 +332,8 @@ fn run_soundboard_io_thread(
 
             let mut reopened = None;
             for attempt in 1..=STREAM_REOPEN_MAX_ATTEMPTS {
-                if !sleep_interruptible(&stop_flag, STREAM_REOPEN_DELAY_MS) {
+                let delay_ms = stream_reopen_backoff_ms(attempt);
+                if !sleep_interruptible(&stop_flag, delay_ms) {
                     break;
                 }
                 match open_soundboard_stream_with_fallback(

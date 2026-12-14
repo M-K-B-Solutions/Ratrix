@@ -70,6 +70,8 @@ pub enum RtcCommand {
     SetDeafened(bool),
     SetVoiceProfile(VoiceProfile),
     SetVoiceInputMode(VoiceInputMode),
+    SetAudioInputDevice(Option<String>),
+    SetAudioOutputDevice(Option<String>),
     /// Direct software/UI PTT press/release override (in addition to `GlobalPttBackend`).
     SetPttPressed(bool),
     StartScreenshare(ScreenshareConfig),
@@ -233,6 +235,12 @@ pub enum RtcEffect {
     },
     UpdateVoiceInputMode {
         mode: VoiceInputMode,
+    },
+    RebindAudioInputDevice {
+        device: Option<String>,
+    },
+    RebindAudioOutputDevice {
+        device: Option<String>,
     },
     SetPttGate {
         pressed: bool,

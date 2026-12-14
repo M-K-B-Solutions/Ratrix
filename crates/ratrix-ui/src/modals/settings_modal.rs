@@ -18,7 +18,8 @@ use crate::{
     components::mono_slider::{render_mono_slider_bar, MonoSliderConfig},
     rtc_bridge::{
         dbfs_to_meter_fraction, filter_visible_audio_devices, format_ui_gpu_display_name,
-        RtcViewCommand, UiAudioDeviceInfo, UiEncoderBackend, UiVoiceInputMode, UiVoiceProfile,
+        RtcViewCommand, UiAudioDeviceInfo, UiEncoderBackend, UiPttConfig, UiRtcState,
+        UiVoiceInputMode, UiVoiceProfile,
     },
     shell::RatrixShell,
     style::{
@@ -183,14 +184,15 @@ pub fn render_settings_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>)
                     } else if tab == SettingsTab::Security {
                         this.on_enter_security_settings_tab(cx);
                     }
-                    if tab == SettingsTab::Audio
-                        && matches!(
+                    if tab == SettingsTab::Audio {
+                        this.dispatch_rtc(RtcViewCommand::RefreshAudioDevices);
+                        if matches!(
                             this.rtc_state().voice_input_mode,
                             UiVoiceInputMode::PushToTalk { .. }
-                        )
-                    {
-                        this.ptt_shortcut_input
-                            .update(cx, |input, cx| input.focus(window, cx));
+                        ) {
+                            this.ptt_shortcut_input
+                                .update(cx, |input, cx| input.focus(window, cx));
+                        }
                     }
                     cx.notify();
                 }),
@@ -1409,7 +1411,7 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                         .flex()
                         .flex_col()
                         .gap(px(spacing::SPACE_2))
-                        .child(mono_section_overline("VAD Activation Threshold (-80..0 dBFS)"))
+                        .child(mono_section_overline("VAD Activation Threshold (-80..-6.0 dBFS)"))
                         .child(render_mono_slider_bar(
                             MonoSliderConfig {
                                 id: "settings-vad-thresh",
@@ -1506,12 +1508,14 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                 .collect();
 
             div()
-                .pt(px(spacing::SPACE_2))
                 .flex()
                 .flex_col()
                 .gap(px(spacing::SPACE_2))
+                .child(meter_block)
+                .child(mono_hairline_h())
                 .child(
                     div()
+                        .pt(px(spacing::SPACE_1))
                         .font_family(typography::FONT_TABULAR_MONO)
                         .text_size(px(typography::TEXT_XS))
                         .text_color(mono_rgb(palette::TEXT_SECONDARY))
@@ -1602,9 +1606,13 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                         .child(
                             mono_toggle_button("settings-mode-vad", "VAD", is_vad).on_click(
                                 cx.listener(|this, _, _, _| {
-                                    this.dispatch_rtc(RtcViewCommand::SetVoiceInputMode(
-                                        UiVoiceInputMode::default(),
-                                    ));
+                                    if !matches!(
+                                        this.rtc_state().voice_input_mode,
+                                        UiVoiceInputMode::VoiceActivity { .. }
+                                    ) {
+                                        let mode = vad_mode_for_toggle(this.rtc_state());
+                                        this.dispatch_rtc(RtcViewCommand::SetVoiceInputMode(mode));
+                                    }
                                 }),
                             ),
                         )
@@ -1632,7 +1640,46 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                 )
                 .child(mode_detail),
         )
+        .child(mono_hairline_h())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .font_family(typography::FONT_UI_SANS)
+                        .text_size(px(typography::TEXT_SM))
+                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                        .child("Restore audio devices, voice profile, VAD/PTT mode, and soundboard volume to defaults."),
+                )
+                .child(
+                    mono_framed_action_button(
+                        "settings-audio-reset-defaults",
+                        "[RESET AUDIO DEFAULTS]",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let default_trigger = UiPttConfig::default().preferred_trigger;
+                        this.ptt_shortcut_input
+                            .update(cx, |inp, cx| inp.set_text(default_trigger, cx));
+                        this.dispatch_rtc(RtcViewCommand::ResetAudioDefaults);
+                    })),
+                ),
+        )
         .into_any_element()
+}
+
+/// Returns the VAD [`UiVoiceInputMode`] to activate when clicking the `VAD` mode toggle,
+/// preserving the user's configured threshold and holdover instead of resetting to defaults.
+pub(crate) fn vad_mode_for_toggle(rtc: &UiRtcState) -> UiVoiceInputMode {
+    match rtc.voice_input_mode {
+        vad @ UiVoiceInputMode::VoiceActivity { .. } => vad,
+        _ => UiVoiceInputMode::VoiceActivity {
+            threshold_dbfs: rtc.last_vad_threshold_dbfs,
+            holdover_ms: rtc.last_vad_holdover_ms,
+        },
+    }
 }
 
 fn render_account_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyElement {
@@ -2517,5 +2564,47 @@ mod tests {
         assert!(!can_submit_recovery_key("   \t\n ", false));
         assert!(!can_submit_recovery_key("EsTc-1234", true));
         assert!(can_submit_recovery_key("  EsTc-1234  ", false));
+    }
+
+    #[test]
+    fn vad_toggle_preserves_configured_threshold_and_holdover() {
+        let mut rtc = UiRtcState {
+            voice_input_mode: UiVoiceInputMode::VoiceActivity {
+                threshold_dbfs: -58.0,
+                holdover_ms: 400,
+            },
+            last_vad_threshold_dbfs: -58.0,
+            last_vad_holdover_ms: 400,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            vad_mode_for_toggle(&rtc),
+            UiVoiceInputMode::VoiceActivity {
+                threshold_dbfs: -58.0,
+                holdover_ms: 400,
+            }
+        );
+
+        // Switching away to OpenMic or PTT and back to VAD preserves -58 dBFS / 400 ms.
+        rtc.voice_input_mode = UiVoiceInputMode::OpenMic;
+        assert_eq!(
+            vad_mode_for_toggle(&rtc),
+            UiVoiceInputMode::VoiceActivity {
+                threshold_dbfs: -58.0,
+                holdover_ms: 400,
+            }
+        );
+
+        rtc.voice_input_mode = UiVoiceInputMode::PushToTalk {
+            release_delay_ms: 120,
+        };
+        assert_eq!(
+            vad_mode_for_toggle(&rtc),
+            UiVoiceInputMode::VoiceActivity {
+                threshold_dbfs: -58.0,
+                holdover_ms: 400,
+            }
+        );
     }
 }

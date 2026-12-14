@@ -37,9 +37,18 @@ use crate::{
 const RING_CAPACITY_FRAMES_48K: usize = CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize / 2; // 500 ms
 const IO_POLL_SLEEP: Duration = Duration::from_millis(4);
 const CAPTURE_CHUNK_FRAMES_48K: usize = CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize / 100; // 10 ms
-const STREAM_REOPEN_MAX_ATTEMPTS: usize = 4;
-const STREAM_REOPEN_DELAY_MS: u64 = 250;
+const STREAM_REOPEN_MAX_ATTEMPTS: usize = 8;
+const STREAM_REOPEN_BASE_DELAY_MS: u64 = 150;
+const STREAM_REOPEN_MAX_DELAY_MS: u64 = 1_500;
 const STREAM_REOPEN_POLL_MS: u64 = 25;
+
+#[inline]
+pub(crate) fn stream_reopen_backoff_ms(attempt: usize) -> u64 {
+    let shift = attempt.saturating_sub(1).min(16) as u32;
+    STREAM_REOPEN_BASE_DELAY_MS
+        .saturating_mul(1u64 << shift)
+        .min(STREAM_REOPEN_MAX_DELAY_MS)
+}
 
 /// Shared audio input/output device preference (`None` = `"System Default"`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -141,20 +150,29 @@ pub fn enumerate_cpal_audio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceI
     )
 }
 
-/// Resolves a requested `cpal` input device name with exact match -> case-insensitive substring
-/// match -> host default input device fallback -> first valid non-virtual device.
+/// Resolves a requested `cpal` input device name:
+/// - When `preferred_name` is `None` / `"System Default"`, prefers `host.default_input_device()`
+///   first before falling back to enumerated non-virtual devices.
+/// - When `preferred_name` specifies a device, matches exact -> case-insensitive substring ->
+///   default/first valid non-virtual device.
 pub(crate) fn resolve_cpal_input_device(
     host: &cpal::Host,
     preferred_name: Option<&str>,
 ) -> Option<cpal::Device> {
+    let explicit_target = preferred_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("System Default"));
+    if explicit_target.is_none() {
+        if let Some(default_dev) = host.default_input_device() {
+            return Some(default_dev);
+        }
+    }
+
     let (inputs, _) = enumerate_cpal_audio_devices();
-    let resolved = resolve_preferred_or_fallback_device(&inputs, preferred_name);
+    let resolved = resolve_preferred_or_fallback_device(&inputs, explicit_target);
     if let Some(ref res) = resolved {
         if res.fell_back {
-            if let Some(req) = preferred_name
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("System Default"))
-            {
+            if let Some(req) = explicit_target {
                 tracing::warn!(
                     requested_device = %req,
                     fallback_device = %res.name,
@@ -172,10 +190,7 @@ pub(crate) fn resolve_cpal_input_device(
             }
         }
     }
-    if let Some(req) = preferred_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("System Default"))
-    {
+    if let Some(req) = explicit_target {
         tracing::warn!(
             device = %req,
             "Requested audio input device not found in cpal host; falling back to System Default"
@@ -184,20 +199,44 @@ pub(crate) fn resolve_cpal_input_device(
     host.default_input_device()
 }
 
-/// Resolves a requested `cpal` output device name with exact match -> case-insensitive substring
-/// match -> host default output device fallback -> first valid non-virtual device.
+fn find_enumerated_fallback_input_device(host: &cpal::Host) -> Option<cpal::Device> {
+    let (inputs, _) = enumerate_cpal_audio_devices();
+    let resolved = resolve_preferred_or_fallback_device(&inputs, None)?;
+    if let Ok(devs) = host.input_devices() {
+        for dev in devs {
+            if let Ok(desc) = dev.description() {
+                if desc.name().trim().eq_ignore_ascii_case(&resolved.name) {
+                    return Some(dev);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a requested `cpal` output device name:
+/// - When `preferred_name` is `None` / `"System Default"`, prefers `host.default_output_device()`
+///   first before falling back to enumerated non-virtual devices.
+/// - When `preferred_name` specifies a device, matches exact -> case-insensitive substring ->
+///   default/first valid non-virtual device.
 pub(crate) fn resolve_cpal_output_device(
     host: &cpal::Host,
     preferred_name: Option<&str>,
 ) -> Option<cpal::Device> {
+    let explicit_target = preferred_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("System Default"));
+    if explicit_target.is_none() {
+        if let Some(default_dev) = host.default_output_device() {
+            return Some(default_dev);
+        }
+    }
+
     let (_, outputs) = enumerate_cpal_audio_devices();
-    let resolved = resolve_preferred_or_fallback_device(&outputs, preferred_name);
+    let resolved = resolve_preferred_or_fallback_device(&outputs, explicit_target);
     if let Some(ref res) = resolved {
         if res.fell_back {
-            if let Some(req) = preferred_name
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("System Default"))
-            {
+            if let Some(req) = explicit_target {
                 tracing::warn!(
                     requested_device = %req,
                     fallback_device = %res.name,
@@ -215,16 +254,28 @@ pub(crate) fn resolve_cpal_output_device(
             }
         }
     }
-    if let Some(req) = preferred_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("System Default"))
-    {
+    if let Some(req) = explicit_target {
         tracing::warn!(
             device = %req,
             "Requested audio output device not found in cpal host; falling back to System Default"
         );
     }
     host.default_output_device()
+}
+
+pub(crate) fn find_enumerated_fallback_output_device(host: &cpal::Host) -> Option<cpal::Device> {
+    let (_, outputs) = enumerate_cpal_audio_devices();
+    let resolved = resolve_preferred_or_fallback_device(&outputs, None)?;
+    if let Ok(devs) = host.output_devices() {
+        for dev in devs {
+            if let Ok(desc) = dev.description() {
+                if desc.name().trim().eq_ignore_ascii_case(&resolved.name) {
+                    return Some(dev);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Fixed-capacity pre-allocated ring buffer — zero heap allocations during push/pop.
@@ -316,6 +367,28 @@ impl Drop for ThreadAudioStopper {
 }
 
 impl LocalAudioDevice for CpalAudioDevice {
+    fn reports_device_loss(&self) -> bool {
+        true
+    }
+
+    fn set_input_device(&self, device: Option<String>) {
+        self.selection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .input_device = device
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+    }
+
+    fn set_output_device(&self, device: Option<String>) {
+        self.selection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .output_device = device
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+    }
+
     async fn start_mic_capture(
         &self,
         target_channels: AudioChannels,
@@ -488,7 +561,7 @@ fn open_input_stream_with_fallback(
         }
     }
 
-    if let Some(first_valid) = resolve_cpal_input_device(host, None) {
+    if let Some(first_valid) = find_enumerated_fallback_input_device(host) {
         return try_open_input_device(&first_valid, ring, stream_errored);
     }
 
@@ -559,7 +632,7 @@ fn open_output_stream_with_fallback(
         }
     }
 
-    if let Some(first_valid) = resolve_cpal_output_device(host, None) {
+    if let Some(first_valid) = find_enumerated_fallback_output_device(host) {
         return try_open_output_device(&first_valid, ring, output_muted, stream_errored);
     }
 
@@ -615,7 +688,8 @@ fn run_mic_thread(
 
             let mut reopened = None;
             for attempt in 1..=STREAM_REOPEN_MAX_ATTEMPTS {
-                if !sleep_interruptible(&stop_flag, STREAM_REOPEN_DELAY_MS) || tx.is_closed() {
+                let delay_ms = stream_reopen_backoff_ms(attempt);
+                if !sleep_interruptible(&stop_flag, delay_ms) || tx.is_closed() {
                     break;
                 }
                 match open_input_stream_with_fallback(
@@ -758,7 +832,8 @@ fn run_playback_thread(
 
             let mut reopened = None;
             for attempt in 1..=STREAM_REOPEN_MAX_ATTEMPTS {
-                if !sleep_interruptible(&stop_flag, STREAM_REOPEN_DELAY_MS) {
+                let delay_ms = stream_reopen_backoff_ms(attempt);
+                if !sleep_interruptible(&stop_flag, delay_ms) {
                     break;
                 }
                 match open_output_stream_with_fallback(
@@ -995,4 +1070,15 @@ where
             None,
         )
         .map_err(|e| format!("build_output_stream failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stream_reopen_backoff_ms;
+
+    #[test]
+    fn stream_reopen_backoff_is_monotonic_and_bounded() {
+        let seq: Vec<u64> = (1..=8).map(stream_reopen_backoff_ms).collect();
+        assert_eq!(seq, vec![150, 300, 600, 1_200, 1_500, 1_500, 1_500, 1_500]);
+    }
 }
