@@ -35,7 +35,7 @@ use matrix_sdk::{
     notification_settings::{
         IsEncrypted, IsOneToOne, RoomNotificationMode as SdkRoomNotificationMode,
     },
-    reqwest::{Response as ReqwestResponse, Url},
+    reqwest::Url,
     room::{
         edit::EditedContent,
         reply::{EnforceThread, Reply},
@@ -56,10 +56,11 @@ use matrix_sdk::{
                 session::get_login_types::v3::LoginType,
                 space::get_hierarchy::v1 as space_hierarchy_v1,
                 sync::sync_events::msc4186 as sliding_sync_v5,
+                typing::create_typing_event::v3 as create_typing_event_v3,
                 uiaa,
             },
             error::ErrorKind,
-            Metadata, SupportedVersions,
+            SupportedVersions,
         },
         events::{
             call::member::CallMemberEventContent,
@@ -183,6 +184,7 @@ const PUBLIC_MEDIA_DOWNLOAD_TIMEOUT_SECS: u64 = 15;
 const SPACE_HIERARCHY_CACHE_TTL_SECS: u64 = 30;
 const SPACE_HIERARCHY_ERROR_COOLDOWN_SECS: u64 = 10;
 const TYPING_DEBOUNCE_WINDOW: Duration = Duration::from_secs(4);
+const TYPING_SERVER_TTL: Duration = Duration::from_secs(30);
 const MAX_RECEIPT_EVENTS_PER_ROOM: usize = 64;
 const TOPOLOGY_BURST_MIN_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_MEMBER_DISPLAY_NAME_CACHE_ENTRIES: usize = 2048;
@@ -199,6 +201,21 @@ const UTD_RETRY_TRACKER_MAX_ENTRIES: usize = 512;
 #[inline]
 fn is_voice_room_type(room_type: Option<&RoomType>) -> bool {
     room_type.is_some_and(|rt| rt.as_str() == VOICE_ROOM_CUSTOM_TYPE)
+}
+
+fn build_typing_request(
+    user_id: OwnedUserId,
+    room_id: OwnedRoomId,
+    typing: bool,
+) -> create_typing_event_v3::Request {
+    let state = if typing {
+        create_typing_event_v3::Typing::Yes(create_typing_event_v3::TypingInfo::new(
+            TYPING_SERVER_TTL,
+        ))
+    } else {
+        create_typing_event_v3::Typing::No
+    };
+    create_typing_event_v3::Request::new(user_id, room_id, state)
 }
 
 #[inline]
@@ -4061,28 +4078,31 @@ impl MatrixBackend for MatrixSdkBackend {
                 }
             }
 
-            let mut last_read_event_id = room
+            let fully_read_eid = room
                 .account_data_static::<FullyReadEventContent>()
                 .await
                 .ok()
                 .flatten()
                 .and_then(|raw| raw.deserialize().ok())
                 .map(|ev| ev.content.event_id.to_string());
-            if last_read_event_id.is_none() {
-                if let Some(me) = client.user_id() {
-                    if let Ok(Some((eid, _))) = room
-                        .load_user_receipt(ReceiptType::Read, &ReceiptThread::Unthreaded, me)
-                        .await
-                    {
-                        last_read_event_id = Some(eid.to_string());
-                    } else if let Ok(Some((eid, _))) = room
-                        .load_user_receipt(ReceiptType::ReadPrivate, &ReceiptThread::Unthreaded, me)
-                        .await
-                    {
-                        last_read_event_id = Some(eid.to_string());
-                    }
+            let mut public_read: Option<(String, Option<u64>)> = None;
+            let mut private_read: Option<(String, Option<u64>)> = None;
+            if let Some(me) = client.user_id() {
+                if let Ok(Some((eid, receipt))) = room
+                    .load_user_receipt(ReceiptType::Read, &ReceiptThread::Unthreaded, me)
+                    .await
+                {
+                    public_read = Some((eid.to_string(), receipt.ts.map(|t| u64::from(t.0))));
+                }
+                if let Ok(Some((eid, receipt))) = room
+                    .load_user_receipt(ReceiptType::ReadPrivate, &ReceiptThread::Unthreaded, me)
+                    .await
+                {
+                    private_read = Some((eid.to_string(), receipt.ts.map(|t| u64::from(t.0))));
                 }
             }
+            let last_read_event_id =
+                resolve_newer_last_read_event_id(&items, fully_read_eid, public_read, private_read);
             if let Some(last_read) = last_read_event_id {
                 let _ = evt_tx
                     .send_async(BackendEvent::RoomReadStateUpdated {
@@ -5081,10 +5101,16 @@ impl MatrixBackend for MatrixSdkBackend {
             let parsed_room = RoomId::parse(&room_id_for_call).map_err(|e| {
                 BackendError::InvalidInput(format!("invalid room_id `{room_id_for_call}`: {e}"))
             })?;
-            let room = client
+            let _room = client
                 .get_room(&parsed_room)
                 .ok_or_else(|| BackendError::RoomNotFound(room_id_for_call.clone()))?;
-            room.typing_notice(typing)
+            let own_user = client
+                .user_id()
+                .ok_or(BackendError::NotAuthenticated)?
+                .to_owned();
+            let req = build_typing_request(own_user, parsed_room, typing);
+            client
+                .send(req)
                 .await
                 .map_err(|e| BackendError::Protocol(e.to_string()))?;
             Ok(())
@@ -5103,50 +5129,8 @@ impl MatrixBackend for MatrixSdkBackend {
         room_id: &str,
         event_id: Option<&str>,
     ) -> Result<Option<String>, BackendError> {
-        let room_id_owned = room_id.trim().to_owned();
-        let event_id_owned = event_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        self.with_client(|client, maps, evt_tx, _hs| async move {
-            let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
-                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
-            })?;
-            let room = client
-                .get_room(&parsed_room)
-                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
-
-            let target_event_id: Option<OwnedEventId> = match event_id_owned {
-                Some(raw) => Some(EventId::parse(&raw).map_err(|e| {
-                    BackendError::InvalidInput(format!("invalid event_id `{raw}`: {e}"))
-                })?),
-                None => room.latest_event().event_id(),
-            };
-
-            let Some(eid) = target_event_id else {
-                return Ok(None);
-            };
-
-            room.send_single_receipt(
-                CreateReceiptType::Read,
-                ReceiptThread::Unthreaded,
-                eid.clone(),
-            )
+        self.mark_room_as_read_with_receipt_kind(room_id, event_id, false)
             .await
-            .map_err(|e| BackendError::Protocol(e.to_string()))?;
-
-            let _ = room
-                .send_single_receipt(
-                    CreateReceiptType::FullyRead,
-                    ReceiptThread::Unthreaded,
-                    eid.clone(),
-                )
-                .await;
-
-            emit_topology_snapshot(&client, &maps, &evt_tx).await;
-            Ok(Some(eid.to_string()))
-        })
-        .await
     }
 
     async fn search_room_messages(
@@ -5716,6 +5700,162 @@ impl MatrixBackend for MatrixSdkBackend {
             Ok(false)
         })
         .await
+    }
+}
+
+impl MatrixSdkBackend {
+    async fn mark_room_as_read_with_receipt_kind(
+        &self,
+        room_id: &str,
+        event_id: Option<&str>,
+        private_receipt: bool,
+    ) -> Result<Option<String>, BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        let event_id_owned = event_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+
+            let target_event_id: Option<OwnedEventId> = match event_id_owned {
+                Some(raw) => Some(EventId::parse(&raw).map_err(|e| {
+                    BackendError::InvalidInput(format!("invalid event_id `{raw}`: {e}"))
+                })?),
+                None => room.latest_event().event_id(),
+            };
+
+            let Some(eid) = target_event_id else {
+                return Ok(None);
+            };
+
+            room.send_single_receipt(
+                read_receipt_type(private_receipt),
+                ReceiptThread::Unthreaded,
+                eid.clone(),
+            )
+            .await
+            .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            let _ = room
+                .send_single_receipt(
+                    CreateReceiptType::FullyRead,
+                    ReceiptThread::Unthreaded,
+                    eid.clone(),
+                )
+                .await;
+
+            Ok(Some(eid.to_string()))
+        })
+        .await
+    }
+}
+
+#[inline]
+fn read_receipt_type(private_receipt: bool) -> CreateReceiptType {
+    if private_receipt {
+        CreateReceiptType::ReadPrivate
+    } else {
+        CreateReceiptType::Read
+    }
+}
+
+fn resolve_newer_last_read_event_id(
+    items: &[TimelineEventItem],
+    fully_read: Option<String>,
+    public_read: Option<(String, Option<u64>)>,
+    private_read: Option<(String, Option<u64>)>,
+) -> Option<String> {
+    let newer_receipt = match (public_read, private_read) {
+        (Some((pub_id, pub_ts)), Some((priv_id, priv_ts))) => {
+            let pub_pos = items.iter().position(|i| i.event_id == pub_id);
+            let priv_pos = items.iter().position(|i| i.event_id == priv_id);
+            match (pub_pos, priv_pos) {
+                (Some(a), Some(b)) => {
+                    if b > a {
+                        Some(priv_id)
+                    } else {
+                        Some(pub_id)
+                    }
+                }
+                (None, Some(_)) => Some(priv_id),
+                (Some(_), None) => Some(pub_id),
+                (None, None) => match (pub_ts, priv_ts) {
+                    (Some(a), Some(b)) if b > a => Some(priv_id),
+                    (None, Some(_)) => Some(priv_id),
+                    _ => Some(pub_id),
+                },
+            }
+        }
+        (Some((id, _)), None) | (None, Some((id, _))) => Some(id),
+        (None, None) => None,
+    };
+
+    match (fully_read, newer_receipt) {
+        (Some(fr), Some(rc)) => {
+            if fr == rc {
+                return Some(fr);
+            }
+            let fr_pos = items.iter().position(|i| i.event_id == fr);
+            let rc_pos = items.iter().position(|i| i.event_id == rc);
+            match (fr_pos, rc_pos) {
+                (Some(a), Some(b)) => {
+                    if b >= a {
+                        Some(rc)
+                    } else {
+                        Some(fr)
+                    }
+                }
+                (None, Some(_)) => Some(rc),
+                (Some(_), None) => Some(fr),
+                (None, None) => Some(rc),
+            }
+        }
+        (Some(fr), None) => Some(fr),
+        (None, Some(rc)) => Some(rc),
+        (None, None) => None,
+    }
+}
+
+async fn emit_initial_room_notification_modes(
+    client: &Client,
+    evt_tx: &flume::Sender<BackendEvent>,
+) {
+    let settings = client.notification_settings().await;
+    for room in client.rooms() {
+        if room.state() != RoomState::Joined || room.is_space() {
+            continue;
+        }
+        let sdk_mode = match settings
+            .get_user_defined_room_notification_mode(room.room_id())
+            .await
+        {
+            Some(mode) => mode,
+            None => {
+                let is_encrypted = IsEncrypted::from(matches!(
+                    room.encryption_state(),
+                    EncryptionState::Encrypted
+                ));
+                let is_one_to_one = IsOneToOne::from(
+                    room.is_direct().await.unwrap_or(false) || room.active_members_count() == 2,
+                );
+                settings
+                    .get_default_room_notification_mode(is_encrypted, is_one_to_one)
+                    .await
+            }
+        };
+        let mode = map_sdk_notification_mode(sdk_mode);
+        let _ = evt_tx
+            .send_async(BackendEvent::RoomNotificationModeUpdated {
+                room_id: room.room_id().to_string(),
+                mode,
+            })
+            .await;
     }
 }
 
@@ -6782,6 +6922,7 @@ async fn run_native_sliding_sync_loop(
                         if !first_sync_logged {
                             first_sync_logged = true;
                             tracing::info!("Initial Matrix sync topology ready");
+                            emit_initial_room_notification_modes(client, evt_tx).await;
                         }
                         emit_initial_image_packs(client, maps, evt_tx).await;
                         emit_encryption_status(client, evt_tx).await;
@@ -6903,6 +7044,7 @@ async fn run_legacy_sync_v2_loop(
                 if !first_sync_logged {
                     first_sync_logged = true;
                     tracing::info!("Initial Matrix sync topology ready");
+                    emit_initial_room_notification_modes(client, evt_tx).await;
                 }
                 emit_initial_image_packs(client, maps, evt_tx).await;
                 emit_encryption_status(client, evt_tx).await;
@@ -8790,6 +8932,7 @@ async fn emit_account_pack_content(
     }
 }
 
+#[cfg(test)]
 fn build_mxc_download_url(
     homeserver: &Url,
     mxc_uri: &MxcUri,
@@ -8830,8 +8973,9 @@ fn build_mxc_download_url(
     Ok(url)
 }
 
+#[cfg(test)]
 async fn read_bounded_response_bytes(
-    mut resp: ReqwestResponse,
+    mut resp: matrix_sdk::reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, BackendError> {
     let status = resp.status();
@@ -8875,30 +9019,23 @@ async fn stream_bounded_mxc_download(
     mxc_uri: &MxcUri,
     max_bytes: usize,
 ) -> Result<Vec<u8>, BackendError> {
-    let supported_versions = client
-        .supported_versions()
-        .await
-        .map_err(|e| BackendError::Protocol(e.to_string()))?;
-    let use_auth =
-        matrix_sdk::ruma::api::client::authenticated_media::get_content::v1::Request::PATH_BUILDER
-            .is_supported(&supported_versions);
-    let url = build_mxc_download_url(&client.homeserver(), mxc_uri, use_auth)?;
-    let mut req = client
-        .http_client()
-        .raw()
-        .get(url)
-        .timeout(Duration::from_secs(PUBLIC_MEDIA_DOWNLOAD_TIMEOUT_SECS));
-    if use_auth {
-        let token = client
-            .access_token()
-            .ok_or(BackendError::NotAuthenticated)?;
-        req = req.bearer_auth(token);
+    let request = MediaRequestParameters {
+        source: MediaSource::Plain(mxc_uri.to_owned()),
+        format: MediaFormat::File,
+    };
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(PUBLIC_MEDIA_DOWNLOAD_TIMEOUT_SECS),
+        client.media().get_media_content(&request, true),
+    )
+    .await
+    .map_err(|_| BackendError::Protocol("public media request timed out".to_owned()))?
+    .map_err(|e| BackendError::Protocol(format!("public media request failed: {e}")))?;
+    if bytes.len() > max_bytes {
+        return Err(BackendError::InvalidInput(format!(
+            "Downloaded media exceeds maximum allowed size ({max_bytes} bytes)"
+        )));
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| BackendError::Protocol(format!("public media request failed: {e}")))?;
-    read_bounded_response_bytes(resp, max_bytes).await
+    Ok(bytes)
 }
 
 fn sniff_media_mime(bytes: &[u8]) -> &'static str {
@@ -10284,6 +10421,70 @@ mod tests {
         assert!(
             prefs.is_file(),
             "rtc_prefs.json with room_drafts must remain intact"
+        );
+    }
+
+    #[test]
+    fn typing_request_sets_30s_ttl_and_read_receipt_helpers_resolve_newer_event() {
+        assert!(TYPING_DEBOUNCE_WINDOW < Duration::from_secs(15));
+        assert!(Duration::from_secs(15) < TYPING_SERVER_TTL);
+        assert_eq!(TYPING_SERVER_TTL, Duration::from_secs(30));
+
+        let uid = matrix_sdk::ruma::user_id!("@alice:matrix.org").to_owned();
+        let rid = matrix_sdk::ruma::room_id!("!room1:matrix.org").to_owned();
+
+        let yes_req = build_typing_request(uid.clone(), rid.clone(), true);
+        match yes_req.state {
+            create_typing_event_v3::Typing::Yes(info) => {
+                assert_eq!(info.timeout, Duration::from_secs(30));
+            }
+            other => panic!("expected Typing::Yes(30s), got {other:?}"),
+        }
+
+        let no_req = build_typing_request(uid, rid, false);
+        assert!(matches!(no_req.state, create_typing_event_v3::Typing::No));
+
+        assert_eq!(read_receipt_type(true), CreateReceiptType::ReadPrivate);
+        assert_eq!(read_receipt_type(false), CreateReceiptType::Read);
+
+        let mk_item = |eid: &str| TimelineEventItem {
+            event_id: eid.to_owned(),
+            room_id: "!r:hs".to_owned(),
+            sender: "@bob:hs".to_owned(),
+            sender_display_name: None,
+            timestamp_ms: 1000,
+            formatted_time: "00:00:01".to_owned(),
+            payload: TimelinePayload::Text {
+                body: "hi".to_owned(),
+                inline_emotes: BTreeMap::new(),
+            },
+            in_reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: Vec::new(),
+            is_encrypted: false,
+            delivery: DeliveryState::Sent,
+            is_edited: false,
+            latest_edit_ts_ms: None,
+        };
+        let items = vec![mk_item("$e1"), mk_item("$e2"), mk_item("$e3")];
+        assert_eq!(
+            resolve_newer_last_read_event_id(
+                &items,
+                Some("$e1".to_owned()),
+                Some(("$e2".to_owned(), Some(100))),
+                Some(("$e3".to_owned(), Some(200))),
+            ),
+            Some("$e3".to_owned())
+        );
+        assert_eq!(
+            resolve_newer_last_read_event_id(
+                &items,
+                Some("$e3".to_owned()),
+                Some(("$e1".to_owned(), Some(100))),
+                None,
+            ),
+            Some("$e3".to_owned())
         );
     }
 }

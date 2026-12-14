@@ -1431,6 +1431,7 @@ fn spawn_backend_effect<B: MatrixBackend>(
                 reply_to_event_id,
                 thread_root_event_id,
             } => {
+                let is_thread_reply = thread_root_event_id.is_some();
                 match backend
                     .send_message(SendMessageRequest {
                         room_id: room_id.clone(),
@@ -1450,16 +1451,18 @@ fn spawn_backend_effect<B: MatrixBackend>(
                                 event_id: event_id.clone(),
                             })
                             .await;
-                        if let Ok(Some(confirmed)) =
-                            backend.mark_room_as_read(&room_id, Some(&event_id)).await
-                        {
-                            let _ = evt_tx
-                                .send_async(BackendEvent::RoomReadStateUpdated {
-                                    room_id,
-                                    last_read_event_id: Some(confirmed),
-                                    receipts_by_event: None,
-                                })
-                                .await;
+                        if !is_thread_reply {
+                            if let Ok(Some(confirmed)) =
+                                backend.mark_room_as_read(&room_id, Some(&event_id)).await
+                            {
+                                let _ = evt_tx
+                                    .send_async(BackendEvent::RoomReadStateUpdated {
+                                        room_id,
+                                        last_read_event_id: Some(confirmed),
+                                        receipts_by_event: None,
+                                    })
+                                    .await;
+                            }
                         }
                     }
                     Err(err) => {
@@ -1483,6 +1486,7 @@ fn spawn_backend_effect<B: MatrixBackend>(
                 height,
                 thread_root_event_id,
             } => {
+                let is_thread_reply = thread_root_event_id.is_some();
                 match backend
                     .send_sticker(SendStickerRequest {
                         room_id: room_id.clone(),
@@ -1504,16 +1508,18 @@ fn spawn_backend_effect<B: MatrixBackend>(
                                 event_id: event_id.clone(),
                             })
                             .await;
-                        if let Ok(Some(confirmed)) =
-                            backend.mark_room_as_read(&room_id, Some(&event_id)).await
-                        {
-                            let _ = evt_tx
-                                .send_async(BackendEvent::RoomReadStateUpdated {
-                                    room_id,
-                                    last_read_event_id: Some(confirmed),
-                                    receipts_by_event: None,
-                                })
-                                .await;
+                        if !is_thread_reply {
+                            if let Ok(Some(confirmed)) =
+                                backend.mark_room_as_read(&room_id, Some(&event_id)).await
+                            {
+                                let _ = evt_tx
+                                    .send_async(BackendEvent::RoomReadStateUpdated {
+                                        room_id,
+                                        last_read_event_id: Some(confirmed),
+                                        receipts_by_event: None,
+                                    })
+                                    .await;
+                            }
                         }
                     }
                     Err(err) => {
@@ -1703,9 +1709,10 @@ fn spawn_backend_effect<B: MatrixBackend>(
                 let f_seed = filename.clone();
                 let m_seed = mime_type.clone();
                 let b_seed = Arc::clone(&bytes);
+                let is_thread_reply = thread_root_event_id.is_some();
                 match backend
                     .send_attachment(SendAttachmentRequest {
-                        room_id,
+                        room_id: room_id.clone(),
                         filename,
                         mime_type,
                         bytes,
@@ -1718,14 +1725,28 @@ fn spawn_backend_effect<B: MatrixBackend>(
                             && b_seed.len() <= MAX_PRIVATE_IMAGE_PREVIEW_BYTES
                         {
                             let cache_for_seed = Arc::clone(&media_cache);
+                            let e_seed = event_id.clone();
                             if let Ok(stats) = tokio::task::spawn_blocking(move || {
                                 cache_for_seed
-                                    .put_private(&r_seed, &event_id, &f_seed, &m_seed, &b_seed)
+                                    .put_private(&r_seed, &e_seed, &f_seed, &m_seed, &b_seed)
                             })
                             .await
                             {
                                 let _ = evt_tx
                                     .send_async(BackendEvent::CacheStatsUpdated(stats))
+                                    .await;
+                            }
+                        }
+                        if !is_thread_reply {
+                            if let Ok(Some(confirmed)) =
+                                backend.mark_room_as_read(&room_id, Some(&event_id)).await
+                            {
+                                let _ = evt_tx
+                                    .send_async(BackendEvent::RoomReadStateUpdated {
+                                        room_id,
+                                        last_read_event_id: Some(confirmed),
+                                        receipts_by_event: None,
+                                    })
                                     .await;
                             }
                         }
@@ -1759,7 +1780,7 @@ fn spawn_backend_effect<B: MatrixBackend>(
                 };
                 match backend
                     .send_voice_note(SendVoiceNoteRequest {
-                        room_id,
+                        room_id: room_id.clone(),
                         filename,
                         mime_type,
                         duration_ms,
@@ -1772,9 +1793,10 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     Ok(event_id) => {
                         if let Some(b_seed) = d_seed {
                             let cache_for_seed = Arc::clone(&media_cache);
+                            let e_seed = event_id.clone();
                             if let Ok(stats) = tokio::task::spawn_blocking(move || {
                                 cache_for_seed
-                                    .put_private(&r_seed, &event_id, &f_seed, &m_seed, &b_seed)
+                                    .put_private(&r_seed, &e_seed, &f_seed, &m_seed, &b_seed)
                             })
                             .await
                             {
@@ -1782,6 +1804,17 @@ fn spawn_backend_effect<B: MatrixBackend>(
                                     .send_async(BackendEvent::CacheStatsUpdated(stats))
                                     .await;
                             }
+                        }
+                        if let Ok(Some(confirmed)) =
+                            backend.mark_room_as_read(&room_id, Some(&event_id)).await
+                        {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::RoomReadStateUpdated {
+                                    room_id,
+                                    last_read_event_id: Some(confirmed),
+                                    receipts_by_event: None,
+                                })
+                                .await;
                         }
                     }
                     Err(err) => {

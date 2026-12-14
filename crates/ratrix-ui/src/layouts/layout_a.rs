@@ -53,10 +53,13 @@ pub fn render_layout_a(
 
     let space_has_attention = |space: &SpaceItem| -> bool {
         (space.is_synthetic_dm_bucket && has_pending_invites)
-            || state
-                .rooms
-                .iter()
-                .any(|r| r.space_id == space.id && (r.unread_count > 0 || r.is_invited))
+            || state.rooms.iter().any(|r| {
+                r.space_id == space.id
+                    && (r.is_invited
+                        || (r.unread_count > 0
+                            && state.room_notification_mode_for(&r.id)
+                                != RoomNotificationMode::Muted))
+            })
     };
 
     let render_space_tile = |space: &SpaceItem| -> AnyElement {

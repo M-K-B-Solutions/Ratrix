@@ -161,6 +161,7 @@ enum ActiveModal {
 
 const TYPING_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const TYPING_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
+const REMOTE_TYPING_EXPIRY_TTL: Duration = Duration::from_secs(35);
 
 /// Returns `true` when the main composer should dispatch an outbound `SetTyping { typing: true }`
 /// heartbeat for `active_room_id`.
@@ -849,9 +850,13 @@ pub struct RatrixShell {
     pub main_mention_autocomplete: AutocompleteState,
     pub thread_autocomplete: AutocompleteState,
     mention_members_fetched_rooms: HashSet<String>,
+    avatar_members_fetched_rooms: HashSet<String>,
     local_typing_room_id: Option<String>,
     last_typing_sent_at: Option<Instant>,
     typing_idle_generation: u64,
+    typing_expiry_generation: u64,
+    auto_read_generation: u64,
+    auto_read_last_dispatched: Option<(String, String)>,
     pub composer_input: Entity<MonoTextInput>,
     pub thread_composer_input: Entity<MonoTextInput>,
     pub staged_attachments: StagedAttachmentQueue,
@@ -1050,6 +1055,7 @@ impl RatrixShell {
                 shell.main_timeline_scrolled_up = event.is_scrolled;
                 if !event.is_scrolled {
                     shell.main_unread_while_scrolled = 0;
+                    shell.schedule_auto_mark_room_read(cx);
                 }
                 if event.is_scrolled && event.visible_range.start == 0 {
                     let room_id = shell.state.active_room_id.clone();
@@ -1764,9 +1770,13 @@ impl RatrixShell {
             main_mention_autocomplete: AutocompleteState::default(),
             thread_autocomplete: AutocompleteState::default(),
             mention_members_fetched_rooms: HashSet::new(),
+            avatar_members_fetched_rooms: HashSet::new(),
             local_typing_room_id: None,
             last_typing_sent_at: None,
             typing_idle_generation: 0,
+            typing_expiry_generation: 0,
+            auto_read_generation: 0,
+            auto_read_last_dispatched: None,
             composer_input,
             thread_composer_input,
             staged_attachments: StagedAttachmentQueue::default(),
@@ -3512,6 +3522,7 @@ impl RatrixShell {
             &next_main_fps,
             self.prev_main_has_typing_strip,
             next_has_typing_strip,
+            self.state.auth.user_id(),
         );
         self.main_timeline_scrolled_up = anchor.scrolled_up;
         self.main_unread_while_scrolled = anchor.unread_while_scrolled;
@@ -3801,6 +3812,21 @@ impl RatrixShell {
             self.private_image_assets.clear_all(Some(window), cx);
         }
         self.sync_timeline_lists();
+        self.schedule_auto_mark_room_read(cx);
+        if !self.state.active_room_id.trim().is_empty()
+            && !self.state.active_room().is_some_and(|r| r.is_invited)
+            && self
+                .state
+                .room_members_for(&self.state.active_room_id)
+                .is_none()
+            && self
+                .avatar_members_fetched_rooms
+                .insert(self.state.active_room_id.clone())
+        {
+            self.dispatch(CoreCommand::FetchRoomMembers {
+                room_id: self.state.active_room_id.clone(),
+            });
+        }
 
         let resolved_sb = self.state.resolved_soundboard_for_active_room();
         if self
@@ -3843,6 +3869,9 @@ impl RatrixShell {
             self.main_mention_autocomplete = AutocompleteState::default();
             self.thread_autocomplete = AutocompleteState::default();
             self.mention_members_fetched_rooms.clear();
+            self.avatar_members_fetched_rooms.clear();
+            self.auto_read_generation = self.auto_read_generation.wrapping_add(1);
+            self.auto_read_last_dispatched = None;
             self.local_typing_room_id = None;
             self.last_typing_sent_at = None;
             self.typing_idle_generation = self.typing_idle_generation.wrapping_add(1);
@@ -3879,6 +3908,24 @@ impl RatrixShell {
             self.room_modal_form.reset(cx);
             self.clear_gpu_resources(Some(window), cx);
             self.login_form.focus_initial(window, cx);
+        }
+
+        if !self.state.typing_users.is_empty() {
+            self.typing_expiry_generation = self.typing_expiry_generation.wrapping_add(1);
+            let generation = self.typing_expiry_generation;
+            let bg = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| {
+                bg.timer(REMOTE_TYPING_EXPIRY_TTL).await;
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.typing_expiry_generation == generation
+                        && Arc::make_mut(&mut shell.state)
+                            .prune_expired_typing_users(Instant::now(), REMOTE_TYPING_EXPIRY_TTL)
+                    {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
 
         cx.notify();
@@ -5316,8 +5363,7 @@ impl RatrixShell {
         }
     }
 
-    fn on_main_composer_text_changed(&mut self, cx: &mut Context<Self>) {
-        self.sync_main_room_draft(None, cx);
+    fn emit_typing_for_composer_text(&mut self, trimmed_text: &str, cx: &mut Context<Self>) {
         if self.state.auth.user_id().is_none() {
             return;
         }
@@ -5325,7 +5371,7 @@ impl RatrixShell {
         if room_id.trim().is_empty() || self.state.active_room().is_some_and(|r| r.is_invited) {
             return;
         }
-        if self.composer_input.read(cx).text().trim().is_empty() {
+        if trimmed_text.is_empty() {
             self.stop_local_typing(cx);
             return;
         }
@@ -5361,6 +5407,17 @@ impl RatrixShell {
         .detach();
     }
 
+    fn on_main_composer_text_changed(&mut self, cx: &mut Context<Self>) {
+        self.sync_main_room_draft(None, cx);
+        let text = self.composer_input.read(cx).text().trim().to_owned();
+        self.emit_typing_for_composer_text(&text, cx);
+    }
+
+    fn on_thread_composer_text_changed(&mut self, cx: &mut Context<Self>) {
+        let text = self.thread_composer_input.read(cx).text().trim().to_owned();
+        self.emit_typing_for_composer_text(&text, cx);
+    }
+
     pub fn mark_room_as_read(
         &mut self,
         room_id: String,
@@ -5373,6 +5430,65 @@ impl RatrixShell {
         self.dispatch(CoreCommand::MarkRoomAsRead { room_id, event_id });
     }
 
+    pub fn schedule_auto_mark_room_read(&mut self, cx: &mut Context<Self>) {
+        if self.state.auth.user_id().is_none() || self.main_timeline_scrolled_up {
+            return;
+        }
+        let room_id = self.state.active_room_id.clone();
+        if room_id.trim().is_empty() || self.state.active_room().is_some_and(|r| r.is_invited) {
+            return;
+        }
+        let latest_eid = self
+            .state
+            .main_timeline_for_active_room()
+            .into_iter()
+            .rev()
+            .find(|i| {
+                !matches!(i.delivery, ratrix_core::DeliveryState::Sending { .. })
+                    && i.event_id.starts_with('$')
+            })
+            .map(|i| i.event_id.clone());
+        let Some(latest_eid) = latest_eid else {
+            return;
+        };
+        let last_read = self
+            .state
+            .room_read_state_for(&room_id)
+            .and_then(|rs| rs.last_read_event_id.as_deref());
+        let has_unread = self.state.active_room().is_some_and(|r| r.unread_count > 0)
+            || self
+                .state
+                .room_read_state_for(&room_id)
+                .is_some_and(|rs| rs.unread_divider_after_event_id.is_some());
+        if last_read == Some(latest_eid.as_str()) && !has_unread {
+            return;
+        }
+        if self.auto_read_last_dispatched.as_ref() == Some(&(room_id.clone(), latest_eid.clone())) {
+            return;
+        }
+
+        self.auto_read_generation = self.auto_read_generation.wrapping_add(1);
+        let generation = self.auto_read_generation;
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            bg.timer(Duration::from_millis(600)).await;
+            let _ = this.update(cx, |shell, _cx| {
+                if shell.auto_read_generation != generation
+                    || shell.main_timeline_scrolled_up
+                    || shell.state.active_room_id != room_id
+                {
+                    return;
+                }
+                shell.auto_read_last_dispatched = Some((room_id.clone(), latest_eid.clone()));
+                shell.dispatch(CoreCommand::MarkRoomAsRead {
+                    room_id,
+                    event_id: Some(latest_eid),
+                });
+            });
+        })
+        .detach();
+    }
+
     fn handle_composer_input_event(
         &mut self,
         target: PickerTarget,
@@ -5382,8 +5498,11 @@ impl RatrixShell {
     ) {
         match event {
             InputEvent::Changed | InputEvent::CursorMoved => {
-                if matches!(event, InputEvent::Changed) && target == PickerTarget::Main {
-                    self.on_main_composer_text_changed(cx);
+                if matches!(event, InputEvent::Changed) {
+                    match target {
+                        PickerTarget::Main => self.on_main_composer_text_changed(cx),
+                        PickerTarget::Thread => self.on_thread_composer_text_changed(cx),
+                    }
                 }
                 let (input_ent, ac) = match target {
                     PickerTarget::Main => (&self.composer_input, &mut self.main_autocomplete),
@@ -5808,6 +5927,7 @@ impl RatrixShell {
         };
         self.next_txn_seq += 1;
         let client_txn_id = format!("ratrix-stk-{}", self.next_txn_seq);
+        self.stop_local_typing(cx);
         self.dispatch(CoreCommand::SendSticker {
             room_id,
             client_txn_id,
@@ -6331,6 +6451,7 @@ impl RatrixShell {
                 let _ = done_tx.send(());
             })
             .detach();
+        self.stop_local_typing(cx);
         self.dispatch(CoreCommand::Logout);
         self.close_modal(window, cx);
     }
@@ -6393,6 +6514,7 @@ impl RatrixShell {
         self.next_txn_seq += 1;
         let client_txn_id = format!("ratrix-txn-{}", self.next_txn_seq);
 
+        self.stop_local_typing(cx);
         self.thread_composer_input
             .update(cx, |input, cx| input.clear(cx));
         self.dispatch(CoreCommand::SendMessage {
@@ -6442,8 +6564,9 @@ impl RatrixShell {
                 })
                 .await;
 
-            let _ = this.update(cx, |shell, _| match read_res {
+            let _ = this.update(cx, |shell, cx| match read_res {
                 Ok((filename, mime_type, bytes)) => {
+                    shell.stop_local_typing(cx);
                     shell.dispatch(CoreCommand::SendAttachment {
                         room_id,
                         filename,
@@ -6627,7 +6750,7 @@ impl RatrixShell {
                         );
                     }
                     Err(reason) => {
-                        shell.media_assets.mark_failed(&mxc_uri, reason);
+                        shell.media_assets.mark_failed(&mxc_uri, reason, None, cx);
                     }
                 }
                 cx.notify();
@@ -6642,7 +6765,7 @@ impl RatrixShell {
         reason: String,
         cx: &mut Context<Self>,
     ) {
-        self.media_assets.mark_failed(&mxc_uri, reason);
+        self.media_assets.mark_failed(&mxc_uri, reason, None, cx);
         cx.notify();
     }
 
@@ -6878,7 +7001,9 @@ impl RatrixShell {
                         );
                     }
                     Err(reason) => {
-                        shell.private_image_assets.mark_failed(&key, reason);
+                        shell
+                            .private_image_assets
+                            .mark_failed(&key, reason, None, cx);
                     }
                 }
                 shell.sync_timeline_lists();
@@ -6896,7 +7021,8 @@ impl RatrixShell {
         cx: &mut Context<Self>,
     ) {
         let key = private_asset_key(&room_id, &event_id);
-        self.private_image_assets.mark_failed(&key, reason);
+        self.private_image_assets
+            .mark_failed(&key, reason, None, cx);
         self.sync_timeline_lists();
         cx.notify();
     }
@@ -6936,7 +7062,10 @@ impl RatrixShell {
                     out
                 })
                 .await;
-            let _ = this.update(cx, |shell, _| {
+            let _ = this.update(cx, |shell, cx| {
+                if !loaded.is_empty() {
+                    shell.stop_local_typing(cx);
+                }
                 for (filename, mime_type, bytes) in loaded {
                     shell.dispatch(CoreCommand::SendAttachment {
                         room_id: room_id.clone(),
@@ -7623,12 +7752,7 @@ fn open_or_focus_main_window(cx: &mut App) {
             match result {
                 Ok(window_handle) => {
                     coord.active_window = Some(window_handle);
-                    let unread_count = coord
-                        .latest_state
-                        .rooms
-                        .iter()
-                        .map(|r| r.unread_count)
-                        .fold(0, u32::saturating_add);
+                    let unread_count = compute_unmuted_unread_total(&coord.latest_state);
                     let logged_in = matches!(coord.latest_state.auth, AuthState::LoggedIn(_));
                     coord.desktop_bridge.send(DesktopCommand::UpdateTray {
                         tooltip: build_tray_tooltip(&coord.latest_state),
@@ -7644,6 +7768,20 @@ fn open_or_focus_main_window(cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// Sums `unread_count` across all rooms that are not `RoomNotificationMode::Muted`.
+pub fn compute_unmuted_unread_total(state: &AppState) -> u32 {
+    state
+        .rooms
+        .iter()
+        .filter(|r| {
+            r.is_invited
+                || state.room_notification_mode_for(&r.id)
+                    != ratrix_core::RoomNotificationMode::Muted
+        })
+        .map(|r| r.unread_count)
+        .fold(0, u32::saturating_add)
 }
 
 fn build_tray_tooltip(state: &AppState) -> String {
@@ -7799,11 +7937,7 @@ pub fn run_app_with_options(
                                 coord.latest_state = Arc::clone(&next_state);
                                 (coord.active_window, coord.desktop_bridge.clone())
                             };
-                            let unread_count = next_state
-                                .rooms
-                                .iter()
-                                .map(|r| r.unread_count)
-                                .fold(0, u32::saturating_add);
+                            let unread_count = compute_unmuted_unread_total(&next_state);
                             let logged_in = matches!(next_state.auth, AuthState::LoggedIn(_));
                             desktop_bridge.send(DesktopCommand::UpdateTray {
                                 tooltip: build_tray_tooltip(&next_state),
@@ -7859,9 +7993,15 @@ pub fn run_app_with_options(
                                 &coord.latest_state.active_room_id,
                                 &room_id,
                             ) {
+                                let is_dm = coord
+                                    .latest_state
+                                    .rooms
+                                    .iter()
+                                    .find(|r| r.id == room_id)
+                                    .is_some_and(|r| r.is_direct);
                                 coord.desktop_bridge.send(DesktopCommand::SendNotification {
                                     room_id,
-                                    room_name,
+                                    room_name: if is_dm { String::new() } else { room_name },
                                     sender,
                                     summary,
                                 });
@@ -8431,12 +8571,7 @@ pub fn run_app_with_options(
                         coord.desktop_bridge.tray_available,
                         coord.quitting,
                     );
-                    let unread_count = coord
-                        .latest_state
-                        .rooms
-                        .iter()
-                        .map(|r| r.unread_count)
-                        .fold(0, u32::saturating_add);
+                    let unread_count = compute_unmuted_unread_total(&coord.latest_state);
                     let tooltip = build_tray_tooltip(&coord.latest_state);
                     let logged_in = matches!(coord.latest_state.auth, AuthState::LoggedIn(_));
                     (
@@ -9216,5 +9351,50 @@ mod tests {
         assert!(should_clear_local_preview_on_rtc_state(
             false, false, false, false, true
         ));
+    }
+
+    #[test]
+    fn compute_unmuted_unread_total_excludes_muted_rooms() {
+        let mut state = ratrix_core::AppState::empty_logged_out();
+        state.reduce_backend_event(ratrix_core::BackendEvent::TopologyUpdated {
+            spaces: vec![],
+            rooms: vec![
+                ratrix_core::RoomItem {
+                    id: "!r1:hs".to_owned(),
+                    space_id: ratrix_core::SYNTHETIC_DM_SPACE_ID.to_owned(),
+                    name: "r1".to_owned(),
+                    topic: String::new(),
+                    kind: ratrix_core::RoomKind::Text,
+                    unread_count: 3,
+                    is_encrypted: false,
+                    is_direct: false,
+                    is_invited: false,
+                    dm_peer_mxid: None,
+                    active_participants: 0,
+                },
+                ratrix_core::RoomItem {
+                    id: "!r2:hs".to_owned(),
+                    space_id: ratrix_core::SYNTHETIC_DM_SPACE_ID.to_owned(),
+                    name: "r2".to_owned(),
+                    topic: String::new(),
+                    kind: ratrix_core::RoomKind::Text,
+                    unread_count: 7,
+                    is_encrypted: false,
+                    is_direct: false,
+                    is_invited: false,
+                    dm_peer_mxid: None,
+                    active_participants: 0,
+                },
+            ],
+            space_topics: std::collections::BTreeMap::new(),
+            space_unjoined_rooms: std::collections::BTreeMap::new(),
+            dm_peer_statuses: std::collections::BTreeMap::new(),
+        });
+        state.reduce_backend_event(ratrix_core::BackendEvent::RoomNotificationModeUpdated {
+            room_id: "!r2:hs".to_owned(),
+            mode: ratrix_core::RoomNotificationMode::Muted,
+        });
+
+        assert_eq!(super::compute_unmuted_unread_total(&state), 3);
     }
 }

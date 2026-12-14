@@ -878,6 +878,22 @@ pub fn render_room_chat_pane(
         format_dm_peer_status_notice(is_direct, dm_peer_label, dm_peer_status)
     };
 
+    let dm_avatar_url = if is_direct {
+        dm_peer_target_mxid
+            .as_deref()
+            .and_then(|peer_mxid| {
+                resolve_sender_avatar_url(state, &active_room_id, peer_mxid).map(str::to_owned)
+            })
+            .or_else(|| {
+                state
+                    .room_settings
+                    .get(&active_room_id)
+                    .and_then(|s| s.avatar_url.clone())
+            })
+    } else {
+        None
+    };
+
     let is_authenticated = state.auth.user_id().is_some();
     let own_user_id = state.auth.user_id().map(str::to_owned);
     let main_items_empty = state.main_timeline_for_active_room().is_empty();
@@ -1105,8 +1121,13 @@ pub fn render_room_chat_pane(
                             .overflow_hidden()
                             .child({
                                 let dm_avatar_el = if is_direct {
-                                    Some(mono_avatar_tile(
-                                        derive_monogram_initials(&room_name),
+                                    Some(render_avatar_or_monogram(
+                                        shell,
+                                        SharedString::from(format!(
+                                            "dm-hdr-avatar-{active_room_id}"
+                                        )),
+                                        dm_avatar_url.as_deref(),
+                                        &derive_monogram_initials(&room_name),
                                         28.0,
                                     ))
                                 } else {
@@ -3136,6 +3157,8 @@ fn render_timeline_event_row_inner(
         TimelineRowGrouping::Continuation => row.py(px(spacing::SPACE_MICRO)),
     };
 
+    let sender_avatar_url =
+        resolve_sender_avatar_url(shell.state(), &msg.room_id, &msg.sender).map(str::to_owned);
     let gutter = if show_header {
         div()
             .w(px(spacing::TIMESTAMP_GUTTER_WIDTH))
@@ -3160,7 +3183,16 @@ fn render_timeline_event_row_inner(
                             cx,
                         );
                     }))
-                    .child(mono_avatar_tile(sender_initials, 28.0)),
+                    .child(render_avatar_or_monogram(
+                        shell,
+                        SharedString::from(format!(
+                            "msg-avatar-img-{scope_prefix}-{}",
+                            msg.event_id
+                        )),
+                        sender_avatar_url.as_deref(),
+                        &sender_initials,
+                        28.0,
+                    )),
             )
             .into_any_element()
     } else {
@@ -3655,6 +3687,60 @@ fn clamp_preview_box(
         }
         _ => (default_w, default_h),
     }
+}
+
+/// Resolves a sender's `mxc://` avatar URL from room member state (falling back to own profile).
+pub fn resolve_sender_avatar_url<'a>(
+    state: &'a ratrix_core::AppState,
+    room_id: &str,
+    sender: &str,
+) -> Option<&'a str> {
+    if let Some(url) = state
+        .room_members_for(room_id)
+        .and_then(|snap| snap.members.iter().find(|m| m.user_id == sender))
+        .and_then(|m| m.avatar_url.as_deref())
+        .map(str::trim)
+        .filter(|u| u.starts_with("mxc://"))
+    {
+        return Some(url);
+    }
+    if state.auth.user_id() == Some(sender) {
+        return state
+            .account_profile
+            .as_ref()
+            .and_then(|p| p.avatar_url.as_deref())
+            .map(str::trim)
+            .filter(|u| u.starts_with("mxc://"));
+    }
+    None
+}
+
+/// Renders a square Neo-Brutalist `mxc://` avatar image when loaded, falling back to monogram tile.
+pub fn render_avatar_or_monogram(
+    shell: &mut RatrixShell,
+    element_id: SharedString,
+    avatar_url: Option<&str>,
+    initials: &str,
+    size_px: f32,
+) -> AnyElement {
+    if let Some(mxc_uri) = avatar_url
+        .map(str::trim)
+        .filter(|u| u.starts_with("mxc://"))
+    {
+        shell.ensure_media_requested(mxc_uri);
+        if let MediaAssetView::Ready(render_img) = shell.media_assets.lookup(mxc_uri) {
+            return img(ImageSource::Render(render_img.clone()))
+                .id(element_id)
+                .w(px(size_px))
+                .h(px(size_px))
+                .flex_shrink_0()
+                .object_fit(ObjectFit::Cover)
+                .border_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .into_any_element();
+        }
+    }
+    mono_avatar_tile(initials, size_px).into_any_element()
 }
 
 /// Renders a non-blocking `mxc://` image box with deterministic dimensions and monochrome fallback.
@@ -5416,5 +5502,61 @@ mod tests {
         assert!(!super::show_failed_message_actions(
             &super::DeliveryState::Sent
         ));
+    }
+
+    #[test]
+    fn resolve_sender_avatar_url_hydrates_from_room_members_and_own_profile() {
+        let mut state = ratrix_core::AppState::empty_logged_out();
+        state.auth = ratrix_core::AuthState::LoggedIn(ratrix_core::SessionMeta {
+            user_id: "@me:matrix.org".to_owned(),
+            homeserver_url: "https://matrix.org".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: true,
+        });
+        state.account_profile = Some(ratrix_core::AccountProfileSnapshot {
+            user_id: "@me:matrix.org".to_owned(),
+            display_name: "Me".to_owned(),
+            avatar_url: Some("mxc://matrix.org/my_avatar".to_owned()),
+        });
+        state.room_members.insert(
+            "!welcome:matrix.org".to_owned(),
+            ratrix_core::RoomMembersSnapshot {
+                members: vec![
+                    ratrix_core::RoomMemberItem {
+                        user_id: "@matrix:matrix.org".to_owned(),
+                        display_name: "Matrix".to_owned(),
+                        avatar_url: Some("mxc://matrix.org/welcome_bot".to_owned()),
+                        membership: ratrix_core::RoomMemberMembership::Joined,
+                        power_level: 100,
+                        role: ratrix_core::RoomMemberRole::Admin,
+                    },
+                    ratrix_core::RoomMemberItem {
+                        user_id: "@bad:matrix.org".to_owned(),
+                        display_name: "@bad:matrix.org".to_owned(),
+                        avatar_url: Some("https://not-mxc.example/a.png".to_owned()),
+                        membership: ratrix_core::RoomMemberMembership::Joined,
+                        power_level: 0,
+                        role: ratrix_core::RoomMemberRole::Member,
+                    },
+                ],
+                local_power_level: 0,
+                invite_level: 0,
+                kick_level: 50,
+                ban_level: 50,
+            },
+        );
+
+        assert_eq!(
+            super::resolve_sender_avatar_url(&state, "!welcome:matrix.org", "@matrix:matrix.org"),
+            Some("mxc://matrix.org/welcome_bot")
+        );
+        assert_eq!(
+            super::resolve_sender_avatar_url(&state, "!welcome:matrix.org", "@bad:matrix.org"),
+            None
+        );
+        assert_eq!(
+            super::resolve_sender_avatar_url(&state, "!welcome:matrix.org", "@me:matrix.org"),
+            Some("mxc://matrix.org/my_avatar")
+        );
     }
 }

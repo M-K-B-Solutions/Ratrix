@@ -118,6 +118,11 @@ pub fn render_layout_c(
     let total_unread: u32 = state
         .rooms
         .iter()
+        .filter(|r| {
+            r.is_invited
+                || state.room_notification_mode_for(&r.id)
+                    != ratrix_core::RoomNotificationMode::Muted
+        })
         .map(|r| r.unread_count)
         .fold(0, u32::saturating_add);
     let pending_invites_count = state.pending_invites.len();
