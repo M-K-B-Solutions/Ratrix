@@ -230,8 +230,9 @@ jobs:
     name: Publish Signed APT & DNF GitHub Pages Repo
     needs:
       - publish
-    if: ${{ secrets.REPO_GPG_PRIVATE_KEY != '' }}
     runs-on: ubuntu-latest
+    env:
+      REPO_GPG_PRIVATE_KEY: ${{ secrets.REPO_GPG_PRIVATE_KEY }}
     permissions:
       contents: read
       pages: write
@@ -243,24 +244,33 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Skip Pages publishing (REPO_GPG_PRIVATE_KEY unset)
+        if: env.REPO_GPG_PRIVATE_KEY == ''
+        run: echo "Skipping APT & DNF GitHub Pages publishing because REPO_GPG_PRIVATE_KEY is unset."
+
+      - if: env.REPO_GPG_PRIVATE_KEY != ''
+        uses: actions/checkout@v4
 
       - name: Setup Pages
+        if: env.REPO_GPG_PRIVATE_KEY != ''
         uses: actions/configure-pages@v5
 
       - name: Download Debian (.deb) artifact
+        if: env.REPO_GPG_PRIVATE_KEY != ''
         uses: actions/download-artifact@v4
         with:
           name: ratrix-linux-deb
           path: dist
 
       - name: Download RPM (.rpm) artifact
+        if: env.REPO_GPG_PRIVATE_KEY != ''
         uses: actions/download-artifact@v4
         with:
           name: ratrix-linux-rpm
           path: dist
 
       - name: Install repository metadata tools
+        if: env.REPO_GPG_PRIVATE_KEY != ''
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -270,41 +280,47 @@ jobs:
             gnupg
 
       - name: Generate and sign APT & DNF repository tree
-        env:
-          REPO_GPG_PRIVATE_KEY: ${{ secrets.REPO_GPG_PRIVATE_KEY }}
-          REPO_GPG_PASSPHRASE: ${{ secrets.REPO_GPG_PASSPHRASE }}
         if: env.REPO_GPG_PRIVATE_KEY != ''
+        env:
+          REPO_GPG_PASSPHRASE: ${{ secrets.REPO_GPG_PASSPHRASE }}
         run: ./packaging/linux-repos/publish_pages_repo.sh dist gh-pages-dist
 
       - name: Upload Pages artifact
+        if: env.REPO_GPG_PRIVATE_KEY != ''
         uses: actions/upload-pages-artifact@v4
         with:
           path: ./gh-pages-dist
 
       - name: Deploy to GitHub Pages
         id: deployment
+        if: env.REPO_GPG_PRIVATE_KEY != ''
         uses: actions/deploy-pages@v4
 
   publish-aur:
     name: Publish AUR ratrix-bin
     needs:
       - publish
-    if: ${{ secrets.AUR_SSH_PRIVATE_KEY != '' }}
     runs-on: ubuntu-latest
+    env:
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - name: Skip AUR publishing (AUR_SSH_PRIVATE_KEY unset)
+        if: env.AUR_SSH_PRIVATE_KEY == ''
+        run: echo "Skipping AUR ratrix-bin publishing because AUR_SSH_PRIVATE_KEY is unset."
+
+      - if: env.AUR_SSH_PRIVATE_KEY != ''
+        uses: actions/checkout@v4
 
       - name: Download Linux release tarball artifact
+        if: env.AUR_SSH_PRIVATE_KEY != ''
         uses: actions/download-artifact@v4
         with:
           name: ratrix-linux-x86_64
           path: dist
 
       - name: Configure AUR SSH and publish ratrix-bin
-        env:
-          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
         if: env.AUR_SSH_PRIVATE_KEY != ''
         run: |
           set -euo pipefail

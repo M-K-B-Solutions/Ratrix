@@ -318,7 +318,23 @@ def validate_linux_repos(root: pathlib.Path) -> None:
         raise ValidationError("publish_pages_repo.sh must use DEB822 ratrix.sources, not legacy apt-key or ratrix.list")
 
 
+def check_workflow_no_secrets_in_if(path: pathlib.Path, text: str) -> None:
+    """Fail if any `if:` expression in a GitHub Actions workflow references `secrets.`."""
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if re.match(r"^\s*(?:-\s+)?if\s*:", line) and re.search(r"\bsecrets\.", line):
+            raise ValidationError(
+                f"Invalid GitHub Actions `if:` referencing `secrets.` in {path}:{lineno}"
+            )
+
+
 def validate_workflows_and_no_snap(root: pathlib.Path) -> None:
+    workflow_files = sorted((root / ".github/workflows").glob("*.yml"))
+    if not workflow_files:
+        raise ValidationError("No workflow files found under .github/workflows/")
+    for wf in workflow_files:
+        wf_text = validate_yaml_syntax(wf)
+        check_workflow_no_secrets_in_if(wf, wf_text)
+
     release_yml = root / ".github/workflows/release.yml"
     ci_yml = root / ".github/workflows/ci.yml"
     rel_text = validate_yaml_syntax(release_yml)
@@ -384,7 +400,16 @@ def run_self_test() -> None:
         except ValidationError:
             pass
 
-    print("validate_packaging.py --self-test: ALL PASSED (4/4)")
+        bad_wf = tmp_path / "bad_workflow.yml"
+        bad_wf_text = "jobs:\n  deploy:\n    if: ${{ secrets.DEPLOY_KEY != '' }}\n    runs-on: ubuntu-latest\n"
+        bad_wf.write_text(bad_wf_text, encoding="utf-8")
+        try:
+            check_workflow_no_secrets_in_if(bad_wf, bad_wf_text)
+            raise AssertionError("Expected ValidationError for `if:` referencing `secrets.`")
+        except ValidationError:
+            pass
+
+    print("validate_packaging.py --self-test: ALL PASSED (5/5)")
 
 
 def main() -> int:
