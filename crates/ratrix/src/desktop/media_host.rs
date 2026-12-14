@@ -20,13 +20,14 @@ use ratrix_media::{
 use ratrix_rtc::{CpalAudioDevice, LocalAudioDevice};
 use ratrix_ui::{
     desktop_bridge::{
-        detect_staged_attachment_metadata, normalize_clipboard_image_bytes,
+        detect_staged_attachment_metadata, normalize_clipboard_image_bytes, RingtoneKind,
         MAX_DROPPED_ATTACHMENTS_PER_BATCH, MAX_STAGED_ATTACHMENT_BYTES,
     },
     DesktopEvent, StagedAttachment,
 };
 
 const AUDIO_CHUNK_FRAMES_48K: usize = 960; // 20 ms at 48 kHz
+const RINGTONE_MAX_DURATION: Duration = Duration::from_secs(65);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
 const VOICE_NOTE_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const PAUSE_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -83,12 +84,62 @@ struct ActiveAudioTask {
     join: tokio::task::JoinHandle<()>,
 }
 
+struct ActiveRingtoneTask {
+    stop: Arc<AtomicBool>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+/// Synthesizes a 48 kHz interleaved stereo PCM chunk (`frame_count * 2` samples) for an
+/// incoming ring or outgoing ringback dual-tone cadence (440 Hz + 480 Hz).
+pub fn synthesize_ringtone_chunk(
+    kind: RingtoneKind,
+    start_frame: u64,
+    frame_count: usize,
+) -> Vec<f32> {
+    let sample_rate = u64::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ);
+    let cycle_frames = match kind {
+        RingtoneKind::Incoming => sample_rate * 3, // 1.0s ON, 2.0s OFF
+        RingtoneKind::OutgoingRingback => sample_rate * 4, // 1.0s ON, 3.0s OFF
+    };
+    let on_frames = sample_rate; // 1.0s ON
+    let fade_frames = sample_rate / 100; // 10ms fade-in/out
+    let gain = match kind {
+        RingtoneKind::Incoming => 0.18_f32,
+        RingtoneKind::OutgoingRingback => 0.10_f32,
+    };
+
+    let mut samples = Vec::with_capacity(frame_count * 2);
+    for i in 0..frame_count {
+        let global_frame = start_frame.saturating_add(i as u64);
+        let phase_frame = global_frame % cycle_frames;
+        let sample = if phase_frame < on_frames {
+            let env = if phase_frame < fade_frames {
+                phase_frame as f32 / fade_frames as f32
+            } else if phase_frame >= on_frames.saturating_sub(fade_frames) {
+                (on_frames.saturating_sub(phase_frame)) as f32 / fade_frames as f32
+            } else {
+                1.0_f32
+            };
+            let t = (global_frame as f64) / (sample_rate as f64);
+            let tone_a = (t * 440.0 * std::f64::consts::TAU).sin() as f32;
+            let tone_b = (t * 480.0 * std::f64::consts::TAU).sin() as f32;
+            ((tone_a + tone_b) * 0.5) * gain * env
+        } else {
+            0.0_f32
+        };
+        samples.push(sample);
+        samples.push(sample);
+    }
+    samples
+}
+
 /// Shared host media worker handling explicit attachment saves, composer staging,
-/// voice-note recording, and inline audio playback.
+/// voice-note recording, call ringtones, and inline audio playback.
 pub struct DesktopMediaHost {
     evt_tx: flume::Sender<DesktopEvent>,
     active_audio: Option<ActiveAudioTask>,
     active_voice_note: Option<ActiveVoiceNoteTask>,
+    active_ringtone: Option<ActiveRingtoneTask>,
     draining_voice_notes: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -98,6 +149,7 @@ impl DesktopMediaHost {
             evt_tx,
             active_audio: None,
             active_voice_note: None,
+            active_ringtone: None,
             draining_voice_notes: Vec::new(),
         }
     }
@@ -297,7 +349,43 @@ impl DesktopMediaHost {
         }
     }
 
+    pub fn handle_start_ringtone(&mut self, kind: RingtoneKind) {
+        self.handle_start_ringtone_with_device(CpalAudioDevice::default(), kind);
+    }
+
+    pub fn handle_start_ringtone_with_device<D: LocalAudioDevice + 'static>(
+        &mut self,
+        device: D,
+        kind: RingtoneKind,
+    ) {
+        self.handle_stop_ringtone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let join = tokio::spawn(run_ringtone_task_with_device(
+            device,
+            kind,
+            Arc::clone(&stop),
+        ));
+        self.active_ringtone = Some(ActiveRingtoneTask { stop, join });
+    }
+
+    pub fn handle_stop_ringtone(&mut self) {
+        if let Some(active) = self.active_ringtone.take() {
+            active.stop.store(true, Ordering::Release);
+            active.join.abort();
+        }
+    }
+
+    pub fn is_ringtone_active(&self) -> bool {
+        self.active_ringtone
+            .as_ref()
+            .is_some_and(|task| !task.join.is_finished())
+    }
+
     pub async fn shutdown(&mut self) {
+        if let Some(active) = self.active_ringtone.take() {
+            active.stop.store(true, Ordering::Release);
+            let _ = tokio::time::timeout(Duration::from_millis(500), active.join).await;
+        }
         if let Some(active) = self.active_audio.take() {
             active.stop.store(true, Ordering::Release);
             let _ = tokio::time::timeout(Duration::from_millis(500), active.join).await;
@@ -314,6 +402,10 @@ impl DesktopMediaHost {
 
 impl Drop for DesktopMediaHost {
     fn drop(&mut self) {
+        if let Some(active) = self.active_ringtone.take() {
+            active.stop.store(true, Ordering::Release);
+            active.join.abort();
+        }
         if let Some(active) = self.active_audio.take() {
             active.stop.store(true, Ordering::Release);
             active.join.abort();
@@ -322,6 +414,40 @@ impl Drop for DesktopMediaHost {
             let _ = active.cmd_tx.send(VoiceNoteCommand::Cancel);
         }
     }
+}
+
+async fn run_ringtone_task_with_device<D: LocalAudioDevice>(
+    device: D,
+    kind: RingtoneKind,
+    stop: Arc<AtomicBool>,
+) {
+    let mut session = match device.start_playback_output().await {
+        Ok(session) => session,
+        Err(err) => {
+            tracing::debug!(%err, ?kind, "Ringtone audio output unavailable");
+            return;
+        }
+    };
+
+    let started = Instant::now();
+    let mut cursor_frames: u64 = 0;
+    let mut ticker = tokio::time::interval(Duration::from_millis(20));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+
+    while !stop.load(Ordering::Acquire) && started.elapsed() < RINGTONE_MAX_DURATION {
+        let samples = synthesize_ringtone_chunk(kind, cursor_frames, AUDIO_CHUNK_FRAMES_48K);
+        let timestamp_us = (cursor_frames * 1_000_000) / u64::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ);
+        if let Ok(frame) = RawAudioFrame::new_48khz(AudioChannels::Stereo, samples, timestamp_us) {
+            if session.frames.send_drop_oldest(frame).is_err() {
+                break;
+            }
+        }
+        cursor_frames = cursor_frames.saturating_add(AUDIO_CHUNK_FRAMES_48K as u64);
+        ticker.tick().await;
+    }
+
+    session.stop().await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -981,5 +1107,36 @@ mod tests {
             ratrix_ui::MAX_DROPPED_ATTACHMENTS_PER_BATCH
         );
         assert_eq!(batch_errors.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn synthesized_ringtone_respects_cadence_and_stops_cleanly() {
+        use ratrix_ui::desktop_bridge::RingtoneKind;
+
+        let on_chunk = super::synthesize_ringtone_chunk(RingtoneKind::Incoming, 24_000, 960);
+        assert_eq!(on_chunk.len(), 960 * 2);
+        assert!(on_chunk.iter().any(|&s| s.abs() > 0.01));
+        assert!(on_chunk.iter().all(|&s| s.abs() <= 0.20));
+        for pair in on_chunk.as_chunks::<2>().0 {
+            assert_eq!(pair[0], pair[1]);
+        }
+
+        // Frame 48_000..=143_999 is the 2.0s silent gap for Incoming (1s ON / 2s OFF)
+        let off_chunk = super::synthesize_ringtone_chunk(RingtoneKind::Incoming, 48_000, 960);
+        assert!(off_chunk.iter().all(|&s| s == 0.0));
+
+        // OutgoingRingback has 1s ON / 3s OFF (quiet at 2.5s = 120_000)
+        let ringback_off =
+            super::synthesize_ringtone_chunk(RingtoneKind::OutgoingRingback, 120_000, 960);
+        assert!(ringback_off.iter().all(|&s| s == 0.0));
+
+        let (evt_tx, _evt_rx) = flume::bounded(4);
+        let mut host = DesktopMediaHost::new(evt_tx);
+        host.handle_start_ringtone_with_device(NullAudioDevice, RingtoneKind::Incoming);
+        assert!(host.is_ringtone_active());
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        host.handle_stop_ringtone();
+        assert!(!host.is_ringtone_active());
+        host.shutdown().await;
     }
 }

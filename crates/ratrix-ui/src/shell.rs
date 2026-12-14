@@ -10,16 +10,17 @@ use std::{
 
 use gpui::{
     actions, div, prelude::*, px, size, App, AsyncApp, Bounds, ClipboardItem, Context, Entity,
-    FocusHandle, Focusable, FontWeight, Global, KeyBinding, ListAlignment, ListState,
-    PathPromptOptions, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
-    WindowHandle, WindowOptions,
+    FocusHandle, Focusable, FontWeight, Global, KeyBinding, ListAlignment, ListState, MouseButton,
+    MouseMoveEvent, PathPromptOptions, SharedString, Subscription, TitlebarOptions, Window,
+    WindowBounds, WindowHandle, WindowOptions,
 };
 use ratrix_core::{
-    format_typing_summary, mxid_localpart, sniff_audio_mime, validate_matrix_user_id,
-    validate_soundboard_audio_mime, AccountDeviceItem, AppState, AuthState, CoreCommand, CoreEvent,
-    LayoutMode, RecoveryState, RedactedSecret, RoomAliasAction, RoomMemberItem, SecretString,
-    SyncLifecycle, TimelineEventItem, UiBridge, VerificationPhase, MAX_SOUNDBOARD_UPLOAD_BYTES,
-    SYNTHETIC_DM_SPACE_ID,
+    format_typing_summary, mxid_localpart, sniff_audio_mime,
+    state::{CallNotificationType, IncomingCallState},
+    validate_matrix_user_id, validate_soundboard_audio_mime, AccountDeviceItem, AppState,
+    AuthState, CoreCommand, CoreEvent, LayoutMode, RecoveryState, RedactedSecret, RoomAliasAction,
+    RoomMemberItem, SecretString, SyncLifecycle, TimelineEventItem, UiBridge, VerificationPhase,
+    MAX_SOUNDBOARD_UPLOAD_BYTES, SYNTHETIC_DM_SPACE_ID,
 };
 use ratrix_theme::{palette, spacing, typography};
 
@@ -30,15 +31,18 @@ use crate::{
     },
     desktop_bridge::{
         should_emit_desktop_notification, should_keep_alive_on_window_close, DesktopBridge,
-        DesktopCommand, DesktopEvent, ForegroundTrayInit, StagedAttachment,
+        DesktopCommand, DesktopEvent, ForegroundTrayInit, RingtoneKind, StagedAttachment,
     },
     layouts::{
         layout_a::render_layout_a,
         layout_b::render_layout_b,
         layout_c::render_layout_c,
         shared::{
+            clamp_layout_b_drawer_width, clamp_stage_split_ratio,
+            compute_dragged_layout_b_drawer_width, compute_dragged_stage_split_ratio,
             render_room_header_actions_popover, render_sidebar_room_context_menu,
             render_space_header_actions_popover, render_voice_details_popover,
+            DEFAULT_LAYOUT_B_DRAWER_WIDTH_PX, DEFAULT_STAGE_SPLIT_RATIO,
         },
     },
     media_assets::{decode_bytes_to_render_image, probe_image_dimensions, UiImageCache},
@@ -101,8 +105,8 @@ use crate::{
     views::{
         account_settings::{validate_ignore_user_input, AccountSettingsState},
         call_stage::{
-            build_toggle_screenshare_audio_command, collect_call_participants,
-            render_local_preview_context_menu, ScreenshareAudioWarningState,
+            build_toggle_screenshare_audio_command, collect_call_participants, render_call_stage,
+            render_local_preview_context_menu, CallStageOverride, ScreenshareAudioWarningState,
         },
         emoji_picker::{EmojiPickerState, PickerTarget},
         encoder_rack::{
@@ -141,6 +145,7 @@ actions!(
         QuickSwitcherNext,
         QuickSwitcherPrev,
         ToggleRoomSearch,
+        ToggleStageFullscreen,
         QuitApp
     ]
 );
@@ -575,6 +580,7 @@ pub struct EscapeContext {
     pub account_device_revoke_confirm_open: bool,
     pub has_modal: bool,
     pub encoder_rack_open: bool,
+    pub stage_fullscreen: bool,
     pub emoji_picker_open: bool,
     pub reaction_picker_open: bool,
     pub autocomplete_open: bool,
@@ -604,6 +610,7 @@ pub enum EscapeAction {
     CancelAccountDeviceRevoke,
     CloseModal,
     CollapseCallRack,
+    ExitStageFullscreen,
     CloseEmojiPicker,
     CloseReactionPicker,
     DismissAutocomplete,
@@ -646,6 +653,8 @@ pub const fn resolve_escape_action(ctx: &EscapeContext) -> Option<EscapeAction> 
         Some(EscapeAction::CloseModal)
     } else if ctx.encoder_rack_open {
         Some(EscapeAction::CollapseCallRack)
+    } else if ctx.stage_fullscreen {
+        Some(EscapeAction::ExitStageFullscreen)
     } else if ctx.emoji_picker_open {
         Some(EscapeAction::CloseEmojiPicker)
     } else if ctx.reaction_picker_open {
@@ -735,6 +744,8 @@ struct ForegroundCoordinator {
     latest_mic_meter: UiMicMeter,
     screenshare_audio_warning: ScreenshareAudioWarningState,
     attached_video_streams: BTreeMap<(String, String), UiVideoFrameReceiver>,
+    outgoing_ringing_room_id: Option<String>,
+    active_ringtone: Option<RingtoneKind>,
     active_window: Option<WindowHandle<RatrixShell>>,
     opening_window: bool,
     window_size: (f32, f32),
@@ -784,6 +795,63 @@ pub fn private_asset_key(room_id: &str, event_id: &str) -> String {
 }
 
 /// Root foreground GPUI view holding the latest shared `Arc<AppState>` snapshot and interactive inputs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ActiveResizeDrag {
+    StageVertical {
+        start_y_px: f32,
+        start_ratio: f32,
+        container_height_px: f32,
+    },
+    LayoutBDrawerHorizontal {
+        start_x_px: f32,
+        start_width_px: f32,
+    },
+}
+
+/// Returns `true` when entering theater/fullscreen Call Stage is permitted.
+#[inline]
+pub const fn can_enter_stage_fullscreen(logged_in: bool, call_active: bool) -> bool {
+    logged_in && call_active
+}
+
+/// Returns `true` when active `stage_fullscreen` must auto-exit on logout or call disconnect.
+#[inline]
+pub const fn should_exit_stage_fullscreen(
+    stage_fullscreen: bool,
+    logged_in: bool,
+    call_active: bool,
+) -> bool {
+    stage_fullscreen && (!logged_in || !call_active)
+}
+
+/// Pure ringtone arbiter resolving which synthesized desktop ringtone (if any) should play.
+pub fn resolve_desired_ringtone(
+    incoming: Option<&IncomingCallState>,
+    call_active: bool,
+    outgoing_ringing: bool,
+    remote_peer_count: usize,
+) -> Option<RingtoneKind> {
+    if !call_active {
+        if let Some(inc) = incoming {
+            if !inc.silenced && inc.notification_type == CallNotificationType::Ring {
+                return Some(RingtoneKind::Incoming);
+            }
+        }
+        return None;
+    }
+    if outgoing_ringing && remote_peer_count == 0 {
+        return Some(RingtoneKind::OutgoingRingback);
+    }
+    None
+}
+
+fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 pub struct RatrixShell {
     state: Arc<AppState>,
     rtc_state: Arc<UiRtcState>,
@@ -840,7 +908,15 @@ pub struct RatrixShell {
     pub active_video_stream: Option<(String, String)>,
     pub available_video_streams: Vec<(String, String)>,
     pub local_preview: LocalPreviewUiState,
-    pub call_stage_expanded: bool,
+    pub call_stage_override: CallStageOverride,
+    pub stage_fullscreen: bool,
+    stage_fullscreen_entered_os: bool,
+    pub stage_split_ratio: f32,
+    pub layout_b_drawer_width_px: f32,
+    pub active_resize_drag: Option<ActiveResizeDrag>,
+    pub outgoing_ringing_room_id: Option<String>,
+    active_ringtone: Option<RingtoneKind>,
+    incoming_call_timer_gen: u64,
     pub encoder_rack_open: bool,
     pub telemetry_hud_expanded: bool,
     pub screenshare_audio_warning: ScreenshareAudioWarningState,
@@ -1625,15 +1701,44 @@ impl RatrixShell {
             },
         ));
 
-        // Re-attach any active remote video streams if window was restored from tray.
+        // Re-attach any active remote video stream ONLY when the Call Stage is actually visible.
         let available_video_streams: Vec<(String, String)> =
             initial_video_streams.keys().cloned().collect();
-        let active_video_stream = initial_video_streams.iter().next().map(|(key, rx)| {
-            video_viewport.update(cx, |vp, cx| {
-                vp.attach_stream(key.clone(), rx.clone(), Some(window), cx);
-            });
-            key.clone()
-        });
+        let active_video_stream = initial_video_streams
+            .keys()
+            .find(|k| !is_local_preview_stream_key(k))
+            .or_else(|| initial_video_streams.keys().next())
+            .cloned();
+        let initial_call_stage_override = CallStageOverride::Auto;
+        let initial_has_active_video = crate::views::call_stage::has_active_call_video(
+            &initial_rtc_state,
+            active_video_stream.as_ref(),
+            &available_video_streams,
+        );
+        let initial_is_voice_room = initial_state
+            .active_room()
+            .is_some_and(|r| r.kind == ratrix_core::RoomKind::Voice);
+        let initial_stage_visible = crate::layouts::shared::CallUiVisibility::compute_with_media(
+            initial_state.layout,
+            initial_rtc_state.connection.is_active(),
+            initial_call_stage_override,
+            initial_has_active_video,
+            &initial_state.active_room_id,
+            initial_rtc_state.active_room_id.as_deref(),
+            initial_is_voice_room,
+        )
+        .call_stage_visible;
+        if initial_stage_visible {
+            if let Some(key) = active_video_stream.as_ref() {
+                if !is_local_preview_stream_key(key) {
+                    if let Some(rx) = initial_video_streams.get(key) {
+                        video_viewport.update(cx, |vp, cx| {
+                            vp.attach_stream(key.clone(), rx.clone(), Some(window), cx);
+                        });
+                    }
+                }
+            }
+        }
 
         let initial_modal = if should_show_dual_gpu_modal(
             &initial_rtc_state.hardware,
@@ -1673,14 +1778,13 @@ impl RatrixShell {
             attached: initial_video_streams.contains_key(&local_key),
             ..Default::default()
         };
-        let call_stage_expanded = false;
         if local_preview.attached {
             local_preview.last_dispatched_enabled = Some(
                 local_preview.effective_backend_enabled(
                     active_video_stream
                         .as_ref()
                         .is_some_and(is_local_preview_stream_key),
-                    call_stage_expanded,
+                    initial_stage_visible,
                 ),
             );
         }
@@ -1760,7 +1864,15 @@ impl RatrixShell {
             active_video_stream,
             available_video_streams,
             local_preview,
-            call_stage_expanded,
+            call_stage_override: initial_call_stage_override,
+            stage_fullscreen: false,
+            stage_fullscreen_entered_os: false,
+            stage_split_ratio: DEFAULT_STAGE_SPLIT_RATIO,
+            layout_b_drawer_width_px: DEFAULT_LAYOUT_B_DRAWER_WIDTH_PX,
+            active_resize_drag: None,
+            outgoing_ringing_room_id: None,
+            active_ringtone: None,
+            incoming_call_timer_gen: 0,
             encoder_rack_open: false,
             telemetry_hud_expanded: false,
             screenshare_audio_warning: ScreenshareAudioWarningState::default(),
@@ -1932,7 +2044,285 @@ impl RatrixShell {
         if room_id.trim().is_empty() {
             return;
         }
+        if self
+            .state
+            .incoming_call
+            .as_ref()
+            .is_some_and(|inc| inc.room_id == room_id)
+        {
+            self.dispatch(CoreCommand::DismissIncomingCall {
+                room_id: Some(room_id.clone()),
+            });
+            if self.active_ringtone.is_some() {
+                self.active_ringtone = None;
+                self.dispatch_desktop(DesktopCommand::StopRingtone);
+            }
+        } else if self.state.active_call_member_count(&room_id) == 0 {
+            let is_direct = self
+                .state
+                .rooms
+                .iter()
+                .find(|r| r.id == room_id)
+                .is_some_and(|r| r.is_direct);
+            let notification_type = if is_direct {
+                CallNotificationType::Ring
+            } else {
+                CallNotificationType::Notify
+            };
+            self.dispatch(CoreCommand::SendCallNotification {
+                room_id: room_id.clone(),
+                notification_type,
+            });
+            if is_direct {
+                self.outgoing_ringing_room_id = Some(room_id.clone());
+                if self.active_ringtone != Some(RingtoneKind::OutgoingRingback) {
+                    self.active_ringtone = Some(RingtoneKind::OutgoingRingback);
+                    self.dispatch_desktop(DesktopCommand::StartRingtone {
+                        kind: RingtoneKind::OutgoingRingback,
+                    });
+                }
+            }
+        }
         self.dispatch_rtc(RtcViewCommand::JoinCall { room_id });
+    }
+
+    pub fn answer_incoming_call(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(inc) = self.state.incoming_call.clone() else {
+            return;
+        };
+        if self.active_ringtone.is_some() {
+            self.active_ringtone = None;
+            self.dispatch_desktop(DesktopCommand::StopRingtone);
+        }
+        if cx.has_global::<ForegroundCoordinator>() {
+            cx.global_mut::<ForegroundCoordinator>().active_ringtone = None;
+        }
+        self.dispatch(CoreCommand::DismissIncomingCall {
+            room_id: Some(inc.room_id.clone()),
+        });
+        if self.state.active_room_id != inc.room_id {
+            self.dispatch(CoreCommand::SelectRoom(inc.room_id.clone()));
+        }
+        self.dispatch_rtc(RtcViewCommand::JoinCall {
+            room_id: inc.room_id,
+        });
+        self.call_stage_override = CallStageOverride::Expanded;
+        self.sync_video_viewport_visibility(window, cx);
+        cx.notify();
+    }
+
+    pub fn decline_incoming_call(&mut self, cx: &mut Context<Self>) {
+        let Some(room_id) = self.state.incoming_call.as_ref().map(|i| i.room_id.clone()) else {
+            return;
+        };
+        if self.active_ringtone == Some(RingtoneKind::Incoming) {
+            self.active_ringtone = None;
+            self.dispatch_desktop(DesktopCommand::StopRingtone);
+            if cx.has_global::<ForegroundCoordinator>() {
+                cx.global_mut::<ForegroundCoordinator>().active_ringtone = None;
+            }
+        }
+        self.dispatch(CoreCommand::DismissIncomingCall {
+            room_id: Some(room_id),
+        });
+        cx.notify();
+    }
+
+    pub fn silence_incoming_call(&mut self, cx: &mut Context<Self>) {
+        if self.state.incoming_call.is_none() {
+            return;
+        }
+        if self.active_ringtone == Some(RingtoneKind::Incoming) {
+            self.active_ringtone = None;
+            self.dispatch_desktop(DesktopCommand::StopRingtone);
+            if cx.has_global::<ForegroundCoordinator>() {
+                cx.global_mut::<ForegroundCoordinator>().active_ringtone = None;
+            }
+        }
+        self.dispatch(CoreCommand::SilenceIncomingCall);
+        cx.notify();
+    }
+
+    fn sync_ringtone_state(&mut self, cx: &mut Context<Self>) {
+        let call_active = self.rtc_state.connection.is_active();
+        let outgoing = self.outgoing_ringing_room_id.is_some()
+            && self.outgoing_ringing_room_id.as_deref() == self.rtc_state.active_room_id.as_deref();
+        let desired = resolve_desired_ringtone(
+            self.state.incoming_call.as_ref(),
+            call_active,
+            outgoing,
+            self.rtc_state.participants.len(),
+        );
+        if desired != self.active_ringtone {
+            self.active_ringtone = desired;
+            match desired {
+                Some(kind) => self.dispatch_desktop(DesktopCommand::StartRingtone { kind }),
+                None => self.dispatch_desktop(DesktopCommand::StopRingtone),
+            }
+        }
+        if cx.has_global::<ForegroundCoordinator>() {
+            let coord = cx.global_mut::<ForegroundCoordinator>();
+            coord.outgoing_ringing_room_id = self.outgoing_ringing_room_id.clone();
+            coord.active_ringtone = self.active_ringtone;
+        }
+    }
+
+    fn schedule_incoming_call_expiry_timer(
+        &mut self,
+        event_id: String,
+        room_id: String,
+        expires_at_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.incoming_call_timer_gen = self.incoming_call_timer_gen.wrapping_add(1);
+        let gen = self.incoming_call_timer_gen;
+        let wait_ms = expires_at_ms
+            .saturating_sub(current_unix_ms())
+            .clamp(200, 65_000);
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            bg.timer(Duration::from_millis(wait_ms)).await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.incoming_call_timer_gen != gen {
+                    return;
+                }
+                let still_same = shell
+                    .state
+                    .incoming_call
+                    .as_ref()
+                    .is_some_and(|inc| inc.event_id == event_id && inc.room_id == room_id);
+                if still_same {
+                    shell.dispatch(CoreCommand::DismissIncomingCall {
+                        room_id: Some(room_id),
+                    });
+                    shell.sync_ringtone_state(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_stage_fullscreen(
+        &mut self,
+        fullscreen: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let logged_in = matches!(self.state.auth, AuthState::LoggedIn(_));
+        let call_active = self.rtc_state.connection.is_active();
+        if fullscreen {
+            if !can_enter_stage_fullscreen(logged_in, call_active) {
+                return;
+            }
+            self.stage_fullscreen = true;
+            self.call_stage_override = CallStageOverride::Expanded;
+            if !window.is_fullscreen() {
+                window.toggle_fullscreen();
+                self.stage_fullscreen_entered_os = true;
+            } else {
+                self.stage_fullscreen_entered_os = false;
+            }
+        } else if self.stage_fullscreen {
+            self.stage_fullscreen = false;
+            if self.stage_fullscreen_entered_os && window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+            self.stage_fullscreen_entered_os = false;
+        } else {
+            return;
+        }
+        self.sync_video_viewport_visibility(window, cx);
+        cx.notify();
+    }
+
+    pub fn toggle_stage_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_stage_fullscreen(!self.stage_fullscreen, window, cx);
+    }
+
+    #[inline]
+    pub fn is_dragging_stage_vertical(&self) -> bool {
+        matches!(
+            self.active_resize_drag,
+            Some(ActiveResizeDrag::StageVertical { .. })
+        )
+    }
+
+    #[inline]
+    pub fn is_dragging_layout_b_drawer(&self) -> bool {
+        matches!(
+            self.active_resize_drag,
+            Some(ActiveResizeDrag::LayoutBDrawerHorizontal { .. })
+        )
+    }
+
+    pub fn start_stage_vertical_resize(
+        &mut self,
+        start_y_px: f32,
+        container_height_px: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_resize_drag = Some(ActiveResizeDrag::StageVertical {
+            start_y_px,
+            start_ratio: clamp_stage_split_ratio(self.stage_split_ratio),
+            container_height_px,
+        });
+        cx.notify();
+    }
+
+    pub fn start_layout_b_drawer_resize(&mut self, start_x_px: f32, cx: &mut Context<Self>) {
+        self.active_resize_drag = Some(ActiveResizeDrag::LayoutBDrawerHorizontal {
+            start_x_px,
+            start_width_px: clamp_layout_b_drawer_width(self.layout_b_drawer_width_px),
+        });
+        cx.notify();
+    }
+
+    pub fn update_active_resize_drag(
+        &mut self,
+        mouse_x_px: f32,
+        mouse_y_px: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.active_resize_drag else {
+            return;
+        };
+        let changed = match drag {
+            ActiveResizeDrag::StageVertical {
+                start_y_px,
+                start_ratio,
+                container_height_px,
+            } => {
+                let next = compute_dragged_stage_split_ratio(
+                    start_ratio,
+                    start_y_px,
+                    mouse_y_px,
+                    container_height_px,
+                );
+                let diff = (self.stage_split_ratio - next).abs() > 0.001;
+                self.stage_split_ratio = next;
+                diff
+            }
+            ActiveResizeDrag::LayoutBDrawerHorizontal {
+                start_x_px,
+                start_width_px,
+            } => {
+                let next =
+                    compute_dragged_layout_b_drawer_width(start_width_px, start_x_px, mouse_x_px);
+                let diff = (self.layout_b_drawer_width_px - next).abs() > 0.5;
+                self.layout_b_drawer_width_px = next;
+                diff
+            }
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn finish_active_resize_drag(&mut self, cx: &mut Context<Self>) {
+        if self.active_resize_drag.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub fn maybe_join_voice_on_double_click(
@@ -1961,7 +2351,11 @@ impl RatrixShell {
     }
 
     pub fn disconnect_call(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.call_stage_expanded = false;
+        self.call_stage_override = CallStageOverride::Auto;
+        self.outgoing_ringing_room_id = None;
+        if self.stage_fullscreen {
+            self.set_stage_fullscreen(false, window, cx);
+        }
         self.telemetry_hud_expanded = false;
         self.encoder_rack_open = false;
         self.voice_details_popover = None;
@@ -1973,6 +2367,7 @@ impl RatrixShell {
                 .dismiss();
         }
         self.dispatch_rtc(RtcViewCommand::LeaveCall);
+        self.sync_ringtone_state(cx);
         self.sync_video_viewport_visibility(window, cx);
         cx.notify();
     }
@@ -2828,7 +3223,7 @@ impl RatrixShell {
                     self.available_video_streams.push(local_key.clone());
                 }
                 self.active_video_stream = Some(local_key.clone());
-                self.call_stage_expanded = true;
+                self.call_stage_override = CallStageOverride::Expanded;
                 if self.is_call_stage_currently_visible() {
                     self.video_viewport.update(cx, |vp, cx| {
                         vp.attach_stream(local_key, rx, Some(window), cx);
@@ -2954,6 +3349,12 @@ impl RatrixShell {
     }
 
     pub fn is_call_stage_currently_visible(&self) -> bool {
+        if self.stage_fullscreen
+            && self.rtc_state.connection.is_active()
+            && matches!(self.state.auth, AuthState::LoggedIn(_))
+        {
+            return true;
+        }
         let is_voice_room = self
             .state
             .active_room()
@@ -2961,7 +3362,7 @@ impl RatrixShell {
         crate::layouts::shared::CallUiVisibility::compute_with_media(
             self.state.layout,
             self.rtc_state.connection.is_active(),
-            self.call_stage_expanded,
+            self.call_stage_override,
             self.has_active_call_video(),
             &self.state.active_room_id,
             self.rtc_state.active_room_id.as_deref(),
@@ -3027,7 +3428,15 @@ impl RatrixShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.call_stage_expanded = expanded;
+        self.call_stage_override = if expanded {
+            CallStageOverride::Expanded
+        } else {
+            CallStageOverride::Collapsed
+        };
+        if !expanded && self.stage_fullscreen {
+            self.set_stage_fullscreen(false, window, cx);
+            return;
+        }
         self.sync_video_viewport_visibility(window, cx);
         cx.notify();
     }
@@ -3038,7 +3447,7 @@ impl RatrixShell {
                 self.dispatch(CoreCommand::SelectRoom(call_room_id));
             }
         }
-        self.call_stage_expanded = true;
+        self.call_stage_override = CallStageOverride::Expanded;
         self.sync_video_viewport_visibility(window, cx);
         cx.notify();
     }
@@ -3111,7 +3520,11 @@ impl RatrixShell {
         }
 
         if !is_active {
-            self.call_stage_expanded = false;
+            self.call_stage_override = CallStageOverride::Auto;
+            self.outgoing_ringing_room_id = None;
+            if self.stage_fullscreen {
+                self.set_stage_fullscreen(false, window, cx);
+            }
             self.voice_details_popover = None;
             self.participant_mixer_popover = None;
             self.local_preview.on_detached();
@@ -3148,12 +3561,16 @@ impl RatrixShell {
             self.encoder_rack_form.draft.include_system_audio =
                 next_rtc.local_screenshare_audio_active;
         }
+        if is_active && !next_rtc.participants.is_empty() {
+            self.outgoing_ringing_room_id = None;
+        }
         self.rtc_state = next_rtc;
         reconcile_participant_mixer_popover(
             &mut self.participant_mixer_popover,
             &self.rtc_state,
             self.state.auth.user_id(),
         );
+        self.sync_ringtone_state(cx);
         if is_active {
             self.sync_video_viewport_visibility(window, cx);
         } else {
@@ -3313,7 +3730,10 @@ impl RatrixShell {
         let mut updated = (*self.rtc_state).clone();
         updated.telemetry = telemetry;
         self.rtc_state = Arc::new(updated);
-        if self.rtc_state.connection.is_active() || self.call_stage_expanded {
+        if self.rtc_state.connection.is_active()
+            || self.call_stage_override == CallStageOverride::Expanded
+            || self.stage_fullscreen
+        {
             cx.notify();
         }
     }
@@ -3609,6 +4029,11 @@ impl RatrixShell {
 
         let space_changed = self.state.active_space_id != next_state.active_space_id;
         let room_changed = self.state.active_room_id != next_state.active_room_id;
+        let prev_incoming_event_id = self
+            .state
+            .incoming_call
+            .as_ref()
+            .map(|i| i.event_id.clone());
         let thread_opened = next_state.active_thread_root_id.is_some()
             && self.state.active_thread_root_id != next_state.active_thread_root_id;
         let layout_changed = self.state.layout != next_state.layout;
@@ -3652,7 +4077,7 @@ impl RatrixShell {
                     != Some(next_state.active_room_id.as_str())
                 && next_state.layout != LayoutMode::LayoutB
             {
-                self.call_stage_expanded = false;
+                self.call_stage_override = CallStageOverride::Auto;
             }
         }
 
@@ -3687,6 +4112,11 @@ impl RatrixShell {
 
         if !is_logged_in {
             self.recent_nav_history.clear();
+            self.outgoing_ringing_room_id = None;
+            self.call_stage_override = CallStageOverride::Auto;
+            if self.stage_fullscreen {
+                self.set_stage_fullscreen(false, window, cx);
+            }
         } else {
             if space_changed && !self.state.active_space_id.trim().is_empty() {
                 self.recent_nav_history
@@ -3696,7 +4126,18 @@ impl RatrixShell {
                 self.recent_nav_history
                     .record_room(&self.state.active_room_id);
             }
+            if let Some(inc) = self.state.incoming_call.clone() {
+                if prev_incoming_event_id.as_deref() != Some(inc.event_id.as_str()) {
+                    self.schedule_incoming_call_expiry_timer(
+                        inc.event_id,
+                        inc.room_id,
+                        inc.expires_at_ms,
+                        cx,
+                    );
+                }
+            }
         }
+        self.sync_ringtone_state(cx);
 
         let active_room_id_after = self.state.active_room_id.clone();
         let current_composer_text = self.composer_input.read(cx).text().to_owned();
@@ -5093,6 +5534,7 @@ impl RatrixShell {
                 && self.account_settings_form.device_revoke.is_armed(),
             has_modal: self.active_modal.is_some(),
             encoder_rack_open: self.encoder_rack_open,
+            stage_fullscreen: self.stage_fullscreen,
             emoji_picker_open: self.emoji_picker.open_target.is_some(),
             reaction_picker_open: self.reaction_picker_target.is_some(),
             autocomplete_open,
@@ -5129,6 +5571,9 @@ impl RatrixShell {
             EscapeAction::CollapseCallRack => {
                 self.encoder_rack_open = false;
                 cx.notify();
+            }
+            EscapeAction::ExitStageFullscreen => {
+                self.set_stage_fullscreen(false, window, cx);
             }
             EscapeAction::CloseEmojiPicker => self.close_emoji_picker(window, cx),
             EscapeAction::CloseReactionPicker => {
@@ -5182,8 +5627,12 @@ impl RatrixShell {
 
     pub fn quit_application(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_gpu_resources(Some(window), cx);
+        if self.active_ringtone.take().is_some() {
+            self.dispatch_desktop(DesktopCommand::StopRingtone);
+        }
         if let Some(coord) = cx.try_global::<ForegroundCoordinator>() {
             coord.rtc_bridge.send(RtcViewCommand::Shutdown);
+            coord.desktop_bridge.send(DesktopCommand::StopRingtone);
             coord.desktop_bridge.send(DesktopCommand::Shutdown);
         } else {
             self.dispatch_rtc(RtcViewCommand::Shutdown);
@@ -6420,6 +6869,14 @@ impl RatrixShell {
     }
 
     pub fn logout_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.outgoing_ringing_room_id = None;
+        if self.active_ringtone.take().is_some() {
+            self.dispatch_desktop(DesktopCommand::StopRingtone);
+        }
+        if self.stage_fullscreen {
+            self.set_stage_fullscreen(false, window, cx);
+        }
+        self.call_stage_override = CallStageOverride::Auto;
         self.dispatch_rtc(RtcViewCommand::SetIdleMicTest(false));
         self.dispatch_rtc(RtcViewCommand::LeaveCall);
         self.clear_gpu_resources(Some(window), cx);
@@ -6427,9 +6884,10 @@ impl RatrixShell {
         self.sidebar_room_context_menu = None;
         self.room_modal_form.reset(cx);
         if cx.has_global::<ForegroundCoordinator>() {
-            cx.global_mut::<ForegroundCoordinator>()
-                .attached_video_streams
-                .clear();
+            let coord = cx.global_mut::<ForegroundCoordinator>();
+            coord.attached_video_streams.clear();
+            coord.outgoing_ringing_room_id = None;
+            coord.active_ringtone = None;
         }
         // Keep `has_saved_session` synchronized immediately on Logout.
         self.login_form.bootstrap.mark_session_cleared();
@@ -7159,6 +7617,11 @@ impl Render for RatrixShell {
         let show_recovery_banner = is_logged_in
             && self.state.recovery_state == RecoveryState::Incomplete
             && !self.state.recovery_banner_dismissed;
+        let in_stage_fullscreen =
+            is_logged_in && self.stage_fullscreen && self.rtc_state.connection.is_active();
+        let incoming_call_banner = is_logged_in
+            .then(|| self.state.incoming_call.clone())
+            .flatten();
         let error_toast = if is_logged_in {
             self.error_toast
                 .active_error(self.state.last_error.as_deref())
@@ -7169,6 +7632,17 @@ impl Render for RatrixShell {
 
         let body_element = if !is_logged_in {
             render_login_screen(self, cx)
+        } else if in_stage_fullscreen {
+            div()
+                .id("stage-fullscreen-theater")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .bg(mono_rgb(palette::BG_VOID))
+                .child(render_call_stage(self, None, cx))
+                .into_any_element()
         } else {
             match self.state.layout {
                 LayoutMode::LayoutA => render_layout_a(self, window, cx),
@@ -7232,107 +7706,224 @@ impl Render for RatrixShell {
                 cx.stop_propagation();
                 this.handle_escape(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleStageFullscreen, window, cx| {
+                cx.stop_propagation();
+                this.toggle_stage_fullscreen(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &QuitApp, window, cx| {
                 cx.stop_propagation();
                 this.quit_application(window, cx);
             }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.active_resize_drag.is_some() {
+                    this.update_active_resize_drag(
+                        f32::from(ev.position.x),
+                        f32::from(ev.position.y),
+                        cx,
+                    );
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.finish_active_resize_drag(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.finish_active_resize_drag(cx);
+                }),
+            )
             .relative()
             .size_full()
             .bg(mono_rgb(palette::BG_BASE))
             .text_color(mono_rgb(palette::TEXT_PRIMARY))
             .flex()
             .flex_col()
-            // Razor-thin top status bar (version, layout, sync, clickable E2EE badge, Quick Jump, Settings)
-            .child(
-                div()
-                    .h(px(spacing::TOP_STATUS_BAR_HEIGHT))
-                    .flex_shrink_0()
-                    .px(px(spacing::SPACE_3))
-                    .bg(mono_rgb(palette::BG_VOID))
-                    .border_b_1()
-                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(spacing::SPACE_3))
-                            .child(
-                                div()
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_XS))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(mono_rgb(palette::PURE_WHITE))
-                                    .child("RATRIX"),
-                            )
-                            .child(
-                                div()
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_XS))
-                                    .text_color(mono_rgb(palette::TEXT_MUTED))
-                                    .child(SharedString::from(layout_label)),
-                            )
-                            .child(
-                                div()
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_XS))
-                                    .text_color(mono_rgb(if sync_live {
-                                        palette::TEXT_SECONDARY
-                                    } else {
-                                        palette::TEXT_MUTED
-                                    }))
-                                    .child(sync_label),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(spacing::SPACE_2))
-                            .child(
-                                mono_e2ee_clickable_badge(
-                                    "top-bar-e2ee-badge",
-                                    e2ee_state,
-                                    is_logged_in,
+            // Razor-thin top status bar (hidden in theater/fullscreen stage mode)
+            .when(!in_stage_fullscreen, |shell_div| {
+                shell_div.child(
+                    div()
+                        .h(px(spacing::TOP_STATUS_BAR_HEIGHT))
+                        .flex_shrink_0()
+                        .px(px(spacing::SPACE_3))
+                        .bg(mono_rgb(palette::BG_VOID))
+                        .border_b_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_3))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .child("RATRIX"),
                                 )
-                                .when(is_logged_in, |el| {
-                                    el.on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_verification(window, cx);
-                                    }))
-                                }),
-                            )
-                            .when(is_logged_in, |row| {
-                                row.child(
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                                        .child(SharedString::from(layout_label)),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .text_color(mono_rgb(if sync_live {
+                                            palette::TEXT_SECONDARY
+                                        } else {
+                                            palette::TEXT_MUTED
+                                        }))
+                                        .child(sync_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .child(
+                                    mono_e2ee_clickable_badge(
+                                        "top-bar-e2ee-badge",
+                                        e2ee_state,
+                                        is_logged_in,
+                                    )
+                                    .when(is_logged_in, |el| {
+                                        el.on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_verification(window, cx);
+                                        }))
+                                    }),
+                                )
+                                .when(is_logged_in, |row| {
+                                    row.child(
+                                        mono_toggle_button(
+                                            "top-bar-jump-btn",
+                                            "[JUMP · ^K]",
+                                            quick_jump_open,
+                                        )
+                                        .on_click(cx.listener(
+                                            |this, _, window, cx| {
+                                                this.toggle_quick_jump(window, cx);
+                                            },
+                                        )),
+                                    )
+                                })
+                                .child(
                                     mono_toggle_button(
-                                        "top-bar-jump-btn",
-                                        "[JUMP · ^K]",
-                                        quick_jump_open,
+                                        "top-bar-settings-btn",
+                                        "Settings",
+                                        settings_open,
                                     )
                                     .on_click(cx.listener(
                                         |this, _, window, cx| {
-                                            this.toggle_quick_jump(window, cx);
+                                            this.toggle_settings(window, cx);
                                         },
                                     )),
+                                ),
+                        ),
+                )
+            })
+            // High-contrast monochrome banner for active incoming call (MSC4075 / m.call.notify)
+            .when_some(incoming_call_banner, |shell_div, inc| {
+                let caller_label = if inc.caller_display_name.trim().is_empty() {
+                    inc.caller_user_id.clone()
+                } else {
+                    format!("{} ({})", inc.caller_display_name, inc.caller_user_id)
+                };
+                let target_label = if inc.is_direct {
+                    format!("INCOMING DM CALL · {caller_label}")
+                } else {
+                    format!("INCOMING CALL IN {} · {caller_label}", inc.room_name)
+                };
+                let silenced = inc.silenced;
+                shell_div.child(
+                    div()
+                        .id("incoming-call-banner")
+                        .h(px(spacing::RECOVERY_BANNER_HEIGHT))
+                        .flex_shrink_0()
+                        .px(px(spacing::SPACE_3))
+                        .bg(mono_rgb(palette::BG_ELEVATED))
+                        .border_l_2()
+                        .border_b_1()
+                        .border_color(mono_rgb(palette::PURE_WHITE))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_3))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(spacing::SPACE_1))
+                                        .bg(mono_rgb(palette::PURE_WHITE))
+                                        .text_color(mono_rgb(palette::INVERT_FG))
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("[INCOMING CALL]"),
                                 )
-                            })
-                            .child(
-                                mono_toggle_button(
-                                    "top-bar-settings-btn",
-                                    "Settings",
-                                    settings_open,
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .truncate()
+                                        .child(SharedString::from(target_label)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .flex_shrink_0()
+                                .child(
+                                    mono_cta_button("incoming-call-answer-btn", "[ANSWER]", true)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.answer_incoming_call(window, cx);
+                                        })),
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.toggle_settings(window, cx);
-                                    },
-                                )),
-                            ),
-                    ),
-            )
+                                .child(
+                                    mono_toggle_button(
+                                        "incoming-call-silence-btn",
+                                        if silenced { "[SILENCED]" } else { "[SILENCE]" },
+                                        silenced,
+                                    )
+                                    .when(!silenced, |btn| {
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.silence_incoming_call(cx);
+                                        }))
+                                    }),
+                                )
+                                .child(
+                                    mono_ghost_button("incoming-call-decline-btn", "[DECLINE]")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.decline_incoming_call(cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
             // High-contrast monochrome banner for active/incoming verification when modal is closed
-            .when_some(verification_banner_data, |shell_div, (flow_id, summary, cancel_label)| {
+            .when_some(
+                (!in_stage_fullscreen)
+                    .then_some(verification_banner_data)
+                    .flatten(),
+                |shell_div, (flow_id, summary, cancel_label)| {
                 shell_div.child(
                     div()
                         .h(px(spacing::RECOVERY_BANNER_HEIGHT))
@@ -7397,7 +7988,7 @@ impl Render for RatrixShell {
                 )
             })
             // Sleek single-line dismissible monochrome E2EE recovery banner
-            .when(show_recovery_banner, |shell_div| {
+            .when(show_recovery_banner && !in_stage_fullscreen, |shell_div| {
                 shell_div.child(
                     div()
                         .h(px(spacing::RECOVERY_BANNER_HEIGHT))
@@ -7621,6 +8212,39 @@ impl Render for RatrixShell {
     }
 }
 
+fn sync_coordinator_ringtone(coord: &mut ForegroundCoordinator) {
+    let logged_in = matches!(coord.latest_state.auth, AuthState::LoggedIn(_));
+    if !logged_in {
+        coord.outgoing_ringing_room_id = None;
+    }
+    let call_active = coord.latest_rtc_state.connection.is_active();
+    if !call_active || !coord.latest_rtc_state.participants.is_empty() {
+        coord.outgoing_ringing_room_id = None;
+    }
+    let outgoing = coord.outgoing_ringing_room_id.is_some()
+        && coord.outgoing_ringing_room_id.as_deref()
+            == coord.latest_rtc_state.active_room_id.as_deref();
+    let desired = if logged_in {
+        resolve_desired_ringtone(
+            coord.latest_state.incoming_call.as_ref(),
+            call_active,
+            outgoing,
+            coord.latest_rtc_state.participants.len(),
+        )
+    } else {
+        None
+    };
+    if desired != coord.active_ringtone {
+        coord.active_ringtone = desired;
+        match desired {
+            Some(kind) => coord
+                .desktop_bridge
+                .send(DesktopCommand::StartRingtone { kind }),
+            None => coord.desktop_bridge.send(DesktopCommand::StopRingtone),
+        }
+    }
+}
+
 fn open_or_focus_main_window(cx: &mut App) {
     let (existing, already_opening, window_size) = {
         let Some(coord) = cx.try_global::<ForegroundCoordinator>() else {
@@ -7670,6 +8294,8 @@ fn open_or_focus_main_window(cx: &mut App) {
             initial_settings_tab,
             initial_telemetry_hud_expanded,
             initial_audio_warning,
+            initial_outgoing_ringing_room_id,
+            initial_active_ringtone,
             ui_bridge,
             rtc_bridge,
             tray_available,
@@ -7685,6 +8311,8 @@ fn open_or_focus_main_window(cx: &mut App) {
                 coord.initial_settings_tab.take(),
                 std::mem::take(&mut coord.initial_telemetry_hud_expanded),
                 coord.screenshare_audio_warning.clone(),
+                coord.outgoing_ringing_room_id.clone(),
+                coord.active_ringtone,
                 coord.ui_bridge.clone(),
                 coord.rtc_bridge.clone(),
                 coord.desktop_bridge.tray_available,
@@ -7709,6 +8337,16 @@ fn open_or_focus_main_window(cx: &mut App) {
                 cx,
             );
             shell.screenshare_audio_warning = initial_audio_warning;
+            shell.outgoing_ringing_room_id = initial_outgoing_ringing_room_id;
+            shell.active_ringtone = initial_active_ringtone;
+            if let Some(inc) = shell.state.incoming_call.clone() {
+                shell.schedule_incoming_call_expiry_timer(
+                    inc.event_id,
+                    inc.room_id,
+                    inc.expires_at_ms,
+                    cx,
+                );
+            }
             if initial_telemetry_hud_expanded {
                 shell.telemetry_hud_expanded = true;
             }
@@ -7831,6 +8469,7 @@ pub fn run_app_with_options(
             KeyBinding::new("ctrl-f", ToggleRoomSearch, None),
             KeyBinding::new("ctrl-,", OpenSettings, None),
             KeyBinding::new("escape", CloseModal, None),
+            KeyBinding::new("f11", ToggleStageFullscreen, None),
             KeyBinding::new("ctrl-q", QuitApp, None),
         ]);
         bind_text_input_keys(cx);
@@ -7847,6 +8486,8 @@ pub fn run_app_with_options(
             latest_mic_meter: options.initial_mic_meter,
             screenshare_audio_warning: ScreenshareAudioWarningState::default(),
             attached_video_streams: options.initial_video_streams,
+            outgoing_ringing_room_id: None,
+            active_ringtone: None,
             active_window: None,
             opening_window: false,
             window_size: (options.window_width, options.window_height),
@@ -7901,6 +8542,16 @@ pub fn run_app_with_options(
                 });
             }
         });
+        cx.on_action(|_: &ToggleStageFullscreen, cx| {
+            if let Some(handle) = cx
+                .try_global::<ForegroundCoordinator>()
+                .and_then(|c| c.active_window)
+            {
+                let _ = handle.update(cx, |shell, window, cx| {
+                    shell.toggle_stage_fullscreen(window, cx);
+                });
+            }
+        });
         cx.on_action(|_: &QuitApp, cx| {
             let active_window = cx
                 .try_global::<ForegroundCoordinator>()
@@ -7913,9 +8564,11 @@ pub fn run_app_with_options(
                 let (rtc_bridge, desktop_bridge) = {
                     let coord = cx.global_mut::<ForegroundCoordinator>();
                     coord.quitting = true;
+                    coord.active_ringtone = None;
                     (coord.rtc_bridge.clone(), coord.desktop_bridge.clone())
                 };
                 rtc_bridge.send(RtcViewCommand::Shutdown);
+                desktop_bridge.send(DesktopCommand::StopRingtone);
                 desktop_bridge.send(DesktopCommand::Shutdown);
                 cx.quit();
             } else {
@@ -7933,8 +8586,12 @@ pub fn run_app_with_options(
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
                                 if matches!(next_state.auth, AuthState::LoggedOut) {
                                     coord.attached_video_streams.clear();
+                                    coord.outgoing_ringing_room_id = None;
                                 }
                                 coord.latest_state = Arc::clone(&next_state);
+                                if coord.active_window.is_none() {
+                                    sync_coordinator_ringtone(coord);
+                                }
                                 (coord.active_window, coord.desktop_bridge.clone())
                             };
                             let unread_count = compute_unmuted_unread_total(&next_state);
@@ -8127,6 +8784,9 @@ pub fn run_app_with_options(
                                 coord
                                     .screenshare_audio_warning
                                     .sync_with_rtc_state(&next_rtc);
+                                if coord.active_window.is_none() {
+                                    sync_coordinator_ringtone(coord);
+                                }
                                 coord.active_window
                             };
                             if let Some(handle) = active_window {
@@ -8333,6 +8993,7 @@ pub fn run_app_with_options(
                             });
                         }
                         rtc_bridge.send(RtcViewCommand::Shutdown);
+                        desktop_bridge.send(DesktopCommand::StopRingtone);
                         desktop_bridge.send(DesktopCommand::Shutdown);
                         cx.quit();
                     }
@@ -8667,6 +9328,7 @@ mod tests {
             account_device_revoke_confirm_open: true,
             has_modal: true,
             encoder_rack_open: true,
+            stage_fullscreen: true,
             emoji_picker_open: true,
             reaction_picker_open: true,
             autocomplete_open: true,
@@ -8759,6 +9421,12 @@ mod tests {
             Some(EscapeAction::CollapseCallRack)
         );
         ctx.encoder_rack_open = false;
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::ExitStageFullscreen)
+        );
+        ctx.stage_fullscreen = false;
 
         assert_eq!(
             resolve_escape_action(&ctx),
@@ -9396,5 +10064,51 @@ mod tests {
         });
 
         assert_eq!(super::compute_unmuted_unread_total(&state), 3);
+    }
+
+    #[test]
+    fn stage_fullscreen_and_ringtone_predicates_enforce_call_lifecycle() {
+        use super::{
+            can_enter_stage_fullscreen, resolve_desired_ringtone, should_exit_stage_fullscreen,
+            RingtoneKind,
+        };
+        use ratrix_core::state::{CallNotificationType, IncomingCallState};
+
+        assert!(!can_enter_stage_fullscreen(false, false));
+        assert!(!can_enter_stage_fullscreen(true, false));
+        assert!(can_enter_stage_fullscreen(true, true));
+
+        assert!(!should_exit_stage_fullscreen(false, false, false));
+        assert!(!should_exit_stage_fullscreen(true, true, true));
+        assert!(should_exit_stage_fullscreen(true, false, true));
+        assert!(should_exit_stage_fullscreen(true, true, false));
+
+        let inc_dm = IncomingCallState {
+            event_id: "$ev1".to_owned(),
+            room_id: "!dm:hs".to_owned(),
+            room_name: "Alice".to_owned(),
+            is_direct: true,
+            caller_user_id: "@alice:hs".to_owned(),
+            caller_display_name: "Alice".to_owned(),
+            notification_type: CallNotificationType::Ring,
+            received_ts_ms: 1_000,
+            expires_at_ms: 61_000,
+            silenced: false,
+        };
+        assert_eq!(
+            resolve_desired_ringtone(Some(&inc_dm), false, false, 0),
+            Some(RingtoneKind::Incoming)
+        );
+        let mut inc_silenced = inc_dm.clone();
+        inc_silenced.silenced = true;
+        assert_eq!(
+            resolve_desired_ringtone(Some(&inc_silenced), false, false, 0),
+            None
+        );
+        assert_eq!(
+            resolve_desired_ringtone(Some(&inc_dm), true, true, 0),
+            Some(RingtoneKind::OutgoingRingback)
+        );
+        assert_eq!(resolve_desired_ringtone(Some(&inc_dm), true, true, 1), None);
     }
 }

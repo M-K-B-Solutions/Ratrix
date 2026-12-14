@@ -1,8 +1,8 @@
 //! Shared monochrome room header, virtualized unboxed message feed, and interactive composer.
 
 use gpui::{
-    div, img, list, prelude::*, px, AnyElement, ClickEvent, Context, ExternalPaths, FontWeight,
-    ImageSource, MouseButton, MouseDownEvent, ObjectFit, SharedString, Window,
+    div, img, list, prelude::*, px, AnyElement, ClickEvent, Context, CursorStyle, ExternalPaths,
+    FontWeight, ImageSource, MouseButton, MouseDownEvent, ObjectFit, SharedString, Window,
 };
 use ratrix_core::{
     format_typing_summary, AppState, CoreCommand, DeliveryState, DmPeerStatus, LayoutMode,
@@ -40,7 +40,8 @@ use crate::{
         account_settings::format_room_notification_mode_short,
         call_stage::{
             clamp_context_menu_position, render_call_stage, render_compact_audio_call_bar,
-            resolve_call_stage_presentation, share_audio_toggle_label, CallStagePresentation,
+            resolve_call_stage_presentation, share_audio_toggle_label, CallStageOverride,
+            CallStagePresentation,
         },
         emoji_picker::{filter_standard_emojis, render_emoji_picker_popover, PickerTarget},
         encoder_rack::EncoderRackTab,
@@ -88,6 +89,79 @@ pub fn resolve_call_room_display_name(state: &AppState, call_room_id: Option<&st
     }
 }
 
+pub const DEFAULT_STAGE_SPLIT_RATIO: f32 = 0.50;
+pub const MIN_STAGE_SPLIT_RATIO: f32 = 0.25;
+pub const MAX_STAGE_SPLIT_RATIO: f32 = 0.85;
+pub const DEFAULT_LAYOUT_B_DRAWER_WIDTH_PX: f32 = spacing::CHAT_DRAWER_WIDTH;
+pub const MIN_LAYOUT_B_DRAWER_WIDTH_PX: f32 = 240.0;
+pub const MAX_LAYOUT_B_DRAWER_WIDTH_PX: f32 = 560.0;
+pub const RESIZE_SPLITTER_THICKNESS_PX: f32 = 4.0;
+
+#[inline]
+pub fn clamp_stage_split_ratio(ratio: f32) -> f32 {
+    if !ratio.is_finite() {
+        DEFAULT_STAGE_SPLIT_RATIO
+    } else {
+        ratio.clamp(MIN_STAGE_SPLIT_RATIO, MAX_STAGE_SPLIT_RATIO)
+    }
+}
+
+#[inline]
+pub fn compute_dragged_stage_split_ratio(
+    start_ratio: f32,
+    start_y_px: f32,
+    current_y_px: f32,
+    container_height_px: f32,
+) -> f32 {
+    let base = clamp_stage_split_ratio(start_ratio);
+    if !start_y_px.is_finite()
+        || !current_y_px.is_finite()
+        || !container_height_px.is_finite()
+        || container_height_px <= 1.0
+    {
+        return base;
+    }
+    let delta_ratio = (current_y_px - start_y_px) / container_height_px;
+    clamp_stage_split_ratio(base + delta_ratio)
+}
+
+#[inline]
+pub fn clamp_layout_b_drawer_width(width_px: f32) -> f32 {
+    if !width_px.is_finite() {
+        DEFAULT_LAYOUT_B_DRAWER_WIDTH_PX
+    } else {
+        width_px.clamp(MIN_LAYOUT_B_DRAWER_WIDTH_PX, MAX_LAYOUT_B_DRAWER_WIDTH_PX)
+    }
+}
+
+#[inline]
+pub fn compute_dragged_layout_b_drawer_width(
+    start_width_px: f32,
+    start_x_px: f32,
+    current_x_px: f32,
+) -> f32 {
+    let base = clamp_layout_b_drawer_width(start_width_px);
+    if !start_x_px.is_finite() || !current_x_px.is_finite() {
+        return base;
+    }
+    // Right-hand drawer widens when dragging the left splitter edge leftward (`current_x < start_x`).
+    clamp_layout_b_drawer_width(base + (start_x_px - current_x_px))
+}
+
+#[inline]
+pub fn format_live_call_badge(active_count: usize) -> Option<String> {
+    (active_count > 0).then(|| format!("[LIVE · {active_count}]"))
+}
+
+#[inline]
+pub fn format_room_header_call_cta(viewing_call_room: bool, active_call_count: usize) -> String {
+    if !viewing_call_room && active_call_count > 0 {
+        format!("[JOIN CALL ({active_call_count})]")
+    } else {
+        "Call".to_owned()
+    }
+}
+
 /// Pure single-source control visibility matrix across Layouts A, B, and C.
 ///
 /// Guarantees zero simultaneous duplicate `Mic`, `Deafen`, `Screenshare`, or `Leave`/`Disconnect`
@@ -108,7 +182,7 @@ impl CallUiVisibility {
     pub fn compute_with_media(
         layout: LayoutMode,
         call_active: bool,
-        call_stage_expanded: bool,
+        stage_override: CallStageOverride,
         has_active_video: bool,
         active_room_id: &str,
         call_room_id: Option<&str>,
@@ -120,7 +194,7 @@ impl CallUiVisibility {
             call_active,
             viewing_call_room,
             has_active_video,
-            call_stage_expanded,
+            stage_override,
         );
         let call_stage_visible = matches!(
             call_stage_presentation,
@@ -129,11 +203,11 @@ impl CallUiVisibility {
 
         match layout {
             LayoutMode::LayoutB => Self {
-                call_stage_visible: true,
-                call_stage_presentation: CallStagePresentation::ExpandedVideoStage,
-                show_stage_primary_controls: true,
+                call_stage_visible,
+                call_stage_presentation,
+                show_stage_primary_controls: call_stage_visible,
                 show_mini_call_bar: false,
-                show_sidebar_mic_deafen: false,
+                show_sidebar_mic_deafen: !call_stage_visible,
                 show_top_voice_banner: false,
                 show_top_banner_disconnect: false,
             },
@@ -161,7 +235,7 @@ impl CallUiVisibility {
     pub fn compute(
         layout: LayoutMode,
         call_active: bool,
-        call_stage_expanded: bool,
+        stage_override: CallStageOverride,
         active_room_id: &str,
         call_room_id: Option<&str>,
         is_voice_room: bool,
@@ -169,7 +243,7 @@ impl CallUiVisibility {
         Self::compute_with_media(
             layout,
             call_active,
-            call_stage_expanded,
+            stage_override,
             false,
             active_room_id,
             call_room_id,
@@ -982,10 +1056,18 @@ pub fn render_room_chat_pane(
 
     let rtc_snapshot = shell.rtc_state().clone();
     let call_active = rtc_snapshot.connection.is_active();
+    let active_call_member_count = if active_room_id.is_empty() {
+        0
+    } else {
+        state.active_call_member_count(&active_room_id)
+    };
+    let stage_split_ratio = clamp_stage_split_ratio(shell.stage_split_ratio);
+    let viewport_h_px = f32::from(window.viewport_size().height);
+    let est_split_container_h = (viewport_h_px - 180.0).max(240.0);
     let call_vis = CallUiVisibility::compute_with_media(
         state.layout,
         call_active,
-        shell.call_stage_expanded,
+        shell.call_stage_override,
         shell.has_active_call_video(),
         &active_room_id,
         rtc_snapshot.active_room_id.as_deref(),
@@ -1242,10 +1324,14 @@ pub fn render_room_chat_pane(
                                     .gap(px(spacing::SPACE_2))
                                     .flex_shrink_0()
                                     .when(show_header_call_btn, |actions| {
+                                        let call_btn_label = format_room_header_call_cta(
+                                            viewing_call_room,
+                                            active_call_member_count,
+                                        );
                                         actions.child(
                                             mono_toggle_button(
                                                 "room-hdr-call-btn",
-                                                "Call",
+                                                call_btn_label,
                                                 viewing_call_room,
                                             )
                                             .flex_shrink_0()
@@ -1470,169 +1556,213 @@ pub fn render_room_chat_pane(
         )
         // Compact audio-only Call Bar (Layout A when audio-only call is active in this room)
         .when_some(compact_audio_bar_el, |pane, bar| pane.child(bar))
-        // Optional expandable Call Stage docked above chat feed (Layouts A & C)
-        .when_some(expanded_stage_el, |pane, stage| {
-            pane.child(
-                div()
-                    .w_full()
-                    .flex_1()
-                    .min_h(px(280.0))
-                    .overflow_hidden()
-                    .border_b_2()
-                    .border_color(mono_rgb(palette::BORDER_STRONG))
-                    .flex()
-                    .flex_col()
-                    .child(stage),
-            )
-        })
-        // Optional docked Soundboard pad rack (Layouts A & C)
-        .when_some(soundboard_panel_el, |pane, sb_el| {
-            pane.child(
-                div()
-                    .p(px(spacing::SPACE_3))
-                    .bg(mono_rgb(palette::BG_ELEVATED))
-                    .border_b_1()
-                    .border_color(mono_rgb(palette::BORDER_STRONG))
-                    .child(sb_el),
-            )
-        })
-        // Optional backward pagination strip
-        .when(
-            !active_room_id.is_empty() && (has_more_back || loading_back),
-            |this| {
-                this.child(
-                    div()
-                        .px(px(spacing::SPACE_4))
-                        .py(px(spacing::SPACE_1))
-                        .bg(mono_rgb(palette::BG_VOID))
-                        .border_b_1()
-                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_XS))
-                                .text_color(mono_rgb(palette::TEXT_MUTED))
-                                .child(if loading_back {
-                                    "Loading earlier messages..."
-                                } else {
-                                    "Earlier history available"
-                                }),
-                        )
-                        .when(!loading_back, |strip| {
-                            strip.child(
-                                mono_ghost_button("timeline-load-older-btn", "Load Older")
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.dispatch(CoreCommand::PaginateBack {
-                                            room_id: room_id_for_paginate.clone(),
-                                            limit: 50,
-                                        });
-                                    })),
-                            )
-                        }),
-                )
-            },
-        )
-        // Clean unboxed virtualized message stream
-        .child(
-            div()
-                .relative()
+        .child({
+            let lower_feed_container = div()
                 .flex_1()
-                .min_h_0()
+                .min_h(px(if expanded_stage_el.is_some() { 120.0 } else { 0.0 }))
                 .w_full()
                 .flex()
                 .flex_col()
-                .when(active_room_id.is_empty(), |feed| {
-                    feed.child(
+                // Optional docked Soundboard pad rack (Layouts A & C)
+                .when_some(soundboard_panel_el, |pane, sb_el| {
+                    pane.child(
                         div()
-                            .flex_1()
-                            .w_full()
-                            .p(px(spacing::SPACE_6))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(spacing::SPACE_2))
-                            .child(
+                            .p(px(spacing::SPACE_3))
+                            .bg(mono_rgb(palette::BG_ELEVATED))
+                            .border_b_1()
+                            .border_color(mono_rgb(palette::BORDER_STRONG))
+                            .child(sb_el),
+                    )
+                })
+                // Optional backward pagination strip
+                .when(
+                    !active_room_id.is_empty() && (has_more_back || loading_back),
+                    |this| {
+                        this.child(
+                            div()
+                                .px(px(spacing::SPACE_4))
+                                .py(px(spacing::SPACE_1))
+                                .bg(mono_rgb(palette::BG_VOID))
+                                .border_b_1()
+                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                                        .child(if loading_back {
+                                            "Loading earlier messages..."
+                                        } else {
+                                            "Earlier history available"
+                                        }),
+                                )
+                                .when(!loading_back, |strip| {
+                                    strip.child(
+                                        mono_ghost_button("timeline-load-older-btn", "Load Older")
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                this.dispatch(CoreCommand::PaginateBack {
+                                                    room_id: room_id_for_paginate.clone(),
+                                                    limit: 50,
+                                                });
+                                            })),
+                                    )
+                                }),
+                        )
+                    },
+                )
+                // Clean unboxed virtualized message stream
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .when(active_room_id.is_empty(), |feed| {
+                            feed.child(
                                 div()
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_SM))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                    .child("NO CONVERSATION SELECTED"),
-                            )
-                            .child(
-                                div()
+                                    .flex_1()
                                     .w_full()
-                                    .max_w(px(360.0))
-                                    .text_center()
-                                    .font_family(typography::FONT_UI_SANS)
+                                    .p(px(spacing::SPACE_6))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(spacing::SPACE_2))
+                                    .child(
+                                        div()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_SM))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                            .child("NO CONVERSATION SELECTED"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .max_w(px(360.0))
+                                            .text_center()
+                                            .font_family(typography::FONT_UI_SANS)
+                                            .text_size(px(typography::TEXT_SM))
+                                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                                            .child(
+                                                "Select a direct message or room from the sidebar, or press Ctrl+K.",
+                                            ),
+                                    ),
+                            )
+                        })
+                        .when(!active_room_id.is_empty() && main_items_empty, |feed| {
+                            feed.child(
+                                div()
+                                    .p(px(spacing::SPACE_4))
+                                    .font_family(typography::FONT_TABULAR_MONO)
                                     .text_size(px(typography::TEXT_SM))
                                     .text_color(mono_rgb(palette::TEXT_MUTED))
-                                    .child(
-                                        "Select a direct message or room from the sidebar, or press Ctrl+K.",
-                                    ),
-                            ),
-                    )
-                })
-                .when(!active_room_id.is_empty() && main_items_empty, |feed| {
-                    feed.child(
-                        div()
-                            .p(px(spacing::SPACE_4))
-                            .font_family(typography::FONT_TABULAR_MONO)
-                            .text_size(px(typography::TEXT_SM))
-                            .text_color(mono_rgb(palette::TEXT_MUTED))
-                            .child(if is_invited {
-                                "Pending room invitation — accept below to join and decrypt."
+                                    .child(if is_invited {
+                                        "Pending room invitation — accept below to join and decrypt."
+                                    } else {
+                                        "No messages in this room yet."
+                                    }),
+                            )
+                        })
+                        .when(!active_room_id.is_empty() && !main_items_empty, |feed| {
+                            feed.child(main_list_element)
+                        })
+                        // Floating Jump-to-Latest pill when scrolled up
+                        .when(show_jump_pill, |feed| {
+                            let jump_label = if unread_while_scrolled > 0 {
+                                format!("↓ {unread_while_scrolled} new · Jump to latest")
                             } else {
-                                "No messages in this room yet."
-                            }),
-                    )
-                })
-                .when(!active_room_id.is_empty() && !main_items_empty, |feed| {
-                    feed.child(main_list_element)
-                })
-                // Floating Jump-to-Latest pill when scrolled up
-                .when(show_jump_pill, |feed| {
-                    let jump_label = if unread_while_scrolled > 0 {
-                        format!("↓ {unread_while_scrolled} new · Jump to latest")
-                    } else {
-                        "↓ Jump to latest".to_owned()
-                    };
-                    feed.child(
-                        div()
-                            .id("timeline-jump-latest-pill")
-                            .cursor_pointer()
-                            .absolute()
-                            .bottom(px(spacing::SPACE_3))
-                            .right(px(spacing::SPACE_4))
-                            .px(px(spacing::SPACE_3))
-                            .py(px(spacing::SPACE_1))
-                            .bg(mono_rgb(palette::BG_ELEVATED))
-                            .border_1()
-                            .border_color(mono_rgb(palette::BORDER_STRONG))
-                            .shadow(tactile_hard_shadow(palette::BORDER_STRONG))
-                            .text_color(mono_rgb(palette::PURE_WHITE))
-                            .hover(|s| {
-                                s.bg(mono_rgb(palette::PURE_WHITE))
-                                    .text_color(mono_rgb(palette::INVERT_FG))
-                                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.scroll_main_timeline_to_bottom(cx);
-                            }))
-                            .child(
+                                "↓ Jump to latest".to_owned()
+                            };
+                            feed.child(
                                 div()
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_XS))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(SharedString::from(jump_label)),
+                                    .id("timeline-jump-latest-pill")
+                                    .cursor_pointer()
+                                    .absolute()
+                                    .bottom(px(spacing::SPACE_3))
+                                    .right(px(spacing::SPACE_4))
+                                    .px(px(spacing::SPACE_3))
+                                    .py(px(spacing::SPACE_1))
+                                    .bg(mono_rgb(palette::BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(mono_rgb(palette::BORDER_STRONG))
+                                    .shadow(tactile_hard_shadow(palette::BORDER_STRONG))
+                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                                    .hover(|s| {
+                                        s.bg(mono_rgb(palette::PURE_WHITE))
+                                            .text_color(mono_rgb(palette::INVERT_FG))
+                                            .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.scroll_main_timeline_to_bottom(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(SharedString::from(jump_label)),
+                                    ),
+                            )
+                        }),
+                );
+
+            if let Some(stage) = expanded_stage_el {
+                let stage_dragging = shell.is_dragging_stage_vertical();
+                div()
+                    .id("stage-chat-split-container")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(gpui::relative(stage_split_ratio))
+                            .flex_shrink_0()
+                            .min_h(px(160.0))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(stage),
+                    )
+                    .child(
+                        div()
+                            .id("stage-vertical-resize-splitter")
+                            .w_full()
+                            .h(px(RESIZE_SPLITTER_THICKNESS_PX))
+                            .flex_shrink_0()
+                            .cursor(CursorStyle::ResizeRow)
+                            .bg(mono_rgb(if stage_dragging {
+                                palette::PURE_WHITE
+                            } else {
+                                palette::BORDER_STRONG
+                            }))
+                            .hover(|s| s.bg(mono_rgb(palette::PURE_WHITE)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.start_stage_vertical_resize(
+                                        f32::from(ev.position.y),
+                                        est_split_container_h,
+                                        cx,
+                                    );
+                                }),
                             ),
                     )
-                }),
-        )
+                    .child(lower_feed_container)
+                    .into_any_element()
+            } else {
+                lower_feed_container.into_any_element()
+            }
+        })
         // Cohesive bottom multiline composer shell (or Join bar for invited rooms; omitted when no room selected)
         .when(!active_room_id.is_empty(), |pane| {
             pane.when_some(dm_peer_notice, |pane, notice| {
@@ -5344,50 +5474,53 @@ mod tests {
         for layout in LayoutMode::ALL {
             for is_voice_room in [false, true] {
                 for has_active_video in [false, true] {
-                    for (call_active, call_stage_expanded, active_room_id) in [
-                        (false, false, "!voice:matrix.org"),
-                        (false, true, "!voice:matrix.org"),
-                        (true, true, "!voice:matrix.org"),
-                        (true, false, "!voice:matrix.org"),
-                        (true, true, other_room),
-                        (true, false, other_room),
+                    for stage_override in [
+                        super::CallStageOverride::Auto,
+                        super::CallStageOverride::Expanded,
+                        super::CallStageOverride::Collapsed,
                     ] {
-                        let vis = CallUiVisibility::compute_with_media(
-                            layout,
-                            call_active,
-                            call_stage_expanded,
-                            has_active_video,
-                            active_room_id,
-                            if call_active { call_room } else { None },
-                            is_voice_room,
-                        );
+                        for (call_active, active_room_id) in [
+                            (false, "!voice:matrix.org"),
+                            (true, "!voice:matrix.org"),
+                            (true, other_room),
+                        ] {
+                            let vis = CallUiVisibility::compute_with_media(
+                                layout,
+                                call_active,
+                                stage_override,
+                                has_active_video,
+                                active_room_id,
+                                if call_active { call_room } else { None },
+                                is_voice_room,
+                            );
 
-                        assert!(
-                            vis.mic_control_count() <= 1,
-                            "duplicate mic buttons for {layout:?} active={call_active} exp={call_stage_expanded} vid={has_active_video}"
-                        );
-                        assert!(
-                            vis.deafen_control_count() <= 1,
-                            "duplicate deafen buttons for {layout:?} active={call_active} exp={call_stage_expanded} vid={has_active_video}"
-                        );
-                        assert!(
-                            vis.screenshare_control_count(call_active) <= 1,
-                            "duplicate screenshare buttons for {layout:?} active={call_active} exp={call_stage_expanded} vid={has_active_video}"
-                        );
-                        assert!(
-                            vis.leave_control_count(call_active) <= 1,
-                            "duplicate leave/disconnect buttons for {layout:?} active={call_active} exp={call_stage_expanded} vid={has_active_video}"
-                        );
-                        for is_sharing in [false, true] {
-                            let audio_ctrl_count =
-                                vis.screenshare_audio_control_count(call_active, is_sharing);
-                            if call_active && is_sharing {
-                                assert_eq!(
-                                    audio_ctrl_count, 1,
-                                    "expected exactly 1 screenshare audio toggle for {layout:?} exp={call_stage_expanded} vid={has_active_video}"
-                                );
-                            } else {
-                                assert_eq!(audio_ctrl_count, 0);
+                            assert!(
+                                vis.mic_control_count() <= 1,
+                                "duplicate mic buttons for {layout:?} active={call_active} ovr={stage_override:?} vid={has_active_video}"
+                            );
+                            assert!(
+                                vis.deafen_control_count() <= 1,
+                                "duplicate deafen buttons for {layout:?} active={call_active} ovr={stage_override:?} vid={has_active_video}"
+                            );
+                            assert!(
+                                vis.screenshare_control_count(call_active) <= 1,
+                                "duplicate screenshare buttons for {layout:?} active={call_active} ovr={stage_override:?} vid={has_active_video}"
+                            );
+                            assert!(
+                                vis.leave_control_count(call_active) <= 1,
+                                "duplicate leave/disconnect buttons for {layout:?} active={call_active} ovr={stage_override:?} vid={has_active_video}"
+                            );
+                            for is_sharing in [false, true] {
+                                let audio_ctrl_count =
+                                    vis.screenshare_audio_control_count(call_active, is_sharing);
+                                if call_active && is_sharing {
+                                    assert_eq!(
+                                        audio_ctrl_count, 1,
+                                        "expected exactly 1 screenshare audio toggle for {layout:?} ovr={stage_override:?} vid={has_active_video}"
+                                    );
+                                } else {
+                                    assert_eq!(audio_ctrl_count, 0);
+                                }
                             }
                         }
                     }
@@ -5395,12 +5528,30 @@ mod tests {
             }
         }
 
+        // Layout B idle MUST NOT hide sidebar Mic/Deafen or report call_stage_visible = true.
+        let b_idle = CallUiVisibility::compute_with_media(
+            LayoutMode::LayoutB,
+            false,
+            super::CallStageOverride::Auto,
+            false,
+            "!voice:matrix.org",
+            None,
+            true,
+        );
+        assert!(!b_idle.call_stage_visible);
+        assert_eq!(
+            b_idle.call_stage_presentation,
+            CallStagePresentation::Hidden
+        );
+        assert!(b_idle.show_sidebar_mic_deafen);
+        assert!(!b_idle.show_stage_primary_controls);
+
         // Layout A audio-only call in the call room shows CompactAudioBar + docked VOICE CONNECTED bar,
         // keeps Mic/Deafen in bottom dock, and avoids duplicate primary controls on Call Stage.
         let a_audio_only = CallUiVisibility::compute_with_media(
             LayoutMode::LayoutA,
             true,
-            false,
+            super::CallStageOverride::Auto,
             false,
             "!voice:matrix.org",
             call_room,
@@ -5421,7 +5572,7 @@ mod tests {
         let a_video = CallUiVisibility::compute_with_media(
             LayoutMode::LayoutA,
             true,
-            false,
+            super::CallStageOverride::Auto,
             true,
             "!voice:matrix.org",
             call_room,
@@ -5436,11 +5587,27 @@ mod tests {
         assert!(a_video.show_sidebar_mic_deafen);
         assert!(!a_video.show_stage_primary_controls);
 
+        // Explicit Collapsed collapses Call Stage even during active screenshare/video.
+        let a_collapsed_video = CallUiVisibility::compute_with_media(
+            LayoutMode::LayoutA,
+            true,
+            super::CallStageOverride::Collapsed,
+            true,
+            "!voice:matrix.org",
+            call_room,
+            true,
+        );
+        assert!(!a_collapsed_video.call_stage_visible);
+        assert_eq!(
+            a_collapsed_video.call_stage_presentation,
+            CallStagePresentation::CompactAudioBar
+        );
+
         // Layout A viewing a different text room hides Call Stage and keeps docked VOICE CONNECTED bar.
         let a_other_room = CallUiVisibility::compute_with_media(
             LayoutMode::LayoutA,
             true,
-            true,
+            super::CallStageOverride::Expanded,
             true,
             other_room,
             call_room,
@@ -5453,6 +5620,60 @@ mod tests {
         );
         assert!(a_other_room.show_mini_call_bar);
         assert!(a_other_room.show_sidebar_mic_deafen);
+    }
+
+    #[test]
+    fn resize_math_and_live_call_badges_clamp_and_format_cleanly() {
+        assert_eq!(
+            super::clamp_stage_split_ratio(0.10),
+            super::MIN_STAGE_SPLIT_RATIO
+        );
+        assert_eq!(
+            super::clamp_stage_split_ratio(0.95),
+            super::MAX_STAGE_SPLIT_RATIO
+        );
+        assert_eq!(
+            super::clamp_stage_split_ratio(f32::NAN),
+            super::DEFAULT_STAGE_SPLIT_RATIO
+        );
+
+        let dragged_ratio = super::compute_dragged_stage_split_ratio(0.50, 200.0, 300.0, 500.0);
+        assert!((dragged_ratio - 0.70).abs() < 0.001);
+
+        assert_eq!(
+            super::clamp_layout_b_drawer_width(120.0),
+            super::MIN_LAYOUT_B_DRAWER_WIDTH_PX
+        );
+        assert_eq!(
+            super::clamp_layout_b_drawer_width(900.0),
+            super::MAX_LAYOUT_B_DRAWER_WIDTH_PX
+        );
+        assert_eq!(
+            super::clamp_layout_b_drawer_width(f32::INFINITY),
+            super::DEFAULT_LAYOUT_B_DRAWER_WIDTH_PX
+        );
+
+        // Dragging left widens right drawer
+        assert_eq!(
+            super::compute_dragged_layout_b_drawer_width(320.0, 800.0, 720.0),
+            400.0
+        );
+        assert_eq!(
+            super::compute_dragged_layout_b_drawer_width(320.0, 800.0, 950.0),
+            240.0
+        );
+
+        assert_eq!(super::format_live_call_badge(0), None);
+        assert_eq!(
+            super::format_live_call_badge(2).as_deref(),
+            Some("[LIVE · 2]")
+        );
+        assert_eq!(super::format_room_header_call_cta(false, 0), "Call");
+        assert_eq!(
+            super::format_room_header_call_cta(false, 3),
+            "[JOIN CALL (3)]"
+        );
+        assert_eq!(super::format_room_header_call_cta(true, 3), "Call");
     }
 
     #[test]

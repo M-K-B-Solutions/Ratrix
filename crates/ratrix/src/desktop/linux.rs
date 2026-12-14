@@ -224,6 +224,12 @@ pub fn start_linux_host(
                 DesktopCommand::CancelVoiceNoteRecording => {
                     media_host.handle_cancel_voice_note_recording();
                 }
+                DesktopCommand::StartRingtone { kind } => {
+                    media_host.handle_start_ringtone(kind);
+                }
+                DesktopCommand::StopRingtone => {
+                    media_host.handle_stop_ringtone();
+                }
                 DesktopCommand::Shutdown => {
                     media_host.shutdown().await;
                     if let Some(ref h) = tray_handle {

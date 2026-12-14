@@ -1347,6 +1347,137 @@ def _extract_joined_room_ids(sync_resp: Dict[str, Any]) -> set[str]:
     return set(joined.keys())
 
 
+def build_sliding_sync_probe_body(room_range: Tuple[int, int] = (0, 20)) -> Dict[str, Any]:
+    """Builds an MSC4186 Simplified Sliding Sync probe requesting typing & receipt extensions."""
+    return {
+        "lists": {"all": {"ranges": [[room_range[0], room_range[1]]]}},
+        "extensions": {
+            "typing": {"enabled": True},
+            "receipts": {"enabled": True},
+        },
+    }
+
+
+def extract_typing_user_ids(sync_payload: Dict[str, Any], room_id: str) -> List[str]:
+    """Extracts currently typing MXIDs for `room_id` from v3 or MSC4186 Sliding Sync JSON."""
+    if not isinstance(sync_payload, dict):
+        return []
+    # MSC4186 extensions.typing.rooms[room_id].typing_users / typing
+    extensions = sync_payload.get("extensions")
+    if isinstance(extensions, dict):
+        typing_ext = extensions.get("typing")
+        if isinstance(typing_ext, dict):
+            typing_rooms = typing_ext.get("rooms")
+            if isinstance(typing_rooms, dict) and isinstance(typing_rooms.get(room_id), dict):
+                room_typing = typing_rooms[room_id]
+                raw_users = room_typing.get("typing_users")
+                if raw_users is None:
+                    raw_users = room_typing.get("typing")
+                if isinstance(raw_users, list):
+                    return [str(u) for u in raw_users if isinstance(u, str)]
+
+    # Matrix C-S /v3/sync rooms.join[room_id].ephemeral.events
+    rooms = sync_payload.get("rooms")
+    if isinstance(rooms, dict):
+        joined = rooms.get("join")
+        if isinstance(joined, dict) and isinstance(joined.get(room_id), dict):
+            eph = joined[room_id].get("ephemeral")
+            if isinstance(eph, dict):
+                events = eph.get("events")
+                if isinstance(events, list):
+                    for ev in events:
+                        if isinstance(ev, dict) and ev.get("type") == "m.typing":
+                            content = ev.get("content")
+                            if isinstance(content, dict) and isinstance(content.get("user_ids"), list):
+                                return [str(u) for u in content["user_ids"] if isinstance(u, str)]
+    return []
+
+
+def extract_room_notification_count(sync_payload: Dict[str, Any], room_id: str) -> Optional[int]:
+    """Extracts `notification_count` for `room_id` from v3 or Sliding Sync payloads."""
+    if not isinstance(sync_payload, dict):
+        return None
+    rooms = sync_payload.get("rooms")
+    if not isinstance(rooms, dict):
+        return None
+    if isinstance(rooms.get(room_id), dict) and "notification_count" in rooms[room_id]:
+        val = rooms[room_id].get("notification_count")
+        return int(val) if isinstance(val, (int, float)) else None
+    joined = rooms.get("join")
+    if isinstance(joined, dict) and isinstance(joined.get(room_id), dict):
+        unread = joined[room_id].get("unread_notifications")
+        if isinstance(unread, dict) and "notification_count" in unread:
+            val = unread.get("notification_count")
+            return int(val) if isinstance(val, (int, float)) else None
+    return None
+
+
+def build_msc4075_ring_content(
+    call_id: str,
+    notification_type: str = "ring",
+    lifetime_ms: int = 60_000,
+    sender_device_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Constructs an `org.matrix.msc4075.rtc.notification` event content payload."""
+    payload: Dict[str, Any] = {
+        "call_id": call_id,
+        "notification_type": notification_type,
+        "lifetime": int(lifetime_ms),
+    }
+    if sender_device_id:
+        payload["sender_device_id"] = sender_device_id
+    return payload
+
+
+def extract_msc4075_notifications(
+    events: Sequence[Dict[str, Any]],
+    now_ms: int,
+    own_user_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Filters active (non-own, non-expired) MSC4075 / legacy call notify events."""
+    active: List[Dict[str, Any]] = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        ev_type = ev.get("type")
+        if ev_type not in (
+            "org.matrix.msc4075.rtc.notification",
+            "m.rtc.notification",
+            "m.call.notify",
+        ):
+            continue
+        sender = ev.get("sender")
+        if own_user_id and sender == own_user_id:
+            continue
+        content = ev.get("content")
+        if not isinstance(content, dict):
+            continue
+        orig_ts = ev.get("origin_server_ts")
+        lifetime = content.get("lifetime", 60_000)
+        if not isinstance(orig_ts, (int, float)) or not isinstance(lifetime, (int, float)):
+            continue
+        if int(orig_ts) + int(lifetime) <= now_ms:
+            continue
+        active.append(ev)
+    return active
+
+
+def parse_whoami_restore_response(
+    status: int,
+    body: Any,
+    expected_user_id: str,
+    expected_device_id: Optional[str] = None,
+) -> bool:
+    """Validates `/_matrix/client/v3/account/whoami` for authenticated restart restore."""
+    if status != 200 or not isinstance(body, dict):
+        return False
+    if body.get("user_id") != expected_user_id:
+        return False
+    if expected_device_id and body.get("device_id") != expected_device_id:
+        return False
+    return True
+
+
 def run_auto_checks(stack: LocalTestStack) -> int:
     """Execute unattended live API + isolated Ratrix binary audit checks."""
     checks: List[Tuple[str, bool, str]] = []
@@ -1429,7 +1560,7 @@ def run_auto_checks(stack: LocalTestStack) -> int:
         ss_status, _ = http_json_request(
             f"{hs}/_matrix/client/unstable/org.matrix.simplified_msc3575/sync",
             method="POST",
-            body={"lists": {"all": {"ranges": [[0, 20]]}}},
+            body=build_sliding_sync_probe_body((0, 20)),
             access_token=alice["access_token"],
         )
         sync_ok = (
@@ -1599,6 +1730,139 @@ def run_auto_checks(stack: LocalTestStack) -> int:
         )
     except Exception as exc:
         record("matrixrtc_sfu_jwt_mint", False, f"{type(exc).__name__}: {exc}")
+
+    # 4a. Verify 30s m.typing TTL survives > 5s on Continuwuity (@alice -> @bob)
+    try:
+        enc_room = urllib.parse.quote(general_id, safe="")
+        enc_alice_id = urllib.parse.quote(alice["user_id"], safe="")
+        t_st, _ = http_json_request(
+            f"{hs}/_matrix/client/v3/rooms/{enc_room}/typing/{enc_alice_id}",
+            method="PUT",
+            body={"typing": True, "timeout": 30_000},
+            access_token=alice["access_token"],
+        )
+        if t_st != 200:
+            raise RuntimeError(f"PUT typing failed: HTTP {t_st}")
+        time.sleep(5.5)
+        b_st, b_sync = http_json_request(
+            f"{hs}/_matrix/client/v3/sync?timeout=0",
+            access_token=bob["access_token"],
+        )
+        typing_users = extract_typing_user_ids(b_sync if isinstance(b_sync, dict) else {}, general_id)
+        http_json_request(
+            f"{hs}/_matrix/client/v3/rooms/{enc_room}/typing/{enc_alice_id}",
+            method="PUT",
+            body={"typing": False},
+            access_token=alice["access_token"],
+        )
+        record(
+            "typing_30s_ttl_survives_5s",
+            b_st == 200 and alice["user_id"] in typing_users,
+            f"after_5_5s_typing_users={typing_users}",
+        )
+    except Exception as exc:
+        record("typing_30s_ttl_survives_5s", False, f"{type(exc).__name__}: {exc}")
+
+    # 4b. Verify own-message unread == 0 while peer unread increments and clears on m.read
+    try:
+        enc_room = urllib.parse.quote(general_id, safe="")
+        # Drain/mark existing events read for @alice and @bob first via initial sync token.
+        _, a_pre = http_json_request(f"{hs}/_matrix/client/v3/sync?timeout=0", access_token=alice["access_token"])
+        _, b_pre = http_json_request(f"{hs}/_matrix/client/v3/sync?timeout=0", access_token=bob["access_token"])
+        a_since = a_pre.get("next_batch") if isinstance(a_pre, dict) else None
+        b_since = b_pre.get("next_batch") if isinstance(b_pre, dict) else None
+
+        msg_txn = f"unread-{secrets.token_hex(6)}"
+        m_st, m_resp = http_json_request(
+            f"{hs}/_matrix/client/v3/rooms/{enc_room}/send/m.room.message/{msg_txn}",
+            method="PUT",
+            body={"msgtype": "m.text", "body": "v0.3.1 unread check"},
+            access_token=alice["access_token"],
+        )
+        if m_st != 200 or not isinstance(m_resp, dict) or not m_resp.get("event_id"):
+            raise RuntimeError(f"Send text failed: HTTP {m_st} {m_resp}")
+        ev_id = str(m_resp["event_id"])
+
+        a_q = f"?timeout=0&since={urllib.parse.quote(a_since, safe='')}" if a_since else "?timeout=0"
+        b_q = f"?timeout=0&since={urllib.parse.quote(b_since, safe='')}" if b_since else "?timeout=0"
+        _, a_after = http_json_request(f"{hs}/_matrix/client/v3/sync{a_q}", access_token=alice["access_token"])
+        _, b_after = http_json_request(f"{hs}/_matrix/client/v3/sync{b_q}", access_token=bob["access_token"])
+        alice_unread = extract_room_notification_count(a_after if isinstance(a_after, dict) else {}, general_id) or 0
+        bob_unread_before = extract_room_notification_count(b_after if isinstance(b_after, dict) else {}, general_id) or 0
+
+        enc_ev = urllib.parse.quote(ev_id, safe="")
+        rcpt_st, _ = http_json_request(
+            f"{hs}/_matrix/client/v3/rooms/{enc_room}/receipt/m.read/{enc_ev}",
+            method="POST",
+            body={},
+            access_token=bob["access_token"],
+        )
+        _, b_cleared = http_json_request(f"{hs}/_matrix/client/v3/sync?timeout=0", access_token=bob["access_token"])
+        bob_unread_after = extract_room_notification_count(b_cleared if isinstance(b_cleared, dict) else {}, general_id) or 0
+        record(
+            "own_vs_peer_unread_and_read_receipt",
+            alice_unread == 0 and bob_unread_before >= 1 and rcpt_st == 200 and bob_unread_after == 0,
+            f"alice_unread={alice_unread}, bob_before={bob_unread_before}, bob_after={bob_unread_after}",
+        )
+    except Exception as exc:
+        record("own_vs_peer_unread_and_read_receipt", False, f"{type(exc).__name__}: {exc}")
+
+    # 4c. Verify DM org.matrix.msc4075.rtc.notification delivery & expiry/leave clearing
+    try:
+        enc_dm = urllib.parse.quote(dm_id, safe="")
+        ring_txn = f"ring-{secrets.token_hex(6)}"
+        ring_body = build_msc4075_ring_content(
+            call_id="",
+            notification_type="ring",
+            lifetime_ms=60_000,
+            sender_device_id=alice["device_id"],
+        )
+        r_st, r_resp = http_json_request(
+            f"{hs}/_matrix/client/v3/rooms/{enc_dm}/send/org.matrix.msc4075.rtc.notification/{ring_txn}",
+            method="PUT",
+            body=ring_body,
+            access_token=alice["access_token"],
+        )
+        if r_st != 200 or not isinstance(r_resp, dict) or not r_resp.get("event_id"):
+            raise RuntimeError(f"Send MSC4075 ring failed: HTTP {r_st} {r_resp}")
+        ring_ev_id = str(r_resp["event_id"])
+
+        dm_st, dm_msgs = http_json_request(
+            f"{hs}/_matrix/client/v3/rooms/{enc_dm}/messages?dir=b&limit=10",
+            access_token=bob["access_token"],
+        )
+        chunk = dm_msgs.get("chunk", []) if isinstance(dm_msgs, dict) else []
+        now_ms = int(time.time() * 1000)
+        active_rings = extract_msc4075_notifications(chunk, now_ms=now_ms, own_user_id=bob["user_id"])
+        matched_ring = next((e for e in active_rings if e.get("event_id") == ring_ev_id), None)
+        expired_rings = extract_msc4075_notifications(chunk, now_ms=now_ms + 120_000, own_user_id=bob["user_id"])
+        record(
+            "msc4075_dm_ring_and_clear",
+            dm_st == 200 and matched_ring is not None and all(e.get("event_id") != ring_ev_id for e in expired_rings),
+            f"ring_ev={ring_ev_id}, active_matched={matched_ring is not None}, expired_cleared={len(expired_rings)}",
+        )
+    except Exception as exc:
+        record("msc4075_dm_ring_and_clear", False, f"{type(exc).__name__}: {exc}")
+
+    # 4d. Verify authenticated restart session restore via /whoami token+device validation
+    try:
+        who_st, who_body = http_json_request(
+            f"{hs}/_matrix/client/v3/account/whoami",
+            access_token=alice["access_token"],
+        )
+        restored_ok = parse_whoami_restore_response(
+            who_st,
+            who_body,
+            expected_user_id=alice["user_id"],
+            expected_device_id=alice.get("device_id"),
+        )
+        record(
+            "authenticated_restart_session_restore",
+            restored_ok,
+            f"status={who_st}, user={who_body.get('user_id') if isinstance(who_body, dict) else None}",
+        )
+    except Exception as exc:
+        record("authenticated_restart_session_restore", False, f"{type(exc).__name__}: {exc}")
 
     # 5. Isolated headless Ratrix cold-start + graceful-shutdown audit
     bin_path = Path(stack.args.bin)
@@ -2035,6 +2299,81 @@ def run_self_test() -> int:
         "continuwuity_bootstrap_token_extraction",
         extracted_tok == "SampleBootTok99AZ",
         f"extracted={extracted_tok!r}",
+    )
+
+    # 7. v0.3.1 Sliding Sync probe, typing/unread/MSC4075/whoami helpers
+    probe = build_sliding_sync_probe_body((0, 25))
+    check(
+        "sliding_sync_probe_extensions",
+        probe["extensions"]["typing"]["enabled"] is True
+        and probe["extensions"]["receipts"]["enabled"] is True
+        and probe["lists"]["all"]["ranges"] == [[0, 25]],
+        json.dumps(probe),
+    )
+    typing_v3 = {
+        "rooms": {
+            "join": {
+                "!g:localhost": {
+                    "ephemeral": {
+                        "events": [
+                            {"type": "m.typing", "content": {"user_ids": ["@alice:localhost"]}}
+                        ]
+                    },
+                    "unread_notifications": {"notification_count": 3},
+                }
+            }
+        }
+    }
+    typing_ss = {
+        "extensions": {"typing": {"rooms": {"!g:localhost": {"typing": ["@bob:localhost"]}}}},
+        "rooms": {"!g:localhost": {"notification_count": 0}},
+    }
+    check(
+        "typing_and_unread_extractors",
+        extract_typing_user_ids(typing_v3, "!g:localhost") == ["@alice:localhost"]
+        and extract_typing_user_ids(typing_ss, "!g:localhost") == ["@bob:localhost"]
+        and extract_room_notification_count(typing_v3, "!g:localhost") == 3
+        and extract_room_notification_count(typing_ss, "!g:localhost") == 0,
+        "v3 + sliding sync typing/unread extractors",
+    )
+    ring_c = build_msc4075_ring_content("", "ring", 60_000, "DEV_A")
+    sample_evs = [
+        {
+            "type": "org.matrix.msc4075.rtc.notification",
+            "event_id": "$r1",
+            "sender": "@alice:localhost",
+            "origin_server_ts": 100_000,
+            "content": ring_c,
+        },
+        {
+            "type": "org.matrix.msc4075.rtc.notification",
+            "event_id": "$own",
+            "sender": "@bob:localhost",
+            "origin_server_ts": 100_000,
+            "content": ring_c,
+        },
+    ]
+    check(
+        "msc4075_notification_filter_and_expiry",
+        len(extract_msc4075_notifications(sample_evs, 120_000, own_user_id="@bob:localhost")) == 1
+        and len(extract_msc4075_notifications(sample_evs, 170_000, own_user_id="@bob:localhost")) == 0,
+        "filters own sender and expires at origin_server_ts + lifetime",
+    )
+    check(
+        "whoami_restore_parser",
+        parse_whoami_restore_response(
+            200,
+            {"user_id": "@alice:localhost", "device_id": "DEV1"},
+            "@alice:localhost",
+            "DEV1",
+        )
+        and not parse_whoami_restore_response(
+            200,
+            {"user_id": "@alice:localhost", "device_id": "WRONG"},
+            "@alice:localhost",
+            "DEV1",
+        ),
+        "validates status, user_id, and device_id",
     )
 
     passed = sum(1 for _, ok, _ in results if ok)

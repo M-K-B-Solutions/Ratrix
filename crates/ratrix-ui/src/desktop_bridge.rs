@@ -69,6 +69,13 @@ pub struct NormalizedClipboardImage {
 /// directly on GPUI's Win32 message pump without `tokio` or `unsafe` in workspace crates).
 pub type ForegroundTrayInit = Box<dyn FnOnce() -> Option<Box<dyn Any>>>;
 
+/// Kind of synthesized desktop call ringtone played via [`DesktopMediaHost`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RingtoneKind {
+    Incoming,
+    OutgoingRingback,
+}
+
 /// Commands dispatched from foreground GPUI coordinator to the OS desktop host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesktopCommand {
@@ -113,6 +120,10 @@ pub enum DesktopCommand {
     StartVoiceNoteRecording,
     StopVoiceNoteRecording,
     CancelVoiceNoteRecording,
+    StartRingtone {
+        kind: RingtoneKind,
+    },
+    StopRingtone,
     Shutdown,
 }
 

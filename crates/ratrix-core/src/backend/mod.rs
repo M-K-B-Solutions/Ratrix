@@ -701,6 +701,15 @@ pub trait MatrixBackend: Send + Sync + 'static {
     ) -> impl Future<Output = Result<bool, BackendError>> + Send {
         async { Ok(false) }
     }
+
+    fn send_call_notification(
+        &self,
+        _room_id: &str,
+        _is_ring: bool,
+        _lifetime_ms: u64,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Ok(()) }
+    }
 }
 
 /// Zero-network backend implementation used for offline UI tests or `--no-default-features` builds.

@@ -11,7 +11,8 @@ use crate::{
     layouts::{
         layout_a::should_show_customize_space_button,
         shared::{
-            format_room_label, render_room_chat_pane, should_show_pending_invites, CallUiVisibility,
+            format_live_call_badge, format_room_label, render_room_chat_pane,
+            should_show_pending_invites, CallUiVisibility,
         },
     },
     shell::RatrixShell,
@@ -145,15 +146,32 @@ pub fn render_layout_c(
     let is_voice_room = state
         .active_room()
         .is_some_and(|r| r.kind == ratrix_core::RoomKind::Voice);
-    let call_vis = CallUiVisibility::compute(
+    let call_vis = CallUiVisibility::compute_with_media(
         state.layout,
         call_active,
-        shell.call_stage_expanded,
+        shell.call_stage_override,
+        shell.has_active_call_video(),
         &state.active_room_id,
         rtc.active_room_id.as_deref(),
         is_voice_room,
     );
     let stage_expanded = call_vis.call_stage_visible;
+    let live_call_chips: Vec<(String, String, String)> = state
+        .rooms
+        .iter()
+        .filter_map(|r| {
+            let count = state.active_call_member_count(&r.id);
+            format_live_call_badge(count).map(|badge| {
+                let label = if r.id == state.active_room_id {
+                    badge
+                } else {
+                    format!("{} {badge}", r.name)
+                };
+                (r.id.clone(), label, format!("layout-c-live-{}", r.id))
+            })
+        })
+        .take(3)
+        .collect();
 
     let pending_invite_chips: Vec<AnyElement> = if has_pending_invites {
         state
@@ -199,6 +217,15 @@ pub fn render_layout_c(
                                 .text_color(mono_rgb(palette::TEXT_SECONDARY))
                                 .child(SharedString::from(breadcrumb)),
                         )
+                        .when(!live_call_chips.is_empty(), |row| {
+                            row.children(live_call_chips.into_iter().map(|(rid, label, id)| {
+                                mono_toggle_button(SharedString::from(id), label, true)
+                                    .flex_shrink_0()
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.dispatch(CoreCommand::SelectRoom(rid.clone()));
+                                    }))
+                            }))
+                        })
                         .when(total_unread > 0 || pending_invites_count > 0, |row| {
                             row.child(
                                 div()

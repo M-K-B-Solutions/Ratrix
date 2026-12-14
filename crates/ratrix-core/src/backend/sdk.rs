@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex as StdMutex,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use futures_util::StreamExt;
@@ -63,7 +63,7 @@ use matrix_sdk::{
             SupportedVersions,
         },
         events::{
-            call::member::CallMemberEventContent,
+            call::member::{CallMemberEventContent, MembershipData},
             fully_read::FullyReadEventContent,
             ignored_user_list::IgnoredUserListEventContent,
             key::verification::{
@@ -173,6 +173,11 @@ use crate::{
         compare_space_child_order, compute_reorder_updates, next_append_order_key,
         sort_topology_rooms_by_space_order, SpaceOrderEntry,
     },
+    state::{
+        deduplicate_active_call_members, ActiveCallMember, ActiveCallMemberCandidate,
+        CallNotificationType, INCOMING_CALL_DEFAULT_LIFETIME_MS, LEGACY_CALL_NOTIFY_EVENT_TYPE,
+        MSC4075_RTC_NOTIFICATION_EVENT_TYPE, STABLE_RTC_NOTIFICATION_EVENT_TYPE,
+    },
 };
 
 const VOICE_ROOM_CUSTOM_TYPE: &str = "org.matrix.msc3417.call";
@@ -197,6 +202,14 @@ const UTD_RETRY_BACKOFFS: [Duration; 3] = [
     Duration::from_secs(30),
 ];
 const UTD_RETRY_TRACKER_MAX_ENTRIES: usize = 512;
+
+#[inline]
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 #[inline]
 fn is_voice_room_type(room_type: Option<&RoomType>) -> bool {
@@ -2078,14 +2091,21 @@ impl MatrixBackend for MatrixSdkBackend {
             .await
             .map_err(|e| BackendError::Store(format!("failed to restore session: {e}")))?;
 
-        self.install_session(
-            client,
-            envelope.homeserver_url.clone(),
-            cfg.store_dir,
-            persistence_guard,
-            evt_tx,
-        )
-        .await
+        let meta = self
+            .install_session(
+                client,
+                envelope.homeserver_url.clone(),
+                cfg.store_dir,
+                persistence_guard,
+                evt_tx,
+            )
+            .await?;
+        tracing::info!(
+            user_id = %meta.user_id,
+            device_id = %meta.device_id,
+            "session_auto_restored"
+        );
+        Ok(meta)
     }
 
     async fn logout(&self) -> Result<(), BackendError> {
@@ -5113,6 +5133,17 @@ impl MatrixBackend for MatrixSdkBackend {
                 .send(req)
                 .await
                 .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            let timeout_ms = if typing {
+                TYPING_SERVER_TTL.as_millis() as u64
+            } else {
+                0
+            };
+            tracing::info!(
+                room_id = %room_id_for_call,
+                typing,
+                timeout_ms,
+                "typing_notice_sent"
+            );
             Ok(())
         })
         .await?;
@@ -5698,6 +5729,41 @@ impl MatrixBackend for MatrixSdkBackend {
             }
 
             Ok(false)
+        })
+        .await
+    }
+
+    async fn send_call_notification(
+        &self,
+        room_id: &str,
+        is_ring: bool,
+        lifetime_ms: u64,
+    ) -> Result<(), BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        if room_id_owned.is_empty() {
+            return Err(BackendError::InvalidInput("room_id is required".to_owned()));
+        }
+        let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
+            BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+        })?;
+        let now_ms = current_unix_ms();
+        let clamped_lifetime = lifetime_ms.clamp(1_000, INCOMING_CALL_DEFAULT_LIFETIME_MS);
+        let notification_type = if is_ring { "ring" } else { "notification" };
+        let content = serde_json::json!({
+            "sender_ts": now_ms,
+            "lifetime": clamped_lifetime,
+            "notification_type": notification_type,
+            "m.call.intent": "audio",
+            "m.mentions": { "room": true },
+        });
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let room = client
+                .get_room(&parsed_room)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+            room.send_raw(MSC4075_RTC_NOTIFICATION_EVENT_TYPE, content)
+                .await
+                .map_err(|e| BackendError::Protocol(format!("send_raw MSC4075 failed: {e}")))?;
+            Ok(())
         })
         .await
     }
@@ -6325,6 +6391,34 @@ fn register_client_handlers(
                                 state_key,
                                 pack,
                             })
+                            .await;
+                    } else if ev_type == "org.matrix.msc3401.call.member"
+                        || ev_type == "m.call.member"
+                    {
+                        let members = collect_active_call_members(&room).await;
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomCallMembersUpdated {
+                                room_id: room.room_id().to_string(),
+                                members,
+                            })
+                            .await;
+                    }
+                }
+            }
+        });
+    }
+
+    // 5b. Live MSC4075 (`org.matrix.msc4075.rtc.notification` / `m.rtc.notification`) and legacy `m.call.notify`
+    {
+        let maps = Arc::clone(maps);
+        let evt_tx = evt_tx.clone();
+        client.add_event_handler(move |ev: Raw<AnySyncMessageLikeEvent>, room: Room| {
+            let maps = Arc::clone(&maps);
+            let evt_tx = evt_tx.clone();
+            async move {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(ev.json().get()) {
+                    if let Some(parsed) = parse_incoming_call_notification_json(&val) {
+                        emit_parsed_incoming_call_notification(Some(&room), parsed, &maps, &evt_tx)
                             .await;
                     }
                 }
@@ -7089,6 +7183,7 @@ async fn build_native_sliding_sync(
             (StateEventType::RoomTopic, String::new()),
             (StateEventType::RoomTombstone, String::new()),
             (StateEventType::CallMember, "*".to_owned()),
+            (StateEventType::from("m.call.member"), "*".to_owned()),
             (StateEventType::from("m.room.image_pack"), "*".to_owned()),
             (
                 StateEventType::from("im.ponies.room_emotes"),
@@ -7562,31 +7657,228 @@ async fn emit_pending_invites_snapshot(client: &Client, evt_tx: &flume::Sender<B
         .await;
 }
 
-async fn count_active_call_participants(room: &Room) -> usize {
-    if room.state() != RoomState::Joined {
-        return 0;
+fn extract_call_member_candidates(
+    sender: &str,
+    origin_ts_ms: u64,
+    content: &CallMemberEventContent,
+    out: &mut Vec<ActiveCallMemberCandidate>,
+) {
+    for m in content.memberships() {
+        let expires_ms = match m {
+            MembershipData::Legacy(data) => {
+                u64::try_from(data.expires.as_millis()).unwrap_or(14_400_000)
+            }
+            MembershipData::Session(data) => {
+                u64::try_from(data.expires.as_millis()).unwrap_or(14_400_000)
+            }
+            #[allow(unreachable_patterns)]
+            _ => 14_400_000,
+        };
+        out.push(ActiveCallMemberCandidate {
+            sender: sender.to_owned(),
+            device_id: m.device_id().to_string(),
+            is_room_call: m.is_room_call(),
+            origin_ts_ms,
+            client_created_ts_ms: m.created_ts().map(|t| u64::from(t.0)),
+            expires_ms,
+        });
     }
-    let Ok(raw_members) = room
+}
+
+async fn collect_active_call_members(room: &Room) -> Vec<ActiveCallMember> {
+    if room.state() != RoomState::Joined {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+
+    if let Ok(raw_members) = room
         .get_state_events_static::<CallMemberEventContent>()
         .await
-    else {
-        return 0;
-    };
-
-    let mut count = 0usize;
-    for raw_ev in raw_members {
-        if let Ok(SyncOrStrippedState::Sync(sync_ev)) = raw_ev.deserialize() {
-            if let Some(original) = sync_ev.as_original() {
-                count = count.saturating_add(
-                    original
-                        .content
-                        .active_memberships(Some(original.origin_server_ts))
-                        .len(),
-                );
+    {
+        for raw_ev in raw_members {
+            if let Ok(SyncOrStrippedState::Sync(sync_ev)) = raw_ev.deserialize() {
+                if let Some(original) = sync_ev.as_original() {
+                    extract_call_member_candidates(
+                        original.sender.as_str(),
+                        u64::from(original.origin_server_ts.0),
+                        &original.content,
+                        &mut candidates,
+                    );
+                }
             }
         }
     }
-    count
+
+    if let Ok(raw_stable_events) = room
+        .get_state_events(StateEventType::from("m.call.member"))
+        .await
+    {
+        for raw_ev in raw_stable_events {
+            let RawAnySyncOrStrippedState::Sync(raw) = raw_ev else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.json().get()) else {
+                continue;
+            };
+            let Some(sender) = val.get("sender").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let origin_ts_ms = val
+                .get("origin_server_ts")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let Some(content_val) = val.get("content") else {
+                continue;
+            };
+            let Ok(content) = serde_json::from_value::<CallMemberEventContent>(content_val.clone())
+            else {
+                continue;
+            };
+            extract_call_member_candidates(sender, origin_ts_ms, &content, &mut candidates);
+        }
+    }
+
+    deduplicate_active_call_members(&candidates, current_unix_ms())
+}
+
+async fn count_active_call_participants(room: &Room) -> usize {
+    collect_active_call_members(room).await.len()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedCallNotification {
+    event_id: String,
+    sender: String,
+    sender_device_id: Option<String>,
+    notification_type: CallNotificationType,
+    origin_ts_ms: u64,
+    sender_ts_ms: Option<u64>,
+    lifetime_ms: u64,
+}
+
+fn parse_incoming_call_notification_json(
+    val: &serde_json::Value,
+) -> Option<ParsedCallNotification> {
+    let ev_type = val.get("type").and_then(|v| v.as_str())?;
+    if ev_type != MSC4075_RTC_NOTIFICATION_EVENT_TYPE
+        && ev_type != STABLE_RTC_NOTIFICATION_EVENT_TYPE
+        && ev_type != LEGACY_CALL_NOTIFY_EVENT_TYPE
+    {
+        return None;
+    }
+    let event_id = val
+        .get("event_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let sender = val
+        .get("sender")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let origin_ts_ms = val
+        .get("origin_server_ts")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let content = val.get("content")?.as_object()?;
+
+    if ev_type == LEGACY_CALL_NOTIFY_EVENT_TYPE {
+        if content.get("application").and_then(|v| v.as_str()) != Some("m.call") {
+            return None;
+        }
+        let notify_type = match content
+            .get("notify_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ring")
+        {
+            "ring" => CallNotificationType::Ring,
+            "notify" | "notification" => CallNotificationType::Notify,
+            _ => return None,
+        };
+        let sender_device_id = content
+            .get("device_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        return Some(ParsedCallNotification {
+            event_id,
+            sender,
+            sender_device_id,
+            notification_type: notify_type,
+            origin_ts_ms,
+            sender_ts_ms: None,
+            lifetime_ms: INCOMING_CALL_DEFAULT_LIFETIME_MS,
+        });
+    }
+
+    let notification_type = match content
+        .get("notification_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ring")
+    {
+        "ring" => CallNotificationType::Ring,
+        "notification" | "notify" => CallNotificationType::Notify,
+        _ => return None,
+    };
+    let sender_ts_ms = content.get("sender_ts").and_then(|v| v.as_u64());
+    let lifetime_ms = content
+        .get("lifetime")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(INCOMING_CALL_DEFAULT_LIFETIME_MS);
+    let sender_device_id = content
+        .get("device_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    Some(ParsedCallNotification {
+        event_id,
+        sender,
+        sender_device_id,
+        notification_type,
+        origin_ts_ms,
+        sender_ts_ms,
+        lifetime_ms,
+    })
+}
+
+async fn emit_parsed_incoming_call_notification(
+    room: Option<&Room>,
+    parsed: ParsedCallNotification,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+    evt_tx: &flume::Sender<BackendEvent>,
+) {
+    let Some(room) = room else {
+        return;
+    };
+    if room.state() != RoomState::Joined {
+        return;
+    }
+    let sender_display_name = if let Ok(uid) = UserId::parse(&parsed.sender) {
+        resolve_member_display_name(Some(room), &uid, maps)
+            .await
+            .unwrap_or_else(|| format_display_label(None, &parsed.sender))
+    } else {
+        format_display_label(None, &parsed.sender)
+    };
+    let _ = evt_tx
+        .send_async(BackendEvent::IncomingCallNotification {
+            event_id: parsed.event_id,
+            room_id: room.room_id().to_string(),
+            sender: parsed.sender,
+            sender_device_id: parsed.sender_device_id,
+            sender_display_name,
+            notification_type: parsed.notification_type,
+            origin_ts_ms: parsed.origin_ts_ms,
+            sender_ts_ms: parsed.sender_ts_ms,
+            lifetime_ms: parsed.lifetime_ms,
+            now_ms: current_unix_ms(),
+        })
+        .await;
 }
 
 async fn emit_encryption_status(client: &Client, evt_tx: &flume::Sender<BackendEvent>) {
@@ -8247,7 +8539,18 @@ async fn dispatch_decrypted_timeline_event(
             true
         }
         Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomEncrypted(_))) => false,
-        Ok(_) => true,
+        Ok(_) => {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(tl_ev.raw().json().get()) {
+                if let Some(parsed) = parse_incoming_call_notification_json(&val) {
+                    let room = RoomId::parse(room_id)
+                        .ok()
+                        .and_then(|rid| client.get_room(&rid));
+                    emit_parsed_incoming_call_notification(room.as_ref(), parsed, maps, evt_tx)
+                        .await;
+                }
+            }
+            true
+        }
         Err(_) => false,
     }
 }
@@ -10486,5 +10789,68 @@ mod tests {
             ),
             Some("$e3".to_owned())
         );
+    }
+
+    #[test]
+    fn parse_incoming_call_notification_json_handles_msc4075_and_legacy_call_notify() {
+        let msc4075_ring = serde_json::json!({
+            "type": MSC4075_RTC_NOTIFICATION_EVENT_TYPE,
+            "event_id": "$call1",
+            "sender": "@bob:matrix.org",
+            "origin_server_ts": 1_733_130_000_000u64,
+            "content": {
+                "sender_ts": 1_733_130_001_000u64,
+                "lifetime": 60_000u64,
+                "notification_type": "ring",
+                "m.mentions": { "room": true }
+            }
+        });
+        let parsed = parse_incoming_call_notification_json(&msc4075_ring).expect("msc4075 ring");
+        assert_eq!(parsed.event_id, "$call1");
+        assert_eq!(parsed.sender, "@bob:matrix.org");
+        assert_eq!(parsed.notification_type, CallNotificationType::Ring);
+        assert_eq!(parsed.lifetime_ms, 60_000);
+
+        let stable_notify = serde_json::json!({
+            "type": STABLE_RTC_NOTIFICATION_EVENT_TYPE,
+            "event_id": "$call2",
+            "sender": "@carol:matrix.org",
+            "origin_server_ts": 1_733_130_000_000u64,
+            "content": {
+                "sender_ts": 1_733_130_000_500u64,
+                "lifetime": 30_000u64,
+                "notification_type": "notification"
+            }
+        });
+        let parsed_stable =
+            parse_incoming_call_notification_json(&stable_notify).expect("stable notify");
+        assert_eq!(
+            parsed_stable.notification_type,
+            CallNotificationType::Notify
+        );
+        assert_eq!(parsed_stable.lifetime_ms, 30_000);
+
+        let legacy = serde_json::json!({
+            "type": LEGACY_CALL_NOTIFY_EVENT_TYPE,
+            "event_id": "$call3",
+            "sender": "@dave:matrix.org",
+            "origin_server_ts": 1_733_130_000_000u64,
+            "content": {
+                "call_id": "abc",
+                "application": "m.call",
+                "notify_type": "ring",
+                "m.mentions": { "room": true }
+            }
+        });
+        let parsed_legacy = parse_incoming_call_notification_json(&legacy).expect("legacy notify");
+        assert_eq!(parsed_legacy.notification_type, CallNotificationType::Ring);
+
+        let unrelated = serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$msg1",
+            "sender": "@bob:matrix.org",
+            "content": { "msgtype": "m.text", "body": "hi" }
+        });
+        assert!(parse_incoming_call_notification_json(&unrelated).is_none());
     }
 }

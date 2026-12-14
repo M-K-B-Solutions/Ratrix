@@ -23,7 +23,7 @@ use crate::{
     image_pack::{ImagePack, ImagePackEntry},
     protocol::{BackendEffect, BackendEvent, CoreCommand, CoreEvent, ReduceOutcome},
     soundboard_pack::{SoundboardClipEntry, SoundboardPack},
-    state::AppState,
+    state::{AppState, CallNotificationType},
 };
 
 /// Maximum encrypted private image attachment size (16 MiB) decoded into inline UI previews.
@@ -2458,6 +2458,22 @@ fn spawn_backend_effect<B: MatrixBackend>(
                         .await;
                 }
             },
+            BackendEffect::SendCallNotification {
+                room_id,
+                notification_type,
+                lifetime_ms,
+            } => {
+                if let Err(err) = backend
+                    .send_call_notification(
+                        &room_id,
+                        matches!(notification_type, CallNotificationType::Ring),
+                        lifetime_ms,
+                    )
+                    .await
+                {
+                    tracing::warn!(room_id = %room_id, %err, "Failed sending MSC4075 call notification");
+                }
+            }
             BackendEffect::ShutdownActor => {}
         }
     });

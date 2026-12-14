@@ -205,6 +205,12 @@ pub fn start_windows_host(
                 DesktopCommand::CancelVoiceNoteRecording => {
                     media_host.handle_cancel_voice_note_recording();
                 }
+                DesktopCommand::StartRingtone { kind } => {
+                    media_host.handle_start_ringtone(kind);
+                }
+                DesktopCommand::StopRingtone => {
+                    media_host.handle_stop_ringtone();
+                }
                 DesktopCommand::Shutdown => {
                     media_host.shutdown().await;
                     active_flag.store(false, Ordering::Release);

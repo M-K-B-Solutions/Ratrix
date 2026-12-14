@@ -43,6 +43,8 @@ use crate::{
     traits::{MatrixRtcSignalling, SignallingEvent, SignallingSubscription},
 };
 
+type MembershipCreatedTsCache = Arc<StdMutex<HashMap<(String, String, String), u64>>>;
+
 /// Production [`MatrixRtcSignalling`] backed by the shared [`MatrixSdkBackend`] session.
 #[derive(Clone)]
 pub struct MatrixSdkSignalling {
@@ -50,6 +52,7 @@ pub struct MatrixSdkSignalling {
     http: reqwest::Client,
     cached_foci_by_homeserver: Arc<StdMutex<HashMap<String, Vec<LivekitFocusSpec>>>>,
     msc4140_unavailable_homeservers: Arc<StdMutex<HashSet<String>>>,
+    active_membership_created_ts: MembershipCreatedTsCache,
 }
 
 impl MatrixSdkSignalling {
@@ -64,6 +67,7 @@ impl MatrixSdkSignalling {
             http,
             cached_foci_by_homeserver: Arc::new(StdMutex::new(HashMap::new())),
             msc4140_unavailable_homeservers: Arc::new(StdMutex::new(HashSet::new())),
+            active_membership_created_ts: Arc::new(StdMutex::new(HashMap::new())),
         })
     }
 
@@ -454,8 +458,15 @@ impl MatrixRtcSignalling for MatrixSdkSignalling {
             .to_owned();
 
         let state_key = format_call_member_state_key(user_id.as_str(), device_id.as_str());
+        let preserved_created_ts = resolve_preserved_created_ts(
+            &self.active_membership_created_ts,
+            room_id,
+            user_id.as_str(),
+            device_id.as_str(),
+            created_ts_ms,
+        );
         let content =
-            build_call_member_content(device_id, foci_preferred, created_ts_ms, expires_ms);
+            build_call_member_content(device_id, foci_preferred, preserved_created_ts, expires_ms);
 
         let raw_json = serde_json::value::to_raw_value(&content)
             .map_err(|e| RtcError::Signalling(format!("serialize call.member failed: {e}")))?;
@@ -480,6 +491,15 @@ impl MatrixRtcSignalling for MatrixSdkSignalling {
         let Some(device_id) = client.device_id() else {
             return Ok(());
         };
+
+        self.active_membership_created_ts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&(
+                room_id.to_owned(),
+                user_id.to_string(),
+                device_id.to_string(),
+            ));
 
         let state_key = format_call_member_state_key(user_id.as_str(), device_id.as_str());
         let empty = CallMemberEventContent::new_empty(None);
@@ -824,6 +844,25 @@ fn validate_encrypted_to_device_sender(
         Some(_) => Err("payload device_id does not match Olm sender_device"),
         None => Err("missing Olm sender_device"),
     }
+}
+
+fn resolve_preserved_created_ts(
+    cache: &StdMutex<HashMap<(String, String, String), u64>>,
+    room_id: &str,
+    user_id: &str,
+    device_id: &str,
+    requested_created_ts_ms: Option<u64>,
+) -> Option<u64> {
+    let key = (room_id.to_owned(), user_id.to_owned(), device_id.to_owned());
+    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(&existing_ts) = guard.get(&key) {
+        return Some(existing_ts);
+    }
+    if let Some(ts) = requested_created_ts_ms.filter(|&ts| ts > 0) {
+        guard.insert(key, ts);
+        return Some(ts);
+    }
+    requested_created_ts_ms
 }
 
 fn build_call_member_content(
@@ -1265,6 +1304,33 @@ mod tests {
         assert_eq!(
             out[0].foci_preferred[0].service_url,
             "https://livekit-jwt.call.matrix.org"
+        );
+    }
+
+    #[test]
+    fn preserved_created_ts_stays_fixed_across_renewals_and_resets_on_clear() {
+        let cache: StdMutex<HashMap<(String, String, String), u64>> = StdMutex::new(HashMap::new());
+        let initial_ts = 1_733_130_000_000u64;
+        let renewal_ts = initial_ts + 3_600_000;
+
+        assert_eq!(
+            resolve_preserved_created_ts(&cache, "!room:hs", "@alice:hs", "DEV1", Some(initial_ts)),
+            Some(initial_ts)
+        );
+        assert_eq!(
+            resolve_preserved_created_ts(&cache, "!room:hs", "@alice:hs", "DEV1", Some(renewal_ts)),
+            Some(initial_ts)
+        );
+
+        cache.lock().unwrap().remove(&(
+            "!room:hs".to_owned(),
+            "@alice:hs".to_owned(),
+            "DEV1".to_owned(),
+        ));
+        let rejoin_ts = initial_ts + 7_200_000;
+        assert_eq!(
+            resolve_preserved_created_ts(&cache, "!room:hs", "@alice:hs", "DEV1", Some(rejoin_ts)),
+            Some(rejoin_ts)
         );
     }
 }
