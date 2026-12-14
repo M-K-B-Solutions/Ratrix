@@ -56,7 +56,7 @@ DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_HS_PORT = 8008
 DEFAULT_LIVEKIT_PORT = 7880
 DEFAULT_JWT_PORT = 8088
-DEFAULT_LIVEKIT_API_KEY = "devkey"
+DEFAULT_LIVEKIT_ISSUER = "devkey"
 DEFAULT_LIVEKIT_SIGNING_KEY: bytes = b"secret"
 VOICE_ROOM_CUSTOM_TYPE = "org.matrix.msc3417.call"
 DEFAULT_MATRIX_RTC_SLOT_ID = "m.call#ROOM"
@@ -94,7 +94,7 @@ def _b64url_decode(segment: str) -> bytes:
 
 
 def mint_livekit_jwt(
-    api_key: str,
+    issuer: str,
     signing_key: bytes,
     identity: str,
     room: str,
@@ -103,8 +103,8 @@ def mint_livekit_jwt(
     name: Optional[str] = None,
 ) -> str:
     """Mint a valid HS256 LiveKit access JWT granting roomJoin/publish/subscribe/data."""
-    if not api_key.strip():
-        raise ValueError("api_key must be non-empty")
+    if not issuer.strip():
+        raise ValueError("issuer must be non-empty")
     if not signing_key or not signing_key.strip():
         raise ValueError("signing_key must be non-empty")
     if not identity.strip():
@@ -115,7 +115,7 @@ def mint_livekit_jwt(
     issued_at = int(time.time()) if now is None else int(now)
     header = {"alg": "HS256", "typ": "JWT"}
     payload = {
-        "iss": api_key,
+        "iss": issuer,
         "sub": identity,
         "name": name or identity,
         "jti": identity,
@@ -143,12 +143,12 @@ def mint_livekit_jwt(
 
 
 def verify_livekit_jwt(
-    token: str,
+    encoded_jwt: str,
     signing_key: bytes,
     now: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Verify an HS256 LiveKit JWT signature and expiration, returning its payload."""
-    parts = token.split(".")
+    parts = encoded_jwt.split(".")
     if len(parts) != 3:
         raise ValueError("JWT must have exactly 3 dot-separated segments")
     header_b64, payload_b64, sig_b64 = parts
@@ -484,14 +484,14 @@ class MatrixRtcJwtServer:
         host: str = DEFAULT_BIND_HOST,
         port: int = DEFAULT_JWT_PORT,
         livekit_url: str = f"ws://{DEFAULT_BIND_HOST}:{DEFAULT_LIVEKIT_PORT}",
-        api_key: str = DEFAULT_LIVEKIT_API_KEY,
+        issuer: str = DEFAULT_LIVEKIT_ISSUER,
         signing_key: bytes = DEFAULT_LIVEKIT_SIGNING_KEY,
         ttl_secs: int = 3600,
     ) -> None:
         self.host = host
         self.requested_port = port
         self.livekit_url = livekit_url
-        self.api_key = api_key
+        self.issuer = issuer
         self.signing_key = signing_key
         self.ttl_secs = ttl_secs
         self.stats = JwtServerStats()
@@ -662,8 +662,8 @@ class MatrixRtcJwtServer:
                     )
                     return
 
-                token = mint_livekit_jwt(
-                    api_key=parent.api_key,
+                encoded_jwt = mint_livekit_jwt(
+                    issuer=parent.issuer,
                     signing_key=parent.signing_key,
                     identity=identity,
                     room=room,
@@ -678,7 +678,7 @@ class MatrixRtcJwtServer:
                     200,
                     {
                         "url": parent.livekit_url,
-                        "jwt": token,
+                        "jwt": encoded_jwt,
                     },
                 )
 
@@ -1173,7 +1173,7 @@ class LocalTestStack:
             host=self.host,
             port=self.jwt_port,
             livekit_url=self.livekit_url,
-            api_key=DEFAULT_LIVEKIT_API_KEY,
+            issuer=DEFAULT_LIVEKIT_ISSUER,
             signing_key=DEFAULT_LIVEKIT_SIGNING_KEY,
         )
         self.accounts: Dict[str, Dict[str, str]] = {}
@@ -1715,7 +1715,7 @@ def run_auto_checks(stack: LocalTestStack) -> int:
         video = claims.get("video") or {}
         claims_ok = (
             sfu_resp.get("url") == stack.livekit_url
-            and claims.get("iss") == DEFAULT_LIVEKIT_API_KEY
+            and claims.get("iss") == DEFAULT_LIVEKIT_ISSUER
             and claims.get("sub") == expected_identity
             and video.get("room") == voice_id
             and video.get("roomJoin") is True
@@ -2016,15 +2016,15 @@ def run_self_test() -> int:
     wrong_signing_key = secrets.token_bytes(32)
     while wrong_signing_key == test_signing_key:
         wrong_signing_key = secrets.token_bytes(32)
-    tok = mint_livekit_jwt(
-        api_key="devkey",
+    encoded_jwt = mint_livekit_jwt(
+        issuer="devkey",
         signing_key=test_signing_key,
         identity="@alice:localhost:DEV1",
         room="!lobby:localhost",
         ttl_secs=600,
         now=now,
     )
-    claims = verify_livekit_jwt(tok, test_signing_key, now=now + 10)
+    claims = verify_livekit_jwt(encoded_jwt, test_signing_key, now=now + 10)
     video = claims.get("video", {})
     jwt_ok = (
         claims.get("iss") == "devkey"
@@ -2039,14 +2039,14 @@ def run_self_test() -> int:
 
     wrong_secret_rejected = False
     try:
-        verify_livekit_jwt(tok, wrong_signing_key, now=now + 10)
+        verify_livekit_jwt(encoded_jwt, wrong_signing_key, now=now + 10)
     except ValueError:
         wrong_secret_rejected = True
     check("jwt_wrong_secret_rejected", wrong_secret_rejected, "wrong key raised ValueError")
 
     expired_rejected = False
     try:
-        verify_livekit_jwt(tok, test_signing_key, now=now + 601)
+        verify_livekit_jwt(encoded_jwt, test_signing_key, now=now + 601)
     except ValueError:
         expired_rejected = True
     check("jwt_expired_rejected", expired_rejected, "expired JWT raised ValueError")
@@ -2056,7 +2056,7 @@ def run_self_test() -> int:
         host="127.0.0.1",
         port=0,
         livekit_url="ws://127.0.0.1:7880",
-        api_key="devkey",
+        issuer="devkey",
         signing_key=test_signing_key,
     )
     srv.start()
