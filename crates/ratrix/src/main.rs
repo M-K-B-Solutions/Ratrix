@@ -17,6 +17,7 @@ mod desktop;
 mod prefs;
 mod rtc_host;
 mod session_store;
+mod updater;
 
 use std::sync::Arc;
 
@@ -25,7 +26,7 @@ use ratrix_core::{
     MatrixSdkBackend, SplitMediaCache,
 };
 use ratrix_media::{HardwareProbe, PlatformHardwareProbe};
-use ratrix_ui::{DesktopCommand, RtcViewCommand};
+use ratrix_ui::{DesktopCommand, RtcViewCommand, ShellLaunchOptions};
 use tracing_subscriber::EnvFilter;
 
 use ratrix_theme as _;
@@ -40,6 +41,7 @@ use crate::{
         canonicalize_store_path, resolve_private_cache_dir, resolve_public_cache_dir,
         resolve_store_dir, KeyringMediaKeyProvider, OsKeyringSecretStore, SessionBootstrap,
     },
+    updater::start_updater_host,
 };
 
 fn main() {
@@ -122,6 +124,7 @@ fn main() {
         });
     }
 
+    let auto_check_updates = rtc_prefs.auto_check_updates;
     let (rtc_bridge, initial_rtc_state, rtc_handle) = start_rtc_host(
         &bg_runtime,
         store_dir.clone(),
@@ -141,9 +144,11 @@ fn main() {
     }
 
     let (desktop_bridge, foreground_tray_init, desktop_handle) = start_desktop_host(&bg_runtime);
+    let (initial_update_status, update_bridge, updater_handle) =
+        start_updater_host(&bg_runtime, store_dir, auto_check_updates);
 
     tracing::info!("Launching foreground GPUI shell (Layout A default)");
-    ratrix_ui::run_app(
+    ratrix_ui::shell::run_app_with_updater(
         initial_state,
         ui_bridge.clone(),
         desktop_bridge.clone(),
@@ -151,6 +156,9 @@ fn main() {
         initial_rtc_state,
         bootstrap.ui_info,
         foreground_tray_init,
+        ShellLaunchOptions::default(),
+        Some(initial_update_status),
+        Some(update_bridge),
     );
 
     // Ordered clean shutdown once the foreground GPUI event loop exits:
@@ -160,6 +168,7 @@ fn main() {
     desktop_bridge.send(DesktopCommand::Shutdown);
     let _ = bg_runtime.block_on(rtc_handle);
     let _ = bg_runtime.block_on(desktop_handle);
+    let _ = bg_runtime.block_on(updater_handle);
 
     // 2. Drain core actor (wipes RamOnly private cache, stops Sliding Sync, and flushes
     //    SQLite cleanly before the Tokio runtime drops).

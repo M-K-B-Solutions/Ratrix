@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-14
+
+Adaptive release update notifications, first-time Matrix onboarding, NixOS runtime guidance, MSC4075 incoming/outgoing call ringing, Call Stage fullscreen/resize controls, and reliability fixes across auth, audio, and sync.
+
+### Added
+- **Adaptive Update Notifier (`ratrix`, `ratrix-ui`):**
+  - Background GitHub Releases check (`ETag` + 24-hour cache in `$XDG_CACHE_HOME/ratrix/update_check.json`) with runtime install-source detection (`GitSource`, `Apt`, `Dnf`, `PacmanAur`, `Flatpak`, `Nix`, `StandaloneBinary`).
+  - Compact monochrome `[UPDATE vX.Y.Z]` banner with `[UPDATE]`, `[RELEASE NOTES]`, and `[DISMISS]` actions, plus `Settings -> General` auto-check toggle and `[CHECK FOR UPDATES NOW]` control.
+  - Clicking `[UPDATE]` copies the tailored update command to the clipboard and opens the user's terminal emulator with an interactive `[Enter]` confirmation prompt (never auto-executing privileged or build commands).
+- **First-Time Matrix Setup Guide & NixOS Hint:**
+  - Collapsible/dismissible monochrome **First-Time Matrix Setup Guide** card on the Login view covering account creation, local SQLite passphrase (when no OS keyring is running), and browser sign-in.
+  - Added `/etc/NIXOS` detection and `steam-run-free` / `programs.nix-ld` runtime instructions to `assets/linux/install.sh` and `README.md`.
+- **Call Stage Fullscreen, Resize & MSC4075 Calling:**
+  - Interactive Call Stage fullscreen (`F11`) and drag-resize handles across Layouts A and B.
+  - MSC4075 (`m.call.notify`) incoming call banners, outgoing ringback, and synthesized dual-tone ringtones.
+
+### Changed
+- **Release & Documentation Polish:** Placed prebuilt GitHub Releases tarball installation above source builds in `README.md` and added NixOS runtime guidance.
+
+### Fixed
+- **Authentication & Session Persistence:** Preserved OAuth/keyring sessions reliably across restarts and improved account-creation discovery on the login screen.
+- **Audio & Voice Pipeline:** Prevented microphone dropouts when switching voice profiles, added `Reset Audio Defaults`, and enabled mid-call audio device rebinding.
+- **Sync, Typing & Avatars:** Enforced a 30-second typing indicator TTL, fixed own-message unread counts, and resolved `mxc://` room/user avatar loading.
+
 ## [0.3.0] - 2026-12-13
 
 Interactive E2EE verification and key recovery, Space management and MSC1772 channel ordering, screenshare system audio, per-stream participant volume mixing, composer drafts/attachments/voice notes, global `Ctrl+K` quick switcher, and core SDK/security modernization.
@@ -165,7 +189,8 @@ First public beta release of Ratrix — a pure-Rust, monochrome Matrix & MatrixR
 - **Packaging:** Arch Linux AUR (`ratrix-bin`) packaging is planned post-beta.
 - **Audit Status:** `v0.1.0-beta` has not undergone a formal third-party cryptographic audit (see [SECURITY.md](SECURITY.md)).
 
-[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.1.1...v0.2.0

@@ -18,8 +18,8 @@
 <br />
 
 > [!IMPORTANT]
-> **Release (`v0.3.0`) Status:**
-> **Linux (Wayland/X11 + PipeWire)** is tested and supported today. **Windows has not been tested yet and is planned post-`v0.3.0`**—Windows release artifacts are intentionally omitted for `v0.3.0`.
+> **Release (`v0.3.1`) Status:**
+> **Linux (Wayland/X11 + PipeWire)** is tested and supported today. **Windows has not been tested yet and is planned post-`v0.3.1`**—Windows release artifacts are intentionally omitted for `v0.3.1`.
 
 **Ratrix** is a pure-Rust, 100% pure-monochrome dark desktop client for **Matrix** and **MatrixRTC** built directly on [GPUI](https://www.gpui.rs/), [`matrix-sdk`](https://github.com/matrix-org/matrix-rust-sdk), and [`livekit`](https://github.com/livekit/rust-sdks). Zero Electron, zero WebViews, zero colored chrome, and strict separation between the foreground GPUI renderer and background Tokio/cryptographic actors.
 
@@ -90,21 +90,25 @@ Profiled on Linux (Wayland + PipeWire) with `scripts/perf_profile.py` and `scrip
 
 ### Option 1 — Pre-built Linux Release Tarball
 
-1. Download `ratrix-v0.3.0-x86_64-linux.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
+1. Download `ratrix-v0.3.1-x86_64-linux.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
 2. Verify the archive checksum:
    ```bash
    sha256sum -c SHA256SUMS.txt
    ```
 3. Extract and run the zero-sudo user-local installer (`~/.local/bin/ratrix`, `~/.local/share/applications/dev.ratrix.Ratrix.desktop`, and hicolor icons from `assets/icons/`):
    ```bash
-   tar -xzf ratrix-v0.3.0-x86_64-linux.tar.gz
-   cd ratrix-v0.3.0-x86_64-linux
+   tar -xzf ratrix-v0.3.1-x86_64-linux.tar.gz
+   cd ratrix-v0.3.1-x86_64-linux
    ./assets/linux/install.sh
    ```
 4. To remove the user-local installation later:
    ```bash
    ./assets/linux/install.sh --uninstall
    ```
+
+**NixOS:** Pre-built dynamically linked binaries require an FHS or `nix-ld` runtime:
+Run via `nix run nixpkgs#steam-run-free -- ~/.local/bin/ratrix`,
+or enable `programs.nix-ld` with `dbus`, `pipewire`, `vulkan-loader`, `wayland`, and `libxkbcommon`.
 
 ### Option 2 — Build from Source
 
@@ -151,7 +155,7 @@ CUDA_HOME=/tmp/cuda-headers cargo build --release -p ratrix --locked
 
 #### Windows (Experimental — Source Only)
 
-Pre-built Windows binaries are intentionally omitted for `v0.3.0` because Windows (`WGC + WASAPI`) has not been formally tested yet. To experiment with building from source on Windows, install the Rust `x86_64-pc-windows-msvc` toolchain and Visual Studio C++ Build Tools (Desktop development with C++), then run:
+Pre-built Windows binaries are intentionally omitted for `v0.3.1` because Windows (`WGC + WASAPI`) has not been formally tested yet. To experiment with building from source on Windows, install the Rust `x86_64-pc-windows-msvc` toolchain and Visual Studio C++ Build Tools (Desktop development with C++), then run:
 
 ```powershell
 git clone https://github.com/M-K-B-Solutions/Ratrix.git

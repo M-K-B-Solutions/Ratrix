@@ -738,6 +738,58 @@ impl ErrorToastState {
     }
 }
 
+/// Update status snapshot pushed from `ratrix`'s background updater into `ratrix-ui`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateUiStatus {
+    pub current_version: String,
+    pub install_method_label: String,
+    pub update_command: String,
+    pub auto_check_updates: bool,
+    pub checking: bool,
+    pub available_version: Option<String>,
+    pub release_url: Option<String>,
+    pub last_check_error: Option<String>,
+}
+
+impl Default for UpdateUiStatus {
+    fn default() -> Self {
+        Self {
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            install_method_label: "Standalone Binary".to_owned(),
+            update_command:
+                "curl -fsSL https://raw.githubusercontent.com/M-K-B-Solutions/Ratrix/main/assets/linux/install.sh | bash"
+                    .to_owned(),
+            auto_check_updates: true,
+            checking: false,
+            available_version: None,
+            release_url: None,
+            last_check_error: None,
+        }
+    }
+}
+
+/// Commands dispatched from `ratrix-ui` to `ratrix`'s background updater actor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateUiCommand {
+    CheckNow,
+    SetAutoCheck(bool),
+    LaunchTerminalUpdate,
+}
+
+/// Events emitted by `ratrix`'s background updater actor into `ratrix-ui`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateUiEvent {
+    StatusUpdated(UpdateUiStatus),
+    TerminalLaunchResult { launched: bool, command: String },
+}
+
+/// Bounded `flume` bridge between `ratrix`'s background updater and `ratrix-ui`.
+#[derive(Clone)]
+pub struct UpdateUiBridge {
+    pub cmd_tx: flume::Sender<UpdateUiCommand>,
+    pub evt_rx: flume::Receiver<UpdateUiEvent>,
+}
+
 struct ForegroundCoordinator {
     latest_state: Arc<AppState>,
     latest_rtc_state: Arc<UiRtcState>,
@@ -756,6 +808,8 @@ struct ForegroundCoordinator {
     desktop_bridge: DesktopBridge,
     rtc_bridge: RtcViewBridge,
     session_bootstrap: SessionBootstrapInfo,
+    update_status: UpdateUiStatus,
+    update_bridge: Option<UpdateUiBridge>,
     _tray_guard: Option<Box<dyn Any>>,
 }
 
@@ -965,6 +1019,10 @@ pub struct RatrixShell {
     prev_thread_fps: Vec<TimelineRowFingerprint>,
     last_seen_verification_flow_id: Option<String>,
     error_toast: ErrorToastState,
+    update_status: UpdateUiStatus,
+    update_bridge: Option<UpdateUiBridge>,
+    update_banner_dismissed_version: Option<String>,
+    update_toast: Option<String>,
     next_txn_seq: u64,
     _subscriptions: Vec<Subscription>,
 }
@@ -1924,6 +1982,10 @@ impl RatrixShell {
             prev_thread_fps: initial_thread_fps,
             last_seen_verification_flow_id,
             error_toast: ErrorToastState::default(),
+            update_status: UpdateUiStatus::default(),
+            update_bridge: None,
+            update_banner_dismissed_version: None,
+            update_toast: None,
             next_txn_seq: 0,
             _subscriptions: subscriptions,
         }
@@ -1952,6 +2014,28 @@ impl RatrixShell {
     #[inline]
     pub fn tray_available(&self) -> bool {
         self.tray_available
+    }
+
+    #[inline]
+    pub fn update_status(&self) -> &UpdateUiStatus {
+        &self.update_status
+    }
+
+    pub fn send_update_command(&self, cmd: UpdateUiCommand) {
+        if let Some(bridge) = &self.update_bridge {
+            let _ = bridge.cmd_tx.try_send(cmd);
+        }
+    }
+
+    pub fn trigger_update_action(&mut self, cx: &mut Context<Self>) {
+        let cmd = self.update_status.update_command.clone();
+        cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+        if self.update_bridge.is_some() {
+            self.send_update_command(UpdateUiCommand::LaunchTerminalUpdate);
+        } else {
+            self.update_toast = Some("Update command copied to clipboard.".to_owned());
+            cx.notify();
+        }
     }
 
     #[inline]
@@ -7679,6 +7763,19 @@ impl Render for RatrixShell {
         let member_action_overlay = render_member_action_popover(self, window, cx);
         let pinned_popover_overlay = render_pinned_messages_popover(self, window, cx);
         let loading_toast = self.state.active_loading_toast();
+        let update_toast = self.update_toast.clone();
+        let update_banner = self
+            .update_status
+            .available_version
+            .as_ref()
+            .filter(|v| self.update_banner_dismissed_version.as_deref() != Some(v.as_str()))
+            .cloned()
+            .map(|ver| {
+                let release_url = self.update_status.release_url.clone().unwrap_or_else(|| {
+                    format!("https://github.com/M-K-B-Solutions/Ratrix/releases/tag/{ver}")
+                });
+                (ver, release_url)
+            });
         let toast_bottom = compute_loading_toast_bottom_offset(
             !self.state.active_room_id.is_empty(),
             self.state.active_reply_to_id.is_some(),
@@ -8051,10 +8148,94 @@ impl Render for RatrixShell {
                         ),
                 )
             })
+            // Compact monochrome [UPDATE vX.Y.Z] banner when a newer GitHub Release is available
+            .when_some(
+                update_banner.filter(|_| !in_stage_fullscreen),
+                |shell_div, (ver, release_url)| {
+                    let ver_for_dismiss = ver.clone();
+                    shell_div.child(
+                        div()
+                            .id("top-update-banner")
+                            .h(px(spacing::RECOVERY_BANNER_HEIGHT))
+                            .flex_shrink_0()
+                            .px(px(spacing::SPACE_3))
+                            .bg(mono_rgb(palette::BG_ELEVATED))
+                            .border_l_2()
+                            .border_b_1()
+                            .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(spacing::SPACE_3))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::SPACE_2))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(spacing::SPACE_2))
+                                            .py(px(spacing::SPACE_MICRO))
+                                            .bg(mono_rgb(palette::PURE_WHITE))
+                                            .text_color(mono_rgb(palette::INVERT_FG))
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_2XS))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(SharedString::from(format!("[UPDATE {ver}]"))),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(typography::FONT_UI_SANS)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                            .overflow_hidden()
+                                            .child(SharedString::from(format!(
+                                                "A newer Ratrix release ({ver}) is available via {}.",
+                                                self.update_status.install_method_label
+                                            ))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::SPACE_2))
+                                    .flex_shrink_0()
+                                    .child(
+                                        mono_cta_button("top-update-now-btn", "[UPDATE]", true)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.trigger_update_action(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        mono_ghost_button(
+                                            "top-update-notes-btn",
+                                            "[RELEASE NOTES]",
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            cx.open_url(&release_url);
+                                        }),
+                                    )
+                                    .child(
+                                        mono_ghost_button("top-update-dismiss-btn", "[DISMISS]")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.update_banner_dismissed_version =
+                                                    Some(ver_for_dismiss.clone());
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                },
+            )
             // Login view OR active switchable layout container
             .child(body_element)
-            // Floating bottom-right monochrome toast stack (error toast above loading toast)
-            .when(error_toast.is_some() || loading_toast.is_some(), |shell_div| {
+            // Floating bottom-right monochrome toast stack (update/error toast above loading toast)
+            .when(
+                error_toast.is_some() || loading_toast.is_some() || update_toast.is_some(),
+                |shell_div| {
                 shell_div.child(
                     div()
                         .id("floating-toast-stack")
@@ -8065,6 +8246,65 @@ impl Render for RatrixShell {
                         .flex_col()
                         .items_end()
                         .gap(px(spacing::SPACE_2))
+                        .when_some(update_toast, |stack, info_msg| {
+                            stack.child(
+                                div()
+                                    .id("update-status-toast")
+                                    .max_w(px(360.0))
+                                    .px(px(spacing::SPACE_3))
+                                    .py(px(spacing::SPACE_2))
+                                    .bg(mono_rgb(palette::BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .flex()
+                                    .items_start()
+                                    .justify_between()
+                                    .gap(px(spacing::SPACE_2))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .pt(px(spacing::SPACE_MICRO))
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .line_height(px(typography::LINE_HEIGHT_COMPACT))
+                                            .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                            .child(SharedString::from(info_msg)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("update-toast-dismiss-btn")
+                                            .cursor_pointer()
+                                            .flex_shrink_0()
+                                            .w(px(18.0))
+                                            .h(px(18.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                            .hover(|s| {
+                                                s.bg(mono_rgb(palette::BG_HOVER))
+                                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                                            })
+                                            .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.update_toast = None;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_XS))
+                                                    .line_height(px(typography::TEXT_XS))
+                                                    .child("×"),
+                                            ),
+                                    ),
+                            )
+                        })
                         .when_some(error_toast, |stack, err_msg| {
                             let err_for_dismiss = err_msg.clone();
                             stack.child(
@@ -8301,6 +8541,8 @@ fn open_or_focus_main_window(cx: &mut App) {
             tray_available,
             session_bootstrap,
             desktop_bridge,
+            initial_update_status,
+            update_bridge,
         ) = {
             let coord = cx.global_mut::<ForegroundCoordinator>();
             (
@@ -8318,6 +8560,8 @@ fn open_or_focus_main_window(cx: &mut App) {
                 coord.desktop_bridge.tray_available,
                 coord.session_bootstrap.clone(),
                 coord.desktop_bridge.clone(),
+                coord.update_status.clone(),
+                coord.update_bridge.clone(),
             )
         };
 
@@ -8339,6 +8583,8 @@ fn open_or_focus_main_window(cx: &mut App) {
             shell.screenshare_audio_warning = initial_audio_warning;
             shell.outgoing_ringing_room_id = initial_outgoing_ringing_room_id;
             shell.active_ringtone = initial_active_ringtone;
+            shell.update_status = initial_update_status;
+            shell.update_bridge = update_bridge;
             if let Some(inc) = shell.state.incoming_call.clone() {
                 shell.schedule_incoming_call_expiry_timer(
                     inc.event_id,
@@ -8461,6 +8707,34 @@ pub fn run_app_with_options(
     foreground_tray_init: Option<ForegroundTrayInit>,
     options: ShellLaunchOptions,
 ) {
+    run_app_with_updater(
+        initial_state,
+        ui_bridge,
+        desktop_bridge,
+        rtc_bridge,
+        initial_rtc_state,
+        session_bootstrap,
+        foreground_tray_init,
+        options,
+        None,
+        None,
+    );
+}
+
+/// Launches the foreground GPUI event loop with [`ShellLaunchOptions`] and an optional update notifier bridge.
+#[allow(clippy::too_many_arguments)]
+pub fn run_app_with_updater(
+    initial_state: AppState,
+    ui_bridge: UiBridge,
+    desktop_bridge: DesktopBridge,
+    rtc_bridge: RtcViewBridge,
+    initial_rtc_state: UiRtcState,
+    session_bootstrap: SessionBootstrapInfo,
+    foreground_tray_init: Option<ForegroundTrayInit>,
+    options: ShellLaunchOptions,
+    initial_update_status: Option<UpdateUiStatus>,
+    update_bridge: Option<UpdateUiBridge>,
+) {
     gpui_platform::application().run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("ctrl-k", ToggleQuickJump, None),
@@ -8479,6 +8753,7 @@ pub fn run_app_with_options(
         let evt_rx = ui_bridge.evt_rx.clone();
         let desktop_evt_rx = desktop_bridge.evt_rx.clone();
         let rtc_evt_rx = rtc_bridge.evt_rx.clone();
+        let update_evt_rx = update_bridge.as_ref().map(|b| b.evt_rx.clone());
 
         cx.set_global(ForegroundCoordinator {
             latest_state: Arc::new(initial_state),
@@ -8498,6 +8773,8 @@ pub fn run_app_with_options(
             desktop_bridge,
             rtc_bridge,
             session_bootstrap,
+            update_status: initial_update_status.unwrap_or_default(),
+            update_bridge,
             _tray_guard: tray_guard,
         });
 
@@ -8949,6 +9226,46 @@ pub fn run_app_with_options(
             }
         })
         .detach();
+
+        // App-level UpdateUiEvent pump: keeps update status & terminal-fallback toast in sync.
+        if let Some(update_evt_rx) = update_evt_rx {
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                while let Ok(event) = update_evt_rx.recv_async().await {
+                    cx.update(|cx| match event {
+                        UpdateUiEvent::StatusUpdated(status) => {
+                            let active_window = {
+                                let coord = cx.global_mut::<ForegroundCoordinator>();
+                                coord.update_status = status.clone();
+                                coord.active_window
+                            };
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, _window, cx| {
+                                    shell.update_status = status;
+                                    cx.notify();
+                                });
+                            }
+                        }
+                        UpdateUiEvent::TerminalLaunchResult { launched, .. } => {
+                            if !launched {
+                                let active_window = cx
+                                    .try_global::<ForegroundCoordinator>()
+                                    .and_then(|c| c.active_window);
+                                if let Some(handle) = active_window {
+                                    let _ = handle.update(cx, |shell, _window, cx| {
+                                        shell.update_toast = Some(
+                                            "Update command copied to clipboard (no terminal emulator found)."
+                                                .to_owned(),
+                                        );
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
 
         // App-level DesktopEvent pump: restores or toggles window from system tray or quits cleanly.
         cx.spawn(async move |cx: &mut AsyncApp| {

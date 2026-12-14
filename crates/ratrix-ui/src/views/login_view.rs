@@ -383,6 +383,8 @@ pub struct LoginFormState {
     pub oauth_url_copied_gen: u64,
     pub pending_keyring_lookup: bool,
     pub pending_keyring_clear: Option<flume::Receiver<()>>,
+    pub setup_guide_expanded: bool,
+    pub setup_guide_dismissed: bool,
     pub bootstrap: SessionBootstrapInfo,
 }
 
@@ -420,6 +422,8 @@ impl LoginFormState {
             oauth_url_copied_gen: 0,
             pending_keyring_lookup: false,
             pending_keyring_clear: None,
+            setup_guide_expanded: true,
+            setup_guide_dismissed: false,
             bootstrap,
         }
     }
@@ -757,6 +761,91 @@ pub fn render_login_screen(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -
                         .flex()
                         .flex_col()
                         .gap(px(spacing::SPACE_3))
+                        // Collapsible / dismissible monochrome First-Time Matrix Setup Guide
+                        .when(!unlock_saved_mode && !form.setup_guide_dismissed, |this| {
+                            let expanded = form.setup_guide_expanded;
+                            this.child(
+                                div()
+                                    .id("login-setup-guide-card")
+                                    .pl(px(spacing::SPACE_3))
+                                    .pr(px(spacing::SPACE_2))
+                                    .py(px(spacing::SPACE_2))
+                                    .bg(mono_rgb(palette::BG_BASE))
+                                    .border_1()
+                                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                    .border_l_2()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(spacing::SPACE_2))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(spacing::SPACE_2))
+                                            .child(
+                                                div()
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_XS))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                                                    .child("First-Time Matrix Setup Guide"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(spacing::SPACE_1))
+                                                    .child(
+                                                        mono_ghost_button(
+                                                            "login-setup-guide-toggle-btn",
+                                                            if expanded {
+                                                                "[HIDE]"
+                                                            } else {
+                                                                "[SHOW]"
+                                                            },
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.login_form.setup_guide_expanded =
+                                                                !this.login_form.setup_guide_expanded;
+                                                            cx.notify();
+                                                        })),
+                                                    )
+                                                    .child(
+                                                        mono_ghost_button(
+                                                            "login-setup-guide-dismiss-btn",
+                                                            "[DISMISS]",
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.login_form.setup_guide_dismissed =
+                                                                true;
+                                                            cx.notify();
+                                                        })),
+                                                    ),
+                                            ),
+                                    )
+                                    .when(expanded, |card| {
+                                        card.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(spacing::SPACE_1))
+                                                .font_family(typography::FONT_UI_SANS)
+                                                .text_size(px(typography::TEXT_XS))
+                                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                                .child(
+                                                    "1. Create a Matrix Account: Click Create Account (opens matrix.org registration in your browser, or use your custom homeserver).",
+                                                )
+                                                .child(
+                                                    "2. Local Store Passphrase (No OS Keyring only): If no keyring daemon is running, set a new local password to encrypt Ratrix's local SQLite cache on this machine (not your Matrix password).",
+                                                )
+                                                .child(
+                                                    "3. Sign In with Browser: Click Sign in with Browser and approve Ratrix in the opened tab to return logged in automatically.",
+                                                ),
+                                        )
+                                    }),
+                            )
+                        })
                         // Explicit monochrome error banner
                         .when_some(auth_error, |this, err_msg| {
                             this.child(

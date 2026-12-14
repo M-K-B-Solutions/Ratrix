@@ -36,6 +36,10 @@ fn default_participant_gain() -> f32 {
     DEFAULT_PARTICIPANT_VOLUME
 }
 
+fn default_auto_check_updates() -> bool {
+    true
+}
+
 /// Persisted per-user Voice & ScreenshareAudio gain and local-mute state.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PersistedParticipantVolume {
@@ -132,6 +136,8 @@ pub struct PersistedRtcPrefs {
     pub participant_volumes: BTreeMap<String, PersistedParticipantVolume>,
     #[serde(default)]
     pub room_drafts: BTreeMap<String, RoomDraft>,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for PersistedRtcPrefs {
@@ -152,6 +158,7 @@ impl Default for PersistedRtcPrefs {
             soundboard_muted_users: BTreeSet::new(),
             participant_volumes: BTreeMap::new(),
             room_drafts: BTreeMap::new(),
+            auto_check_updates: true,
         }
     }
 }
@@ -602,6 +609,7 @@ mod tests {
                     reply_to_event_id: Some("$ev1".to_owned()),
                 },
             )]),
+            auto_check_updates: false,
         };
 
         save_rtc_prefs(dir.path(), &saved).expect("save prefs");
@@ -922,6 +930,7 @@ mod tests {
                     reply_to_event_id: Some("$ev9".to_owned()),
                 },
             )]),
+            auto_check_updates: true,
         };
 
         prefs.reset_audio_defaults();

@@ -1317,3 +1317,36 @@ async fn v031_stage_collapse_fullscreen_resize_call_members_msc4075_and_ringtone
     media_host.handle_stop_ringtone();
     assert!(!media_host.is_ringtone_active());
 }
+
+#[test]
+fn v031_update_notifier_ui_bridge_and_release_onboarding_assets() {
+    use ratrix_ui::shell::{ShellLaunchOptions, UpdateUiStatus};
+
+    // 1. UpdateUiStatus & ShellLaunchOptions defaults stay consistent with v0.3.1.
+    let status = UpdateUiStatus::default();
+    assert_eq!(status.current_version, env!("CARGO_PKG_VERSION"));
+    assert!(status.auto_check_updates);
+    assert!(!status.checking);
+    assert_eq!(status.available_version, None);
+    assert!(status.update_command.contains("assets/linux/install.sh"));
+
+    let opts = ShellLaunchOptions::default();
+    assert!(opts.initial_settings_tab.is_none());
+
+    // 2. NixOS hint is present in assets/linux/install.sh and README.md.
+    let install_sh = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../assets/linux/install.sh"
+    ))
+    .expect("read install.sh");
+    assert!(install_sh.contains("/etc/NIXOS"));
+    assert!(install_sh.contains("steam-run-free"));
+    assert!(install_sh.contains("programs.nix-ld"));
+
+    let changelog =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../CHANGELOG.md"))
+            .expect("read CHANGELOG.md");
+    assert!(changelog.contains("## [0.3.1] - 2026-12-14"));
+    assert!(changelog
+        .contains("[0.3.1]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.0...v0.3.1"));
+}
