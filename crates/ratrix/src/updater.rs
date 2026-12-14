@@ -17,6 +17,18 @@ use crate::prefs::{load_rtc_prefs, save_rtc_prefs};
 pub const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/M-K-B-Solutions/Ratrix/releases/latest";
 
+/// Default Flatpak application ID used when `FLATPAK_ID` is unset.
+pub const DEFAULT_FLATPAK_ID: &str = "io.github.m_k_b_solutions.Ratrix";
+
+/// Builds the `flatpak update <id>` command using `FLATPAK_ID` or [`DEFAULT_FLATPAK_ID`].
+pub fn flatpak_update_command(flatpak_id: Option<&str>) -> String {
+    let resolved = flatpak_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(DEFAULT_FLATPAK_ID);
+    format!("flatpak update {resolved}")
+}
+
 /// Minimum interval between automatic network checks (24 hours).
 pub const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
@@ -56,7 +68,7 @@ impl InstallMethod {
             Self::Apt => "sudo apt update && sudo apt install --only-upgrade ratrix".to_owned(),
             Self::Dnf => "sudo dnf upgrade ratrix".to_owned(),
             Self::PacmanAur => "yay -Syu ratrix-bin".to_owned(),
-            Self::Flatpak => "flatpak update dev.ratrix.Ratrix".to_owned(),
+            Self::Flatpak => flatpak_update_command(env::var("FLATPAK_ID").ok().as_deref()),
             Self::Nix => "nix profile upgrade ratrix".to_owned(),
             Self::StandaloneBinary => {
                 "curl -fsSL https://raw.githubusercontent.com/M-K-B-Solutions/Ratrix/main/assets/linux/install.sh | bash"
@@ -708,7 +720,12 @@ mod tests {
 
         let usr_exe = Path::new("/usr/bin/ratrix");
         assert_eq!(
-            detect_install_method_with(Some(usr_exe), None, Some("dev.ratrix.Ratrix"), |_| None),
+            detect_install_method_with(
+                Some(usr_exe),
+                None,
+                Some("io.github.m_k_b_solutions.Ratrix"),
+                |_| None
+            ),
             InstallMethod::Flatpak
         );
 
@@ -747,9 +764,28 @@ mod tests {
             "yay -Syu ratrix-bin"
         );
         assert_eq!(
-            InstallMethod::Flatpak.update_command(),
-            "flatpak update dev.ratrix.Ratrix"
+            flatpak_update_command(None),
+            "flatpak update io.github.m_k_b_solutions.Ratrix"
         );
+        assert_eq!(
+            flatpak_update_command(Some("   ")),
+            "flatpak update io.github.m_k_b_solutions.Ratrix"
+        );
+        assert_eq!(
+            flatpak_update_command(Some("org.example.CustomRatrix")),
+            "flatpak update org.example.CustomRatrix"
+        );
+        if env::var_os("FLATPAK_ID")
+            .as_deref()
+            .and_then(|v| v.to_str())
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            assert_eq!(
+                InstallMethod::Flatpak.update_command(),
+                "flatpak update io.github.m_k_b_solutions.Ratrix"
+            );
+        }
         assert_eq!(
             InstallMethod::Nix.update_command(),
             "nix profile upgrade ratrix"

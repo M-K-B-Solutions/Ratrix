@@ -177,10 +177,13 @@ def validate_yaml_syntax(path: pathlib.Path) -> str:
     return text
 
 
+FLATPAK_APP_ID = "io.github.m_k_b_solutions.Ratrix"
+
+
 def validate_flatpak(root: pathlib.Path) -> None:
-    desktop = root / "packaging/flatpak/dev.ratrix.Ratrix.desktop"
-    metainfo = root / "packaging/flatpak/dev.ratrix.Ratrix.metainfo.xml"
-    manifest = root / "packaging/flatpak/dev.ratrix.Ratrix.yml"
+    desktop = root / f"packaging/flatpak/{FLATPAK_APP_ID}.desktop"
+    metainfo = root / f"packaging/flatpak/{FLATPAK_APP_ID}.metainfo.xml"
+    manifest = root / f"packaging/flatpak/{FLATPAK_APP_ID}.yml"
 
     for p in (desktop, metainfo, manifest):
         if not p.is_file():
@@ -190,6 +193,7 @@ def validate_flatpak(root: pathlib.Path) -> None:
     for req in (
         "Type=Application",
         "Name=Ratrix",
+        f"Icon={FLATPAK_APP_ID}",
         "Categories=Network;InstantMessaging;Chat;AudioVideo;",
         "StartupWMClass=ratrix",
     ):
@@ -210,8 +214,10 @@ def validate_flatpak(root: pathlib.Path) -> None:
     for tag in ("id", "metadata_license", "project_license", "name", "summary", "description", "releases", "content_rating"):
         if comp.find(tag) is None:
             raise ValidationError(f"Metainfo missing <{tag}>")
-    if comp.findtext("id") != "dev.ratrix.Ratrix":
-        raise ValidationError("Metainfo <id> must be dev.ratrix.Ratrix")
+    if comp.findtext("id") != FLATPAK_APP_ID:
+        raise ValidationError(f"Metainfo <id> must be {FLATPAK_APP_ID}")
+    if comp.findtext("launchable") != f"{FLATPAK_APP_ID}.desktop":
+        raise ValidationError(f"Metainfo <launchable> must be {FLATPAK_APP_ID}.desktop")
     if comp.findtext("project_license") != "MIT OR Apache-2.0":
         raise ValidationError("Metainfo <project_license> must be MIT OR Apache-2.0")
     if shutil.which("appstreamcli"):
@@ -221,7 +227,7 @@ def validate_flatpak(root: pathlib.Path) -> None:
 
     manifest_text = validate_yaml_syntax(manifest)
     for req in (
-        "id: dev.ratrix.Ratrix",
+        f"id: {FLATPAK_APP_ID}",
         "runtime: org.freedesktop.Platform",
         "runtime-version: '24.08'",
         "sdk: org.freedesktop.Sdk",
@@ -234,11 +240,21 @@ def validate_flatpak(root: pathlib.Path) -> None:
         "--talk-name=org.freedesktop.secrets",
         "--talk-name=org.freedesktop.Notifications",
         "--talk-name=org.freedesktop.portal.Desktop",
+        "$FLATPAK_DEST/share/licenses/$FLATPAK_ID/ratrix/",
         "x-checker-data:",
         "type: json",
     ):
         if req not in manifest_text:
             raise ValidationError(f"Flatpak manifest missing '{req}'")
+
+    updater_rs = root / "crates/ratrix/src/updater.rs"
+    if not updater_rs.is_file():
+        raise ValidationError("Missing crates/ratrix/src/updater.rs")
+    updater_text = updater_rs.read_text(encoding="utf-8")
+    if FLATPAK_APP_ID not in updater_text or "FLATPAK_ID" not in updater_text:
+        raise ValidationError(f"updater.rs must reference FLATPAK_ID and fallback {FLATPAK_APP_ID}")
+    if "dev.ratrix.Ratrix" in updater_text:
+        raise ValidationError("updater.rs must not reference legacy dev.ratrix.Ratrix")
 
 
 def validate_linux_repos(root: pathlib.Path) -> None:
@@ -279,9 +295,27 @@ def validate_linux_repos(root: pathlib.Path) -> None:
             raise ValidationError(f"build_rpm.sh missing Requires '{req}'")
 
     pages_text = pages_sh.read_text(encoding="utf-8")
-    for tok in ("dpkg-scanpackages", "apt-ftparchive", "createrepo_c", "Release.gpg", "InRelease", "repomd.xml.asc", "ratrix.repo", "index.html", "-type l"):
+    for tok in (
+        "dpkg-scanpackages",
+        "apt-ftparchive",
+        "createrepo_c",
+        "Release.gpg",
+        "InRelease",
+        "repomd.xml.asc",
+        "ratrix.repo",
+        "ratrix.sources",
+        "Types: deb",
+        "Signed-By: /etc/apt/keyrings/ratrix.gpg",
+        "dnf config-manager addrepo --from-repofile=",
+        "index.html",
+        "-type l",
+    ):
         if tok not in pages_text:
             raise ValidationError(f"publish_pages_repo.sh missing '{tok}'")
+    if "autorefresh" in pages_text:
+        raise ValidationError("publish_pages_repo.sh / ratrix.repo must not contain DNF4-only 'autorefresh'")
+    if "apt-key" in pages_text or "ratrix.list" in pages_text:
+        raise ValidationError("publish_pages_repo.sh must use DEB822 ratrix.sources, not legacy apt-key or ratrix.list")
 
 
 def validate_workflows_and_no_snap(root: pathlib.Path) -> None:

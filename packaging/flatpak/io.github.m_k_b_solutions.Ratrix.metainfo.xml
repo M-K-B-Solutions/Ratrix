@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>dev.ratrix.Ratrix</id>
+  <id>io.github.m_k_b_solutions.Ratrix</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT OR Apache-2.0</project_license>
   <name>Ratrix</name>
@@ -17,11 +17,11 @@
       volume mixing, and a hardware-accelerated GPUI interface.
     </p>
   </description>
-  <launchable type="desktop-id">dev.ratrix.Ratrix.desktop</launchable>
+  <launchable type="desktop-id">io.github.m_k_b_solutions.Ratrix.desktop</launchable>
   <url type="homepage">https://github.com/M-K-B-Solutions/Ratrix</url>
   <url type="bugtracker">https://github.com/M-K-B-Solutions/Ratrix/issues</url>
   <url type="vcs-browser">https://github.com/M-K-B-Solutions/Ratrix</url>
-  <developer id="dev.ratrix">
+  <developer id="io.github.m_k_b_solutions">
     <name>M-K-B Solutions</name>
   </developer>
   <screenshots>
