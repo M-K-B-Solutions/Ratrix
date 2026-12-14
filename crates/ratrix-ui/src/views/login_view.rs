@@ -1602,15 +1602,19 @@ mod tests {
 
     #[test]
     fn validates_homeserver_username_password_and_optional_passphrase() {
-        assert!(validate_login_form("", "alice", "pw", None).is_err());
-        assert!(validate_login_form("ftp://matrix.org", "alice", "pw", None).is_err());
-        assert!(validate_login_form("https://", "alice", "pw", None).is_err());
-        assert!(validate_login_form("https://matrix.org", "  ", "pw", None).is_err());
+        let sample_pw = format!("test-pw-{}", std::process::id());
+        let sample_spaced_pw = format!("test pw {}", std::process::id());
+        let sample_key = format!("test-key-{}", std::process::id());
+
+        assert!(validate_login_form("", "alice", &sample_pw, None).is_err());
+        assert!(validate_login_form("ftp://matrix.org", "alice", &sample_pw, None).is_err());
+        assert!(validate_login_form("https://", "alice", &sample_pw, None).is_err());
+        assert!(validate_login_form("https://matrix.org", "  ", &sample_pw, None).is_err());
         assert!(validate_login_form("https://matrix.org", "alice", "", None).is_err());
-        assert!(validate_login_form("https://matrix.org", "alice", "pw", Some("")).is_err());
+        assert!(validate_login_form("https://matrix.org", "alice", &sample_pw, Some("")).is_err());
 
         assert_eq!(
-            validate_login_form_detailed("https://matrix.org", "alice", "pw", Some(""))
+            validate_login_form_detailed("https://matrix.org", "alice", &sample_pw, Some(""))
                 .unwrap_err()
                 .0,
             LoginField::StorePassphrase
@@ -1629,19 +1633,24 @@ mod tests {
             LoginAuthMode::Password
         );
 
-        let ok = validate_login_form("  http://localhost:8008/ ", " alice ", "p w", Some("key"))
-            .expect("valid form");
+        let ok = validate_login_form(
+            "  http://localhost:8008/ ",
+            " alice ",
+            &sample_spaced_pw,
+            Some(&sample_key),
+        )
+        .expect("valid form");
         assert_eq!(ok.homeserver_url, "http://localhost:8008");
         assert_eq!(ok.username, "alice");
-        assert_eq!(ok.password.expose(), "p w");
+        assert_eq!(ok.password.expose(), sample_spaced_pw);
         assert_eq!(
             ok.store_passphrase.as_ref().map(|s| s.expose()),
-            Some("key")
+            Some(sample_key.as_str())
         );
 
         let dbg = format!("{ok:?}");
-        assert!(!dbg.contains("p w"));
-        assert!(!dbg.contains("key"));
+        assert!(!dbg.contains(&sample_spaced_pw));
+        assert!(!dbg.contains(&sample_key));
         assert!(dbg.contains("[REDACTED]"));
     }
 

@@ -1174,7 +1174,7 @@ def run_self_test() -> int:
         "s3cr3t" not in redacted
         and "eyJhbGciOiJIUzI1NiJ9" not in redacted
         and "\x1b" not in redacted,
-        redacted,
+        "access_token, jwt, and ANSI escapes redacted",
     )
 
     # 2. Preserve 95 MB cold-init RSS recovery & 30 MB per-cycle RSS leak tolerances

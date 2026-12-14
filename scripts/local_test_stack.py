@@ -57,7 +57,7 @@ DEFAULT_HS_PORT = 8008
 DEFAULT_LIVEKIT_PORT = 7880
 DEFAULT_JWT_PORT = 8088
 DEFAULT_LIVEKIT_API_KEY = "devkey"
-DEFAULT_LIVEKIT_API_SECRET = "secret"
+DEFAULT_LIVEKIT_SIGNING_KEY: bytes = b"secret"
 VOICE_ROOM_CUSTOM_TYPE = "org.matrix.msc3417.call"
 DEFAULT_MATRIX_RTC_SLOT_ID = "m.call#ROOM"
 CONTAINER_PREFIX = "ratrix-test-"
@@ -95,7 +95,7 @@ def _b64url_decode(segment: str) -> bytes:
 
 def mint_livekit_jwt(
     api_key: str,
-    api_secret: str,
+    signing_key: bytes,
     identity: str,
     room: str,
     ttl_secs: int = 3600,
@@ -105,8 +105,8 @@ def mint_livekit_jwt(
     """Mint a valid HS256 LiveKit access JWT granting roomJoin/publish/subscribe/data."""
     if not api_key.strip():
         raise ValueError("api_key must be non-empty")
-    if not api_secret.strip():
-        raise ValueError("api_secret must be non-empty")
+    if not signing_key or not signing_key.strip():
+        raise ValueError("signing_key must be non-empty")
     if not identity.strip():
         raise ValueError("identity must be non-empty")
     if not room.strip():
@@ -137,14 +137,14 @@ def mint_livekit_jwt(
         json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     )
     signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
-    sig = hmac.new(api_secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    sig = hmac.new(signing_key, signing_input, hashlib.sha256).digest()
     sig_b64 = _b64url_encode(sig)
     return f"{header_b64}.{payload_b64}.{sig_b64}"
 
 
 def verify_livekit_jwt(
     token: str,
-    api_secret: str,
+    signing_key: bytes,
     now: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Verify an HS256 LiveKit JWT signature and expiration, returning its payload."""
@@ -158,7 +158,7 @@ def verify_livekit_jwt(
 
     signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
     expected_sig = hmac.new(
-        api_secret.encode("utf-8"), signing_input, hashlib.sha256
+        signing_key, signing_input, hashlib.sha256
     ).digest()
     actual_sig = _b64url_decode(sig_b64)
     if not hmac.compare_digest(expected_sig, actual_sig):
@@ -485,14 +485,14 @@ class MatrixRtcJwtServer:
         port: int = DEFAULT_JWT_PORT,
         livekit_url: str = f"ws://{DEFAULT_BIND_HOST}:{DEFAULT_LIVEKIT_PORT}",
         api_key: str = DEFAULT_LIVEKIT_API_KEY,
-        api_secret: str = DEFAULT_LIVEKIT_API_SECRET,
+        signing_key: bytes = DEFAULT_LIVEKIT_SIGNING_KEY,
         ttl_secs: int = 3600,
     ) -> None:
         self.host = host
         self.requested_port = port
         self.livekit_url = livekit_url
         self.api_key = api_key
-        self.api_secret = api_secret
+        self.signing_key = signing_key
         self.ttl_secs = ttl_secs
         self.stats = JwtServerStats()
         self._lock = threading.Lock()
@@ -664,7 +664,7 @@ class MatrixRtcJwtServer:
 
                 token = mint_livekit_jwt(
                     api_key=parent.api_key,
-                    api_secret=parent.api_secret,
+                    signing_key=parent.signing_key,
                     identity=identity,
                     room=room,
                     ttl_secs=parent.ttl_secs,
@@ -1174,7 +1174,7 @@ class LocalTestStack:
             port=self.jwt_port,
             livekit_url=self.livekit_url,
             api_key=DEFAULT_LIVEKIT_API_KEY,
-            api_secret=DEFAULT_LIVEKIT_API_SECRET,
+            signing_key=DEFAULT_LIVEKIT_SIGNING_KEY,
         )
         self.accounts: Dict[str, Dict[str, str]] = {}
         self.rooms: Dict[str, str] = {}
@@ -1711,7 +1711,7 @@ def run_auto_checks(stack: LocalTestStack) -> int:
         if sfu_status != 200 or not isinstance(sfu_resp, dict):
             raise RuntimeError(f"POST /sfu/get failed: HTTP {sfu_status} {sfu_resp}")
 
-        claims = verify_livekit_jwt(str(sfu_resp["jwt"]), DEFAULT_LIVEKIT_API_SECRET)
+        claims = verify_livekit_jwt(str(sfu_resp["jwt"]), DEFAULT_LIVEKIT_SIGNING_KEY)
         video = claims.get("video") or {}
         claims_ok = (
             sfu_resp.get("url") == stack.livekit_url
@@ -1933,8 +1933,8 @@ def print_interactive_banner(stack: LocalTestStack) -> None:
     print("=" * 76)
     print(f"  Homeserver URL : {stack.homeserver_url}")
     print(f"  Login Username : alice  ({alice['user_id']})")
-    print(f"  Login Password : {alice['password']}")
-    print(f"  Peer Account   : bob    ({bob['user_id']}) / {bob['password']}")
+    print("  Login Password : <redacted>")
+    print(f"  Peer Account   : bob    ({bob['user_id']}) / <redacted>")
     print(f"  Isolated XDG   : {stack.layout['xdg_root']}")
     print(f"  LiveKit SFU    : {stack.livekit_url}  (JWT focus: {stack.jwt_service_url})")
     print("-" * 76)
@@ -2012,15 +2012,19 @@ def run_self_test() -> int:
 
     # 1. HS256 JWT minting, verification & tamper/expiry rejection
     now = 1_750_000_000
+    test_signing_key = secrets.token_bytes(32)
+    wrong_signing_key = secrets.token_bytes(32)
+    while wrong_signing_key == test_signing_key:
+        wrong_signing_key = secrets.token_bytes(32)
     tok = mint_livekit_jwt(
         api_key="devkey",
-        api_secret="secret",
+        signing_key=test_signing_key,
         identity="@alice:localhost:DEV1",
         room="!lobby:localhost",
         ttl_secs=600,
         now=now,
     )
-    claims = verify_livekit_jwt(tok, "secret", now=now + 10)
+    claims = verify_livekit_jwt(tok, test_signing_key, now=now + 10)
     video = claims.get("video", {})
     jwt_ok = (
         claims.get("iss") == "devkey"
@@ -2031,18 +2035,18 @@ def run_self_test() -> int:
         and video.get("canSubscribe") is True
         and video.get("canPublishData") is True
     )
-    check("jwt_mint_and_verify", jwt_ok, f"sub={claims.get('sub')}, room={video.get('room')}")
+    check("jwt_mint_and_verify", jwt_ok, f"jwt_ok={jwt_ok}")
 
     wrong_secret_rejected = False
     try:
-        verify_livekit_jwt(tok, "wrong-secret", now=now + 10)
+        verify_livekit_jwt(tok, wrong_signing_key, now=now + 10)
     except ValueError:
         wrong_secret_rejected = True
-    check("jwt_wrong_secret_rejected", wrong_secret_rejected, "wrong secret raised ValueError")
+    check("jwt_wrong_secret_rejected", wrong_secret_rejected, "wrong key raised ValueError")
 
     expired_rejected = False
     try:
-        verify_livekit_jwt(tok, "secret", now=now + 601)
+        verify_livekit_jwt(tok, test_signing_key, now=now + 601)
     except ValueError:
         expired_rejected = True
     check("jwt_expired_rejected", expired_rejected, "expired JWT raised ValueError")
@@ -2053,7 +2057,7 @@ def run_self_test() -> int:
         port=0,
         livekit_url="ws://127.0.0.1:7880",
         api_key="devkey",
-        api_secret="secret",
+        signing_key=test_signing_key,
     )
     srv.start()
     try:
@@ -2093,14 +2097,14 @@ def run_self_test() -> int:
                 },
             },
         )
-        c1 = verify_livekit_jwt(r1["jwt"], "secret") if s1 == 200 else {}
+        c1 = verify_livekit_jwt(r1["jwt"], test_signing_key) if s1 == 200 else {}
         check(
             "jwt_server_sfu_get_msc4195",
             s1 == 200
             and r1.get("url") == "ws://127.0.0.1:7880"
             and c1.get("sub") == "@alice:localhost:DEV1"
             and (c1.get("video") or {}).get("room") == "!voice:localhost",
-            f"status={s1}, url={r1.get('url')}, sub={c1.get('sub')}",
+            f"status={s1}",
         )
 
         # Legacy POST /sfu/get
@@ -2123,11 +2127,11 @@ def run_self_test() -> int:
                 },
             },
         )
-        c2 = verify_livekit_jwt(r2["jwt"], "secret") if s2 == 200 else {}
+        c2 = verify_livekit_jwt(r2["jwt"], test_signing_key) if s2 == 200 else {}
         check(
             "jwt_server_sfu_get_legacy",
             s2 == 200 and (c2.get("video") or {}).get("room") == "!legacy:localhost",
-            f"status={s2}, sub={c2.get('sub')}",
+            f"status={s2}",
         )
 
         # Bad payload rejected cleanly
@@ -2298,7 +2302,7 @@ def run_self_test() -> int:
     check(
         "continuwuity_bootstrap_token_extraction",
         extracted_tok == "SampleBootTok99AZ",
-        f"extracted={extracted_tok!r}",
+        "bootstrap token extracted",
     )
 
     # 7. v0.3.1 Sliding Sync probe, typing/unread/MSC4075/whoami helpers
