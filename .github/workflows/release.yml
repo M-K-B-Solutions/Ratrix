@@ -35,7 +35,8 @@ jobs:
             libfontconfig1-dev \
             pkg-config \
             libclang-dev \
-            binutils
+            binutils \
+            dpkg
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -75,6 +76,9 @@ jobs:
 
           tar -czf "${TARBALL}" "${STAGE_DIR}"
           rm -rf "${STAGE_DIR}"
+
+      - name: Package Debian (.deb) artifact
+        run: ./packaging/linux-repos/build_deb.sh "${GITHUB_REF_NAME}" target/release/ratrix dist
 
       - name: Smoke-test packaged installer and uninstaller
         run: |
@@ -119,10 +123,48 @@ jobs:
           path: ratrix-${{ github.ref_name }}-x86_64-linux.tar.gz
           if-no-files-found: error
 
+      - name: Upload Debian (.deb) artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ratrix-linux-deb
+          path: dist/ratrix_*_amd64.deb
+          if-no-files-found: error
+
+  build-rpm:
+    name: Build Linux RPM (x86_64)
+    needs:
+      - build-linux
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Linux release tarball artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ratrix-linux-x86_64
+          path: dist
+
+      - name: Extract release binary and build RPM in Fedora container
+        run: |
+          set -euo pipefail
+          STAGE_DIR="ratrix-${GITHUB_REF_NAME}-x86_64-linux"
+          tar -xzf "dist/${STAGE_DIR}.tar.gz" -C dist "${STAGE_DIR}/ratrix"
+          ./packaging/linux-repos/build_rpm.sh "${GITHUB_REF_NAME}" "dist/${STAGE_DIR}/ratrix" dist
+
+      - name: Upload RPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ratrix-linux-rpm
+          path: dist/ratrix-*.x86_64.rpm
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
     needs:
       - build-linux
+      - build-rpm
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -138,11 +180,23 @@ jobs:
           name: ratrix-linux-x86_64
           path: dist
 
+      - name: Download Debian (.deb) artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ratrix-linux-deb
+          path: dist
+
+      - name: Download RPM (.rpm) artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ratrix-linux-rpm
+          path: dist
+
       - name: Generate SHA256SUMS.txt
         working-directory: dist
         run: |
           set -euo pipefail
-          sha256sum ratrix-*.tar.gz > SHA256SUMS.txt
+          sha256sum ratrix-*.tar.gz ratrix_*_amd64.deb ratrix-*.x86_64.rpm > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Generate release notes
@@ -164,8 +218,102 @@ jobs:
         with:
           files: |
             dist/ratrix-*.tar.gz
+            dist/ratrix_*_amd64.deb
+            dist/ratrix-*.x86_64.rpm
             dist/SHA256SUMS.txt
           body_path: ${{ runner.temp }}/release_notes.md
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
           generate_release_notes: false
+
+  publish-pages-repo:
+    name: Publish Signed APT & DNF GitHub Pages Repo
+    needs:
+      - publish
+    if: ${{ secrets.REPO_GPG_PRIVATE_KEY != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Download Debian (.deb) artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ratrix-linux-deb
+          path: dist
+
+      - name: Download RPM (.rpm) artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ratrix-linux-rpm
+          path: dist
+
+      - name: Install repository metadata tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dpkg-dev \
+            apt-utils \
+            createrepo-c \
+            gnupg
+
+      - name: Generate and sign APT & DNF repository tree
+        env:
+          REPO_GPG_PRIVATE_KEY: ${{ secrets.REPO_GPG_PRIVATE_KEY }}
+          REPO_GPG_PASSPHRASE: ${{ secrets.REPO_GPG_PASSPHRASE }}
+        if: env.REPO_GPG_PRIVATE_KEY != ''
+        run: ./packaging/linux-repos/publish_pages_repo.sh dist gh-pages-dist
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: ./gh-pages-dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  publish-aur:
+    name: Publish AUR ratrix-bin
+    needs:
+      - publish
+    if: ${{ secrets.AUR_SSH_PRIVATE_KEY != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Linux release tarball artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ratrix-linux-x86_64
+          path: dist
+
+      - name: Configure AUR SSH and publish ratrix-bin
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        if: env.AUR_SSH_PRIVATE_KEY != ''
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${AUR_SSH_PRIVATE_KEY}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H aur.archlinux.org >> ~/.ssh/known_hosts
+
+          TARBALL="dist/ratrix-${GITHUB_REF_NAME}-x86_64-linux.tar.gz"
+          SHA256="$(sha256sum "${TARBALL}" | awk '{print $1}')"
+          ./packaging/aur/update_aur.sh "${GITHUB_REF_NAME}" "${SHA256}"

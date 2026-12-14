@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Deterministic validator for Ratrix multi-distro Linux packaging."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+class ValidationError(Exception):
+    """Raised when a packaging check fails."""
+
+
+def check_balanced_nix(text: str) -> None:
+    """Check balanced braces, brackets, and non-empty flake structure."""
+    brace_depth = 0
+    bracket_depth = 0
+    in_string = False
+    in_line_comment = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+        if in_string:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == "#":
+            in_line_comment = True
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            i += 1
+            continue
+        if ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth -= 1
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            bracket_depth -= 1
+        if brace_depth < 0 or bracket_depth < 0:
+            raise ValidationError("Unbalanced braces or brackets in flake.nix")
+        i += 1
+    if in_string or brace_depth != 0 or bracket_depth != 0:
+        raise ValidationError("Unclosed string, brace, or bracket in flake.nix")
+
+
+def validate_flake(root: pathlib.Path) -> None:
+    flake_nix = root / "flake.nix"
+    flake_lock = root / "flake.lock"
+    if not flake_nix.is_file() or not flake_lock.is_file():
+        raise ValidationError("Missing flake.nix or flake.lock")
+
+    lock_data = json.loads(flake_lock.read_text(encoding="utf-8"))
+    if lock_data.get("version", 0) < 7 or "nixpkgs" not in lock_data.get("nodes", {}):
+        raise ValidationError("Invalid flake.lock structure")
+
+    text = flake_nix.read_text(encoding="utf-8")
+    check_balanced_nix(text)
+
+    required_tokens = [
+        "buildRustPackage",
+        "autoPatchelfHook",
+        "makeWrapper",
+        "wrapProgram",
+        "LIBCLANG_PATH",
+        "PKG_CONFIG_PATH",
+        "LD_LIBRARY_PATH",
+        "packages.${system}",
+        "apps.${system}.default",
+        "devShells.${system}.default",
+        "dbus",
+        "pipewire",
+        "alsa-lib",
+        "openssl",
+        "fontconfig",
+        "freetype",
+        "wayland",
+        "libxkbcommon",
+        "vulkan-loader",
+        "libglvnd",
+        "xorg.libX11",
+        "xorg.libxcb",
+        "xorg.libXcursor",
+        "xorg.libXi",
+        "xorg.libXrandr",
+        "libva",
+        "libdrm",
+    ]
+    missing = [tok for tok in required_tokens if tok not in text]
+    if missing:
+        raise ValidationError(f"flake.nix missing required tokens: {missing}")
+
+
+def validate_bash_script(path: pathlib.Path) -> None:
+    if not path.is_file():
+        raise ValidationError(f"Missing script: {path}")
+    res = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise ValidationError(f"bash -n failed for {path}: {res.stderr.strip()}")
+
+
+def validate_aur(root: pathlib.Path) -> None:
+    template = root / "packaging/aur/PKGBUILD.template"
+    updater = root / "packaging/aur/update_aur.sh"
+    if not template.is_file():
+        raise ValidationError("Missing packaging/aur/PKGBUILD.template")
+    validate_bash_script(updater)
+
+    tpl_text = template.read_text(encoding="utf-8")
+    for required in ("pkgname=ratrix-bin", "__PKGVER__", "__SHA256__"):
+        if required not in tpl_text:
+            raise ValidationError(f"PKGBUILD.template missing '{required}'")
+
+    sample_sha = "a" * 64
+    with tempfile.TemporaryDirectory() as tmp:
+        res = subprocess.run(
+            ["bash", str(updater), "v0.3.2", sample_sha, "--render-only", tmp],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            raise ValidationError(f"update_aur.sh --render-only failed: {res.stderr.strip()}")
+
+        pkgbuild = (pathlib.Path(tmp) / "PKGBUILD").read_text(encoding="utf-8")
+        srcinfo = (pathlib.Path(tmp) / ".SRCINFO").read_text(encoding="utf-8")
+        if "__PKGVER__" in pkgbuild or "__SHA256__" in pkgbuild:
+            raise ValidationError("Rendered PKGBUILD still contains template placeholders")
+        if "pkgver=0.3.2" not in pkgbuild or sample_sha not in pkgbuild:
+            raise ValidationError("Rendered PKGBUILD missing expected version or sha256")
+        if "pkgbase = ratrix-bin" not in srcinfo or "pkgver = 0.3.2" not in srcinfo:
+            raise ValidationError("Rendered .SRCINFO missing expected metadata")
+
+
+def validate_yaml_syntax(path: pathlib.Path) -> str:
+    if not path.is_file():
+        raise ValidationError(f"Missing YAML file: {path}")
+    text = path.read_text(encoding="utf-8")
+    if "\t" in text:
+        raise ValidationError(f"Tab character found in YAML file: {path}")
+    try:
+        import yaml  # type: ignore
+
+        yaml.safe_load(text)
+    except ModuleNotFoundError:
+        for lineno, line in enumerate(text.splitlines(), 1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if indent % 2 != 0 and not stripped.startswith("- "):
+                raise ValidationError(f"Odd indentation in {path}:{lineno}")
+    except Exception as exc:
+        raise ValidationError(f"YAML parse error in {path}: {exc}") from exc
+    return text
+
+
+def validate_flatpak(root: pathlib.Path) -> None:
+    desktop = root / "packaging/flatpak/dev.ratrix.Ratrix.desktop"
+    metainfo = root / "packaging/flatpak/dev.ratrix.Ratrix.metainfo.xml"
+    manifest = root / "packaging/flatpak/dev.ratrix.Ratrix.yml"
+
+    for p in (desktop, metainfo, manifest):
+        if not p.is_file():
+            raise ValidationError(f"Missing Flatpak file: {p}")
+
+    desktop_text = desktop.read_text(encoding="utf-8")
+    for req in (
+        "Type=Application",
+        "Name=Ratrix",
+        "Categories=Network;InstantMessaging;Chat;AudioVideo;",
+        "StartupWMClass=ratrix",
+    ):
+        if req not in desktop_text:
+            raise ValidationError(f"Desktop entry missing '{req}'")
+    if shutil.which("desktop-file-validate"):
+        res = subprocess.run(["desktop-file-validate", str(desktop)], capture_output=True, text=True)
+        if res.returncode != 0:
+            raise ValidationError(f"desktop-file-validate failed: {res.stdout} {res.stderr}")
+
+    try:
+        tree = ET.parse(metainfo)
+    except ET.ParseError as exc:
+        raise ValidationError(f"Invalid XML in {metainfo}: {exc}") from exc
+    comp = tree.getroot()
+    if comp.tag != "component" or comp.attrib.get("type") != "desktop-application":
+        raise ValidationError("Metainfo root must be <component type='desktop-application'>")
+    for tag in ("id", "metadata_license", "project_license", "name", "summary", "description", "releases", "content_rating"):
+        if comp.find(tag) is None:
+            raise ValidationError(f"Metainfo missing <{tag}>")
+    if comp.findtext("id") != "dev.ratrix.Ratrix":
+        raise ValidationError("Metainfo <id> must be dev.ratrix.Ratrix")
+    if comp.findtext("project_license") != "MIT OR Apache-2.0":
+        raise ValidationError("Metainfo <project_license> must be MIT OR Apache-2.0")
+    if shutil.which("appstreamcli"):
+        res = subprocess.run(["appstreamcli", "validate", "--no-net", str(metainfo)], capture_output=True, text=True)
+        if res.returncode != 0:
+            raise ValidationError(f"appstreamcli validate failed: {res.stdout} {res.stderr}")
+
+    manifest_text = validate_yaml_syntax(manifest)
+    for req in (
+        "id: dev.ratrix.Ratrix",
+        "runtime: org.freedesktop.Platform",
+        "runtime-version: '24.08'",
+        "sdk: org.freedesktop.Sdk",
+        "--socket=wayland",
+        "--socket=fallback-x11",
+        "--device=dri",
+        "--share=network",
+        "--share=ipc",
+        "--filesystem=xdg-run/pipewire-0",
+        "--talk-name=org.freedesktop.secrets",
+        "--talk-name=org.freedesktop.Notifications",
+        "--talk-name=org.freedesktop.portal.Desktop",
+        "x-checker-data:",
+        "type: json",
+    ):
+        if req not in manifest_text:
+            raise ValidationError(f"Flatpak manifest missing '{req}'")
+
+
+def validate_linux_repos(root: pathlib.Path) -> None:
+    deb_sh = root / "packaging/linux-repos/build_deb.sh"
+    rpm_sh = root / "packaging/linux-repos/build_rpm.sh"
+    pages_sh = root / "packaging/linux-repos/publish_pages_repo.sh"
+
+    for s in (deb_sh, rpm_sh, pages_sh):
+        validate_bash_script(s)
+
+    deb_text = deb_sh.read_text(encoding="utf-8")
+    for dep in (
+        "libc6",
+        "libdbus-1-3",
+        "libpipewire-0.3-0 | libpipewire-0.3-0t64",
+        "libasound2 | libasound2t64",
+        "libssl3 | libssl3t64",
+        "libfontconfig1",
+        "libxkbcommon0",
+        "libwayland-client0",
+        "libvulkan1",
+    ):
+        if dep not in deb_text:
+            raise ValidationError(f"build_deb.sh missing Depends '{dep}'")
+
+    rpm_text = rpm_sh.read_text(encoding="utf-8")
+    for req in (
+        "dbus-libs",
+        "pipewire-libs",
+        "alsa-lib",
+        "openssl-libs",
+        "fontconfig",
+        "libxkbcommon",
+        "wayland-libs-client",
+        "vulkan-loader",
+    ):
+        if req not in rpm_text:
+            raise ValidationError(f"build_rpm.sh missing Requires '{req}'")
+
+    pages_text = pages_sh.read_text(encoding="utf-8")
+    for tok in ("dpkg-scanpackages", "apt-ftparchive", "createrepo_c", "Release.gpg", "InRelease", "repomd.xml.asc", "ratrix.repo", "index.html", "-type l"):
+        if tok not in pages_text:
+            raise ValidationError(f"publish_pages_repo.sh missing '{tok}'")
+
+
+def validate_workflows_and_no_snap(root: pathlib.Path) -> None:
+    release_yml = root / ".github/workflows/release.yml"
+    ci_yml = root / ".github/workflows/ci.yml"
+    rel_text = validate_yaml_syntax(release_yml)
+    validate_yaml_syntax(ci_yml)
+
+    for tok in (
+        "build_deb.sh",
+        "build_rpm.sh",
+        "publish-pages-repo",
+        "REPO_GPG_PRIVATE_KEY",
+        "actions/configure-pages@v5",
+        "actions/upload-pages-artifact@v4",
+        "actions/deploy-pages@v4",
+        "publish-aur",
+        "AUR_SSH_PRIVATE_KEY",
+    ):
+        if tok not in rel_text:
+            raise ValidationError(f"release.yml missing '{tok}'")
+
+    if "peaceiris/actions-gh-pages" in rel_text:
+        raise ValidationError("release.yml must not reference peaceiris/actions-gh-pages")
+
+    snap_hits = list(root.glob("**/snapcraft.yaml")) + list(root.glob("packaging/snap*"))
+    if snap_hits:
+        raise ValidationError(f"Forbidden Snapcraft artifacts found: {snap_hits}")
+
+
+def validate_repo(root: pathlib.Path) -> None:
+    validate_flake(root)
+    validate_aur(root)
+    validate_flatpak(root)
+    validate_linux_repos(root)
+    validate_workflows_and_no_snap(root)
+
+
+def run_self_test() -> None:
+    # 1. Positive test against live repo
+    validate_repo(REPO_ROOT)
+
+    # 2. Negative tests in isolated temp dir
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = pathlib.Path(tmp)
+        bad_nix = "{ a = [ 1 2 ; }"
+        try:
+            check_balanced_nix(bad_nix)
+            raise AssertionError("Expected ValidationError for unbalanced Nix")
+        except ValidationError:
+            pass
+
+        tab_yaml = tmp_path / "bad.yml"
+        tab_yaml.write_text("key:\n\t- val\n", encoding="utf-8")
+        try:
+            validate_yaml_syntax(tab_yaml)
+            raise AssertionError("Expected ValidationError for tab in YAML")
+        except ValidationError:
+            pass
+
+        bad_sh = tmp_path / "bad.sh"
+        bad_sh.write_text("#!/usr/bin/env bash\nif true; then\n", encoding="utf-8")
+        try:
+            validate_bash_script(bad_sh)
+            raise AssertionError("Expected ValidationError for invalid bash syntax")
+        except ValidationError:
+            pass
+
+    print("validate_packaging.py --self-test: ALL PASSED (4/4)")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Validate Ratrix Linux packaging assets.")
+    parser.add_argument("--self-test", action="store_true", help="Run deterministic self-tests.")
+    args = parser.parse_args()
+
+    try:
+        if args.self_test:
+            run_self_test()
+        else:
+            validate_repo(REPO_ROOT)
+            print("validate_packaging.py: ALL PACKAGING CHECKS PASSED (5/5 suites)")
+    except ValidationError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

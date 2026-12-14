@@ -191,13 +191,15 @@ jobs:
           EOF
 
       - name: Verify Python syntax of audit and profiler scripts
-        run: python3 -m py_compile scripts/local_test_stack.py scripts/ratrix_live_audit.py scripts/perf_profile.py
+        run: python3 -m py_compile scripts/local_test_stack.py scripts/ratrix_live_audit.py scripts/perf_profile.py scripts/validate_packaging.py
 
       - name: Run Python audit and profiler self-tests
         run: |
           python3 scripts/local_test_stack.py --self-test
           python3 scripts/ratrix_live_audit.py --self-test
           python3 scripts/perf_profile.py --self-test
+          python3 scripts/validate_packaging.py --self-test
+          python3 scripts/validate_packaging.py
 
   linux:
     name: Linux (Ubuntu)

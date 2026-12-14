@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-14
+
+Zero-touch multi-distro Linux packaging across NixOS, Debian/Ubuntu (`apt`), Fedora (`dnf`), Arch/CachyOS (AUR `ratrix-bin`), and Flatpak/Flathub.
+
+### Added
+- **NixOS / Nix Flake (`flake.nix`, `flake.lock`):**
+  - Added reproducible `x86_64-linux` flake (`packages.default`, `packages.ratrix`, `apps.default`, `devShells.default`) using `rustPlatform.buildRustPackage`, `autoPatchelfHook`, and `wrapProgram` for `dlopen` Vulkan, PipeWire, Wayland, GLVND, `libxkbcommon`, and VA-API libraries.
+- **Signed APT & DNF GitHub Pages Repository (`packaging/linux-repos/*`):**
+  - Added `build_deb.sh` (`ratrix_<version>_amd64.deb`), `build_rpm.sh` (`ratrix-<version>-1.x86_64.rpm` via Fedora container/`rpmbuild`), and `publish_pages_repo.sh` (signed `apt/` + `dnf/` metadata and monochrome `index.html`).
+  - Wired `.deb` and `.rpm` release asset uploads plus conditional GPG-signed `gh-pages` deployment into `.github/workflows/release.yml`.
+- **Automated AUR `ratrix-bin` Publisher (`packaging/aur/*`):**
+  - Added `PKGBUILD.template` and `update_aur.sh` to render `PKGBUILD` + `.SRCINFO` from release tag checksums, wired into `.github/workflows/release.yml` when `AUR_SSH_PRIVATE_KEY` is configured.
+- **Flathub Manifest & AppStream Metainfo (`packaging/flatpak/*`):**
+  - Added `dev.ratrix.Ratrix.yml` (with `x-checker-data` auto-update tracking), `dev.ratrix.Ratrix.metainfo.xml`, and `dev.ratrix.Ratrix.desktop`.
+- **Packaging Validator (`scripts/validate_packaging.py`):**
+  - Added deterministic `--self-test` and repo validation covering Nix flake structure, AUR rendering, Flatpak/AppStream schemas, APT/DNF scripts, and GitHub Actions workflows, integrated into `.github/workflows/ci.yml`.
+
+### Changed
+- **Documentation (`README.md`):** Added the multi-distro **Install on Linux** guide covering AUR, `apt`, `dnf`, Flatpak, NixOS `nix run`, and `.tar.gz` release archives.
+
 ## [0.3.1] - 2026-12-14
 
 Adaptive release update notifications, first-time Matrix onboarding, NixOS runtime guidance, MSC4075 incoming/outgoing call ringing, Call Stage fullscreen/resize controls, and reliability fixes across auth, audio, and sync.

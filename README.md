@@ -18,8 +18,8 @@
 <br />
 
 > [!IMPORTANT]
-> **Release (`v0.3.1`) Status:**
-> **Linux (Wayland/X11 + PipeWire)** is tested and supported today. **Windows has not been tested yet and is planned post-`v0.3.1`**—Windows release artifacts are intentionally omitted for `v0.3.1`.
+> **Release (`v0.3.2`) Status:**
+> **Linux (Wayland/X11 + PipeWire)** is tested and supported today. **Windows has not been tested yet and is planned post-`v0.3.2`**—Windows release artifacts are intentionally omitted for `v0.3.2`.
 
 **Ratrix** is a pure-Rust, 100% pure-monochrome dark desktop client for **Matrix** and **MatrixRTC** built directly on [GPUI](https://www.gpui.rs/), [`matrix-sdk`](https://github.com/matrix-org/matrix-rust-sdk), and [`livekit`](https://github.com/livekit/rust-sdks). Zero Electron, zero WebViews, zero colored chrome, and strict separation between the foreground GPUI renderer and background Tokio/cryptographic actors.
 
@@ -79,36 +79,73 @@ Profiled on Linux (Wayland + PipeWire) with `scripts/perf_profile.py` and `scrip
 
 ---
 
-## Installation (Linux)
+## Install on Linux
 
 ### Runtime Requirements (Linux)
 - **Display & Portals:** Wayland or X11 desktop session with `xdg-desktop-portal` (required for screenshare capture and global Push-to-Talk).
 - **Audio & Video:** PipeWire (`pipewire` + `wireplumber`) for voice I/O, screenshare video, and system audio loopback.
 - **Graphics:** Vulkan-capable GPU driver (Mesa `RADV` / `ANV` or proprietary NVIDIA Vulkan driver) for GPUI rendering.
 - **Keyring:** Secret Service daemon (`gnome-keyring` or `kwallet`) for encrypted session and private media storage.
-- **Optional NVIDIA NVENC:** Proprietary NVIDIA driver (`libcuda` / `libnvcuvid`, loaded dynamically at runtime; pre-built Linux release tarballs ship with NVENC enabled).
+- **Optional NVIDIA NVENC:** Proprietary NVIDIA driver (`libcuda` / `libnvcuvid`, loaded dynamically at runtime; pre-built Linux release binaries ship with NVENC enabled).
 
-### Option 1 — Pre-built Linux Release Tarball
+### Arch / CachyOS (AUR)
 
-1. Download `ratrix-v0.3.1-x86_64-linux.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
+```bash
+paru -S ratrix-bin
+# or: yay -S ratrix-bin
+```
+
+### Ubuntu / Debian (`apt`)
+
+```bash
+curl -fsSL https://m-k-b-solutions.github.io/Ratrix/apt/public.gpg | sudo gpg --dearmor -o /usr/share/keyrings/ratrix-archive-keyring.gpg
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/ratrix-archive-keyring.gpg] https://m-k-b-solutions.github.io/Ratrix/apt stable main" | sudo tee /etc/apt/sources.list.d/ratrix.list
+sudo apt update && sudo apt install ratrix
+```
+
+Or download `ratrix_0.3.2_amd64.deb` directly from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo apt install ./ratrix_0.3.2_amd64.deb`.
+
+### Fedora (`dnf`)
+
+```bash
+sudo curl -fsSL https://m-k-b-solutions.github.io/Ratrix/rpm/ratrix.repo -o /etc/yum.repos.d/ratrix.repo
+sudo dnf install ratrix
+```
+
+Or download `ratrix-0.3.2-1.x86_64.rpm` directly from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo dnf install ./ratrix-0.3.2-1.x86_64.rpm`.
+
+### Flatpak (Flathub)
+
+```bash
+flatpak install flathub dev.ratrix.Ratrix
+flatpak run dev.ratrix.Ratrix
+```
+
+### NixOS (`nix run`)
+
+```bash
+nix run github:M-K-B-Solutions/Ratrix
+```
+
+Or add `github:M-K-B-Solutions/Ratrix` as a flake input and reference `ratrix.packages.x86_64-linux.default`.
+
+### Universal Binary (`.tar.gz`)
+
+1. Download `ratrix-v0.3.2-x86_64-linux.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
 2. Verify the archive checksum:
    ```bash
    sha256sum -c SHA256SUMS.txt
    ```
 3. Extract and run the zero-sudo user-local installer (`~/.local/bin/ratrix`, `~/.local/share/applications/dev.ratrix.Ratrix.desktop`, and hicolor icons from `assets/icons/`):
    ```bash
-   tar -xzf ratrix-v0.3.1-x86_64-linux.tar.gz
-   cd ratrix-v0.3.1-x86_64-linux
+   tar -xzf ratrix-v0.3.2-x86_64-linux.tar.gz
+   cd ratrix-v0.3.2-x86_64-linux
    ./assets/linux/install.sh
    ```
 4. To remove the user-local installation later:
    ```bash
    ./assets/linux/install.sh --uninstall
    ```
-
-**NixOS:** Pre-built dynamically linked binaries require an FHS or `nix-ld` runtime:
-Run via `nix run nixpkgs#steam-run-free -- ~/.local/bin/ratrix`,
-or enable `programs.nix-ld` with `dbus`, `pipewire`, `vulkan-loader`, `wayland`, and `libxkbcommon`.
 
 ### Option 2 — Build from Source
 

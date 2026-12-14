@@ -1,0 +1,41 @@
+# Maintainer: M-K-B Solutions <releases@ratrix.dev>
+pkgname=ratrix-bin
+pkgver=__PKGVER__
+pkgrel=1
+pkgdesc='Pure-Rust, monochrome Matrix & MatrixRTC desktop client built with GPUI'
+arch=('x86_64')
+url='https://github.com/M-K-B-Solutions/Ratrix'
+license=('MIT' 'Apache-2.0')
+provides=('ratrix')
+conflicts=('ratrix')
+depends=(
+  'dbus'
+  'pipewire'
+  'alsa-lib'
+  'openssl'
+  'fontconfig'
+  'libxkbcommon'
+  'wayland'
+  'vulkan-icd-loader'
+)
+source=("https://github.com/M-K-B-Solutions/Ratrix/releases/download/v${pkgver}/ratrix-v${pkgver}-x86_64-linux.tar.gz")
+sha256sums=('__SHA256__')
+
+package() {
+  cd "${srcdir}/ratrix-v${pkgver}-x86_64-linux"
+
+  install -Dm755 ratrix "${pkgdir}/usr/bin/ratrix"
+  install -Dm644 assets/linux/dev.ratrix.Ratrix.desktop \
+    "${pkgdir}/usr/share/applications/dev.ratrix.Ratrix.desktop"
+  install -Dm644 assets/icons/ratrix.svg \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/ratrix.svg"
+
+  for size in 16 24 32 48 64 128 256 512; do
+    install -Dm644 "assets/icons/ratrix-${size}.png" \
+      "${pkgdir}/usr/share/icons/hicolor/${size}x${size}/apps/ratrix.png"
+  done
+
+  install -Dm644 LICENSE-MIT "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-MIT"
+  install -Dm644 LICENSE-APACHE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-APACHE"
+  install -Dm644 THIRD_PARTY_LICENSES.md "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_LICENSES.md"
+}
