@@ -35,10 +35,10 @@ if ! command -v rpmbuild >/dev/null 2>&1; then
 
   exec "${RUNTIME}" run --rm \
     -v "${REPO_ROOT}:/src:ro" \
-    -v "${ABS_BIN}:/tmp/ratrix-bin:ro" \
+    -v "${ABS_BIN}:/tmp/ratrix:ro" \
     -v "${ABS_OUT}:/out" \
     fedora:latest \
-    bash -c "dnf install -y rpm-build >/dev/null && /src/packaging/linux-repos/build_rpm.sh '${VERSION}' /tmp/ratrix-bin /out"
+    bash -c "dnf install -y rpm-build >/dev/null && /src/packaging/linux-repos/build_rpm.sh '${VERSION}' /tmp/ratrix /out"
 fi
 
 WORK_DIR="$(mktemp -d)"

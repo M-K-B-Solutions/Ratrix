@@ -86,51 +86,11 @@ Profiled on Linux (Wayland + PipeWire) with `scripts/perf_profile.py` and `scrip
 - **Audio & Video:** PipeWire (`pipewire` + `wireplumber`) for voice I/O, screenshare video, and system audio loopback.
 - **Graphics:** Vulkan-capable GPU driver (Mesa `RADV` / `ANV` or proprietary NVIDIA Vulkan driver) for GPUI rendering.
 - **Keyring:** Secret Service daemon (`gnome-keyring` or `kwallet`) for encrypted session and private media storage.
-- **Optional NVIDIA NVENC:** Proprietary NVIDIA driver (`libcuda` / `libnvcuvid`, loaded dynamically at runtime; pre-built Linux release binaries ship with NVENC enabled).
+- **Optional NVIDIA NVENC:** Proprietary NVIDIA Linux driver providing `libnvidia-encode.so.1` and `libnvcuvid.so.1` at runtime. NVIDIA NVENC works out of the box in both prebuilt GitHub Release binaries and standard `cargo build --release` builds with no special compile flags required.
 
-### Flatpak (Flathub)
+### Universal Binary (`.tar.gz` from GitHub Releases)
 
-```bash
-flatpak install flathub io.github.m_k_b_solutions.Ratrix
-flatpak run io.github.m_k_b_solutions.Ratrix
-```
-
-### Ubuntu / Debian (`apt`)
-
-```bash
-sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://m-k-b-solutions.github.io/Ratrix/apt/public.gpg | sudo gpg --dearmor -o /etc/apt/keyrings/ratrix.gpg
-sudo tee /etc/apt/sources.list.d/ratrix.sources >/dev/null <<'EOF'
-Types: deb
-URIs: https://m-k-b-solutions.github.io/Ratrix/apt
-Suites: stable
-Components: main
-Architectures: amd64
-Signed-By: /etc/apt/keyrings/ratrix.gpg
-EOF
-sudo apt update && sudo apt install ratrix
-```
-
-Or download `ratrix_0.3.2_amd64.deb` directly from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo apt install ./ratrix_0.3.2_amd64.deb`.
-
-### Fedora (`dnf`)
-
-```bash
-sudo dnf config-manager addrepo --from-repofile=https://m-k-b-solutions.github.io/Ratrix/rpm/ratrix.repo
-sudo dnf install ratrix
-```
-
-Or download `ratrix-0.3.2-1.x86_64.rpm` directly from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo dnf install ./ratrix-0.3.2-1.x86_64.rpm`.
-
-### NixOS (`nix run`)
-
-```bash
-nix run github:M-K-B-Solutions/Ratrix
-```
-
-Or add `github:M-K-B-Solutions/Ratrix` as a flake input and reference `ratrix.packages.x86_64-linux.default`.
-
-### Universal Binary (`.tar.gz`)
+Works on **Arch Linux / CachyOS** and any other modern `x86_64` Linux distribution.
 
 1. Download `ratrix-v0.3.2-x86_64-linux.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
 2. Verify the archive checksum:
@@ -148,15 +108,32 @@ Or add `github:M-K-B-Solutions/Ratrix` as a flake input and reference `ratrix.pa
    ./assets/linux/install.sh --uninstall
    ```
 
-### Arch / CachyOS (AUR — coming soon)
-
-> [!NOTE]
-> Optional: AUR `ratrix-bin` publishing is wired in CI and will be available once AUR package registration reopens.
+### Ubuntu / Debian (`apt` + direct `.deb`)
 
 ```bash
-paru -S ratrix-bin
-# or: yay -S ratrix-bin
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://m-k-b-solutions.github.io/Ratrix/apt/public.gpg | sudo gpg --dearmor -o /etc/apt/keyrings/ratrix.gpg
+sudo tee /etc/apt/sources.list.d/ratrix.sources >/dev/null <<'EOF'
+Types: deb
+URIs: https://m-k-b-solutions.github.io/Ratrix/apt
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/ratrix.gpg
+EOF
+sudo apt update && sudo apt install ratrix
 ```
+
+Or download `ratrix_0.3.2_amd64.deb` directly from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo apt install ./ratrix_0.3.2_amd64.deb`.
+
+### Fedora (`dnf` + direct `.rpm`)
+
+```bash
+sudo dnf config-manager addrepo --from-repofile=https://m-k-b-solutions.github.io/Ratrix/rpm/ratrix.repo
+sudo dnf install ratrix
+```
+
+Or download `ratrix-0.3.2-1.x86_64.rpm` directly from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo dnf install ./ratrix-0.3.2-1.x86_64.rpm`.
 
 ### Build from Source
 
@@ -181,24 +158,13 @@ Install the Rust stable toolchain (`rustup`) and the native Linux system depende
     pkgconf-pkg-config clang-devel binutils
   ```
 
-Clone and build with locked dependencies (compiles cleanly out of the box without `CUDA_HOME` using software / VA-API encoders):
+Clone and build with locked dependencies (NVIDIA NVENC, VA-API, and software encoders all work out of the box with no special compile flags required—NVIDIA NVENC only requires the proprietary NVIDIA Linux driver providing `libnvidia-encode.so.1` / `libnvcuvid.so.1` at runtime):
 
 ```bash
 git clone https://github.com/M-K-B-Solutions/Ratrix.git
 cd Ratrix
 cargo build --release -p ratrix --locked
 ./assets/linux/install.sh
-```
-
-#### Optional: Enable Linux NVIDIA NVENC Hardware Encoding
-
-To compile with NVIDIA NVENC hardware encoding support on Linux, set `CUDA_HOME` to a directory containing NVIDIA `cuda_cudart` headers (either a local CUDA toolkit installation or the `cuda_cudart` header archive used in `.github/workflows/release.yml`) before running `cargo build`:
-
-```bash
-mkdir -p /tmp/cuda-headers
-curl -fsSL "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.8.90-archive.tar.xz" \
-  | tar -xJ --strip-components=1 -C /tmp/cuda-headers
-CUDA_HOME=/tmp/cuda-headers cargo build --release -p ratrix --locked
 ```
 
 #### Windows (Experimental — Source Only)
@@ -212,7 +178,7 @@ cargo build --release -p ratrix --locked
 ```
 
 > [!NOTE]
-> An Arch Linux AUR package (`ratrix-bin`) and tested Windows (`WGC + WASAPI`) release builds are planned post-`v0.3.0`.
+> Tested Windows (`WGC + WASAPI`) release builds are planned post-`v0.3.2`.
 
 ---
 
@@ -234,7 +200,6 @@ Ratrix enforces strict compile-time boundaries across 6 workspace crates. `ratri
 ## Roadmap
 
 - Tested Windows (`WGC + WASAPI`) release builds and automated Windows CI/release packaging.
-- Arch Linux AUR (`ratrix-bin`) packaging.
 - Native GPU zero-copy video surface upgrade for `VideoViewport`.
 - Additional post-beta Matrix & MatrixRTC polish driven by community testing (see [docs/SPEC.md](docs/SPEC.md) for the full design specification).
 
