@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/github-banner.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/github-banner-light.png">
-    <img alt="Ratrix — Pure-Rust Monochrome Matrix & MatrixRTC Client" src="assets/github-banner.png" width="100%">
+    <img alt="Ratrix — Rust Matrix & MatrixRTC Desktop Client" src="assets/github-banner.png" width="100%">
   </picture>
 
   <br />
@@ -11,93 +11,80 @@
   [![CI](https://img.shields.io/github/actions/workflow/status/M-K-B-Solutions/Ratrix/ci.yml?branch=main&style=flat-square&label=CI&color=0A0A0A&labelColor=141414)](https://github.com/M-K-B-Solutions/Ratrix/actions/workflows/ci.yml)
   [![Release](https://img.shields.io/github/v/release/M-K-B-Solutions/Ratrix?style=flat-square&label=release&color=0A0A0A&labelColor=141414)](https://github.com/M-K-B-Solutions/Ratrix/releases)
   [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-0A0A0A?style=flat-square&labelColor=141414)](LICENSE-MIT)
-  ![Linux](https://img.shields.io/badge/Linux-Wayland%2FX11%20%2B%20PipeWire-0A0A0A?style=flat-square&labelColor=141414)
-  ![Windows Coming Soon](https://img.shields.io/badge/Windows-Coming%20Soon-262626?style=flat-square&labelColor=141414)
+  ![Linux x86_64](https://img.shields.io/badge/Linux-x86__64-0A0A0A?style=flat-square&labelColor=141414)
 </div>
 
 <br />
 
-> [!IMPORTANT]
-> **Release (`v0.3.2`) Status:**
-> **Linux (Wayland/X11 + PipeWire)** is tested and supported today. **Windows has not been tested yet and is planned post-`v0.3.2`**—Windows release artifacts are intentionally omitted for `v0.3.2`.
-
-**Ratrix** is a pure-Rust, 100% pure-monochrome dark desktop client for **Matrix** and **MatrixRTC** built directly on [GPUI](https://www.gpui.rs/), [`matrix-sdk`](https://github.com/matrix-org/matrix-rust-sdk), and [`livekit`](https://github.com/livekit/rust-sdks). Zero Electron, zero WebViews, zero colored chrome, and strict separation between the foreground GPUI renderer and background Tokio/cryptographic actors.
+**Ratrix** is an early-stage beta (`v0.3.x`) Linux `x86_64` desktop client for **Matrix** and **MatrixRTC**, written in Rust on top of [GPUI](https://www.gpui.rs/), [`matrix-sdk`](https://github.com/matrix-org/matrix-rust-sdk), and [`livekit`](https://github.com/livekit/rust-sdks). It is under active development—expect rough edges and breaking changes.
 
 ---
 
 ## Screenshots
 
 <p align="center">
-  <img src="docs/screenshots/main-chat.png" alt="Ratrix Main Chat — Layout A 3-Pane Monochrome Workspace" width="100%" />
+  <img src="docs/screenshots/main-chat.png" alt="Ratrix main chat view in 3-pane monochrome layout" width="100%" />
 </p>
 
-| Voice & Screenshare Stage (Layout B) | Settings & PipeWire Audio Routing |
+| Voice & Screenshare Stage | Settings & Audio Routing |
 | :---: | :---: |
-| <img src="docs/screenshots/call-stage.png" alt="Ratrix Call Stage with Live Telemetry HUD and E2EE Lock" width="100%" /> | <img src="docs/screenshots/settings.png" alt="Ratrix Settings Modal Showing PipeWire Device Selection and Voice Profiles" width="100%" /> |
+| <img src="docs/screenshots/call-stage.png" alt="Ratrix call stage showing screenshare preview and telemetry" width="100%" /> | <img src="docs/screenshots/settings.png" alt="Ratrix settings modal showing PipeWire device selection and voice profiles" width="100%" /> |
 
 ---
 
-## Core Features
+## What Works Today
 
-### Encrypted Messaging, Spaces & Custom Media
-- **E2EE Chat (`vodozemac`):** Olm/Megolm end-to-end encrypted DMs, rooms, Spaces & child room trees, threads, replies, reactions, edits, redactions, encrypted file/image attachments via `matrix-sdk` (`0.20`) and `ruma` (`0.18`), `< 1s` warm Sliding Sync (`150 ms` coalesced topology bursts, bounded member-name cache), and bounded UTD decryption retry (`[RETRY DECRYPTION]` + automatic backoff).
-- **Space Management & MSC1772 Ordering:** Dedicated Space Settings modal (profile, avatar, child room management, MSC1772 lexicographical channel reordering), unified Space channel sidebar ordering, and pinned active Space on channel creation.
-- **Composer Power Features:** Per-room persistent drafts with `[DRAFT]` sidebar badges, `Ctrl+V` clipboard image paste, native file drag-and-drop attachment staging tray, and `16 kHz` WAV voice-note recording with MSC3245 waveforms.
-- **Presence, Read State & Mentions:** Live inbound and debounced outbound typing indicators (`m.typing`), read receipts (`m.read`) with `Seen by ...` footers, `"NEW MESSAGES"` timeline divider, `[MARK AS READ]` actions, and `@mention` autocomplete (`m.mentions`) with monochrome self-mention highlighting.
-- **Room Members, Moderation & Settings:** Collapsible right-hand `Members` panel (`ADMINS` / `MODERATORS` / `MEMBERS` / `INVITED`), inline `[+ INVITE]`, power-level-gated `Message` / two-step `Kick` / two-step `Ban`, and a full Room Settings modal (profile/avatar upload, join rules, `#alias:server` management, one-way two-step E2EE activation, two-step Leave Room).
-- **Search, Pins, Notifications & Utilities:** Right-hand `Search` drawer (`Ctrl+F`) with local + server fallback and jump-to-event flash highlight, `Pinned Messages` (`m.room.pinned_events`), per-room notification modes (`All` / `Mentions Only` / `Muted`), native `[SAVE]` attachment export, inline monochrome audio/voice-note player (`WAV`, `FLAC`, `Ogg Opus`, `Ogg Vorbis`, `MP3`), and hover `Copy Text` / `Copy Permalink`.
-- **Authentication, E2EE Verification & Account Management:** OAuth 2.0 / MAS loopback PKCE login and legacy username/password login, interactive SAS emoji/decimal verification modal, dedicated `Settings -> Security` panel with Secret Storage (4S) key backup/restore/reset, strict cross-signing own-device status badges (`[E2EE: VERIFIED]` / `[E2EE: UNVERIFIED]`), and `Settings -> Account` (profile editing, active sessions/devices with masked UIAA password revocation, and `m.ignored_user_list` management).
-- **MSC2545 Custom Emojis & Stickers:** Parses `m.room.image_pack` events with Space-level inheritance, `:shortcode:` composer autocomplete, inline/jumbo chat emoji rendering, picker, and pack manager.
-- **Split Local Media Cache (`SplitMediaCache`):** Strict two-tier caching policy—bounded plain LRU disk cache for public reusable assets (MSC2545 emojis/stickers, MSC4577 soundboard clips), and an **OS-keyring-encrypted disk tier or `RamOnly` volatile LRU** (`Zeroizing<Vec<u8>>`, zero disk writes) for private room media.
-
-### MatrixRTC Voice, Screenshare & Soundboard
-- **LiveKit E2EE Calls (MSC4143 / MSC4195):** Native MatrixRTC call membership, MSC4140 delayed leave, `lk-jwt-service` OpenID token exchange, Olm `to_device` call-key distribution, and per-participant 256-bit AES-GCM media encryption via `livekit` (`0.13`) with automatic RTP `FrameCryptor` key-index ratcheting on peer departure.
-- **Screenshare Encoder Rack & System Audio:** XDG Desktop Portal ScreenCast + PipeWire video & sink-monitor system audio capture (WASAPI loopback on Windows) published to a dedicated `48 kHz` stereo `SCREEN_SHARE_AUDIO` track (AEC/NS/AGC bypassed), pre-share and live mid-share audio toggles, remote `[AUDIO]` badges, codec selector (`VP8`, `VP9`, `AV1`, `H.264`), resolution (`720p`, `1080p`, `1440p`, native), FPS (`15`, `30`, `60`), max bitrate, simulcast toggle, hardware-aware Linux NVIDIA `NVENC` H.264 / `VA-API` / software fallback, and deterministic zero-leak PipeWire/portal/LiveKit teardown with GPUI preview eviction.
-- **Pure Voice, Per-Stream Mixer & `0 ms` Deafen:** `Studio / Pure` (48 kHz fullband Opus with AGC/NS bypassed) and `Balanced` voice profiles, VAD / Open Mic / XDG GlobalShortcuts Push-to-Talk, lock-free `0%–200%` per-user and per-stream (`Voice` & `Screenshare Audio`) volume mixer with independent local mute and persistent preferences, automatic audio device hot-fallback on disconnects, and instant `0 ms` Deafen silence.
-- **MSC4577 Encrypted Soundboard:** Reliable `m.soundboard.play` triggers with fail-closed rejection of unencrypted packets in encrypted calls, off-thread audio decoding, lock-free `rtrb` local mixing, `-1.0 dBFS` brickwall peak limiter, per-user mute, and per-sender token-bucket anti-spam rate limiting.
-
-### Monochrome GPUI Design System
-- **100% Pure Neutral Grayscale (`R == G == B`):** 12 locked tokens from `#000000` to `#FFFFFF` rendered natively via `gpui` (`0.3`), `0px` sharp corners (`2px` max), zero blur, zero gradients, and zero soft shadows.
-- **Three Switchable Layouts & Global Quick Switcher (`Ctrl+K`):** Layout A (Discord-style 3-pane spatial shell with direct `DIRECT MESSAGES` section, nested voice channel participants, docked `Voice Connected` bar, compact room header with `[...]` overflow menu, and auto-collapsing Call Stage), Layout B (voice-first call stage + collapsible chat drawer), Layout C (zero-sidebar command-first), and a global `Ctrl+K` Quick Switcher with `@`/`#`/`!`/`*` prefix filters, fuzzy ranking, recency history, and safe voice-channel activation.
+- **Encrypted Messaging & Spaces:** Matrix rooms, DMs, Spaces (with MSC1772 channel ordering), threads, replies, reactions, edits, redactions, encrypted file/image attachments, and `16 kHz` WAV voice notes via `matrix-sdk` (`vodozemac` Olm/Megolm). Uses MSC4186 Sliding Sync when supported by the homeserver (for faster warm startup), with `/sync` v2 fallback.
+- **Composer, Search & Room Management:** Per-room message drafts, `Ctrl+V` clipboard image paste, file drag-and-drop staging, `@mention` autocomplete, typing indicators, read receipts, in-room search (`Ctrl+F`), pinned messages, inline audio playback (`WAV`, `FLAC`, `Ogg Opus`, `Ogg Vorbis`, `MP3`), member list, kick/ban, and room/Space settings.
+- **Auth, Verification & Local Cache:** OAuth 2.0 / MAS browser login and username/password login, interactive SAS emoji/decimal verification, Secret Storage (4S) key backup/restore/reset, cross-signing device status, and active session management. Session state is stored in an encrypted SQLite database; private room media uses an OS-keyring-encrypted disk cache or an optional RAM-only mode.
+- **Custom Emojis & Stickers:** MSC2545 image packs with Space inheritance, `:shortcode:` autocomplete, picker, and pack manager.
+- **MatrixRTC Voice, Screenshare & Soundboard:** Group voice and screenshare calls via MatrixRTC and LiveKit with per-participant 256-bit AES-GCM media encryption and key ratcheting on peer departure (requires homeserver MatrixRTC + LiveKit SFU / `lk-jwt-service` support). Includes PipeWire audio I/O, XDG Desktop Portal screensharing with system audio capture, per-participant/per-stream (`0%–200%`) volume mixing, `Studio / Pure` and `Balanced` voice profiles, VAD / Open Mic / Push-to-Talk, NVIDIA NVENC H.264 when proprietary NVIDIA drivers are present, software H.264/VP8/VP9 fallback, and an MSC4577 encrypted soundboard.
+- **Interface:** Monochrome dark GPUI interface with three switchable layouts (3-pane default, voice-first call stage with chat drawer, minimal command-first), `Ctrl+K` quick switcher, `F11` call-stage fullscreen, D-Bus notifications, and an optional system tray icon.
 
 ---
 
-## Measured Linux Footprint
+## Known Limitations
 
-Profiled on Linux (Wayland + PipeWire) with `scripts/perf_profile.py` and `scripts/ratrix_live_audit.py`:
+- **Linux `x86_64` only:** Prebuilt releases and testing target Linux `x86_64` only. Experimental Windows (`WGC` + `WASAPI`) code exists in the tree, but it is untested and has no release builds; macOS is not supported.
+- **Early beta:** Expect UI and protocol edge cases, incomplete polish, and occasional regressions.
+- **Portal & PipeWire dependencies:** Screenshare and global Push-to-Talk depend on `xdg-desktop-portal` (and a compositor backend supporting `ScreenCast` / `GlobalShortcuts`) alongside PipeWire (`pipewire` + `wireplumber`).
+- **Hardware video encoding:** Currently supports **NVIDIA NVENC (H.264)** via proprietary NVIDIA drivers only. AMD/Intel GPUs and `nouveau` fall back to CPU software encoding (`OpenH264` / `libvpx`).
+- **No legacy 1:1 Matrix VoIP:** Voice and screenshare calls require MatrixRTC (`m.call.member` + LiveKit SFU / `lk-jwt-service`); legacy `m.call.invite` 1:1 calling is not implemented.
+- **System tray availability:** Minimize-to-tray uses StatusNotifierItem and requires a desktop/compositor tray host (for example, default GNOME requires an AppIndicator extension).
+- **Not security audited:** Ratrix has not undergone a third-party cryptographic or security audit (see [SECURITY.md](SECURITY.md)).
 
-| Metric | Measured Baseline |
-| :--- | :--- |
-| **Warm Sliding Sync (`scripts/ratrix_live_audit.py`)** | **`< 1s`** |
-| **NVENC H.264 GPU Encoder Load (`SHARING_SAMPLING`)** | **`~9%`** |
-| **Idle RSS (3 E2EE rooms, `RamOnly` cache)** | **`~162 MB`** |
-| **Peak RSS (1080p screenshare active)** | **`~413 MB`** |
-| **Post-Call Reclaimed RSS (`malloc_trim(0)`)** | **`~254 MB`** |
-| **Screenshare Teardown Latency** | **`7 ms`** |
-| **Leaked PipeWire Nodes (`U pw_init` dynamic linking)** | **`0`** |
-| **Process Exit (`SIGINT` teardown)** | **Clean graceful exit (`0` forced kills)** |
+---
+
+## Resource Usage
+
+Rough ballpark measured on a Linux (Wayland + PipeWire + NVIDIA) test machine:
+
+- **Idle (3 E2EE rooms, RAM-only media cache):** ~160 MB RSS
+- **Active 1080p screenshare:** ~410 MB RSS peak
+- Actual memory and CPU usage vary with room count, cached media, active video streams, and whether NVENC or CPU software encoding is used.
 
 ---
 
 ## Install on Linux
 
-### Runtime Requirements (Linux)
-- **Display & Portals:** Wayland or X11 desktop session with `xdg-desktop-portal` (required for screenshare capture and global Push-to-Talk).
-- **Audio & Video:** PipeWire (`pipewire` + `wireplumber`) for voice I/O, screenshare video, and system audio loopback.
-- **Graphics:** Vulkan-capable GPU driver (Mesa `RADV` / `ANV` or proprietary NVIDIA Vulkan driver) for GPUI rendering.
-- **Keyring:** Secret Service daemon (`gnome-keyring` or `kwallet`) for encrypted session and private media storage.
-- **Optional NVIDIA NVENC:** Proprietary NVIDIA Linux driver providing `libnvidia-encode.so.1` and `libnvcuvid.so.1` at runtime. NVIDIA NVENC works out of the box in both prebuilt GitHub Release binaries and standard `cargo build --release` builds with no special compile flags required.
+### Runtime Requirements
 
-### Universal Binary (`.tar.gz` from GitHub Releases)
+- **Display & Portals:** Wayland or X11 session with `xdg-desktop-portal` (required for screenshare and global Push-to-Talk).
+- **Audio & Video:** PipeWire (`pipewire` + `wireplumber`).
+- **Graphics:** Vulkan-capable GPU driver (Mesa `RADV` / `ANV` or proprietary NVIDIA driver).
+- **Keyring:** Secret Service daemon (`gnome-keyring` or `kwallet`) for encrypted session and private media storage (falls back to a local passphrase prompt if no keyring is running).
+- **Optional NVIDIA NVENC:** Proprietary NVIDIA driver providing `libnvidia-encode.so.1` and `libnvcuvid.so.1` at runtime. NVENC is detected dynamically at runtime and works out of the box with both prebuilt releases and standard source builds—no special compile flags needed.
 
-Works on **Arch Linux / CachyOS** and any other modern `x86_64` Linux distribution.
+### Universal Linux Binary (`.tar.gz` from GitHub Releases)
+
+Works on **Arch Linux / CachyOS** and other `x86_64` Linux distributions:
 
 1. Download `ratrix-v0.3.2-x86_64-linux.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
 2. Verify the archive checksum:
    ```bash
    sha256sum -c SHA256SUMS.txt
    ```
-3. Extract and run the zero-sudo user-local installer (`~/.local/bin/ratrix`, `~/.local/share/applications/dev.ratrix.Ratrix.desktop`, and hicolor icons from `assets/icons/`):
+3. Extract and install into `~/.local/bin/ratrix`, `~/.local/share/applications/dev.ratrix.Ratrix.desktop`, and `~/.local/share/icons/hicolor/`:
    ```bash
    tar -xzf ratrix-v0.3.2-x86_64-linux.tar.gz
    cd ratrix-v0.3.2-x86_64-linux
@@ -124,7 +111,7 @@ EOF
 sudo apt update && sudo apt install ratrix
 ```
 
-Or download `ratrix_0.3.2_amd64.deb` directly from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo apt install ./ratrix_0.3.2_amd64.deb`.
+Or download `ratrix_0.3.2_amd64.deb` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo apt install ./ratrix_0.3.2_amd64.deb`.
 
 ### Fedora (`dnf` + direct `.rpm`)
 
@@ -133,11 +120,13 @@ sudo dnf config-manager addrepo --from-repofile=https://m-k-b-solutions.github.i
 sudo dnf install ratrix
 ```
 
-Or download `ratrix-0.3.2-1.x86_64.rpm` directly from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo dnf install ./ratrix-0.3.2-1.x86_64.rpm`.
+Or download `ratrix-0.3.2-1.x86_64.rpm` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo dnf install ./ratrix-0.3.2-1.x86_64.rpm`.
 
-### Build from Source
+---
 
-Install the Rust stable toolchain (`rustup`) and the native Linux system dependencies first:
+## Build from Source
+
+Install the Rust stable toolchain (`rustup`) and the native Linux build dependencies:
 
 - **Arch Linux / CachyOS (`pacman`):**
   ```bash
@@ -146,9 +135,9 @@ Install the Rust stable toolchain (`rustup`) and the native Linux system depende
 - **Ubuntu / Debian (`apt`):**
   ```bash
   sudo apt-get update && sudo apt-get install -y --no-install-recommends \
-    libpipewire-0.3-dev libglib2.0-dev libdbus-1-dev libasound2-dev libsqlite3-dev \
-    libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
-    pkg-config libclang-dev binutils
+    build-essential libpipewire-0.3-dev libglib2.0-dev libdbus-1-dev libasound2-dev \
+    libsqlite3-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+    libfontconfig1-dev pkg-config libclang-dev binutils
   ```
 - **Fedora (`dnf`):**
   ```bash
@@ -158,7 +147,7 @@ Install the Rust stable toolchain (`rustup`) and the native Linux system depende
     pkgconf-pkg-config clang-devel binutils
   ```
 
-Clone and build with locked dependencies (NVIDIA NVENC, VA-API, and software encoders all work out of the box with no special compile flags required—NVIDIA NVENC only requires the proprietary NVIDIA Linux driver providing `libnvidia-encode.so.1` / `libnvcuvid.so.1` at runtime):
+Clone the repository and build with locked dependencies (no special Cargo feature flags are needed):
 
 ```bash
 git clone https://github.com/M-K-B-Solutions/Ratrix.git
@@ -167,55 +156,26 @@ cargo build --release -p ratrix --locked
 ./assets/linux/install.sh
 ```
 
-#### Windows (Experimental — Source Only)
+---
 
-Pre-built Windows binaries are intentionally omitted for `v0.3.2` because Windows (`WGC + WASAPI`) has not been formally tested yet. To experiment with building from source on Windows, install the Rust `x86_64-pc-windows-msvc` toolchain and Visual Studio C++ Build Tools (Desktop development with C++), then run:
+## Workspace Structure
 
-```powershell
-git clone https://github.com/M-K-B-Solutions/Ratrix.git
-cd Ratrix
-cargo build --release -p ratrix --locked
-```
-
-> [!NOTE]
-> Tested Windows (`WGC + WASAPI`) release builds are planned post-`v0.3.2`.
+| Crate | Role |
+| :--- | :--- |
+| [`ratrix`](crates/ratrix/Cargo.toml) | Binary entrypoint: Tokio runtime, keyring session store, RTC/media bridges, GPUI launch, tray, updater |
+| [`ratrix-core`](crates/ratrix-core/Cargo.toml) | `matrix-sdk` actor, state reducers, encrypted session envelope, split media cache, MSC2545 image packs |
+| [`ratrix-rtc`](crates/ratrix-rtc/Cargo.toml) | MatrixRTC signalling, LiveKit AES-GCM E2EE + key ratcheting, voice profiles, MSC4577 soundboard |
+| [`ratrix-media`](crates/ratrix-media/Cargo.toml) | PipeWire & XDG Portal capture, runtime GPU/encoder probing, soundboard audio decoding and mixing |
+| [`ratrix-theme`](crates/ratrix-theme/Cargo.toml) | Monochrome dark grayscale palette tokens, borders, spacing, and typography |
+| [`ratrix-ui`](crates/ratrix-ui/Cargo.toml) | Native GPUI views, switchable layouts, video viewport, encoder rack, and modals |
 
 ---
 
-## Workspace Architecture
-
-Ratrix enforces strict compile-time boundaries across 6 workspace crates. `ratrix-ui` has zero dependencies on `tokio`, `matrix-sdk`, `ratrix-rtc`, or `ratrix-media`, and `[workspace.lints.rust]` sets `unsafe_code = "forbid"` everywhere except bounded OS/FFI interop in `ratrix-media` (`unsafe_code = "deny"`).
-
-| Crate | Responsibility | `unsafe_code` | UI / Runtime Isolation |
-| :--- | :--- | :--- | :--- |
-| [`ratrix`](crates/ratrix/Cargo.toml) | Thin binary entrypoint: Tokio runtime, session keyring store, RTC host bridge, GPUI boot, tray | `forbid` | Wires core/RTC/media channels into `ratrix-ui` |
-| [`ratrix-core`](crates/ratrix-core/Cargo.toml) | `AppState` reducers, `MatrixBackend` trait, `matrix-sdk` actor, `SessionEnvelopeV2`, `SplitMediaCache`, MSC2545 | `forbid` | Pure logic builds with `--no-default-features` |
-| [`ratrix-rtc`](crates/ratrix-rtc/Cargo.toml) | MatrixRTC (MSC4143/MSC4195), LiveKit AES-GCM E2EE + key ratcheting, voice profiles, MSC4577 soundboard | `forbid` | Pure validation/rate-limiter builds with `--no-default-features` |
-| [`ratrix-media`](crates/ratrix-media/Cargo.toml) | PipeWire + XDG Portal capture, GPU/encoder probe (`VA-API`/`NVENC`), soundboard decoder/mixer, `malloc_trim` | `deny` | Isolated OS/FFI media crate |
-| [`ratrix-theme`](crates/ratrix-theme/Cargo.toml) | 12 locked `R == G == B` grayscale color tokens, borders, spacing, typography | `forbid` | Zero external dependencies |
-| [`ratrix-ui`](crates/ratrix-ui/Cargo.toml) | Raw GPUI views, Layouts A/B/C, `VideoViewport`, encoder rack, soundboard pad grid | `forbid` | Strictly isolated from `tokio`, `matrix-sdk`, `ratrix-rtc`, `ratrix-media` |
-
----
-
-## Roadmap
-
-- Tested Windows (`WGC + WASAPI`) release builds and automated Windows CI/release packaging.
-- Native GPU zero-copy video surface upgrade for `VideoViewport`.
-- Additional post-beta Matrix & MatrixRTC polish driven by community testing (see [docs/SPEC.md](docs/SPEC.md) for the full design specification).
-
----
-
-## Documentation & Policies
+## Documentation & License
 
 - [Architecture Specification](docs/SPEC.md)
 - [Contributing & Workspace Invariants](CONTRIBUTING.md)
 - [Security Policy & Beta Disclaimer](SECURITY.md)
 - [Changelog](CHANGELOG.md)
 
-## License
-
-Ratrix is dual-licensed under **`MIT OR Apache-2.0`**:
-
-- [LICENSE-MIT](LICENSE-MIT)
-- [LICENSE-APACHE](LICENSE-APACHE)
-- [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) (lists all transitive `MPL-2.0` / `MPL-2.0+` crates and workspace license inventory)
+Dual-licensed under **`MIT OR Apache-2.0`** ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)). See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for transitive dependency licenses.

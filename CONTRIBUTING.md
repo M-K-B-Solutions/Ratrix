@@ -37,7 +37,7 @@ Every pull request must uphold these rules (enforced automatically in `.github/w
 
 ## Local Verification Commands
 
-Before pushing or opening a PR, install the Linux build prerequisites (see [README.md](README.md#option-2--build-from-source)) and run the exact CI verification suite:
+Before pushing or opening a PR, install the Linux build prerequisites (see [README.md](README.md#build-from-source)) and run the exact CI verification suite:
 
 ```bash
 # 1. Formatting check
