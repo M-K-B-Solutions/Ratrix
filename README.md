@@ -158,7 +158,7 @@ paru -S ratrix-bin
 # or: yay -S ratrix-bin
 ```
 
-### Option 2 — Build from Source
+### Build from Source
 
 Install the Rust stable toolchain (`rustup`) and the native Linux system dependencies first:
 
@@ -203,7 +203,7 @@ CUDA_HOME=/tmp/cuda-headers cargo build --release -p ratrix --locked
 
 #### Windows (Experimental — Source Only)
 
-Pre-built Windows binaries are intentionally omitted for `v0.3.1` because Windows (`WGC + WASAPI`) has not been formally tested yet. To experiment with building from source on Windows, install the Rust `x86_64-pc-windows-msvc` toolchain and Visual Studio C++ Build Tools (Desktop development with C++), then run:
+Pre-built Windows binaries are intentionally omitted for `v0.3.2` because Windows (`WGC + WASAPI`) has not been formally tested yet. To experiment with building from source on Windows, install the Rust `x86_64-pc-windows-msvc` toolchain and Visual Studio C++ Build Tools (Desktop development with C++), then run:
 
 ```powershell
 git clone https://github.com/M-K-B-Solutions/Ratrix.git

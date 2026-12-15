@@ -90,7 +90,7 @@ jobs:
           import sys
           import tomllib
 
-          forbidden = {"tokio", "matrix-sdk", "ratrix-rtc", "ratrix-media"}
+          forbidden = {"tokio", "matrix-sdk", "livekit", "ratrix-rtc", "ratrix-media"}
           data = tomllib.loads(pathlib.Path("crates/ratrix-ui/Cargo.toml").read_text(encoding="utf-8"))
 
           found = []

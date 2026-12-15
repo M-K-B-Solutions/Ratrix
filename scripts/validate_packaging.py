@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -226,26 +229,7 @@ def validate_flatpak(root: pathlib.Path) -> None:
             raise ValidationError(f"appstreamcli validate failed: {res.stdout} {res.stderr}")
 
     manifest_text = validate_yaml_syntax(manifest)
-    for req in (
-        f"id: {FLATPAK_APP_ID}",
-        "runtime: org.freedesktop.Platform",
-        "runtime-version: '24.08'",
-        "sdk: org.freedesktop.Sdk",
-        "--socket=wayland",
-        "--socket=fallback-x11",
-        "--device=dri",
-        "--share=network",
-        "--share=ipc",
-        "--filesystem=xdg-run/pipewire-0",
-        "--talk-name=org.freedesktop.secrets",
-        "--talk-name=org.freedesktop.Notifications",
-        "--talk-name=org.freedesktop.portal.Desktop",
-        "$FLATPAK_DEST/share/licenses/$FLATPAK_ID/ratrix/",
-        "x-checker-data:",
-        "type: json",
-    ):
-        if req not in manifest_text:
-            raise ValidationError(f"Flatpak manifest missing '{req}'")
+    validate_flatpak_manifest_text(manifest_text)
 
     updater_rs = root / "crates/ratrix/src/updater.rs"
     if not updater_rs.is_file():
@@ -255,6 +239,44 @@ def validate_flatpak(root: pathlib.Path) -> None:
         raise ValidationError(f"updater.rs must reference FLATPAK_ID and fallback {FLATPAK_APP_ID}")
     if "dev.ratrix.Ratrix" in updater_text:
         raise ValidationError("updater.rs must not reference legacy dev.ratrix.Ratrix")
+
+
+def validate_flatpak_manifest_text(manifest_text: str) -> None:
+    for req in (
+        f"id: {FLATPAK_APP_ID}",
+        "runtime: org.freedesktop.Platform",
+        "runtime-version: '26.08'",
+        "sdk: org.freedesktop.Sdk",
+        "--socket=wayland",
+        "--socket=fallback-x11",
+        "--device=dri",
+        "--share=network",
+        "--share=ipc",
+        "--filesystem=xdg-run/pipewire-0",
+        "--talk-name=org.freedesktop.secrets",
+        "--talk-name=org.freedesktop.Notifications",
+        "$FLATPAK_DEST/share/licenses/$FLATPAK_ID/ratrix/",
+        "x-checker-data:",
+        "type: json",
+    ):
+        if req not in manifest_text:
+            raise ValidationError(f"Flatpak manifest missing '{req}'")
+
+    if re.search(r"runtime-version:\s*['\"]?24\.08['\"]?", manifest_text):
+        raise ValidationError("Flatpak manifest must not target EOL runtime-version '24.08'")
+    if "--talk-name=org.freedesktop.portal." in manifest_text:
+        raise ValidationError(
+            "Flatpak manifest must not include forbidden '--talk-name=org.freedesktop.portal.*' (finish-args-portal-talk-name)"
+        )
+
+    sha_match = re.search(r"^\s*sha256:\s*([0-9a-fA-F]+)\s*$", manifest_text, re.MULTILINE)
+    if not sha_match or len(sha_match.group(1)) != 64:
+        raise ValidationError("Flatpak manifest archive source must have a 64-hex-character sha256 field")
+    if sha_match.group(1) == "0" * 64:
+        print(
+            "WARNING: Flatpak manifest sha256 is still an all-zeros placeholder; update with published release SHA-256 before Flathub submission.",
+            file=sys.stderr,
+        )
 
 
 def validate_linux_repos(root: pathlib.Path) -> None:
@@ -309,6 +331,8 @@ def validate_linux_repos(root: pathlib.Path) -> None:
         "dnf config-manager addrepo --from-repofile=",
         "index.html",
         "-type l",
+        "base64 --decode",
+        "GPG key diagnostics",
     ):
         if tok not in pages_text:
             raise ValidationError(f"publish_pages_repo.sh missing '{tok}'")
@@ -409,7 +433,107 @@ def run_self_test() -> None:
         except ValidationError:
             pass
 
-    print("validate_packaging.py --self-test: ALL PASSED (5/5)")
+        manifest_ok = (REPO_ROOT / f"packaging/flatpak/{FLATPAK_APP_ID}.yml").read_text(encoding="utf-8")
+        try:
+            validate_flatpak_manifest_text(manifest_ok.replace("runtime-version: '26.08'", "runtime-version: '24.08'"))
+            raise AssertionError("Expected ValidationError for EOL Flatpak runtime 24.08")
+        except ValidationError:
+            pass
+
+        try:
+            validate_flatpak_manifest_text(
+                manifest_ok.replace(
+                    "- --talk-name=org.freedesktop.Notifications",
+                    "- --talk-name=org.freedesktop.Notifications\n  - --talk-name=org.freedesktop.portal.Desktop",
+                )
+            )
+            raise AssertionError("Expected ValidationError for forbidden org.freedesktop.portal.Desktop talk-name")
+        except ValidationError:
+            pass
+
+    if shutil.which("gpg") and shutil.which("base64"):
+        _self_test_pages_gpg_signing(REPO_ROOT / "packaging/linux-repos/publish_pages_repo.sh")
+
+    print("validate_packaging.py --self-test: ALL PASSED (8/8)")
+
+
+def _self_test_pages_gpg_signing(script_path: pathlib.Path) -> None:
+    """Verify publish_pages_repo.sh handles raw armored, CRLF, base64, and invalid GPG keys with zero leaks."""
+    with tempfile.TemporaryDirectory() as ghome:
+        os.chmod(ghome, 0o700)
+        genv = os.environ.copy()
+        genv["GNUPGHOME"] = ghome
+        batch = (
+            "%no-protection\n"
+            "Key-Type: eddsa\n"
+            "Key-Curve: ed25519\n"
+            "Key-Usage: sign\n"
+            "Name-Real: Ratrix Self-Test\n"
+            "Name-Email: selftest@example.invalid\n"
+            "Expire-Date: 1d\n"
+            "%commit\n"
+        )
+        subprocess.run(["gpg", "--batch", "--gen-key"], input=batch.encode(), env=genv, check=True, capture_output=True)
+        armored_sec = subprocess.check_output(["gpg", "--batch", "--armor", "--export-secret-keys"], env=genv)
+        binary_sec = subprocess.check_output(["gpg", "--batch", "--export-secret-keys"], env=genv)
+        subprocess.run(["gpgconf", "--kill", "gpg-agent"], env=genv, capture_output=True)
+
+    def run_case(key_env: str, expect_ok: bool) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            mock_bin = tmp_path / "bin"
+            mock_bin.mkdir()
+            for name, body in (
+                ("dpkg-scanpackages", "#!/usr/bin/env bash\necho 'Package: ratrix'\n"),
+                ("apt-ftparchive", "#!/usr/bin/env bash\necho 'Origin: Ratrix'\n"),
+                ("createrepo_c", "#!/usr/bin/env bash\nmkdir -p \"$1/repodata\"\necho '<repomd/>' > \"$1/repodata/repomd.xml\"\n"),
+            ):
+                p = mock_bin / name
+                p.write_text(body, encoding="utf-8")
+                p.chmod(0o755)
+            dist_dir = tmp_path / "dist"
+            pages_dir = tmp_path / "pages"
+            dist_dir.mkdir()
+            (dist_dir / "ratrix_0.3.2_amd64.deb").write_bytes(b"deb")
+            (dist_dir / "ratrix-0.3.2-1.x86_64.rpm").write_bytes(b"rpm")
+
+            env = os.environ.copy()
+            env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
+            env["REPO_GPG_PRIVATE_KEY"] = key_env
+            env.pop("REPO_GPG_PASSPHRASE", None)
+            res = subprocess.run(["bash", str(script_path), str(dist_dir), str(pages_dir)], env=env, capture_output=True, text=True)
+            if expect_ok:
+                if res.returncode != 0:
+                    raise ValidationError(f"publish_pages_repo.sh GPG self-test failed: {res.stderr}")
+                pub = pages_dir / "apt/public.gpg"
+                if not pub.is_file() or (stat.S_IMODE(pub.stat().st_mode) & 0o444) != 0o444:
+                    raise ValidationError("Generated public.gpg missing or not world-readable")
+                with tempfile.TemporaryDirectory() as vhome:
+                    os.chmod(vhome, 0o700)
+                    venv = os.environ.copy()
+                    venv["GNUPGHOME"] = vhome
+                    subprocess.run(["gpg", "--batch", "--import", str(pub)], env=venv, check=True, capture_output=True)
+                    subprocess.run(["gpg", "--batch", "--verify", str(pages_dir / "apt/dists/stable/Release.gpg"), str(pages_dir / "apt/dists/stable/Release")], env=venv, check=True, capture_output=True)
+                    subprocess.run(["gpg", "--batch", "--verify", str(pages_dir / "apt/dists/stable/InRelease")], env=venv, check=True, capture_output=True)
+                    subprocess.run(["gpg", "--batch", "--verify", str(pages_dir / "rpm/repodata/repomd.xml.asc"), str(pages_dir / "rpm/repodata/repomd.xml")], env=venv, check=True, capture_output=True)
+                    subprocess.run(["gpgconf", "--kill", "gpg-agent"], env=venv, capture_output=True)
+            else:
+                if res.returncode == 0:
+                    raise ValidationError("Expected publish_pages_repo.sh to fail on invalid GPG key")
+            return res
+
+    # Raw LF armored, CRLF armored, single-line base64 armored, single-line base64 binary
+    run_case(armored_sec.decode(), True)
+    run_case(armored_sec.decode().replace("\n", "\r\n"), True)
+    run_case(base64.b64encode(armored_sec).decode(), True)
+    run_case(base64.b64encode(binary_sec).decode(), True)
+
+    sentinel = "INVALID_KEY_SENTINEL_MUST_NOT_LEAK_42"
+    bad_res = run_case(sentinel, False)
+    if sentinel in (bad_res.stdout + bad_res.stderr):
+        raise ValidationError("publish_pages_repo.sh leaked raw secret content in diagnostics")
+    if "GPG key diagnostics" not in bad_res.stderr:
+        raise ValidationError("publish_pages_repo.sh missing zero-leak diagnostics on failure")
 
 
 def main() -> int:

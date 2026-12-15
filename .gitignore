@@ -1,26 +1,56 @@
-# Rust / Cargo build outputs (Cargo.lock remains tracked)
+# Rust / Cargo build outputs (Cargo.lock remains tracked for binary workspace)
 /target/
 **/*.rs.bk
 *.pdb
 *.profraw
 *.profdata
 cargo-timing*.html
+flamegraph.svg
 
-# Python artifacts
+# Flatpak local build outputs
+packaging/flatpak/builddir/
+packaging/flatpak/repo/
+packaging/flatpak/.flatpak-builder/
+*.flatpak
+
+# Linux packaging, GitHub Pages, AUR & release outputs
+dist/
+gh-pages-dist/
+*.deb
+*.rpm
+*.AppImage
+*.tar.gz
+*.zip
+*.exe
+*.msi
+*.sha256
+SHA256SUMS.txt
+packaging/aur/pkg/
+packaging/aur/src/
+*.pkg.tar.*
+
+# Nix
+result
+result-*
+.direnv/
+
+# Secrets, keys & environment files (defense-in-depth)
+*.asc
+*.gpg
+*.key
+*.pem
+*.p12
+*.rev
+.env
+.env.local
+.env.*
+!.env.example
+
+# Python / scripts / audit & profiler outputs
 __pycache__/
 *.py[cod]
 .venv/
 .pytest_cache/
-
-# Local release archives & scratch outputs
-dist/
-*.tar.gz
-*.zip
-*.AppImage
-*.deb
-*.rpm
-*.exe
-*.msi
 ratrix-audit-*
 ratrix-perf-*
 ratrix-local-test-*/
@@ -42,12 +72,6 @@ ratrix-session/
 *.dmp
 core
 core.*
-
-# Local secrets / env files
-.env
-.env.local
-.env.*
-!.env.example
 
 # Editor / OS junk
 .vscode/
