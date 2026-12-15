@@ -29,7 +29,7 @@ modules:
     sources:
       - type: archive
         url: https://github.com/M-K-B-Solutions/Ratrix/releases/download/v0.3.2/ratrix-v0.3.2-x86_64-linux.tar.gz
-        sha256: 0000000000000000000000000000000000000000000000000000000000000000
+        sha256: cba15ca4d18d20f2398ac5985775ae8542241519216215d924fc4190033e8c84
         x-checker-data:
           type: json
           url: https://api.github.com/repos/M-K-B-Solutions/Ratrix/releases/latest

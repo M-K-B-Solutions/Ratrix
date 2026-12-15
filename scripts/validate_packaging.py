@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import json
 import os
 import pathlib
@@ -181,6 +182,50 @@ def validate_yaml_syntax(path: pathlib.Path) -> str:
 
 
 FLATPAK_APP_ID = "io.github.m_k_b_solutions.Ratrix"
+FLATHUB_MEDIA_BASE_URL = "https://dl.flathub.org/media"
+
+
+def validate_flatpak_compose_xml(xml_text: str) -> None:
+    """Validate composed AppStream catalog XML matches Flathub's full-URL mirroring rules.
+
+    Mirrors flatpak-builder-lint's checks:
+    - appstream-remote-icon-not-mirrored: every <icon type="remote"> must start with
+      https://dl.flathub.org/media/ (partial URLs under media_baseurl fail the linter).
+    - appstream-external-screenshot-url: screenshot <image> elements must start with
+      https://dl.flathub.org/media/.
+    """
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise ValidationError(f"Invalid composed AppStream XML: {exc}") from exc
+
+    remote_icons = [
+        (el.text or "").strip()
+        for el in root.findall(".//icon[@type='remote']")
+    ]
+    unmirrored_icons = [
+        url for url in remote_icons if not url.startswith(f"{FLATHUB_MEDIA_BASE_URL}/")
+    ]
+    if unmirrored_icons:
+        raise ValidationError(
+            "Composed AppStream XML triggers appstream-remote-icon-not-mirrored "
+            f"(build with --compose-url-policy=full): {unmirrored_icons[0]}"
+        )
+
+    screenshots = [
+        (el.text or "").strip()
+        for el in root.findall(".//screenshots/screenshot/image")
+    ]
+    if not screenshots:
+        raise ValidationError("Composed AppStream XML is missing screenshot <image> entries")
+    unmirrored_screenshots = [
+        url for url in screenshots if not url.startswith(f"{FLATHUB_MEDIA_BASE_URL}/")
+    ]
+    if unmirrored_screenshots:
+        raise ValidationError(
+            "Composed AppStream XML triggers appstream-external-screenshot-url "
+            f"(build with --compose-url-policy=full): {unmirrored_screenshots[0]}"
+        )
 
 
 def validate_flatpak(root: pathlib.Path) -> None:
@@ -230,6 +275,31 @@ def validate_flatpak(root: pathlib.Path) -> None:
 
     manifest_text = validate_yaml_syntax(manifest)
     validate_flatpak_manifest_text(manifest_text)
+
+    build_lint_sh = root / "packaging/flatpak/build_and_lint.sh"
+    validate_bash_script(build_lint_sh)
+    dry_run = subprocess.run(
+        ["bash", str(build_lint_sh), "--print-commands"],
+        capture_output=True,
+        text=True,
+    )
+    if dry_run.returncode != 0:
+        raise ValidationError(f"build_and_lint.sh --print-commands failed: {dry_run.stderr.strip()}")
+    for req_flag in (
+        f"--mirror-screenshots-url={FLATHUB_MEDIA_BASE_URL}",
+        "--compose-url-policy=full",
+        "flatpak-builder-lint org.flatpak.Builder manifest",
+        "flatpak-builder-lint org.flatpak.Builder appstream",
+        "flatpak-builder-lint org.flatpak.Builder builddir",
+        "flatpak-builder-lint org.flatpak.Builder repo",
+    ):
+        if req_flag not in dry_run.stdout:
+            raise ValidationError(f"packaging/flatpak/build_and_lint.sh missing required invocation token '{req_flag}'")
+
+    composed_xml_gz = root / f"packaging/flatpak/builddir/files/share/app-info/xmls/{FLATPAK_APP_ID}.xml.gz"
+    if composed_xml_gz.is_file():
+        with gzip.open(composed_xml_gz, "rt", encoding="utf-8") as fh:
+            validate_flatpak_compose_xml(fh.read())
 
     updater_rs = root / "crates/ratrix/src/updater.rs"
     if not updater_rs.is_file():
@@ -451,10 +521,48 @@ def run_self_test() -> None:
         except ValidationError:
             pass
 
+        partial_icon_xml = (
+            '<components version="1.2" media_baseurl="https://dl.flathub.org/media/">'
+            '<component type="desktop-application">'
+            '<icon type="remote">io/github/m_k_b_solutions.Ratrix/hash/icons/128x128/icon.png</icon>'
+            '<screenshots><screenshot>'
+            '<image type="source">https://dl.flathub.org/media/io/github/m_k_b_solutions.Ratrix/hash/screenshots/image-1_orig.png</image>'
+            '</screenshot></screenshots></component></components>'
+        )
+        try:
+            validate_flatpak_compose_xml(partial_icon_xml)
+            raise AssertionError("Expected ValidationError for partial remote icon URL")
+        except ValidationError:
+            pass
+
+        partial_screenshot_xml = (
+            '<components version="1.2" media_baseurl="https://dl.flathub.org/media/">'
+            '<component type="desktop-application">'
+            '<icon type="remote">https://dl.flathub.org/media/io/github/m_k_b_solutions.Ratrix/hash/icons/128x128/icon.png</icon>'
+            '<screenshots><screenshot>'
+            '<image type="source">io/github/m_k_b_solutions.Ratrix/hash/screenshots/image-1_orig.png</image>'
+            '</screenshot></screenshots></component></components>'
+        )
+        try:
+            validate_flatpak_compose_xml(partial_screenshot_xml)
+            raise AssertionError("Expected ValidationError for partial screenshot URL")
+        except ValidationError:
+            pass
+
+        full_urls_xml = (
+            '<components version="1.2">'
+            '<component type="desktop-application">'
+            '<icon type="remote">https://dl.flathub.org/media/io/github/m_k_b_solutions.Ratrix/hash/icons/128x128/icon.png</icon>'
+            '<screenshots><screenshot>'
+            '<image type="source">https://dl.flathub.org/media/io/github/m_k_b_solutions.Ratrix/hash/screenshots/image-1_orig.png</image>'
+            '</screenshot></screenshots></component></components>'
+        )
+        validate_flatpak_compose_xml(full_urls_xml)
+
     if shutil.which("gpg") and shutil.which("base64"):
         _self_test_pages_gpg_signing(REPO_ROOT / "packaging/linux-repos/publish_pages_repo.sh")
 
-    print("validate_packaging.py --self-test: ALL PASSED (8/8)")
+    print("validate_packaging.py --self-test: ALL PASSED (11/11)")
 
 
 def _self_test_pages_gpg_signing(script_path: pathlib.Path) -> None:
