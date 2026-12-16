@@ -1,9 +1,10 @@
 //! Pure virtualized timeline reconciliation & attachment metadata helpers.
 
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 use std::{
     ops::Range,
     path::Path,
-    sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 

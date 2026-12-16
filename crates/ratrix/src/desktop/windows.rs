@@ -6,7 +6,7 @@ use std::{
     any::Any,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc,
     },
 };
 
@@ -35,8 +35,6 @@ pub fn start_windows_host(
     tokio::task::JoinHandle<()>,
 ) {
     let (bridge, endpoints) = create_desktop_bridge(true);
-    let tray_slot: Arc<Mutex<Option<TrayIcon>>> = Arc::new(Mutex::new(None));
-    let tray_slot_for_init = Arc::clone(&tray_slot);
     let active_flag = Arc::new(AtomicBool::new(true));
     let active_for_init = Arc::clone(&active_flag);
     let evt_tx = endpoints.evt_tx.clone();
@@ -76,11 +74,6 @@ pub fn start_windows_host(
                 return None;
             }
         };
-
-        // Keep an updatable clone for tooltip/icon updates; return guard so TrayIcon lives on main thread.
-        if let Ok(mut guard) = tray_slot_for_init.lock() {
-            *guard = Some(tray_icon.clone());
-        }
 
         // Push-based event callbacks invoked directly from Win32 message dispatch — zero polling
         // thread and zero idle CPU wakeups.
@@ -125,24 +118,8 @@ pub fn start_windows_host(
         let mut media_host = DesktopMediaHost::new(evt_tx_media);
         while let Ok(cmd) = endpoints.cmd_rx.recv_async().await {
             match cmd {
-                DesktopCommand::UpdateTray {
-                    tooltip,
-                    unread_count,
-                    ..
-                } => {
-                    if let Ok(guard) = tray_slot.lock() {
-                        if let Some(ref tray) = *guard {
-                            let _ = tray.set_tooltip(Some(&tooltip));
-                            if let Ok(icon) = Icon::from_rgba(
-                                generate_rgba32(unread_count > 0),
-                                TRAY_ICON_SIZE as u32,
-                                TRAY_ICON_SIZE as u32,
-                            ) {
-                                let _ = tray.set_icon(Some(icon));
-                            }
-                        }
-                    }
-                }
+                // TODO(windows-tray-p4): Dispatch tooltip & unread-dot updates onto the GPUI foreground thread.
+                DesktopCommand::UpdateTray { .. } => {}
                 DesktopCommand::SendNotification {
                     room_name,
                     sender,
@@ -217,9 +194,6 @@ pub fn start_windows_host(
                 DesktopCommand::Shutdown => {
                     media_host.shutdown().await;
                     active_flag.store(false, Ordering::Release);
-                    if let Ok(mut guard) = tray_slot.lock() {
-                        guard.take();
-                    }
                     break;
                 }
             }

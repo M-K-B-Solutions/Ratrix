@@ -57,7 +57,7 @@ livekit = { version = "0.13", default-features = false, features = ["native", "r
 matrix-sdk = { version = "0.20", default-features = false, features = [
     "e2e-encryption",
     "experimental-send-custom-to-device",
-    "sqlite",
+    "bundled-sqlite",
     "rustls-aws-lc-rs",
 ] }
 matrix-sdk-store-encryption = { version = "0.20", default-features = false }

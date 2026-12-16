@@ -8,6 +8,7 @@ use std::ffi::{c_int, c_uint};
 use windows::{
     core::{s, w, Interface, GUID},
     Win32::{
+        Foundation::FreeLibrary,
         Graphics::Dxgi::{
             CreateDXGIFactory1, IDXGIFactory1, IDXGIFactory6, DXGI_ADAPTER_FLAG_SOFTWARE,
             DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
@@ -19,7 +20,7 @@ use windows::{
         },
         System::{
             Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED},
-            LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW},
+            LibraryLoader::{GetProcAddress, LoadLibraryW},
         },
     },
 };
