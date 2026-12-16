@@ -27,7 +27,6 @@ use ratrix_core::{
 };
 use ratrix_media::{HardwareProbe, PlatformHardwareProbe};
 use ratrix_ui::{DesktopCommand, RtcViewCommand, ShellLaunchOptions};
-use tracing_subscriber::EnvFilter;
 
 use ratrix_theme as _;
 
@@ -44,17 +43,40 @@ use crate::{
     updater::start_updater_host,
 };
 
-fn main() {
-    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(
-            "ratrix=info,ratrix_core=info,ratrix_rtc=info,ratrix_media=info,ratrix_ui=info",
-        )
-    });
+/// Top-level startup action resolved from process CLI arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliAction {
+    RunGui,
+    PrintVersion(String),
+}
 
-    tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .with_target(true)
-        .init();
+fn format_version_banner() -> String {
+    format!("ratrix {}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Resolves early-exit CLI flags before tracing, hardware probing, Tokio, or GPUI initialize.
+fn resolve_cli_action<I, S>(args: I) -> CliAction
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for arg in args.into_iter().skip(1) {
+        match arg.as_ref() {
+            "--version" | "-V" => return CliAction::PrintVersion(format_version_banner()),
+            "--" => break,
+            _ => {}
+        }
+    }
+    CliAction::RunGui
+}
+
+fn main() {
+    if let CliAction::PrintVersion(version_line) = resolve_cli_action(std::env::args()) {
+        println!("{version_line}");
+        return;
+    }
+
+    let session_log_paths = ratrix::logging::init_tracing();
 
     let raw_store_dir = resolve_store_dir();
     let _ = std::fs::create_dir_all(&raw_store_dir);
@@ -156,7 +178,10 @@ fn main() {
         initial_rtc_state,
         bootstrap.ui_info,
         foreground_tray_init,
-        ShellLaunchOptions::default(),
+        ShellLaunchOptions {
+            diagnostic_log_path: session_log_paths.map(|p| p.session_log_file),
+            ..Default::default()
+        },
         Some(initial_update_status),
         Some(update_bridge),
     );
@@ -181,4 +206,32 @@ fn main() {
     drop(desktop_bridge);
     drop(matrix_backend);
     bg_runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_version_flags_return_print_version_without_launching_gui() {
+        let expected = format!("ratrix {}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            resolve_cli_action(["ratrix", "--version"]),
+            CliAction::PrintVersion(expected.clone())
+        );
+        assert_eq!(
+            resolve_cli_action(["ratrix", "-V"]),
+            CliAction::PrintVersion(expected)
+        );
+    }
+
+    #[test]
+    fn cli_normal_or_empty_args_return_run_gui() {
+        assert_eq!(resolve_cli_action(Vec::<&str>::new()), CliAction::RunGui);
+        assert_eq!(resolve_cli_action(["ratrix"]), CliAction::RunGui);
+        assert_eq!(
+            resolve_cli_action(["ratrix", "--", "--version"]),
+            CliAction::RunGui
+        );
+    }
 }

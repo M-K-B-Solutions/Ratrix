@@ -230,6 +230,9 @@ pub fn start_linux_host(
                 DesktopCommand::StopRingtone => {
                     media_host.handle_stop_ringtone();
                 }
+                DesktopCommand::OpenPath { path } => {
+                    media_host.handle_open_path(path);
+                }
                 DesktopCommand::Shutdown => {
                     media_host.shutdown().await;
                     if let Some(ref h) = tray_handle {

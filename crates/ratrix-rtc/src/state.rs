@@ -18,6 +18,21 @@ use crate::{
     voice::{VoiceInputMode, VoiceProfile},
 };
 
+/// Notice surfaced when another device of the same Matrix account takes over the active call.
+pub const CALL_MOVED_TO_OTHER_DEVICE_NOTICE: &str = "Call moved to another device";
+
+/// Warning surfaced when joining a room where the same Matrix account is already active on another device.
+pub const CALL_ACTIVE_ON_OTHER_DEVICE_WARNING: &str =
+    "Your account is already in this call on another device.";
+
+/// Pending confirmation payload when joining a call already active on another own device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallTakeoverPrompt {
+    pub room_id: String,
+    pub other_device_ids: Vec<String>,
+    pub message: String,
+}
+
 /// Lifecycle state of the active MatrixRTC call.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CallConnectionState {
@@ -93,6 +108,8 @@ pub struct RtcState {
     pub soundboard_muted_users: BTreeSet<String>,
     pub telemetry: CallTelemetry,
     pub hardware: HardwareCapabilities,
+    pub call_notice: Option<String>,
+    pub pending_takeover_prompt: Option<CallTakeoverPrompt>,
     pub last_error: Option<String>,
 }
 
@@ -117,6 +134,8 @@ impl RtcState {
             soundboard_muted_users: BTreeSet::new(),
             telemetry: CallTelemetry::default(),
             hardware,
+            call_notice: None,
+            pending_takeover_prompt: None,
             last_error: None,
         }
     }
@@ -157,45 +176,29 @@ impl RtcState {
         use crate::protocol::RtcCommand;
 
         match cmd {
-            RtcCommand::JoinCall { room_id } => {
-                let trimmed = room_id.trim();
-                if trimmed.is_empty() {
-                    return self.fail_validation("join_call", "room_id must not be empty");
+            RtcCommand::JoinCall { room_id } => self.reduce_join_call(room_id, false),
+            RtcCommand::ForceJoinCall { room_id } => self.reduce_join_call(room_id, true),
+            RtcCommand::CancelTakeoverPrompt => {
+                if self.pending_takeover_prompt.take().is_some() {
+                    RtcReduceOutcome::changed()
+                } else {
+                    RtcReduceOutcome::noop()
                 }
-                if self.connection.is_active() {
-                    if self.active_room_id.as_deref() == Some(trimmed) {
-                        return RtcReduceOutcome::noop();
-                    }
-                    return self.fail_validation(
-                        "join_call",
-                        format!(
-                            "already active in call `{}`",
-                            self.active_room_id.as_deref().unwrap_or("")
-                        ),
-                    );
+            }
+            RtcCommand::DismissCallNotice => {
+                if self.call_notice.take().is_some() {
+                    RtcReduceOutcome::changed()
+                } else {
+                    RtcReduceOutcome::noop()
                 }
-
-                self.connection = CallConnectionState::DiscoveringFocus;
-                self.active_room_id = Some(trimmed.to_owned());
-                self.active_focus = None;
-                self.local_participant_id = None;
-                self.participants.clear();
-                self.active_screenshare = None;
-                self.local_screenshare_audio_active = false;
-                self.last_error = None;
-                self.telemetry = CallTelemetry::default();
-
-                RtcReduceOutcome::with_effect(
-                    true,
-                    RtcEffect::JoinRoomCall {
-                        room_id: trimmed.to_owned(),
-                        voice_profile: self.voice_profile,
-                        voice_input_mode: self.voice_input_mode,
-                    },
-                )
             }
             RtcCommand::LeaveCall => {
+                let cleared_notice = self.call_notice.take().is_some();
+                let cleared_prompt = self.pending_takeover_prompt.take().is_some();
                 if !self.connection.is_active() && self.active_room_id.is_none() {
+                    if cleared_notice || cleared_prompt {
+                        return RtcReduceOutcome::changed();
+                    }
                     return RtcReduceOutcome::noop();
                 }
                 self.reset_to_idle();
@@ -491,6 +494,8 @@ impl RtcState {
                 RtcReduceOutcome::changed()
             }
             RtcCommand::Shutdown => {
+                self.call_notice = None;
+                self.pending_takeover_prompt = None;
                 self.reset_to_idle();
                 RtcReduceOutcome::with_effect(true, RtcEffect::ShutdownActor)
             }
@@ -641,6 +646,17 @@ impl RtcState {
                     RtcReduceOutcome::noop()
                 }
             }
+            RtcInternalEvent::ScreensharePlanResolved { plan } => {
+                if self.active_screenshare.as_ref() == Some(&plan) {
+                    return RtcReduceOutcome::noop();
+                }
+                if self.active_screenshare.is_some() {
+                    self.active_screenshare = Some(plan);
+                    RtcReduceOutcome::changed()
+                } else {
+                    RtcReduceOutcome::noop()
+                }
+            }
             RtcInternalEvent::RemoteParticipantSpeaking {
                 participant_id,
                 speaking,
@@ -709,6 +725,27 @@ impl RtcState {
                     edge_events: vec![("screenshare".to_owned(), message)],
                 }
             }
+            RtcInternalEvent::CallTakeoverConfirmationRequired {
+                room_id,
+                other_device_ids,
+                message,
+            } => {
+                self.reset_to_idle();
+                self.last_error = None;
+                self.pending_takeover_prompt = Some(CallTakeoverPrompt {
+                    room_id,
+                    other_device_ids,
+                    message,
+                });
+                RtcReduceOutcome::changed()
+            }
+            RtcInternalEvent::CallYieldedToOtherDevice { message, .. } => {
+                self.reset_to_idle();
+                self.last_error = None;
+                self.pending_takeover_prompt = None;
+                self.call_notice = Some(message);
+                RtcReduceOutcome::changed()
+            }
             RtcInternalEvent::Error {
                 scope,
                 message,
@@ -727,6 +764,47 @@ impl RtcState {
                 }
             }
         }
+    }
+
+    fn reduce_join_call(&mut self, room_id: String, force_takeover: bool) -> RtcReduceOutcome {
+        let trimmed = room_id.trim();
+        if trimmed.is_empty() {
+            return self.fail_validation("join_call", "room_id must not be empty");
+        }
+        if self.connection.is_active() {
+            if self.active_room_id.as_deref() == Some(trimmed) {
+                return RtcReduceOutcome::noop();
+            }
+            return self.fail_validation(
+                "join_call",
+                format!(
+                    "already active in call `{}`",
+                    self.active_room_id.as_deref().unwrap_or("")
+                ),
+            );
+        }
+
+        self.connection = CallConnectionState::DiscoveringFocus;
+        self.active_room_id = Some(trimmed.to_owned());
+        self.active_focus = None;
+        self.local_participant_id = None;
+        self.participants.clear();
+        self.active_screenshare = None;
+        self.local_screenshare_audio_active = false;
+        self.call_notice = None;
+        self.pending_takeover_prompt = None;
+        self.last_error = None;
+        self.telemetry = CallTelemetry::default();
+
+        RtcReduceOutcome::with_effect(
+            true,
+            RtcEffect::JoinRoomCall {
+                room_id: trimmed.to_owned(),
+                voice_profile: self.voice_profile,
+                voice_input_mode: self.voice_input_mode,
+                force_takeover,
+            },
+        )
     }
 
     fn update_participant_stream_volume(

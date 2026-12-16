@@ -9,7 +9,7 @@ use ratrix_core::{
     PendingInvite, RecoveryState, RoomItem, RoomKind, RoomNotificationMode, TimelineEventItem,
     TimelinePayload,
 };
-use ratrix_theme::{borders, palette, spacing, typography};
+use ratrix_theme::{borders, palette, semantic, spacing, typography};
 
 use crate::{
     composer_state::{
@@ -26,9 +26,11 @@ use crate::{
     rtc_bridge::{RtcViewCommand, UiCallConnectionState, UiVideoCodec},
     shell::{private_asset_key, AttachmentDownloadStatus, RatrixShell},
     style::{
-        modal_scrim_bg, mono_avatar_tile, mono_call_e2ee_badge, mono_composer_action,
-        mono_cta_button, mono_framed_action_button, mono_ghost_button, mono_inline_action,
-        mono_rgb, mono_section_overline, mono_toggle_button, tactile_hard_shadow,
+        call_connection_semantic_hue, classify_call_quality, modal_scrim_bg, mono_avatar_tile,
+        mono_call_e2ee_badge, mono_composer_action, mono_cta_button, mono_disabled_button,
+        mono_ghost_button, mono_inline_action, mono_rgb, mono_secondary_header_toggle,
+        mono_section_overline, mono_toggle_button, semantic_danger_button,
+        semantic_danger_toggle_button, semantic_rgb, tactile_hard_shadow,
     },
     timeline_state::{
         can_retry_decryption_for_message, classify_row_date_divider_in_slice,
@@ -159,6 +161,58 @@ pub fn format_room_header_call_cta(viewing_call_room: bool, active_call_count: u
         format!("[JOIN CALL ({active_call_count})]")
     } else {
         "Call".to_owned()
+    }
+}
+
+/// Visual label and interactivity state for a room `Join Call` button.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinCallButtonState {
+    pub label: String,
+    pub enabled: bool,
+}
+
+/// Returns `true` only when no call is currently active and `target_room_id` is non-empty.
+#[inline]
+pub fn can_join_call_in_room(call_active: bool, target_room_id: &str) -> bool {
+    !call_active && !target_room_id.trim().is_empty()
+}
+
+/// Resolves the room-header `Join Call` / `In Call` button state.
+///
+/// While Ratrix is already in a call (connecting or connected to any room), the button is
+/// disabled in both the active call room (`"In Call"`) and all other rooms (`"Join Call"`).
+pub fn resolve_room_header_call_button_state(
+    call_active: bool,
+    active_call_room_id: Option<&str>,
+    target_room_id: &str,
+    active_call_count: usize,
+) -> JoinCallButtonState {
+    if call_active {
+        let in_this_room =
+            !target_room_id.trim().is_empty() && active_call_room_id == Some(target_room_id);
+        return JoinCallButtonState {
+            label: if in_this_room {
+                "In Call".to_owned()
+            } else {
+                "Join Call".to_owned()
+            },
+            enabled: false,
+        };
+    }
+    if target_room_id.trim().is_empty() {
+        return JoinCallButtonState {
+            label: "Join Call".to_owned(),
+            enabled: false,
+        };
+    }
+    let label = if active_call_count > 0 {
+        format!("[JOIN CALL ({active_call_count})]")
+    } else {
+        "Join Call".to_owned()
+    };
+    JoinCallButtonState {
+        label,
+        enabled: true,
     }
 }
 
@@ -590,9 +644,9 @@ fn render_composer_error_banner(err_msg: String, cx: &mut Context<RatrixShell>) 
         .w_full()
         .px(px(spacing::SPACE_2))
         .py(px(spacing::SPACE_1))
-        .bg(mono_rgb(palette::BG_BASE))
+        .bg(semantic_rgb(semantic::DANGER_BG))
         .border_b_1()
-        .border_color(mono_rgb(palette::BORDER_BRIGHT))
+        .border_color(semantic_rgb(semantic::DANGER_BORDER))
         .flex()
         .items_center()
         .justify_between()
@@ -610,7 +664,7 @@ fn render_composer_error_banner(err_msg: String, cx: &mut Context<RatrixShell>) 
                         .font_family(typography::FONT_TABULAR_MONO)
                         .text_size(px(typography::TEXT_2XS))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(mono_rgb(palette::PURE_WHITE))
+                        .text_color(semantic_rgb(semantic::DANGER_FG))
                         .child("[ERROR]"),
                 )
                 .child(
@@ -1276,12 +1330,13 @@ pub fn render_room_chat_pane(
                                     div()
                                         .flex_shrink_0()
                                         .px(px(spacing::SPACE_1))
+                                        .bg(semantic_rgb(semantic::WARN_BG))
                                         .border_1()
-                                        .border_color(mono_rgb(palette::BORDER_STRONG))
+                                        .border_color(semantic_rgb(semantic::WARN_BORDER))
                                         .font_family(typography::FONT_TABULAR_MONO)
                                         .text_size(px(typography::TEXT_2XS))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .text_color(semantic_rgb(semantic::WARN_FG))
                                         .child("UNENCRYPTED"),
                                 )
                             })
@@ -1324,31 +1379,41 @@ pub fn render_room_chat_pane(
                                     .gap(px(spacing::SPACE_2))
                                     .flex_shrink_0()
                                     .when(show_header_call_btn, |actions| {
-                                        let call_btn_label = format_room_header_call_cta(
-                                            viewing_call_room,
+                                        let call_btn_state = resolve_room_header_call_button_state(
+                                            call_active,
+                                            rtc_snapshot.active_room_id.as_deref(),
+                                            &active_room_id,
                                             active_call_member_count,
                                         );
-                                        actions.child(
-                                            mono_toggle_button(
-                                                "room-hdr-call-btn",
-                                                call_btn_label,
-                                                viewing_call_room,
+                                        if call_btn_state.enabled {
+                                            actions.child(
+                                                mono_cta_button(
+                                                    "room-hdr-call-btn",
+                                                    call_btn_state.label,
+                                                    true,
+                                                )
+                                                .flex_shrink_0()
+                                                .on_click(cx.listener(
+                                                    move |this, _, _, _| {
+                                                        this.join_call_in_room(
+                                                            call_room_id.clone(),
+                                                        );
+                                                    },
+                                                )),
                                             )
-                                            .flex_shrink_0()
-                                            .on_click(cx.listener(
-                                                move |this, _, window, cx| {
-                                                    if viewing_call_room {
-                                                        this.focus_active_call_stage(window, cx);
-                                                    } else {
-                                                        this.join_call_in_room(call_room_id.clone());
-                                                    }
-                                                },
-                                            )),
-                                        )
+                                        } else {
+                                            actions.child(
+                                                mono_disabled_button(
+                                                    "room-hdr-call-btn",
+                                                    call_btn_state.label,
+                                                )
+                                                .flex_shrink_0(),
+                                            )
+                                        }
                                     })
                                     .when(show_header_pinned_btn, |actions| {
                                         actions.child(
-                                            mono_toggle_button(
+                                            mono_secondary_header_toggle(
                                                 "room-hdr-pinned-btn",
                                                 pinned_button_label.clone(),
                                                 pinned_popover_open,
@@ -1372,7 +1437,7 @@ pub fn render_room_chat_pane(
                                     })
                                     .when(show_header_search_btn, |actions| {
                                         actions.child(
-                                            mono_toggle_button(
+                                            mono_secondary_header_toggle(
                                                 "room-hdr-search-btn",
                                                 "Search",
                                                 search_panel_open,
@@ -1387,7 +1452,7 @@ pub fn render_room_chat_pane(
                                     })
                                     .when(show_header_members_btn, |actions| {
                                         actions.child(
-                                            mono_toggle_button(
+                                            mono_secondary_header_toggle(
                                                 "room-hdr-members-btn",
                                                 members_button_label.clone(),
                                                 members_panel_open,
@@ -1402,7 +1467,7 @@ pub fn render_room_chat_pane(
                                     })
                                     .when(show_header_actions_trigger, |actions| {
                                         actions.child(
-                                            mono_toggle_button(
+                                            mono_secondary_header_toggle(
                                                 "room-header-actions-trigger",
                                                 "...",
                                                 header_actions_open,
@@ -1434,26 +1499,23 @@ pub fn render_room_chat_pane(
             !compact_drawer_mode && call_vis.show_top_voice_banner,
             |this| {
                 let join_room_id = active_room_id.clone();
-                let status_summary = if call_active {
-                    let compact = rtc_snapshot.telemetry.format_compact_summary();
-                    if compact.is_empty() {
-                        format!(
-                            "● {} · {} · {} peers",
-                            rtc_snapshot.connection.tag(),
-                            call_room_label,
-                            rtc_snapshot.participants.len()
-                        )
-                    } else {
-                        format!(
-                            "● {} · {} · {} peers · {compact}",
-                            rtc_snapshot.connection.tag(),
-                            call_room_label,
-                            rtc_snapshot.participants.len()
-                        )
-                    }
+                let has_join_room = !join_room_id.is_empty();
+                let compact_telemetry = if call_active {
+                    let s = rtc_snapshot.telemetry.format_compact_summary();
+                    (!s.is_empty()).then_some(s)
                 } else {
-                    format!("Voice Channel · {call_room_label}")
+                    None
                 };
+                let status_color = call_connection_semantic_hue(&rtc_snapshot.connection)
+                    .map(|hue| semantic_rgb(semantic::tone(hue).fg))
+                    .unwrap_or_else(|| mono_rgb(palette::TEXT_SECONDARY));
+                let quality_color = classify_call_quality(
+                    rtc_snapshot.telemetry.rtt_ms,
+                    rtc_snapshot.telemetry.packet_loss_pct,
+                )
+                .semantic_hue()
+                .map(|hue| semantic_rgb(semantic::tone(hue).fg))
+                .unwrap_or_else(|| mono_rgb(palette::TEXT_SECONDARY));
                 this.child(
                     div()
                         .px(px(spacing::SPACE_4))
@@ -1472,15 +1534,54 @@ pub fn render_room_chat_pane(
                                 .gap(px(spacing::SPACE_2))
                                 .min_w_0()
                                 .flex_1()
-                                .child(
+                                .child(if call_active {
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(status_color)
+                                        .child(SharedString::from(format!(
+                                            "● {}",
+                                            rtc_snapshot.connection.tag()
+                                        )))
+                                        .into_any_element()
+                                } else {
                                     div()
                                         .min_w_0()
                                         .truncate()
                                         .font_family(typography::FONT_TABULAR_MONO)
                                         .text_size(px(typography::TEXT_XS))
                                         .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                        .child(SharedString::from(status_summary)),
-                                )
+                                        .child(SharedString::from(format!(
+                                            "Voice Channel · {call_room_label}"
+                                        )))
+                                        .into_any_element()
+                                })
+                                .when(call_active, |row| {
+                                    row.child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                            .child(SharedString::from(format!(
+                                                "{call_room_label} · {} peers",
+                                                rtc_snapshot.participants.len()
+                                            ))),
+                                    )
+                                })
+                                .when_some(compact_telemetry, |row, compact| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .text_color(quality_color)
+                                            .child(SharedString::from(format!("· {compact}"))),
+                                    )
+                                })
                                 .when(call_active, |row| {
                                     row.child(
                                         mono_call_e2ee_badge(
@@ -1496,7 +1597,7 @@ pub fn render_room_chat_pane(
                                 .items_center()
                                 .gap(px(spacing::SPACE_2))
                                 .flex_shrink_0()
-                                .when(!call_active && !join_room_id.is_empty(), |row| {
+                                .when(!call_active && has_join_room, |row| {
                                     row.child(
                                         mono_cta_button("voice-banner-join-btn", "Join Call", true)
                                             .on_click(cx.listener(move |this, _, _, _| {
@@ -1504,6 +1605,16 @@ pub fn render_room_chat_pane(
                                             })),
                                     )
                                 })
+                                .when(
+                                    call_active && has_join_room && !viewing_call_room,
+                                    |row| {
+                                        row.child(mono_cta_button(
+                                            "voice-banner-join-btn",
+                                            "Join Call",
+                                            false,
+                                        ))
+                                    },
+                                )
                                 .when(
                                     call_active
                                         && rtc_snapshot.active_screenshare.is_some()
@@ -1539,9 +1650,10 @@ pub fn render_room_chat_pane(
                                 )
                                 .when(call_vis.show_top_banner_disconnect, |row| {
                                     row.child(
-                                        mono_framed_action_button(
+                                        semantic_danger_button(
                                             "voice-banner-leave-btn",
                                             "Disconnect",
+                                            true,
                                         )
                                         .on_click(
                                             cx.listener(|this, _, window, cx| {
@@ -4019,10 +4131,19 @@ pub fn render_bottom_user_bar(
                                     .font_family(typography::FONT_TABULAR_MONO)
                                     .text_size(px(typography::TEXT_2XS))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                                    .text_color(
+                                        call_connection_semantic_hue(&rtc.connection)
+                                            .map(|hue| semantic_rgb(semantic::tone(hue).fg))
+                                            .unwrap_or_else(|| mono_rgb(palette::TEXT_MUTED)),
+                                    )
                                     .child(dock_status_label),
                             )
                             .child({
+                                let quality_hue = classify_call_quality(
+                                    rtc.telemetry.rtt_ms,
+                                    rtc.telemetry.packet_loss_pct,
+                                )
+                                .semantic_hue();
                                 let ping_btn = div()
                                     .id(SharedString::from(format!(
                                         "{id_prefix}-voice-dock-ping-btn"
@@ -4041,6 +4162,20 @@ pub fn render_bottom_user_bar(
                                         .active(|s| {
                                             s.bg(mono_rgb(palette::TEXT_SECONDARY))
                                                 .border_color(mono_rgb(palette::TEXT_SECONDARY))
+                                        })
+                                } else if let Some(hue) = quality_hue {
+                                    let tone = semantic::tone(hue);
+                                    ping_btn
+                                        .bg(semantic_rgb(tone.bg))
+                                        .text_color(semantic_rgb(tone.fg))
+                                        .border_color(semantic_rgb(tone.border))
+                                        .hover(move |s| {
+                                            s.bg(semantic_rgb(tone.bg_hover))
+                                                .border_color(semantic_rgb(tone.fg))
+                                        })
+                                        .active(move |s| {
+                                            s.bg(mono_rgb(palette::BG_BASE))
+                                                .border_color(semantic_rgb(tone.border))
                                         })
                                 } else {
                                     ping_btn
@@ -4135,11 +4270,12 @@ pub fn render_bottom_user_bar(
                                 )),
                             )
                             .child(
-                                mono_framed_action_button(
+                                semantic_danger_button(
                                     SharedString::from(format!(
                                         "{id_prefix}-voice-dock-disconnect-btn"
                                     )),
                                     "Disconnect",
+                                    true,
                                 )
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
@@ -4218,7 +4354,7 @@ pub fn render_bottom_user_bar(
                             .gap(px(spacing::SPACE_1))
                             .flex_shrink_0()
                             .child(
-                                mono_toggle_button(
+                                semantic_danger_toggle_button(
                                     SharedString::from(format!("{id_prefix}-mic-btn")),
                                     mic_label,
                                     mic_muted,
@@ -4230,7 +4366,7 @@ pub fn render_bottom_user_bar(
                                 )),
                             )
                             .child(
-                                mono_toggle_button(
+                                semantic_danger_toggle_button(
                                     SharedString::from(format!("{id_prefix}-deaf-btn")),
                                     deaf_label,
                                     deafened,
@@ -4956,7 +5092,7 @@ pub fn render_voice_details_popover(
     let upload_label = format!("{upload_kbps} kbps");
     let enc_label = rtc.telemetry.active_encoder_tag();
 
-    let detail_row = |label: &'static str, value: String| {
+    let detail_row = |label: &'static str, value: String, value_color: gpui::Rgba| {
         div()
             .w_full()
             .min_w_0()
@@ -4978,10 +5114,34 @@ pub fn render_voice_details_popover(
                     .truncate()
                     .font_family(typography::FONT_TABULAR_MONO)
                     .text_size(px(typography::TEXT_2XS))
-                    .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                    .text_color(value_color)
                     .child(SharedString::from(value)),
             )
     };
+    let state_color = call_connection_semantic_hue(&rtc.connection)
+        .map(|hue| semantic_rgb(semantic::tone(hue).fg))
+        .unwrap_or_else(|| mono_rgb(palette::TEXT_PRIMARY));
+    let rtt_color = classify_call_quality(rtc.telemetry.rtt_ms, 0.0)
+        .semantic_hue()
+        .map(|hue| semantic_rgb(semantic::tone(hue).fg))
+        .unwrap_or_else(|| mono_rgb(palette::TEXT_PRIMARY));
+    let clamped_loss = rtc.telemetry.packet_loss_pct.clamp(0.0, 100.0);
+    let loss_color = if clamped_loss > 2.0 {
+        semantic_rgb(semantic::DANGER_FG)
+    } else if clamped_loss > 0.0 {
+        semantic_rgb(semantic::WARN_FG)
+    } else {
+        semantic_rgb(semantic::OK_FG)
+    };
+    let e2ee_color = match rtc.telemetry.e2ee_status {
+        crate::rtc_bridge::UiCallE2eeStatus::Locked { .. } => semantic_rgb(semantic::OK_FG),
+        crate::rtc_bridge::UiCallE2eeStatus::NegotiatingKeys { .. } => {
+            semantic_rgb(semantic::WARN_FG)
+        }
+        crate::rtc_bridge::UiCallE2eeStatus::Error { .. } => semantic_rgb(semantic::DANGER_FG),
+        crate::rtc_bridge::UiCallE2eeStatus::Unencrypted => mono_rgb(palette::TEXT_SECONDARY),
+    };
+    let default_val_color = mono_rgb(palette::TEXT_PRIMARY);
 
     Some(
         div()
@@ -5044,20 +5204,32 @@ pub fn render_voice_details_popover(
                                     .font_family(typography::FONT_TABULAR_MONO)
                                     .text_size(px(typography::TEXT_2XS))
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                    .text_color(e2ee_color)
                                     .child(e2ee_tag),
                             ),
                     )
-                    .child(detail_row("CHANNEL", format!("◈ {call_room_label}")))
-                    .child(detail_row("STATE", state_tag.to_owned()))
-                    .child(detail_row("AUDIO", audio_label))
-                    .child(detail_row("PING / RTT", rtt_label))
-                    .child(detail_row("PACKET LOSS", loss_label))
-                    .child(detail_row("VIDEO CODEC", video_codec_label.to_owned()))
-                    .child(detail_row("RESOLUTION", res_label))
-                    .child(detail_row("FPS", fps_label))
-                    .child(detail_row("UPLOAD", upload_label))
-                    .child(detail_row("ENCODER", enc_label.to_owned())),
+                    .child(detail_row(
+                        "CHANNEL",
+                        format!("◈ {call_room_label}"),
+                        default_val_color,
+                    ))
+                    .child(detail_row("STATE", state_tag.to_owned(), state_color))
+                    .child(detail_row("AUDIO", audio_label, default_val_color))
+                    .child(detail_row("PING / RTT", rtt_label, rtt_color))
+                    .child(detail_row("PACKET LOSS", loss_label, loss_color))
+                    .child(detail_row(
+                        "VIDEO CODEC",
+                        video_codec_label.to_owned(),
+                        default_val_color,
+                    ))
+                    .child(detail_row("RESOLUTION", res_label, default_val_color))
+                    .child(detail_row("FPS", fps_label, default_val_color))
+                    .child(detail_row("UPLOAD", upload_label, default_val_color))
+                    .child(detail_row(
+                        "ENCODER",
+                        enc_label.to_owned(),
+                        default_val_color,
+                    )),
             )
             .into_any_element(),
     )
@@ -5674,6 +5846,31 @@ mod tests {
             "[JOIN CALL (3)]"
         );
         assert_eq!(super::format_room_header_call_cta(true, 3), "Call");
+
+        // Join Call button state while idle vs active in any room.
+        assert!(!super::can_join_call_in_room(false, "  "));
+        assert!(super::can_join_call_in_room(false, "!voice:hs"));
+        assert!(!super::can_join_call_in_room(true, "!voice:hs"));
+        assert!(!super::can_join_call_in_room(true, "!other:hs"));
+
+        let idle_empty = super::resolve_room_header_call_button_state(false, None, "!voice:hs", 0);
+        assert!(idle_empty.enabled);
+        assert_eq!(idle_empty.label, "Join Call");
+
+        let idle_with_peers =
+            super::resolve_room_header_call_button_state(false, None, "!voice:hs", 3);
+        assert!(idle_with_peers.enabled);
+        assert_eq!(idle_with_peers.label, "[JOIN CALL (3)]");
+
+        let active_same_room =
+            super::resolve_room_header_call_button_state(true, Some("!voice:hs"), "!voice:hs", 2);
+        assert!(!active_same_room.enabled);
+        assert_eq!(active_same_room.label, "In Call");
+
+        let active_other_room =
+            super::resolve_room_header_call_button_state(true, Some("!other:hs"), "!voice:hs", 2);
+        assert!(!active_other_room.enabled);
+        assert_eq!(active_other_room.label, "Join Call");
     }
 
     #[test]

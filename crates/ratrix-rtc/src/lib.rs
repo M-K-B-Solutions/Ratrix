@@ -70,16 +70,19 @@ pub use protocol::{
     RTC_INTERNAL_EVENT_CAPACITY,
 };
 pub use signalling::{
-    build_well_known_client_urls, derive_sfu_identity, elect_active_focus, extract_jwt_subject,
-    extract_safe_matrix_errcode, format_call_member_state_key, is_msc4140_unsupported_response,
-    is_valid_livekit_service_url, is_valid_livekit_sfu_url, parse_rtc_transports_json,
-    parse_sfu_identity, parse_well_known_livekit_foci, resolve_authoritative_member_created_ts,
-    should_fallback_to_legacy_sfu_payload, validate_sfu_token_request, CallMemberRecord,
-    EncodedMediaKey, EncryptionKeysPayload, LivekitFocusSpec, Msc4195SfuTokenRequest,
-    OpenIdTokenPayload, ParticipantKeyRing, RemoteParticipantKey, SfuMemberClaim, SfuTokenRequest,
-    SfuTokenResponse, ALT_ENCRYPTION_KEYS_TO_DEVICE_TYPE, CALL_MEMBER_EVENT_TYPE,
-    DEFAULT_MATRIX_RTC_SLOT_ID, ENCRYPTION_KEYS_TO_DEVICE_TYPE, LIVEKIT_KEY_RING_SIZE,
-    LOCAL_E2EE_KEY_RING_SIZE, MAX_ENCRYPTION_KEYS_PER_PAYLOAD, ROOM_CALL_ID,
+    build_well_known_client_urls, derive_sfu_identity, detect_same_user_call_takeover,
+    elect_active_focus, extract_jwt_subject, extract_safe_matrix_errcode,
+    find_active_other_own_devices, format_call_member_state_key, is_encryption_keys_to_device_type,
+    is_msc4140_unsupported_response, is_valid_livekit_service_url, is_valid_livekit_sfu_url,
+    parse_rtc_transports_json, parse_sfu_identity, parse_well_known_livekit_foci,
+    resolve_authoritative_member_created_ts, should_fallback_to_legacy_sfu_payload,
+    validate_sfu_token_request, CallMemberRecord, EncodedMediaKey, EncryptionKeysPayload,
+    LivekitFocusSpec, Msc4195SfuTokenRequest, OpenIdTokenPayload, ParticipantKeyRing,
+    RemoteParticipantKey, SfuMemberClaim, SfuTokenRequest, SfuTokenResponse,
+    ALT_ENCRYPTION_KEYS_TO_DEVICE_TYPE, CALL_MEMBER_EVENT_TYPE, DEFAULT_MATRIX_RTC_SLOT_ID,
+    ENCRYPTION_KEYS_TO_DEVICE_TYPE, LIVEKIT_KEY_RING_SIZE, LOCAL_E2EE_KEY_RING_SIZE,
+    MAX_ENCRYPTION_KEYS_PER_PAYLOAD, ORG_ENCRYPTION_KEYS_TO_DEVICE_TYPE, ROOM_CALL_ID,
+    RTC_ENCRYPTION_KEY_TO_DEVICE_TYPE,
 };
 pub use soundboard::{
     evaluate_incoming_soundboard_packet, sender_audio_key, validate_soundboard_volume,
@@ -90,7 +93,10 @@ pub use soundboard::{
 };
 #[cfg(feature = "audio-io")]
 pub use soundboard_output::SoundboardPlaybackHandle;
-pub use state::{CallConnectionState, ParticipantState, RtcState};
+pub use state::{
+    CallConnectionState, CallTakeoverPrompt, ParticipantState, RtcState,
+    CALL_ACTIVE_ON_OTHER_DEVICE_WARNING, CALL_MOVED_TO_OTHER_DEVICE_NOTICE,
+};
 pub use telemetry::{CallE2eeStatus, CallTelemetry, RawTransportStats, TelemetryAggregator};
 #[cfg(any(feature = "livekit-transport", feature = "matrix-signalling"))]
 pub use tls::ensure_rustls_crypto_provider;

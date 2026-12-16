@@ -2,9 +2,11 @@
 //!
 //! Guard 3:
 //! - `cpal::Stream` stays strictly owned on a dedicated `ratrix-audio-io` OS thread.
-//! - Audio callbacks use pre-allocated fixed-capacity ring buffers via `try_lock()` so callbacks
-//!   NEVER allocate on the heap and NEVER block.
+//! - Audio callbacks use pre-allocated, wait-free `rtrb` SPSC ring buffers so real-time callbacks
+//!   NEVER allocate on the heap, NEVER lock a mutex, and NEVER drop frames on lock contention.
 //! - Channel conversion and linear resampling run outside the real-time audio callback.
+//! - Playback output primes a short frame-aligned jitter cushion before starting output so
+//!   10 ms mixer chunks cleanly feed 512–1024-frame OS periods without crackling underruns.
 //! - Shutdown is non-blocking via `AtomicBool` in `Drop` and cleanly joined via `spawn_blocking`.
 
 use std::{
@@ -34,8 +36,10 @@ use crate::{
     traits::{AudioDeviceStopper, LocalAudioDevice, LocalMicSession, LocalPlaybackSession},
 };
 
-const RING_CAPACITY_FRAMES_48K: usize = CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize / 2; // 500 ms
-const IO_POLL_SLEEP: Duration = Duration::from_millis(4);
+const RING_CAPACITY_MS: usize = 250;
+const PLAYBACK_PRE_ROLL_MS: usize = 30;
+const PLAYBACK_MAX_QUEUED_MS: usize = 120;
+const IO_POLL_SLEEP: Duration = Duration::from_millis(2);
 const CAPTURE_CHUNK_FRAMES_48K: usize = CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize / 100; // 10 ms
 const STREAM_REOPEN_MAX_ATTEMPTS: usize = 8;
 const STREAM_REOPEN_BASE_DELAY_MS: u64 = 150;
@@ -278,61 +282,176 @@ pub(crate) fn find_enumerated_fallback_output_device(host: &cpal::Host) -> Optio
     None
 }
 
-/// Fixed-capacity pre-allocated ring buffer — zero heap allocations during push/pop.
-struct FixedAudioRing {
-    buf: Vec<f32>,
-    cap: usize,
-    read_pos: usize,
-    write_pos: usize,
-    len: usize,
+/// Computes a frame-aligned ring buffer sample capacity for `duration_ms` at `sample_rate` and `channels`.
+#[inline]
+pub(crate) fn aligned_ring_samples(sample_rate: u32, channels: usize, duration_ms: usize) -> usize {
+    let ch = channels.max(1);
+    let frames = ((u64::from(sample_rate.max(1)) * duration_ms as u64) / 1_000).max(64) as usize;
+    frames * ch
 }
 
-impl FixedAudioRing {
-    fn new(capacity_samples: usize) -> Self {
-        let cap = capacity_samples.max(1);
+/// Pushes only whole frame-aligned samples into an `rtrb::Producer<f32>` without ever splitting a
+/// multi-channel frame across a boundary or exceeding `max_queued_samples`.
+pub(crate) fn push_frame_aligned_samples(
+    producer: &mut rtrb::Producer<f32>,
+    samples: &[f32],
+    channels: usize,
+    max_queued_samples: usize,
+) -> usize {
+    let ch = channels.max(1);
+    let aligned_in = (samples.len() / ch) * ch;
+    if aligned_in == 0 {
+        return 0;
+    }
+    let cap = producer.buffer().capacity();
+    let free = producer.slots();
+    let currently_queued = cap.saturating_sub(free);
+    let budget = max_queued_samples
+        .saturating_sub(currently_queued)
+        .min(free);
+    let to_write = ((aligned_in.min(budget)) / ch) * ch;
+    if to_write == 0 {
+        return 0;
+    }
+    if let Ok(mut chunk) = producer.write_chunk(to_write) {
+        let (first, second) = chunk.as_mut_slices();
+        let n1 = first.len();
+        first.copy_from_slice(&samples[..n1]);
+        if !second.is_empty() {
+            second.copy_from_slice(&samples[n1..to_write]);
+        }
+        chunk.commit_all();
+        to_write
+    } else {
+        0
+    }
+}
+
+/// Pops up to `dst.len()` whole frame-aligned samples from an `rtrb::Consumer<f32>`.
+pub(crate) fn pop_frame_aligned_samples(
+    consumer: &mut rtrb::Consumer<f32>,
+    dst: &mut [f32],
+    channels: usize,
+) -> usize {
+    let ch = channels.max(1);
+    let avail = consumer.slots();
+    let to_read = ((avail.min(dst.len())) / ch) * ch;
+    if to_read == 0 {
+        return 0;
+    }
+    if let Ok(chunk) = consumer.read_chunk(to_read) {
+        let (first, second) = chunk.as_slices();
+        let n1 = first.len();
+        dst[..n1].copy_from_slice(first);
+        if !second.is_empty() {
+            dst[n1..to_read].copy_from_slice(second);
+        }
+        chunk.commit_all();
+        to_read
+    } else {
+        0
+    }
+}
+
+/// Wait-free, frame-aligned real-time playback reader with jitter pre-roll priming.
+///
+/// Ensures `cpal` output callbacks never suffer mutex contention, never misalign multi-channel
+/// frames, and smoothly absorb 10 ms mixer cadence against larger (512–1024 frame) PipeWire/ALSA
+/// hardware periods without half-filled period crackling.
+pub(crate) struct PlaybackRingReader {
+    consumer: rtrb::Consumer<f32>,
+    channels: usize,
+    pre_roll_samples: usize,
+    priming: bool,
+}
+
+impl PlaybackRingReader {
+    pub(crate) fn new(consumer: rtrb::Consumer<f32>, sample_rate: u32, channels: usize) -> Self {
+        let ch = channels.max(1);
+        let cap = consumer.buffer().capacity();
+        let target_pre_roll = aligned_ring_samples(sample_rate, ch, PLAYBACK_PRE_ROLL_MS);
+        let max_pre_roll = ((cap / 2) / ch) * ch;
         Self {
-            buf: vec![0.0; cap],
-            cap,
-            read_pos: 0,
-            write_pos: 0,
-            len: 0,
+            consumer,
+            channels: ch,
+            pre_roll_samples: target_pre_roll.min(max_pre_roll.max(ch)),
+            priming: true,
         }
     }
 
-    /// Non-allocating push; drops oldest samples if full.
-    fn push_slice(&mut self, samples: &[f32]) {
-        for &s in samples {
-            if self.len == self.cap {
-                self.read_pos = (self.read_pos + 1) % self.cap;
-                self.len -= 1;
+    pub(crate) fn clear(&mut self) {
+        let avail = self.consumer.slots();
+        if avail > 0 {
+            if let Ok(chunk) = self.consumer.read_chunk(avail) {
+                chunk.commit_all();
             }
-            self.buf[self.write_pos] = s;
-            self.write_pos = (self.write_pos + 1) % self.cap;
-            self.len += 1;
         }
+        self.priming = true;
     }
 
-    /// Non-allocating pop into `dst`; returns number of samples popped.
-    fn pop_into(&mut self, dst: &mut [f32]) -> usize {
-        let count = dst.len().min(self.len);
-        for slot in dst.iter_mut().take(count) {
-            *slot = self.buf[self.read_pos];
-            self.read_pos = (self.read_pos + 1) % self.cap;
+    /// Fills `dst` with frame-aligned PCM samples from the wait-free ring buffer.
+    ///
+    /// Returns the number of live audio samples written (remainder filled with `T::EQUILIBRIUM`).
+    pub(crate) fn fill_output<T>(&mut self, dst: &mut [T]) -> usize
+    where
+        T: SizedSample + FromSample<f32>,
+    {
+        let ch = self.channels;
+        let aligned_dst = (dst.len() / ch) * ch;
+        if aligned_dst == 0 {
+            dst.fill(T::EQUILIBRIUM);
+            return 0;
         }
-        self.len -= count;
-        count
-    }
 
-    #[inline]
-    fn available_len(&self) -> usize {
-        self.len
-    }
+        let avail = self.consumer.slots();
+        if self.priming {
+            if avail
+                < self
+                    .pre_roll_samples
+                    .min(aligned_dst.max(self.pre_roll_samples))
+            {
+                dst.fill(T::EQUILIBRIUM);
+                return 0;
+            }
+            self.priming = false;
+        }
 
-    #[inline]
-    fn clear(&mut self) {
-        self.read_pos = 0;
-        self.write_pos = 0;
-        self.len = 0;
+        let to_read = ((avail.min(aligned_dst)) / ch) * ch;
+        let mut written = 0usize;
+        if to_read > 0 {
+            if let Ok(chunk) = self.consumer.read_chunk(to_read) {
+                let (first, second) = chunk.as_slices();
+                for (out, &src) in dst[..first.len()].iter_mut().zip(first.iter()) {
+                    let clean = if src.is_finite() {
+                        src.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    *out = T::from_sample(clean);
+                }
+                let mid = first.len();
+                for (out, &src) in dst[mid..mid + second.len()].iter_mut().zip(second.iter()) {
+                    let clean = if src.is_finite() {
+                        src.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    *out = T::from_sample(clean);
+                }
+                chunk.commit_all();
+                written = to_read;
+            }
+        }
+
+        if written < dst.len() {
+            dst[written..].fill(T::EQUILIBRIUM);
+        }
+        if written < aligned_dst {
+            // Re-prime cleanly after an underrun so playback recovers a smooth cushion instead of
+            // repeatedly outputting half-filled periods.
+            self.priming = true;
+        }
+        written
     }
 }
 
@@ -478,14 +597,17 @@ impl LocalAudioDevice for CpalAudioDevice {
 
 struct OpenedInputStream {
     stream: Stream,
+    consumer: rtrb::Consumer<f32>,
     src_channels: usize,
     src_rate: u32,
 }
 
 struct OpenedOutputStream {
     stream: Stream,
+    producer: rtrb::Producer<f32>,
     dst_channels: usize,
     dst_rate: u32,
+    max_queued_samples: usize,
 }
 
 fn sleep_interruptible(stop_flag: &AtomicBool, total_ms: u64) -> bool {
@@ -503,7 +625,6 @@ fn sleep_interruptible(stop_flag: &AtomicBool, total_ms: u64) -> bool {
 
 fn try_open_input_device(
     device: &cpal::Device,
-    ring: &Arc<Mutex<FixedAudioRing>>,
     stream_errored: &Arc<AtomicBool>,
 ) -> Result<OpenedInputStream, String> {
     let supported = device
@@ -514,11 +635,15 @@ fn try_open_input_device(
     let sample_format = supported.sample_format();
     let stream_cfg = supported.config();
 
+    let cap = aligned_ring_samples(src_rate, src_channels, RING_CAPACITY_MS);
+    let (producer, consumer) = rtrb::RingBuffer::<f32>::new(cap);
+
     let stream = build_typed_input_stream(
         device,
         stream_cfg,
         sample_format,
-        Arc::clone(ring),
+        src_channels,
+        producer,
         Arc::clone(stream_errored),
     )?;
     stream
@@ -526,26 +651,40 @@ fn try_open_input_device(
         .map_err(|e| format!("failed starting input stream: {e}"))?;
     Ok(OpenedInputStream {
         stream,
+        consumer,
         src_channels,
         src_rate,
     })
 }
 
+fn device_display_name(device: &cpal::Device) -> String {
+    device
+        .description()
+        .ok()
+        .map(|d| d.name().to_owned())
+        .unwrap_or_else(|| "<unknown>".to_owned())
+}
+
 fn open_input_stream_with_fallback(
     host: &cpal::Host,
     preferred_input: Option<&str>,
-    ring: &Arc<Mutex<FixedAudioRing>>,
     stream_errored: &Arc<AtomicBool>,
 ) -> Result<OpenedInputStream, String> {
     if let Some(preferred_dev) = resolve_cpal_input_device(host, preferred_input) {
-        match try_open_input_device(&preferred_dev, ring, stream_errored) {
-            Ok(opened) => return Ok(opened),
+        let dev_name = device_display_name(&preferred_dev);
+        match try_open_input_device(&preferred_dev, stream_errored) {
+            Ok(opened) => {
+                tracing::info!(
+                    requested = ?preferred_input,
+                    selected = %dev_name,
+                    sample_rate_hz = opened.src_rate,
+                    channels = opened.src_channels,
+                    fallback = false,
+                    "Opened audio input stream"
+                );
+                return Ok(opened);
+            }
             Err(err) => {
-                let dev_name = preferred_dev
-                    .description()
-                    .ok()
-                    .map(|d| d.name().to_owned())
-                    .unwrap_or_else(|| "<unknown>".to_owned());
                 tracing::warn!(
                     device = %dev_name,
                     %err,
@@ -556,13 +695,32 @@ fn open_input_stream_with_fallback(
     }
 
     if let Some(default_dev) = host.default_input_device() {
-        if let Ok(opened) = try_open_input_device(&default_dev, ring, stream_errored) {
+        let dev_name = device_display_name(&default_dev);
+        if let Ok(opened) = try_open_input_device(&default_dev, stream_errored) {
+            tracing::warn!(
+                requested = ?preferred_input,
+                selected = %dev_name,
+                sample_rate_hz = opened.src_rate,
+                channels = opened.src_channels,
+                fallback = true,
+                "Opened fallback System Default audio input stream"
+            );
             return Ok(opened);
         }
     }
 
     if let Some(first_valid) = find_enumerated_fallback_input_device(host) {
-        return try_open_input_device(&first_valid, ring, stream_errored);
+        let dev_name = device_display_name(&first_valid);
+        let opened = try_open_input_device(&first_valid, stream_errored)?;
+        tracing::warn!(
+            requested = ?preferred_input,
+            selected = %dev_name,
+            sample_rate_hz = opened.src_rate,
+            channels = opened.src_channels,
+            fallback = true,
+            "Opened enumerated fallback audio input stream"
+        );
+        return Ok(opened);
     }
 
     Err("no default input audio device available".to_owned())
@@ -570,7 +728,6 @@ fn open_input_stream_with_fallback(
 
 fn try_open_output_device(
     device: &cpal::Device,
-    ring: &Arc<Mutex<FixedAudioRing>>,
     output_muted: &Arc<AtomicBool>,
     stream_errored: &Arc<AtomicBool>,
 ) -> Result<OpenedOutputStream, String> {
@@ -582,11 +739,17 @@ fn try_open_output_device(
     let sample_format = supported.sample_format();
     let stream_cfg = supported.config();
 
+    let cap = aligned_ring_samples(dst_rate, dst_channels, RING_CAPACITY_MS);
+    let max_queued_samples =
+        aligned_ring_samples(dst_rate, dst_channels, PLAYBACK_MAX_QUEUED_MS).min(cap);
+    let (producer, consumer) = rtrb::RingBuffer::<f32>::new(cap);
+    let reader = PlaybackRingReader::new(consumer, dst_rate, dst_channels);
+
     let stream = build_typed_output_stream(
         device,
         stream_cfg,
         sample_format,
-        Arc::clone(ring),
+        reader,
         Arc::clone(output_muted),
         Arc::clone(stream_errored),
     )?;
@@ -595,27 +758,34 @@ fn try_open_output_device(
         .map_err(|e| format!("failed starting output stream: {e}"))?;
     Ok(OpenedOutputStream {
         stream,
+        producer,
         dst_channels,
         dst_rate,
+        max_queued_samples,
     })
 }
 
 fn open_output_stream_with_fallback(
     host: &cpal::Host,
     preferred_output: Option<&str>,
-    ring: &Arc<Mutex<FixedAudioRing>>,
     output_muted: &Arc<AtomicBool>,
     stream_errored: &Arc<AtomicBool>,
 ) -> Result<OpenedOutputStream, String> {
     if let Some(preferred_dev) = resolve_cpal_output_device(host, preferred_output) {
-        match try_open_output_device(&preferred_dev, ring, output_muted, stream_errored) {
-            Ok(opened) => return Ok(opened),
+        let dev_name = device_display_name(&preferred_dev);
+        match try_open_output_device(&preferred_dev, output_muted, stream_errored) {
+            Ok(opened) => {
+                tracing::info!(
+                    requested = ?preferred_output,
+                    selected = %dev_name,
+                    sample_rate_hz = opened.dst_rate,
+                    channels = opened.dst_channels,
+                    fallback = false,
+                    "Opened audio output stream"
+                );
+                return Ok(opened);
+            }
             Err(err) => {
-                let dev_name = preferred_dev
-                    .description()
-                    .ok()
-                    .map(|d| d.name().to_owned())
-                    .unwrap_or_else(|| "<unknown>".to_owned());
                 tracing::warn!(
                     device = %dev_name,
                     %err,
@@ -626,14 +796,32 @@ fn open_output_stream_with_fallback(
     }
 
     if let Some(default_dev) = host.default_output_device() {
-        if let Ok(opened) = try_open_output_device(&default_dev, ring, output_muted, stream_errored)
-        {
+        let dev_name = device_display_name(&default_dev);
+        if let Ok(opened) = try_open_output_device(&default_dev, output_muted, stream_errored) {
+            tracing::warn!(
+                requested = ?preferred_output,
+                selected = %dev_name,
+                sample_rate_hz = opened.dst_rate,
+                channels = opened.dst_channels,
+                fallback = true,
+                "Opened fallback System Default audio output stream"
+            );
             return Ok(opened);
         }
     }
 
     if let Some(first_valid) = find_enumerated_fallback_output_device(host) {
-        return try_open_output_device(&first_valid, ring, output_muted, stream_errored);
+        let dev_name = device_display_name(&first_valid);
+        let opened = try_open_output_device(&first_valid, output_muted, stream_errored)?;
+        tracing::warn!(
+            requested = ?preferred_output,
+            selected = %dev_name,
+            sample_rate_hz = opened.dst_rate,
+            channels = opened.dst_channels,
+            fallback = true,
+            "Opened enumerated fallback audio output stream"
+        );
+        return Ok(opened);
     }
 
     Err("no default output audio device available".to_owned())
@@ -647,26 +835,20 @@ fn run_mic_thread(
     init_tx: flume::Sender<Result<(), String>>,
 ) {
     let host = cpal::default_host();
-    let ring = Arc::new(Mutex::new(FixedAudioRing::new(
-        RING_CAPACITY_FRAMES_48K * 2,
-    )));
     let stream_errored = Arc::new(AtomicBool::new(false));
 
-    let opened = match open_input_stream_with_fallback(
-        &host,
-        preferred_input.as_deref(),
-        &ring,
-        &stream_errored,
-    ) {
-        Ok(o) => o,
-        Err(msg) => {
-            let _ = init_tx.send(Err(msg));
-            return;
-        }
-    };
+    let opened =
+        match open_input_stream_with_fallback(&host, preferred_input.as_deref(), &stream_errored) {
+            Ok(o) => o,
+            Err(msg) => {
+                let _ = init_tx.send(Err(msg));
+                return;
+            }
+        };
     let _ = init_tx.send(Ok(()));
 
     let mut stream = Some(opened.stream);
+    let mut consumer = opened.consumer;
     let mut src_channels = opened.src_channels;
     let mut src_rate = opened.src_rate;
     let mut resampler =
@@ -681,9 +863,6 @@ fn run_mic_thread(
     while !stop_flag.load(Ordering::Acquire) && !tx.is_closed() {
         if stream_errored.swap(false, Ordering::AcqRel) {
             drop(stream.take());
-            if let Ok(mut guard) = ring.lock() {
-                guard.clear();
-            }
             accum_48k.clear();
 
             let mut reopened = None;
@@ -695,7 +874,6 @@ fn run_mic_thread(
                 match open_input_stream_with_fallback(
                     &host,
                     preferred_input.as_deref(),
-                    &ring,
                     &stream_errored,
                 ) {
                     Ok(o) => {
@@ -728,6 +906,7 @@ fn run_mic_thread(
                     )
                     .ok();
                     raw_scratch.resize(((src_rate as usize / 100).max(64)) * src_channels, 0.0);
+                    consumer = o.consumer;
                     stream = Some(o.stream);
                 }
                 None => {
@@ -739,19 +918,7 @@ fn run_mic_thread(
             }
         }
 
-        let popped = {
-            if let Ok(mut guard) = ring.try_lock() {
-                if guard.available_len() >= src_channels {
-                    let to_take = guard.available_len().min(raw_scratch.len());
-                    let aligned = (to_take / src_channels) * src_channels;
-                    guard.pop_into(&mut raw_scratch[..aligned])
-                } else {
-                    0
-                }
-            } else {
-                0
-            }
-        };
+        let popped = pop_frame_aligned_samples(&mut consumer, &mut raw_scratch, src_channels);
 
         if popped > 0 {
             if let Ok(ch_converted) =
@@ -792,15 +959,11 @@ fn run_playback_thread(
     init_tx: flume::Sender<Result<(), String>>,
 ) {
     let host = cpal::default_host();
-    let ring = Arc::new(Mutex::new(FixedAudioRing::new(
-        RING_CAPACITY_FRAMES_48K * 2,
-    )));
     let stream_errored = Arc::new(AtomicBool::new(false));
 
     let opened = match open_output_stream_with_fallback(
         &host,
         preferred_output.as_deref(),
-        &ring,
         &output_muted,
         &stream_errored,
     ) {
@@ -813,8 +976,10 @@ fn run_playback_thread(
     let _ = init_tx.send(Ok(()));
 
     let mut stream = Some(opened.stream);
+    let mut producer = opened.producer;
     let mut dst_channels_usize = opened.dst_channels;
     let mut dst_rate = opened.dst_rate;
+    let mut max_queued_samples = opened.max_queued_samples;
     let mut dst_layout = if dst_channels_usize == 1 {
         AudioChannels::Mono
     } else {
@@ -826,9 +991,6 @@ fn run_playback_thread(
     while !stop_flag.load(Ordering::Acquire) {
         if stream_errored.swap(false, Ordering::AcqRel) {
             drop(stream.take());
-            if let Ok(mut guard) = ring.lock() {
-                guard.clear();
-            }
 
             let mut reopened = None;
             for attempt in 1..=STREAM_REOPEN_MAX_ATTEMPTS {
@@ -839,7 +1001,6 @@ fn run_playback_thread(
                 match open_output_stream_with_fallback(
                     &host,
                     preferred_output.as_deref(),
-                    &ring,
                     &output_muted,
                     &stream_errored,
                 ) {
@@ -866,6 +1027,7 @@ fn run_playback_thread(
                 Some(o) => {
                     dst_channels_usize = o.dst_channels;
                     dst_rate = o.dst_rate;
+                    max_queued_samples = o.max_queued_samples;
                     dst_layout = if dst_channels_usize == 1 {
                         AudioChannels::Mono
                     } else {
@@ -874,6 +1036,7 @@ fn run_playback_thread(
                     resampler =
                         LinearResampler::new(dst_layout, CANONICAL_AUDIO_SAMPLE_RATE_HZ, dst_rate)
                             .ok();
+                    producer = o.producer;
                     stream = Some(o.stream);
                 }
                 None => {
@@ -885,54 +1048,68 @@ fn run_playback_thread(
             }
         }
 
-        match rx.try_recv() {
-            Ok(frame) => {
-                if output_muted.load(Ordering::Acquire) {
-                    if let Ok(mut guard) = ring.try_lock() {
-                        guard.clear();
+        let mut received_any = false;
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(frame) => {
+                    received_any = true;
+                    if output_muted.load(Ordering::Acquire) {
+                        continue;
                     }
-                    continue;
-                }
-                let src_ch = frame.channels().count();
-                let layout_samples = if src_ch == dst_layout.count() {
-                    frame.into_samples()
-                } else {
-                    match convert_interleaved_channels(frame.samples(), src_ch, dst_layout) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    }
-                };
-
-                let resampled = if dst_rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ {
-                    layout_samples
-                } else if let Some(r) = resampler.as_mut() {
-                    r.process(&layout_samples).unwrap_or(layout_samples)
-                } else {
-                    layout_samples
-                };
-
-                let final_samples = if dst_channels_usize == dst_layout.count() {
-                    resampled
-                } else {
-                    // Expand stereo -> multi-channel (e.g. 5.1/7.1) on L/R without allocating in callback.
-                    let frames = resampled.len() / dst_layout.count();
-                    let mut out = vec![0.0_f32; frames * dst_channels_usize];
-                    for (idx, chunk) in resampled.chunks_exact(dst_layout.count()).enumerate() {
-                        let base = idx * dst_channels_usize;
-                        out[base] = chunk[0];
-                        if dst_channels_usize > 1 && chunk.len() > 1 {
-                            out[base + 1] = chunk[1];
+                    let src_ch = frame.channels().count();
+                    let layout_samples = if src_ch == dst_layout.count() {
+                        frame.into_samples()
+                    } else {
+                        match convert_interleaved_channels(frame.samples(), src_ch, dst_layout) {
+                            Ok(v) => v,
+                            Err(_) => continue,
                         }
-                    }
-                    out
-                };
+                    };
 
-                if let Ok(mut guard) = ring.try_lock() {
-                    guard.push_slice(&final_samples);
+                    let resampled = if dst_rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ {
+                        layout_samples
+                    } else if let Some(r) = resampler.as_mut() {
+                        r.process(&layout_samples).unwrap_or(layout_samples)
+                    } else {
+                        layout_samples
+                    };
+
+                    let final_samples = if dst_channels_usize == dst_layout.count() {
+                        resampled
+                    } else {
+                        // Expand stereo -> multi-channel (e.g. 5.1/7.1) on L/R without allocating in callback.
+                        let frames = resampled.len() / dst_layout.count();
+                        let mut out = vec![0.0_f32; frames * dst_channels_usize];
+                        for (idx, chunk) in resampled.chunks_exact(dst_layout.count()).enumerate() {
+                            let base = idx * dst_channels_usize;
+                            out[base] = chunk[0];
+                            if dst_channels_usize > 1 && chunk.len() > 1 {
+                                out[base + 1] = chunk[1];
+                            }
+                        }
+                        out
+                    };
+
+                    let _ = push_frame_aligned_samples(
+                        &mut producer,
+                        &final_samples,
+                        dst_channels_usize,
+                        max_queued_samples,
+                    );
                 }
+                Err(ratrix_media::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+                Err(ratrix_media::TryRecvError::Empty) => break,
             }
-            Err(ratrix_media::TryRecvError::Disconnected) => break,
-            Err(ratrix_media::TryRecvError::Empty) => thread::sleep(IO_POLL_SLEEP),
+        }
+        if disconnected {
+            break;
+        }
+        if !received_any {
+            thread::sleep(IO_POLL_SLEEP);
         }
     }
 
@@ -943,14 +1120,23 @@ fn build_typed_input_stream(
     device: &cpal::Device,
     config: StreamConfig,
     sample_format: SampleFormat,
-    ring: Arc<Mutex<FixedAudioRing>>,
+    src_channels: usize,
+    producer: rtrb::Producer<f32>,
     stream_errored: Arc<AtomicBool>,
 ) -> Result<Stream, String> {
     match sample_format {
-        SampleFormat::F32 => build_input_for::<f32>(device, config, ring, stream_errored),
-        SampleFormat::I16 => build_input_for::<i16>(device, config, ring, stream_errored),
-        SampleFormat::I32 => build_input_for::<i32>(device, config, ring, stream_errored),
-        SampleFormat::U16 => build_input_for::<u16>(device, config, ring, stream_errored),
+        SampleFormat::F32 => {
+            build_input_for::<f32>(device, config, src_channels, producer, stream_errored)
+        }
+        SampleFormat::I16 => {
+            build_input_for::<i16>(device, config, src_channels, producer, stream_errored)
+        }
+        SampleFormat::I32 => {
+            build_input_for::<i32>(device, config, src_channels, producer, stream_errored)
+        }
+        SampleFormat::U16 => {
+            build_input_for::<u16>(device, config, src_channels, producer, stream_errored)
+        }
         other => Err(format!("unsupported cpal input sample format: {other:?}")),
     }
 }
@@ -958,26 +1144,35 @@ fn build_typed_input_stream(
 fn build_input_for<T>(
     device: &cpal::Device,
     config: StreamConfig,
-    ring: Arc<Mutex<FixedAudioRing>>,
+    src_channels: usize,
+    mut producer: rtrb::Producer<f32>,
     stream_errored: Arc<AtomicBool>,
 ) -> Result<Stream, String>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
-    let mut scratch = [0.0_f32; 4096];
+    let ch = src_channels.max(1);
     device
         .build_input_stream(
             config,
             move |data: &[T], _info| {
-                // Guard 3: Zero heap allocation, zero blocking (`try_lock` only).
-                if let Ok(mut guard) = ring.try_lock() {
-                    for chunk in data.chunks(scratch.len()) {
-                        for (dst, &src) in scratch[..chunk.len()].iter_mut().zip(chunk.iter()) {
-                            *dst = src.to_sample::<f32>();
-                        }
-                        guard.push_slice(&scratch[..chunk.len()]);
+                // Guard 3: Zero heap allocation, zero mutexes (wait-free SPSC ring buffer).
+                let aligned = (data.len() / ch) * ch;
+                let to_write = ((aligned.min(producer.slots())) / ch) * ch;
+                if to_write == 0 {
+                    return;
+                }
+                if let Ok(mut chunk) = producer.write_chunk(to_write) {
+                    let (first, second) = chunk.as_mut_slices();
+                    let n1 = first.len();
+                    for (dst, &src) in first.iter_mut().zip(data[..n1].iter()) {
+                        *dst = src.to_sample::<f32>();
                     }
+                    for (dst, &src) in second.iter_mut().zip(data[n1..to_write].iter()) {
+                        *dst = src.to_sample::<f32>();
+                    }
+                    chunk.commit_all();
                 }
             },
             move |err| {
@@ -996,22 +1191,22 @@ fn build_typed_output_stream(
     device: &cpal::Device,
     config: StreamConfig,
     sample_format: SampleFormat,
-    ring: Arc<Mutex<FixedAudioRing>>,
+    reader: PlaybackRingReader,
     output_muted: Arc<AtomicBool>,
     stream_errored: Arc<AtomicBool>,
 ) -> Result<Stream, String> {
     match sample_format {
         SampleFormat::F32 => {
-            build_output_for::<f32>(device, config, ring, output_muted, stream_errored)
+            build_output_for::<f32>(device, config, reader, output_muted, stream_errored)
         }
         SampleFormat::I16 => {
-            build_output_for::<i16>(device, config, ring, output_muted, stream_errored)
+            build_output_for::<i16>(device, config, reader, output_muted, stream_errored)
         }
         SampleFormat::I32 => {
-            build_output_for::<i32>(device, config, ring, output_muted, stream_errored)
+            build_output_for::<i32>(device, config, reader, output_muted, stream_errored)
         }
         SampleFormat::U16 => {
-            build_output_for::<u16>(device, config, ring, output_muted, stream_errored)
+            build_output_for::<u16>(device, config, reader, output_muted, stream_errored)
         }
         other => Err(format!("unsupported cpal output sample format: {other:?}")),
     }
@@ -1020,45 +1215,24 @@ fn build_typed_output_stream(
 fn build_output_for<T>(
     device: &cpal::Device,
     config: StreamConfig,
-    ring: Arc<Mutex<FixedAudioRing>>,
+    mut reader: PlaybackRingReader,
     output_muted: Arc<AtomicBool>,
     stream_errored: Arc<AtomicBool>,
 ) -> Result<Stream, String>
 where
     T: SizedSample + FromSample<f32>,
 {
-    let mut scratch = [0.0_f32; 4096];
     device
         .build_output_stream(
             config,
             move |data: &mut [T], _info| {
-                // Guard 3: Zero heap allocation, zero blocking (`try_lock` only).
+                // Guard 3: Zero heap allocation, zero mutexes (wait-free SPSC ring buffer).
                 if output_muted.load(Ordering::Acquire) {
-                    if let Ok(mut guard) = ring.try_lock() {
-                        guard.clear();
-                    }
+                    reader.clear();
                     data.fill(T::EQUILIBRIUM);
                     return;
                 }
-                if let Ok(mut guard) = ring.try_lock() {
-                    let mut offset = 0usize;
-                    while offset < data.len() {
-                        let batch = (data.len() - offset).min(scratch.len());
-                        let popped = guard.pop_into(&mut scratch[..batch]);
-                        for (dst, &src) in data[offset..offset + popped]
-                            .iter_mut()
-                            .zip(scratch[..popped].iter())
-                        {
-                            *dst = T::from_sample(src);
-                        }
-                        for dst in &mut data[offset + popped..offset + batch] {
-                            *dst = T::EQUILIBRIUM;
-                        }
-                        offset += batch;
-                    }
-                } else {
-                    data.fill(T::EQUILIBRIUM);
-                }
+                let _ = reader.fill_output(data);
             },
             move |err| {
                 stream_errored.store(true, Ordering::Release);
@@ -1074,11 +1248,78 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::stream_reopen_backoff_ms;
+    use super::{
+        aligned_ring_samples, push_frame_aligned_samples, stream_reopen_backoff_ms,
+        PlaybackRingReader, PLAYBACK_MAX_QUEUED_MS, RING_CAPACITY_MS,
+    };
 
     #[test]
     fn stream_reopen_backoff_is_monotonic_and_bounded() {
         let seq: Vec<u64> = (1..=8).map(stream_reopen_backoff_ms).collect();
         assert_eq!(seq, vec![150, 300, 600, 1_200, 1_500, 1_500, 1_500, 1_500]);
+    }
+
+    #[test]
+    fn playback_ring_reader_primes_cleanly_and_preserves_stereo_across_1024_frame_periods() {
+        let sample_rate = 48_000u32;
+        let channels = 2usize;
+        let cap = aligned_ring_samples(sample_rate, channels, RING_CAPACITY_MS);
+        let max_q = aligned_ring_samples(sample_rate, channels, PLAYBACK_MAX_QUEUED_MS);
+        let (mut prod, cons) = rtrb::RingBuffer::<f32>::new(cap);
+        let mut reader = PlaybackRingReader::new(cons, sample_rate, channels);
+
+        // Generate 8 consecutive 10 ms stereo frames (480 frames = 960 samples each) of a clean
+        // 440 Hz sine on L and inverted phase on R so any L/R swap or zero-drop is caught immediately.
+        let mut expected_stream = Vec::<f32>::new();
+        for chunk_idx in 0..8 {
+            let mut chunk = Vec::with_capacity(960);
+            for i in 0..480 {
+                let n = chunk_idx * 480 + i;
+                let s = (2.0 * std::f32::consts::PI * 440.0 * (n as f32 / 48_000.0)).sin() * 0.5;
+                chunk.push(s);
+                chunk.push(-s);
+            }
+            expected_stream.extend_from_slice(&chunk);
+            let pushed = push_frame_aligned_samples(&mut prod, &chunk, channels, max_q);
+            assert_eq!(pushed, 960);
+        }
+
+        // Pull 3 consecutive 1024-frame (2048-sample) PipeWire/ALSA periods.
+        let mut observed = Vec::<f32>::new();
+        for _ in 0..3 {
+            let mut out = vec![0.0_f32; 1024 * channels];
+            let written = reader.fill_output(&mut out);
+            assert_eq!(written, 1024 * channels);
+            observed.extend_from_slice(&out);
+        }
+
+        assert_eq!(observed.len(), 3 * 2048);
+        for (idx, (&actual, &exp)) in observed.iter().zip(expected_stream.iter()).enumerate() {
+            assert!(
+                (actual - exp).abs() < 1e-6,
+                "sample mismatch at index {idx}: actual={actual} expected={exp}"
+            );
+        }
+    }
+
+    #[test]
+    fn playback_ring_reader_sanitizes_nan_and_out_of_range_without_i16_wraparound() {
+        let (mut prod, cons) = rtrb::RingBuffer::<f32>::new(4096);
+        let mut reader = PlaybackRingReader::new(cons, 48_000, 2);
+        reader.priming = false;
+
+        let dirty = [1.8_f32, -1.8, f32::NAN, f32::INFINITY, 0.5, -0.5];
+        let pushed = push_frame_aligned_samples(&mut prod, &dirty, 2, 4096);
+        assert_eq!(pushed, dirty.len());
+
+        let mut out_i16 = vec![0_i16; 6];
+        let written = reader.fill_output(&mut out_i16);
+        assert_eq!(written, 6);
+        assert_eq!(out_i16[0], i16::MAX);
+        assert!(out_i16[1] <= -32_767);
+        assert_eq!(out_i16[2], 0);
+        assert_eq!(out_i16[3], 0);
+        assert!(out_i16[4] > 16_000 && out_i16[4] < 16_500);
+        assert!(out_i16[5] < -16_000 && out_i16[5] > -16_500);
     }
 }

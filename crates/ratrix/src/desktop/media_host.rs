@@ -205,6 +205,40 @@ impl DesktopMediaHost {
         });
     }
 
+    pub fn handle_open_path(&self, path: PathBuf) {
+        let evt_tx = self.evt_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "linux")]
+            let mut cmd = {
+                let mut c = std::process::Command::new("xdg-open");
+                c.arg(&path);
+                c
+            };
+            #[cfg(target_os = "windows")]
+            let mut cmd = {
+                let mut c = std::process::Command::new("explorer.exe");
+                c.arg(&path);
+                c
+            };
+
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+
+            if let Err(err) = cmd.spawn() {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "Failed to open path in OS file manager"
+                );
+                let _ = evt_tx.try_send(DesktopEvent::OpenPathFailed {
+                    path_display: path.display().to_string(),
+                    reason: err.to_string(),
+                });
+            }
+        });
+    }
+
     pub fn handle_play_audio(
         &mut self,
         room_id: String,

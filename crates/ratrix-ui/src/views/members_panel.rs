@@ -417,7 +417,7 @@ fn render_member_section(
             member.role,
             RoomMemberRole::Admin | RoomMemberRole::Moderator
         ) {
-            Some(member.power_level.to_string())
+            Some(format_member_power_level_badge(member.power_level))
         } else {
             None
         };
@@ -538,7 +538,7 @@ pub fn render_member_action_popover(
     let is_ignored = state.is_user_ignored(&member.user_id);
     let perms = MemberPopoverPermissions::compute(snapshot, own_user_id, member);
     let role_label = role_badge_label(member);
-    let pl_label = format!("PL {}", member.power_level);
+    let pl_label = format_member_popover_power_level(member.power_level);
     let target_mxid = member.user_id.clone();
 
     Some(
@@ -821,6 +821,26 @@ fn render_popover_action_row(
         )
 }
 
+/// Formats a member's power level for the compact right-hand row badge.
+///
+/// Matrix Room v12 maps `UserPowerLevel::Infinite` (room creators) to `i64::MAX`.
+fn format_member_power_level_badge(power_level: i64) -> String {
+    if power_level == i64::MAX {
+        "CREATOR".to_owned()
+    } else {
+        power_level.to_string()
+    }
+}
+
+/// Formats a member's power level for the member action popover header.
+fn format_member_popover_power_level(power_level: i64) -> String {
+    if power_level == i64::MAX {
+        "CREATOR".to_owned()
+    } else {
+        format!("PL {power_level}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1028,5 +1048,18 @@ mod tests {
                 reason: Some("spamming links".to_owned()),
             })
         );
+    }
+
+    #[test]
+    fn room_v12_creator_infinite_power_level_formats_as_creator() {
+        assert_eq!(format_member_power_level_badge(i64::MAX), "CREATOR");
+        assert_eq!(format_member_popover_power_level(i64::MAX), "CREATOR");
+        assert!(!format_member_power_level_badge(i64::MAX).contains("9223372036854775807"));
+        assert!(!format_member_popover_power_level(i64::MAX).contains("9223372036854775807"));
+
+        for pl in [100_i64, 50, 0, -1] {
+            assert_eq!(format_member_power_level_badge(pl), pl.to_string());
+            assert_eq!(format_member_popover_power_level(pl), format!("PL {pl}"));
+        }
     }
 }

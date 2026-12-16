@@ -242,10 +242,68 @@ pub fn validate_screenshare_config(
         _ => None,
     };
 
+    if let Some(ref reason) = fallback_reason {
+        tracing::warn!(
+            preferred = ?config.preferred_backend,
+            selected = ?selected_encoder.backend,
+            codec = config.codec.label(),
+            reason = %reason,
+            "Screenshare encoder fallback applied"
+        );
+    }
+    tracing::info!(
+        backend = ?selected_encoder.backend,
+        encoder = %selected_encoder.display_name,
+        codec = config.codec.label(),
+        resolution = config.resolution.label(),
+        fps = config.fps.as_u32(),
+        bitrate_bps = config.max_bitrate_bps,
+        "Resolved screenshare encoder plan"
+    );
+
     Ok(ResolvedScreensharePlan {
         config: config.clone(),
         selected_encoder,
         fallback_reason,
+    })
+}
+
+/// Builds a CPU [`EncoderBackend::Software`] fallback plan when a hardware encoder backend
+/// (`Nvenc`, `Vaapi`, `MediaFoundation`) fails at publish/runtime.
+///
+/// Returns `None` if `plan` already uses `Software` or if the requested codec (such as `AV1`)
+/// is not supported by the software fallback encoder.
+pub fn build_software_fallback_plan(
+    plan: &ResolvedScreensharePlan,
+    failure_reason: &str,
+) -> Option<ResolvedScreensharePlan> {
+    if plan.selected_encoder.backend == EncoderBackend::Software {
+        return None;
+    }
+    let sw = software_fallback_encoder();
+    if !sw.supported_codecs.contains(&plan.config.codec) {
+        return None;
+    }
+    let detail = failure_reason.trim();
+    let reason = if detail.is_empty() {
+        format!(
+            "{} failed at runtime for {}; fell back to {}",
+            plan.selected_encoder.display_name,
+            plan.config.codec.label(),
+            sw.display_name
+        )
+    } else {
+        format!(
+            "{} failed at runtime for {} ({detail}); fell back to {}",
+            plan.selected_encoder.display_name,
+            plan.config.codec.label(),
+            sw.display_name
+        )
+    };
+    Some(ResolvedScreensharePlan {
+        config: plan.config.clone(),
+        selected_encoder: sw,
+        fallback_reason: Some(reason),
     })
 }
 
@@ -494,5 +552,60 @@ mod tests {
             ResolutionPreset::Native.compute_output_dimensions(2561, 1441),
             (2560, 1440)
         );
+    }
+
+    #[test]
+    fn runtime_software_fallback_plan_converts_failed_hw_h264_and_rejects_av1() {
+        let caps = sample_caps();
+
+        // 1. Hardware NVENC H.264 runtime failure falls back cleanly to Software with reason.
+        let nvenc_plan = validate_screenshare_config(
+            &ScreenshareConfig {
+                codec: VideoCodec::H264,
+                preferred_backend: Some(EncoderBackend::Nvenc),
+                ..Default::default()
+            },
+            &caps,
+        )
+        .expect("nvenc h264 plan");
+        assert_eq!(nvenc_plan.selected_encoder.backend, EncoderBackend::Nvenc);
+
+        let sw_fallback = build_software_fallback_plan(&nvenc_plan, "NVENC session limit exceeded")
+            .expect("should fall back to software");
+        assert_eq!(
+            sw_fallback.selected_encoder.backend,
+            EncoderBackend::Software
+        );
+        assert_eq!(sw_fallback.config.codec, VideoCodec::H264);
+        let reason = sw_fallback
+            .fallback_reason
+            .as_deref()
+            .expect("fallback reason must be populated");
+        assert!(reason.contains("NVENC"));
+        assert!(reason.contains("NVENC session limit exceeded"));
+
+        // 2. Already on Software -> no further fallback.
+        assert!(build_software_fallback_plan(&sw_fallback, "already sw").is_none());
+
+        // 3. Hardware AV1 never silently falls back to CPU Software.
+        let av1_hw_plan = ResolvedScreensharePlan {
+            config: ScreenshareConfig {
+                codec: VideoCodec::Av1,
+                preferred_backend: Some(EncoderBackend::Nvenc),
+                ..Default::default()
+            },
+            selected_encoder: EncoderCapability {
+                backend: EncoderBackend::Nvenc,
+                display_name: "NVIDIA NVENC".to_owned(),
+                gpu_id: Some("dgpu".to_owned()),
+                gpu_class: Some(GpuClass::Discrete),
+                supported_codecs: vec![VideoCodec::H264, VideoCodec::Av1],
+                vram_fps_tradeoff: "hw".to_owned(),
+                is_hardware: true,
+                available: true,
+            },
+            fallback_reason: None,
+        };
+        assert!(build_software_fallback_plan(&av1_hw_plan, "hw av1 init failed").is_none());
     }
 }

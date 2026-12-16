@@ -93,6 +93,17 @@ impl Drop for SignallingSubscription {
 pub trait MatrixRtcSignalling: Send + Sync + 'static {
     fn local_identity(&self) -> impl Future<Output = Result<(String, String), RtcError>> + Send;
 
+    /// Returns whether the target Matrix room has E2EE enabled (`m.room.encryption`).
+    ///
+    /// Defaults to `true` (fail-closed) so encrypted calls are never silently downgraded to
+    /// plaintext if a signalling backend cannot determine room encryption state.
+    fn is_room_encrypted(
+        &self,
+        _room_id: &str,
+    ) -> impl Future<Output = Result<bool, RtcError>> + Send {
+        async { Ok(true) }
+    }
+
     fn discover_livekit_foci(
         &self,
     ) -> impl Future<Output = Result<Vec<LivekitFocusSpec>, RtcError>> + Send;
@@ -162,6 +173,9 @@ pub struct ConnectRequest {
     pub sfu_url: String,
     pub jwt: String,
     pub local_sfu_identity: String,
+    /// Enables LiveKit AES-GCM per-participant frame and data-channel E2EE (`true` for encrypted
+    /// Matrix rooms; `false` for unencrypted rooms so Element Web / Element Call interoperate).
+    pub enable_e2ee: bool,
     pub local_key_index: u8,
     pub local_key: Vec<u8>,
 }
@@ -172,6 +186,7 @@ impl std::fmt::Debug for ConnectRequest {
             .field("sfu_url", &self.sfu_url)
             .field("jwt", &"[REDACTED]")
             .field("local_sfu_identity", &self.local_sfu_identity)
+            .field("enable_e2ee", &self.enable_e2ee)
             .field("local_key_index", &self.local_key_index)
             .field("local_key_len", &self.local_key.len())
             .field("local_key", &"[REDACTED]")
@@ -422,6 +437,10 @@ pub trait RtcTransportSession: Send + Sync {
         &mut self,
     ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>>;
 
+    /// Requests an immediate re-submission of the most recent local screenshare video frame
+    /// so late-joining viewers receive an IDR keyframe even when the shared source is static.
+    fn trigger_screenshare_keyframe_refresh(&self) {}
+
     fn publish_screenshare_audio(
         &mut self,
         spec: ScreenshareAudioPublishSpec,
@@ -600,6 +619,7 @@ mod tests {
             sfu_url: "wss://livekit.example.org".to_owned(),
             jwt: "eyJhbGciOiJIUzI1NiJ9.super_secret_jwt_token.sig".to_owned(),
             local_sfu_identity: "@alice:matrix.org:DEV1".to_owned(),
+            enable_e2ee: true,
             local_key_index: 2,
             local_key: vec![0xA5; 32],
         };

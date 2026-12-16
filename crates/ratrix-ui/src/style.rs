@@ -1,13 +1,15 @@
-//! Pure monochrome GPUI color conversions and Swiss-Minimalist / Neo-Brutalist styling helpers.
+//! Monochrome + restrained semantic GPUI color conversions and Swiss-Minimalist / Neo-Brutalist styling helpers.
 
 use gpui::{
     div, point, prelude::*, px, rgb, rgba, BoxShadow, ClickEvent, Div, FontWeight, Hsla, Rgba,
     SharedString, Stateful, Window,
 };
 use ratrix_core::E2eeBannerState;
-use ratrix_theme::{borders, palette, spacing, typography, MonoColor};
+use ratrix_theme::{
+    borders, palette, semantic, spacing, typography, MonoColor, SemanticColor, SemanticHue,
+};
 
-use crate::rtc_bridge::UiCallE2eeStatus;
+use crate::rtc_bridge::{UiCallConnectionState, UiCallE2eeStatus};
 
 /// Converts a verified [`MonoColor`] (`R == G == B`) into a `gpui::Rgba`.
 #[inline]
@@ -25,6 +27,81 @@ pub fn mono_rgba(color: MonoColor, alpha: u8) -> Rgba {
 #[inline]
 pub fn mono_hsla(color: MonoColor) -> Hsla {
     mono_rgb(color).into()
+}
+
+/// Converts a verified [`SemanticColor`] into a `gpui::Rgba`.
+#[inline]
+pub fn semantic_rgb(color: SemanticColor) -> Rgba {
+    rgb(color.as_u32())
+}
+
+/// Converts a verified [`SemanticColor`] with an 8-bit alpha into a `gpui::Rgba`.
+#[inline]
+pub fn semantic_rgba(color: SemanticColor, alpha: u8) -> Rgba {
+    rgba((color.as_u32() << 8) | u32::from(alpha))
+}
+
+/// Converts a verified [`SemanticColor`] into `gpui::Hsla`.
+#[inline]
+pub fn semantic_hsla(color: SemanticColor) -> Hsla {
+    semantic_rgb(color).into()
+}
+
+/// Semantic call quality tier derived from live RTT (`rtt_ms`) and packet loss (`packet_loss_pct`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallQualityTier {
+    Unknown,
+    Good,
+    Degraded,
+    Poor,
+}
+
+impl CallQualityTier {
+    /// Maps a quality tier to its strictly scoped [`SemanticHue`], or `None` when telemetry is pending.
+    #[inline]
+    pub const fn semantic_hue(self) -> Option<SemanticHue> {
+        match self {
+            Self::Unknown => None,
+            Self::Good => Some(SemanticHue::Ok),
+            Self::Degraded => Some(SemanticHue::Warn),
+            Self::Poor => Some(SemanticHue::Danger),
+        }
+    }
+}
+
+/// Classifies call link quality from RTT and packet loss:
+/// - Red (`Poor`): `packet_loss_pct > 2.0` or `rtt_ms > 180`
+/// - Amber (`Degraded`): `80 <= rtt_ms <= 180` (with low loss)
+/// - Green (`Good`): `rtt_ms < 80` (with low loss)
+/// - Neutral (`Unknown`): `rtt_ms == None` and low loss
+pub fn classify_call_quality(rtt_ms: Option<u32>, packet_loss_pct: f32) -> CallQualityTier {
+    let loss = if packet_loss_pct.is_finite() && packet_loss_pct >= 0.0 {
+        packet_loss_pct
+    } else {
+        0.0
+    };
+    if loss > 2.0 {
+        return CallQualityTier::Poor;
+    }
+    match rtt_ms {
+        None => CallQualityTier::Unknown,
+        Some(ms) if ms < 80 => CallQualityTier::Good,
+        Some(ms) if ms <= 180 => CallQualityTier::Degraded,
+        Some(_) => CallQualityTier::Poor,
+    }
+}
+
+/// Maps [`UiCallConnectionState`] to a restrained semantic hue (`Ok`, `Warn`, `Danger`), or `None` when idle.
+#[inline]
+pub const fn call_connection_semantic_hue(state: &UiCallConnectionState) -> Option<SemanticHue> {
+    match state {
+        UiCallConnectionState::Connected => Some(SemanticHue::Ok),
+        UiCallConnectionState::DiscoveringFocus
+        | UiCallConnectionState::Joining
+        | UiCallConnectionState::Reconnecting => Some(SemanticHue::Warn),
+        UiCallConnectionState::Failed(_) => Some(SemanticHue::Danger),
+        UiCallConnectionState::Idle => None,
+    }
 }
 
 /// Pure black (`R == G == B == 0`) modal scrim with zero blur.
@@ -102,9 +179,10 @@ pub fn mono_cta_button(
                 true,
             ))
     } else {
-        base.bg(mono_rgb(palette::BG_ELEVATED))
+        base.bg(mono_rgb(palette::BG_BASE))
             .text_color(mono_rgb(palette::TEXT_MUTED))
             .border_color(mono_rgb(palette::BORDER_SUBTLE))
+            .opacity(0.45)
             .child(mono_button_label(
                 label,
                 typography::TEXT_XS,
@@ -112,6 +190,32 @@ pub fn mono_cta_button(
                 true,
             ))
     }
+}
+
+/// Faded non-interactive monochrome button for disabled header/toolbar actions (e.g. `Join Call`
+/// / `In Call` while already active in a call).
+pub fn mono_disabled_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(spacing::SPACE_2))
+        .py(px(spacing::SPACE_1))
+        .bg(mono_rgb(palette::BG_BASE))
+        .text_color(mono_rgb(palette::TEXT_MUTED))
+        .border_1()
+        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+        .opacity(0.45)
+        .child(mono_button_label(
+            label,
+            typography::TEXT_XS,
+            typography::LINE_HEIGHT_COMPACT,
+            false,
+        ))
 }
 
 /// Tier 2 Stateful toggle button: `#FFFFFF`/`#000000` inversion + `2px 2px 0px` hard offset shadow
@@ -238,6 +342,186 @@ pub fn mono_framed_action_button(
             typography::LINE_HEIGHT_COMPACT,
             true,
         ))
+}
+
+/// Restrained red danger action button (`Disconnect`, `Reset Recovery Key`, `Log Out`, `[DECLINE]`):
+/// dark red surface tint, crisp `1px` red border, high-contrast red foreground text, zero neon fill.
+pub fn semantic_danger_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    enabled: bool,
+) -> Stateful<Div> {
+    let base = div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(spacing::SPACE_2))
+        .py(px(spacing::SPACE_1))
+        .border_1();
+
+    if enabled {
+        base.cursor_pointer()
+            .bg(semantic_rgb(semantic::DANGER_BG))
+            .text_color(semantic_rgb(semantic::DANGER_FG))
+            .border_color(semantic_rgb(semantic::DANGER_BORDER))
+            .hover(|s| {
+                s.bg(semantic_rgb(semantic::DANGER_BG_HOVER))
+                    .border_color(semantic_rgb(semantic::DANGER_FG))
+            })
+            .active(|s| {
+                s.bg(mono_rgb(palette::BG_VOID))
+                    .border_color(semantic_rgb(semantic::DANGER_BORDER))
+            })
+            .child(mono_button_label(
+                label,
+                typography::TEXT_XS,
+                typography::LINE_HEIGHT_COMPACT,
+                true,
+            ))
+    } else {
+        base.bg(mono_rgb(palette::BG_BASE))
+            .text_color(mono_rgb(palette::TEXT_MUTED))
+            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+            .opacity(0.45)
+            .child(mono_button_label(
+                label,
+                typography::TEXT_XS,
+                typography::LINE_HEIGHT_COMPACT,
+                false,
+            ))
+    }
+}
+
+/// Stateful alert toggle button (`Muted`, `Deaf`): restrained red danger surface when `is_alert == true`,
+/// flat `BG_ELEVATED` + `1px` `BORDER_SUBTLE` when `false`.
+pub fn semantic_danger_toggle_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    is_alert: bool,
+) -> Stateful<Div> {
+    let base = div()
+        .id(id.into())
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(spacing::SPACE_2))
+        .py(px(spacing::SPACE_1))
+        .border_1();
+
+    if is_alert {
+        base.bg(semantic_rgb(semantic::DANGER_BG))
+            .text_color(semantic_rgb(semantic::DANGER_FG))
+            .border_color(semantic_rgb(semantic::DANGER_BORDER))
+            .hover(|s| {
+                s.bg(semantic_rgb(semantic::DANGER_BG_HOVER))
+                    .border_color(semantic_rgb(semantic::DANGER_FG))
+            })
+            .active(|s| {
+                s.bg(mono_rgb(palette::BG_VOID))
+                    .border_color(semantic_rgb(semantic::DANGER_BORDER))
+            })
+            .child(mono_button_label(
+                label,
+                typography::TEXT_XS,
+                typography::LINE_HEIGHT_COMPACT,
+                true,
+            ))
+    } else {
+        base.bg(mono_rgb(palette::BG_ELEVATED))
+            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+            .hover(|s| {
+                s.bg(mono_rgb(palette::BG_HOVER))
+                    .text_color(mono_rgb(palette::PURE_WHITE))
+                    .border_color(mono_rgb(palette::BORDER_STRONG))
+            })
+            .active(|s| {
+                s.bg(mono_rgb(palette::BG_BASE))
+                    .border_color(mono_rgb(palette::BORDER_STRONG))
+            })
+            .child(mono_button_label(
+                label,
+                typography::TEXT_XS,
+                typography::LINE_HEIGHT_COMPACT,
+                false,
+            ))
+    }
+}
+
+/// Compact restrained semantic badge (`[OK]`, `[WARN]`, `[DANGER]`) using `SemanticTone`.
+pub fn semantic_badge(label: impl Into<SharedString>, hue: SemanticHue) -> Div {
+    let tone = semantic::tone(hue);
+    div()
+        .px(px(spacing::SPACE_2))
+        .py(px(2.0))
+        .bg(semantic_rgb(tone.bg))
+        .border_1()
+        .border_color(semantic_rgb(tone.border))
+        .font_family(typography::FONT_TABULAR_MONO)
+        .text_size(px(typography::TEXT_XS))
+        .font_weight(FontWeight::BOLD)
+        .text_color(semantic_rgb(tone.fg))
+        .child(label.into())
+}
+
+/// De-emphasized secondary room-header utility control (`Pinned`, `Search`, `Members`, `...`):
+/// borderless & muted at rest so primary actions (`Join Call`, `Send`) clearly lead, elevating
+/// cleanly on hover or when `is_active == true`.
+pub fn mono_secondary_header_toggle(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    is_active: bool,
+) -> Stateful<Div> {
+    let base = div()
+        .id(id.into())
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(spacing::SPACE_2))
+        .py(px(spacing::SPACE_1))
+        .border_1();
+
+    if is_active {
+        base.bg(mono_rgb(palette::BG_ELEVATED))
+            .text_color(mono_rgb(palette::PURE_WHITE))
+            .border_color(mono_rgb(palette::BORDER_STRONG))
+            .hover(|s| {
+                s.bg(mono_rgb(palette::BG_HOVER))
+                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+            })
+            .active(|s| {
+                s.bg(mono_rgb(palette::BG_BASE))
+                    .border_color(mono_rgb(palette::BORDER_STRONG))
+            })
+            .child(mono_button_label(
+                label,
+                typography::TEXT_XS,
+                typography::LINE_HEIGHT_COMPACT,
+                true,
+            ))
+    } else {
+        base.bg(mono_rgb(palette::BG_BASE))
+            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+            .border_color(mono_rgb(palette::BG_BASE))
+            .hover(|s| {
+                s.bg(mono_rgb(palette::BG_ELEVATED))
+                    .text_color(mono_rgb(palette::PURE_WHITE))
+                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+            })
+            .active(|s| {
+                s.bg(mono_rgb(palette::BG_HOVER))
+                    .border_color(mono_rgb(palette::BORDER_STRONG))
+            })
+            .child(mono_button_label(
+                label,
+                typography::TEXT_XS,
+                typography::LINE_HEIGHT_COMPACT,
+                false,
+            ))
+    }
 }
 
 /// Compact borderless inline trigger for hover-revealed timeline action bars and dense toolbars.
@@ -379,18 +663,18 @@ pub fn mono_modal_header(
         .child(mono_ghost_button(close_id, "Esc").on_click(on_close))
 }
 
-/// Renders the unambiguous monochrome E2EE status badge across top bars, room headers, and HUDs.
+/// Renders the semantic E2EE status badge across top bars, room headers, and modals.
 pub fn mono_e2ee_badge(e2ee: E2eeBannerState) -> Div {
     let (bg, fg, border, bold, heavy_border) = e2ee_badge_palette(e2ee);
 
     let base = div()
         .px(px(spacing::SPACE_2))
         .py(px(2.0))
-        .bg(mono_rgb(bg))
-        .border_color(mono_rgb(border))
+        .bg(bg)
+        .border_color(border)
         .font_family(typography::FONT_TABULAR_MONO)
         .text_size(px(typography::TEXT_XS))
-        .text_color(mono_rgb(fg));
+        .text_color(fg);
 
     let bordered = if heavy_border {
         base.border_2()
@@ -414,16 +698,20 @@ pub fn mono_e2ee_clickable_badge(
     clickable: bool,
 ) -> Stateful<Div> {
     let (bg, fg, border, bold, heavy_border) = e2ee_badge_palette(e2ee);
+    let hover_border = match e2ee {
+        E2eeBannerState::Offline => mono_rgb(palette::BORDER_BRIGHT),
+        _ => fg,
+    };
 
     let base = div()
         .id(id.into())
         .px(px(spacing::SPACE_2))
         .py(px(2.0))
-        .bg(mono_rgb(bg))
-        .border_color(mono_rgb(border))
+        .bg(bg)
+        .border_color(border)
         .font_family(typography::FONT_TABULAR_MONO)
         .text_size(px(typography::TEXT_XS))
-        .text_color(mono_rgb(fg));
+        .text_color(fg);
 
     let bordered = if heavy_border {
         base.border_2()
@@ -440,7 +728,7 @@ pub fn mono_e2ee_clickable_badge(
     let interactive = if clickable {
         weighted
             .cursor_pointer()
-            .hover(|s| s.border_color(mono_rgb(palette::BORDER_BRIGHT)))
+            .hover(move |s| s.border_color(hover_border))
     } else {
         weighted
     };
@@ -448,65 +736,58 @@ pub fn mono_e2ee_clickable_badge(
     interactive.child(e2ee.tag())
 }
 
-fn e2ee_badge_palette(e2ee: E2eeBannerState) -> (MonoColor, MonoColor, MonoColor, bool, bool) {
+fn e2ee_badge_palette(e2ee: E2eeBannerState) -> (Rgba, Rgba, Rgba, bool, bool) {
     match e2ee {
         E2eeBannerState::Verified => (
-            palette::PURE_WHITE,
-            palette::INVERT_FG,
-            palette::BORDER_BRIGHT,
+            semantic_rgb(semantic::OK_BG),
+            semantic_rgb(semantic::OK_FG),
+            semantic_rgb(semantic::OK_BORDER),
             true,
             false,
         ),
-        E2eeBannerState::Unverified => (
-            palette::BG_ELEVATED,
-            palette::PURE_WHITE,
-            palette::BORDER_STRONG,
+        E2eeBannerState::Unverified | E2eeBannerState::Unencrypted => (
+            semantic_rgb(semantic::WARN_BG),
+            semantic_rgb(semantic::WARN_FG),
+            semantic_rgb(semantic::WARN_BORDER),
             true,
             false,
-        ),
-        E2eeBannerState::Unencrypted => (
-            palette::BG_VOID,
-            palette::PURE_WHITE,
-            palette::BORDER_BRIGHT,
-            true,
-            true,
         ),
         E2eeBannerState::Offline => (
-            palette::BG_ELEVATED,
-            palette::TEXT_MUTED,
-            palette::BORDER_SUBTLE,
+            mono_rgb(palette::BG_ELEVATED),
+            mono_rgb(palette::TEXT_MUTED),
+            mono_rgb(palette::BORDER_SUBTLE),
             false,
             false,
         ),
     }
 }
 
-/// Renders the strict monochrome Call Telemetry E2EE lock badge (`[E2EE: LOCKED]`, `[E2EE: SYNCING]`, `[E2EE: ERROR]`, `[E2EE: OFF]`).
+/// Renders the semantic Call Telemetry E2EE lock badge (`[E2EE: LOCKED]`, `[E2EE: SYNCING]`, `[E2EE: ERROR]`, `[E2EE: OFF]`).
 pub fn mono_call_e2ee_badge(status: UiCallE2eeStatus) -> Div {
     let tag = status.tag();
     let (bg, fg, border, heavy_border) = match status {
         UiCallE2eeStatus::Locked { .. } => (
-            palette::BG_ELEVATED,
-            palette::TEXT_PRIMARY,
-            palette::BORDER_STRONG,
+            semantic_rgb(semantic::OK_BG),
+            semantic_rgb(semantic::OK_FG),
+            semantic_rgb(semantic::OK_BORDER),
             false,
         ),
         UiCallE2eeStatus::NegotiatingKeys { .. } => (
-            palette::BG_ELEVATED,
-            palette::PURE_WHITE,
-            palette::BORDER_STRONG,
+            semantic_rgb(semantic::WARN_BG),
+            semantic_rgb(semantic::WARN_FG),
+            semantic_rgb(semantic::WARN_BORDER),
             false,
         ),
         UiCallE2eeStatus::Error { .. } => (
-            palette::BG_VOID,
-            palette::PURE_WHITE,
-            palette::BORDER_BRIGHT,
+            semantic_rgb(semantic::DANGER_BG),
+            semantic_rgb(semantic::DANGER_FG),
+            semantic_rgb(semantic::DANGER_BORDER),
             true,
         ),
         UiCallE2eeStatus::Unencrypted => (
-            palette::BG_VOID,
-            palette::TEXT_SECONDARY,
-            palette::BORDER_STRONG,
+            mono_rgb(palette::BG_VOID),
+            mono_rgb(palette::TEXT_SECONDARY),
+            mono_rgb(palette::BORDER_SUBTLE),
             false,
         ),
     };
@@ -514,12 +795,12 @@ pub fn mono_call_e2ee_badge(status: UiCallE2eeStatus) -> Div {
     let base = div()
         .px(px(spacing::SPACE_2))
         .py(px(2.0))
-        .bg(mono_rgb(bg))
-        .border_color(mono_rgb(border))
+        .bg(bg)
+        .border_color(border)
         .font_family(typography::FONT_TABULAR_MONO)
         .text_size(px(typography::TEXT_XS))
         .font_weight(FontWeight::BOLD)
-        .text_color(mono_rgb(fg));
+        .text_color(fg);
 
     let bordered = if heavy_border {
         base.border_2()
@@ -590,4 +871,67 @@ pub fn mono_inline_audio_badge(
     };
 
     interactive.child(label.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use ratrix_theme::SemanticHue;
+
+    use super::{call_connection_semantic_hue, classify_call_quality, CallQualityTier};
+    use crate::rtc_bridge::UiCallConnectionState;
+
+    #[test]
+    fn call_quality_classifier_maps_ping_and_packet_loss_tiers() {
+        assert_eq!(classify_call_quality(None, 0.0), CallQualityTier::Unknown);
+        assert_eq!(CallQualityTier::Unknown.semantic_hue(), None);
+
+        assert_eq!(classify_call_quality(Some(0), 0.0), CallQualityTier::Good);
+        assert_eq!(classify_call_quality(Some(79), 2.0), CallQualityTier::Good);
+        assert_eq!(CallQualityTier::Good.semantic_hue(), Some(SemanticHue::Ok));
+
+        assert_eq!(
+            classify_call_quality(Some(80), 0.0),
+            CallQualityTier::Degraded
+        );
+        assert_eq!(
+            classify_call_quality(Some(180), 2.0),
+            CallQualityTier::Degraded
+        );
+        assert_eq!(
+            CallQualityTier::Degraded.semantic_hue(),
+            Some(SemanticHue::Warn)
+        );
+
+        assert_eq!(classify_call_quality(Some(181), 0.0), CallQualityTier::Poor);
+        assert_eq!(classify_call_quality(Some(25), 2.1), CallQualityTier::Poor);
+        assert_eq!(classify_call_quality(None, 3.0), CallQualityTier::Poor);
+        assert_eq!(
+            CallQualityTier::Poor.semantic_hue(),
+            Some(SemanticHue::Danger)
+        );
+
+        // Non-finite or negative packet loss values are sanitized safely.
+        assert_eq!(
+            classify_call_quality(Some(42), f32::NAN),
+            CallQualityTier::Good
+        );
+        assert_eq!(classify_call_quality(Some(42), -1.0), CallQualityTier::Good);
+
+        assert_eq!(
+            call_connection_semantic_hue(&UiCallConnectionState::Idle),
+            None
+        );
+        assert_eq!(
+            call_connection_semantic_hue(&UiCallConnectionState::Connected),
+            Some(SemanticHue::Ok)
+        );
+        assert_eq!(
+            call_connection_semantic_hue(&UiCallConnectionState::Reconnecting),
+            Some(SemanticHue::Warn)
+        );
+        assert_eq!(
+            call_connection_semantic_hue(&UiCallConnectionState::Failed("err".to_owned())),
+            Some(SemanticHue::Danger)
+        );
+    }
 }

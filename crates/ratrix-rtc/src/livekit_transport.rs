@@ -12,7 +12,10 @@ use std::{
 use futures_util::StreamExt;
 use livekit::{
     e2ee::{
-        key_provider::{KeyProvider, KeyProviderOptions},
+        key_provider::{
+            KeyDerivationAlgorithm, KeyProvider, KeyProviderOptions, DEFAULT_FAILURE_TOLERANCE,
+            DEFAULT_RATCHET_SALT, DEFAULT_RATCHET_WINDOW_SIZE,
+        },
         E2eeOptions, EncryptionType,
     },
     id::{ParticipantIdentity, TrackSid},
@@ -39,8 +42,8 @@ use livekit::{
     DataPacket, DataPacketKind,
 };
 use ratrix_media::{
-    frame_channel, AudioChannels, EncoderBackend, FrameReceiver, FrameSender, PixelFormat,
-    RawAudioFrame, RawVideoFrame, VideoCodec, CANONICAL_AUDIO_SAMPLE_RATE_HZ,
+    frame_channel, AudioChannels, EncoderBackend, FrameReceiver, FrameSender, LinearResampler,
+    PixelFormat, RawAudioFrame, RawVideoFrame, VideoCodec, CANONICAL_AUDIO_SAMPLE_RATE_HZ,
     DEFAULT_AUDIO_QUEUE_CAPACITY, DEFAULT_VIDEO_QUEUE_CAPACITY,
 };
 use tokio::{sync::Mutex as TokioMutex, task::JoinHandle};
@@ -67,6 +70,8 @@ const AUDIO_CHUNK_FRAMES_10MS: usize = (CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize)
 const LIVEKIT_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const DATA_PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_FRAME_TIMESTAMP_STEP_US: i64 = 1_000;
+const SCREENSHARE_IDLE_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(1_000);
+const SCREENSHARE_REFRESH_MIN_GAP: Duration = Duration::from_millis(50);
 
 /// Queries `libwebrtc` for the video encoder backends compiled and available in this runtime.
 pub fn probe_livekit_runtime_encoders() -> Vec<EncoderBackend> {
@@ -223,6 +228,108 @@ impl FrameDeadlinePacer {
     }
 }
 
+/// Deterministic idle-keepalive and late-joiner refresh scheduler for `screen_video_pump`.
+///
+/// On Wayland/PipeWire, static windows stop emitting new damage frames. While live frames are
+/// flowing faster than `idle_interval`, this scheduler never fires. Once capture goes idle, it
+/// schedules a bounded ~1 Hz keepalive (or an immediate debounced refresh when a late-joining
+/// viewer connects) so `libwebrtc` can emit SPS/PPS + IDR keyframes without stalling.
+#[derive(Debug, Clone)]
+struct ScreenVideoKeepaliveState {
+    idle_interval: Duration,
+    refresh_min_gap: Duration,
+    last_sent: Option<tokio::time::Instant>,
+    pending_refresh_deadline: Option<tokio::time::Instant>,
+    has_cached_frame: bool,
+    keepalive_frames_sent: u64,
+    refresh_frames_sent: u64,
+}
+
+impl ScreenVideoKeepaliveState {
+    fn new(idle_interval: Duration, refresh_min_gap: Duration) -> Self {
+        Self {
+            idle_interval,
+            refresh_min_gap,
+            last_sent: None,
+            pending_refresh_deadline: None,
+            has_cached_frame: false,
+            keepalive_frames_sent: 0,
+            refresh_frames_sent: 0,
+        }
+    }
+
+    #[inline]
+    fn has_cached_frame(&self) -> bool {
+        self.has_cached_frame
+    }
+
+    #[inline]
+    fn on_live_frame_sent(&mut self, now: tokio::time::Instant) {
+        self.has_cached_frame = true;
+        self.last_sent = Some(now);
+        // Live frame already satisfies any pending late-joiner refresh.
+        self.pending_refresh_deadline = None;
+    }
+
+    /// Requests a late-joiner refresh at `now`.
+    ///
+    /// Returns `true` if a cached frame should be re-submitted immediately; returns `false` if
+    /// no frame is cached yet or if a frame was just sent within `refresh_min_gap` (in which case
+    /// `pending_refresh_deadline` is armed so the refresh still fires after the short gap if
+    /// capture goes static).
+    fn request_refresh(&mut self, now: tokio::time::Instant) -> bool {
+        if !self.has_cached_frame {
+            return false;
+        }
+        if let Some(last) = self.last_sent {
+            let earliest = last + self.refresh_min_gap;
+            if now < earliest {
+                self.pending_refresh_deadline = Some(earliest);
+                return false;
+            }
+        }
+        self.pending_refresh_deadline = None;
+        true
+    }
+
+    /// Returns the next timer deadline (`(instant, is_refresh)`), preferring a pending
+    /// debounced late-joiner refresh over the slower idle keepalive.
+    fn next_deadline(&self) -> Option<(tokio::time::Instant, bool)> {
+        if !self.has_cached_frame {
+            return None;
+        }
+        let idle = self.last_sent.map(|t| t + self.idle_interval);
+        match (self.pending_refresh_deadline, idle) {
+            (Some(r), Some(i)) if r <= i => Some((r, true)),
+            (Some(r), None) => Some((r, true)),
+            (_, Some(i)) => Some((i, false)),
+            (None, None) => None,
+        }
+    }
+
+    fn on_resubmit_sent(&mut self, now: tokio::time::Instant, is_refresh: bool) -> u64 {
+        self.last_sent = Some(now);
+        self.pending_refresh_deadline = None;
+        if is_refresh {
+            self.refresh_frames_sent = self.refresh_frames_sent.saturating_add(1);
+            self.refresh_frames_sent
+        } else {
+            self.keepalive_frames_sent = self.keepalive_frames_sent.saturating_add(1);
+            self.keepalive_frames_sent
+        }
+    }
+}
+
+async fn sleep_until_opt_deadline(deadline: Option<(tokio::time::Instant, bool)>) -> bool {
+    match deadline {
+        Some((at, is_refresh)) => {
+            tokio::time::sleep_until(at).await;
+            is_refresh
+        }
+        None => std::future::pending().await,
+    }
+}
+
 type RemoteStreamTaskMap = Arc<StdMutex<HashMap<(String, String), JoinHandle<()>>>>;
 
 /// Computes speaking-state transitions between `previous` and `current` remote speaker sets,
@@ -247,6 +354,48 @@ fn diff_active_speakers(
     transitions
 }
 
+/// Builds LiveKit [`KeyProviderOptions`] aligned with MatrixRTC / Element Call (`livekit-client`
+/// JS raw-key `ArrayBuffer` import).
+///
+/// `livekit 0.13` defaults `key_derivation_algorithm` to `PBKDF2`, whereas Element Call derives
+/// per-participant AES-GCM frame keys from raw 32-byte media keys using `HKDF` (HKDF-SHA256 with
+/// salt `"LKFrameEncryptionKey"`). Using `HKDF` explicitly ensures cryptographic interoperability
+/// on both send and receive.
+pub(crate) fn build_livekit_key_provider_options() -> KeyProviderOptions {
+    KeyProviderOptions {
+        ratchet_window_size: DEFAULT_RATCHET_WINDOW_SIZE,
+        ratchet_salt: DEFAULT_RATCHET_SALT.as_bytes().to_vec(),
+        failure_tolerance: DEFAULT_FAILURE_TOLERANCE,
+        key_ring_size: i32::from(LIVEKIT_KEY_RING_SIZE),
+        key_derivation_algorithm: KeyDerivationAlgorithm::HKDF,
+    }
+}
+
+/// Builds LiveKit [`RoomOptions`] matching the Matrix room's encryption state.
+///
+/// - When `enable_e2ee` is `true` (encrypted Matrix room), attaches AES-GCM frame + data-channel
+///   encryption using `key_provider`.
+/// - When `enable_e2ee` is `false` (unencrypted Matrix room), leaves `encryption = None` so
+///   Ratrix interoperates cleanly with Element Web / Element Call without `FrameCryptor` mismatch.
+pub(crate) fn build_livekit_room_options(
+    enable_e2ee: bool,
+    key_provider: Option<KeyProvider>,
+) -> RoomOptions {
+    let mut options = RoomOptions::default();
+    options.auto_subscribe = true;
+    options.adaptive_stream = true;
+    options.dynacast = true;
+    options.encryption = if enable_e2ee {
+        key_provider.map(|kp| E2eeOptions {
+            encryption_type: EncryptionType::Gcm,
+            key_provider: kp,
+        })
+    } else {
+        None
+    };
+    options
+}
+
 /// Production [`RtcTransport`] backed by `livekit` (`0.13`, Apache-2.0).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LiveKitTransport;
@@ -264,33 +413,28 @@ impl RtcTransport for LiveKitTransport {
     > {
         ensure_rustls_crypto_provider();
 
+        let enable_e2ee = req.enable_e2ee;
         let local_key_index = req.local_key_index;
         let local_key = Zeroizing::new(std::mem::take(&mut req.local_key));
-        let key_provider = KeyProvider::new(KeyProviderOptions {
-            ratchet_window_size: 16,
-            key_ring_size: i32::from(LIVEKIT_KEY_RING_SIZE),
-            ..Default::default()
-        });
-        let local_identity = ParticipantIdentity(req.local_sfu_identity.clone());
-        if !key_provider.set_key(
-            &local_identity,
-            i32::from(local_key_index),
-            (*local_key).clone(),
-        ) {
-            return Err(RtcError::E2ee(format!(
-                "KeyProvider rejected initial local key index {local_key_index} for `{}`",
-                req.local_sfu_identity
-            )));
-        }
+        let key_provider = if enable_e2ee {
+            let kp = KeyProvider::new(build_livekit_key_provider_options());
+            let local_identity = ParticipantIdentity(req.local_sfu_identity.clone());
+            if !kp.set_key(
+                &local_identity,
+                i32::from(local_key_index),
+                (*local_key).clone(),
+            ) {
+                return Err(RtcError::E2ee(format!(
+                    "KeyProvider rejected initial local key index {local_key_index} for `{}`",
+                    req.local_sfu_identity
+                )));
+            }
+            Some(kp)
+        } else {
+            None
+        };
 
-        let mut options = RoomOptions::default();
-        options.auto_subscribe = true;
-        options.adaptive_stream = true;
-        options.dynacast = true;
-        options.encryption = Some(E2eeOptions {
-            encryption_type: EncryptionType::Gcm,
-            key_provider: key_provider.clone(),
-        });
+        let options = build_livekit_room_options(enable_e2ee, key_provider.clone());
 
         let (room, mut lk_events) = Room::connect(&req.sfu_url, &req.jwt, options)
             .await
@@ -298,7 +442,7 @@ impl RtcTransport for LiveKitTransport {
         let req_local_identity = req.local_sfu_identity.clone();
         drop(req);
 
-        if !room.e2ee_manager().is_dc_encryption_enabled() {
+        if enable_e2ee && !room.e2ee_manager().is_dc_encryption_enabled() {
             let _ = room.close().await;
             return Err(RtcError::E2ee(
                 "LiveKit room-level data-channel encryption failed to initialize".to_owned(),
@@ -306,27 +450,32 @@ impl RtcTransport for LiveKitTransport {
         }
 
         let actual_identity = room.local_participant().identity().to_string();
-        if actual_identity != req_local_identity {
-            // Re-install our local E2EE key under the server-confirmed participant identity too.
-            if !key_provider.set_key(
-                &ParticipantIdentity(actual_identity.clone()),
-                i32::from(local_key_index),
-                (*local_key).clone(),
-            ) {
-                let _ = room.close().await;
-                return Err(RtcError::E2ee(format!(
-                    "KeyProvider rejected local key index {local_key_index} for confirmed identity `{actual_identity}`"
-                )));
+        if let Some(ref kp) = key_provider {
+            if actual_identity != req_local_identity {
+                // Re-install our local E2EE key under the server-confirmed participant identity too.
+                if !kp.set_key(
+                    &ParticipantIdentity(actual_identity.clone()),
+                    i32::from(local_key_index),
+                    (*local_key).clone(),
+                ) {
+                    let _ = room.close().await;
+                    return Err(RtcError::E2ee(format!(
+                        "KeyProvider rejected local key index {local_key_index} for confirmed identity `{actual_identity}`"
+                    )));
+                }
             }
         }
         let e2ee_key_lock = TokioMutex::new((i32::from(local_key_index), local_key));
         tracing::info!(
             participant_id = %actual_identity,
+            e2ee_enabled = enable_e2ee,
+            e2ee_kdf = if enable_e2ee { "HKDF" } else { "None" },
             "LiveKit room connected"
         );
 
         let (evt_tx, evt_rx) = flume::bounded::<TransportEvent>(256);
         let remote_stream_tasks: RemoteStreamTaskMap = Arc::new(StdMutex::new(HashMap::new()));
+        let screen_video_refresh_notify = Arc::new(tokio::sync::Notify::new());
 
         // Emit participants that were already connected before we joined.
         for (pid, participant) in room.remote_participants() {
@@ -349,21 +498,26 @@ impl RtcTransport for LiveKitTransport {
         }
 
         let remote_stream_tasks_ev = Arc::clone(&remote_stream_tasks);
+        let screen_video_refresh_ev = Arc::clone(&screen_video_refresh_notify);
         let event_task = tokio::spawn(async move {
             let mut sent_disconnected = false;
             let mut active_speakers = BTreeSet::<String>::new();
             while let Some(ev) = lk_events.recv().await {
                 match ev {
                     RoomEvent::ParticipantConnected(p) => {
+                        let pid = p.identity().to_string();
+                        tracing::info!(participant_id = %pid, "LiveKit remote participant connected");
+                        screen_video_refresh_ev.notify_one();
                         let _ = evt_tx
                             .send_async(TransportEvent::ParticipantConnected {
-                                participant_id: p.identity().to_string(),
+                                participant_id: pid,
                                 display_name: non_empty(p.name()),
                             })
                             .await;
                     }
                     RoomEvent::ParticipantDisconnected(p) => {
                         let pid = p.identity().to_string();
+                        tracing::info!(participant_id = %pid, "LiveKit remote participant disconnected");
                         active_speakers.remove(&pid);
                         abort_participant_remote_streams(&remote_stream_tasks_ev, &pid);
                         let _ = evt_tx
@@ -377,14 +531,25 @@ impl RtcTransport for LiveKitTransport {
                         publication,
                         participant,
                     } => {
-                        forward_subscribed_track(
-                            participant.identity().to_string(),
-                            publication.sid().to_string(),
-                            publication.source(),
+                        let pid = participant.identity().to_string();
+                        let tid = publication.sid().to_string();
+                        let source = publication.source();
+                        tracing::info!(
+                            participant_id = %pid,
+                            track_id = %tid,
+                            source = ?source,
+                            encryption_type = ?publication.encryption_type(),
+                            "LiveKit remote track subscribed"
+                        );
+                        forward_subscribed_track_async(
+                            pid,
+                            tid,
+                            source,
                             track,
                             &evt_tx,
                             &remote_stream_tasks_ev,
-                        );
+                        )
+                        .await;
                     }
                     RoomEvent::TrackUnsubscribed {
                         track,
@@ -393,6 +558,12 @@ impl RtcTransport for LiveKitTransport {
                     } => {
                         let pid = participant.identity().to_string();
                         let tid = publication.sid().to_string();
+                        tracing::info!(
+                            participant_id = %pid,
+                            track_id = %tid,
+                            source = ?publication.source(),
+                            "LiveKit remote track unsubscribed"
+                        );
                         abort_remote_stream_task(&remote_stream_tasks_ev, &pid, &tid);
                         match track {
                             RemoteTrack::Audio(_) => {
@@ -462,6 +633,19 @@ impl RtcTransport for LiveKitTransport {
                         let pid = participant.identity().to_string();
                         let state_label = format!("{state:?}");
                         let encrypted_ok = state_label == "Ok" || state_label == "KeyRatcheted";
+                        if encrypted_ok {
+                            tracing::info!(
+                                participant_id = %pid,
+                                state = %state_label,
+                                "LiveKit E2EE frame cryptor state OK"
+                            );
+                        } else {
+                            tracing::warn!(
+                                participant_id = %pid,
+                                state = %state_label,
+                                "LiveKit E2EE frame cryptor error or missing key"
+                            );
+                        }
                         let _ = evt_tx
                             .send_async(TransportEvent::E2eeTrackStateChanged {
                                 participant_id: pid,
@@ -500,6 +684,7 @@ impl RtcTransport for LiveKitTransport {
                         let _ = evt_tx.send_async(TransportEvent::Reconnected).await;
                     }
                     RoomEvent::Disconnected { reason } => {
+                        tracing::info!(reason = ?reason, "LiveKit room disconnected");
                         abort_all_remote_streams(&remote_stream_tasks_ev);
                         let _ = evt_tx
                             .send_async(TransportEvent::Disconnected {
@@ -533,6 +718,7 @@ impl RtcTransport for LiveKitTransport {
             screen_video_track: None,
             screen_video_pub_sid: None,
             screen_video_pump: None,
+            screen_video_refresh_notify,
             screen_audio_track: None,
             screen_audio_pub_sid: None,
             screen_audio_pump: None,
@@ -546,7 +732,7 @@ impl RtcTransport for LiveKitTransport {
 
 struct LiveKitSession {
     room: Arc<Room>,
-    key_provider: KeyProvider,
+    key_provider: Option<KeyProvider>,
     local_identity: String,
     /// Serializes `KeyProvider::set_key`, `reassert_local_key_index`, local `FrameCryptor`
     /// key-index updates, and `publish_data` so remote key installs never race data-channel
@@ -558,6 +744,7 @@ struct LiveKitSession {
     screen_video_track: Option<LocalVideoTrack>,
     screen_video_pub_sid: Option<TrackSid>,
     screen_video_pump: Option<JoinHandle<()>>,
+    screen_video_refresh_notify: Arc<tokio::sync::Notify>,
     screen_audio_track: Option<LocalAudioTrack>,
     screen_audio_pub_sid: Option<TrackSid>,
     screen_audio_pump: Option<JoinHandle<()>>,
@@ -607,8 +794,11 @@ impl RtcTransportSession for LiveKitSession {
         key: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
         Box::pin(async move {
+            let Some(ref key_provider) = self.key_provider else {
+                return Ok(());
+            };
             let mut guard = self.e2ee_key_lock.lock().await;
-            let ok = self.key_provider.set_key(
+            let ok = key_provider.set_key(
                 &ParticipantIdentity(participant_identity.to_owned()),
                 i32::from(key_index),
                 key.to_vec(),
@@ -628,6 +818,12 @@ impl RtcTransportSession for LiveKitSession {
             } else {
                 self.reassert_local_key_index_locked(guard.0, &guard.1)?;
             }
+            tracing::debug!(
+                participant_identity,
+                key_index,
+                is_local = (participant_identity == self.local_identity),
+                "Installed participant E2EE key into LiveKit KeyProvider"
+            );
             Ok(())
         })
     }
@@ -638,9 +834,12 @@ impl RtcTransportSession for LiveKitSession {
         new_key: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
         Box::pin(async move {
+            let Some(ref key_provider) = self.key_provider else {
+                return Ok(());
+            };
             let mut guard = self.e2ee_key_lock.lock().await;
             let idx = i32::from(key_index);
-            let ok = self.key_provider.set_key(
+            let ok = key_provider.set_key(
                 &ParticipantIdentity(self.local_identity.clone()),
                 idx,
                 new_key.to_vec(),
@@ -709,6 +908,13 @@ impl RtcTransportSession for LiveKitSession {
 
             let (tx, rx) = frame_channel::<RawAudioFrame>(DEFAULT_AUDIO_QUEUE_CAPACITY);
             let pump = spawn_audio_frame_pump(rx, source, 1);
+
+            tracing::info!(
+                track_sid = %pub_handle.sid(),
+                profile = ?profile,
+                bitrate_bps = params.opus_bitrate_bps,
+                "Published LiveKit microphone track"
+            );
 
             self.mic_track = Some(track);
             self.mic_pub_sid = Some(pub_handle.sid());
@@ -788,61 +994,172 @@ impl RtcTransportSession for LiveKitSession {
             );
 
             let pub_opts = build_screenshare_video_publish_options(&spec.plan);
+            let room_encrypted = self.is_e2ee_enabled();
 
             tracing::info!(
+                backend = ?spec.plan.selected_encoder.backend,
                 codec = cfg.codec.label(),
+                width = init_w,
+                height = init_h,
                 fps = cfg.fps.as_u32(),
                 bitrate_bps = cfg.max_bitrate_bps,
-                backend = ?spec.plan.selected_encoder.backend,
                 simulcast = pub_opts.simulcast,
+                room_encrypted,
+                fallback_reason = ?spec.plan.fallback_reason,
                 "Publishing LiveKit screenshare video track"
             );
 
-            let pub_handle = self
+            let pub_handle = match self
                 .room
                 .local_participant()
                 .publish_track(LocalTrack::Video(track.clone()), pub_opts)
                 .await
-                .map_err(|e| {
-                    RtcError::Transport(format!("publish_screenshare_video failed: {e}"))
-                })?;
+            {
+                Ok(handle) => handle,
+                Err(e) => {
+                    track.disable();
+                    drop(track);
+                    return Err(RtcError::Transport(format!(
+                        "publish_screenshare_video failed: {e}"
+                    )));
+                }
+            };
             {
                 let guard = self.e2ee_key_lock.lock().await;
-                self.sync_local_frame_cryptors_key_index(guard.0);
+                if let Err(err) = self.reassert_local_key_index_locked(guard.0, &guard.1) {
+                    tracing::warn!(%err, key_index = guard.0, "Failed reasserting local E2EE key index after screenshare publish");
+                }
+                let updated = self.sync_local_frame_cryptors_key_index(guard.0);
+                tracing::debug!(
+                    track_sid = %pub_handle.sid(),
+                    key_index = guard.0,
+                    local_frame_cryptors_updated = updated,
+                    room_encrypted,
+                    "Synced local E2EE FrameCryptor key index for screenshare video track"
+                );
             }
 
             let resolution = cfg.resolution;
             let fps = cfg.fps.as_u32();
             let frames = spec.frames;
+            let refresh_notify = Arc::clone(&self.screen_video_refresh_notify);
 
             let pump = tokio::spawn(async move {
                 let mut pacer = FrameDeadlinePacer::new(fps);
                 let mut timestamper = MonotonicFrameTimestamper::new();
+                let mut keepalive = ScreenVideoKeepaliveState::new(
+                    SCREENSHARE_IDLE_KEEPALIVE_INTERVAL,
+                    SCREENSHARE_REFRESH_MIN_GAP,
+                );
+                let mut last_frame: Option<VideoFrame<I420Buffer>> = None;
+                let mut last_dims: Option<(u32, u32, u32, u32)> = None;
 
-                while let Some(raw) = frames.recv().await {
-                    if let Some(target) = pacer.sleep_until_target(tokio::time::Instant::now()) {
-                        tokio::time::sleep_until(target).await;
-                    }
-                    // Coalesce to newest queued frame after pacing without dropping the resting frame.
-                    let latest = match frames.recv_latest() {
-                        Ok(newer) => newer,
-                        Err(_) => raw,
-                    };
-                    let ts = timestamper.next_timestamp_us(Instant::now());
-                    let i420_opt = convert_raw_frame_to_i420(&latest, resolution);
-                    drop(latest);
-                    if let Some(i420) = i420_opt {
-                        let vf = VideoFrame {
-                            rotation: VideoRotation::VideoRotation0,
-                            timestamp_us: ts,
-                            frame_metadata: None,
-                            buffer: i420,
-                        };
-                        let _ = source.capture_frame(&vf);
-                        drop(vf);
-                        pacer.advance_after_send(tokio::time::Instant::now());
+                loop {
+                    let next_timer = keepalive.next_deadline();
+                    tokio::select! {
+                        biased;
+                        raw_opt = frames.recv() => {
+                            let Some(raw) = raw_opt else {
+                                break;
+                            };
+                            if let Some(target) = pacer.sleep_until_target(tokio::time::Instant::now()) {
+                                tokio::time::sleep_until(target).await;
+                            }
+                            // Coalesce to newest queued frame after pacing without dropping the resting frame.
+                            let latest = match frames.recv_latest() {
+                                Ok(newer) => newer,
+                                Err(_) => raw,
+                            };
+                            let src_w = latest.width();
+                            let src_h = latest.height();
+                            let src_fmt = latest.format().as_str();
+                            let i420_opt = convert_raw_frame_to_i420(&latest, resolution);
+                            drop(latest);
+                            if let Some(i420) = i420_opt {
+                                let out_w = i420.width();
+                                let out_h = i420.height();
+                                let dims = (src_w, src_h, out_w, out_h);
+                                match last_dims {
+                                    None => {
+                                        tracing::info!(
+                                            src_width = src_w,
+                                            src_height = src_h,
+                                            width = out_w,
+                                            height = out_h,
+                                            format = src_fmt,
+                                            "Local screenshare first video frame encoded"
+                                        );
+                                        last_dims = Some(dims);
+                                    }
+                                    Some((prev_sw, prev_sh, prev_ow, prev_oh)) if dims != (prev_sw, prev_sh, prev_ow, prev_oh) => {
+                                        tracing::info!(
+                                            old_src_width = prev_sw,
+                                            old_src_height = prev_sh,
+                                            old_width = prev_ow,
+                                            old_height = prev_oh,
+                                            src_width = src_w,
+                                            src_height = src_h,
+                                            width = out_w,
+                                            height = out_h,
+                                            format = src_fmt,
+                                            "Local screenshare video resolution changed mid-stream"
+                                        );
+                                        last_dims = Some(dims);
+                                    }
+                                    _ => {}
+                                }
+                                let ts = timestamper.next_timestamp_us(Instant::now());
+                                let vf = VideoFrame {
+                                    rotation: VideoRotation::VideoRotation0,
+                                    timestamp_us: ts,
+                                    frame_metadata: None,
+                                    buffer: i420,
+                                };
+                                let _ = source.capture_frame(&vf);
+                                last_frame = Some(vf);
+                                let now_tk = tokio::time::Instant::now();
+                                pacer.advance_after_send(now_tk);
+                                keepalive.on_live_frame_sent(now_tk);
+                            }
+                        }
+                        _ = refresh_notify.notified(), if keepalive.has_cached_frame() => {
+                            let now_tk = tokio::time::Instant::now();
+                            if keepalive.request_refresh(now_tk) {
+                                if let Some(ref mut vf) = last_frame {
+                                    vf.timestamp_us = timestamper.next_timestamp_us(Instant::now());
+                                    let _ = source.capture_frame(vf);
+                                    let count = keepalive.on_resubmit_sent(now_tk, true);
+                                    tracing::debug!(
+                                        refresh_count = count,
+                                        width = vf.buffer.width(),
+                                        height = vf.buffer.height(),
+                                        timestamp_us = vf.timestamp_us,
+                                        "Re-submitted cached screenshare frame for late-joiner refresh"
+                                    );
+                                }
+                            }
+                        }
+                        is_refresh = sleep_until_opt_deadline(next_timer), if next_timer.is_some() => {
+                            if let Some(ref mut vf) = last_frame {
+                                let now_tk = tokio::time::Instant::now();
+                                vf.timestamp_us = timestamper.next_timestamp_us(Instant::now());
+                                let _ = source.capture_frame(vf);
+                                let count = keepalive.on_resubmit_sent(now_tk, is_refresh);
+                                if is_refresh || count == 1 || count.is_multiple_of(30) {
+                                    tracing::debug!(
+                                        is_refresh,
+                                        count,
+                                        width = vf.buffer.width(),
+                                        height = vf.buffer.height(),
+                                        timestamp_us = vf.timestamp_us,
+                                        "Re-submitted cached screenshare frame (idle keepalive / late-joiner refresh)"
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
+                drop(last_frame);
             });
 
             self.screen_video_track = Some(track);
@@ -850,6 +1167,10 @@ impl RtcTransportSession for LiveKitSession {
             self.screen_video_pump = Some(pump);
             Ok(())
         })
+    }
+
+    fn trigger_screenshare_keyframe_refresh(&self) {
+        self.screen_video_refresh_notify.notify_one();
     }
 
     fn unpublish_screenshare_video(
@@ -1052,6 +1373,7 @@ impl RtcTransportSession for LiveKitSession {
 
     fn disconnect(&mut self) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
         Box::pin(async move {
+            tracing::info!(participant_id = %self.local_identity, "Disconnecting LiveKit room");
             if let Some(t) = self.event_task.take() {
                 t.abort();
                 let _ = tokio::time::timeout(LIVEKIT_TEARDOWN_TIMEOUT, t).await;
@@ -1107,8 +1429,11 @@ impl LiveKitSession {
         local_idx: i32,
         local_key: &[u8],
     ) -> Result<(), RtcError> {
-        if self.key_provider.get_latest_key_index() != local_idx {
-            let ok = self.key_provider.set_key(
+        let Some(ref key_provider) = self.key_provider else {
+            return Ok(());
+        };
+        if key_provider.get_latest_key_index() != local_idx {
+            let ok = key_provider.set_key(
                 &ParticipantIdentity(self.local_identity.clone()),
                 local_idx,
                 local_key.to_vec(),
@@ -1128,6 +1453,9 @@ impl LiveKitSession {
     }
 
     fn sync_local_frame_cryptors_key_index(&self, key_index: i32) -> usize {
+        if self.key_provider.is_none() {
+            return 0;
+        }
         let cryptors = self.room.e2ee_manager().frame_cryptors();
         apply_local_key_index_to_cryptors(
             &self.local_identity,
@@ -1230,14 +1558,76 @@ fn abort_participant_remote_streams(tasks: &RemoteStreamTaskMap, participant_id:
     }
 }
 
-fn forward_subscribed_track(
+/// Normalizes a decoded remote LiveKit `AudioFrame` (`i16`, arbitrary channel count and sample
+/// rate) into a canonical `48 kHz` interleaved stereo [`RawAudioFrame`].
+///
+/// - Enforces channel/sample alignment (`samples_per_channel * num_channels`).
+/// - Upmixes mono to stereo, passes stereo directly, and folds 3+ channels to stereo.
+/// - Resamples non-`48 kHz` frames via a stateful [`LinearResampler`] so sample-rate mismatches
+///   never pitch-shift or distort playback.
+pub(crate) fn normalize_remote_audio_frame(
+    data: &[i16],
+    sample_rate: u32,
+    num_channels: u32,
+    samples_per_channel: u32,
+    resampler: &mut Option<(u32, LinearResampler)>,
+    ts_us: &mut u64,
+) -> Option<RawAudioFrame> {
+    let ch = usize::try_from(num_channels).ok().filter(|&c| c > 0)?;
+    if sample_rate == 0 || data.is_empty() {
+        return None;
+    }
+    let expected = usize::try_from(samples_per_channel)
+        .ok()
+        .and_then(|n| n.checked_mul(ch))
+        .filter(|&n| n > 0)
+        .map_or(data.len(), |n| n.min(data.len()));
+    let aligned_len = (expected / ch) * ch;
+    if aligned_len == 0 {
+        return None;
+    }
+
+    let f32_samples = ratrix_media::pcm_i16_to_f32(&data[..aligned_len]);
+    let stereo_samples = match ch {
+        1 => ratrix_media::mono_to_stereo(&f32_samples),
+        2 => f32_samples,
+        _ => ratrix_media::downmix_to_stereo(&f32_samples, ch).ok()?,
+    };
+
+    let stereo_48k = if sample_rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ {
+        *resampler = None;
+        stereo_samples
+    } else {
+        let needs_new = !matches!(resampler, Some((rate, _)) if *rate == sample_rate);
+        if needs_new {
+            let r = LinearResampler::new(
+                AudioChannels::Stereo,
+                sample_rate,
+                CANONICAL_AUDIO_SAMPLE_RATE_HZ,
+            )
+            .ok()?;
+            *resampler = Some((sample_rate, r));
+        }
+        let (_, r) = resampler.as_mut()?;
+        let out = r.process(&stereo_samples).ok()?;
+        if out.is_empty() {
+            return None;
+        }
+        out
+    };
+
+    let raw = RawAudioFrame::new_48khz(AudioChannels::Stereo, stereo_48k, *ts_us).ok()?;
+    *ts_us = ts_us.saturating_add(raw.duration_us());
+    Some(raw)
+}
+
+fn build_subscribed_track_event(
     participant_id: String,
     track_id: String,
     source: TrackSource,
     track: RemoteTrack,
-    evt_tx: &flume::Sender<TransportEvent>,
     remote_stream_tasks: &RemoteStreamTaskMap,
-) {
+) -> TransportEvent {
     abort_remote_stream_task(remote_stream_tasks, &participant_id, &track_id);
     let key = (participant_id.clone(), track_id.clone());
 
@@ -1252,25 +1642,16 @@ fn forward_subscribed_track(
             );
             let handle = tokio::spawn(async move {
                 let mut ts_us = 0u64;
+                let mut resampler: Option<(u32, LinearResampler)> = None;
                 while let Some(frame) = stream.next().await {
-                    let f32_samples = ratrix_media::pcm_i16_to_f32(&frame.data);
-                    let stereo_samples = if frame.num_channels == 1 {
-                        ratrix_media::mono_to_stereo(&f32_samples)
-                    } else if frame.num_channels == 2 {
-                        f32_samples
-                    } else {
-                        match ratrix_media::downmix_to_stereo(
-                            &f32_samples,
-                            frame.num_channels as usize,
-                        ) {
-                            Ok(s) => s,
-                            Err(_) => continue,
-                        }
-                    };
-                    if let Ok(raw) =
-                        RawAudioFrame::new_48khz(AudioChannels::Stereo, stereo_samples, ts_us)
-                    {
-                        ts_us = ts_us.saturating_add(raw.duration_us());
+                    if let Some(raw) = normalize_remote_audio_frame(
+                        &frame.data,
+                        frame.sample_rate,
+                        frame.num_channels,
+                        frame.samples_per_channel,
+                        &mut resampler,
+                        &mut ts_us,
+                    ) {
                         if tx.send_drop_oldest(raw).is_err() {
                             break;
                         }
@@ -1281,21 +1662,64 @@ fn forward_subscribed_track(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(key, handle);
-            let _ = evt_tx.try_send(TransportEvent::RemoteAudioTrackSubscribed {
+            TransportEvent::RemoteAudioTrackSubscribed {
                 participant_id,
                 track_id,
                 role,
                 frames: rx,
-            });
+            }
         }
         RemoteTrack::Video(video_track) => {
             let (tx, rx) = frame_channel::<RawVideoFrame>(DEFAULT_VIDEO_QUEUE_CAPACITY);
             let mut stream = NativeVideoStream::new(video_track.rtc_track());
+            let log_pid = participant_id.clone();
+            let log_tid = track_id.clone();
             let handle = tokio::spawn(async move {
+                let mut last_dims: Option<(u32, u32)> = None;
+                let mut dropped_invalid: u64 = 0;
                 while let Some(frame) = stream.next().await {
                     if let Some(raw) = convert_livekit_video_to_raw(&frame) {
+                        let dims = (raw.width(), raw.height());
+                        match last_dims {
+                            None => {
+                                tracing::info!(
+                                    participant_id = %log_pid,
+                                    track_id = %log_tid,
+                                    source = ?source,
+                                    width = dims.0,
+                                    height = dims.1,
+                                    format = raw.format().as_str(),
+                                    "Decoded first remote video frame"
+                                );
+                                last_dims = Some(dims);
+                            }
+                            Some(prev) if prev != dims => {
+                                tracing::info!(
+                                    participant_id = %log_pid,
+                                    track_id = %log_tid,
+                                    source = ?source,
+                                    old_width = prev.0,
+                                    old_height = prev.1,
+                                    width = dims.0,
+                                    height = dims.1,
+                                    "Remote video resolution changed mid-stream"
+                                );
+                                last_dims = Some(dims);
+                            }
+                            _ => {}
+                        }
                         if tx.send_drop_oldest(raw).is_err() {
                             break;
+                        }
+                    } else {
+                        dropped_invalid = dropped_invalid.saturating_add(1);
+                        if dropped_invalid == 1 || dropped_invalid.is_multiple_of(60) {
+                            tracing::debug!(
+                                participant_id = %log_pid,
+                                track_id = %log_tid,
+                                dropped_invalid,
+                                "Skipped unconvertible remote video frame"
+                            );
                         }
                     }
                 }
@@ -1304,13 +1728,41 @@ fn forward_subscribed_track(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(key, handle);
-            let _ = evt_tx.try_send(TransportEvent::RemoteVideoTrackSubscribed {
+            TransportEvent::RemoteVideoTrackSubscribed {
                 participant_id,
                 track_id,
                 frames: rx,
-            });
+            }
         }
     }
+}
+
+fn forward_subscribed_track(
+    participant_id: String,
+    track_id: String,
+    source: TrackSource,
+    track: RemoteTrack,
+    evt_tx: &flume::Sender<TransportEvent>,
+    remote_stream_tasks: &RemoteStreamTaskMap,
+) {
+    let ev =
+        build_subscribed_track_event(participant_id, track_id, source, track, remote_stream_tasks);
+    if let Err(err) = evt_tx.try_send(ev) {
+        tracing::warn!(%err, "Dropped initial remote subscribed track event (channel full/closed)");
+    }
+}
+
+async fn forward_subscribed_track_async(
+    participant_id: String,
+    track_id: String,
+    source: TrackSource,
+    track: RemoteTrack,
+    evt_tx: &flume::Sender<TransportEvent>,
+    remote_stream_tasks: &RemoteStreamTaskMap,
+) {
+    let ev =
+        build_subscribed_track_event(participant_id, track_id, source, track, remote_stream_tasks);
+    let _ = evt_tx.send_async(ev).await;
 }
 
 fn convert_raw_frame_to_i420(
@@ -1319,7 +1771,12 @@ fn convert_raw_frame_to_i420(
 ) -> Option<I420Buffer> {
     let src_w = raw.width();
     let src_h = raw.height();
-    let (even_w, even_h) = ((src_w & !1).max(2), (src_h & !1).max(2));
+    let even_w = src_w & !1;
+    let even_h = src_h & !1;
+    if even_w < 2 || even_h < 2 {
+        return None;
+    }
+
     let mut i420 = I420Buffer::new(even_w, even_h);
     let (dst_sy, dst_su, dst_sv) = i420.strides();
     let (dst_y, dst_u, dst_v) = i420.data_mut();
@@ -1328,6 +1785,10 @@ fn convert_raw_frame_to_i420(
         PixelFormat::Bgra => {
             let src = raw.plane(0)?;
             let src_stride = raw.stride(0);
+            let min_bytes = (src_stride as usize).checked_mul(even_h as usize)?;
+            if src_stride < even_w.checked_mul(4)? || src.len() < min_bytes {
+                return None;
+            }
             yuv_helper::argb_to_i420(
                 src,
                 src_stride,
@@ -1344,11 +1805,18 @@ fn convert_raw_frame_to_i420(
         PixelFormat::Nv12 => {
             let src_y = raw.plane(0)?;
             let src_uv = raw.plane(1)?;
+            let sy = raw.stride(0);
+            let suv = raw.stride(1);
+            let min_y = (sy as usize).checked_mul(even_h as usize)?;
+            let min_uv = (suv as usize).checked_mul((even_h / 2) as usize)?;
+            if sy < even_w || suv < even_w || src_y.len() < min_y || src_uv.len() < min_uv {
+                return None;
+            }
             yuv_helper::nv12_to_i420(
                 src_y,
-                raw.stride(0),
+                sy,
                 src_uv,
-                raw.stride(1),
+                suv,
                 dst_y,
                 dst_sy,
                 dst_u,
@@ -1417,6 +1885,39 @@ fn copy_plane(
     }
 }
 
+/// Packs decoded WebRTC I420 planes into a validated even-aligned [`RawVideoFrame`].
+///
+/// Remote browser/window shares (e.g., Element Web / Chromium tab capture) can deliver odd
+/// dimensions (`1279x720`, `1365x767`) or padded plane strides; clamping downward to even
+/// dimensions (`w & !1`, `h & !1`, rejecting `< 2`) guarantees valid 4:2:0 output without
+/// dropping every frame or reading past plane bounds.
+#[allow(clippy::too_many_arguments)]
+fn pack_i420_planes_to_raw_video_frame(
+    width: u32,
+    height: u32,
+    y: &[u8],
+    sy: u32,
+    u: &[u8],
+    su: u32,
+    v: &[u8],
+    sv: u32,
+    ts_us: u64,
+) -> Option<RawVideoFrame> {
+    let even_w = width & !1;
+    let even_h = height & !1;
+    if even_w < 2 || even_h < 2 {
+        return None;
+    }
+    RawVideoFrame::from_planes(
+        PixelFormat::I420,
+        even_w,
+        even_h,
+        &[(y, sy), (u, su), (v, sv)],
+        ts_us,
+    )
+    .ok()
+}
+
 fn convert_livekit_video_to_raw(frame: &VideoFrame<BoxVideoBuffer>) -> Option<RawVideoFrame> {
     let i420 = frame.buffer.to_i420();
     let w = i420.width();
@@ -1424,7 +1925,7 @@ fn convert_livekit_video_to_raw(frame: &VideoFrame<BoxVideoBuffer>) -> Option<Ra
     let (sy, su, sv) = i420.strides();
     let (y, u, v) = i420.data();
     let ts_us = u64::try_from(frame.timestamp_us).unwrap_or(0);
-    RawVideoFrame::from_planes(PixelFormat::I420, w, h, &[(y, sy), (u, su), (v, sv)], ts_us).ok()
+    pack_i420_planes_to_raw_video_frame(w, h, y, sy, u, su, v, sv, ts_us)
 }
 
 fn extract_raw_stats(
@@ -1926,5 +2427,361 @@ mod tests {
 
         let step3 = diff_active_speakers(&mut active, BTreeSet::new());
         assert_eq!(step3, vec![("peer-b".to_owned(), false)]);
+    }
+
+    #[test]
+    fn livekit_room_options_gate_e2ee_on_room_encryption_flag() {
+        let kp = KeyProvider::new(KeyProviderOptions {
+            ratchet_window_size: 16,
+            key_ring_size: i32::from(LIVEKIT_KEY_RING_SIZE),
+            ..Default::default()
+        });
+
+        let encrypted_opts = build_livekit_room_options(true, Some(kp.clone()));
+        let e2ee = encrypted_opts
+            .encryption
+            .expect("encrypted room must enable LiveKit E2EE");
+        assert_eq!(e2ee.encryption_type, EncryptionType::Gcm);
+
+        let unencrypted_opts = build_livekit_room_options(false, Some(kp));
+        assert!(
+            unencrypted_opts.encryption.is_none(),
+            "unencrypted room must disable LiveKit FrameCryptor for Element Web interop"
+        );
+    }
+
+    #[test]
+    fn livekit_key_provider_options_use_hkdf_and_element_call_interop_defaults() {
+        let opts = build_livekit_key_provider_options();
+        assert!(
+            matches!(opts.key_derivation_algorithm, KeyDerivationAlgorithm::HKDF),
+            "MatrixRTC / Element Call interop requires HKDF (livekit default PBKDF2 causes two-way silence)"
+        );
+        assert_eq!(opts.ratchet_salt, b"LKFrameEncryptionKey");
+        assert_eq!(opts.key_ring_size, i32::from(LIVEKIT_KEY_RING_SIZE));
+        assert_eq!(opts.ratchet_window_size, 16);
+        assert_eq!(opts.failure_tolerance, -1);
+
+        let kp = KeyProvider::new(opts);
+        let room_opts = build_livekit_room_options(true, Some(kp.clone()));
+        let e2ee = room_opts
+            .encryption
+            .expect("encrypted room must attach E2eeOptions");
+        assert_eq!(e2ee.encryption_type, EncryptionType::Gcm);
+
+        // Verify local sender + remote subscriber identities and key indices match LiveKit JWT `sub`.
+        let local_id = ParticipantIdentity("@alice:localhost:bzkkkyEsqF".to_owned());
+        let remote_id = ParticipantIdentity("@bob:localhost:LTf4g1Mn1I".to_owned());
+        let local_key = vec![0xA5u8; 32];
+        let remote_key = vec![0x5Au8; 32];
+
+        assert!(kp.set_key(&local_id, 0, local_key.clone()));
+        assert_eq!(kp.get_key(&local_id, 0), Some(local_key.clone()));
+        assert_eq!(kp.get_latest_key_index(), 0);
+
+        assert!(kp.set_key(&remote_id, 0, remote_key.clone()));
+        assert_eq!(kp.get_key(&remote_id, 0), Some(remote_key));
+
+        // Ratcheting local key to index 1 keeps remote index 0 intact and advances latest index.
+        let local_key_v1 = vec![0xC3u8; 32];
+        assert!(kp.set_key(&local_id, 1, local_key_v1.clone()));
+        assert_eq!(kp.get_key(&local_id, 1), Some(local_key_v1));
+        assert_eq!(kp.get_latest_key_index(), 1);
+        assert_eq!(kp.get_key(&remote_id, 0), Some(vec![0x5Au8; 32]));
+    }
+
+    #[test]
+    fn normalize_remote_audio_frame_handles_mono_stereo_and_non_48khz_cleanly() {
+        let mut resampler = None;
+        let mut ts_us = 0u64;
+
+        // 1. Mono 48 kHz -> stereo 48 kHz with exact L == R upmix and no stride corruption.
+        let mono_48k: Vec<i16> = (0..480)
+            .map(|i| {
+                let phase = 2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 48_000.0);
+                (phase.sin() * 16_000.0).round() as i16
+            })
+            .collect();
+        let frame_mono =
+            normalize_remote_audio_frame(&mono_48k, 48_000, 1, 480, &mut resampler, &mut ts_us)
+                .expect("mono 48k frame");
+        assert_eq!(frame_mono.channels(), AudioChannels::Stereo);
+        assert_eq!(frame_mono.frame_count(), 480);
+        assert_eq!(frame_mono.samples().len(), 960);
+        for (i, pair) in frame_mono.samples().as_chunks::<2>().0.iter().enumerate() {
+            let expected = f32::from(mono_48k[i]) / 32_768.0;
+            assert!((pair[0] - expected).abs() < 1e-6);
+            assert!((pair[1] - expected).abs() < 1e-6);
+        }
+
+        // 2. Stereo 48 kHz -> preserves distinct L and R channels without swapping or clamping.
+        let mut stereo_48k = Vec::with_capacity(960);
+        for i in 0..480 {
+            let l = ((i as f32 / 480.0) * 16_000.0).round() as i16;
+            let r = -l;
+            stereo_48k.push(l);
+            stereo_48k.push(r);
+        }
+        let frame_stereo =
+            normalize_remote_audio_frame(&stereo_48k, 48_000, 2, 480, &mut resampler, &mut ts_us)
+                .expect("stereo 48k frame");
+        assert_eq!(frame_stereo.frame_count(), 480);
+        for (i, pair) in frame_stereo.samples().as_chunks::<2>().0.iter().enumerate() {
+            let exp_l = f32::from(stereo_48k[i * 2]) / 32_768.0;
+            let exp_r = f32::from(stereo_48k[i * 2 + 1]) / 32_768.0;
+            assert!((pair[0] - exp_l).abs() < 1e-6);
+            assert!((pair[1] - exp_r).abs() < 1e-6);
+        }
+
+        // 3. Non-48 kHz (16 kHz mono, 10 ms = 160 samples) -> cleanly resampled to ~480 stereo frames at 48 kHz.
+        let mut total_48k_frames = 0usize;
+        for chunk_idx in 0..4 {
+            let mono_16k: Vec<i16> = (0..160)
+                .map(|i| {
+                    let t = (chunk_idx * 160 + i) as f32 / 16_000.0;
+                    ((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 12_000.0).round() as i16
+                })
+                .collect();
+            let resampled =
+                normalize_remote_audio_frame(&mono_16k, 16_000, 1, 160, &mut resampler, &mut ts_us)
+                    .expect("resampled 16k->48k frame");
+            assert_eq!(resampled.sample_rate_hz(), 48_000);
+            assert_eq!(resampled.channels(), AudioChannels::Stereo);
+            total_48k_frames += resampled.frame_count();
+            for pair in resampled.samples().as_chunks::<2>().0 {
+                assert!(pair[0].is_finite() && pair[0].abs() <= 0.5);
+                assert!((pair[0] - pair[1]).abs() < 1e-6);
+            }
+        }
+        // 40 ms at 16 kHz -> ~1920 frames at 48 kHz (within 1 boundary frame of linear resampler).
+        assert!(
+            (1915..=1925).contains(&total_48k_frames),
+            "expected ~1920 resampled 48k frames, got {total_48k_frames}"
+        );
+
+        // 4. Degenerate 0-channel or empty frames safely return None.
+        assert!(normalize_remote_audio_frame(
+            &mono_48k,
+            48_000,
+            0,
+            480,
+            &mut resampler,
+            &mut ts_us
+        )
+        .is_none());
+        assert!(
+            normalize_remote_audio_frame(&[], 48_000, 2, 0, &mut resampler, &mut ts_us).is_none()
+        );
+    }
+
+    #[test]
+    fn screen_video_keepalive_and_late_joiner_refresh_monotonic_without_duplicating_live_frames() {
+        let mut keepalive = ScreenVideoKeepaliveState::new(
+            SCREENSHARE_IDLE_KEEPALIVE_INTERVAL,
+            SCREENSHARE_REFRESH_MIN_GAP,
+        );
+        let t0_std = Instant::now();
+        let t0_tk = tokio::time::Instant::now();
+        let mut timestamper = MonotonicFrameTimestamper::with_anchor(1_000_000, t0_std);
+
+        // Before first live frame: no idle keepalive deadline and refresh is a no-op.
+        assert!(!keepalive.has_cached_frame());
+        assert!(keepalive.next_deadline().is_none());
+        assert!(!keepalive.request_refresh(t0_tk));
+
+        // During active 30 FPS flow (10 frames), idle deadline stays 1000ms ahead -> zero duplicates.
+        let mut timestamps = Vec::new();
+        for i in 0..10u64 {
+            let delta = Duration::from_millis(33 * i);
+            let ts = timestamper.next_timestamp_us(t0_std + delta);
+            timestamps.push(ts);
+            keepalive.on_live_frame_sent(t0_tk + delta);
+            let (deadline, is_refresh) = keepalive
+                .next_deadline()
+                .expect("idle deadline armed after first frame");
+            assert!(!is_refresh);
+            assert_eq!(
+                deadline,
+                t0_tk + delta + SCREENSHARE_IDLE_KEEPALIVE_INTERVAL
+            );
+        }
+
+        // Late joiner arrives 10ms after the last live frame -> debounced to +50ms (no burst).
+        let last_live_delta = Duration::from_millis(33 * 9);
+        let join_delta = last_live_delta + Duration::from_millis(10);
+        assert!(!keepalive.request_refresh(t0_tk + join_delta));
+        let (refresh_deadline, is_refresh) = keepalive
+            .next_deadline()
+            .expect("debounced refresh deadline armed");
+        assert!(is_refresh);
+        assert_eq!(
+            refresh_deadline,
+            t0_tk + last_live_delta + SCREENSHARE_REFRESH_MIN_GAP
+        );
+
+        // Debounced refresh fires at +50ms with strictly monotonic timestamp.
+        let refresh_delta = last_live_delta + SCREENSHARE_REFRESH_MIN_GAP;
+        let ts_refresh = timestamper.next_timestamp_us(t0_std + refresh_delta);
+        timestamps.push(ts_refresh);
+        assert_eq!(keepalive.on_resubmit_sent(t0_tk + refresh_delta, true), 1);
+
+        // Screen stays static for 1000ms -> idle keepalive fires with strictly monotonic timestamp.
+        let (idle_deadline, idle_is_refresh) = keepalive.next_deadline().unwrap();
+        assert!(!idle_is_refresh);
+        assert_eq!(
+            idle_deadline,
+            t0_tk + refresh_delta + SCREENSHARE_IDLE_KEEPALIVE_INTERVAL
+        );
+        let idle_delta = refresh_delta + SCREENSHARE_IDLE_KEEPALIVE_INTERVAL;
+        let ts_idle = timestamper.next_timestamp_us(t0_std + idle_delta);
+        timestamps.push(ts_idle);
+        assert_eq!(keepalive.on_resubmit_sent(t0_tk + idle_delta, false), 1);
+
+        // Another late joiner arrives 200ms after idle keepalive -> fires immediately!
+        let immediate_delta = idle_delta + Duration::from_millis(200);
+        assert!(keepalive.request_refresh(t0_tk + immediate_delta));
+        let ts_immediate = timestamper.next_timestamp_us(t0_std + immediate_delta);
+        timestamps.push(ts_immediate);
+        assert_eq!(keepalive.on_resubmit_sent(t0_tk + immediate_delta, true), 2);
+
+        // Every emitted timestamp must be strictly positive and monotonic by >= MIN_FRAME_TIMESTAMP_STEP_US.
+        for pair in timestamps.windows(2) {
+            assert!(
+                pair[1] >= pair[0] + MIN_FRAME_TIMESTAMP_STEP_US,
+                "timestamps must stay strictly monotonic: {} -> {}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn convert_raw_frame_to_i420_and_remote_pack_handle_midstream_resize_odd_dims_and_padded_strides(
+    ) {
+        // 1. Mid-stream BGRA window resize including odd dimensions and padded stride.
+        struct BgraCase {
+            w: u32,
+            h: u32,
+            stride: u32,
+            preset: ResolutionPreset,
+            expected: (u32, u32),
+        }
+        let bgra_cases = [
+            BgraCase {
+                w: 1920,
+                h: 1080,
+                stride: 1920 * 4 + 64,
+                preset: ResolutionPreset::P1080,
+                expected: (1920, 1080),
+            },
+            BgraCase {
+                w: 1279,
+                h: 719,
+                stride: 1280 * 4 + 64,
+                preset: ResolutionPreset::P1080,
+                expected: (1278, 718),
+            },
+            BgraCase {
+                w: 643,
+                h: 361,
+                stride: 656 * 4,
+                preset: ResolutionPreset::P720,
+                expected: (642, 360),
+            },
+            BgraCase {
+                w: 2561,
+                h: 1441,
+                stride: 2564 * 4,
+                preset: ResolutionPreset::P1080,
+                expected: (1920, 1080),
+            },
+        ];
+        for BgraCase {
+            w,
+            h,
+            stride,
+            preset,
+            expected,
+        } in bgra_cases
+        {
+            let mut pixels = vec![0u8; (stride * h) as usize];
+            for row in 0..h as usize {
+                let row_start = row * stride as usize;
+                for px in 0..w as usize {
+                    let off = row_start + px * 4;
+                    pixels[off] = 40;
+                    pixels[off + 1] = 180;
+                    pixels[off + 2] = 220;
+                    pixels[off + 3] = 255;
+                }
+            }
+            let raw = RawVideoFrame::new(PixelFormat::Bgra, w, h, [stride, 0, 0], pixels, 1)
+                .expect("valid padded BGRA");
+            let i420 = convert_raw_frame_to_i420(&raw, preset).expect("BGRA -> I420");
+            assert_eq!((i420.width(), i420.height()), expected);
+            assert_eq!(i420.width() % 2, 0);
+            assert_eq!(i420.height() % 2, 0);
+        }
+
+        // 2. Degenerate 1-pixel BGRA window resize must return None (never read past buffer).
+        let tiny_w = RawVideoFrame::new(PixelFormat::Bgra, 1, 100, [4, 0, 0], vec![0xFF; 400], 2)
+            .expect("1x100 BGRA");
+        assert!(convert_raw_frame_to_i420(&tiny_w, ResolutionPreset::Native).is_none());
+        let tiny_h = RawVideoFrame::new(PixelFormat::Bgra, 100, 1, [400, 0, 0], vec![0xFF; 400], 3)
+            .expect("100x1 BGRA");
+        assert!(convert_raw_frame_to_i420(&tiny_h, ResolutionPreset::Native).is_none());
+
+        // 3. Padded NV12 and I420 frames convert and downscale cleanly.
+        let nv12_y = vec![120u8; 192 * 100];
+        let nv12_uv = vec![128u8; 192 * 50];
+        let nv12_raw = RawVideoFrame::from_planes(
+            PixelFormat::Nv12,
+            160,
+            100,
+            &[(&nv12_y, 192), (&nv12_uv, 192)],
+            4,
+        )
+        .expect("padded NV12");
+        let nv12_out =
+            convert_raw_frame_to_i420(&nv12_raw, ResolutionPreset::Native).expect("NV12 -> I420");
+        assert_eq!((nv12_out.width(), nv12_out.height()), (160, 100));
+
+        let i420_y = vec![90u8; 256 * 120];
+        let i420_u = vec![110u8; 128 * 60];
+        let i420_v = vec![140u8; 128 * 60];
+        let i420_raw = RawVideoFrame::from_planes(
+            PixelFormat::I420,
+            200,
+            120,
+            &[(&i420_y, 256), (&i420_u, 128), (&i420_v, 128)],
+            5,
+        )
+        .expect("padded I420");
+        let i420_out =
+            convert_raw_frame_to_i420(&i420_raw, ResolutionPreset::Native).expect("I420 copy");
+        assert_eq!((i420_out.width(), i420_out.height()), (200, 120));
+        assert_eq!(i420_out.data().0[0], 90);
+        assert_eq!(i420_out.data().1[0], 110);
+        assert_eq!(i420_out.data().2[0], 140);
+
+        // 4. Remote browser screenshare with odd dimensions (e.g. Element Web 1279x720 / 1365x767)
+        //    and padded strides packs cleanly into even I420 RawVideoFrame instead of dropping!
+        let rw = 1279u32;
+        let rh = 719u32;
+        let rsy = 1280u32;
+        let rsuv = 640u32;
+        let ry = vec![77u8; (rsy * rh) as usize];
+        let ru = vec![111u8; (rsuv * rh.div_ceil(2)) as usize];
+        let rv = vec![144u8; (rsuv * rh.div_ceil(2)) as usize];
+        let packed =
+            pack_i420_planes_to_raw_video_frame(rw, rh, &ry, rsy, &ru, rsuv, &rv, rsuv, 999)
+                .expect("odd remote I420 must clamp to even cleanly");
+        assert_eq!((packed.width(), packed.height()), (1278, 718));
+        assert_eq!(packed.plane(0).unwrap()[0], 77);
+        assert_eq!(packed.plane(1).unwrap()[0], 111);
+        assert_eq!(packed.plane(2).unwrap()[0], 144);
+        assert!(
+            pack_i420_planes_to_raw_video_frame(1, 10, &ry, 16, &ru, 8, &rv, 8, 1000).is_none()
+        );
     }
 }

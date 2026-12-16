@@ -145,6 +145,15 @@ pub(crate) async fn open_screencast_portal(
         }
     };
 
+    tracing::info!(
+        node_id,
+        source_kind = ?source_kind,
+        width = ?width,
+        height = ?height,
+        has_restore_token = restore_token.is_some(),
+        "XDG ScreenCast portal session started"
+    );
+
     Ok(PortalScreenCastLease {
         pw_fd,
         node_id,

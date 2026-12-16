@@ -720,6 +720,14 @@ pub fn plan_quick_switcher_activation(
     item: &QuickSwitcherItem,
     join_voice: bool,
 ) -> QuickSwitcherActivationPlan {
+    plan_quick_switcher_activation_with_call_state(item, join_voice, false)
+}
+
+pub fn plan_quick_switcher_activation_with_call_state(
+    item: &QuickSwitcherItem,
+    join_voice: bool,
+    call_active: bool,
+) -> QuickSwitcherActivationPlan {
     match item.kind {
         QuickSwitcherKind::Home => QuickSwitcherActivationPlan {
             core_commands: vec![CoreCommand::SelectSpace(SYNTHETIC_DM_SPACE_ID.to_owned())],
@@ -781,13 +789,14 @@ pub fn plan_quick_switcher_activation(
                 });
             }
             cmds.push(CoreCommand::SelectRoom(item.id.clone()));
-            let rtc_command = if join_voice && !item.is_invited && !item.is_live_voice_call {
-                Some(RtcViewCommand::JoinCall {
-                    room_id: item.id.clone(),
-                })
-            } else {
-                None
-            };
+            let rtc_command =
+                if join_voice && !call_active && !item.is_invited && !item.is_live_voice_call {
+                    Some(RtcViewCommand::JoinCall {
+                        room_id: item.id.clone(),
+                    })
+                } else {
+                    None
+                };
             QuickSwitcherActivationPlan {
                 core_commands: cmds,
                 rtc_command,
@@ -1309,5 +1318,40 @@ mod tests {
                 room_id: "!vc:hs".to_owned()
             })
         );
+    }
+
+    #[test]
+    fn quick_switcher_blocks_voice_join_while_already_in_any_call() {
+        use super::plan_quick_switcher_activation_with_call_state;
+
+        let voice = crate::quick_jump::QuickSwitcherItem {
+            id: "!other_vc:hs".to_owned(),
+            kind: QuickSwitcherKind::VoiceChannel,
+            name: "Other Voice".to_owned(),
+            subtitle: None,
+            parent_space_id: Some("!s1:hs".to_owned()),
+            parent_space_name: None,
+            parent_space_code: None,
+            unread_count: 0,
+            mention_count: 0,
+            has_draft: false,
+            is_invited: false,
+            is_active: false,
+            is_encrypted: true,
+            active_voice_participants: 0,
+            is_live_voice_call: false,
+            recent_rank: None,
+        };
+
+        let idle_plan = plan_quick_switcher_activation_with_call_state(&voice, true, false);
+        assert_eq!(
+            idle_plan.rtc_command,
+            Some(RtcViewCommand::JoinCall {
+                room_id: "!other_vc:hs".to_owned()
+            })
+        );
+
+        let active_call_plan = plan_quick_switcher_activation_with_call_state(&voice, true, true);
+        assert_eq!(active_call_plan.rtc_command, None);
     }
 }

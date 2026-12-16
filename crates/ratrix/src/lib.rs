@@ -3,6 +3,7 @@
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 compile_error!("Ratrix targets Linux and Windows desktop platforms only.");
 
+pub mod logging;
 #[path = "desktop/media_host.rs"]
 pub mod media_host;
 pub mod prefs;

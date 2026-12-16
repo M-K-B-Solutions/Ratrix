@@ -21,6 +21,7 @@ use std::{
 };
 
 use ashpd::desktop::{screencast::Screencast, Session};
+use futures_util::StreamExt;
 use pipewire as pw;
 use pw::{
     context::ContextRc,
@@ -122,7 +123,21 @@ struct PipeWireSessionController {
     stop_flag: Arc<AtomicBool>,
     stop_sent: Arc<AtomicBool>,
     join_handle: Mutex<Option<JoinHandle<()>>>,
-    portal_session: tokio::sync::Mutex<Option<Session<Screencast>>>,
+    portal_close_tx: Mutex<Option<tokio::sync::oneshot::Sender<&'static str>>>,
+    portal_session_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl PipeWireSessionController {
+    fn trigger_portal_close(&self, context: &'static str) {
+        if let Some(tx) = self
+            .portal_close_tx
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+        {
+            let _ = tx.send(context);
+        }
+    }
 }
 
 impl SessionController for PipeWireSessionController {
@@ -140,6 +155,7 @@ impl SessionController for PipeWireSessionController {
         if let Some(handle) = handle {
             let _ = handle.join();
         }
+        self.trigger_portal_close("stop_blocking");
     }
 
     fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = Result<(), MediaError>> + Send + '_>> {
@@ -186,8 +202,17 @@ impl SessionController for PipeWireSessionController {
                     }
                 }
             }
-            if let Some(session) = self.portal_session.lock().await.take() {
-                close_portal_session_bounded(session, "stop_async").await;
+            self.trigger_portal_close("stop_async");
+            if let Some(task) = self.portal_session_task.lock().await.take() {
+                if tokio::time::timeout(PW_STOP_TIMEOUT + Duration::from_millis(250), task)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        stream_kind = self.stream_kind,
+                        "Timed out waiting for XDG ScreenCast portal session watcher exit"
+                    );
+                }
             }
             tracing::info!(
                 stream_kind = self.stream_kind,
@@ -202,16 +227,7 @@ impl SessionController for PipeWireSessionController {
 impl Drop for PipeWireSessionController {
     fn drop(&mut self) {
         self.signal_stop();
-        if let Some(session) = self
-            .portal_session
-            .try_lock()
-            .ok()
-            .and_then(|mut guard| guard.take())
-        {
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn(close_portal_session_bounded(session, "drop"));
-            }
-        }
+        self.trigger_portal_close("drop");
     }
 }
 
@@ -306,13 +322,53 @@ impl ScreenCaptureSource for LinuxScreenCapture {
             }
         }
 
+        let (portal_close_tx, portal_close_rx) = tokio::sync::oneshot::channel::<&'static str>();
+        let portal_session = lease.session;
+        let ctrl_tx_closed = Arc::clone(&ctrl_tx);
+        let stop_flag_closed = Arc::clone(&stop_flag);
+        let stop_sent_closed = Arc::clone(&stop_sent);
+        let portal_session_task = tokio::spawn(async move {
+            let mut closed_stream = match portal_session.receive_closed().await {
+                Ok(stream) => Some(stream),
+                Err(err) => {
+                    tracing::debug!(
+                        %err,
+                        "Unable to subscribe to XDG ScreenCast Session.Closed signal; relying on PipeWire stream state"
+                    );
+                    None
+                }
+            };
+            let close_ctx = tokio::select! {
+                biased;
+                reason_res = portal_close_rx => reason_res.unwrap_or("drop"),
+                maybe_details = async {
+                    match closed_stream.as_mut() {
+                        Some(stream) => stream.next().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(details) = maybe_details {
+                        tracing::info!(
+                            detail_keys = ?details.keys().collect::<Vec<_>>(),
+                            "XDG ScreenCast portal Session.Closed received; stopping PipeWire capture"
+                        );
+                        send_pw_stop_once(&ctrl_tx_closed, &stop_flag_closed, &stop_sent_closed);
+                    }
+                    "external_portal_closed"
+                }
+            };
+            drop(closed_stream);
+            close_portal_session_bounded(portal_session, close_ctx).await;
+        });
+
         let controller = PipeWireSessionController {
             stream_kind: "video",
             ctrl_tx,
             stop_flag,
             stop_sent,
             join_handle: Mutex::new(Some(join_handle)),
-            portal_session: tokio::sync::Mutex::new(Some(lease.session)),
+            portal_close_tx: Mutex::new(Some(portal_close_tx)),
+            portal_session_task: tokio::sync::Mutex::new(Some(portal_session_task)),
         };
 
         Ok(ScreenCaptureSession::new(
@@ -459,12 +515,17 @@ fn run_video_loop(
             }
         })
         .param_changed(|stream, user_data, id, param| {
-            let Some(param) = param else {
-                return;
-            };
             if id != ParamType::Format.as_raw() {
                 return;
             }
+            let Some(param) = param else {
+                let mut state = user_data.borrow_mut();
+                if state.negotiated {
+                    tracing::debug!("PipeWire video stream format cleared during renegotiation");
+                    state.negotiated = false;
+                }
+                return;
+            };
             let Ok((media_type, media_subtype)) = format_utils::parse_format(param) else {
                 return;
             };
@@ -473,11 +534,47 @@ fn run_video_loop(
             }
 
             let mut state = user_data.borrow_mut();
+            let prev = if state.negotiated {
+                Some((
+                    state.info.size().width,
+                    state.info.size().height,
+                    state.info.format(),
+                ))
+            } else {
+                None
+            };
             if let Err(err) = state.info.parse(param) {
                 tracing::warn!(?err, "Failed to parse negotiated PipeWire VideoInfoRaw");
                 return;
             }
             state.negotiated = true;
+            let new_w = state.info.size().width;
+            let new_h = state.info.size().height;
+            let new_fmt = state.info.format();
+            match prev {
+                None => {
+                    tracing::info!(
+                        width = new_w,
+                        height = new_h,
+                        format = ?new_fmt,
+                        "PipeWire video stream format negotiated"
+                    );
+                }
+                Some((old_w, old_h, old_fmt))
+                    if old_w != new_w || old_h != new_h || old_fmt != new_fmt =>
+                {
+                    tracing::info!(
+                        old_width = old_w,
+                        old_height = old_h,
+                        old_format = ?old_fmt,
+                        width = new_w,
+                        height = new_h,
+                        format = ?new_fmt,
+                        "PipeWire video stream resized/renegotiated mid-stream"
+                    );
+                }
+                _ => {}
+            }
 
             // Guard 3: explicitly negotiate CPU-mappable buffer types (MemFd | MemPtr) in
             // SPA_PARAM_Buffers so Wayland compositors do not deliver unmappable DMA-BUF-only frames.
@@ -685,6 +782,318 @@ fn build_cpu_mappable_buffers_pod() -> Result<Vec<u8>, String> {
         .map_err(|err| format!("{err:?}"))
 }
 
+fn pack_rows_tightly(
+    src: &[u8],
+    src_stride: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> Option<Vec<u8>> {
+    if rows == 0 || row_bytes == 0 || src_stride < row_bytes {
+        return None;
+    }
+    let min_required = (rows - 1).checked_mul(src_stride)?.checked_add(row_bytes)?;
+    if src.len() < min_required {
+        return None;
+    }
+    let total = row_bytes.checked_mul(rows)?;
+    let mut out = Vec::with_capacity(total);
+    for r in 0..rows {
+        let start = r * src_stride;
+        out.extend_from_slice(&src[start..start + row_bytes]);
+    }
+    Some(out)
+}
+
+fn extract_bgra_frame_from_chunk(
+    width: u32,
+    height: u32,
+    raw_stride: u32,
+    slice: &[u8],
+    timestamp_us: u64,
+) -> Option<RawVideoFrame> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let row_bytes = width.checked_mul(4)?;
+    let stride = if raw_stride == 0 {
+        row_bytes
+    } else {
+        raw_stride
+    };
+    if stride < row_bytes {
+        return None;
+    }
+    let full_len = (stride as usize).checked_mul(height as usize)?;
+    if slice.len() >= full_len {
+        // Downstream `libyuv::argb_to_i420` ignores byte 3 (`A`/`X`) and
+        // `VideoViewport::convert_frame_to_render_image` enforces `px[3] = 0xFF`, so no
+        // per-pixel BGRx alpha sweep is needed on the PipeWire capture thread.
+        RawVideoFrame::new(
+            PixelFormat::Bgra,
+            width,
+            height,
+            [stride, 0, 0],
+            slice[..full_len].to_vec(),
+            timestamp_us,
+        )
+        .ok()
+    } else {
+        let packed =
+            pack_rows_tightly(slice, stride as usize, row_bytes as usize, height as usize)?;
+        RawVideoFrame::new(
+            PixelFormat::Bgra,
+            width,
+            height,
+            [row_bytes, 0, 0],
+            packed,
+            timestamp_us,
+        )
+        .ok()
+    }
+}
+
+fn extract_nv12_multi_plane_frame(
+    width: u32,
+    height: u32,
+    y_slice: &[u8],
+    raw_s0: u32,
+    uv_slice: &[u8],
+    raw_s1: u32,
+    timestamp_us: u64,
+) -> Option<RawVideoFrame> {
+    let even_w = width & !1;
+    let even_h = height & !1;
+    if even_w < 2 || even_h < 2 {
+        return None;
+    }
+    let s0 = if raw_s0 == 0 { width } else { raw_s0 };
+    let s1 = if raw_s1 == 0 { width } else { raw_s1 };
+    if s0 < even_w || s1 < even_w {
+        return None;
+    }
+    let y_need = (s0 as usize).checked_mul(even_h as usize)?;
+    let uv_rows = (even_h / 2) as usize;
+    let uv_need = (s1 as usize).checked_mul(uv_rows)?;
+    if y_slice.len() >= y_need && uv_slice.len() >= uv_need {
+        RawVideoFrame::from_planes(
+            PixelFormat::Nv12,
+            even_w,
+            even_h,
+            &[(&y_slice[..y_need], s0), (&uv_slice[..uv_need], s1)],
+            timestamp_us,
+        )
+        .ok()
+    } else {
+        let y_packed = pack_rows_tightly(y_slice, s0 as usize, even_w as usize, even_h as usize)?;
+        let uv_packed = pack_rows_tightly(uv_slice, s1 as usize, even_w as usize, uv_rows)?;
+        RawVideoFrame::from_planes(
+            PixelFormat::Nv12,
+            even_w,
+            even_h,
+            &[(&y_packed, even_w), (&uv_packed, even_w)],
+            timestamp_us,
+        )
+        .ok()
+    }
+}
+
+fn extract_nv12_single_plane_frame(
+    width: u32,
+    height: u32,
+    raw_stride: u32,
+    slice: &[u8],
+    timestamp_us: u64,
+) -> Option<RawVideoFrame> {
+    let even_w = width & !1;
+    let even_h = height & !1;
+    if even_w < 2 || even_h < 2 {
+        return None;
+    }
+    let stride = if raw_stride == 0 { width } else { raw_stride };
+    if stride < even_w {
+        return None;
+    }
+    let stride_usize = stride as usize;
+    let uv_rows = (even_h / 2) as usize;
+    let uv_off_full = stride_usize.checked_mul(height as usize)?;
+    let uv_min_bytes = (uv_rows - 1)
+        .checked_mul(stride_usize)?
+        .checked_add(even_w as usize)?;
+
+    if height == even_h {
+        let full_len = uv_off_full.checked_add(stride_usize.checked_mul(uv_rows)?)?;
+        if slice.len() >= full_len {
+            return RawVideoFrame::new(
+                PixelFormat::Nv12,
+                even_w,
+                even_h,
+                [stride, stride, 0],
+                slice[..full_len].to_vec(),
+                timestamp_us,
+            )
+            .ok();
+        }
+    }
+
+    let uv_offset = if slice.len() >= uv_off_full.saturating_add(uv_min_bytes) {
+        uv_off_full
+    } else {
+        let uv_off_even = stride_usize.checked_mul(even_h as usize)?;
+        if slice.len() >= uv_off_even.saturating_add(uv_min_bytes) {
+            uv_off_even
+        } else {
+            return None;
+        }
+    };
+    let y_slice = slice.get(..uv_offset)?;
+    let uv_slice = slice.get(uv_offset..)?;
+    extract_nv12_multi_plane_frame(
+        even_w,
+        even_h,
+        y_slice,
+        stride,
+        uv_slice,
+        stride,
+        timestamp_us,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_i420_multi_plane_frame(
+    width: u32,
+    height: u32,
+    y_slice: &[u8],
+    raw_s0: u32,
+    u_slice: &[u8],
+    raw_s1: u32,
+    v_slice: &[u8],
+    raw_s2: u32,
+    timestamp_us: u64,
+) -> Option<RawVideoFrame> {
+    let even_w = width & !1;
+    let even_h = height & !1;
+    if even_w < 2 || even_h < 2 {
+        return None;
+    }
+    let half_w = even_w / 2;
+    let half_h = (even_h / 2) as usize;
+    let s0 = if raw_s0 == 0 { width } else { raw_s0 };
+    let default_uv = width.div_ceil(2);
+    let s1 = if raw_s1 == 0 { default_uv } else { raw_s1 };
+    let s2 = if raw_s2 == 0 { default_uv } else { raw_s2 };
+    if s0 < even_w || s1 < half_w || s2 < half_w {
+        return None;
+    }
+    let y_need = (s0 as usize).checked_mul(even_h as usize)?;
+    let u_need = (s1 as usize).checked_mul(half_h)?;
+    let v_need = (s2 as usize).checked_mul(half_h)?;
+    if y_slice.len() >= y_need && u_slice.len() >= u_need && v_slice.len() >= v_need {
+        RawVideoFrame::from_planes(
+            PixelFormat::I420,
+            even_w,
+            even_h,
+            &[
+                (&y_slice[..y_need], s0),
+                (&u_slice[..u_need], s1),
+                (&v_slice[..v_need], s2),
+            ],
+            timestamp_us,
+        )
+        .ok()
+    } else {
+        let y_packed = pack_rows_tightly(y_slice, s0 as usize, even_w as usize, even_h as usize)?;
+        let u_packed = pack_rows_tightly(u_slice, s1 as usize, half_w as usize, half_h)?;
+        let v_packed = pack_rows_tightly(v_slice, s2 as usize, half_w as usize, half_h)?;
+        RawVideoFrame::from_planes(
+            PixelFormat::I420,
+            even_w,
+            even_h,
+            &[
+                (&y_packed, even_w),
+                (&u_packed, half_w),
+                (&v_packed, half_w),
+            ],
+            timestamp_us,
+        )
+        .ok()
+    }
+}
+
+fn extract_i420_single_plane_frame(
+    width: u32,
+    height: u32,
+    raw_y_stride: u32,
+    slice: &[u8],
+    timestamp_us: u64,
+) -> Option<RawVideoFrame> {
+    let even_w = width & !1;
+    let even_h = height & !1;
+    if even_w < 2 || even_h < 2 {
+        return None;
+    }
+    let y_stride = if raw_y_stride == 0 {
+        width
+    } else {
+        raw_y_stride
+    };
+    let uv_stride = y_stride.div_ceil(2);
+    let half_w = even_w / 2;
+    let half_h = (even_h / 2) as usize;
+    if y_stride < even_w || uv_stride < half_w {
+        return None;
+    }
+
+    let y_stride_usize = y_stride as usize;
+    let uv_stride_usize = uv_stride as usize;
+    let full_chroma_rows = height.div_ceil(2) as usize;
+    let u_off_full = y_stride_usize.checked_mul(height as usize)?;
+    let v_off_full = u_off_full.checked_add(uv_stride_usize.checked_mul(full_chroma_rows)?)?;
+    let v_min_bytes = (half_h - 1)
+        .checked_mul(uv_stride_usize)?
+        .checked_add(half_w as usize)?;
+
+    if height == even_h {
+        let full_len = v_off_full.checked_add(uv_stride_usize.checked_mul(half_h)?)?;
+        if slice.len() >= full_len {
+            return RawVideoFrame::new(
+                PixelFormat::I420,
+                even_w,
+                even_h,
+                [y_stride, uv_stride, uv_stride],
+                slice[..full_len].to_vec(),
+                timestamp_us,
+            )
+            .ok();
+        }
+    }
+
+    let (u_off, v_off) = if slice.len() >= v_off_full.saturating_add(v_min_bytes) {
+        (u_off_full, v_off_full)
+    } else {
+        let u_off_even = y_stride_usize.checked_mul(even_h as usize)?;
+        let v_off_even = u_off_even.checked_add(uv_stride_usize.checked_mul(half_h)?)?;
+        if slice.len() >= v_off_even.saturating_add(v_min_bytes) {
+            (u_off_even, v_off_even)
+        } else {
+            return None;
+        }
+    };
+    let y_slice = slice.get(..u_off)?;
+    let u_slice = slice.get(u_off..v_off)?;
+    let v_slice = slice.get(v_off..)?;
+    extract_i420_multi_plane_frame(
+        even_w,
+        even_h,
+        y_slice,
+        y_stride,
+        u_slice,
+        uv_stride,
+        v_slice,
+        uv_stride,
+        timestamp_us,
+    )
+}
+
 fn extract_video_frame(
     spa_format: VideoFormat,
     width: u32,
@@ -706,33 +1115,14 @@ fn extract_video_frame(
             };
             let end = offset.checked_add(size)?;
             let slice = raw.get(offset..end)?;
-            let stride = if stride == 0 { width * 4 } else { stride };
-            let trimmed_len =
-                RawVideoFrame::validate_layout(PixelFormat::Bgra, width, height, [stride, 0, 0])
-                    .ok()
-                    .map(|l| l.total_bytes)
-                    .filter(|&n| n <= slice.len())
-                    .unwrap_or(slice.len());
-            // Downstream `libyuv::argb_to_i420` ignores byte 3 (`A`/`X`) and
-            // `VideoViewport::convert_frame_to_render_image` enforces `px[3] = 0xFF`, so no
-            // per-pixel BGRx alpha sweep is needed on the PipeWire capture thread.
-            let pixels = slice[..trimmed_len].to_vec();
-            RawVideoFrame::new(
-                PixelFormat::Bgra,
-                width,
-                height,
-                [stride, 0, 0],
-                pixels,
-                timestamp_us,
-            )
-            .ok()
+            extract_bgra_frame_from_chunk(width, height, stride, slice, timestamp_us)
         }
         VideoFormat::NV12 => {
             if datas.len() >= 2 {
                 let (d0, rest) = datas.split_at_mut(1);
                 let d1 = &mut rest[0];
-                let s0 = u32::try_from(d0[0].chunk().stride()).ok().unwrap_or(width);
-                let s1 = u32::try_from(d1.chunk().stride()).ok().unwrap_or(width);
+                let s0 = u32::try_from(d0[0].chunk().stride()).ok().unwrap_or(0);
+                let s1 = u32::try_from(d1.chunk().stride()).ok().unwrap_or(0);
                 let off0 = d0[0].chunk().offset() as usize;
                 let sz0 = d0[0].chunk().size() as usize;
                 let off1 = d1.chunk().offset() as usize;
@@ -743,21 +1133,10 @@ fn extract_video_frame(
                 };
                 let p0 = raw0.get(off0..off0.checked_add(sz0)?)?;
                 let p1 = raw1.get(off1..off1.checked_add(sz1)?)?;
-                RawVideoFrame::from_planes(
-                    PixelFormat::Nv12,
-                    width,
-                    height,
-                    &[
-                        (p0, if s0 == 0 { width } else { s0 }),
-                        (p1, if s1 == 0 { width } else { s1 }),
-                    ],
-                    timestamp_us,
-                )
-                .ok()
+                extract_nv12_multi_plane_frame(width, height, p0, s0, p1, s1, timestamp_us)
             } else {
                 let data = datas.first_mut()?;
-                let stride = u32::try_from(data.chunk().stride()).ok().unwrap_or(width);
-                let stride = if stride == 0 { width } else { stride };
+                let stride = u32::try_from(data.chunk().stride()).ok().unwrap_or(0);
                 let offset = data.chunk().offset() as usize;
                 let size = data.chunk().size() as usize;
                 let Some(raw) = data.data() else {
@@ -765,38 +1144,16 @@ fn extract_video_frame(
                     return None;
                 };
                 let slice = raw.get(offset..offset.checked_add(size)?)?;
-                let trimmed_len = RawVideoFrame::validate_layout(
-                    PixelFormat::Nv12,
-                    width,
-                    height,
-                    [stride, stride, 0],
-                )
-                .ok()
-                .map(|l| l.total_bytes)
-                .filter(|&n| n <= slice.len())
-                .unwrap_or(slice.len());
-                RawVideoFrame::new(
-                    PixelFormat::Nv12,
-                    width,
-                    height,
-                    [stride, stride, 0],
-                    slice[..trimmed_len].to_vec(),
-                    timestamp_us,
-                )
-                .ok()
+                extract_nv12_single_plane_frame(width, height, stride, slice, timestamp_us)
             }
         }
         VideoFormat::I420 => {
             if datas.len() >= 3 {
                 let (d0, rest) = datas.split_at_mut(1);
                 let (d1, d2) = rest.split_at_mut(1);
-                let s0 = u32::try_from(d0[0].chunk().stride()).ok().unwrap_or(width);
-                let s1 = u32::try_from(d1[0].chunk().stride())
-                    .ok()
-                    .unwrap_or(width / 2);
-                let s2 = u32::try_from(d2[0].chunk().stride())
-                    .ok()
-                    .unwrap_or(width / 2);
+                let s0 = u32::try_from(d0[0].chunk().stride()).ok().unwrap_or(0);
+                let s1 = u32::try_from(d1[0].chunk().stride()).ok().unwrap_or(0);
+                let s2 = u32::try_from(d2[0].chunk().stride()).ok().unwrap_or(0);
                 let off0 = d0[0].chunk().offset() as usize;
                 let sz0 = d0[0].chunk().size() as usize;
                 let off1 = d1[0].chunk().offset() as usize;
@@ -812,23 +1169,10 @@ fn extract_video_frame(
                 let p0 = raw0.get(off0..off0.checked_add(sz0)?)?;
                 let p1 = raw1.get(off1..off1.checked_add(sz1)?)?;
                 let p2 = raw2.get(off2..off2.checked_add(sz2)?)?;
-                RawVideoFrame::from_planes(
-                    PixelFormat::I420,
-                    width,
-                    height,
-                    &[
-                        (p0, if s0 == 0 { width } else { s0 }),
-                        (p1, if s1 == 0 { width / 2 } else { s1 }),
-                        (p2, if s2 == 0 { width / 2 } else { s2 }),
-                    ],
-                    timestamp_us,
-                )
-                .ok()
+                extract_i420_multi_plane_frame(width, height, p0, s0, p1, s1, p2, s2, timestamp_us)
             } else {
                 let data = datas.first_mut()?;
-                let y_stride = u32::try_from(data.chunk().stride()).ok().unwrap_or(width);
-                let y_stride = if y_stride == 0 { width } else { y_stride };
-                let uv_stride = y_stride / 2;
+                let y_stride = u32::try_from(data.chunk().stride()).ok().unwrap_or(0);
                 let offset = data.chunk().offset() as usize;
                 let size = data.chunk().size() as usize;
                 let Some(raw) = data.data() else {
@@ -836,15 +1180,7 @@ fn extract_video_frame(
                     return None;
                 };
                 let slice = raw.get(offset..offset.checked_add(size)?)?;
-                RawVideoFrame::new(
-                    PixelFormat::I420,
-                    width,
-                    height,
-                    [y_stride, uv_stride, uv_stride],
-                    slice.to_vec(),
-                    timestamp_us,
-                )
-                .ok()
+                extract_i420_single_plane_frame(width, height, y_stride, slice, timestamp_us)
             }
         }
         other => {
@@ -934,7 +1270,8 @@ impl AppAudioCaptureSource for LinuxAppAudioCapture {
             stop_flag,
             stop_sent,
             join_handle: Mutex::new(Some(join_handle)),
-            portal_session: tokio::sync::Mutex::new(None),
+            portal_close_tx: Mutex::new(None),
+            portal_session_task: tokio::sync::Mutex::new(None),
         };
 
         Ok(AudioCaptureSession::new(
@@ -1407,5 +1744,71 @@ mod tests {
         assert!(!gate_30.should_accept(after_idle + Duration::from_millis(5)));
         assert!(!gate_30.should_accept(after_idle + Duration::from_millis(10)));
         assert!(gate_30.should_accept(after_idle + Duration::from_millis(34)));
+    }
+
+    #[test]
+    fn pipewire_video_extract_handles_odd_dimensions_padded_strides_and_tight_last_row() {
+        // 1. BGRA odd dimensions with padded stride AND tight-last-row chunk size.
+        let w = 13u32;
+        let h = 7u32;
+        let padded_stride = 64u32;
+        let row_bytes = (w * 4) as usize;
+        let tight_last_len = (h as usize - 1) * (padded_stride as usize) + row_bytes;
+        let mut bgra_buf = vec![0xAAu8; tight_last_len];
+        for r in 0..(h as usize) {
+            let start = r * (padded_stride as usize);
+            bgra_buf[start..start + row_bytes].fill((r as u8) + 1);
+        }
+        let bgra_frame =
+            extract_bgra_frame_from_chunk(w, h, padded_stride, &bgra_buf, 100).expect("bgra");
+        assert_eq!((bgra_frame.width(), bgra_frame.height()), (13, 7));
+        assert_eq!(bgra_frame.stride(0), w * 4);
+        assert_eq!(bgra_frame.plane(0).unwrap()[0], 1);
+        assert_eq!(
+            bgra_frame.plane(0).unwrap()[(h as usize - 1) * row_bytes],
+            7
+        );
+
+        // 2. Single-plane NV12 with odd window dimensions (1279x719 -> clamped to 1278x718)
+        //    and padded stride, ensuring UV plane at offset `stride * height` is preserved.
+        let nw = 15u32;
+        let nh = 9u32;
+        let n_stride = 32u32;
+        let mut nv12_single = vec![0x10u8; (n_stride * nh) as usize];
+        // UV plane starts after full `nh` (9) Y rows with 5 chroma rows.
+        nv12_single.extend(vec![0x90u8; (n_stride * nh.div_ceil(2)) as usize]);
+        let nv12_frame =
+            extract_nv12_single_plane_frame(nw, nh, n_stride, &nv12_single, 200).expect("nv12");
+        assert_eq!((nv12_frame.width(), nv12_frame.height()), (14, 8));
+        assert_eq!(nv12_frame.plane(0).unwrap()[0], 0x10);
+        assert_eq!(nv12_frame.plane(1).unwrap()[0], 0x90);
+
+        // 3. Multi-plane NV12 with odd dimensions and tight last row.
+        let y_tight = vec![0x22u8; (8 - 1) * 32 + 14];
+        let uv_tight = vec![0x88u8; (4 - 1) * 32 + 14];
+        let nv12_mp = extract_nv12_multi_plane_frame(15, 9, &y_tight, 32, &uv_tight, 32, 201)
+            .expect("nv12mp");
+        assert_eq!((nv12_mp.width(), nv12_mp.height()), (14, 8));
+        assert_eq!(nv12_mp.plane(0).unwrap()[0], 0x22);
+        assert_eq!(nv12_mp.plane(1).unwrap()[0], 0x88);
+
+        // 4. Single-plane & multi-plane I420 with odd dimensions (13x7 -> 12x6) and padded stride.
+        let iw = 13u32;
+        let ih = 7u32;
+        let iy_stride = 32u32;
+        let iuv_stride = 16u32;
+        let mut i420_single = vec![0x30u8; (iy_stride * ih) as usize];
+        i420_single.extend(vec![0x60u8; (iuv_stride * ih.div_ceil(2)) as usize]);
+        i420_single.extend(vec![0xC0u8; (iuv_stride * ih.div_ceil(2)) as usize]);
+        let i420_frame =
+            extract_i420_single_plane_frame(iw, ih, iy_stride, &i420_single, 300).expect("i420");
+        assert_eq!((i420_frame.width(), i420_frame.height()), (12, 6));
+        assert_eq!(i420_frame.plane(0).unwrap()[0], 0x30);
+        assert_eq!(i420_frame.plane(1).unwrap()[0], 0x60);
+        assert_eq!(i420_frame.plane(2).unwrap()[0], 0xC0);
+
+        // 5. Sub-2px dimensions are rejected cleanly without panicking.
+        assert!(extract_nv12_single_plane_frame(1, 100, 16, &[0u8; 4096], 400).is_none());
+        assert!(extract_i420_single_plane_frame(100, 1, 128, &[0u8; 4096], 401).is_none());
     }
 }

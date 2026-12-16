@@ -29,7 +29,7 @@ use matrix_sdk::{
         verification::{
             SasState, SasVerification, Verification, VerificationRequest, VerificationRequestState,
         },
-        BackupDownloadStrategy, EncryptionSettings,
+        BackupDownloadStrategy, EncryptionSettings, VerificationState,
     },
     media::{MediaEventContent, MediaFormat, MediaRequestParameters},
     notification_settings::{
@@ -1400,6 +1400,72 @@ fn spawn_recovery_watcher(client: Client, evt_tx: flume::Sender<BackendEvent>) -
     .abort_handle()
 }
 
+fn should_emit_verification_state_change(
+    last_state: &mut Option<VerificationState>,
+    next_state: VerificationState,
+) -> bool {
+    let previous = *last_state;
+    if previous == Some(next_state) {
+        return false;
+    }
+    *last_state = Some(next_state);
+    !(previous.is_none() && matches!(next_state, VerificationState::Unknown))
+}
+
+async fn drive_verification_state_stream<S, F, Fut>(stream: S, mut on_transition: F)
+where
+    S: futures_util::Stream<Item = VerificationState>,
+    F: FnMut(VerificationState) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut stream = pin!(stream);
+    let mut last_state: Option<VerificationState> = None;
+    while let Some(ver_state) = stream.next().await {
+        if !should_emit_verification_state_change(&mut last_state, ver_state) {
+            continue;
+        }
+        if !on_transition(ver_state).await {
+            break;
+        }
+    }
+}
+
+fn spawn_verification_state_watcher(
+    client: Client,
+    maps: Arc<StdMutex<SdkRuntimeMaps>>,
+    evt_tx: flume::Sender<BackendEvent>,
+) -> AbortHandle {
+    tokio::spawn(async move {
+        let subscriber = client.encryption().verification_state();
+        drive_verification_state_stream(subscriber, |ver_state| {
+            let client = client.clone();
+            let maps = Arc::clone(&maps);
+            let evt_tx = evt_tx.clone();
+            async move {
+                if evt_tx.is_disconnected() {
+                    return false;
+                }
+                tracing::info!(
+                    verification_state = ?ver_state,
+                    "E2EE device verification state changed"
+                );
+                // Emit local snapshots without calling `request_user_identity` (`/keys/query`),
+                // because `matrix-sdk` calls `verification_state.set(...)` unconditionally after
+                // own-device `/keys/query` responses, which would otherwise re-notify this watcher.
+                emit_encryption_status(&client, &evt_tx).await;
+                emit_recovery_status_snapshot(&client, &evt_tx, None, None).await;
+                if matches!(ver_state, VerificationState::Verified) {
+                    spawn_account_devices_refresh(client.clone(), evt_tx.clone());
+                    download_room_keys_for_known_rooms(&client, &maps).await;
+                }
+                !evt_tx.is_disconnected()
+            }
+        })
+        .await;
+    })
+    .abort_handle()
+}
+
 fn spawn_room_keys_watcher(
     client: Client,
     maps: Arc<StdMutex<SdkRuntimeMaps>>,
@@ -1543,6 +1609,8 @@ impl MatrixSdkBackend {
             evt_tx.clone(),
         );
         let recovery_abort = spawn_recovery_watcher(client.clone(), evt_tx.clone());
+        let verification_state_abort =
+            spawn_verification_state_watcher(client.clone(), Arc::clone(&maps), evt_tx.clone());
         let room_keys_abort =
             spawn_room_keys_watcher(client.clone(), Arc::clone(&maps), evt_tx.clone());
         {
@@ -1550,6 +1618,7 @@ impl MatrixSdkBackend {
             guard.watcher_aborts.push(e2ee_init_abort);
             guard.watcher_aborts.push(session_change_abort);
             guard.watcher_aborts.push(recovery_abort);
+            guard.watcher_aborts.push(verification_state_abort);
             guard.watcher_aborts.push(room_keys_abort);
         }
 
@@ -4565,7 +4634,10 @@ impl MatrixBackend for MatrixSdkBackend {
                 recovery.recover(trimmed).await
             };
             drop(recovery_key);
-            res.map_err(|e| BackendError::Auth(format!("encryption recovery failed: {e}")))?;
+            res.map_err(|e| {
+                tracing::warn!(error = %e, "4S secret storage recovery failed");
+                BackendError::Auth(format!("encryption recovery failed: {e}"))
+            })?;
 
             let current_state = recovery.state();
             let _ = evt_tx
@@ -4660,7 +4732,10 @@ impl MatrixBackend for MatrixSdkBackend {
             let recovery = client.encryption().recovery();
             let res = recovery.recover(trimmed).await;
             drop(recovery_key);
-            res.map_err(|e| BackendError::Auth(format!("encryption recovery failed: {e}")))?;
+            res.map_err(|e| {
+                tracing::warn!(error = %e, "4S secret storage recovery failed");
+                BackendError::Auth(format!("encryption recovery failed: {e}"))
+            })?;
 
             let current_state = recovery.state();
             let _ = evt_tx
@@ -4763,29 +4838,47 @@ impl MatrixBackend for MatrixSdkBackend {
     }
 
     async fn request_user_verification(&self, user_id: &str) -> Result<String, BackendError> {
+        self.wait_for_active_e2ee_init().await?;
         let uid_owned = user_id.to_owned();
         self.with_client(|client, maps, evt_tx, _hs| async move {
             let parsed_uid = UserId::parse(&uid_owned).map_err(|e| {
                 BackendError::InvalidInput(format!("invalid user_id `{uid_owned}`: {e}"))
             })?;
 
-            let identity = match client
-                .encryption()
-                .get_user_identity(&parsed_uid)
-                .await
-                .map_err(|e| BackendError::Protocol(e.to_string()))?
-            {
-                Some(id) => id,
-                None => client
+            let is_self = client.user_id().is_some_and(|me| me == &*parsed_uid);
+            let identity = if is_self {
+                match client.encryption().request_user_identity(&parsed_uid).await {
+                    Ok(Some(id)) => id,
+                    Ok(None) | Err(_) => client
+                        .encryption()
+                        .get_user_identity(&parsed_uid)
+                        .await
+                        .map_err(|e| BackendError::Protocol(e.to_string()))?
+                        .ok_or_else(|| {
+                            BackendError::Protocol(format!(
+                                "user `{uid_owned}` has no cross-signing identity published"
+                            ))
+                        })?,
+                }
+            } else {
+                match client
                     .encryption()
-                    .request_user_identity(&parsed_uid)
+                    .get_user_identity(&parsed_uid)
                     .await
                     .map_err(|e| BackendError::Protocol(e.to_string()))?
-                    .ok_or_else(|| {
-                        BackendError::Protocol(format!(
-                            "user `{uid_owned}` has no cross-signing identity published"
-                        ))
-                    })?,
+                {
+                    Some(id) => id,
+                    None => client
+                        .encryption()
+                        .request_user_identity(&parsed_uid)
+                        .await
+                        .map_err(|e| BackendError::Protocol(e.to_string()))?
+                        .ok_or_else(|| {
+                            BackendError::Protocol(format!(
+                                "user `{uid_owned}` has no cross-signing identity published"
+                            ))
+                        })?,
+                }
             };
 
             let req = identity
@@ -4805,6 +4898,7 @@ impl MatrixBackend for MatrixSdkBackend {
         user_id: &str,
         device_id: &str,
     ) -> Result<String, BackendError> {
+        self.wait_for_active_e2ee_init().await?;
         let uid_owned = user_id.trim().to_owned();
         let dev_owned = device_id.trim().to_owned();
         if dev_owned.is_empty() {
@@ -4857,8 +4951,24 @@ impl MatrixBackend for MatrixSdkBackend {
             };
             if let Some(req) = req_opt {
                 if req.is_ready() {
-                    if let Ok(Some(sas)) = req.start_sas().await {
-                        spawn_sas_watcher(client, sas, flow_owned, maps, evt_tx, true).await;
+                    match req.start_sas().await {
+                        Ok(Some(sas)) => {
+                            spawn_sas_watcher(client, sas, flow_owned, maps, evt_tx, true).await;
+                        }
+                        Ok(None) => {
+                            tracing::debug!(
+                                flow_id = %flow_owned,
+                                "start_sas returned None on Ready verification request"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                flow_id = %flow_owned,
+                                error = %err,
+                                "Failed to start SAS verification"
+                            );
+                            return Err(BackendError::Protocol(err.to_string()));
+                        }
                     }
                     return Ok(());
                 }
@@ -4866,8 +4976,23 @@ impl MatrixBackend for MatrixSdkBackend {
                     .await
                     .map_err(|e| BackendError::Protocol(e.to_string()))?;
                 if req.is_ready() && req.we_started() {
-                    if let Ok(Some(sas)) = req.start_sas().await {
-                        spawn_sas_watcher(client, sas, flow_owned, maps, evt_tx, true).await;
+                    match req.start_sas().await {
+                        Ok(Some(sas)) => {
+                            spawn_sas_watcher(client, sas, flow_owned, maps, evt_tx, true).await;
+                        }
+                        Ok(None) => {
+                            tracing::debug!(
+                                flow_id = %flow_owned,
+                                "start_sas returned None immediately after accept"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                flow_id = %flow_owned,
+                                error = %err,
+                                "Failed to start SAS verification after accept"
+                            );
+                        }
                     }
                 }
                 return Ok(());
@@ -6453,7 +6578,14 @@ fn register_client_handlers(
                         .get_verification_request(&ev.sender, &ev.content.transaction_id)
                         .await
                     {
-                        track_verification_request(client, req, None, maps, evt_tx).await;
+                        track_verification_request(
+                            client,
+                            req,
+                            Some(ev.content.from_device.to_string()),
+                            maps,
+                            evt_tx,
+                        )
+                        .await;
                     }
                 }
             },
@@ -7906,6 +8038,33 @@ async fn emit_encryption_status(client: &Client, evt_tx: &flume::Sender<BackendE
         .await;
 }
 
+async fn schedule_post_self_verification_refresh(
+    client: &Client,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+    evt_tx: &flume::Sender<BackendEvent>,
+) {
+    let snap = refresh_e2ee_status_and_devices(client, evt_tx, None, None).await;
+    if snap.is_cross_signing_ready && snap.is_current_device_verified {
+        download_room_keys_for_known_rooms(client, maps).await;
+        return;
+    }
+
+    let client = client.clone();
+    let maps_clone = Arc::clone(maps);
+    let evt_tx = evt_tx.clone();
+    let join = tokio::spawn(async move {
+        for delay_ms in [1500_u64, 4000_u64] {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let snap = refresh_e2ee_status_and_devices(&client, &evt_tx, None, None).await;
+            if snap.is_cross_signing_ready && snap.is_current_device_verified {
+                download_room_keys_for_known_rooms(&client, &maps_clone).await;
+                break;
+            }
+        }
+    });
+    lock_maps(maps).watcher_aborts.push(join.abort_handle());
+}
+
 async fn track_verification_request(
     client: Client,
     req: VerificationRequest,
@@ -7925,6 +8084,13 @@ async fn track_verification_request(
         }
         guard.ver_requests.insert(flow_id.clone(), req.clone());
     }
+
+    tracing::info!(
+        flow_id = %flow_id,
+        is_self_verification,
+        initiated_by_us,
+        "Tracking interactive verification request (Requested)"
+    );
 
     let _ = evt_tx
         .send_async(BackendEvent::ActiveVerificationUpdated {
@@ -8009,6 +8175,13 @@ async fn handle_ver_req_state(
             other_device_data, ..
         } => {
             let dev_id = Some(other_device_data.device_id().to_string());
+            tracing::info!(
+                flow_id = %flow_id,
+                is_self_verification,
+                initiated_by_us,
+                other_device_id = ?dev_id,
+                "Verification request Ready"
+            );
             let _ = evt_tx
                 .send_async(BackendEvent::ActiveVerificationUpdated {
                     state: ActiveVerificationState {
@@ -8026,16 +8199,31 @@ async fn handle_ver_req_state(
 
             // The initiator drives the transition from Ready -> SAS v1.
             if req.we_started() {
-                if let Ok(Some(sas)) = req.start_sas().await {
-                    spawn_sas_watcher(
-                        client.clone(),
-                        sas,
-                        flow_id.to_owned(),
-                        Arc::clone(maps),
-                        evt_tx.clone(),
-                        true,
-                    )
-                    .await;
+                match req.start_sas().await {
+                    Ok(Some(sas)) => {
+                        spawn_sas_watcher(
+                            client.clone(),
+                            sas,
+                            flow_id.to_owned(),
+                            Arc::clone(maps),
+                            evt_tx.clone(),
+                            true,
+                        )
+                        .await;
+                    }
+                    Ok(None) => {
+                        tracing::debug!(
+                            flow_id = %flow_id,
+                            "start_sas returned None on Ready verification request"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            flow_id = %flow_id,
+                            error = %err,
+                            "Failed to start SAS verification on Ready request"
+                        );
+                    }
                 }
             }
         }
@@ -8055,6 +8243,12 @@ async fn handle_ver_req_state(
         }
         VerificationRequestState::Transitioned { .. } => {}
         VerificationRequestState::Done => {
+            tracing::info!(
+                flow_id = %flow_id,
+                is_self_verification,
+                initiated_by_us,
+                "Verification request Done"
+            );
             {
                 let mut guard = lock_maps(maps);
                 guard.ver_requests.remove(flow_id);
@@ -8074,9 +8268,19 @@ async fn handle_ver_req_state(
                     initiated_by_us,
                 })
                 .await;
-            let _ = refresh_e2ee_status_and_devices(client, evt_tx, None, None).await;
+            if is_self_verification {
+                schedule_post_self_verification_refresh(client, maps, evt_tx).await;
+            } else {
+                let _ = refresh_e2ee_status_and_devices(client, evt_tx, None, None).await;
+            }
         }
         VerificationRequestState::Cancelled(info) => {
+            tracing::info!(
+                flow_id = %flow_id,
+                is_self_verification,
+                reason = %info.reason(),
+                "Verification request Cancelled"
+            );
             {
                 let mut guard = lock_maps(maps);
                 guard.ver_requests.remove(flow_id);
@@ -8208,7 +8412,7 @@ async fn handle_sas_state(
             let _ = sas.accept().await;
         }
         SasState::KeysExchanged { decimals, .. } => {
-            let emojis = sas
+            let emojis: Vec<SasEmoji> = sas
                 .emoji()
                 .map(|arr| {
                     arr.into_iter()
@@ -8219,6 +8423,12 @@ async fn handle_sas_state(
                         .collect()
                 })
                 .unwrap_or_default();
+            tracing::info!(
+                flow_id = %flow_id,
+                is_self_verification,
+                emoji_count = emojis.len(),
+                "SAS keys exchanged; emoji/decimal comparison ready"
+            );
             let _ = evt_tx
                 .send_async(BackendEvent::ActiveVerificationUpdated {
                     state: ActiveVerificationState {
@@ -8251,6 +8461,12 @@ async fn handle_sas_state(
                 .await;
         }
         SasState::Done { .. } => {
+            tracing::info!(
+                flow_id = %flow_id,
+                is_self_verification,
+                initiated_by_us,
+                "SAS verification Done"
+            );
             {
                 let mut guard = lock_maps(maps);
                 guard.ver_requests.remove(flow_id);
@@ -8270,9 +8486,19 @@ async fn handle_sas_state(
                     initiated_by_us,
                 })
                 .await;
-            let _ = refresh_e2ee_status_and_devices(client, evt_tx, None, None).await;
+            if is_self_verification {
+                schedule_post_self_verification_refresh(client, maps, evt_tx).await;
+            } else {
+                let _ = refresh_e2ee_status_and_devices(client, evt_tx, None, None).await;
+            }
         }
         SasState::Cancelled(info) => {
+            tracing::info!(
+                flow_id = %flow_id,
+                is_self_verification,
+                reason = %info.reason(),
+                "SAS verification Cancelled"
+            );
             {
                 let mut guard = lock_maps(maps);
                 guard.ver_requests.remove(flow_id);
@@ -10852,5 +11078,84 @@ mod tests {
             "content": { "msgtype": "m.text", "body": "hi" }
         });
         assert!(parse_incoming_call_notification_json(&unrelated).is_none());
+    }
+
+    #[tokio::test]
+    async fn verification_state_watcher_deduplicates_repeated_unknown_emits_transitions_and_exits_on_stream_end(
+    ) {
+        // Unit check on transition helper: initial Unknown and repeated identical states do not emit.
+        let mut last_state = None;
+        assert!(!should_emit_verification_state_change(
+            &mut last_state,
+            VerificationState::Unknown
+        ));
+        assert!(!should_emit_verification_state_change(
+            &mut last_state,
+            VerificationState::Unknown
+        ));
+        assert!(should_emit_verification_state_change(
+            &mut last_state,
+            VerificationState::Unverified
+        ));
+        assert!(!should_emit_verification_state_change(
+            &mut last_state,
+            VerificationState::Unverified
+        ));
+        assert!(should_emit_verification_state_change(
+            &mut last_state,
+            VerificationState::Verified
+        ));
+        assert!(!should_emit_verification_state_change(
+            &mut last_state,
+            VerificationState::Verified
+        ));
+        // Transitioning back to Unknown emits once, then deduplicates subsequent Unknowns.
+        assert!(should_emit_verification_state_change(
+            &mut last_state,
+            VerificationState::Unknown
+        ));
+        assert!(!should_emit_verification_state_change(
+            &mut last_state,
+            VerificationState::Unknown
+        ));
+
+        // Channel-backed stream check: repeated Unknown never spins, real transitions emit
+        // immediately, and closing the stream (`None`) terminates the task cleanly.
+        let (state_tx, state_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (emitted_tx, mut emitted_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let stream = futures_util::stream::unfold(state_rx, |mut rx| async move {
+            rx.recv().await.map(|state| (state, rx))
+        });
+        let handle = tokio::spawn(drive_verification_state_stream(stream, move |state| {
+            let emitted_tx = emitted_tx.clone();
+            async move { emitted_tx.send(state).is_ok() }
+        }));
+
+        for _ in 0..5 {
+            state_tx.send(VerificationState::Unknown).unwrap();
+        }
+        state_tx.send(VerificationState::Unverified).unwrap();
+        state_tx.send(VerificationState::Unverified).unwrap();
+        state_tx.send(VerificationState::Verified).unwrap();
+        state_tx.send(VerificationState::Verified).unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(1), emitted_rx.recv())
+            .await
+            .expect("Unverified transition should emit immediately");
+        assert_eq!(first, Some(VerificationState::Unverified));
+
+        let second = tokio::time::timeout(Duration::from_secs(1), emitted_rx.recv())
+            .await
+            .expect("Verified transition should emit immediately");
+        assert_eq!(second, Some(VerificationState::Verified));
+
+        // Dropping the sender yields `None` on the stream and must terminate the watcher task.
+        drop(state_tx);
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("watcher task should terminate on stream end")
+            .expect("watcher task should not panic");
+        assert!(emitted_rx.try_recv().is_err());
     }
 }

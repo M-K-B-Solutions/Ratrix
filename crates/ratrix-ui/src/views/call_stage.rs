@@ -7,7 +7,7 @@ use gpui::{
     SharedString, Window,
 };
 use ratrix_core::{mxid_localpart, LayoutMode};
-use ratrix_theme::{borders, palette, spacing, typography};
+use ratrix_theme::{borders, palette, semantic, spacing, typography};
 
 use crate::{
     layouts::shared::resolve_call_room_display_name,
@@ -17,8 +17,9 @@ use crate::{
     },
     shell::RatrixShell,
     style::{
-        mono_call_e2ee_badge, mono_cta_button, mono_framed_action_button, mono_ghost_button,
-        mono_inline_audio_badge, mono_rgb, mono_screenshare_audio_badge, mono_toggle_button,
+        call_connection_semantic_hue, classify_call_quality, mono_call_e2ee_badge, mono_cta_button,
+        mono_ghost_button, mono_inline_audio_badge, mono_rgb, mono_screenshare_audio_badge,
+        mono_toggle_button, semantic_danger_button, semantic_danger_toggle_button, semantic_rgb,
     },
     timeline_state::derive_monogram_initials,
     views::{
@@ -395,11 +396,19 @@ pub fn render_compact_audio_call_bar(
         &local_display_name,
         shell.mic_meter().gate_open,
     );
-    let status_label = match rtc.connection {
-        UiCallConnectionState::Connected => "● LIVE",
-        UiCallConnectionState::Reconnecting => "● RECONN",
-        _ => "● JOINING",
+    let (status_label, status_color) = match rtc.connection {
+        UiCallConnectionState::Connected => ("● LIVE", semantic_rgb(semantic::OK_FG)),
+        UiCallConnectionState::Reconnecting => ("● RECONN", semantic_rgb(semantic::WARN_FG)),
+        UiCallConnectionState::Failed(_) => ("● FAILED", semantic_rgb(semantic::DANGER_FG)),
+        _ => ("● JOINING", semantic_rgb(semantic::WARN_FG)),
     };
+    let rtt_chip = rtc.telemetry.rtt_ms.map(|ms| {
+        let color = classify_call_quality(Some(ms), rtc.telemetry.packet_loss_pct)
+            .semantic_hue()
+            .map(|hue| semantic_rgb(semantic::tone(hue).fg))
+            .unwrap_or_else(|| mono_rgb(palette::TEXT_SECONDARY));
+        (format!("{ms}ms"), color)
+    });
 
     let participant_chips: Vec<AnyElement> = participants
         .into_iter()
@@ -478,7 +487,8 @@ pub fn render_compact_audio_call_bar(
                             .flex_shrink_0()
                             .font_family(typography::FONT_TABULAR_MONO)
                             .text_size(px(typography::TEXT_2XS))
-                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(semantic_rgb(semantic::DANGER_FG))
                             .child("MUTED"),
                     )
                 })
@@ -579,10 +589,21 @@ pub fn render_compact_audio_call_bar(
                         .font_family(typography::FONT_TABULAR_MONO)
                         .text_size(px(typography::TEXT_XS))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(mono_rgb(palette::PURE_WHITE))
+                        .text_color(status_color)
                         .child(status_label),
                 )
                 .child(mono_call_e2ee_badge(rtc.telemetry.e2ee_status.clone()).flex_shrink_0())
+                .when_some(rtt_chip, |row, (rtt_text, rtt_color)| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rtt_color)
+                            .child(SharedString::from(rtt_text)),
+                    )
+                })
                 .child(
                     div()
                         .flex()
@@ -643,6 +664,17 @@ pub fn render_call_stage(
     let rtc = shell.rtc_state().clone();
     let app_state = shell.state();
     let is_active = rtc.connection.is_active();
+    let stage_status_color = call_connection_semantic_hue(&rtc.connection)
+        .map(|hue| semantic_rgb(semantic::tone(hue).fg))
+        .unwrap_or_else(|| mono_rgb(palette::TEXT_PRIMARY));
+    let stage_quality_hue = if is_active {
+        classify_call_quality(rtc.telemetry.rtt_ms, rtc.telemetry.packet_loss_pct).semantic_hue()
+    } else {
+        None
+    };
+    let stage_quality_color = stage_quality_hue
+        .map(|hue| semantic_rgb(semantic::tone(hue).fg))
+        .unwrap_or_else(|| mono_rgb(palette::TEXT_SECONDARY));
     let is_connected = matches!(rtc.connection, UiCallConnectionState::Connected);
     let is_sharing = rtc.active_screenshare.is_some();
     let active_room_id = app_state.active_room_id.clone();
@@ -1071,7 +1103,7 @@ pub fn render_call_stage(
                     .font_family(typography::FONT_TABULAR_MONO)
                     .text_size(px(typography::TEXT_MD))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(mono_rgb(palette::PURE_WHITE))
+                    .text_color(stage_status_color)
                     .child(SharedString::from(format!(
                         "● {} · {}",
                         rtc.connection.tag(),
@@ -1155,7 +1187,7 @@ pub fn render_call_stage(
             .into_any_element()
     } else {
         let join_room_id = active_room_id.clone();
-        let can_join = !join_room_id.is_empty();
+        let can_join = crate::layouts::shared::can_join_call_in_room(is_active, &join_room_id);
         div()
             .flex_1()
             .min_h(px(136.0))
@@ -1253,11 +1285,11 @@ pub fn render_call_stage(
                                 .font_family(typography::FONT_TABULAR_MONO)
                                 .text_size(px(typography::TEXT_SM))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(mono_rgb(if is_active {
-                                    palette::PURE_WHITE
+                                .text_color(if is_active {
+                                    stage_status_color
                                 } else {
-                                    palette::TEXT_PRIMARY
-                                }))
+                                    mono_rgb(palette::TEXT_PRIMARY)
+                                })
                                 .child(SharedString::from(header_room_label)),
                         )
                         .when(!compact_summary.is_empty(), |row| {
@@ -1267,7 +1299,7 @@ pub fn render_call_stage(
                                     .truncate()
                                     .font_family(typography::FONT_TABULAR_MONO)
                                     .text_size(px(typography::TEXT_XS))
-                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                    .text_color(stage_quality_color)
                                     .child(SharedString::from(compact_summary)),
                             )
                         })
@@ -1405,20 +1437,56 @@ pub fn render_call_stage(
         )
         // Expandable detailed Telemetry HUD strip (collapsed by default)
         .when(hud_expanded, |col| {
+            let quality_border = stage_quality_hue
+                .map(|hue| semantic_rgb(semantic::tone(hue).fg))
+                .unwrap_or_else(|| mono_rgb(palette::BORDER_STRONG));
+            let quality_tag = match stage_quality_hue {
+                Some(ratrix_theme::SemanticHue::Ok) => Some("[GOOD]"),
+                Some(ratrix_theme::SemanticHue::Warn) => Some("[DEGRADED]"),
+                Some(ratrix_theme::SemanticHue::Danger) => Some("[POOR]"),
+                None => None,
+            };
             col.child(
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(spacing::SPACE_3))
-                    .py(px(spacing::SPACE_1))
                     .bg(mono_rgb(palette::BG_BASE))
                     .border_b_1()
                     .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                    .font_family(typography::FONT_TABULAR_MONO)
-                    .text_size(px(typography::TEXT_XS))
-                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                    .overflow_hidden()
-                    .child(SharedString::from(hud_line)),
+                    .child(
+                        div()
+                            .w_full()
+                            .pl(px(spacing::SPACE_3 - 2.0))
+                            .pr(px(spacing::SPACE_3))
+                            .py(px(spacing::SPACE_1))
+                            .border_l_2()
+                            .border_color(quality_border)
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::SPACE_2))
+                            .overflow_hidden()
+                            .when_some(quality_tag, |row, tag| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(stage_quality_color)
+                                        .child(tag),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                    .child(SharedString::from(hud_line)),
+                            ),
+                    ),
             )
         })
         // Non-fatal screenshare audio capture warning banner
@@ -1427,9 +1495,9 @@ pub fn render_call_stage(
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .bg(mono_rgb(palette::BG_ELEVATED))
+                    .bg(semantic_rgb(semantic::WARN_BG))
                     .border_b_1()
-                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                    .border_color(semantic_rgb(semantic::WARN_BORDER))
                     .child(
                         div()
                             .w_full()
@@ -1437,7 +1505,7 @@ pub fn render_call_stage(
                             .pr(px(spacing::SPACE_3))
                             .py(px(spacing::SPACE_2))
                             .border_l_2()
-                            .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                            .border_color(semantic_rgb(semantic::WARN_FG))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -1446,12 +1514,28 @@ pub fn render_call_stage(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_XS))
-                                    .text_color(mono_rgb(palette::PURE_WHITE))
-                                    .child(SharedString::from(format!(
-                                        "[AUDIO CAPTURE UNAVAILABLE] {msg}"
-                                    ))),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::SPACE_2))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(semantic_rgb(semantic::WARN_FG))
+                                            .child("[AUDIO CAPTURE UNAVAILABLE]"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                            .child(SharedString::from(msg)),
+                                    ),
                             )
                             .child(
                                 mono_ghost_button("stage-dismiss-audio-warn-btn", "[DISMISS]")
@@ -1469,9 +1553,9 @@ pub fn render_call_stage(
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .bg(mono_rgb(palette::BG_ELEVATED))
+                    .bg(semantic_rgb(semantic::DANGER_BG))
                     .border_b_1()
-                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                    .border_color(semantic_rgb(semantic::DANGER_BORDER))
                     .child(
                         div()
                             .w_full()
@@ -1479,7 +1563,7 @@ pub fn render_call_stage(
                             .pr(px(spacing::SPACE_3))
                             .py(px(spacing::SPACE_2))
                             .border_l_2()
-                            .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                            .border_color(semantic_rgb(semantic::DANGER_FG))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -1488,10 +1572,28 @@ pub fn render_call_stage(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_XS))
-                                    .text_color(mono_rgb(palette::TEXT_PRIMARY))
-                                    .child(SharedString::from(format!("RTC Error: {err}"))),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::SPACE_1))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(semantic_rgb(semantic::DANGER_FG))
+                                            .child("[RTC ERROR]"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                            .child(SharedString::from(err)),
+                                    ),
                             )
                             .child(
                                 mono_ghost_button("stage-dismiss-err-btn", "Dismiss")
@@ -1567,7 +1669,7 @@ pub fn render_call_stage(
                         .min_w_0()
                         .when(show_primary_call_controls, |row| {
                             row.child(
-                                mono_toggle_button(
+                                semantic_danger_toggle_button(
                                     "stage-mic-btn",
                                     if rtc.mic_muted { "Muted" } else { "Mic" },
                                     rtc.mic_muted,
@@ -1581,7 +1683,7 @@ pub fn render_call_stage(
                                 )),
                             )
                             .child(
-                                mono_toggle_button(
+                                semantic_danger_toggle_button(
                                     "stage-deaf-btn",
                                     if rtc.deafened { "Deaf" } else { "Deafen" },
                                     rtc.deafened,
@@ -1709,13 +1811,16 @@ pub fn render_call_stage(
                 )
                 .when(show_primary_call_controls, |bar| {
                     bar.child(if is_active {
-                        mono_framed_action_button("stage-disconnect-btn", "Disconnect")
+                        semantic_danger_button("stage-disconnect-btn", "Disconnect", true)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.disconnect_call(window, cx);
                             }))
                             .into_any_element()
                     } else {
-                        let can_join = !join_room_for_bar.is_empty();
+                        let can_join = crate::layouts::shared::can_join_call_in_room(
+                            is_active,
+                            &join_room_for_bar,
+                        );
                         mono_cta_button("stage-join-btn", "Join Call", can_join)
                             .when(can_join, |btn| {
                                 btn.on_click(cx.listener(move |this, _, _, _| {

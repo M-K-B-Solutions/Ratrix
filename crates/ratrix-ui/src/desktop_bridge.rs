@@ -124,6 +124,9 @@ pub enum DesktopCommand {
         kind: RingtoneKind,
     },
     StopRingtone,
+    OpenPath {
+        path: PathBuf,
+    },
     Shutdown,
 }
 
@@ -183,6 +186,10 @@ pub enum DesktopEvent {
     VoiceNoteRecordingCancelled,
     VoiceNoteRecordingFailed {
         message: String,
+    },
+    OpenPathFailed {
+        path_display: String,
+        reason: String,
     },
 }
 

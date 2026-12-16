@@ -1,8 +1,12 @@
-//! Centralized 100% pure monochrome dark design tokens for Ratrix.
+//! Centralized dark monochrome + restrained semantic accent design tokens for Ratrix.
 //!
-//! Hard Invariant: Every color token in Ratrix is a pure neutral gray (`R == G == B`)
-//! ranging from `#000000` to `#FFFFFF`, with zero hue saturation, zero blur,
-//! and sharp corners (`0px` default, `2px` maximum).
+//! Hard Invariant:
+//! - Every surface and neutral typography token in [`palette`] is a [`MonoColor`]
+//!   (`R == G == B`, `#000000` to `#FFFFFF`), with zero blue/slate tints, zero blur,
+//!   zero decorative gradients, and sharp corners (`0px` default, `2px` maximum).
+//! - Color accents are strictly scoped via [`SemanticColor`] / [`semantic`] to three
+//!   dark-first functional states only: [`SemanticHue::Ok`] (Green),
+//!   [`SemanticHue::Warn`] (Amber), and [`SemanticHue::Danger`] (Red).
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 compile_error!("Ratrix targets Linux and Windows desktop platforms only.");
@@ -115,6 +119,171 @@ pub mod palette {
         ("TEXT_PRIMARY", TEXT_PRIMARY),
         ("PURE_WHITE", PURE_WHITE),
         ("INVERT_FG", INVERT_FG),
+    ];
+}
+
+/// Strictly permitted semantic accent hues in Ratrix (`OK` green, `WARN` amber, `DANGER` red).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SemanticHue {
+    /// Green: connected, live, low ping (`< 80 ms`), and verified E2EE.
+    Ok,
+    /// Amber: degraded, medium ping (`80–180 ms`), unverified E2EE, and warning notices.
+    Warn,
+    /// Red: danger actions, errors, high ping (`> 180 ms`), packet loss (`> 2%`), and mute alerts.
+    Danger,
+}
+
+/// A 24-bit dark-first semantic accent color (`0x00RRGGBB`) restricted to [`SemanticHue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SemanticColor {
+    hex: u32,
+    hue: SemanticHue,
+}
+
+impl SemanticColor {
+    /// Constructs a [`SemanticColor`] from a 24-bit `0xRRGGBB` hex literal and validates its hue.
+    pub const fn from_rgb_hex(hex: u32, hue: SemanticHue) -> Self {
+        assert!(hex <= 0xFF_FF_FF, "RGB hex literal must fit within 24 bits");
+        let r = ((hex >> 16) & 0xFF) as u8;
+        let g = ((hex >> 8) & 0xFF) as u8;
+        let b = (hex & 0xFF) as u8;
+        match hue {
+            SemanticHue::Ok => assert!(g > r && g > b, "SemanticHue::Ok must be green-dominant"),
+            SemanticHue::Warn => {
+                assert!(
+                    r >= g && g > b,
+                    "SemanticHue::Warn must be amber/yellow-dominant"
+                )
+            }
+            SemanticHue::Danger => {
+                assert!(r > g && r > b, "SemanticHue::Danger must be red-dominant")
+            }
+        }
+        Self { hex, hue }
+    }
+
+    /// Returns the raw `0x00RRGGBB` value suitable for `gpui::rgb(...)`.
+    #[inline]
+    pub const fn as_u32(self) -> u32 {
+        self.hex
+    }
+
+    /// Returns the red channel (`0..=255`).
+    #[inline]
+    pub const fn r(self) -> u8 {
+        ((self.hex >> 16) & 0xFF) as u8
+    }
+
+    /// Returns the green channel (`0..=255`).
+    #[inline]
+    pub const fn g(self) -> u8 {
+        ((self.hex >> 8) & 0xFF) as u8
+    }
+
+    /// Returns the blue channel (`0..=255`).
+    #[inline]
+    pub const fn b(self) -> u8 {
+        (self.hex & 0xFF) as u8
+    }
+
+    /// Returns the validated [`SemanticHue`] category for this token.
+    #[inline]
+    pub const fn hue(self) -> SemanticHue {
+        self.hue
+    }
+}
+
+/// Paired dark-first foreground, border, and subtle surface tint tokens for one [`SemanticHue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SemanticTone {
+    pub fg: SemanticColor,
+    pub border: SemanticColor,
+    pub bg: SemanticColor,
+    pub bg_hover: SemanticColor,
+}
+
+/// Strictly scoped green/amber/red semantic accent tokens layered over the monochrome base.
+pub mod semantic {
+    use crate::{SemanticColor, SemanticHue, SemanticTone};
+
+    /// `#58C487` — Restrained green foreground for connected/live/low-ping/verified states.
+    pub const OK_FG: SemanticColor = SemanticColor::from_rgb_hex(0x58C487, SemanticHue::Ok);
+    /// `#2D6A47` — Crisp `1px` green border for connected/verified badges.
+    pub const OK_BORDER: SemanticColor = SemanticColor::from_rgb_hex(0x2D6A47, SemanticHue::Ok);
+    /// `#0D1C14` — Dark green surface tint (`BG_BASE` luminance range).
+    pub const OK_BG: SemanticColor = SemanticColor::from_rgb_hex(0x0D1C14, SemanticHue::Ok);
+    /// `#132A1E` — Dark green hover surface tint.
+    pub const OK_BG_HOVER: SemanticColor = SemanticColor::from_rgb_hex(0x132A1E, SemanticHue::Ok);
+
+    /// Paired [`SemanticTone`] for [`SemanticHue::Ok`].
+    pub const OK: SemanticTone = SemanticTone {
+        fg: OK_FG,
+        border: OK_BORDER,
+        bg: OK_BG,
+        bg_hover: OK_BG_HOVER,
+    };
+
+    /// `#E0B050` — Restrained amber foreground for degraded/medium-ping/unverified/warning states.
+    pub const WARN_FG: SemanticColor = SemanticColor::from_rgb_hex(0xE0B050, SemanticHue::Warn);
+    /// `#7A5C22` — Crisp `1px` amber border for warnings and unverified badges.
+    pub const WARN_BORDER: SemanticColor = SemanticColor::from_rgb_hex(0x7A5C22, SemanticHue::Warn);
+    /// `#1C160B` — Dark amber surface tint.
+    pub const WARN_BG: SemanticColor = SemanticColor::from_rgb_hex(0x1C160B, SemanticHue::Warn);
+    /// `#2A2010` — Dark amber hover surface tint.
+    pub const WARN_BG_HOVER: SemanticColor =
+        SemanticColor::from_rgb_hex(0x2A2010, SemanticHue::Warn);
+
+    /// Paired [`SemanticTone`] for [`SemanticHue::Warn`].
+    pub const WARN: SemanticTone = SemanticTone {
+        fg: WARN_FG,
+        border: WARN_BORDER,
+        bg: WARN_BG,
+        bg_hover: WARN_BG_HOVER,
+    };
+
+    /// `#EB7474` — Restrained red foreground for danger actions, errors, high ping, and mute alerts.
+    pub const DANGER_FG: SemanticColor = SemanticColor::from_rgb_hex(0xEB7474, SemanticHue::Danger);
+    /// `#7F3232` — Crisp `1px` red border for danger buttons and error banners.
+    pub const DANGER_BORDER: SemanticColor =
+        SemanticColor::from_rgb_hex(0x7F3232, SemanticHue::Danger);
+    /// `#1C0D0D` — Dark red surface tint.
+    pub const DANGER_BG: SemanticColor = SemanticColor::from_rgb_hex(0x1C0D0D, SemanticHue::Danger);
+    /// `#2B1414` — Dark red hover surface tint.
+    pub const DANGER_BG_HOVER: SemanticColor =
+        SemanticColor::from_rgb_hex(0x2B1414, SemanticHue::Danger);
+
+    /// Paired [`SemanticTone`] for [`SemanticHue::Danger`].
+    pub const DANGER: SemanticTone = SemanticTone {
+        fg: DANGER_FG,
+        border: DANGER_BORDER,
+        bg: DANGER_BG,
+        bg_hover: DANGER_BG_HOVER,
+    };
+
+    /// Returns the paired [`SemanticTone`] for a [`SemanticHue`].
+    #[inline]
+    pub const fn tone(hue: SemanticHue) -> SemanticTone {
+        match hue {
+            SemanticHue::Ok => OK,
+            SemanticHue::Warn => WARN,
+            SemanticHue::Danger => DANGER,
+        }
+    }
+
+    /// Exhaustive registry of all semantic accent tokens in `ratrix-theme` for invariant auditing.
+    pub const ALL_SEMANTIC_TOKENS: &[(&str, SemanticColor)] = &[
+        ("OK_FG", OK_FG),
+        ("OK_BORDER", OK_BORDER),
+        ("OK_BG", OK_BG),
+        ("OK_BG_HOVER", OK_BG_HOVER),
+        ("WARN_FG", WARN_FG),
+        ("WARN_BORDER", WARN_BORDER),
+        ("WARN_BG", WARN_BG),
+        ("WARN_BG_HOVER", WARN_BG_HOVER),
+        ("DANGER_FG", DANGER_FG),
+        ("DANGER_BORDER", DANGER_BORDER),
+        ("DANGER_BG", DANGER_BG),
+        ("DANGER_BG_HOVER", DANGER_BG_HOVER),
     ];
 }
 
@@ -387,5 +556,135 @@ mod tests {
     #[should_panic(expected = "RGB hex literal must fit within 24 bits")]
     fn rejects_out_of_range_hex() {
         let _ = MonoColor::from_rgb_hex(0x01_FF_FF_FF);
+    }
+
+    fn srgb_relative_luminance(r: u8, g: u8, b: u8) -> f64 {
+        fn channel(v: u8) -> f64 {
+            let c = f64::from(v) / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+    }
+
+    fn wcag_contrast_ratio(fg: (u8, u8, u8), bg: (u8, u8, u8)) -> f64 {
+        let l1 = srgb_relative_luminance(fg.0, fg.1, fg.2);
+        let l2 = srgb_relative_luminance(bg.0, bg.1, bg.2);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn semantic_tokens_match_locked_hex_table_and_strict_three_hue_scope() {
+        use crate::{semantic, SemanticHue};
+
+        assert_eq!(semantic::ALL_SEMANTIC_TOKENS.len(), 12);
+        assert_eq!(semantic::OK_FG.as_u32(), 0x58C487);
+        assert_eq!(semantic::OK_BORDER.as_u32(), 0x2D6A47);
+        assert_eq!(semantic::OK_BG.as_u32(), 0x0D1C14);
+        assert_eq!(semantic::OK_BG_HOVER.as_u32(), 0x132A1E);
+
+        assert_eq!(semantic::WARN_FG.as_u32(), 0xE0B050);
+        assert_eq!(semantic::WARN_BORDER.as_u32(), 0x7A5C22);
+        assert_eq!(semantic::WARN_BG.as_u32(), 0x1C160B);
+        assert_eq!(semantic::WARN_BG_HOVER.as_u32(), 0x2A2010);
+
+        assert_eq!(semantic::DANGER_FG.as_u32(), 0xEB7474);
+        assert_eq!(semantic::DANGER_BORDER.as_u32(), 0x7F3232);
+        assert_eq!(semantic::DANGER_BG.as_u32(), 0x1C0D0D);
+        assert_eq!(semantic::DANGER_BG_HOVER.as_u32(), 0x2B1414);
+
+        assert_eq!(semantic::tone(SemanticHue::Ok), semantic::OK);
+        assert_eq!(semantic::tone(SemanticHue::Warn), semantic::WARN);
+        assert_eq!(semantic::tone(SemanticHue::Danger), semantic::DANGER);
+
+        let mut ok_count = 0;
+        let mut warn_count = 0;
+        let mut danger_count = 0;
+        for &(_name, color) in semantic::ALL_SEMANTIC_TOKENS {
+            match color.hue() {
+                SemanticHue::Ok => ok_count += 1,
+                SemanticHue::Warn => warn_count += 1,
+                SemanticHue::Danger => danger_count += 1,
+            }
+        }
+        assert_eq!((ok_count, warn_count, danger_count), (4, 4, 4));
+    }
+
+    #[test]
+    fn semantic_foreground_tokens_meet_dark_surface_contrast_floor() {
+        use crate::semantic;
+
+        let dark_surfaces = [
+            (
+                "BG_VOID",
+                (
+                    palette::BG_VOID.r(),
+                    palette::BG_VOID.g(),
+                    palette::BG_VOID.b(),
+                ),
+            ),
+            (
+                "BG_BASE",
+                (
+                    palette::BG_BASE.r(),
+                    palette::BG_BASE.g(),
+                    palette::BG_BASE.b(),
+                ),
+            ),
+            (
+                "BG_ELEVATED",
+                (
+                    palette::BG_ELEVATED.r(),
+                    palette::BG_ELEVATED.g(),
+                    palette::BG_ELEVATED.b(),
+                ),
+            ),
+        ];
+
+        for tone in [semantic::OK, semantic::WARN, semantic::DANGER] {
+            assert!(
+                tone.bg.r() <= 0x20 && tone.bg.g() <= 0x20 && tone.bg.b() <= 0x20,
+                "Semantic surface bg must stay restrained dark: {tone:?}"
+            );
+            assert!(
+                tone.bg_hover.r() <= 0x30 && tone.bg_hover.g() <= 0x30 && tone.bg_hover.b() <= 0x30,
+                "Semantic surface hover bg must stay restrained dark: {tone:?}"
+            );
+
+            let fg_rgb = (tone.fg.r(), tone.fg.g(), tone.fg.b());
+            let own_bg_rgb = (tone.bg.r(), tone.bg.g(), tone.bg.b());
+            let own_ratio = wcag_contrast_ratio(fg_rgb, own_bg_rgb);
+            assert!(
+                own_ratio >= 4.5,
+                "Semantic fg {:?} vs own tint {:?} contrast {own_ratio:.2} < 4.5",
+                tone.fg,
+                tone.bg
+            );
+
+            for &(surf_name, surf_rgb) in &dark_surfaces {
+                let ratio = wcag_contrast_ratio(fg_rgb, surf_rgb);
+                assert!(
+                    ratio >= 4.5,
+                    "Semantic fg {:?} vs {surf_name} contrast {ratio:.2} < 4.5",
+                    tone.fg
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "SemanticHue::Ok must be green-dominant")]
+    fn semantic_color_rejects_unpermitted_blue_hue() {
+        let _ = crate::SemanticColor::from_rgb_hex(0x3B82F6, crate::SemanticHue::Ok);
+    }
+
+    #[test]
+    #[should_panic(expected = "SemanticHue::Danger must be red-dominant")]
+    fn semantic_color_rejects_mismatched_warn_and_danger_hues() {
+        let _ = crate::SemanticColor::from_rgb_hex(0x3B82F6, crate::SemanticHue::Danger);
     }
 }

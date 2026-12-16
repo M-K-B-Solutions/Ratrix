@@ -27,6 +27,24 @@ pub const ENCRYPTION_KEYS_TO_DEVICE_TYPE: &str = "io.element.call.encryption_key
 /// Alternative standardized to-device event type alias for call encryption keys.
 pub const ALT_ENCRYPTION_KEYS_TO_DEVICE_TYPE: &str = "m.call.encryption_keys";
 
+/// Alternative Matrix namespace alias used by some clients (e.g. Zam / older MSC4143 builds).
+pub const ORG_ENCRYPTION_KEYS_TO_DEVICE_TYPE: &str = "org.matrix.call.encryption_keys";
+
+/// Stabilized MSC4143/MSC4310 MatrixRTC per-member encryption key to-device event type.
+pub const RTC_ENCRYPTION_KEY_TO_DEVICE_TYPE: &str = "m.rtc.encryption_key";
+
+/// Returns `true` when `ev_type` is a recognized MatrixRTC encryption-keys to-device event type.
+#[inline]
+pub fn is_encryption_keys_to_device_type(ev_type: &str) -> bool {
+    matches!(
+        ev_type,
+        ENCRYPTION_KEYS_TO_DEVICE_TYPE
+            | ALT_ENCRYPTION_KEYS_TO_DEVICE_TYPE
+            | ORG_ENCRYPTION_KEYS_TO_DEVICE_TYPE
+            | RTC_ENCRYPTION_KEY_TO_DEVICE_TYPE
+    )
+}
+
 /// Room-scoped call identifier per MSC3401/MSC4143 (`""` = room call).
 pub const ROOM_CALL_ID: &str = "";
 
@@ -80,6 +98,26 @@ impl CallMemberRecord {
 #[inline]
 pub fn format_call_member_state_key(user_id: &str, device_id: &str) -> String {
     format!("_{user_id}_{device_id}_m.call")
+}
+
+/// Extracts `device_id` from an MSC4143/MSC3401 per-device `m.call.member` state key such as
+/// `_{user_id}_{device_id}_m.call`, `_{user_id}_{device_id}`, `{user_id}_{device_id}_m.call`,
+/// or `{user_id}_{device_id}` when `content.device_id` is omitted.
+pub fn parse_call_member_state_key_device_id(sender: &str, state_key: &str) -> Option<String> {
+    if sender.is_empty() {
+        return None;
+    }
+    let stripped = state_key.strip_prefix('_').unwrap_or(state_key);
+    let after_sender = stripped.strip_prefix(sender)?.strip_prefix('_')?;
+    let device_part = if let Some(idx) = after_sender.find("_m.") {
+        &after_sender[..idx]
+    } else {
+        after_sender
+    };
+    if device_part.is_empty() || device_part.trim() != device_part {
+        return None;
+    }
+    Some(device_part.to_owned())
 }
 
 /// Canonical SFU identity string (`{user_id}:{device_id}`) used by `lk-jwt-service` and E2EE key rings.
@@ -388,6 +426,48 @@ pub fn elect_active_focus(
         })
 }
 
+/// Returns all active, non-expired `m.call.member` records belonging to `local_user_id`
+/// on a different `device_id`, sorted newest-first (`created_ts_ms` descending, then `device_id`).
+pub fn find_active_other_own_devices<'a>(
+    members: &'a [CallMemberRecord],
+    local_user_id: &str,
+    local_device_id: &str,
+    now_ms: u64,
+) -> Vec<&'a CallMemberRecord> {
+    let mut others: Vec<&'a CallMemberRecord> = members
+        .iter()
+        .filter(|m| {
+            !m.is_expired(now_ms)
+                && m.user_id == local_user_id
+                && !m.device_id.trim().is_empty()
+                && m.device_id != local_device_id
+        })
+        .collect();
+    others.sort_by(|a, b| {
+        b.created_ts_ms
+            .cmp(&a.created_ts_ms)
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+    others
+}
+
+/// Detects whether another device of `local_user_id` has taken over the active call with a
+/// strictly newer, non-expired `m.call.member` record (`created_ts_ms > local_joined_ts_ms`).
+///
+/// Own-device renewals (`device_id == local_device_id`), expired memberships, and older/equal
+/// timestamps (`created_ts_ms <= local_joined_ts_ms`) are ignored.
+pub fn detect_same_user_call_takeover<'a>(
+    members: &'a [CallMemberRecord],
+    local_user_id: &str,
+    local_device_id: &str,
+    local_joined_ts_ms: u64,
+    now_ms: u64,
+) -> Option<&'a CallMemberRecord> {
+    find_active_other_own_devices(members, local_user_id, local_device_id, now_ms)
+        .into_iter()
+        .find(|m| m.created_ts_ms > local_joined_ts_ms)
+}
+
 /// OpenID token object passed to `lk-jwt-service` `POST /sfu/get`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenIdTokenPayload {
@@ -539,15 +619,122 @@ impl Drop for EncodedMediaKey {
     }
 }
 
-/// Payload exchanged ONLY via Olm-encrypted `to_device` events (`io.element.call.encryption_keys`).
+fn deserialize_null_default_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_optional_u64_lenient<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match opt {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                Ok(Some(u))
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (u64::MAX as f64) {
+                    Ok(Some(f as u64))
+                } else {
+                    Err(serde::de::Error::custom(
+                        "sent_ts must be a non-negative integer",
+                    ))
+                }
+            } else {
+                Err(serde::de::Error::custom(
+                    "sent_ts must be a non-negative integer",
+                ))
+            }
+        }
+        Some(_) => Err(serde::de::Error::custom(
+            "sent_ts must be an integer or null",
+        )),
+    }
+}
+
+/// Optional nested `member` metadata sent by Element Web / Element Call / Zam `encryption_keys`
+/// payloads (`{ "id": "@user:hs:DEV", "claimed_device_id": "DEV" }`).
+#[derive(Deserialize)]
+struct WireEncryptionKeysMember {
+    #[serde(default)]
+    #[allow(dead_code)]
+    id: Option<String>,
+    #[serde(default, alias = "claimed_device_id")]
+    device_id: Option<String>,
+}
+
+/// Accepts either a single media-key object `{ "index": 0, "key": "..." }` (sent by Element Web /
+/// `matrix-js-sdk` `ToDeviceKeyTransport` in both `media_key` and `keys`) or a JSON array
+/// `[{ "index": 0, "key": "..." }]` (legacy / Zam format).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireMediaKeysField {
+    Single(EncodedMediaKey),
+    List(Vec<EncodedMediaKey>),
+}
+
+impl WireMediaKeysField {
+    fn into_vec(self) -> Vec<EncodedMediaKey> {
+        match self {
+            Self::Single(k) => vec![k],
+            Self::List(list) => list,
+        }
+    }
+}
+
+/// Lenient wire representation of real-world Element Web / Element Call / Zam `encryption_keys`
+/// and MSC4310 `m.rtc.encryption_key` to-device event `content` objects.
+#[derive(Deserialize)]
+struct WireEncryptionKeysContent {
+    #[serde(default)]
+    room_id: Option<String>,
+    #[serde(
+        default,
+        alias = "slot_id",
+        deserialize_with = "deserialize_null_default_string"
+    )]
+    call_id: String,
+    #[serde(default, alias = "sender_device_id")]
+    device_id: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    member_id: Option<String>,
+    #[serde(default)]
+    member: Option<WireEncryptionKeysMember>,
+    #[serde(default, deserialize_with = "deserialize_optional_u64_lenient")]
+    sent_ts: Option<u64>,
+    /// Primary MSC4310 / Element Web `ToDeviceKeyTransport` media key field (`{ index, key }`).
+    #[serde(default)]
+    media_key: Option<WireMediaKeysField>,
+    /// Element Web `ToDeviceKeyTransport` (`{ index, key }`) or legacy/Zam array (`[{ index, key }]`).
+    #[serde(default)]
+    keys: Option<WireMediaKeysField>,
+    /// Single-key MSC4310 `m.rtc.encryption_key` fallback fields when `media_key`/`keys` are omitted.
+    #[serde(default)]
+    index: Option<u8>,
+    #[serde(default)]
+    key: Option<String>,
+}
+
+/// Payload exchanged ONLY via Olm-encrypted `to_device` events (`io.element.call.encryption_keys` /
+/// `org.matrix.call.encryption_keys` / `m.call.encryption_keys` / `m.rtc.encryption_key`).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptionKeysPayload {
     #[serde(default)]
     pub room_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_string")]
     pub call_id: String,
+    #[serde(
+        default,
+        alias = "sender_device_id",
+        deserialize_with = "deserialize_null_default_string"
+    )]
     pub device_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_u64_lenient")]
     pub sent_ts: Option<u64>,
     pub keys: Vec<EncodedMediaKey>,
 }
@@ -563,6 +750,54 @@ impl std::fmt::Debug for EncryptionKeysPayload {
             .field("keys", &"[REDACTED]")
             .finish()
     }
+}
+
+/// Produces a sanitized structural summary of an arbitrary JSON value for schema-mismatch
+/// diagnostics. Never includes scalar values (strings, base64 key material, numbers, booleans).
+pub fn summarize_json_schema_sanitized(value: &serde_json::Value) -> String {
+    const MAX_DEPTH: usize = 3;
+    const MAX_KEYS: usize = 32;
+
+    fn summarize_inner(val: &serde_json::Value, depth: usize) -> String {
+        match val {
+            serde_json::Value::Null => "null".to_owned(),
+            serde_json::Value::Bool(_) => "bool".to_owned(),
+            serde_json::Value::Number(_) => "number".to_owned(),
+            serde_json::Value::String(s) => format!("string(len={})", s.len()),
+            serde_json::Value::Array(arr) => {
+                if arr.is_empty() {
+                    "array(len=0)".to_owned()
+                } else if depth < MAX_DEPTH {
+                    format!(
+                        "array(len={}, first={})",
+                        arr.len(),
+                        summarize_inner(&arr[0], depth + 1)
+                    )
+                } else {
+                    format!("array(len={})", arr.len())
+                }
+            }
+            serde_json::Value::Object(map) => {
+                if depth >= MAX_DEPTH {
+                    return format!("object(keys={})", map.len());
+                }
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                let total = keys.len();
+                let mut parts = Vec::with_capacity(total.min(MAX_KEYS));
+                for k in keys.into_iter().take(MAX_KEYS) {
+                    let v_summary = summarize_inner(&map[k], depth + 1);
+                    parts.push(format!("{k}: {v_summary}"));
+                }
+                if total > MAX_KEYS {
+                    parts.push(format!("...(+{} more)", total - MAX_KEYS));
+                }
+                format!("object{{{}}}", parts.join(", "))
+            }
+        }
+    }
+
+    summarize_inner(value, 0)
 }
 
 /// Decoded remote participant media key stored in [`ParticipantKeyRing`].
@@ -584,6 +819,112 @@ impl std::fmt::Debug for RemoteParticipantKey {
 }
 
 impl EncryptionKeysPayload {
+    /// Parses a real-world MatrixRTC `encryption_keys` to-device `content` JSON value from
+    /// Element Web, Element Call, or Zam.
+    ///
+    /// Returns `(payload, explicit_device_id)`:
+    /// - `explicit_device_id` is `Some(raw)` whenever the JSON explicitly supplied `device_id`,
+    ///   `sender_device_id`, or `member.device_id` (including an empty string `""`, so callers can
+    ///   strictly reject spoofed or invalid explicit IDs).
+    /// - `explicit_device_id` is `None` when the JSON omitted `device_id` (or set it to `null`),
+    ///   allowing the caller to populate `payload.device_id` from the Olm-verified
+    ///   `encryption_info.sender_device`.
+    pub fn parse_wire_json(
+        content: &serde_json::Value,
+    ) -> Result<(Self, Option<String>), serde_json::Error> {
+        let wire: WireEncryptionKeysContent = serde_json::from_value(content.clone())?;
+        let media_keys = wire.media_key.map(WireMediaKeysField::into_vec);
+        let compat_keys = wire.keys.map(WireMediaKeysField::into_vec);
+        let keys = match (media_keys, compat_keys) {
+            (Some(mk), _) if !mk.is_empty() => mk,
+            (_, Some(ck)) if !ck.is_empty() => ck,
+            (Some(mk), _) => mk,
+            (None, Some(ck)) => ck,
+            (None, None) => match (wire.index, wire.key) {
+                (Some(index), Some(key)) => vec![EncodedMediaKey { index, key }],
+                _ => {
+                    return Err(serde::de::Error::missing_field("keys"));
+                }
+            },
+        };
+        let member_device_id = wire.member.and_then(|m| m.device_id);
+        if let (Some(top), Some(nested)) = (wire.device_id.as_deref(), member_device_id.as_deref())
+        {
+            if top != nested {
+                return Err(serde::de::Error::custom(
+                    "conflicting top-level device_id and member.claimed_device_id",
+                ));
+            }
+        }
+        let explicit_device_id = wire.device_id.or(member_device_id);
+        let device_id = explicit_device_id.clone().unwrap_or_default();
+        Ok((
+            Self {
+                room_id: wire.room_id,
+                call_id: wire.call_id,
+                device_id,
+                sent_ts: wire.sent_ts,
+                keys,
+            },
+            explicit_device_id,
+        ))
+    }
+
+    /// Serializes this payload into the Element Web / Element Call (`matrix-js-sdk`
+    /// `ToDeviceKeyTransport`) wire format (`media_key` object, `keys` object, `member_id`,
+    /// `member: { id, claimed_device_id }`, `room_id`) while retaining `call_id`, `device_id`,
+    /// and `sent_ts` for backward compatibility with legacy clients.
+    pub fn to_element_call_wire_json(
+        &self,
+        sender_user_id: &str,
+    ) -> Result<String, serde_json::Error> {
+        let member_id = derive_sfu_identity(sender_user_id, &self.device_id);
+        let mut map = serde_json::Map::new();
+        if let Some(ref room_id) = self.room_id {
+            map.insert(
+                "room_id".to_owned(),
+                serde_json::Value::String(room_id.clone()),
+            );
+        }
+        map.insert(
+            "member_id".to_owned(),
+            serde_json::Value::String(member_id.clone()),
+        );
+        map.insert(
+            "member".to_owned(),
+            serde_json::json!({
+                "id": member_id,
+                "claimed_device_id": self.device_id,
+            }),
+        );
+        map.insert(
+            "call_id".to_owned(),
+            serde_json::Value::String(self.call_id.clone()),
+        );
+        map.insert(
+            "device_id".to_owned(),
+            serde_json::Value::String(self.device_id.clone()),
+        );
+        if let Some(sent_ts) = self.sent_ts {
+            map.insert("sent_ts".to_owned(), serde_json::Value::from(sent_ts));
+        }
+        match self.keys.as_slice() {
+            [single] => {
+                let encoded = serde_json::to_value(single)?;
+                map.insert("media_key".to_owned(), encoded.clone());
+                map.insert("keys".to_owned(), encoded);
+            }
+            [.., last] => {
+                map.insert("media_key".to_owned(), serde_json::to_value(last)?);
+                map.insert("keys".to_owned(), serde_json::to_value(&self.keys)?);
+            }
+            [] => {
+                map.insert("keys".to_owned(), serde_json::Value::Array(Vec::new()));
+            }
+        }
+        serde_json::to_string(&serde_json::Value::Object(map))
+    }
+
     /// Decodes and validates all base64 keys (must be 16 or 32 bytes for AES-GCM frame E2EE).
     pub fn decode_keys(&self) -> Result<Vec<DecodedMediaKey>, RtcValidationError> {
         if self.keys.is_empty() {
@@ -605,14 +946,12 @@ impl EncryptionKeysPayload {
                     LIVEKIT_KEY_RING_SIZE - 1
                 )));
             }
+            let trimmed = entry.key.trim();
             let decoded = base64::engine::general_purpose::STANDARD
-                .decode(entry.key.trim())
-                .or_else(|_| {
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(entry.key.trim())
-                })
-                .or_else(|_| {
-                    base64::engine::general_purpose::STANDARD_NO_PAD.decode(entry.key.trim())
-                })
+                .decode(trimmed)
+                .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(trimmed))
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
                 .map_err(|e| {
                     RtcValidationError::InvalidMediaKey(format!("base64 decode failed: {e}"))
                 })?;
@@ -768,6 +1107,14 @@ impl ParticipantKeyRing {
                 self.delivered_to_peers.insert(peer.clone(), key_index);
             }
         }
+    }
+
+    /// Marks `(user_id, device_id)` as needing our current active local media key again
+    /// (for example when a remote participant reconnects to the SFU with a fresh in-memory
+    /// `KeyProvider` while reusing the same Matrix `device_id`).
+    pub fn invalidate_peer_delivery(&mut self, user_id: &str, device_id: &str) {
+        self.delivered_to_peers
+            .remove(&(user_id.to_owned(), device_id.to_owned()));
     }
 
     /// Stores validated remote keys (even if the SFU `RemoteParticipant` hasn't connected yet).
@@ -1370,5 +1717,352 @@ mod tests {
             bad_idx.decode_keys(),
             Err(RtcValidationError::InvalidMediaKey(_))
         ));
+    }
+
+    #[test]
+    fn summarize_json_schema_sanitized_reports_structure_and_never_leaks_secrets() {
+        let secret_key = "SUPER_SECRET_BASE64_KEY_MATERIAL_DO_NOT_LOG!";
+        let sensitive_device = "SENSITIVE_DEV_ID";
+        let synthetic = serde_json::json!({
+            "room_id": "!secretroom:example.org",
+            "call_id": "call-123",
+            "device_id": sensitive_device,
+            "sent_ts": 1_735_000_000_000u64,
+            "keys": [
+                {
+                    "index": 0,
+                    "key": secret_key
+                }
+            ]
+        });
+
+        let summary = summarize_json_schema_sanitized(&synthetic);
+        assert!(summary.contains("device_id: string(len=16)"));
+        assert!(summary.contains("call_id: string(len=8)"));
+        assert!(summary.contains("room_id: string(len=23)"));
+        assert!(summary.contains("sent_ts: number"));
+        assert!(summary.contains(&format!(
+            "keys: array(len=1, first=object{{index: number, key: string(len={})}})",
+            secret_key.len()
+        )));
+        assert!(!summary.contains(secret_key));
+        assert!(!summary.contains("SUPER_SECRET"));
+        assert!(!summary.contains(sensitive_device));
+        assert!(!summary.contains("!secretroom"));
+        assert!(!summary.contains("call-123"));
+
+        let malformed = serde_json::json!({
+            "keys": { "unexpected": true },
+            "extra": []
+        });
+        let malformed_summary = summarize_json_schema_sanitized(&malformed);
+        assert_eq!(
+            malformed_summary,
+            "object{extra: array(len=0), keys: object{unexpected: bool}}"
+        );
+    }
+
+    #[test]
+    fn wire_encryption_keys_parses_element_web_zam_and_msc4310_variants() {
+        let key_16 = [0xA1u8; 16];
+        let key_32 = [0x5Bu8; 32];
+        let b64_url_nopad = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key_32);
+        let b64_url_pad = base64::engine::general_purpose::URL_SAFE.encode(key_16);
+        let b64_std_nopad = base64::engine::general_purpose::STANDARD_NO_PAD.encode(key_32);
+
+        // 1. Element Web / Element Call payload omitting `device_id` with empty `call_id` & unpadded URL-safe key.
+        let element_omitted_dev = serde_json::json!({
+            "room_id": "!enc:matrix.org",
+            "call_id": "",
+            "sent_ts": 1_735_000_000_000.0,
+            "keys": [
+                { "index": 0, "key": b64_url_nopad }
+            ]
+        });
+        let (parsed1, explicit1) =
+            EncryptionKeysPayload::parse_wire_json(&element_omitted_dev).expect("element payload");
+        assert_eq!(explicit1, None);
+        assert_eq!(parsed1.room_id.as_deref(), Some("!enc:matrix.org"));
+        assert_eq!(parsed1.call_id, "");
+        assert_eq!(parsed1.sent_ts, Some(1_735_000_000_000));
+        let dec1 = parsed1.decode_keys().expect("decode url_safe_no_pad");
+        assert_eq!(dec1.len(), 1);
+        assert_eq!(dec1[0].0, 0);
+        assert_eq!(dec1[0].1.as_slice(), &key_32);
+
+        // 2. Zam / nested `member.device_id` + null `call_id` + padded URL-safe 16-byte key.
+        let zam_nested = serde_json::json!({
+            "room_id": "!enc:matrix.org",
+            "call_id": null,
+            "member": {
+                "id": "@bob:matrix.org",
+                "device_id": "ZAMDEV01"
+            },
+            "keys": [
+                { "index": 2, "key": b64_url_pad }
+            ]
+        });
+        let (parsed2, explicit2) =
+            EncryptionKeysPayload::parse_wire_json(&zam_nested).expect("zam payload");
+        assert_eq!(explicit2.as_deref(), Some("ZAMDEV01"));
+        assert_eq!(parsed2.device_id, "ZAMDEV01");
+        assert_eq!(parsed2.call_id, "");
+        let dec2 = parsed2.decode_keys().expect("decode url_safe padded");
+        assert_eq!(dec2[0].0, 2);
+        assert_eq!(dec2[0].1.as_slice(), &key_16);
+
+        // 3. MSC4310 single-key `m.rtc.encryption_key` with `slot_id` and omitted `device_id`.
+        let msc4310 = serde_json::json!({
+            "room_id": "!enc:matrix.org",
+            "slot_id": "m.call#ROOM",
+            "index": 4,
+            "key": b64_std_nopad
+        });
+        let (parsed3, explicit3) =
+            EncryptionKeysPayload::parse_wire_json(&msc4310).expect("msc4310 payload");
+        assert_eq!(explicit3, None);
+        assert_eq!(parsed3.call_id, DEFAULT_MATRIX_RTC_SLOT_ID);
+        let dec3 = parsed3.decode_keys().expect("decode std_no_pad");
+        assert_eq!(dec3[0].0, 4);
+        assert_eq!(dec3[0].1.as_slice(), &key_32);
+
+        // 4. Explicit empty `device_id: ""` is preserved as `Some("")` so Olm validator rejects it.
+        let explicit_empty_dev = serde_json::json!({
+            "room_id": "!enc:matrix.org",
+            "device_id": "",
+            "keys": [{ "index": 0, "key": b64_url_nopad }]
+        });
+        let (_, explicit4) =
+            EncryptionKeysPayload::parse_wire_json(&explicit_empty_dev).expect("parse empty dev");
+        assert_eq!(explicit4.as_deref(), Some(""));
+
+        // 5. Event type matching covers Element, org.matrix, m.call, and m.rtc namespaces.
+        assert!(is_encryption_keys_to_device_type(
+            "io.element.call.encryption_keys"
+        ));
+        assert!(is_encryption_keys_to_device_type(
+            "org.matrix.call.encryption_keys"
+        ));
+        assert!(is_encryption_keys_to_device_type("m.call.encryption_keys"));
+        assert!(is_encryption_keys_to_device_type("m.rtc.encryption_key"));
+        assert!(!is_encryption_keys_to_device_type("m.room.message"));
+    }
+
+    #[test]
+    fn element_web_to_device_encryption_keys_single_object_round_trips_and_matches_wire_schema() {
+        let bob_raw_key = [0x7Au8; 32];
+        let bob_key_b64 = base64::engine::general_purpose::STANDARD.encode(bob_raw_key);
+        assert_eq!(bob_key_b64.len(), 44);
+
+        // Exact Element Web (`matrix-js-sdk` `ToDeviceKeyTransport`) schema observed on the wire:
+        // both `keys` and `media_key` are single JSON objects (not arrays), with `member_id` and
+        // `member: { id, claimed_device_id }` and no `call_id` / `device_id` / `sent_ts`.
+        let element_web_payload = serde_json::json!({
+            "room_id": "!VyZAjaES2lI_UttQJ0PRqPt9poFKdpSsUlIglQZv82E",
+            "member_id": "@bob:localhost:LTf4g1Mn1I",
+            "member": {
+                "id": "@bob:localhost:LTf4g1Mn1I",
+                "claimed_device_id": "LTf4g1Mn1I"
+            },
+            "media_key": {
+                "index": 0,
+                "key": bob_key_b64
+            },
+            "keys": {
+                "index": 0,
+                "key": bob_key_b64
+            }
+        });
+
+        let (parsed, explicit_dev) = EncryptionKeysPayload::parse_wire_json(&element_web_payload)
+            .expect("Element Web single-object media_key/keys payload must parse");
+        assert_eq!(explicit_dev.as_deref(), Some("LTf4g1Mn1I"));
+        assert_eq!(parsed.device_id, "LTf4g1Mn1I");
+        assert_eq!(
+            parsed.room_id.as_deref(),
+            Some("!VyZAjaES2lI_UttQJ0PRqPt9poFKdpSsUlIglQZv82E")
+        );
+        assert_eq!(parsed.call_id, ROOM_CALL_ID);
+        assert_eq!(
+            parsed.keys.len(),
+            1,
+            "duplicate media_key + keys copies must not duplicate decoded key entries"
+        );
+        let decoded = parsed.decode_keys().expect("decode 32-byte key");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].0, 0);
+        assert_eq!(decoded[0].1.as_slice(), &bob_raw_key);
+
+        // Outbound serialization must emit Element Web's exact single-object `media_key`/`keys`,
+        // `member_id`, and `member: { id, claimed_device_id }` while round-tripping cleanly.
+        let ring = ParticipantKeyRing::with_seed(
+            "@alice:localhost".to_owned(),
+            "bzkkkyEsqF".to_owned(),
+            [0x3Cu8; 32],
+        );
+        let outbound = ring.build_local_key_payload(
+            "!VyZAjaES2lI_UttQJ0PRqPt9poFKdpSsUlIglQZv82E",
+            1_765_870_282_000,
+        );
+        let wire_str = outbound
+            .to_element_call_wire_json("@alice:localhost")
+            .expect("serialize Element Call wire JSON");
+        let wire_val: serde_json::Value =
+            serde_json::from_str(&wire_str).expect("valid JSON object");
+
+        assert_eq!(
+            wire_val["room_id"],
+            "!VyZAjaES2lI_UttQJ0PRqPt9poFKdpSsUlIglQZv82E"
+        );
+        assert_eq!(wire_val["member_id"], "@alice:localhost:bzkkkyEsqF");
+        assert_eq!(wire_val["member"]["id"], "@alice:localhost:bzkkkyEsqF");
+        assert_eq!(wire_val["member"]["claimed_device_id"], "bzkkkyEsqF");
+        assert!(wire_val["media_key"].is_object());
+        assert_eq!(wire_val["media_key"]["index"], 0);
+        assert_eq!(wire_val["media_key"]["key"].as_str().unwrap().len(), 44);
+        assert!(wire_val["keys"].is_object());
+        assert_eq!(wire_val["keys"], wire_val["media_key"]);
+        assert_eq!(wire_val["device_id"], "bzkkkyEsqF");
+        assert_eq!(wire_val["call_id"], "");
+
+        let (round_tripped, rt_explicit_dev) =
+            EncryptionKeysPayload::parse_wire_json(&wire_val).expect("round-trip outbound wire");
+        assert_eq!(rt_explicit_dev.as_deref(), Some("bzkkkyEsqF"));
+        assert_eq!(round_tripped, outbound);
+
+        // Security: conflicting top-level `device_id` vs `member.claimed_device_id` must fail.
+        let conflicting = serde_json::json!({
+            "room_id": "!VyZAjaES2lI_UttQJ0PRqPt9poFKdpSsUlIglQZv82E",
+            "device_id": "REALDEV",
+            "member": {
+                "id": "@bob:localhost:SPOOFED",
+                "claimed_device_id": "SPOOFED"
+            },
+            "media_key": { "index": 0, "key": bob_key_b64 }
+        });
+        assert!(EncryptionKeysPayload::parse_wire_json(&conflicting).is_err());
+
+        // Malformed object without `index`/`key` must still fail cleanly.
+        let malformed = serde_json::json!({
+            "room_id": "!VyZAjaES2lI_UttQJ0PRqPt9poFKdpSsUlIglQZv82E",
+            "keys": { "unexpected": true }
+        });
+        assert!(EncryptionKeysPayload::parse_wire_json(&malformed).is_err());
+    }
+
+    #[test]
+    fn parse_call_member_state_key_device_id_handles_msc4143_and_underscored_user_ids() {
+        assert_eq!(
+            parse_call_member_state_key_device_id(
+                "@bob:localhost",
+                "_@bob:localhost_LTf4g1Mn1I_m.call"
+            ),
+            Some("LTf4g1Mn1I".to_owned())
+        );
+        assert_eq!(
+            parse_call_member_state_key_device_id("@bob:localhost", "_@bob:localhost_LTf4g1Mn1I"),
+            Some("LTf4g1Mn1I".to_owned())
+        );
+        assert_eq!(
+            parse_call_member_state_key_device_id(
+                "@bob:localhost",
+                "@bob:localhost_LTf4g1Mn1I_m.call"
+            ),
+            Some("LTf4g1Mn1I".to_owned())
+        );
+        assert_eq!(
+            parse_call_member_state_key_device_id(
+                "@bob_dev:localhost:8008",
+                "_@bob_dev:localhost:8008_DEV_1_m.call"
+            ),
+            Some("DEV_1".to_owned())
+        );
+        assert_eq!(
+            parse_call_member_state_key_device_id("@bob:localhost", "@bob:localhost"),
+            None
+        );
+        assert_eq!(
+            parse_call_member_state_key_device_id("@bob:localhost", "_@other:localhost_DEV_m.call"),
+            None
+        );
+    }
+
+    #[test]
+    fn find_active_other_own_devices_and_detect_same_user_takeover_rules() {
+        let now = 1_000_000u64;
+        let members = vec![
+            // Own device renewal (must never trigger takeover)
+            CallMemberRecord {
+                user_id: "@alice:localhost".to_owned(),
+                device_id: "DEV_A".to_owned(),
+                state_key: "_@alice:localhost_DEV_A_m.call".to_owned(),
+                created_ts_ms: now + 5_000,
+                expires_ms: 60_000,
+                foci_preferred: vec![],
+            },
+            // Different user newer (must never trigger takeover)
+            CallMemberRecord {
+                user_id: "@bob:localhost".to_owned(),
+                device_id: "DEV_BOB".to_owned(),
+                state_key: "_@bob:localhost_DEV_BOB_m.call".to_owned(),
+                created_ts_ms: now + 5_000,
+                expires_ms: 60_000,
+                foci_preferred: vec![],
+            },
+            // Same user, different device, expired (ignored)
+            CallMemberRecord {
+                user_id: "@alice:localhost".to_owned(),
+                device_id: "DEV_EXPIRED".to_owned(),
+                state_key: "_@alice:localhost_DEV_EXPIRED_m.call".to_owned(),
+                created_ts_ms: now - 10_000,
+                expires_ms: 5_000,
+                foci_preferred: vec![],
+            },
+            // Same user, different device, older than join_ts (ignored by takeover, listed as active other)
+            CallMemberRecord {
+                user_id: "@alice:localhost".to_owned(),
+                device_id: "DEV_OLDER".to_owned(),
+                state_key: "_@alice:localhost_DEV_OLDER_m.call".to_owned(),
+                created_ts_ms: now - 1_000,
+                expires_ms: 60_000,
+                foci_preferred: vec![],
+            },
+            // Same user, different device, equal to join_ts (ignored by takeover)
+            CallMemberRecord {
+                user_id: "@alice:localhost".to_owned(),
+                device_id: "DEV_EQUAL".to_owned(),
+                state_key: "_@alice:localhost_DEV_EQUAL_m.call".to_owned(),
+                created_ts_ms: now,
+                expires_ms: 60_000,
+                foci_preferred: vec![],
+            },
+        ];
+
+        let others = find_active_other_own_devices(&members, "@alice:localhost", "DEV_A", now);
+        assert_eq!(
+            others
+                .iter()
+                .map(|m| m.device_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["DEV_EQUAL", "DEV_OLDER"]
+        );
+        assert!(
+            detect_same_user_call_takeover(&members, "@alice:localhost", "DEV_A", now, now)
+                .is_none()
+        );
+
+        let mut with_newer = members.clone();
+        with_newer.push(CallMemberRecord {
+            user_id: "@alice:localhost".to_owned(),
+            device_id: "DEV_NEW".to_owned(),
+            state_key: "_@alice:localhost_DEV_NEW_m.call".to_owned(),
+            created_ts_ms: now + 1,
+            expires_ms: 60_000,
+            foci_preferred: vec![],
+        });
+        let takeover =
+            detect_same_user_call_takeover(&with_newer, "@alice:localhost", "DEV_A", now, now + 10)
+                .expect("newer other device must trigger takeover");
+        assert_eq!(takeover.device_id, "DEV_NEW");
     }
 }

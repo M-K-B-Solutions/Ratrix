@@ -459,8 +459,12 @@ impl VideoViewport {
                         (res, kept)
                     })
                     .await;
-                let (Ok(frame), kept_raw) = converted else {
-                    continue;
+                let (frame, kept_raw) = match converted {
+                    (Ok(frame), kept_raw) => (frame, kept_raw),
+                    (Err(err), _) => {
+                        tracing::debug!(%err, "VideoViewport failed to convert video frame");
+                        continue;
+                    }
                 };
                 let alive = this
                     .update(cx, |vp, cx| {
@@ -1070,5 +1074,124 @@ mod tests {
         assert_eq!(dropped, vec![10, 11]);
         assert!(!slots.has_retained_images());
         assert_ne!(slots.stream_generation(), gen0);
+    }
+
+    #[test]
+    fn video_viewport_handles_midstream_remote_resize_and_clear_evicts_all_images() {
+        let mut slots = VideoSlotBookkeeping::<u64>::default();
+        let gen0 = slots.stream_generation();
+        let mut dropped = Vec::new();
+
+        // Simulate Element Web remote screenshare resizing mid-stream:
+        // 1280x720 I420 -> 942x610 non-16-aligned I420 (padded stride) -> 1920x1080 NV12.
+        let frame_720 = UiVideoFrame::new(
+            UiPixelFormat::I420,
+            1280,
+            720,
+            [1280, 640, 640],
+            vec![128u8; 1280 * 720 * 3 / 2],
+            1,
+        )
+        .unwrap();
+        let conv_720 = convert_frame_to_render_image(&frame_720).expect("720p I420");
+        assert_eq!(
+            (conv_720.content_width, conv_720.content_height),
+            (1280, 720)
+        );
+        assert_eq!(
+            (conv_720.padded_width, conv_720.padded_height),
+            (1280, 1024)
+        );
+        assert!(slots.present(
+            gen0,
+            1,
+            (conv_720.content_width, conv_720.content_height),
+            (conv_720.padded_width, conv_720.padded_height),
+            |id| dropped.push(id),
+        ));
+        slots
+            .front
+            .as_ref()
+            .unwrap()
+            .painted
+            .store(true, Ordering::Release);
+
+        // Non-16-aligned mid-stream resize (942x610 with padded strides 960/480).
+        let y_stride = 960u32;
+        let uv_stride = 480u32;
+        let mut buf_942 = vec![80u8; (y_stride * 610) as usize];
+        buf_942.extend(vec![128u8; (uv_stride * 305) as usize]);
+        buf_942.extend(vec![128u8; (uv_stride * 305) as usize]);
+        let frame_942 = UiVideoFrame::new(
+            UiPixelFormat::I420,
+            942,
+            610,
+            [y_stride, uv_stride, uv_stride],
+            buf_942,
+            2,
+        )
+        .unwrap();
+        let conv_942 = convert_frame_to_render_image(&frame_942).expect("942x610 padded I420");
+        assert_eq!(
+            (conv_942.content_width, conv_942.content_height),
+            (942, 610)
+        );
+        assert_eq!(
+            (conv_942.padded_width, conv_942.padded_height),
+            (1024, 1024)
+        );
+        assert!(slots.present(
+            gen0,
+            2,
+            (conv_942.content_width, conv_942.content_height),
+            (conv_942.padded_width, conv_942.padded_height),
+            |id| dropped.push(id),
+        ));
+        slots
+            .front
+            .as_ref()
+            .unwrap()
+            .painted
+            .store(true, Ordering::Release);
+
+        // Resize up to 1920x1080 NV12 -> evicts retired frame 1 cleanly.
+        let frame_1080 = UiVideoFrame::new(
+            UiPixelFormat::Nv12,
+            1920,
+            1080,
+            [1920, 1920, 0],
+            vec![128u8; 1920 * 1080 * 3 / 2],
+            3,
+        )
+        .unwrap();
+        let conv_1080 = convert_frame_to_render_image(&frame_1080).expect("1080p NV12");
+        assert_eq!(
+            (conv_1080.content_width, conv_1080.content_height),
+            (1920, 1080)
+        );
+        assert_eq!(
+            (conv_1080.padded_width, conv_1080.padded_height),
+            (1920, 1080)
+        );
+        assert!(slots.present(
+            gen0,
+            3,
+            (conv_1080.content_width, conv_1080.content_height),
+            (conv_1080.padded_width, conv_1080.padded_height),
+            |id| dropped.push(id),
+        ));
+        assert_eq!(dropped, vec![1]);
+        assert_eq!(
+            slots
+                .front
+                .as_ref()
+                .map(|f| (f.content_width, f.content_height)),
+            Some((1920, 1080))
+        );
+
+        // Remote stop/unsubscribe clears remaining retired + front images with zero leaks.
+        slots.clear(|id| dropped.push(id));
+        assert_eq!(dropped, vec![1, 2, 3]);
+        assert!(!slots.has_retained_images());
     }
 }

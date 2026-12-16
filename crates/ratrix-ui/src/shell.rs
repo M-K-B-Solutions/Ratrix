@@ -22,7 +22,7 @@ use ratrix_core::{
     RoomMemberItem, SecretString, SyncLifecycle, TimelineEventItem, UiBridge, VerificationPhase,
     MAX_SOUNDBOARD_UPLOAD_BYTES, SYNTHETIC_DM_SPACE_ID,
 };
-use ratrix_theme::{palette, spacing, typography};
+use ratrix_theme::{palette, semantic, spacing, typography};
 
 use crate::{
     components::text_input::{bind_text_input_keys, InputEvent, MonoTextInput},
@@ -80,19 +80,22 @@ use crate::{
         },
     },
     quick_jump::{
-        plan_quick_switcher_activation, quick_switcher_clamp_index, quick_switcher_move_next,
-        quick_switcher_move_prev, rank_quick_switcher_targets, QuickSwitcherItem, RecentNavHistory,
+        plan_quick_switcher_activation_with_call_state, quick_switcher_clamp_index,
+        quick_switcher_move_next, quick_switcher_move_prev, rank_quick_switcher_targets,
+        QuickSwitcherItem, RecentNavHistory,
     },
     rtc_bridge::{
         is_local_preview_stream_key, local_preview_stream_key, should_show_dual_gpu_modal,
-        RtcViewBridge, RtcViewCommand, RtcViewEvent, UiMicMeter, UiRtcState, UiVideoFrameReceiver,
+        RtcViewBridge, RtcViewCommand, RtcViewEvent, UiCallTakeoverPrompt, UiMicMeter, UiRtcState,
+        UiVideoFrameReceiver,
     },
     shortcode_autocomplete::{
         build_completion_replacement, extract_shortcode_trigger, rank_shortcode_candidates,
         ShortcodeCandidate, ShortcodeTrigger, MAX_AUTOCOMPLETE_CANDIDATES,
     },
     style::{
-        mono_cta_button, mono_e2ee_clickable_badge, mono_ghost_button, mono_rgb, mono_toggle_button,
+        modal_scrim_bg, mono_cta_button, mono_e2ee_clickable_badge, mono_ghost_button, mono_rgb,
+        mono_toggle_button, semantic_danger_button, semantic_rgb, tactile_hard_shadow,
     },
     timeline_state::{
         compute_row_date_dividers, compute_row_groupings_with_dividers,
@@ -738,6 +741,102 @@ impl ErrorToastState {
     }
 }
 
+fn active_modal_inline_error(
+    active_modal: Option<ActiveModal>,
+    settings_tab: SettingsTab,
+    state: &AppState,
+) -> Option<&str> {
+    match active_modal {
+        Some(ActiveModal::Settings) if settings_tab == SettingsTab::Security => {
+            state.recovery_status.last_error.as_deref()
+        }
+        Some(ActiveModal::SpaceSettings) => state
+            .space_settings
+            .as_ref()
+            .and_then(|snap| snap.last_error.as_deref()),
+        Some(ActiveModal::PackManager) => state.last_error.as_deref(),
+        _ => None,
+    }
+}
+
+fn resolve_floating_error_toast(
+    is_logged_in: bool,
+    active_modal: Option<ActiveModal>,
+    settings_tab: SettingsTab,
+    state: &AppState,
+    error_toast: &ErrorToastState,
+    desktop_error_notice: Option<&str>,
+) -> Option<String> {
+    if !is_logged_in {
+        return None;
+    }
+    let candidate = error_toast
+        .active_error(state.last_error.as_deref())
+        .or_else(|| desktop_error_notice.map(str::to_owned))?;
+    if active_modal_inline_error(active_modal, settings_tab, state)
+        .is_some_and(|inline| inline.trim() == candidate.trim())
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Priority-ordered top notice slot variants (at most one bar is rendered at a time).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopBannerKind {
+    IncomingCall,
+    Verification,
+    E2eeRecovery,
+    UpdateAvailable,
+}
+
+/// Selected single top notice bar and count of suppressed lower-priority notices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveTopBannerSelection {
+    pub active: TopBannerKind,
+    pub additional_pending: usize,
+}
+
+/// Selects at most ONE active top banner in strict priority order:
+/// `IncomingCall` > `Verification` > `E2eeRecovery` > `UpdateAvailable`.
+///
+/// When `in_stage_fullscreen` is `true`, non-call notices are suppressed while an incoming call
+/// banner remains visible.
+pub const fn select_active_top_banner(
+    has_incoming_call: bool,
+    has_verification: bool,
+    has_e2ee_recovery: bool,
+    has_update_available: bool,
+    in_stage_fullscreen: bool,
+) -> Option<ActiveTopBannerSelection> {
+    let show_ver = has_verification && !in_stage_fullscreen;
+    let show_rec = has_e2ee_recovery && !in_stage_fullscreen;
+    let show_upd = has_update_available && !in_stage_fullscreen;
+
+    let total = (has_incoming_call as usize)
+        + (show_ver as usize)
+        + (show_rec as usize)
+        + (show_upd as usize);
+    if total == 0 {
+        return None;
+    }
+
+    let active = if has_incoming_call {
+        TopBannerKind::IncomingCall
+    } else if show_ver {
+        TopBannerKind::Verification
+    } else if show_rec {
+        TopBannerKind::E2eeRecovery
+    } else {
+        TopBannerKind::UpdateAvailable
+    };
+
+    Some(ActiveTopBannerSelection {
+        active,
+        additional_pending: total - 1,
+    })
+}
+
 /// Update status snapshot pushed from `ratrix`'s background updater into `ratrix-ui`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateUiStatus {
@@ -803,6 +902,7 @@ struct ForegroundCoordinator {
     window_size: (f32, f32),
     initial_settings_tab: Option<SettingsTab>,
     initial_telemetry_hud_expanded: bool,
+    diagnostic_log_path: Option<PathBuf>,
     quitting: bool,
     ui_bridge: UiBridge,
     desktop_bridge: DesktopBridge,
@@ -822,6 +922,7 @@ pub struct ShellLaunchOptions {
     pub initial_telemetry_hud_expanded: bool,
     pub initial_mic_meter: UiMicMeter,
     pub initial_video_streams: BTreeMap<(String, String), UiVideoFrameReceiver>,
+    pub diagnostic_log_path: Option<PathBuf>,
 }
 
 impl Default for ShellLaunchOptions {
@@ -833,6 +934,7 @@ impl Default for ShellLaunchOptions {
             initial_telemetry_hud_expanded: false,
             initial_mic_meter: UiMicMeter::default(),
             initial_video_streams: BTreeMap::new(),
+            diagnostic_log_path: None,
         }
     }
 }
@@ -1023,6 +1125,7 @@ pub struct RatrixShell {
     update_bridge: Option<UpdateUiBridge>,
     update_banner_dismissed_version: Option<String>,
     update_toast: Option<String>,
+    pub diagnostic_log_path: Option<PathBuf>,
     next_txn_seq: u64,
     _subscriptions: Vec<Subscription>,
 }
@@ -1030,18 +1133,18 @@ pub struct RatrixShell {
 /// Returns `true` when clicking a sidebar room row should immediately trigger joining a voice call.
 ///
 /// Requires a voice room, at least a double-click (`click_count >= 2`), a non-empty room ID,
-/// and that the client is not already connecting or connected to that exact room.
+/// and that the client is not already connecting or connected to any call.
 pub fn should_join_voice_room_on_click(
     is_voice: bool,
     click_count: usize,
     call_active: bool,
-    active_call_room_id: Option<&str>,
+    _active_call_room_id: Option<&str>,
     target_room_id: &str,
 ) -> bool {
     if !is_voice || click_count < 2 || target_room_id.trim().is_empty() {
         return false;
     }
-    !(call_active && active_call_room_id == Some(target_room_id))
+    !call_active
 }
 
 impl RatrixShell {
@@ -1986,6 +2089,7 @@ impl RatrixShell {
             update_bridge: None,
             update_banner_dismissed_version: None,
             update_toast: None,
+            diagnostic_log_path: None,
             next_txn_seq: 0,
             _subscriptions: subscriptions,
         }
@@ -2113,10 +2217,90 @@ impl RatrixShell {
     }
 
     pub fn dispatch(&self, cmd: CoreCommand) {
+        match &cmd {
+            CoreCommand::SendMessage {
+                room_id,
+                reply_to_event_id,
+                thread_root_event_id,
+                ..
+            } => {
+                tracing::debug!(
+                    action = "SendMessage",
+                    room_id = %room_id,
+                    has_reply = reply_to_event_id.is_some(),
+                    has_thread = thread_root_event_id.is_some(),
+                    "User action dispatched"
+                );
+            }
+            CoreCommand::SelectRoom(room_id) => {
+                tracing::debug!(
+                    action = "SwitchRoom",
+                    room_id = %room_id,
+                    "User action dispatched"
+                );
+            }
+            CoreCommand::ToggleMicMute => {
+                tracing::debug!(action = "ToggleMute", "User action dispatched");
+            }
+            CoreCommand::RecoverWithKey { .. } => {
+                tracing::debug!(action = "RestoreRecoveryKey", "User action dispatched");
+            }
+            CoreCommand::JoinRoom { room_id } => {
+                tracing::debug!(
+                    action = "JoinRoom",
+                    room_id = %room_id,
+                    "User action dispatched"
+                );
+            }
+            CoreCommand::LeaveRoom { room_id } => {
+                tracing::debug!(
+                    action = "LeaveRoom",
+                    room_id = %room_id,
+                    "User action dispatched"
+                );
+            }
+            _ => {}
+        }
         self.bridge.send(cmd);
     }
 
     pub fn dispatch_rtc(&self, cmd: RtcViewCommand) {
+        match &cmd {
+            RtcViewCommand::JoinCall { room_id } => {
+                tracing::debug!(
+                    action = "JoinCall",
+                    room_id = %room_id,
+                    "User action dispatched"
+                );
+            }
+            RtcViewCommand::ForceJoinCall { room_id } => {
+                tracing::debug!(
+                    action = "ForceJoinCall",
+                    room_id = %room_id,
+                    "User action dispatched"
+                );
+            }
+            RtcViewCommand::LeaveCall => {
+                tracing::debug!(action = "LeaveCall", "User action dispatched");
+            }
+            RtcViewCommand::SetMicMuted(muted) => {
+                tracing::debug!(action = "ToggleMute", muted, "User action dispatched");
+            }
+            RtcViewCommand::StartScreenshare(cfg) => {
+                tracing::debug!(
+                    action = "StartScreenshare",
+                    codec = ?cfg.codec,
+                    resolution = ?cfg.resolution,
+                    fps = ?cfg.fps,
+                    include_system_audio = cfg.include_system_audio,
+                    "User action dispatched"
+                );
+            }
+            RtcViewCommand::StopScreenshare => {
+                tracing::debug!(action = "StopScreenshare", "User action dispatched");
+            }
+            _ => {}
+        }
         self.rtc_bridge.send(cmd);
     }
 
@@ -2125,7 +2309,7 @@ impl RatrixShell {
     }
 
     pub fn join_call_in_room(&mut self, room_id: String) {
-        if room_id.trim().is_empty() {
+        if room_id.trim().is_empty() || self.rtc_state.connection.is_active() {
             return;
         }
         if self
@@ -2170,7 +2354,28 @@ impl RatrixShell {
         self.dispatch_rtc(RtcViewCommand::JoinCall { room_id });
     }
 
+    pub fn confirm_takeover_call(&mut self, room_id: String, cx: &mut Context<Self>) {
+        if room_id.trim().is_empty() || self.rtc_state.connection.is_active() {
+            return;
+        }
+        self.dispatch_rtc(RtcViewCommand::ForceJoinCall { room_id });
+        cx.notify();
+    }
+
+    pub fn cancel_takeover_call(&mut self, cx: &mut Context<Self>) {
+        self.dispatch_rtc(RtcViewCommand::CancelTakeoverPrompt);
+        cx.notify();
+    }
+
+    pub fn dismiss_call_notice(&mut self, cx: &mut Context<Self>) {
+        self.dispatch_rtc(RtcViewCommand::DismissCallNotice);
+        cx.notify();
+    }
+
     pub fn answer_incoming_call(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rtc_state.connection.is_active() {
+            return;
+        }
         let Some(inc) = self.state.incoming_call.clone() else {
             return;
         };
@@ -4820,7 +5025,29 @@ impl RatrixShell {
         self.user_profile_target = None;
         self.emoji_picker.open_target = None;
         self.verification_form.force_new_flow = false;
-        self.dispatch(cmd);
+        let is_self_request = matches!(
+            &cmd,
+            CoreCommand::RequestDeviceVerification { device_id, .. }
+                if device_id.trim().is_empty()
+        );
+        let active_non_terminal_self = self.state.active_verification.as_ref().is_some_and(|ver| {
+            ver.is_self_verification
+                && !matches!(
+                    ver.phase,
+                    VerificationPhase::Done | VerificationPhase::Cancelled { .. }
+                )
+        });
+        if !(is_self_request && active_non_terminal_self) {
+            if self.state.active_verification.as_ref().is_some_and(|ver| {
+                matches!(
+                    ver.phase,
+                    VerificationPhase::Done | VerificationPhase::Cancelled { .. }
+                )
+            }) {
+                self.dispatch(CoreCommand::ClearActiveVerification);
+            }
+            self.dispatch(cmd);
+        }
         self.active_modal = Some(ActiveModal::Verification);
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -5588,6 +5815,11 @@ impl RatrixShell {
     }
 
     pub fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rtc_state.pending_takeover_prompt.is_some() {
+            self.cancel_takeover_call(cx);
+            self.restore_workspace_focus(window, cx);
+            return;
+        }
         let autocomplete_open = self
             .active_autocomplete_candidates(PickerTarget::Main, cx)
             .is_some_and(|(_, c)| !c.is_empty())
@@ -6615,13 +6847,17 @@ impl RatrixShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let plan = plan_quick_switcher_activation(&item, join_voice);
+        let call_active = self.rtc_state.connection.is_active();
+        let plan = plan_quick_switcher_activation_with_call_state(&item, join_voice, call_active);
         self.recent_nav_history.record_key(plan.recent_key);
         for cmd in plan.core_commands {
             self.dispatch(cmd);
         }
         if let Some(rtc_cmd) = plan.rtc_command {
-            self.dispatch_rtc(rtc_cmd);
+            match rtc_cmd {
+                RtcViewCommand::JoinCall { room_id } => self.join_call_in_room(room_id),
+                other => self.dispatch_rtc(other),
+            }
         }
         self.active_modal = None;
         self.quick_jump_selected_idx = 0;
@@ -7659,11 +7895,11 @@ impl Render for RatrixShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_logged_in = matches!(self.state.auth, AuthState::LoggedIn(_));
         let layout_label = format!("Layout {}", self.state.layout.code());
-        let (sync_label, sync_live) = match self.state.sync {
-            SyncLifecycle::Offline => ("Offline", false),
-            SyncLifecycle::Connecting => ("Connecting", false),
-            SyncLifecycle::Syncing => ("● Live", true),
-            SyncLifecycle::Reconnecting => ("Reconnecting", false),
+        let (sync_label, sync_color) = match self.state.sync {
+            SyncLifecycle::Offline => ("Offline", mono_rgb(palette::TEXT_MUTED)),
+            SyncLifecycle::Connecting => ("Connecting", semantic_rgb(semantic::WARN_FG)),
+            SyncLifecycle::Syncing => ("● Live", semantic_rgb(semantic::OK_FG)),
+            SyncLifecycle::Reconnecting => ("Reconnecting", semantic_rgb(semantic::WARN_FG)),
         };
         let e2ee_state = self.state.e2ee;
         let settings_open = self.is_settings_open();
@@ -7706,13 +7942,25 @@ impl Render for RatrixShell {
         let incoming_call_banner = is_logged_in
             .then(|| self.state.incoming_call.clone())
             .flatten();
-        let error_toast = if is_logged_in {
-            self.error_toast
-                .active_error(self.state.last_error.as_deref())
-                .or_else(|| self.desktop_error_notice.clone())
+        let call_notice = is_logged_in
+            .then(|| self.rtc_state.call_notice.clone())
+            .flatten();
+        let takeover_prompt_overlay = if is_logged_in {
+            self.rtc_state
+                .pending_takeover_prompt
+                .as_ref()
+                .map(|prompt| render_call_takeover_confirm_modal(self, prompt, cx))
         } else {
             None
         };
+        let error_toast = resolve_floating_error_toast(
+            is_logged_in,
+            self.active_modal,
+            self.settings_tab,
+            &self.state,
+            &self.error_toast,
+            self.desktop_error_notice.as_deref(),
+        );
 
         let body_element = if !is_logged_in {
             render_login_screen(self, cx)
@@ -7764,18 +8012,28 @@ impl Render for RatrixShell {
         let pinned_popover_overlay = render_pinned_messages_popover(self, window, cx);
         let loading_toast = self.state.active_loading_toast();
         let update_toast = self.update_toast.clone();
-        let update_banner = self
-            .update_status
-            .available_version
-            .as_ref()
-            .filter(|v| self.update_banner_dismissed_version.as_deref() != Some(v.as_str()))
-            .cloned()
-            .map(|ver| {
-                let release_url = self.update_status.release_url.clone().unwrap_or_else(|| {
-                    format!("https://github.com/M-K-B-Solutions/Ratrix/releases/tag/{ver}")
-                });
-                (ver, release_url)
-            });
+        let update_banner = if is_logged_in {
+            self.update_status
+                .available_version
+                .as_ref()
+                .filter(|v| self.update_banner_dismissed_version.as_deref() != Some(v.as_str()))
+                .cloned()
+                .map(|ver| {
+                    let release_url = self.update_status.release_url.clone().unwrap_or_else(|| {
+                        format!("https://github.com/M-K-B-Solutions/Ratrix/releases/tag/{ver}")
+                    });
+                    (ver, release_url)
+                })
+        } else {
+            None
+        };
+        let active_top_banner = select_active_top_banner(
+            incoming_call_banner.is_some(),
+            verification_banner_data.is_some(),
+            show_recovery_banner,
+            update_banner.is_some(),
+            in_stage_fullscreen,
+        );
         let toast_bottom = compute_loading_toast_bottom_offset(
             !self.state.active_room_id.is_empty(),
             self.state.active_reply_to_id.is_some(),
@@ -7875,11 +8133,7 @@ impl Render for RatrixShell {
                                     div()
                                         .font_family(typography::FONT_TABULAR_MONO)
                                         .text_size(px(typography::TEXT_XS))
-                                        .text_color(mono_rgb(if sync_live {
-                                            palette::TEXT_SECONDARY
-                                        } else {
-                                            palette::TEXT_MUTED
-                                        }))
+                                        .text_color(sync_color)
                                         .child(sync_label),
                                 ),
                         )
@@ -7929,312 +8183,421 @@ impl Render for RatrixShell {
                         ),
                 )
             })
-            // High-contrast monochrome banner for active incoming call (MSC4075 / m.call.notify)
-            .when_some(incoming_call_banner, |shell_div, inc| {
-                let caller_label = if inc.caller_display_name.trim().is_empty() {
-                    inc.caller_user_id.clone()
-                } else {
-                    format!("{} ({})", inc.caller_display_name, inc.caller_user_id)
-                };
-                let target_label = if inc.is_direct {
-                    format!("INCOMING DM CALL · {caller_label}")
-                } else {
-                    format!("INCOMING CALL IN {} · {caller_label}", inc.room_name)
-                };
-                let silenced = inc.silenced;
-                shell_div.child(
+            // Single priority-ordered top notice bar (`IncomingCall` > `Verification` > `E2eeRecovery` > `UpdateAvailable`)
+            .when_some(active_top_banner, |shell_div, selection| {
+                let pending_chip = (selection.additional_pending > 0).then(|| {
                     div()
-                        .id("incoming-call-banner")
-                        .h(px(spacing::RECOVERY_BANNER_HEIGHT))
                         .flex_shrink_0()
-                        .px(px(spacing::SPACE_3))
-                        .bg(mono_rgb(palette::BG_ELEVATED))
-                        .border_l_2()
-                        .border_b_1()
-                        .border_color(mono_rgb(palette::PURE_WHITE))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(spacing::SPACE_3))
-                        .child(
+                        .px(px(spacing::SPACE_1))
+                        .py(px(1.0))
+                        .bg(mono_rgb(palette::BG_BASE))
+                        .border_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                        .child(SharedString::from(format!(
+                            "+{}",
+                            selection.additional_pending
+                        )))
+                });
+
+                match selection.active {
+                    TopBannerKind::IncomingCall => {
+                        let Some(inc) = incoming_call_banner else {
+                            return shell_div;
+                        };
+                        let caller_label = if inc.caller_display_name.trim().is_empty() {
+                            inc.caller_user_id.clone()
+                        } else {
+                            format!("{} ({})", inc.caller_display_name, inc.caller_user_id)
+                        };
+                        let target_label = if inc.is_direct {
+                            format!("INCOMING DM CALL · {caller_label}")
+                        } else {
+                            format!("INCOMING CALL IN {} · {caller_label}", inc.room_name)
+                        };
+                        let silenced = inc.silenced;
+                        let call_active = self.rtc_state.connection.is_active();
+                        shell_div.child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(spacing::SPACE_2))
-                                .min_w_0()
+                                .id("incoming-call-banner")
+                                .h(px(spacing::RECOVERY_BANNER_HEIGHT))
+                                .flex_shrink_0()
+                                .bg(semantic_rgb(semantic::OK_BG))
+                                .border_b_1()
+                                .border_color(semantic_rgb(semantic::OK_BORDER))
                                 .child(
                                     div()
-                                        .flex_shrink_0()
-                                        .px(px(spacing::SPACE_1))
-                                        .bg(mono_rgb(palette::PURE_WHITE))
-                                        .text_color(mono_rgb(palette::INVERT_FG))
-                                        .font_family(typography::FONT_TABULAR_MONO)
-                                        .text_size(px(typography::TEXT_2XS))
-                                        .font_weight(FontWeight::BOLD)
-                                        .child("[INCOMING CALL]"),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(typography::FONT_TABULAR_MONO)
-                                        .text_size(px(typography::TEXT_XS))
-                                        .text_color(mono_rgb(palette::PURE_WHITE))
-                                        .truncate()
-                                        .child(SharedString::from(target_label)),
+                                        .size_full()
+                                        .pl(px(spacing::SPACE_3 - 2.0))
+                                        .pr(px(spacing::SPACE_3))
+                                        .border_l_2()
+                                        .border_color(semantic_rgb(semantic::OK_FG))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(spacing::SPACE_3))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(spacing::SPACE_2))
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(spacing::SPACE_1))
+                                                        .bg(semantic_rgb(semantic::OK_BG_HOVER))
+                                                        .border_1()
+                                                        .border_color(semantic_rgb(
+                                                            semantic::OK_BORDER,
+                                                        ))
+                                                        .text_color(semantic_rgb(semantic::OK_FG))
+                                                        .font_family(typography::FONT_TABULAR_MONO)
+                                                        .text_size(px(typography::TEXT_2XS))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .child("[INCOMING CALL]"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(typography::FONT_TABULAR_MONO)
+                                                        .text_size(px(typography::TEXT_XS))
+                                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                                        .truncate()
+                                                        .child(SharedString::from(target_label)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(spacing::SPACE_2))
+                                                .flex_shrink_0()
+                                                .children(pending_chip)
+                                                .child(
+                                                    mono_cta_button(
+                                                        "incoming-call-answer-btn",
+                                                        "[ANSWER]",
+                                                        !call_active,
+                                                    )
+                                                    .when(!call_active, |btn| {
+                                                        btn.on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.answer_incoming_call(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                    }),
+                                                )
+                                                .child(
+                                                    mono_toggle_button(
+                                                        "incoming-call-silence-btn",
+                                                        if silenced {
+                                                            "[SILENCED]"
+                                                        } else {
+                                                            "[SILENCE]"
+                                                        },
+                                                        silenced,
+                                                    )
+                                                    .when(!silenced, |btn| {
+                                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                                            this.silence_incoming_call(cx);
+                                                        }))
+                                                    }),
+                                                )
+                                                .child(
+                                                    semantic_danger_button(
+                                                        "incoming-call-decline-btn",
+                                                        "[DECLINE]",
+                                                        true,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.decline_incoming_call(cx);
+                                                    })),
+                                                ),
+                                        ),
                                 ),
                         )
-                        .child(
+                    }
+                    TopBannerKind::Verification => {
+                        let Some((flow_id, summary, cancel_label)) = verification_banner_data
+                        else {
+                            return shell_div;
+                        };
+                        shell_div.child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(spacing::SPACE_2))
+                                .id("top-verification-banner")
+                                .h(px(spacing::RECOVERY_BANNER_HEIGHT))
                                 .flex_shrink_0()
-                                .child(
-                                    mono_cta_button("incoming-call-answer-btn", "[ANSWER]", true)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.answer_incoming_call(window, cx);
-                                        })),
-                                )
-                                .child(
-                                    mono_toggle_button(
-                                        "incoming-call-silence-btn",
-                                        if silenced { "[SILENCED]" } else { "[SILENCE]" },
-                                        silenced,
-                                    )
-                                    .when(!silenced, |btn| {
-                                        btn.on_click(cx.listener(|this, _, _, cx| {
-                                            this.silence_incoming_call(cx);
-                                        }))
-                                    }),
-                                )
-                                .child(
-                                    mono_ghost_button("incoming-call-decline-btn", "[DECLINE]")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.decline_incoming_call(cx);
-                                        })),
-                                ),
-                        ),
-                )
-            })
-            // High-contrast monochrome banner for active/incoming verification when modal is closed
-            .when_some(
-                (!in_stage_fullscreen)
-                    .then_some(verification_banner_data)
-                    .flatten(),
-                |shell_div, (flow_id, summary, cancel_label)| {
-                shell_div.child(
-                    div()
-                        .h(px(spacing::RECOVERY_BANNER_HEIGHT))
-                        .flex_shrink_0()
-                        .px(px(spacing::SPACE_3))
-                        .bg(mono_rgb(palette::BG_ELEVATED))
-                        .border_l_2()
-                        .border_b_1()
-                        .border_color(mono_rgb(palette::BORDER_BRIGHT))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(spacing::SPACE_3))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(spacing::SPACE_2))
-                                .min_w_0()
+                                .bg(semantic_rgb(semantic::WARN_BG))
+                                .border_b_1()
+                                .border_color(semantic_rgb(semantic::WARN_BORDER))
                                 .child(
                                     div()
-                                        .flex_shrink_0()
-                                        .px(px(spacing::SPACE_1))
-                                        .bg(mono_rgb(palette::PURE_WHITE))
-                                        .text_color(mono_rgb(palette::INVERT_FG))
-                                        .font_family(typography::FONT_TABULAR_MONO)
-                                        .text_size(px(typography::TEXT_2XS))
-                                        .font_weight(FontWeight::BOLD)
-                                        .child("[VERIFICATION]"),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(typography::FONT_TABULAR_MONO)
-                                        .text_size(px(typography::TEXT_XS))
-                                        .text_color(mono_rgb(palette::PURE_WHITE))
-                                        .truncate()
-                                        .child(SharedString::from(summary)),
+                                        .size_full()
+                                        .pl(px(spacing::SPACE_3 - 2.0))
+                                        .pr(px(spacing::SPACE_3))
+                                        .border_l_2()
+                                        .border_color(semantic_rgb(semantic::WARN_FG))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(spacing::SPACE_3))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(spacing::SPACE_2))
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(spacing::SPACE_1))
+                                                        .bg(semantic_rgb(semantic::WARN_BG_HOVER))
+                                                        .border_1()
+                                                        .border_color(semantic_rgb(
+                                                            semantic::WARN_BORDER,
+                                                        ))
+                                                        .text_color(semantic_rgb(semantic::WARN_FG))
+                                                        .font_family(typography::FONT_TABULAR_MONO)
+                                                        .text_size(px(typography::TEXT_2XS))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .child("[VERIFICATION]"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(typography::FONT_TABULAR_MONO)
+                                                        .text_size(px(typography::TEXT_XS))
+                                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                                        .truncate()
+                                                        .child(SharedString::from(summary)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(spacing::SPACE_2))
+                                                .flex_shrink_0()
+                                                .children(pending_chip)
+                                                .child(
+                                                    mono_cta_button(
+                                                        "top-ver-open-btn",
+                                                        "[OPEN]",
+                                                        true,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.open_verification(window, cx);
+                                                    })),
+                                                )
+                                                .child(
+                                                    mono_ghost_button(
+                                                        "top-ver-decline-btn",
+                                                        cancel_label,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, _| {
+                                                        this.dispatch(
+                                                            CoreCommand::CancelVerification {
+                                                                flow_id: flow_id.clone(),
+                                                            },
+                                                        );
+                                                    })),
+                                                ),
+                                        ),
                                 ),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(spacing::SPACE_2))
-                                .flex_shrink_0()
-                                .child(
-                                    mono_cta_button("top-ver-open-btn", "[OPEN]", true).on_click(
-                                        cx.listener(|this, _, window, cx| {
-                                            this.open_verification(window, cx);
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    mono_ghost_button("top-ver-decline-btn", cancel_label)
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            this.dispatch(CoreCommand::CancelVerification {
-                                                flow_id: flow_id.clone(),
-                                            });
-                                        })),
-                                ),
-                        ),
-                )
-            })
-            // Sleek single-line dismissible monochrome E2EE recovery banner
-            .when(show_recovery_banner && !in_stage_fullscreen, |shell_div| {
-                shell_div.child(
-                    div()
-                        .h(px(spacing::RECOVERY_BANNER_HEIGHT))
-                        .flex_shrink_0()
-                        .px(px(spacing::SPACE_3))
-                        .bg(mono_rgb(palette::BG_ELEVATED))
-                        .border_l_2()
-                        .border_b_1()
-                        .border_color(mono_rgb(palette::BORDER_BRIGHT))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(spacing::SPACE_3))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(spacing::SPACE_2))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .font_family(typography::FONT_TABULAR_MONO)
-                                        .text_size(px(typography::TEXT_XS))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(mono_rgb(palette::PURE_WHITE))
-                                        .child("E2EE Recovery"),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(typography::FONT_UI_SANS)
-                                        .text_size(px(typography::TEXT_XS))
-                                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                        .overflow_hidden()
-                                        .child("Enter your Recovery Key to restore cross-signing & decrypt older history."),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(spacing::SPACE_2))
-                                .flex_shrink_0()
-                                .child(
-                                    mono_cta_button(
-                                        "top-recovery-enter-btn",
-                                        "Restore Key",
-                                        true,
-                                    )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_account_recovery_settings(window, cx);
-                                    })),
-                                )
-                                .child(
-                                    mono_ghost_button("top-recovery-dismiss-btn", "Dismiss")
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            this.dispatch(CoreCommand::DismissRecoveryBanner);
-                                        })),
-                                ),
-                        ),
-                )
-            })
-            // Compact monochrome [UPDATE vX.Y.Z] banner when a newer GitHub Release is available
-            .when_some(
-                update_banner.filter(|_| !in_stage_fullscreen),
-                |shell_div, (ver, release_url)| {
-                    let ver_for_dismiss = ver.clone();
-                    shell_div.child(
+                    }
+                    TopBannerKind::E2eeRecovery => shell_div.child(
                         div()
-                            .id("top-update-banner")
+                            .id("top-recovery-banner")
                             .h(px(spacing::RECOVERY_BANNER_HEIGHT))
                             .flex_shrink_0()
-                            .px(px(spacing::SPACE_3))
-                            .bg(mono_rgb(palette::BG_ELEVATED))
-                            .border_l_2()
+                            .bg(semantic_rgb(semantic::WARN_BG))
                             .border_b_1()
-                            .border_color(mono_rgb(palette::BORDER_BRIGHT))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(spacing::SPACE_3))
+                            .border_color(semantic_rgb(semantic::WARN_BORDER))
                             .child(
                                 div()
+                                    .size_full()
+                                    .pl(px(spacing::SPACE_3 - 2.0))
+                                    .pr(px(spacing::SPACE_3))
+                                    .border_l_2()
+                                    .border_color(semantic_rgb(semantic::WARN_FG))
                                     .flex()
                                     .items_center()
-                                    .gap(px(spacing::SPACE_2))
-                                    .min_w_0()
+                                    .justify_between()
+                                    .gap(px(spacing::SPACE_3))
                                     .child(
                                         div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(spacing::SPACE_2))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_XS))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(semantic_rgb(semantic::WARN_FG))
+                                                    .child("E2EE Recovery"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(typography::FONT_UI_SANS)
+                                                    .text_size(px(typography::TEXT_XS))
+                                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                                    .overflow_hidden()
+                                                    .child("Enter your Recovery Key to restore cross-signing & decrypt older history."),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(spacing::SPACE_2))
                                             .flex_shrink_0()
-                                            .px(px(spacing::SPACE_2))
-                                            .py(px(spacing::SPACE_MICRO))
-                                            .bg(mono_rgb(palette::PURE_WHITE))
-                                            .text_color(mono_rgb(palette::INVERT_FG))
-                                            .font_family(typography::FONT_TABULAR_MONO)
-                                            .text_size(px(typography::TEXT_2XS))
-                                            .font_weight(FontWeight::BOLD)
-                                            .child(SharedString::from(format!("[UPDATE {ver}]"))),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(typography::FONT_UI_SANS)
-                                            .text_size(px(typography::TEXT_XS))
-                                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                            .overflow_hidden()
-                                            .child(SharedString::from(format!(
-                                                "A newer Ratrix release ({ver}) is available via {}.",
-                                                self.update_status.install_method_label
-                                            ))),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(spacing::SPACE_2))
-                                    .flex_shrink_0()
-                                    .child(
-                                        mono_cta_button("top-update-now-btn", "[UPDATE]", true)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.trigger_update_action(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        mono_ghost_button(
-                                            "top-update-notes-btn",
-                                            "[RELEASE NOTES]",
-                                        )
-                                        .on_click(move |_, _, cx| {
-                                            cx.open_url(&release_url);
-                                        }),
-                                    )
-                                    .child(
-                                        mono_ghost_button("top-update-dismiss-btn", "[DISMISS]")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.update_banner_dismissed_version =
-                                                    Some(ver_for_dismiss.clone());
-                                                cx.notify();
-                                            })),
+                                            .children(pending_chip)
+                                            .child(
+                                                mono_cta_button(
+                                                    "top-recovery-enter-btn",
+                                                    "Restore Key",
+                                                    true,
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_account_recovery_settings(window, cx);
+                                                })),
+                                            )
+                                            .child(
+                                                mono_ghost_button(
+                                                    "top-recovery-dismiss-btn",
+                                                    "Dismiss",
+                                                )
+                                                .on_click(cx.listener(|this, _, _, _| {
+                                                    this.dispatch(
+                                                        CoreCommand::DismissRecoveryBanner,
+                                                    );
+                                                })),
+                                            ),
                                     ),
                             ),
-                    )
-                },
-            )
+                    ),
+                    TopBannerKind::UpdateAvailable => {
+                        let Some((ver, release_url)) = update_banner else {
+                            return shell_div;
+                        };
+                        let ver_for_dismiss = ver.clone();
+                        shell_div.child(
+                            div()
+                                .id("top-update-banner")
+                                .h(px(spacing::RECOVERY_BANNER_HEIGHT))
+                                .flex_shrink_0()
+                                .bg(mono_rgb(palette::BG_ELEVATED))
+                                .border_b_1()
+                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .pl(px(spacing::SPACE_3 - 2.0))
+                                        .pr(px(spacing::SPACE_3))
+                                        .border_l_2()
+                                        .border_color(mono_rgb(palette::BORDER_STRONG))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(spacing::SPACE_3))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(spacing::SPACE_2))
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(spacing::SPACE_2))
+                                                        .py(px(spacing::SPACE_MICRO))
+                                                        .bg(mono_rgb(palette::BG_BASE))
+                                                        .border_1()
+                                                        .border_color(mono_rgb(
+                                                            palette::BORDER_STRONG,
+                                                        ))
+                                                        .text_color(mono_rgb(
+                                                            palette::TEXT_PRIMARY,
+                                                        ))
+                                                        .font_family(typography::FONT_TABULAR_MONO)
+                                                        .text_size(px(typography::TEXT_2XS))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .child(SharedString::from(format!(
+                                                            "[UPDATE {ver}]"
+                                                        ))),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(typography::FONT_UI_SANS)
+                                                        .text_size(px(typography::TEXT_XS))
+                                                        .text_color(mono_rgb(
+                                                            palette::TEXT_SECONDARY,
+                                                        ))
+                                                        .overflow_hidden()
+                                                        .child(SharedString::from(format!(
+                                                            "A newer Ratrix release ({ver}) is available via {}.",
+                                                            self.update_status.install_method_label
+                                                        ))),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(spacing::SPACE_2))
+                                                .flex_shrink_0()
+                                                .children(pending_chip)
+                                                .child(
+                                                    mono_cta_button(
+                                                        "top-update-now-btn",
+                                                        "[UPDATE]",
+                                                        true,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.trigger_update_action(cx);
+                                                    })),
+                                                )
+                                                .child(
+                                                    mono_ghost_button(
+                                                        "top-update-notes-btn",
+                                                        "[RELEASE NOTES]",
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.open_url(&release_url);
+                                                    }),
+                                                )
+                                                .child(
+                                                    mono_ghost_button(
+                                                        "top-update-dismiss-btn",
+                                                        "[DISMISS]",
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.update_banner_dismissed_version =
+                                                            Some(ver_for_dismiss.clone());
+                                                        cx.notify();
+                                                    })),
+                                                ),
+                                        ),
+                                ),
+                        )
+                    }
+                }
+            })
             // Login view OR active switchable layout container
             .child(body_element)
-            // Floating bottom-right monochrome toast stack (update/error toast above loading toast)
+            // Floating bottom-right monochrome toast stack (call/update/error toast above loading toast)
             .when(
-                error_toast.is_some() || loading_toast.is_some() || update_toast.is_some(),
+                call_notice.is_some()
+                    || error_toast.is_some()
+                    || loading_toast.is_some()
+                    || update_toast.is_some(),
                 |shell_div| {
                 shell_div.child(
                     div()
@@ -8246,6 +8609,82 @@ impl Render for RatrixShell {
                         .flex_col()
                         .items_end()
                         .gap(px(spacing::SPACE_2))
+                        .when_some(call_notice, |stack, notice_msg| {
+                            stack.child(
+                                div()
+                                    .id("call-notice-toast")
+                                    .max_w(px(360.0))
+                                    .px(px(spacing::SPACE_3))
+                                    .py(px(spacing::SPACE_2))
+                                    .bg(mono_rgb(palette::BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .flex()
+                                    .items_start()
+                                    .justify_between()
+                                    .gap(px(spacing::SPACE_2))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(spacing::SPACE_2))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(spacing::SPACE_1))
+                                                    .bg(mono_rgb(palette::PURE_WHITE))
+                                                    .text_color(mono_rgb(palette::INVERT_FG))
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_2XS))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child("[CALL]"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_XS))
+                                                    .line_height(px(typography::LINE_HEIGHT_COMPACT))
+                                                    .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                                    .child(SharedString::from(notice_msg)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("call-notice-dismiss-btn")
+                                            .cursor_pointer()
+                                            .flex_shrink_0()
+                                            .w(px(18.0))
+                                            .h(px(18.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                            .hover(|s| {
+                                                s.bg(mono_rgb(palette::BG_HOVER))
+                                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                                            })
+                                            .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.dismiss_call_notice(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_XS))
+                                                    .line_height(px(typography::TEXT_XS))
+                                                    .child("×"),
+                                            ),
+                                    ),
+                            )
+                        })
                         .when_some(update_toast, |stack, info_msg| {
                             stack.child(
                                 div()
@@ -8313,9 +8752,9 @@ impl Render for RatrixShell {
                                     .max_w(px(340.0))
                                     .px(px(spacing::SPACE_3))
                                     .py(px(spacing::SPACE_2))
-                                    .bg(mono_rgb(palette::BG_ELEVATED))
+                                    .bg(semantic_rgb(semantic::DANGER_BG))
                                     .border_1()
-                                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                                    .border_color(semantic_rgb(semantic::DANGER_BORDER))
                                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -8328,11 +8767,29 @@ impl Render for RatrixShell {
                                             .min_w_0()
                                             .flex_1()
                                             .pt(px(spacing::SPACE_MICRO))
-                                            .font_family(typography::FONT_TABULAR_MONO)
-                                            .text_size(px(typography::TEXT_XS))
-                                            .line_height(px(typography::LINE_HEIGHT_COMPACT))
-                                            .text_color(mono_rgb(palette::TEXT_PRIMARY))
-                                            .child(SharedString::from(format!("Error: {err_msg}"))),
+                                            .flex()
+                                            .items_start()
+                                            .gap(px(spacing::SPACE_1))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_XS))
+                                                    .line_height(px(typography::LINE_HEIGHT_COMPACT))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(semantic_rgb(semantic::DANGER_FG))
+                                                    .child("[ERROR]"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_XS))
+                                                    .line_height(px(typography::LINE_HEIGHT_COMPACT))
+                                                    .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                                    .child(SharedString::from(err_msg)),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -8449,7 +8906,139 @@ impl Render for RatrixShell {
             .children(member_action_overlay)
             // Optional monochrome Pinned Messages popover
             .children(pinned_popover_overlay)
+            // Optional monochrome other-device call takeover confirmation dialog
+            .children(takeover_prompt_overlay)
     }
+}
+
+fn render_call_takeover_confirm_modal(
+    shell: &RatrixShell,
+    prompt: &UiCallTakeoverPrompt,
+    cx: &mut Context<RatrixShell>,
+) -> gpui::AnyElement {
+    let room_name = shell
+        .state
+        .rooms
+        .iter()
+        .find(|r| r.id == prompt.room_id)
+        .map(|r| r.name.clone())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| prompt.room_id.clone());
+    let devices_line = if prompt.other_device_ids.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Active device(s): {}",
+            prompt.other_device_ids.join(", ")
+        ))
+    };
+    let room_id_confirm = prompt.room_id.clone();
+
+    div()
+        .id("call-takeover-confirm-backdrop")
+        .occlude()
+        .absolute()
+        .inset_0()
+        .bg(modal_scrim_bg())
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(spacing::SPACE_4))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.cancel_takeover_call(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("call-takeover-confirm-modal")
+                .w(px(460.0))
+                .max_w_full()
+                .bg(mono_rgb(palette::BG_ELEVATED))
+                .border_1()
+                .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                .shadow(tactile_hard_shadow(palette::BORDER_STRONG))
+                .p(px(spacing::SPACE_4))
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_3))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .px(px(spacing::SPACE_1))
+                                .bg(mono_rgb(palette::PURE_WHITE))
+                                .text_color(mono_rgb(palette::INVERT_FG))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .child("[CALL ACTIVE ON ANOTHER DEVICE]"),
+                        )
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .truncate()
+                                .child(SharedString::from(room_name)),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(typography::FONT_UI_SANS)
+                        .text_size(px(typography::TEXT_SM))
+                        .text_color(mono_rgb(palette::PURE_WHITE))
+                        .child(SharedString::from(prompt.message.clone())),
+                )
+                .when_some(devices_line, |col, dev_str| {
+                    col.child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                            .child(SharedString::from(dev_str)),
+                    )
+                })
+                .child(
+                    div()
+                        .font_family(typography::FONT_UI_SANS)
+                        .text_size(px(typography::TEXT_XS))
+                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                        .child("Taking over will connect this device and yield the call on the other device."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            mono_ghost_button("call-takeover-cancel-btn", "Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_takeover_call(cx);
+                                })),
+                        )
+                        .child(
+                            mono_cta_button(
+                                "call-takeover-confirm-btn",
+                                "Take Over Call",
+                                true,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.confirm_takeover_call(room_id_confirm.clone(), cx);
+                            })),
+                        ),
+                ),
+        )
+        .into_any_element()
 }
 
 fn sync_coordinator_ringtone(coord: &mut ForegroundCoordinator) {
@@ -8533,6 +9122,7 @@ fn open_or_focus_main_window(cx: &mut App) {
             initial_video_streams,
             initial_settings_tab,
             initial_telemetry_hud_expanded,
+            diagnostic_log_path,
             initial_audio_warning,
             initial_outgoing_ringing_room_id,
             initial_active_ringtone,
@@ -8552,6 +9142,7 @@ fn open_or_focus_main_window(cx: &mut App) {
                 coord.attached_video_streams.clone(),
                 coord.initial_settings_tab.take(),
                 std::mem::take(&mut coord.initial_telemetry_hud_expanded),
+                coord.diagnostic_log_path.clone(),
                 coord.screenshare_audio_warning.clone(),
                 coord.outgoing_ringing_room_id.clone(),
                 coord.active_ringtone,
@@ -8585,6 +9176,7 @@ fn open_or_focus_main_window(cx: &mut App) {
             shell.active_ringtone = initial_active_ringtone;
             shell.update_status = initial_update_status;
             shell.update_bridge = update_bridge;
+            shell.diagnostic_log_path = diagnostic_log_path;
             if let Some(inc) = shell.state.incoming_call.clone() {
                 shell.schedule_incoming_call_expiry_timer(
                     inc.event_id,
@@ -8768,6 +9360,7 @@ pub fn run_app_with_updater(
             window_size: (options.window_width, options.window_height),
             initial_settings_tab: options.initial_settings_tab,
             initial_telemetry_hud_expanded: options.initial_telemetry_hud_expanded,
+            diagnostic_log_path: options.diagnostic_log_path,
             quitting: false,
             ui_bridge,
             desktop_bridge,
@@ -9205,6 +9798,32 @@ pub fn run_app_with_updater(
                             }
                         });
                     }
+                    RtcViewEvent::CallNotice { message, .. } => {
+                        cx.update(|cx| {
+                            let active_window = {
+                                let coord = cx.global_mut::<ForegroundCoordinator>();
+                                let mut updated = (*coord.latest_rtc_state).clone();
+                                updated.call_notice = Some(message);
+                                coord.latest_rtc_state = Arc::new(updated);
+                                coord.active_window
+                            };
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, _window, cx| {
+                                    let mut updated = (*shell.rtc_state).clone();
+                                    updated.call_notice = shell
+                                        .rtc_state
+                                        .call_notice
+                                        .clone()
+                                        .or_else(|| {
+                                            cx.try_global::<ForegroundCoordinator>()
+                                                .and_then(|c| c.latest_rtc_state.call_notice.clone())
+                                        });
+                                    shell.rtc_state = Arc::new(updated);
+                                    cx.notify();
+                                });
+                            }
+                        });
+                    }
                     RtcViewEvent::ErrorOccurred { scope, message } => {
                         tracing::warn!(%scope, %message, "RTC error surfaced to UI");
                         cx.update(|cx| {
@@ -9523,6 +10142,26 @@ pub fn run_app_with_updater(
                         if let Some(handle) = active_window {
                             let _ = handle.update(cx, |shell, _window, cx| {
                                 shell.on_voice_note_failed(message, cx);
+                            });
+                        }
+                    }
+                    DesktopEvent::OpenPathFailed {
+                        path_display,
+                        reason,
+                    } => {
+                        tracing::warn!(
+                            path = %path_display,
+                            reason = %reason,
+                            "Desktop open-path request failed"
+                        );
+                        let active_window = cx
+                            .try_global::<ForegroundCoordinator>()
+                            .and_then(|c| c.active_window);
+                        if let Some(handle) = active_window {
+                            let _ = handle.update(cx, |shell, _window, cx| {
+                                shell.desktop_error_notice =
+                                    Some(format!("Could not open {path_display}: {reason}"));
+                                cx.notify();
                             });
                         }
                     }
@@ -10040,6 +10679,112 @@ mod tests {
     }
 
     #[test]
+    fn floating_error_toast_suppresses_duplicates_already_shown_inline_in_active_modal() {
+        use super::{resolve_floating_error_toast, ActiveModal, ErrorToastState};
+        use crate::modals::settings_modal::SettingsTab;
+        use ratrix_core::{AppState, SpaceSettingsSnapshot};
+
+        let err =
+            "This recovery key does not match your account's current cross-signing master key.";
+        let mut state = AppState::empty_logged_out();
+        state.recovery_status.last_error = Some(err.to_owned());
+        state.last_error = Some(err.to_owned());
+
+        let mut toast = ErrorToastState::default();
+        toast.sync_with_last_error(state.last_error.as_deref());
+
+        // Suppress when Settings -> Security is open and displaying the exact same error inline.
+        assert_eq!(
+            resolve_floating_error_toast(
+                true,
+                Some(ActiveModal::Settings),
+                SettingsTab::Security,
+                &state,
+                &toast,
+                None,
+            ),
+            None
+        );
+
+        // Do not suppress when Settings is on another tab or modal is closed.
+        assert_eq!(
+            resolve_floating_error_toast(
+                true,
+                Some(ActiveModal::Settings),
+                SettingsTab::General,
+                &state,
+                &toast,
+                None,
+            )
+            .as_deref(),
+            Some(err)
+        );
+        assert_eq!(
+            resolve_floating_error_toast(true, None, SettingsTab::Security, &state, &toast, None)
+                .as_deref(),
+            Some(err)
+        );
+
+        // Unrelated global error is NOT suppressed while Settings -> Security shows a recovery error.
+        let other_err = "Rate limited by homeserver.";
+        state.last_error = Some(other_err.to_owned());
+        toast.sync_with_last_error(state.last_error.as_deref());
+        assert_eq!(
+            resolve_floating_error_toast(
+                true,
+                Some(ActiveModal::Settings),
+                SettingsTab::Security,
+                &state,
+                &toast,
+                None,
+            )
+            .as_deref(),
+            Some(other_err)
+        );
+
+        // SpaceSettings and PackManager inline errors are also deduplicated when active.
+        state.space_settings = Some(SpaceSettingsSnapshot {
+            space_id: "!sp:localhost".to_owned(),
+            name: "Space".to_owned(),
+            topic: String::new(),
+            avatar_url: None,
+            can_edit_profile: true,
+            can_manage_children: true,
+            children: Vec::new(),
+            busy: false,
+            last_error: Some(other_err.to_owned()),
+        });
+        assert_eq!(
+            resolve_floating_error_toast(
+                true,
+                Some(ActiveModal::SpaceSettings),
+                SettingsTab::General,
+                &state,
+                &toast,
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_floating_error_toast(
+                true,
+                Some(ActiveModal::PackManager),
+                SettingsTab::General,
+                &state,
+                &toast,
+                None,
+            ),
+            None
+        );
+
+        // Logged-out never shows floating toast.
+        assert_eq!(
+            resolve_floating_error_toast(false, None, SettingsTab::General, &state, &toast, None),
+            None
+        );
+    }
+
+    #[test]
     fn voice_details_popover_toggle_mutual_exclusion_escape_and_disconnect() {
         use super::{
             resolve_escape_action, EscapeAction, EscapeContext, RoomHeaderActionsMenuState,
@@ -10156,8 +10901,8 @@ mod tests {
             None,
             "!voice:example.org"
         ));
-        // Double click on voice room when already active in a DIFFERENT room joins (switches call).
-        assert!(should_join_voice_room_on_click(
+        // Double click on voice room when already active in a DIFFERENT room is blocked while in a call.
+        assert!(!should_join_voice_room_on_click(
             true,
             2,
             true,
@@ -10427,5 +11172,60 @@ mod tests {
             Some(RingtoneKind::OutgoingRingback)
         );
         assert_eq!(resolve_desired_ringtone(Some(&inc_dm), true, true, 1), None);
+    }
+
+    #[test]
+    fn top_banner_selector_enforces_single_slot_strict_priority_and_pending_count() {
+        use super::{select_active_top_banner, ActiveTopBannerSelection, TopBannerKind};
+
+        assert_eq!(
+            select_active_top_banner(false, false, false, false, false),
+            None
+        );
+
+        // Strict priority: IncomingCall > Verification > E2eeRecovery > UpdateAvailable.
+        assert_eq!(
+            select_active_top_banner(true, true, true, true, false),
+            Some(ActiveTopBannerSelection {
+                active: TopBannerKind::IncomingCall,
+                additional_pending: 3,
+            })
+        );
+        assert_eq!(
+            select_active_top_banner(false, true, true, true, false),
+            Some(ActiveTopBannerSelection {
+                active: TopBannerKind::Verification,
+                additional_pending: 2,
+            })
+        );
+        assert_eq!(
+            select_active_top_banner(false, false, true, true, false),
+            Some(ActiveTopBannerSelection {
+                active: TopBannerKind::E2eeRecovery,
+                additional_pending: 1,
+            })
+        );
+
+        // Dismissing E2eeRecovery automatically reveals UpdateAvailable with 0 pending.
+        assert_eq!(
+            select_active_top_banner(false, false, false, true, false),
+            Some(ActiveTopBannerSelection {
+                active: TopBannerKind::UpdateAvailable,
+                additional_pending: 0,
+            })
+        );
+
+        // Stage fullscreen suppresses non-call banners but keeps IncomingCall visible.
+        assert_eq!(
+            select_active_top_banner(false, true, true, true, true),
+            None
+        );
+        assert_eq!(
+            select_active_top_banner(true, true, true, true, true),
+            Some(ActiveTopBannerSelection {
+                active: TopBannerKind::IncomingCall,
+                additional_pending: 0,
+            })
+        );
     }
 }

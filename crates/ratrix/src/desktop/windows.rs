@@ -211,6 +211,9 @@ pub fn start_windows_host(
                 DesktopCommand::StopRingtone => {
                     media_host.handle_stop_ringtone();
                 }
+                DesktopCommand::OpenPath { path } => {
+                    media_host.handle_open_path(path);
+                }
                 DesktopCommand::Shutdown => {
                     media_host.shutdown().await;
                     active_flag.store(false, Ordering::Release);

@@ -961,6 +961,14 @@ impl UiParticipantState {
 /// Default local soundboard master output volume scalar (`0.0..=1.0`).
 pub const DEFAULT_UI_SOUNDBOARD_VOLUME: f32 = 0.8;
 
+/// Pending confirmation payload when joining a call already active on another own device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiCallTakeoverPrompt {
+    pub room_id: String,
+    pub other_device_ids: Vec<String>,
+    pub message: String,
+}
+
 /// Complete UI-facing RTC & hardware state snapshot mirrored from `rtc_host`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiRtcState {
@@ -987,6 +995,8 @@ pub struct UiRtcState {
     pub audio_targets: Vec<UiAppAudioTarget>,
     pub soundboard_master_volume: f32,
     pub soundboard_muted_users: BTreeSet<String>,
+    pub call_notice: Option<String>,
+    pub pending_takeover_prompt: Option<UiCallTakeoverPrompt>,
     pub last_error: Option<String>,
 }
 
@@ -1016,6 +1026,8 @@ impl Default for UiRtcState {
             audio_targets: Vec::new(),
             soundboard_master_volume: DEFAULT_UI_SOUNDBOARD_VOLUME,
             soundboard_muted_users: BTreeSet::new(),
+            call_notice: None,
+            pending_takeover_prompt: None,
             last_error: None,
         }
     }
@@ -1328,6 +1340,11 @@ pub enum RtcViewCommand {
     JoinCall {
         room_id: String,
     },
+    ForceJoinCall {
+        room_id: String,
+    },
+    CancelTakeoverPrompt,
+    DismissCallNotice,
     LeaveCall,
     SetMicMuted(bool),
     SetDeafened(bool),
@@ -1450,6 +1467,10 @@ pub enum RtcViewEvent {
         sender_user_id: String,
         duration_ms: u64,
         is_local: bool,
+    },
+    CallNotice {
+        room_id: String,
+        message: String,
     },
     ErrorOccurred {
         scope: String,

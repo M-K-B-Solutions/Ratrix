@@ -19,9 +19,9 @@ Full specification reference: `@docs/SPEC.md`
    - `webrtc-sys` bundles `libwebrtc.a(pipewire_stubs.o)`, which `vendor/webrtc-sys-build` strips on Linux. Linked `ratrix` binaries checked with `nm -D` MUST resolve `pw_init` dynamically as `U pw_init` from `libpipewire-0.3.so.0` (never a weak/local stub).
 6. **Zero-Leak GPUI `RenderImage` Atlas Eviction:**
    - Every `Arc<RenderImage>` evicted from `MediaAssetCache`, retired from `VideoViewport`, or cleared on logout/window-close MUST call `cx.drop_image(...)` so GPUI frees GPU sprite-atlas VRAM immediately.
-7. **Technical Neo-Brutalist Monochrome UI (`ratrix-theme`):**
-   - Dark mode ONLY (`#000000` to `#FFFFFF`, strictly `R == G == B`).
-   - No light theme, no theme switcher, no colored accents, no blue/slate grays, no gradients, no blur, no soft shadows, and no rounded corners above `2px` (`0px` default). Every color must come from `ratrix-theme`.
+7. **Technical Neo-Brutalist Monochrome UI with Restrained Semantic Accents (`ratrix-theme`):**
+   - Dark mode ONLY: pure neutral monochrome foundation (`#000000` to `#FFFFFF`, strictly `R == G == B` in `ratrix_theme::palette` / `MonoColor`) plus strictly scoped dark-first semantic accent tokens (`ratrix_theme::semantic` / `SemanticColor`) limited to Green (`OK`), Amber (`WARN`), and Red (`DANGER`).
+   - No light theme, no theme switcher, no blue/slate grays, no decorative colors outside the three semantic states, no neon fills, no gradients, no blur, no soft shadows, and no rounded corners above `2px` (`0px` default). Every color must come from `ratrix-theme`.
 8. **Developer Ownership Rule:**
    - Work in small, testable vertical slices. Never dump large untested subsystems in one turn.
    - Before writing code for a new module, briefly explain why the structs, traits, and channels are designed that way.

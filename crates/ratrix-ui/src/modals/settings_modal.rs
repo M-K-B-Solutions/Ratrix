@@ -9,13 +9,14 @@ use gpui::{
     SharedString, Window,
 };
 use ratrix_core::{
-    CacheSettings, CoreCommand, LayoutMode, PrivateCacheMode, RecoveryStateKind, SystemSettings,
-    PUBLIC_CACHE_PRESETS_MB,
+    CacheSettings, CoreCommand, LayoutMode, PrivateCacheMode, RecoveryStateKind,
+    RecoveryStatusSnapshot, SystemSettings, PUBLIC_CACHE_PRESETS_MB,
 };
-use ratrix_theme::{palette, spacing, typography};
+use ratrix_theme::{palette, semantic, spacing, typography, SemanticHue};
 
 use crate::{
     components::mono_slider::{render_mono_slider_bar, MonoSliderConfig},
+    desktop_bridge::DesktopCommand,
     rtc_bridge::{
         dbfs_to_meter_fraction, filter_visible_audio_devices, format_ui_gpu_display_name,
         RtcViewCommand, UiAudioDeviceInfo, UiEncoderBackend, UiPttConfig, UiRtcState,
@@ -25,6 +26,7 @@ use crate::{
     style::{
         modal_scrim_bg, mono_cta_button, mono_framed_action_button, mono_ghost_button,
         mono_hairline_h, mono_modal_header, mono_rgb, mono_section_overline, mono_toggle_button,
+        semantic_danger_button, semantic_rgb,
     },
     timeline_state::format_byte_size,
     views::account_settings::{
@@ -148,6 +150,52 @@ impl RecoveryResetConfirmState {
             RecoveryStateKind::Disabled => "[CONFIRM ENABLE]",
             _ => "[CONFIRM RESET]",
         }
+    }
+}
+
+/// Pure UI specification for the guided SAS emoji verification fallback in Settings → Security.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecuritySasFallbackSpec {
+    pub prominent: bool,
+    pub show_in_error_banner: bool,
+    pub button_label: &'static str,
+    pub description: &'static str,
+    pub command: Option<CoreCommand>,
+}
+
+/// Computes the SAS emoji verification action and prominence from current account + recovery state.
+pub fn security_sas_fallback_spec(
+    own_user_id: Option<&str>,
+    status: &RecoveryStatusSnapshot,
+) -> SecuritySasFallbackSpec {
+    let has_error = status
+        .last_error
+        .as_deref()
+        .is_some_and(|err| !err.trim().is_empty());
+    let unverified = !status.is_current_device_verified || !status.is_cross_signing_ready;
+    let prominent = unverified || has_error;
+    let command = own_user_id
+        .map(str::trim)
+        .filter(|uid| !uid.is_empty())
+        .map(|uid| CoreCommand::RequestDeviceVerification {
+            user_id: uid.to_owned(),
+            device_id: String::new(),
+        });
+    let show_in_error_banner = has_error && command.is_some();
+    let description = if has_error {
+        "If your recovery key is out of date or mismatched, verify this session using matching emojis from Element Web or another already-verified device instead of resetting your key."
+    } else if unverified {
+        "Have Element Web or another verified session open? Compare 7 emojis to verify this device and sync cross-signing without needing your 4S recovery key."
+    } else {
+        "This device is verified. You can still start an interactive emoji check to verify another session on your account."
+    };
+
+    SecuritySasFallbackSpec {
+        prominent,
+        show_in_error_banner,
+        button_label: "Verify with Another Device (Emoji)",
+        description,
+        command,
     }
 }
 
@@ -505,6 +553,97 @@ fn render_general_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> Any
                 .child(notifications_toggle_row),
         )
         .child(render_updates_about_section(shell, cx))
+        .child(render_diagnostics_section(shell, cx))
+        .into_any_element()
+}
+
+fn render_diagnostics_section(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyElement {
+    let log_path = shell.diagnostic_log_path.clone();
+    let copied = shell.copied_feedback_key.as_deref() == Some("diagnostic-log-path");
+    let path_label = log_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "Session log file unavailable (stdout only)".to_owned());
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_2))
+        .child(mono_section_overline("Diagnostics"))
+        .child(
+            div()
+                .p(px(spacing::SPACE_3))
+                .bg(mono_rgb(palette::BG_ELEVATED))
+                .border_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_3))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(spacing::SPACE_MICRO))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_SM))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::PURE_WHITE))
+                                .child("Session Diagnostic Log"),
+                        )
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .overflow_hidden()
+                                .child(SharedString::from(path_label)),
+                        ),
+                )
+                .when_some(log_path, |row, path| {
+                    let log_dir = path.parent().unwrap_or(&path).to_path_buf();
+                    let path_for_copy = path.display().to_string();
+                    row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::SPACE_2))
+                            .flex_shrink_0()
+                            .child(
+                                mono_framed_action_button(
+                                    "settings-open-logs-folder-btn",
+                                    "Open Logs Folder",
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, _| {
+                                        this.dispatch_desktop(DesktopCommand::OpenPath {
+                                            path: log_dir.clone(),
+                                        });
+                                    },
+                                )),
+                            )
+                            .child(
+                                mono_ghost_button(
+                                    "settings-copy-log-path-btn",
+                                    if copied { "Copied" } else { "Copy Log Path" },
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.copy_to_clipboard_with_feedback(
+                                            "diagnostic-log-path".to_owned(),
+                                            path_for_copy.clone(),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    )
+                }),
+        )
         .into_any_element()
 }
 
@@ -1865,10 +2004,10 @@ fn render_account_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> Any
     let Some(meta) = state.auth.session().cloned() else {
         return div().into_any_element();
     };
-    let cross_tag = if meta.cross_signing_ready {
-        "Cross-Signing Ready"
+    let (cross_tag, cross_color) = if meta.cross_signing_ready {
+        ("Cross-Signing Ready", semantic_rgb(semantic::OK_FG))
     } else {
-        "Cross-Signing Missing"
+        ("Cross-Signing Missing", semantic_rgb(semantic::WARN_FG))
     };
 
     div()
@@ -1895,13 +2034,20 @@ fn render_account_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> Any
                 )
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_1))
                         .font_family(typography::FONT_TABULAR_MONO)
                         .text_size(px(typography::TEXT_XS))
-                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                        .child(SharedString::from(format!(
-                            "Server: {} · {cross_tag}",
-                            meta.homeserver_url
-                        ))),
+                        .child(div().text_color(mono_rgb(palette::TEXT_SECONDARY)).child(
+                            SharedString::from(format!("Server: {} ·", meta.homeserver_url)),
+                        ))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(cross_color)
+                                .child(cross_tag),
+                        ),
                 )
                 .child(
                     div()
@@ -1922,11 +2068,10 @@ fn render_account_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> Any
                                 })),
                         )
                         .child(
-                            mono_ghost_button("settings-logout-btn", "Log Out").on_click(
-                                cx.listener(|this, _, window, cx| {
+                            semantic_danger_button("settings-logout-btn", "Log Out", true)
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.logout_account(window, cx);
-                                }),
-                            ),
+                                })),
                         ),
                 ),
         )
@@ -1944,38 +2089,61 @@ fn render_security_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> An
     }
     let status = &state.recovery_status;
     let recovery_badge = recovery_state_badge(status.state);
-    let cross_signing_badge = if status.is_cross_signing_ready {
-        RecoveryBadgeSpec {
-            label: "READY",
-            emphasized: true,
-        }
-    } else {
-        RecoveryBadgeSpec {
-            label: "NOT READY",
-            emphasized: false,
-        }
+    let recovery_hue = match status.state {
+        RecoveryStateKind::Enabled => Some(SemanticHue::Ok),
+        RecoveryStateKind::Incomplete | RecoveryStateKind::Disabled => Some(SemanticHue::Warn),
+        RecoveryStateKind::Unknown => None,
     };
-    let key_backup_badge = if status.is_backup_enabled {
-        RecoveryBadgeSpec {
-            label: "ENABLED",
-            emphasized: true,
-        }
+    let (cross_signing_badge, cross_signing_hue) = if status.is_cross_signing_ready {
+        (
+            RecoveryBadgeSpec {
+                label: "READY",
+                emphasized: true,
+            },
+            Some(SemanticHue::Ok),
+        )
     } else {
-        RecoveryBadgeSpec {
-            label: "DISABLED",
-            emphasized: false,
-        }
+        (
+            RecoveryBadgeSpec {
+                label: "NOT READY",
+                emphasized: false,
+            },
+            Some(SemanticHue::Warn),
+        )
     };
-    let this_device_badge = if status.is_current_device_verified {
-        RecoveryBadgeSpec {
-            label: "VERIFIED",
-            emphasized: true,
-        }
+    let (key_backup_badge, key_backup_hue) = if status.is_backup_enabled {
+        (
+            RecoveryBadgeSpec {
+                label: "ENABLED",
+                emphasized: true,
+            },
+            Some(SemanticHue::Ok),
+        )
     } else {
-        RecoveryBadgeSpec {
-            label: "UNVERIFIED",
-            emphasized: false,
-        }
+        (
+            RecoveryBadgeSpec {
+                label: "DISABLED",
+                emphasized: false,
+            },
+            Some(SemanticHue::Warn),
+        )
+    };
+    let (this_device_badge, this_device_hue) = if status.is_current_device_verified {
+        (
+            RecoveryBadgeSpec {
+                label: "VERIFIED",
+                emphasized: true,
+            },
+            Some(SemanticHue::Ok),
+        )
+    } else {
+        (
+            RecoveryBadgeSpec {
+                label: "UNVERIFIED",
+                emphasized: false,
+            },
+            Some(SemanticHue::Warn),
+        )
     };
 
     let revealed = shell.recovery_key_revealed;
@@ -1988,6 +2156,9 @@ fn render_security_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> An
         .generated_recovery_key
         .as_ref()
         .map(|secret| secret.expose().to_owned());
+    let sas_fallback = security_sas_fallback_spec(state.auth.user_id(), status);
+    let sas_error_cmd = sas_fallback.command.clone();
+    let sas_section_cmd = sas_fallback.command.clone();
 
     div()
         .flex()
@@ -2028,17 +2199,67 @@ fn render_security_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> An
         .when_some(status.last_error.clone(), |col, err| {
             col.child(
                 div()
-                    .px(px(spacing::SPACE_3))
-                    .py(px(spacing::SPACE_2))
-                    .bg(mono_rgb(palette::BG_BASE))
+                    .bg(semantic_rgb(semantic::DANGER_BG))
                     .border_1()
-                    .border_color(mono_rgb(palette::BORDER_STRONG))
-                    .border_l_2()
-                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
-                    .font_family(typography::FONT_TABULAR_MONO)
-                    .text_size(px(typography::TEXT_XS))
-                    .text_color(mono_rgb(palette::PURE_WHITE))
-                    .child(SharedString::from(format!("[ERROR] {err}"))),
+                    .border_color(semantic_rgb(semantic::DANGER_BORDER))
+                    .child(
+                        div()
+                            .pl(px(spacing::SPACE_3 - 2.0))
+                            .pr(px(spacing::SPACE_3))
+                            .py(px(spacing::SPACE_2))
+                            .border_l_2()
+                            .border_color(semantic_rgb(semantic::DANGER_FG))
+                            .flex()
+                            .flex_col()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(spacing::SPACE_1))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(semantic_rgb(semantic::DANGER_FG))
+                                            .child("[ERROR]"),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                            .child(SharedString::from(err)),
+                                    ),
+                            )
+                            .when(sas_fallback.show_in_error_banner, |box_col| {
+                                let Some(cmd) = sas_error_cmd.clone() else {
+                                    return box_col;
+                                };
+                                box_col.child(
+                                    div().flex().justify_end().child(
+                                        mono_cta_button(
+                                            "security-error-verify-emoji-btn",
+                                            sas_fallback.button_label,
+                                            true,
+                                        )
+                                        .on_click(cx.listener(
+                                            move |this, _, window, cx| {
+                                                this.request_device_verification_and_open_modal(
+                                                    cmd.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                    ),
+                                )
+                            }),
+                    ),
             )
         })
         .child(
@@ -2051,10 +2272,15 @@ fn render_security_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> An
                         .flex()
                         .flex_row()
                         .gap(px(spacing::SPACE_2))
-                        .child(render_security_status_cell("RECOVERY", recovery_badge))
+                        .child(render_security_status_cell(
+                            "RECOVERY",
+                            recovery_badge,
+                            recovery_hue,
+                        ))
                         .child(render_security_status_cell(
                             "CROSS-SIGNING",
                             cross_signing_badge,
+                            cross_signing_hue,
                         )),
                 )
                 .child(
@@ -2062,10 +2288,15 @@ fn render_security_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> An
                         .flex()
                         .flex_row()
                         .gap(px(spacing::SPACE_2))
-                        .child(render_security_status_cell("KEY BACKUP", key_backup_badge))
+                        .child(render_security_status_cell(
+                            "KEY BACKUP",
+                            key_backup_badge,
+                            key_backup_hue,
+                        ))
                         .child(render_security_status_cell(
                             "THIS DEVICE",
                             this_device_badge,
+                            this_device_hue,
                         )),
                 ),
         )
@@ -2132,6 +2363,55 @@ fn render_security_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> An
                 .flex()
                 .flex_col()
                 .gap(px(spacing::SPACE_2))
+                .child(mono_section_overline(if sas_fallback.prominent {
+                    "VERIFY WITH ANOTHER DEVICE (RECOMMENDED)"
+                } else {
+                    "VERIFY WITH ANOTHER DEVICE"
+                }))
+                .child(
+                    div()
+                        .font_family(typography::FONT_UI_SANS)
+                        .text_size(px(typography::TEXT_XS))
+                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                        .child(sas_fallback.description),
+                )
+                .child(div().flex().justify_end().child({
+                    let can_verify = sas_section_cmd.is_some();
+                    if sas_fallback.prominent {
+                        mono_cta_button(
+                            "security-verify-emoji-btn",
+                            sas_fallback.button_label,
+                            can_verify,
+                        )
+                    } else if can_verify {
+                        mono_framed_action_button(
+                            "security-verify-emoji-btn",
+                            sas_fallback.button_label,
+                        )
+                    } else {
+                        mono_cta_button(
+                            "security-verify-emoji-btn",
+                            sas_fallback.button_label,
+                            false,
+                        )
+                    }
+                    .when_some(sas_section_cmd, |btn, cmd| {
+                        btn.on_click(cx.listener(move |this, _, window, cx| {
+                            this.request_device_verification_and_open_modal(
+                                cmd.clone(),
+                                window,
+                                cx,
+                            );
+                        }))
+                    })
+                })),
+        )
+        .child(mono_hairline_h())
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_2))
                 .child(mono_section_overline("RESTORE WITH RECOVERY KEY"))
                 .child(
                     div()
@@ -2191,22 +2471,40 @@ fn render_security_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> An
                 .flex()
                 .flex_col()
                 .gap(px(spacing::SPACE_2))
-                .child(mono_section_overline("RESET / ENABLE RECOVERY KEY"))
+                .child(mono_section_overline(
+                    if status.state == RecoveryStateKind::Disabled {
+                        "RESET / ENABLE RECOVERY KEY"
+                    } else {
+                        "RESET RECOVERY KEY (LAST RESORT)"
+                    },
+                ))
                 .child(
                     div()
                         .font_family(typography::FONT_UI_SANS)
                         .text_size(px(typography::TEXT_XS))
                         .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                        .child("Generate a fresh 4S recovery key and re-seal Secret Storage for this account."),
+                        .child(if status.state == RecoveryStateKind::Disabled {
+                            "Generate a fresh 4S recovery key and re-seal Secret Storage for this account."
+                        } else {
+                            "Last resort — destructive: generating a new recovery key replaces your account's existing 4S secret storage and can break decryption of older backups if you have not verified from another device first."
+                        }),
                 )
                 .when(!armed, |col| {
                     col.child(
                         div().flex().justify_end().child(
-                            mono_cta_button(
-                                "security-arm-reset-btn",
-                                trigger_label,
-                                !status.busy,
-                            )
+                            if status.state == RecoveryStateKind::Disabled {
+                                mono_cta_button(
+                                    "security-arm-reset-btn",
+                                    trigger_label,
+                                    !status.busy,
+                                )
+                            } else {
+                                semantic_danger_button(
+                                    "security-arm-reset-btn",
+                                    trigger_label,
+                                    !status.busy,
+                                )
+                            }
                             .when(!status.busy, |btn| {
                                 btn.on_click(cx.listener(|this, _, _, cx| {
                                     let busy = this.state().recovery_status.busy;
@@ -2219,14 +2517,28 @@ fn render_security_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> An
                     )
                 })
                 .when(armed, |col| {
+                    let is_destructive_reset = status.state != RecoveryStateKind::Disabled;
+                    let confirm_text = if status.busy {
+                        "WORKING..."
+                    } else {
+                        confirm_label
+                    };
                     col.child(
                         div()
                             .pl(px(spacing::SPACE_3))
                             .pr(px(spacing::SPACE_2))
                             .py(px(spacing::SPACE_2))
-                            .bg(mono_rgb(palette::BG_BASE))
+                            .bg(if is_destructive_reset {
+                                semantic_rgb(semantic::DANGER_BG)
+                            } else {
+                                mono_rgb(palette::BG_BASE)
+                            })
                             .border_l_2()
-                            .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                            .border_color(if is_destructive_reset {
+                                semantic_rgb(semantic::DANGER_FG)
+                            } else {
+                                mono_rgb(palette::BORDER_BRIGHT)
+                            })
                             .flex()
                             .flex_col()
                             .gap(px(spacing::SPACE_2))
@@ -2234,7 +2546,11 @@ fn render_security_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> An
                                 div()
                                     .font_family(typography::FONT_TABULAR_MONO)
                                     .text_size(px(typography::TEXT_XS))
-                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                                    .text_color(if is_destructive_reset {
+                                        semantic_rgb(semantic::DANGER_FG)
+                                    } else {
+                                        mono_rgb(palette::PURE_WHITE)
+                                    })
                                     .child("Generating a new recovery key replaces the previous 4S key. Proceed?"),
                             )
                             .child(
@@ -2254,15 +2570,19 @@ fn render_security_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> An
                                         })),
                                     )
                                     .child(
-                                        mono_cta_button(
-                                            "security-confirm-reset-btn",
-                                            if status.busy {
-                                                "WORKING..."
-                                            } else {
-                                                confirm_label
-                                            },
-                                            !status.busy,
-                                        )
+                                        if is_destructive_reset {
+                                            semantic_danger_button(
+                                                "security-confirm-reset-btn",
+                                                confirm_text,
+                                                !status.busy,
+                                            )
+                                        } else {
+                                            mono_cta_button(
+                                                "security-confirm-reset-btn",
+                                                confirm_text,
+                                                !status.busy,
+                                            )
+                                        }
                                         .when(!status.busy, |btn| {
                                             btn.on_click(cx.listener(|this, _, _, cx| {
                                                 this.confirm_reset_recovery_key(cx);
@@ -2276,7 +2596,26 @@ fn render_security_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> An
         .into_any_element()
 }
 
-fn render_security_status_cell(label: &'static str, badge: RecoveryBadgeSpec) -> AnyElement {
+fn render_security_status_cell(
+    label: &'static str,
+    badge: RecoveryBadgeSpec,
+    hue: Option<SemanticHue>,
+) -> AnyElement {
+    let (bg, border, fg) = match hue {
+        Some(h) => {
+            let tone = semantic::tone(h);
+            (
+                semantic_rgb(tone.bg),
+                semantic_rgb(tone.border),
+                semantic_rgb(tone.fg),
+            )
+        }
+        None => (
+            mono_rgb(palette::BG_ELEVATED),
+            mono_rgb(palette::BORDER_SUBTLE),
+            mono_rgb(palette::TEXT_MUTED),
+        ),
+    };
     div()
         .flex_1()
         .min_w_0()
@@ -2299,25 +2638,13 @@ fn render_security_status_cell(label: &'static str, badge: RecoveryBadgeSpec) ->
             div()
                 .px(px(spacing::SPACE_2))
                 .py(px(spacing::SPACE_MICRO))
-                .bg(mono_rgb(if badge.emphasized {
-                    palette::PURE_WHITE
-                } else {
-                    palette::BG_ELEVATED
-                }))
+                .bg(bg)
                 .border_1()
-                .border_color(mono_rgb(if badge.emphasized {
-                    palette::PURE_WHITE
-                } else {
-                    palette::BORDER_STRONG
-                }))
+                .border_color(border)
                 .font_family(typography::FONT_TABULAR_MONO)
                 .text_size(px(typography::TEXT_2XS))
                 .font_weight(FontWeight::BOLD)
-                .text_color(mono_rgb(if badge.emphasized {
-                    palette::INVERT_FG
-                } else {
-                    palette::TEXT_SECONDARY
-                }))
+                .text_color(fg)
                 .child(badge.label),
         )
         .into_any_element()
@@ -2742,6 +3069,71 @@ mod tests {
         assert!(!can_submit_recovery_key("   \t\n ", false));
         assert!(!can_submit_recovery_key("EsTc-1234", true));
         assert!(can_submit_recovery_key("  EsTc-1234  ", false));
+    }
+
+    #[test]
+    fn security_sas_fallback_spec_surfaces_emoji_verification_when_unverified_or_after_recovery_error(
+    ) {
+        let unverified = RecoveryStatusSnapshot {
+            state: RecoveryStateKind::Incomplete,
+            is_cross_signing_ready: true,
+            is_backup_enabled: true,
+            is_current_device_verified: false,
+            busy: false,
+            last_error: None,
+            generated_recovery_key: None,
+        };
+        let unverified_spec = security_sas_fallback_spec(Some(" @alice:localhost "), &unverified);
+        assert!(unverified_spec.prominent);
+        assert!(!unverified_spec.show_in_error_banner);
+        assert_eq!(
+            unverified_spec.button_label,
+            "Verify with Another Device (Emoji)"
+        );
+        assert_eq!(
+            unverified_spec.command,
+            Some(CoreCommand::RequestDeviceVerification {
+                user_id: "@alice:localhost".to_owned(),
+                device_id: String::new(),
+            })
+        );
+
+        let after_error = RecoveryStatusSnapshot {
+            last_error: Some("This recovery key does not match...".to_owned()),
+            is_current_device_verified: true,
+            ..unverified.clone()
+        };
+        let error_spec = security_sas_fallback_spec(Some("@alice:localhost"), &after_error);
+        assert!(error_spec.prominent);
+        assert!(error_spec.show_in_error_banner);
+        assert_eq!(
+            error_spec.command,
+            Some(CoreCommand::RequestDeviceVerification {
+                user_id: "@alice:localhost".to_owned(),
+                device_id: String::new(),
+            })
+        );
+
+        let verified_clean = RecoveryStatusSnapshot {
+            state: RecoveryStateKind::Enabled,
+            is_cross_signing_ready: true,
+            is_backup_enabled: true,
+            is_current_device_verified: true,
+            busy: false,
+            last_error: None,
+            generated_recovery_key: None,
+        };
+        let clean_spec = security_sas_fallback_spec(Some("@alice:localhost"), &verified_clean);
+        assert!(!clean_spec.prominent);
+        assert!(!clean_spec.show_in_error_banner);
+        assert!(clean_spec.command.is_some());
+
+        let logged_out_spec = security_sas_fallback_spec(None, &after_error);
+        assert_eq!(logged_out_spec.command, None);
+        assert!(!logged_out_spec.show_in_error_banner);
+        let blank_user_spec = security_sas_fallback_spec(Some("   "), &after_error);
+        assert_eq!(blank_user_spec.command, None);
+        assert!(!blank_user_spec.show_in_error_banner);
     }
 
     #[test]

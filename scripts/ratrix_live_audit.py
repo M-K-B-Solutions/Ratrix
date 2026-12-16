@@ -105,6 +105,50 @@ def redact_line(text: str) -> str:
     return out
 
 
+def evaluate_rtc_log_checks(
+    *,
+    parsed_snapshot: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Fail the scorecard if RTC/E2EE key-exchange or ratrix_rtc/ratrix_media ERROR lines appear."""
+    out: List[Dict[str, Any]] = []
+
+    def emit(name: str, passed: bool, detail: str, required: bool = True) -> None:
+        out.append(
+            {
+                "name": name,
+                "status": "PASS" if passed else ("FAIL" if required else "INFO"),
+                "required": required,
+                "detail": detail,
+            }
+        )
+
+    malformed = list(parsed_snapshot.get("malformed_rtc_encryption_keys_errors") or [])
+    emit(
+        "rtc_no_malformed_encryption_keys",
+        len(malformed) == 0,
+        f"malformed_rtc_encryption_keys={len(malformed)}"
+        + (f" ({malformed[0][:100]})" if malformed else ""),
+    )
+
+    rejected = list(parsed_snapshot.get("rejected_rtc_encryption_keys_errors") or [])
+    emit(
+        "rtc_no_rejected_encryption_keys",
+        len(rejected) == 0,
+        f"rejected_rtc_encryption_keys={len(rejected)}"
+        + (f" ({rejected[0][:100]})" if rejected else ""),
+    )
+
+    rtc_media_errs = list(parsed_snapshot.get("rtc_media_error_lines") or [])
+    emit(
+        "rtc_media_zero_error_lines",
+        len(rtc_media_errs) == 0,
+        f"rtc_media_error_lines={len(rtc_media_errs)}"
+        + (f" ({rtc_media_errs[0][:100]})" if rtc_media_errs else ""),
+    )
+
+    return out
+
+
 def evaluate_v031_checks(
     *,
     parsed_snapshot: Dict[str, Any],
@@ -172,6 +216,50 @@ def evaluate_v031_checks(
             len(valid_rings) == len(rings),
             f"rings={len(valid_rings)}/{len(rings)}",
         )
+
+    return out
+
+
+def evaluate_rtc_log_checks(
+    *,
+    parsed_snapshot: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Fail the scorecard if RTC/E2EE key-exchange or ratrix_rtc/ratrix_media ERROR lines appear."""
+    out: List[Dict[str, Any]] = []
+
+    def emit(name: str, passed: bool, detail: str, required: bool = True) -> None:
+        out.append(
+            {
+                "name": name,
+                "status": "PASS" if passed else ("FAIL" if required else "INFO"),
+                "required": required,
+                "detail": detail,
+            }
+        )
+
+    malformed = list(parsed_snapshot.get("malformed_rtc_encryption_keys_errors") or [])
+    emit(
+        "rtc_no_malformed_encryption_keys",
+        len(malformed) == 0,
+        f"malformed_rtc_encryption_keys={len(malformed)}"
+        + (f" ({malformed[0][:100]})" if malformed else ""),
+    )
+
+    rejected = list(parsed_snapshot.get("rejected_rtc_encryption_keys_errors") or [])
+    emit(
+        "rtc_no_rejected_encryption_keys",
+        len(rejected) == 0,
+        f"rejected_rtc_encryption_keys={len(rejected)}"
+        + (f" ({rejected[0][:100]})" if rejected else ""),
+    )
+
+    rtc_media_errs = list(parsed_snapshot.get("rtc_media_error_lines") or [])
+    emit(
+        "rtc_media_zero_error_lines",
+        len(rtc_media_errs) == 0,
+        f"rtc_media_error_lines={len(rtc_media_errs)}"
+        + (f" ({rtc_media_errs[0][:100]})" if rtc_media_errs else ""),
+    )
 
     return out
 
@@ -618,11 +706,12 @@ def build_isolated_xdg_env(
     home_dir: Optional[Path] = None,
     create_dirs: bool = True,
 ) -> Dict[str, str]:
-    """Isolate XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_CACHE_HOME & Ratrix store dirs under xdg_root."""
+    """Isolate XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_CACHE_HOME, XDG_STATE_HOME & Ratrix store dirs under xdg_root."""
     root = Path(xdg_root).resolve()
     xdg_config = root / "config"
     xdg_data = root / "data"
     xdg_cache = root / "cache"
+    xdg_state = root / "state"
     store_dir = xdg_data / "ratrix" / "session"
     public_cache_dir = xdg_cache / "ratrix" / "public_media"
 
@@ -630,8 +719,9 @@ def build_isolated_xdg_env(
     forbidden_roots = (
         real_home / ".config" / "ratrix",
         real_home / ".local" / "share" / "ratrix",
+        real_home / ".local" / "state" / "ratrix",
     )
-    for candidate in (root, xdg_config, xdg_data, xdg_cache, store_dir, public_cache_dir):
+    for candidate in (root, xdg_config, xdg_data, xdg_cache, xdg_state, store_dir, public_cache_dir):
         for forbidden in forbidden_roots:
             if _path_is_within(candidate, forbidden) or _path_is_within(forbidden, candidate):
                 raise ValueError(
@@ -639,13 +729,14 @@ def build_isolated_xdg_env(
                 )
 
     if create_dirs:
-        for d in (xdg_config, xdg_data, xdg_cache, store_dir, public_cache_dir):
+        for d in (xdg_config, xdg_data, xdg_cache, xdg_state, store_dir, public_cache_dir):
             d.mkdir(parents=True, exist_ok=True)
 
     env = dict(base_env if base_env is not None else os.environ)
     env["XDG_CONFIG_HOME"] = str(xdg_config)
     env["XDG_DATA_HOME"] = str(xdg_data)
     env["XDG_CACHE_HOME"] = str(xdg_cache)
+    env["XDG_STATE_HOME"] = str(xdg_state)
     env["RATRIX_STORE_DIR"] = str(store_dir)
     env["RATRIX_CACHE_DIR"] = str(public_cache_dir)
     return env
@@ -677,6 +768,9 @@ def new_parsed_state() -> Dict[str, Any]:
         "mic_profile_republished_events": [],
         "session_auto_restored_events": [],
         "incoming_call_ring_events": [],
+        "malformed_rtc_encryption_keys_errors": [],
+        "rejected_rtc_encryption_keys_errors": [],
+        "rtc_media_error_lines": [],
     }
 
 
@@ -830,6 +924,15 @@ def parse_log_line_into_state(
             }
         )
 
+    if "Malformed RTC encryption_keys" in clean:
+        parsed["malformed_rtc_encryption_keys_errors"].append(redacted)
+
+    if "Rejected RTC encryption_keys" in clean:
+        parsed["rejected_rtc_encryption_keys_errors"].append(redacted)
+
+    if "ERROR ratrix_rtc" in clean or "ERROR ratrix_media" in clean:
+        parsed["rtc_media_error_lines"].append(redacted)
+
     return signals
 
 
@@ -959,6 +1062,50 @@ def evaluate_v030_checks(
     return out
 
 
+def evaluate_rtc_log_checks(
+    *,
+    parsed_snapshot: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Fail the scorecard if RTC/E2EE key-exchange or ratrix_rtc/ratrix_media ERROR lines appear."""
+    out: List[Dict[str, Any]] = []
+
+    def emit(name: str, passed: bool, detail: str, required: bool = True) -> None:
+        out.append(
+            {
+                "name": name,
+                "status": "PASS" if passed else ("FAIL" if required else "INFO"),
+                "required": required,
+                "detail": detail,
+            }
+        )
+
+    malformed = list(parsed_snapshot.get("malformed_rtc_encryption_keys_errors") or [])
+    emit(
+        "rtc_no_malformed_encryption_keys",
+        len(malformed) == 0,
+        f"malformed_rtc_encryption_keys={len(malformed)}"
+        + (f" ({malformed[0][:100]})" if malformed else ""),
+    )
+
+    rejected = list(parsed_snapshot.get("rejected_rtc_encryption_keys_errors") or [])
+    emit(
+        "rtc_no_rejected_encryption_keys",
+        len(rejected) == 0,
+        f"rejected_rtc_encryption_keys={len(rejected)}"
+        + (f" ({rejected[0][:100]})" if rejected else ""),
+    )
+
+    rtc_media_errs = list(parsed_snapshot.get("rtc_media_error_lines") or [])
+    emit(
+        "rtc_media_zero_error_lines",
+        len(rtc_media_errs) == 0,
+        f"rtc_media_error_lines={len(rtc_media_errs)}"
+        + (f" ({rtc_media_errs[0][:100]})" if rtc_media_errs else ""),
+    )
+
+    return out
+
+
 def evaluate_v031_checks(
     *,
     parsed_snapshot: Dict[str, Any],
@@ -1026,6 +1173,50 @@ def evaluate_v031_checks(
             len(valid_rings) == len(rings),
             f"rings={len(valid_rings)}/{len(rings)}",
         )
+
+    return out
+
+
+def evaluate_rtc_log_checks(
+    *,
+    parsed_snapshot: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Fail the scorecard if RTC/E2EE key-exchange or ratrix_rtc/ratrix_media ERROR lines appear."""
+    out: List[Dict[str, Any]] = []
+
+    def emit(name: str, passed: bool, detail: str, required: bool = True) -> None:
+        out.append(
+            {
+                "name": name,
+                "status": "PASS" if passed else ("FAIL" if required else "INFO"),
+                "required": required,
+                "detail": detail,
+            }
+        )
+
+    malformed = list(parsed_snapshot.get("malformed_rtc_encryption_keys_errors") or [])
+    emit(
+        "rtc_no_malformed_encryption_keys",
+        len(malformed) == 0,
+        f"malformed_rtc_encryption_keys={len(malformed)}"
+        + (f" ({malformed[0][:100]})" if malformed else ""),
+    )
+
+    rejected = list(parsed_snapshot.get("rejected_rtc_encryption_keys_errors") or [])
+    emit(
+        "rtc_no_rejected_encryption_keys",
+        len(rejected) == 0,
+        f"rejected_rtc_encryption_keys={len(rejected)}"
+        + (f" ({rejected[0][:100]})" if rejected else ""),
+    )
+
+    rtc_media_errs = list(parsed_snapshot.get("rtc_media_error_lines") or [])
+    emit(
+        "rtc_media_zero_error_lines",
+        len(rtc_media_errs) == 0,
+        f"rtc_media_error_lines={len(rtc_media_errs)}"
+        + (f" ({rtc_media_errs[0][:100]})" if rtc_media_errs else ""),
+    )
 
     return out
 
@@ -1118,7 +1309,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--xdg-root",
         default=None,
-        help="Isolated XDG root dir (sets XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_CACHE_HOME, RATRIX_STORE_DIR)",
+        help="Isolated XDG root dir (sets XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_CACHE_HOME, XDG_STATE_HOME, RATRIX_STORE_DIR)",
     )
     p.add_argument(
         "--out-dir",
@@ -1340,6 +1531,35 @@ def run_self_test() -> int:
         f"statuses={v031_fail_map}",
     )
 
+    # 5b. RTC/E2EE key-exchange & ratrix_rtc/ratrix_media ERROR log checks
+    rtc_clean_map = {c["name"]: c["status"] for c in evaluate_rtc_log_checks(parsed_snapshot=parsed)}
+    check(
+        "rtc_log_checks_happy_path",
+        rtc_clean_map.get("rtc_no_malformed_encryption_keys") == "PASS"
+        and rtc_clean_map.get("rtc_no_rejected_encryption_keys") == "PASS"
+        and rtc_clean_map.get("rtc_media_zero_error_lines") == "PASS",
+        f"statuses={rtc_clean_map}",
+    )
+
+    rtc_bad_parsed = new_parsed_state()
+    rtc_bad_logs = [
+        (1.00, "WARN ratrix_rtc::matrix_signalling: Malformed RTC encryption_keys payload sender=@bob:localhost"),
+        (1.10, "WARN ratrix_rtc::matrix_signalling: Rejected RTC encryption_keys to-device event sender=@bob:localhost"),
+        (1.20, "ERROR ratrix_media::linux::pipewire_capture: PipeWire stream failed"),
+    ]
+    for ts, line in rtc_bad_logs:
+        parse_log_line_into_state(line, redact_line(line), ts, rtc_bad_parsed)
+    rtc_fail_map = {
+        c["name"]: c["status"] for c in evaluate_rtc_log_checks(parsed_snapshot=rtc_bad_parsed)
+    }
+    check(
+        "rtc_log_checks_negative_detections",
+        rtc_fail_map.get("rtc_no_malformed_encryption_keys") == "FAIL"
+        and rtc_fail_map.get("rtc_no_rejected_encryption_keys") == "FAIL"
+        and rtc_fail_map.get("rtc_media_zero_error_lines") == "FAIL",
+        f"statuses={rtc_fail_map}",
+    )
+
     # 6. smaps PipeWire memfd diff check
     snap_a = parse_smaps_text(
         "7f000000-7f010000 rw-s 00000000 00:01 123 /memfd:pipewire-mempool (deleted)\n"
@@ -1366,6 +1586,8 @@ def run_self_test() -> int:
             iso_env["XDG_CONFIG_HOME"] == str((tmp_xdg / "config").resolve())
             and iso_env["XDG_DATA_HOME"] == str((tmp_xdg / "data").resolve())
             and iso_env["XDG_CACHE_HOME"] == str((tmp_xdg / "cache").resolve())
+            and iso_env["XDG_STATE_HOME"] == str((tmp_xdg / "state").resolve())
+            and Path(iso_env["XDG_STATE_HOME"]).is_dir()
             and iso_env["RATRIX_STORE_DIR"] == str((tmp_xdg / "data" / "ratrix" / "session").resolve())
             and Path(iso_env["RATRIX_STORE_DIR"]).is_dir()
         )
@@ -1380,6 +1602,17 @@ def run_self_test() -> int:
             "xdg_guardrail_blocks_real_profile",
             blocked_real_profile,
             "blocked ~/.local/share/ratrix",
+        )
+
+        blocked_real_state = False
+        try:
+            build_isolated_xdg_env(Path.home() / ".local" / "state" / "ratrix", base_env={}, create_dirs=False)
+        except ValueError:
+            blocked_real_state = True
+        check(
+            "xdg_guardrail_blocks_real_state",
+            blocked_real_state,
+            "blocked ~/.local/state/ratrix",
         )
     finally:
         shutil.rmtree(tmp_xdg, ignore_errors=True)
@@ -2144,6 +2377,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             parsed_snapshot=parsed_snapshot,
         )
     )
+    checks.extend(
+        evaluate_rtc_log_checks(
+            parsed_snapshot=parsed_snapshot,
+        )
+    )
 
     rss_series = [s["rss_mb"] for s in samples if s["rss_mb"] is not None]
     initial_rss_mb = rss_series[0] if rss_series else None
@@ -2408,6 +2646,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             all_ok = False
     print("-" * 72)
     print(f"OVERALL   : {'PASS' if all_ok else 'FAIL'}")
+    print(
+        "Note      : Automated resource checks do not verify remote browser media "
+        "playback/audio quality (manual verification still required)."
+    )
 
     return 0 if all_ok else 1
 

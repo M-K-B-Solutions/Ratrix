@@ -65,6 +65,11 @@ pub enum RtcCommand {
     JoinCall {
         room_id: String,
     },
+    ForceJoinCall {
+        room_id: String,
+    },
+    CancelTakeoverPrompt,
+    DismissCallNotice,
     LeaveCall,
     SetMicMuted(bool),
     SetDeafened(bool),
@@ -153,6 +158,10 @@ pub enum RtcEvent {
         sender_participant_id: Option<String>,
         reason: String,
     },
+    CallNotice {
+        room_id: String,
+        message: String,
+    },
     ErrorOccurred {
         scope: String,
         message: String,
@@ -212,6 +221,11 @@ impl std::fmt::Debug for RtcEvent {
                 .field("sender_participant_id", sender_participant_id)
                 .field("reason", reason)
                 .finish(),
+            Self::CallNotice { room_id, message } => f
+                .debug_struct("CallNotice")
+                .field("room_id", room_id)
+                .field("message", message)
+                .finish(),
             Self::ErrorOccurred { scope, message } => f
                 .debug_struct("ErrorOccurred")
                 .field("scope", scope)
@@ -228,6 +242,7 @@ pub enum RtcEffect {
         room_id: String,
         voice_profile: VoiceProfile,
         voice_input_mode: VoiceInputMode,
+        force_takeover: bool,
     },
     LeaveRoomCall,
     UpdateMicrophoneProcessing {
@@ -303,6 +318,9 @@ pub enum RtcInternalEvent {
     LocalScreenshareAudioState {
         active: bool,
     },
+    ScreensharePlanResolved {
+        plan: ResolvedScreensharePlan,
+    },
     RemoteParticipantSpeaking {
         participant_id: String,
         speaking: bool,
@@ -318,6 +336,16 @@ pub enum RtcInternalEvent {
     TelemetryUpdated(CallTelemetry),
     PttStateChanged(bool),
     ScreenshareFailed {
+        message: String,
+    },
+    CallTakeoverConfirmationRequired {
+        room_id: String,
+        other_device_ids: Vec<String>,
+        message: String,
+    },
+    CallYieldedToOtherDevice {
+        room_id: String,
+        new_device_id: String,
         message: String,
     },
     Error {

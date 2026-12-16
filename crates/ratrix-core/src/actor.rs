@@ -160,6 +160,15 @@ pub async fn run_core_actor_with_cache_and_draft_sink<B: MatrixBackend>(
             bevt_res = backend_evt_rx.recv_async() => {
                 match bevt_res {
                     Ok(bevt) => {
+                        if let BackendEvent::SyncLifecycleChanged(next_sync) = &bevt {
+                            if state.sync != *next_sync {
+                                tracing::info!(
+                                    from = ?state.sync,
+                                    to = ?next_sync,
+                                    "Sync lifecycle transitioned"
+                                );
+                            }
+                        }
                         if matches!(
                             bevt,
                             BackendEvent::SessionEstablished { .. }
@@ -742,6 +751,7 @@ fn spawn_backend_effect<B: MatrixBackend>(
                 generation,
             } => {
                 let hs_clone = homeserver_input.clone();
+                tracing::info!(homeserver = %hs_clone, "Starting Matrix OAuth login");
                 match backend
                     .start_oauth_login(
                         OAuthLoginConfig {
@@ -755,16 +765,24 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     .await
                 {
                     Ok(meta) => {
+                        tracing::info!(
+                            user_id = %meta.user_id,
+                            device_id = %meta.device_id,
+                            cross_signing_ready = meta.cross_signing_ready,
+                            "Matrix OAuth login succeeded"
+                        );
                         let _ = evt_tx
                             .send_async(BackendEvent::SessionEstablished(meta))
                             .await;
                     }
                     Err(BackendError::Cancelled) => {
+                        tracing::info!(generation, "Matrix OAuth login cancelled");
                         let _ = evt_tx
                             .send_async(BackendEvent::OAuthCancelled { generation })
                             .await;
                     }
                     Err(err) => {
+                        tracing::warn!(homeserver = %hs_clone, error = %err, "Matrix OAuth login failed");
                         let _ = evt_tx
                             .send_async(BackendEvent::AuthFailed {
                                 homeserver_url: hs_clone,
@@ -794,6 +812,7 @@ fn spawn_backend_effect<B: MatrixBackend>(
             } => {
                 let hs_clone = homeserver_url.clone();
                 let user_clone = username.clone();
+                tracing::info!(homeserver = %hs_clone, username = %user_clone, "Starting Matrix password login");
                 let res = backend
                     .login(
                         LoginConfig {
@@ -808,11 +827,23 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     .await;
                 match res {
                     Ok(meta) => {
+                        tracing::info!(
+                            user_id = %meta.user_id,
+                            device_id = %meta.device_id,
+                            cross_signing_ready = meta.cross_signing_ready,
+                            "Matrix password login succeeded"
+                        );
                         let _ = evt_tx
                             .send_async(BackendEvent::SessionEstablished(meta))
                             .await;
                     }
                     Err(err) => {
+                        tracing::warn!(
+                            homeserver = %hs_clone,
+                            username = %user_clone,
+                            error = %err,
+                            "Matrix password login failed"
+                        );
                         let _ = evt_tx
                             .send_async(BackendEvent::AuthFailed {
                                 homeserver_url: hs_clone,
@@ -827,6 +858,7 @@ fn spawn_backend_effect<B: MatrixBackend>(
                 store_dir,
                 store_passphrase,
             } => {
+                tracing::info!("Restoring persisted Matrix session");
                 match backend
                     .restore_session(
                         RestoreConfig {
@@ -838,11 +870,18 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     .await
                 {
                     Ok(meta) => {
+                        tracing::info!(
+                            user_id = %meta.user_id,
+                            device_id = %meta.device_id,
+                            cross_signing_ready = meta.cross_signing_ready,
+                            "Matrix session restore succeeded"
+                        );
                         let _ = evt_tx
                             .send_async(BackendEvent::SessionEstablished(meta))
                             .await;
                     }
                     Err(err) => {
+                        tracing::warn!(error = %err, "Matrix session restore failed");
                         let _ = evt_tx
                             .send_async(BackendEvent::AuthFailed {
                                 homeserver_url: String::new(),
@@ -854,6 +893,7 @@ fn spawn_backend_effect<B: MatrixBackend>(
                 }
             }
             BackendEffect::Logout => {
+                tracing::info!("Logging out of Matrix session");
                 let res = backend.logout().await;
                 let cache_clone = Arc::clone(&media_cache);
                 if let Ok(stats) =
@@ -866,9 +906,11 @@ fn spawn_backend_effect<B: MatrixBackend>(
                 }
                 match res {
                     Ok(()) => {
+                        tracing::info!("Matrix logout completed");
                         let _ = evt_tx.send_async(BackendEvent::LoggedOut).await;
                     }
                     Err(err) => {
+                        tracing::warn!(error = %err, "Matrix logout failed");
                         let _ = evt_tx
                             .send_async(BackendEvent::Error {
                                 scope: "logout".to_owned(),
@@ -1157,26 +1199,11 @@ fn spawn_backend_effect<B: MatrixBackend>(
                         .await;
                 }
             },
-            BackendEffect::JoinRoom { room_id } => match backend.join_room(&room_id).await {
-                Ok(joined_room_id) => {
-                    let _ = evt_tx
-                        .send_async(BackendEvent::RoomEntered {
-                            room_id: joined_room_id,
-                        })
-                        .await;
-                }
-                Err(err) => {
-                    let _ = evt_tx
-                        .send_async(BackendEvent::Error {
-                            scope: "join_room".to_owned(),
-                            message: err.to_string(),
-                        })
-                        .await;
-                }
-            },
-            BackendEffect::JoinSpaceRoom { room_id, via } => {
-                match backend.join_space_room(&room_id, &via).await {
+            BackendEffect::JoinRoom { room_id } => {
+                tracing::info!(room_id = %room_id, "Joining Matrix room");
+                match backend.join_room(&room_id).await {
                     Ok(joined_room_id) => {
+                        tracing::info!(room_id = %joined_room_id, "Joined Matrix room");
                         let _ = evt_tx
                             .send_async(BackendEvent::RoomEntered {
                                 room_id: joined_room_id,
@@ -1184,6 +1211,29 @@ fn spawn_backend_effect<B: MatrixBackend>(
                             .await;
                     }
                     Err(err) => {
+                        tracing::warn!(room_id = %room_id, error = %err, "Failed joining Matrix room");
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "join_room".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::JoinSpaceRoom { room_id, via } => {
+                tracing::info!(room_id = %room_id, via_count = via.len(), "Joining Matrix space room");
+                match backend.join_space_room(&room_id, &via).await {
+                    Ok(joined_room_id) => {
+                        tracing::info!(room_id = %joined_room_id, "Joined Matrix space room");
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomEntered {
+                                room_id: joined_room_id,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(room_id = %room_id, error = %err, "Failed joining Matrix space room");
                         let _ = evt_tx
                             .send_async(BackendEvent::Error {
                                 scope: "join_space_room".to_owned(),
@@ -1194,13 +1244,20 @@ fn spawn_backend_effect<B: MatrixBackend>(
                 }
             }
             BackendEffect::LeaveRoom { room_id } => {
-                if let Err(err) = backend.leave_room(&room_id).await {
-                    let _ = evt_tx
-                        .send_async(BackendEvent::Error {
-                            scope: "leave_room".to_owned(),
-                            message: err.to_string(),
-                        })
-                        .await;
+                tracing::info!(room_id = %room_id, "Leaving Matrix room");
+                match backend.leave_room(&room_id).await {
+                    Ok(()) => {
+                        tracing::info!(room_id = %room_id, "Left Matrix room");
+                    }
+                    Err(err) => {
+                        tracing::warn!(room_id = %room_id, error = %err, "Failed leaving Matrix room");
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "leave_room".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
                 }
             }
             BackendEffect::SearchUsers { query, limit } => {
@@ -2019,6 +2076,7 @@ fn spawn_backend_effect<B: MatrixBackend>(
                         .await;
                 }
                 Err(err) => {
+                    tracing::warn!(error = %err, "4S encryption recovery failed");
                     let _ = evt_tx
                         .send_async(BackendEvent::Error {
                             scope: "recovery".to_owned(),
@@ -2047,13 +2105,21 @@ fn spawn_backend_effect<B: MatrixBackend>(
                 }
             }
             BackendEffect::FetchEncryptionRecoveryState => {
+                tracing::debug!("Fetching 4S encryption recovery state");
                 match backend.fetch_encryption_recovery_state().await {
                     Ok(snapshot) => {
+                        tracing::debug!(
+                            state = ?snapshot.state,
+                            cross_signing_ready = snapshot.is_cross_signing_ready,
+                            backup_enabled = snapshot.is_backup_enabled,
+                            "Fetched 4S encryption recovery state"
+                        );
                         let _ = evt_tx
                             .send_async(BackendEvent::RecoveryStatusUpdated(snapshot))
                             .await;
                     }
                     Err(err) => {
+                        tracing::warn!(error = %err, "Failed fetching 4S encryption recovery state");
                         let _ = evt_tx
                             .send_async(BackendEvent::Error {
                                 scope: "recovery".to_owned(),
@@ -2064,13 +2130,21 @@ fn spawn_backend_effect<B: MatrixBackend>(
                 }
             }
             BackendEffect::RecoverWithKey { recovery_key } => {
+                tracing::info!("Attempting 4S recovery with recovery key");
                 match backend.recover_with_key(recovery_key).await {
                     Ok(snapshot) => {
+                        tracing::info!(
+                            state = ?snapshot.state,
+                            cross_signing_ready = snapshot.is_cross_signing_ready,
+                            backup_enabled = snapshot.is_backup_enabled,
+                            "4S recovery succeeded"
+                        );
                         let _ = evt_tx
                             .send_async(BackendEvent::RecoveryStatusUpdated(snapshot))
                             .await;
                     }
                     Err(err) => {
+                        tracing::warn!(error = %err, "4S recovery failed");
                         let _ = evt_tx
                             .send_async(BackendEvent::Error {
                                 scope: "recovery".to_owned(),
@@ -2080,55 +2154,90 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     }
                 }
             }
-            BackendEffect::ResetRecoveryKey => match backend.reset_recovery_key().await {
-                Ok(snapshot) => {
-                    let _ = evt_tx
-                        .send_async(BackendEvent::RecoveryStatusUpdated(snapshot))
-                        .await;
+            BackendEffect::ResetRecoveryKey => {
+                tracing::info!("Resetting 4S recovery key");
+                match backend.reset_recovery_key().await {
+                    Ok(snapshot) => {
+                        tracing::info!(
+                            state = ?snapshot.state,
+                            cross_signing_ready = snapshot.is_cross_signing_ready,
+                            "4S recovery key reset succeeded"
+                        );
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RecoveryStatusUpdated(snapshot))
+                            .await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "4S recovery key reset failed");
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "recovery".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
                 }
-                Err(err) => {
-                    let _ = evt_tx
-                        .send_async(BackendEvent::Error {
-                            scope: "recovery".to_owned(),
-                            message: err.to_string(),
-                        })
-                        .await;
-                }
-            },
+            }
             BackendEffect::BootstrapCrossSigning { password } => {
-                if let Err(err) = backend.bootstrap_cross_signing(password).await {
-                    let _ = evt_tx
-                        .send_async(BackendEvent::Error {
-                            scope: "bootstrap_cross_signing".to_owned(),
-                            message: err.to_string(),
-                        })
-                        .await;
+                tracing::info!(has_password = password.is_some(), "Bootstrapping cross-signing");
+                match backend.bootstrap_cross_signing(password).await {
+                    Ok(()) => {
+                        tracing::info!("Cross-signing bootstrap completed");
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Cross-signing bootstrap failed");
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "bootstrap_cross_signing".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
                 }
             }
             BackendEffect::StartUserVerification { user_id } => {
-                if let Err(err) = backend.request_user_verification(&user_id).await {
-                    let _ = evt_tx
-                        .send_async(BackendEvent::Error {
-                            scope: "request_user_verification".to_owned(),
-                            message: err.to_string(),
-                        })
-                        .await;
+                tracing::info!(user_id = %user_id, "Requesting user verification");
+                match backend.request_user_verification(&user_id).await {
+                    Ok(flow_id) => {
+                        tracing::info!(user_id = %user_id, flow_id = %flow_id, "User verification requested");
+                    }
+                    Err(err) => {
+                        tracing::warn!(user_id = %user_id, error = %err, "User verification request failed");
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "request_user_verification".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
                 }
             }
             BackendEffect::StartDeviceVerification { user_id, device_id } => {
-                if let Err(err) = backend
+                tracing::info!(user_id = %user_id, device_id = %device_id, "Requesting device verification");
+                match backend
                     .request_device_verification(&user_id, &device_id)
                     .await
                 {
-                    let _ = evt_tx
-                        .send_async(BackendEvent::Error {
-                            scope: "request_device_verification".to_owned(),
-                            message: err.to_string(),
-                        })
-                        .await;
+                    Ok(flow_id) => {
+                        tracing::info!(user_id = %user_id, device_id = %device_id, flow_id = %flow_id, "Device verification requested");
+                    }
+                    Err(err) => {
+                        tracing::warn!(user_id = %user_id, device_id = %device_id, error = %err, "Device verification request failed");
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "request_device_verification".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
                 }
             }
             BackendEffect::RequestDeviceVerification { user_id, device_id } => {
+                tracing::info!(
+                    user_id = %user_id,
+                    device_id = %device_id,
+                    "Requesting SAS verification"
+                );
                 let res = if device_id.trim().is_empty() {
                     backend.request_user_verification(&user_id).await
                 } else {
@@ -2136,13 +2245,29 @@ fn spawn_backend_effect<B: MatrixBackend>(
                         .request_device_verification(&user_id, &device_id)
                         .await
                 };
-                if let Err(err) = res {
-                    let _ = evt_tx
-                        .send_async(BackendEvent::Error {
-                            scope: "request_device_verification".to_owned(),
-                            message: err.to_string(),
-                        })
-                        .await;
+                match res {
+                    Ok(flow_id) => {
+                        tracing::info!(
+                            user_id = %user_id,
+                            device_id = %device_id,
+                            flow_id = %flow_id,
+                            "SAS verification request sent"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            user_id = %user_id,
+                            device_id = %device_id,
+                            error = %err,
+                            "SAS verification request failed"
+                        );
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "request_device_verification".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
                 }
             }
             BackendEffect::AcceptVerification { flow_id } => {

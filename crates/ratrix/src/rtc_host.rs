@@ -40,11 +40,12 @@ use ratrix_rtc::{
 use ratrix_ui::{
     create_rtc_view_bridge, create_ui_video_slot, rtc_bridge::UiAudioStreamKind, RtcViewBridge,
     RtcViewCommand, RtcViewEvent, RtcViewWorkerEndpoints, UiAppAudioTarget, UiAudioDeviceInfo,
-    UiCallConnectionState, UiCallE2eeStatus, UiCallTelemetry, UiCaptureTarget, UiEncoderBackend,
-    UiEncoderCapability, UiFrameRatePreset, UiGpuClass, UiGpuInfo, UiGpuVendor, UiGraphicsPrefs,
-    UiHardwareCapabilities, UiMicMeter, UiParticipantAudio, UiParticipantState, UiPixelFormat,
-    UiPttConfig, UiResolutionPreset, UiResolvedScreensharePlan, UiRtcState, UiScreenshareConfig,
-    UiVideoCodec, UiVideoFrame, UiVideoFrameSender, UiVoiceInputMode, UiVoiceProfile,
+    UiCallConnectionState, UiCallE2eeStatus, UiCallTakeoverPrompt, UiCallTelemetry,
+    UiCaptureTarget, UiEncoderBackend, UiEncoderCapability, UiFrameRatePreset, UiGpuClass,
+    UiGpuInfo, UiGpuVendor, UiGraphicsPrefs, UiHardwareCapabilities, UiMicMeter,
+    UiParticipantAudio, UiParticipantState, UiPixelFormat, UiPttConfig, UiResolutionPreset,
+    UiResolvedScreensharePlan, UiRtcState, UiScreenshareConfig, UiVideoCodec, UiVideoFrame,
+    UiVideoFrameSender, UiVoiceInputMode, UiVoiceProfile,
 };
 use tokio::{
     sync::{mpsc, oneshot, Semaphore},
@@ -155,8 +156,15 @@ struct CaptureSelectionState {
     capture_target_id: Option<String>,
     audio_target_id: Option<String>,
     restore_token: Option<String>,
+    reuse_restore_token_once: bool,
     capture_targets: Vec<CaptureTargetDescriptor>,
     audio_targets: Vec<AppAudioTargetDescriptor>,
+}
+
+fn clear_portal_restore_token(selection: &StdMutex<CaptureSelectionState>) {
+    let mut guard = lock_unpoisoned(selection);
+    guard.restore_token = None;
+    guard.reuse_restore_token_once = false;
 }
 
 #[inline]
@@ -240,7 +248,7 @@ impl PlatformScreenshareProvider {
     }
 
     fn resolve_video_target(&self) -> (ScreenCaptureTarget, Option<String>) {
-        let guard = lock_unpoisoned(&self.selection);
+        let mut guard = lock_unpoisoned(&self.selection);
         let target = match guard.capture_target_id.as_deref() {
             Some(sel_id) => guard
                 .capture_targets
@@ -254,7 +262,12 @@ impl PlatformScreenshareProvider {
                 .unwrap_or_default(),
             None => ScreenCaptureTarget::default(),
         };
-        (target, guard.restore_token.clone())
+        let restore_token = if std::mem::take(&mut guard.reuse_restore_token_once) {
+            guard.restore_token.clone()
+        } else {
+            None
+        };
+        (target, restore_token)
     }
 
     fn resolve_audio_target(&self) -> AppAudioTarget {
@@ -277,8 +290,9 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
         plan: &ResolvedScreensharePlan,
     ) -> Result<ratrix_rtc::CapturedScreenshareStreams, RtcError> {
         let (target, restore_token) = self.resolve_video_target();
+        let had_restore_token = restore_token.is_some();
         let video_req = ScreenCaptureRequest {
-            target,
+            target: target.clone(),
             cursor_mode: CursorMode::Embedded,
             preferred_format: PixelFormat::Nv12,
             target_fps: plan.config.fps.as_u32(),
@@ -287,11 +301,34 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
             queue_capacity: DEFAULT_VIDEO_QUEUE_CAPACITY,
         };
 
-        let mut video_sess = self
-            .screen_capture
-            .start_capture(video_req)
-            .await
-            .map_err(|e| RtcError::Transport(format!("screen capture start failed: {e}")))?;
+        let mut video_sess = match self.screen_capture.start_capture(video_req).await {
+            Ok(sess) => sess,
+            Err(err) if had_restore_token && !matches!(err, MediaError::Cancelled) => {
+                tracing::warn!(
+                    %err,
+                    "Screen capture failed with cached portal restore_token; retrying with fresh picker"
+                );
+                clear_portal_restore_token(&self.selection);
+                let retry_req = ScreenCaptureRequest {
+                    target,
+                    cursor_mode: CursorMode::Embedded,
+                    preferred_format: PixelFormat::Nv12,
+                    target_fps: plan.config.fps.as_u32(),
+                    restore_token: None,
+                    persist_restore_token: true,
+                    queue_capacity: DEFAULT_VIDEO_QUEUE_CAPACITY,
+                };
+                self.screen_capture
+                    .start_capture(retry_req)
+                    .await
+                    .map_err(|e| RtcError::Transport(format!("screen capture start failed: {e}")))?
+            }
+            Err(err) => {
+                return Err(RtcError::Transport(format!(
+                    "screen capture start failed: {err}"
+                )));
+            }
+        };
 
         if let Some(tok) = video_sess.metadata().restore_token.clone() {
             lock_unpoisoned(&self.selection).restore_token = Some(tok);
@@ -605,12 +642,48 @@ async fn run_rtc_host_loop(
                         ).await;
                         let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
+                    RtcViewCommand::ForceJoinCall { room_id } => {
+                        stop_idle_mic_test(&mut idle_mic_stop_tx, &mut idle_mic_task, &endpoints.evt_tx).await;
+                        if !ui_state.connection.is_active() {
+                            soundboard_slot.reset().await;
+                            soundboard_lru.clear();
+                            abort_all_video_forwarders(&mut video_forwarders);
+                            abort_local_preview_forwarder(
+                                &mut local_preview_forwarder,
+                                Some(&endpoints.evt_tx),
+                            );
+                        }
+                        if !prefs.participant_volumes.is_empty() {
+                            rtc_bridge.send(RtcCommand::HydrateParticipantVolumes {
+                                overrides: prefs.rtc_volume_overrides(),
+                            });
+                        }
+                        rtc_bridge.send(RtcCommand::ForceJoinCall { room_id });
+                        sync_host_ptt_session(
+                            prefs.voice_input_mode,
+                            true,
+                            &mut ui_state.ptt_config,
+                            &mut ptt_session,
+                        ).await;
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::CancelTakeoverPrompt => {
+                        ui_state.pending_takeover_prompt = None;
+                        rtc_bridge.send(RtcCommand::CancelTakeoverPrompt);
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::DismissCallNotice => {
+                        ui_state.call_notice = None;
+                        rtc_bridge.send(RtcCommand::DismissCallNotice);
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
                     RtcViewCommand::LeaveCall => {
                         if volume_prefs_dirty {
                             flush_volume_prefs_blocking(&store_dir, &prefs).await;
                             volume_prefs_dirty = false;
                             volume_prefs_flush_deadline = None;
                         }
+                        clear_portal_restore_token(&selection);
                         soundboard_slot.reset().await;
                         soundboard_lru.clear();
                         abort_all_video_forwarders(&mut video_forwarders);
@@ -856,6 +929,7 @@ async fn run_rtc_host_loop(
                             refresh_targets(&selection, &mut ui_state).await;
                             let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                         }
+                        clear_portal_restore_token(&selection);
                         apply_selection_from_config(&selection, &cfg);
                         rtc_bridge.send(RtcCommand::StartScreenshare(to_screenshare_config(&cfg)));
                     }
@@ -865,10 +939,12 @@ async fn run_rtc_host_loop(
                             let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                         }
                         apply_selection_from_config(&selection, &cfg);
+                        lock_unpoisoned(&selection).reuse_restore_token_once = true;
                         rtc_bridge.send(RtcCommand::UpdateScreenshare(to_screenshare_config(&cfg)));
                     }
                     RtcViewCommand::StopScreenshare => {
                         tracing::info!("RTC host dispatching StopScreenshare");
+                        clear_portal_restore_token(&selection);
                         abort_local_preview_forwarder(
                             &mut local_preview_forwarder,
                             Some(&endpoints.evt_tx),
@@ -1117,13 +1193,14 @@ async fn run_rtc_host_loop(
                             if idle_mic_task.is_none() {
                                 stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
                             }
-                        } else if ui_state.active_screenshare.is_none()
-                            && local_preview_forwarder.is_some()
-                        {
-                            abort_local_preview_forwarder(
-                                &mut local_preview_forwarder,
-                                Some(&endpoints.evt_tx),
-                            );
+                        } else if ui_state.active_screenshare.is_none() {
+                            clear_portal_restore_token(&selection);
+                            if local_preview_forwarder.is_some() {
+                                abort_local_preview_forwarder(
+                                    &mut local_preview_forwarder,
+                                    Some(&endpoints.evt_tx),
+                                );
+                            }
                         }
                         let _ = endpoints.evt_tx.send_async(RtcViewEvent::StateChanged(Arc::new(ui_state.clone()))).await;
                     }
@@ -1152,7 +1229,10 @@ async fn run_rtc_host_loop(
                         }
                         let (ui_tx, ui_rx) = create_ui_video_slot();
                         let fwd_tx = ui_tx.clone();
+                        let log_pid = participant_id.clone();
+                        let log_tid = track_id.clone();
                         let fwd_task = tokio::spawn(async move {
+                            let mut dropped_invalid: u64 = 0;
                             while let Some(raw) = frames.recv().await {
                                 let latest = match frames.recv_latest() {
                                     Ok(newer) => newer,
@@ -1161,6 +1241,16 @@ async fn run_rtc_host_loop(
                                 if let Some(ui_frame) = convert_raw_video_frame(latest) {
                                     if fwd_tx.send_latest(ui_frame).is_err() {
                                         break;
+                                    }
+                                } else {
+                                    dropped_invalid = dropped_invalid.saturating_add(1);
+                                    if dropped_invalid == 1 || dropped_invalid.is_multiple_of(60) {
+                                        tracing::debug!(
+                                            participant_id = %log_pid,
+                                            track_id = %log_tid,
+                                            dropped_invalid,
+                                            "Dropped remote video frame during UI bridge conversion"
+                                        );
                                     }
                                 }
                             }
@@ -1217,6 +1307,7 @@ async fn run_rtc_host_loop(
                             .await;
                     }
                     RtcEvent::LocalScreensharePreviewDetached => {
+                        clear_portal_restore_token(&selection);
                         abort_local_preview_forwarder(&mut local_preview_forwarder, None);
                         let _ = endpoints
                             .evt_tx
@@ -1333,6 +1424,12 @@ async fn run_rtc_host_loop(
                             %reason,
                             "Rejected incoming soundboard packet"
                         );
+                    }
+                    RtcEvent::CallNotice { room_id, message } => {
+                        ui_state.call_notice = Some(message.clone());
+                        let _ = endpoints
+                            .evt_tx
+                            .try_send(RtcViewEvent::CallNotice { room_id, message });
                     }
                     RtcEvent::ErrorOccurred { scope, message } => {
                         ui_state.last_error = Some(message.clone());
@@ -2146,6 +2243,15 @@ fn merge_core_rtc_state(
     ui.selected_audio_output = prefs.selected_audio_output.clone();
     ui.soundboard_master_volume = core.soundboard_master_volume;
     ui.soundboard_muted_users = core.soundboard_muted_users.clone();
+    ui.call_notice = core.call_notice.clone();
+    ui.pending_takeover_prompt =
+        core.pending_takeover_prompt
+            .as_ref()
+            .map(|p| UiCallTakeoverPrompt {
+                room_id: p.room_id.clone(),
+                other_device_ids: p.other_device_ids.clone(),
+                message: p.message.clone(),
+            });
     ui.last_error = core.last_error.clone();
 }
 
@@ -3402,5 +3508,35 @@ mod tests {
         assert!(slot.needs_open());
         dead.stop_async().await;
         assert!(stopped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn portal_restore_token_cleared_on_fresh_start_and_stop_but_preserved_for_update() {
+        let selection = Arc::new(StdMutex::new(CaptureSelectionState {
+            restore_token: Some("tok-window-1".to_owned()),
+            reuse_restore_token_once: false,
+            ..Default::default()
+        }));
+        let provider = PlatformScreenshareProvider::new(Arc::clone(&selection));
+
+        // 1. Fresh StartScreenshare (reuse_restore_token_once == false) must NOT reuse stale token
+        //    so the Wayland portal picker opens for window <-> monitor switching.
+        let (_, tok_fresh) = provider.resolve_video_target();
+        assert_eq!(tok_fresh, None);
+
+        // 2. Mid-share UpdateScreenshare arms reuse_restore_token_once -> consumes token once.
+        lock_unpoisoned(&selection).reuse_restore_token_once = true;
+        let (_, tok_update) = provider.resolve_video_target();
+        assert_eq!(tok_update.as_deref(), Some("tok-window-1"));
+        // Subsequent resolve without re-arming returns None.
+        let (_, tok_after) = provider.resolve_video_target();
+        assert_eq!(tok_after, None);
+
+        // 3. Explicit StopScreenshare / external portal detach clears cached token completely.
+        lock_unpoisoned(&selection).reuse_restore_token_once = true;
+        clear_portal_restore_token(&selection);
+        let (_, tok_cleared) = provider.resolve_video_target();
+        assert_eq!(tok_cleared, None);
+        assert!(lock_unpoisoned(&selection).restore_token.is_none());
     }
 }

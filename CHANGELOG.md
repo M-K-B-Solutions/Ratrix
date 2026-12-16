@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-16
+
+Stabilization release resolving MatrixRTC encrypted/unencrypted voice interop, multi-client call takeover, Wayland/PipeWire & NVENC screenshare reliability, 4S recovery & SAS verification UX, UI declutter with restrained semantic accents, CLI/updater fixes, and structured session diagnostics.
+
+### Fixed
+- **MatrixRTC Voice & Call Interop (`BUG-001`, `BUG-004`):**
+  - Fixed two-way encrypted and unencrypted call interop with Element Web, Element Call, and Zam: added single-object and array `io.element.call.encryption_keys` wire parity (`WireMediaKeysField` + `to_element_call_wire_json`), `KeyDerivationAlgorithm::HKDF` key derivation, MSC4143 `m.call.member` parsing, fail-closed room-encryption E2EE gating, bounded early-key buffering, and remote audio frame resampling.
+  - Added multi-client same-account call auto-yield (`"Call moved to another device"`), join-time other-device takeover confirmation, and disabled/faded `Join Call` buttons while already in a call.
+- **Screenshare Reliability (`BUG-002`):**
+  - Added ~1 Hz PipeWire/Wayland idle keepalive and debounced late-joiner keyframe refresh, reconnecting same-device E2EE key redelivery, odd-dimension and padded-stride capture/decode safety, XDG portal `Session.Closed` handling, fresh-share `restore_token` reset, abrupt `ParticipantDisconnected` track cleanup, and automatic runtime fallback to `Software` on hardware publish failure.
+- **4S Recovery & Verification UX (`BUG-003`):**
+  - Translated `m.cross_signing.master` and secret-storage mismatch errors into plain English, added guided `"Verify with Another Device (Emoji)"` SAS fallback in `Settings -> Security`, eliminated duplicate floating `#error-status-toast` popups behind active modals, and deduplicated the E2EE verification state watcher.
+- **UI Declutter, CLI & Diagnostics (`BUG-005`, `BUG-006`, `BUG-007`, `BUG-008`):**
+  - Added `--version` / `-V` CLI flag (printing `ratrix <version>` and exiting `0` before GUI/runtime init) and guarded against stale `update_check.json` release URLs for same-or-older versions.
+  - Formatted Matrix Room v12 `i64::MAX` (`UserPowerLevel::Infinite`) creators as `CREATOR` in the Members drawer and popover.
+  - Collapsed stacked top banners into a single priority-ordered `32px` slot with a `+N` pending chip, softened secondary room-header controls, and added restrained green (`OK`), amber (`WARN`), and red (`DANGER`) semantic accent tokens on the dark monochrome base.
+  - Added rotating session diagnostic logs (`$XDG_STATE_HOME/ratrix/logs/ratrix-session.log`) with `Settings -> General` export actions (`Open Logs Folder`, `Copy Log Path`), and upgraded `scripts/local_test_stack.py` with disposable local Element Web 2-client testing.
+
 ## [0.3.2] - 2026-12-14
 
 Zero-touch multi-distro Linux packaging across NixOS, Debian/Ubuntu (`apt`), Fedora (`dnf`), Arch/CachyOS (AUR `ratrix-bin`), and Flatpak/Flathub.

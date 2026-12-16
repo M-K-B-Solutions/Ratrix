@@ -157,6 +157,37 @@ pub fn is_newer_version(latest_tag: &str, current_version: &str) -> Option<Strin
     }
 }
 
+/// Resolves `(available_version, release_url)` from cached or fetched release metadata.
+/// Guarantees both fields are `None` unless `latest_tag` is strictly newer than `current_version`.
+pub fn resolve_available_update(
+    latest_tag: Option<&str>,
+    release_url: Option<&str>,
+    current_version: &str,
+) -> (Option<String>, Option<String>) {
+    match latest_tag.and_then(|tag| is_newer_version(tag, current_version)) {
+        Some(avail) => (
+            Some(avail),
+            release_url
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(str::to_owned),
+        ),
+        None => (None, None),
+    }
+}
+
+/// Hydrates `available_version` and `release_url` on `status` from `cache`,
+/// clearing both if the cached tag is not strictly newer than `status.current_version`.
+pub fn hydrate_update_status_from_cache(status: &mut UpdateUiStatus, cache: &UpdateCheckCache) {
+    let (avail, url) = resolve_available_update(
+        cache.latest_tag.as_deref(),
+        cache.release_url.as_deref(),
+        &status.current_version,
+    );
+    status.available_version = avail;
+    status.release_url = url;
+}
+
 /// Detects the current installation method using runtime executable/env inspection.
 pub fn detect_install_method() -> InstallMethod {
     let exe_path = env::current_exe().ok();
@@ -359,11 +390,11 @@ pub fn check_for_updates_sync(
     let cache = load_update_cache(cache_path);
 
     if should_skip_network_check(&cache, now_epoch, force) {
-        let available = cache
-            .latest_tag
-            .as_deref()
-            .and_then(|tag| is_newer_version(tag, current_version));
-        return Ok((available, cache.release_url));
+        return Ok(resolve_available_update(
+            cache.latest_tag.as_deref(),
+            cache.release_url.as_deref(),
+            current_version,
+        ));
     }
 
     let mut cmd = Command::new("curl");
@@ -399,11 +430,11 @@ pub fn check_for_updates_sync(
     let updated = parse_github_release_response(status, headers_raw, body, &cache, now_epoch)?;
     save_update_cache(cache_path, &updated);
 
-    let available = updated
-        .latest_tag
-        .as_deref()
-        .and_then(|tag| is_newer_version(tag, current_version));
-    Ok((available, updated.release_url))
+    Ok(resolve_available_update(
+        updated.latest_tag.as_deref(),
+        updated.release_url.as_deref(),
+        current_version,
+    ))
 }
 
 fn split_http_headers_and_body(raw: &str) -> (&str, &str) {
@@ -579,14 +610,7 @@ pub fn start_updater_host(
 
     // Hydrate any cached available version immediately without network I/O.
     let cached = load_update_cache(&cache_path);
-    if let Some(avail) = cached
-        .latest_tag
-        .as_deref()
-        .and_then(|tag| is_newer_version(tag, &current_version))
-    {
-        initial_status.available_version = Some(avail);
-        initial_status.release_url = cached.release_url;
-    }
+    hydrate_update_status_from_cache(&mut initial_status, &cached);
 
     let (cmd_tx, cmd_rx) = flume::bounded::<UpdateUiCommand>(16);
     let (evt_tx, evt_rx) = flume::bounded::<UpdateUiEvent>(16);
@@ -858,5 +882,59 @@ mod tests {
         assert_eq!(after_304.latest_tag.as_deref(), Some("v0.3.1"));
         assert_eq!(after_304.etag.as_deref(), Some("\"def456\""));
         assert_eq!(after_304.last_checked_epoch, 1_700_090_000);
+    }
+
+    #[test]
+    fn cache_hydration_rejects_same_or_older_tag_and_clears_stale_release_url() {
+        let dir = TempDir::new().expect("tempdir");
+        let cache_path = dir.path().join("update_check.json");
+
+        for same_tag in ["v0.3.2", "0.3.2", "v0.3.1"] {
+            let cache = UpdateCheckCache {
+                etag: Some("\"etag-032\"".to_owned()),
+                last_checked_epoch: current_epoch_secs(),
+                latest_tag: Some(same_tag.to_owned()),
+                release_url: Some(
+                    "https://github.com/M-K-B-Solutions/Ratrix/releases/tag/v0.3.2".to_owned(),
+                ),
+            };
+            save_update_cache(&cache_path, &cache);
+            let loaded = load_update_cache(&cache_path);
+
+            let mut status = UpdateUiStatus {
+                current_version: "0.3.2".to_owned(),
+                available_version: Some("v0.3.2".to_owned()),
+                release_url: Some("https://stale.example/release".to_owned()),
+                ..Default::default()
+            };
+            hydrate_update_status_from_cache(&mut status, &loaded);
+            assert_eq!(status.available_version, None, "tag={same_tag}");
+            assert_eq!(status.release_url, None, "tag={same_tag}");
+
+            let (avail, url) =
+                check_for_updates_sync(&cache_path, "0.3.2", false).expect("cached check");
+            assert_eq!(avail, None, "tag={same_tag}");
+            assert_eq!(url, None, "tag={same_tag}");
+        }
+
+        // Strictly newer tag still hydrates both available_version and release_url.
+        let newer_cache = UpdateCheckCache {
+            etag: None,
+            last_checked_epoch: current_epoch_secs(),
+            latest_tag: Some("v0.3.3".to_owned()),
+            release_url: Some(
+                "https://github.com/M-K-B-Solutions/Ratrix/releases/tag/v0.3.3".to_owned(),
+            ),
+        };
+        let mut status = UpdateUiStatus {
+            current_version: "0.3.2".to_owned(),
+            ..Default::default()
+        };
+        hydrate_update_status_from_cache(&mut status, &newer_cache);
+        assert_eq!(status.available_version.as_deref(), Some("v0.3.3"));
+        assert_eq!(
+            status.release_url.as_deref(),
+            Some("https://github.com/M-K-B-Solutions/Ratrix/releases/tag/v0.3.3")
+        );
     }
 }

@@ -3439,12 +3439,16 @@ impl AppState {
                 if recovery_key.as_str().trim().is_empty() {
                     self.recovery_busy = false;
                     self.recovery_status.busy = false;
-                    self.recovery_status.last_error =
-                        Some("Recovery key or passphrase is required.".to_owned());
-                    return self.reject_invalid_input(
-                        "recovery",
-                        "Recovery key or passphrase is required.",
-                    );
+                    let message = "Recovery key or passphrase is required.".to_owned();
+                    self.recovery_status.last_error = Some(message.clone());
+                    return ReduceOutcome {
+                        state_changed: true,
+                        effects: Vec::new(),
+                        edge_events: vec![CoreEvent::ErrorOccurred {
+                            scope: "recovery".to_owned(),
+                            message,
+                        }],
+                    };
                 }
                 self.recovery_busy = true;
                 self.recovery_status.busy = true;
@@ -5095,6 +5099,7 @@ impl AppState {
                 }
                 self.verification = Some(state.to_verification_session(initiated_by_us));
                 if matches!(state.phase, VerificationPhase::Done) && state.is_self_verification {
+                    self.recovery_status.last_error = None;
                     if self.recovery_status.is_cross_signing_ready {
                         self.session_verified = true;
                         self.recovery_status.is_current_device_verified = true;
@@ -5762,7 +5767,9 @@ impl AppState {
                     }
                 }
                 self.reconcile_loading_toast();
-                self.last_error = Some(formatted.clone());
+                if scope != "recovery" {
+                    self.last_error = Some(formatted.clone());
+                }
                 ReduceOutcome {
                     state_changed: true,
                     effects: Vec::new(),
@@ -10962,6 +10969,72 @@ mod tests {
         state.reduce_backend_event(BackendEvent::LoggedOut);
         assert!(state.recovery_status.generated_recovery_key.is_none());
         assert_eq!(state.recovery_status.state, RecoveryStateKind::Unknown);
+    }
+
+    #[test]
+    fn recovery_errors_stay_inline_without_populating_global_last_error_toast() {
+        use crate::domain::RedactedSecret;
+
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            homeserver_url: "https://matrix.org".to_owned(),
+            user_id: "@alice:matrix.org".to_owned(),
+            device_id: "DEV1".to_owned(),
+            cross_signing_ready: false,
+        }));
+        assert!(state.last_error.is_none());
+
+        // Blank key sets inline recovery error without setting global last_error.
+        let blank_out = state.reduce_command(CoreCommand::RecoverWithKey {
+            recovery_key: RedactedSecret::new("   "),
+        });
+        assert!(blank_out.state_changed);
+        assert!(blank_out.effects.is_empty());
+        assert_eq!(
+            state.recovery_status.last_error.as_deref(),
+            Some("Recovery key or passphrase is required.")
+        );
+        assert!(state.last_error.is_none());
+
+        // Backend recovery error (m.cross_signing.master mismatch) maps to plain English inline
+        // and does NOT duplicate into global last_error.
+        let err_out = state.reduce_backend_event(BackendEvent::Error {
+            scope: "recovery".to_owned(),
+            message: "encryption recovery failed: Error while importing m.cross_signing.master: The public key of the imported private key doesn't match the publickey that was uploaded to the server".to_owned(),
+        });
+        assert!(err_out.state_changed);
+        assert!(!state.recovery_status.busy);
+        assert!(!state.recovery_busy);
+        let inline_err = state
+            .recovery_status
+            .last_error
+            .as_deref()
+            .expect("inline recovery error");
+        assert!(inline_err.contains("cross-signing master key"));
+        assert!(inline_err.contains("Verify with Another Device (Emoji)"));
+        assert!(state.last_error.is_none());
+
+        // Non-recovery errors still populate global last_error.
+        state.reduce_backend_event(BackendEvent::Error {
+            scope: "send_message".to_owned(),
+            message: "429 M_LIMIT_EXCEEDED".to_owned(),
+        });
+        assert!(state.last_error.is_some());
+
+        // Completing SAS self-verification clears stale inline recovery error.
+        state.reduce_backend_event(BackendEvent::ActiveVerificationUpdated {
+            state: ActiveVerificationState {
+                flow_id: "flow-self-sas".to_owned(),
+                other_user_id: "@alice:matrix.org".to_owned(),
+                other_device_id: Some("DEV_ELEMENT".to_owned()),
+                is_self_verification: true,
+                phase: VerificationPhase::Done,
+                emojis: Vec::new(),
+                decimals: None,
+            },
+            initiated_by_us: true,
+        });
+        assert!(state.recovery_status.last_error.is_none());
     }
 
     #[test]

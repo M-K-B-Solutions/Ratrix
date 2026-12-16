@@ -52,6 +52,7 @@ fn render_quick_switcher_row(
     idx: usize,
     item: &QuickSwitcherItem,
     is_selected: bool,
+    call_active: bool,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let item_for_open = item.clone();
@@ -182,49 +183,67 @@ fn render_quick_switcher_row(
                     .gap(px(spacing::SPACE_1))
                     .children(pills)
                     .when(show_voice_join, |right| {
-                        let join_bg = if is_selected {
-                            palette::INVERT_FG
+                        if call_active {
+                            right.child(
+                                div()
+                                    .id(SharedString::from(format!("quick-jump-join-{}", item.id)))
+                                    .px(px(spacing::SPACE_2))
+                                    .py(px(1.0))
+                                    .bg(mono_rgb(palette::BG_BASE))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .border_1()
+                                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                    .opacity(0.45)
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("[JOIN]"),
+                            )
                         } else {
-                            palette::BG_ELEVATED
-                        };
-                        let join_fg = palette::PURE_WHITE;
-                        let join_border = if is_selected {
-                            palette::INVERT_FG
-                        } else {
-                            palette::BORDER_STRONG
-                        };
-                        right.child(
-                            div()
-                                .id(SharedString::from(format!("quick-jump-join-{}", item.id)))
-                                .cursor_pointer()
-                                .px(px(spacing::SPACE_2))
-                                .py(px(1.0))
-                                .bg(mono_rgb(join_bg))
-                                .text_color(mono_rgb(join_fg))
-                                .border_1()
-                                .border_color(mono_rgb(join_border))
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_2XS))
-                                .font_weight(FontWeight::BOLD)
-                                .hover(|s| {
-                                    s.bg(mono_rgb(palette::PURE_WHITE))
-                                        .text_color(mono_rgb(palette::INVERT_FG))
-                                        .border_color(mono_rgb(palette::BORDER_BRIGHT))
-                                })
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.activate_quick_jump_target(
-                                        item_for_join.clone(),
-                                        true,
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                                .child("[JOIN]"),
-                        )
+                            let join_bg = if is_selected {
+                                palette::INVERT_FG
+                            } else {
+                                palette::BG_ELEVATED
+                            };
+                            let join_fg = palette::PURE_WHITE;
+                            let join_border = if is_selected {
+                                palette::INVERT_FG
+                            } else {
+                                palette::BORDER_STRONG
+                            };
+                            right.child(
+                                div()
+                                    .id(SharedString::from(format!("quick-jump-join-{}", item.id)))
+                                    .cursor_pointer()
+                                    .px(px(spacing::SPACE_2))
+                                    .py(px(1.0))
+                                    .bg(mono_rgb(join_bg))
+                                    .text_color(mono_rgb(join_fg))
+                                    .border_1()
+                                    .border_color(mono_rgb(join_border))
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .font_weight(FontWeight::BOLD)
+                                    .hover(|s| {
+                                        s.bg(mono_rgb(palette::PURE_WHITE))
+                                            .text_color(mono_rgb(palette::INVERT_FG))
+                                            .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.activate_quick_jump_target(
+                                            item_for_join.clone(),
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("[JOIN]"),
+                            )
+                        }
                     }),
             )
         })
@@ -237,10 +256,13 @@ pub fn render_quick_jump_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell
     let candidates = shell.ranked_quick_jump_targets(cx);
     let selected_idx = quick_switcher_clamp_index(shell.quick_jump_selected_idx, candidates.len());
 
+    let call_active = shell.rtc_state().connection.is_active();
     let entries: Vec<AnyElement> = candidates
         .iter()
         .enumerate()
-        .map(|(idx, item)| render_quick_switcher_row(idx, item, idx == selected_idx, cx))
+        .map(|(idx, item)| {
+            render_quick_switcher_row(idx, item, idx == selected_idx, call_active, cx)
+        })
         .collect();
 
     let empty_results = entries.is_empty();

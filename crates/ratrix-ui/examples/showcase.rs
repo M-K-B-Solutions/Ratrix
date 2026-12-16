@@ -953,9 +953,19 @@ fn apply_demo_rtc_command(rtc: &mut UiRtcState, cmd: RtcViewCommand) -> bool {
             rtc.active_screenshare = None;
             true
         }
-        RtcViewCommand::JoinCall { room_id } => {
+        RtcViewCommand::JoinCall { room_id } | RtcViewCommand::ForceJoinCall { room_id } => {
             rtc.connection = UiCallConnectionState::Connected;
             rtc.active_room_id = Some(room_id);
+            rtc.pending_takeover_prompt = None;
+            rtc.call_notice = None;
+            true
+        }
+        RtcViewCommand::CancelTakeoverPrompt => {
+            rtc.pending_takeover_prompt = None;
+            true
+        }
+        RtcViewCommand::DismissCallNotice => {
+            rtc.call_notice = None;
             true
         }
         RtcViewCommand::StopScreenshare => {
@@ -1037,6 +1047,7 @@ fn main() {
             UiMicMeter::default()
         },
         initial_video_streams,
+        diagnostic_log_path: None,
     };
 
     let session_bootstrap = SessionBootstrapInfo {

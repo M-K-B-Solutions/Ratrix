@@ -690,6 +690,36 @@ pub fn format_user_facing_error(raw: &str) -> String {
     }
 
     let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("m.cross_signing.master")
+        || lower.contains("the public key of the imported private key doesn't match")
+        || (lower.contains("m.cross_signing.")
+            && (lower.contains("doesn't match")
+                || lower.contains("mismatch")
+                || lower.contains("error while importing")
+                || lower.contains("invalid mac")
+                || lower.contains("could not decrypt")))
+    {
+        return "This recovery key does not match your account's current cross-signing master key (it may be an older key or from before a reset). Use \"Verify with Another Device (Emoji)\" from an already-verified session instead of resetting your recovery key.".to_owned();
+    }
+    if lower.contains("mac check for the secret storage key failed")
+        || lower.contains("could not decrypt the secret using the secret storage key")
+        || lower.contains("decoded secret storage key has an invalid prefix")
+        || lower.contains("parity byte of the secret storage key")
+        || lower.contains("base58 decoded key has an invalid length")
+        || (lower.contains("encryption recovery failed")
+            && (lower.contains("invalid character")
+                || lower.contains("base58")
+                || lower.contains("invalid mac")
+                || lower.contains("invalid utf-8")))
+    {
+        return "That recovery key or passphrase could not decrypt your account's secret storage. Double-check the key, or use \"Verify with Another Device (Emoji)\" from an already-verified session.".to_owned();
+    }
+    if lower.contains("info about the secret key could not have been found") {
+        return "No 4S recovery key is configured on this account yet. Verify from another device (Emoji) or enable recovery below.".to_owned();
+    }
+    if lower.contains("backup decryption key does not match") {
+        return "The backup key in secret storage does not match the latest server key backup. Use \"Verify with Another Device (Emoji)\" from an already-verified session before resetting recovery.".to_owned();
+    }
     if lower.contains("store passphrase unlock failed")
         || lower.contains("session envelope decryption failed")
         || lower.contains("file is not a database")
@@ -2337,6 +2367,41 @@ mod tests {
         let capped = format_user_facing_error(&giant);
         assert_eq!(capped.chars().count(), 240);
         assert!(capped.ends_with("..."));
+    }
+
+    #[test]
+    fn format_user_facing_error_explains_cross_signing_master_mismatch_and_secret_storage_errors() {
+        let master_mismatch = format_user_facing_error(
+            "encryption recovery failed: Error while importing m.cross_signing.master: The public key of the imported private key doesn't match the publickey that was uploaded to the server",
+        );
+        assert!(master_mismatch.contains("cross-signing master key"));
+        assert!(master_mismatch.contains("recovery key"));
+        assert!(master_mismatch.contains("Verify with Another Device (Emoji)"));
+        assert!(!master_mismatch.contains("m.cross_signing.master"));
+        assert!(!master_mismatch.contains("publickey"));
+
+        let master_mac = format_user_facing_error(
+            "encryption recovery failed: Error while importing m.cross_signing.master: Could not decrypt the secret using the secret storage key, invalid MAC.",
+        );
+        assert!(master_mac.contains("cross-signing master key"));
+        assert!(master_mac.contains("Verify with Another Device (Emoji)"));
+
+        let secret_mac = format_user_facing_error(
+            "encryption recovery failed: The MAC check for the secret storage key failed",
+        );
+        assert!(secret_mac.contains("could not decrypt your account's secret storage"));
+        assert!(secret_mac.contains("Verify with Another Device (Emoji)"));
+
+        let missing_info = format_user_facing_error(
+            "encryption recovery failed: The info about the secret key could not have been found in the account data of the user",
+        );
+        assert!(missing_info.contains("No 4S recovery key is configured"));
+
+        let backup_mismatch = format_user_facing_error(
+            "encryption recovery failed: The backup decryption key does not match the latest backup version",
+        );
+        assert!(backup_mismatch.contains("latest server key backup"));
+        assert!(backup_mismatch.contains("Verify with Another Device (Emoji)"));
     }
 
     #[test]

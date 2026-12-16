@@ -2,7 +2,7 @@
 //!
 //! Hard Invariants:
 //! - Zero `tokio` dependency: never block GPUI's foreground executor.
-//! - Zero hardcoded color literals: every color originates from `ratrix-theme::palette`.
+//! - Zero hardcoded color literals: every color originates from `ratrix-theme` (`palette` or `semantic`).
 //! - Sharp `0px` corners, zero blur, zero gradients, and crisp `1px–2px` borders.
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -33,12 +33,12 @@ pub use modals::settings_modal::SettingsTab;
 pub use rtc_bridge::{
     create_rtc_view_bridge, create_ui_video_slot, RtcViewBridge, RtcViewCommand, RtcViewEvent,
     RtcViewWorkerEndpoints, UiAppAudioTarget, UiAudioDeviceInfo, UiCallConnectionState,
-    UiCallE2eeStatus, UiCallTelemetry, UiCaptureTarget, UiEncoderBackend, UiEncoderCapability,
-    UiFrameRatePreset, UiGpuClass, UiGpuInfo, UiGpuVendor, UiGraphicsPrefs, UiHardwareCapabilities,
-    UiMicMeter, UiParticipantAudio, UiParticipantState, UiPixelFormat, UiPttConfig,
-    UiResolutionPreset, UiResolvedScreensharePlan, UiRtcState, UiScreenshareConfig, UiVideoCodec,
-    UiVideoFrame, UiVideoFrameReceiver, UiVideoFrameSender, UiVideoSlotClosed, UiVoiceInputMode,
-    UiVoiceProfile,
+    UiCallE2eeStatus, UiCallTakeoverPrompt, UiCallTelemetry, UiCaptureTarget, UiEncoderBackend,
+    UiEncoderCapability, UiFrameRatePreset, UiGpuClass, UiGpuInfo, UiGpuVendor, UiGraphicsPrefs,
+    UiHardwareCapabilities, UiMicMeter, UiParticipantAudio, UiParticipantState, UiPixelFormat,
+    UiPttConfig, UiResolutionPreset, UiResolvedScreensharePlan, UiRtcState, UiScreenshareConfig,
+    UiVideoCodec, UiVideoFrame, UiVideoFrameReceiver, UiVideoFrameSender, UiVideoSlotClosed,
+    UiVoiceInputMode, UiVoiceProfile,
 };
 pub use shell::{run_app, run_app_with_options, RatrixShell, ShellLaunchOptions};
 pub use views::login_view::SessionBootstrapInfo;

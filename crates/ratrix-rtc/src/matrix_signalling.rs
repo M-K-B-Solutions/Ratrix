@@ -8,14 +8,16 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(test)]
+use matrix_sdk::ruma::events::call::member::MembershipData;
 use matrix_sdk::{
-    deserialized_responses::{EncryptionInfo, RawAnySyncOrStrippedState, SyncOrStrippedState},
+    deserialized_responses::{EncryptionInfo, RawAnySyncOrStrippedState},
     ruma::{
         api::client::rtc::{transports, RtcTransport},
         events::{
             call::member::{
                 ActiveFocus, ActiveLivekitFocus, Application, CallApplicationContent,
-                CallMemberEventContent, CallScope, Focus, LivekitFocus, MembershipData,
+                CallMemberEventContent, CallScope, Focus, LivekitFocus,
             },
             AnySyncStateEvent, AnyToDeviceEvent, AnyToDeviceEventContent, StateEventType,
             ToDeviceEventType,
@@ -24,7 +26,7 @@ use matrix_sdk::{
         to_device::DeviceIdOrAllDevices,
         DeviceId, OwnedDeviceId, OwnedUserId, RoomId, TransactionId, UserId,
     },
-    Client,
+    Client, EncryptionState,
 };
 use ratrix_core::MatrixSdkBackend;
 use serde::{Deserialize, Serialize};
@@ -33,15 +35,32 @@ use crate::{
     error::RtcError,
     signalling::{
         build_well_known_client_urls, extract_safe_matrix_errcode, format_call_member_state_key,
-        is_msc4140_unsupported_response, is_valid_livekit_service_url, parse_rtc_transports_json,
-        parse_well_known_livekit_foci, resolve_authoritative_member_created_ts, CallMemberRecord,
-        EncryptionKeysPayload, LivekitFocusSpec, OpenIdTokenPayload,
-        ALT_ENCRYPTION_KEYS_TO_DEVICE_TYPE, CALL_MEMBER_EVENT_TYPE, ENCRYPTION_KEYS_TO_DEVICE_TYPE,
-        ROOM_CALL_ID,
+        is_encryption_keys_to_device_type, is_msc4140_unsupported_response,
+        is_valid_livekit_service_url, parse_call_member_state_key_device_id,
+        parse_rtc_transports_json, parse_well_known_livekit_foci,
+        resolve_authoritative_member_created_ts, CallMemberRecord, EncryptionKeysPayload,
+        LivekitFocusSpec, OpenIdTokenPayload, CALL_MEMBER_EVENT_TYPE, DEFAULT_MATRIX_RTC_SLOT_ID,
+        ENCRYPTION_KEYS_TO_DEVICE_TYPE, ROOM_CALL_ID,
     },
     tls::ensure_rustls_crypto_provider,
     traits::{MatrixRtcSignalling, SignallingEvent, SignallingSubscription},
 };
+
+const CALL_MEMBER_STABLE_EVENT_TYPE: &str = "m.call.member";
+const RTC_MEMBER_EVENT_TYPE: &str = "m.rtc.member";
+const MSC4143_RTC_MEMBER_EVENT_TYPE: &str = "org.matrix.msc4143.rtc.member";
+const DEFAULT_CALL_MEMBER_EXPIRES_MS: u64 = 14_400_000;
+
+#[inline]
+fn is_call_member_state_event_type(ev_type: &str) -> bool {
+    matches!(
+        ev_type,
+        CALL_MEMBER_EVENT_TYPE
+            | CALL_MEMBER_STABLE_EVENT_TYPE
+            | RTC_MEMBER_EVENT_TYPE
+            | MSC4143_RTC_MEMBER_EVENT_TYPE
+    )
+}
 
 type MembershipCreatedTsCache = Arc<StdMutex<HashMap<(String, String, String), u64>>>;
 
@@ -321,6 +340,31 @@ impl MatrixRtcSignalling for MatrixSdkSignalling {
             .ok_or_else(|| RtcError::Signalling("missing local device_id".to_owned()))?
             .to_string();
         Ok((user_id, device_id))
+    }
+
+    async fn is_room_encrypted(&self, room_id: &str) -> Result<bool, RtcError> {
+        let client = self.client().await?;
+        let parsed_room = RoomId::parse(room_id)
+            .map_err(|e| RtcError::Signalling(format!("invalid room_id `{room_id}`: {e}")))?;
+        let room = client
+            .get_room(&parsed_room)
+            .ok_or_else(|| RtcError::Signalling(format!("room `{room_id}` not found")))?;
+
+        let state = match room.encryption_state() {
+            EncryptionState::Unknown => room
+                .latest_encryption_state()
+                .await
+                .unwrap_or(EncryptionState::Unknown),
+            known => known,
+        };
+        let encrypted = resolve_room_encryption_for_call(&state);
+        tracing::debug!(
+            room_id = %room_id,
+            encryption_state = ?state,
+            call_e2ee_enabled = encrypted,
+            "Resolved Matrix room encryption state for RTC call"
+        );
+        Ok(encrypted)
     }
 
     async fn discover_livekit_foci(&self) -> Result<Vec<LivekitFocusSpec>, RtcError> {
@@ -675,12 +719,25 @@ impl MatrixRtcSignalling for MatrixSdkSignalling {
             return Ok(Vec::new());
         }
 
-        let raw_json = serde_json::to_string(payload)
+        let local_user_id = client
+            .user_id()
+            .ok_or_else(|| RtcError::E2ee("missing local user_id for call keys".to_owned()))?;
+        let raw_json = payload
+            .to_element_call_wire_json(local_user_id.as_str())
             .map_err(|e| RtcError::E2ee(format!("serialize encryption_keys failed: {e}")))?;
         let raw_content: Raw<AnyToDeviceEventContent> = Raw::from_json_string(raw_json)
             .map_err(|e| RtcError::E2ee(format!("build raw encryption_keys failed: {e}")))?;
 
+        let key_indices: Vec<u8> = payload.keys.iter().map(|k| k.index).collect();
+        let recipient_count: usize = target_map.values().map(Vec::len).sum();
         let event_type = ToDeviceEventType::from(ENCRYPTION_KEYS_TO_DEVICE_TYPE);
+        tracing::debug!(
+            room_id = %room_id,
+            event_type = ENCRYPTION_KEYS_TO_DEVICE_TYPE,
+            recipient_count,
+            ?key_indices,
+            "Sending Olm-encrypted RTC encryption_keys to-device event"
+        );
         let failures = client
             .send_encrypted_to_device(&event_type, target_map.clone(), raw_content.clone())
             .await
@@ -688,6 +745,13 @@ impl MatrixRtcSignalling for MatrixSdkSignalling {
 
         // If any newly joined devices were still unknown on first pass, refresh keys once & retry.
         if !failures.is_empty() {
+            let initial_failed_count: usize = failures.values().map(Vec::len).sum();
+            tracing::warn!(
+                room_id = %room_id,
+                failed_count = initial_failed_count,
+                ?key_indices,
+                "Initial Olm encryption_keys delivery had unknown/failed peer devices; refreshing keys and retrying"
+            );
             let mut retry_map: BTreeMap<OwnedUserId, Vec<DeviceIdOrAllDevices>> = BTreeMap::new();
             for (uid, devs) in &failures {
                 let _ = client.encryption().request_user_identity(uid).await;
@@ -712,6 +776,14 @@ impl MatrixRtcSignalling for MatrixSdkSignalling {
                 for dev in devs {
                     failed_out.push((uid.to_string(), dev.to_string()));
                 }
+            }
+            if !failed_out.is_empty() {
+                tracing::warn!(
+                    room_id = %room_id,
+                    failed_count = failed_out.len(),
+                    ?key_indices,
+                    "Olm encryption_keys retry still failed for some peer devices"
+                );
             }
             return Ok(failed_out);
         }
@@ -742,7 +814,7 @@ impl MatrixRtcSignalling for MatrixSdkSignalling {
                         .and_then(|v| {
                             v.get("type")
                                 .and_then(|t| t.as_str())
-                                .map(|t| t == CALL_MEMBER_EVENT_TYPE || t == "m.call.member")
+                                .map(is_call_member_state_event_type)
                         })
                         .unwrap_or(false);
                     if !is_call_member {
@@ -769,9 +841,7 @@ impl MatrixRtcSignalling for MatrixSdkSignalling {
                         return;
                     };
                     let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    if ev_type != ENCRYPTION_KEYS_TO_DEVICE_TYPE
-                        && ev_type != ALT_ENCRYPTION_KEYS_TO_DEVICE_TYPE
-                    {
+                    if !is_encryption_keys_to_device_type(ev_type) {
                         return;
                     }
                     let sender = val
@@ -784,26 +854,49 @@ impl MatrixRtcSignalling for MatrixSdkSignalling {
                     let Some(content_val) = val.get("content") else {
                         return;
                     };
-                    let Ok(payload) =
-                        serde_json::from_value::<EncryptionKeysPayload>(content_val.clone())
-                    else {
-                        tracing::warn!(sender = %sender, "Malformed RTC encryption_keys payload");
-                        return;
-                    };
+                    let (mut payload, explicit_device_id) =
+                        match EncryptionKeysPayload::parse_wire_json(content_val) {
+                            Ok(parsed) => parsed,
+                            Err(err) => {
+                                let schema =
+                                    crate::signalling::summarize_json_schema_sanitized(content_val);
+                                tracing::warn!(
+                                    sender = %sender,
+                                    event_type = %ev_type,
+                                    error = %err,
+                                    payload_schema = %schema,
+                                    "Malformed RTC encryption_keys payload"
+                                );
+                                return;
+                            }
+                        };
 
-                    if let Err(reason) = validate_encrypted_to_device_sender(
+                    let resolved_device_id = match resolve_encrypted_to_device_sender(
                         &sender,
                         encryption_info.as_ref(),
-                        &payload.device_id,
+                        explicit_device_id.as_deref(),
                     ) {
-                        tracing::warn!(
-                            sender = %sender,
-                            event_type = %ev_type,
-                            reason,
-                            "Rejected RTC encryption_keys to-device event"
-                        );
-                        return;
-                    }
+                        Ok(dev) => dev,
+                        Err(reason) => {
+                            tracing::warn!(
+                                sender = %sender,
+                                event_type = %ev_type,
+                                reason,
+                                "Rejected RTC encryption_keys to-device event"
+                            );
+                            return;
+                        }
+                    };
+                    payload.device_id = resolved_device_id;
+                    let key_indices: Vec<u8> = payload.keys.iter().map(|k| k.index).collect();
+                    tracing::debug!(
+                        sender = %sender,
+                        device_id = %payload.device_id,
+                        event_type = %ev_type,
+                        room_id = ?payload.room_id,
+                        ?key_indices,
+                        "Received Olm-verified RTC encryption_keys to-device event"
+                    );
 
                     let _ = tx_keys
                         .send_async(SignallingEvent::EncryptedCallKeysReceived {
@@ -823,6 +916,49 @@ impl MatrixRtcSignalling for MatrixSdkSignalling {
 
         Ok(SignallingSubscription::new(rx, Some(cleanup)))
     }
+}
+
+/// Maps a Matrix room's [`EncryptionState`] to whether LiveKit call E2EE must be enabled.
+///
+/// Strictly fail-closed: only `EncryptionState::NotEncrypted` disables LiveKit E2EE; both
+/// `Encrypted` and `Unknown` enforce E2EE so encrypted rooms are never downgraded to plaintext.
+#[inline]
+pub(crate) fn resolve_room_encryption_for_call(state: &EncryptionState) -> bool {
+    !matches!(state, EncryptionState::NotEncrypted)
+}
+
+/// Validates an Olm-encrypted to-device event sender and resolves the sender's authoritative
+/// `device_id`.
+///
+/// - Unencrypted events (`encryption_info == None`) are ALWAYS rejected.
+/// - Mismatched Olm `sender` or missing Olm `sender_device` are ALWAYS rejected.
+/// - When `explicit_payload_device_id` is `None` (omitted/`null` in JSON), returns the Olm-verified
+///   `encryption_info.sender_device`.
+/// - When `explicit_payload_device_id` is `Some(id)`, strictly verifies `id` via
+///   [`validate_encrypted_to_device_sender`] so spoofed, empty, or padded IDs are always rejected.
+fn resolve_encrypted_to_device_sender(
+    event_sender: &str,
+    encryption_info: Option<&EncryptionInfo>,
+    explicit_payload_device_id: Option<&str>,
+) -> Result<String, &'static str> {
+    let Some(info) = encryption_info else {
+        return Err("missing Olm encryption_info");
+    };
+    if event_sender.trim().is_empty() || info.sender.as_str() != event_sender {
+        return Err("to-device sender does not match Olm sender");
+    }
+    let Some(actual_device) = info
+        .sender_device
+        .as_deref()
+        .map(DeviceId::as_str)
+        .filter(|d| !d.trim().is_empty() && d.trim() == *d)
+    else {
+        return Err("missing Olm sender_device");
+    };
+    if let Some(payload_device_id) = explicit_payload_device_id {
+        validate_encrypted_to_device_sender(event_sender, Some(info), payload_device_id)?;
+    }
+    Ok(actual_device.to_owned())
 }
 
 fn validate_encrypted_to_device_sender(
@@ -905,8 +1041,8 @@ fn build_call_member_content(
 async fn collect_room_call_members(
     room: &matrix_sdk::Room,
 ) -> Result<Vec<CallMemberRecord>, RtcError> {
-    let raw_msc_events = room
-        .get_state_events_static::<CallMemberEventContent>()
+    let raw_primary_events = room
+        .get_state_events(StateEventType::from(CALL_MEMBER_EVENT_TYPE))
         .await
         .map_err(|e| RtcError::Signalling(format!("failed reading call.member state: {e}")))?;
 
@@ -918,67 +1054,241 @@ async fn collect_room_call_members(
     let mut out = Vec::new();
     let mut seen_keys: HashSet<(String, String, String)> = HashSet::new();
 
-    for raw_ev in raw_msc_events {
-        let Ok(SyncOrStrippedState::Sync(sync_ev)) = raw_ev.deserialize() else {
-            continue;
-        };
-        let Some(orig) = sync_ev.as_original() else {
-            continue;
-        };
-        let origin_ts_ms = u64::from(orig.origin_server_ts.0);
-        push_active_call_memberships(
-            orig.sender.as_str(),
-            orig.state_key.as_ref(),
-            origin_ts_ms,
-            &orig.content,
-            now_ms,
-            &mut seen_keys,
-            &mut out,
-        );
-    }
+    collect_raw_call_member_events(&raw_primary_events, now_ms, &mut seen_keys, &mut out);
 
-    // Also inspect stable `m.call.member` state events in case peers/servers publish the stabilized type.
-    if let Ok(raw_stable_events) = room
-        .get_state_events(StateEventType::from("m.call.member"))
-        .await
-    {
-        for raw_ev in raw_stable_events {
-            let RawAnySyncOrStrippedState::Sync(raw) = raw_ev else {
-                continue;
-            };
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.json().get()) else {
-                continue;
-            };
-            let Some(sender) = val.get("sender").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let state_key = val.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
-            let origin_ts_ms = val
-                .get("origin_server_ts")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let Some(content_val) = val.get("content") else {
-                continue;
-            };
-            let Ok(content) = serde_json::from_value::<CallMemberEventContent>(content_val.clone())
-            else {
-                continue;
-            };
-            push_active_call_memberships(
-                sender,
-                state_key,
-                origin_ts_ms,
-                &content,
-                now_ms,
-                &mut seen_keys,
-                &mut out,
-            );
+    for alias_type in [
+        CALL_MEMBER_STABLE_EVENT_TYPE,
+        RTC_MEMBER_EVENT_TYPE,
+        MSC4143_RTC_MEMBER_EVENT_TYPE,
+    ] {
+        if let Ok(raw_alias_events) = room
+            .get_state_events(StateEventType::from(alias_type))
+            .await
+        {
+            collect_raw_call_member_events(&raw_alias_events, now_ms, &mut seen_keys, &mut out);
         }
     }
 
+    tracing::debug!(
+        room_id = %room.room_id(),
+        active_member_count = out.len(),
+        "Collected active MatrixRTC call memberships from room state"
+    );
     Ok(out)
 }
 
+fn collect_raw_call_member_events(
+    raw_events: &[RawAnySyncOrStrippedState],
+    now_ms: u64,
+    seen_keys: &mut HashSet<(String, String, String)>,
+    out: &mut Vec<CallMemberRecord>,
+) {
+    for raw_ev in raw_events {
+        let RawAnySyncOrStrippedState::Sync(raw) = raw_ev else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.json().get()) else {
+            continue;
+        };
+        let Some(sender) = val.get("sender").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let state_key = val.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
+        let origin_ts_ms = val
+            .get("origin_server_ts")
+            .and_then(json_u64_lenient)
+            .unwrap_or(0);
+        let Some(content_val) = val.get("content") else {
+            continue;
+        };
+        parse_call_member_state_event_json(
+            sender,
+            state_key,
+            origin_ts_ms,
+            content_val,
+            now_ms,
+            seen_keys,
+            out,
+        );
+    }
+}
+
+fn json_u64_lenient(val: &serde_json::Value) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        return Some(u);
+    }
+    let f = val.as_f64()?;
+    if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (u64::MAX as f64) {
+        Some(f as u64)
+    } else {
+        None
+    }
+}
+
+fn is_room_call_membership_entry(entry: &serde_json::Map<String, serde_json::Value>) -> bool {
+    if let Some(slot_id) = entry.get("slot_id").and_then(|v| v.as_str()) {
+        return slot_id.eq_ignore_ascii_case(DEFAULT_MATRIX_RTC_SLOT_ID);
+    }
+    let Some(app) = entry.get("application").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if app != "m.call" {
+        return false;
+    }
+    match entry.get("scope").and_then(|v| v.as_str()) {
+        Some("m.room") => true,
+        Some(_) => false,
+        None => match entry.get("call_id").and_then(|v| v.as_str()) {
+            None | Some(ROOM_CALL_ID) => true,
+            Some(other) => other.eq_ignore_ascii_case(DEFAULT_MATRIX_RTC_SLOT_ID),
+        },
+    }
+}
+
+fn extract_livekit_foci_from_json(
+    entry: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<LivekitFocusSpec> {
+    let mut foci = Vec::new();
+    for field in ["foci_preferred", "foci_active", "rtc_transports"] {
+        let Some(arr) = entry.get(field).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for item in arr {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let focus_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if !matches!(
+                focus_type,
+                "livekit" | "m.livekit" | "livekit_multi_sfu" | "m.livekit_multi_sfu"
+            ) {
+                continue;
+            }
+            let candidate_url = obj
+                .get("livekit_service_url")
+                .and_then(|v| v.as_str())
+                .or_else(|| obj.get("url").and_then(|v| v.as_str()));
+            if let Some(raw_url) = candidate_url.filter(|u| is_valid_livekit_service_url(u)) {
+                let alias = obj
+                    .get("livekit_alias")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let spec = LivekitFocusSpec {
+                    alias,
+                    service_url: raw_url.trim().to_owned(),
+                };
+                if !foci.contains(&spec) {
+                    foci.push(spec);
+                }
+            }
+        }
+    }
+    foci
+}
+
+fn parse_call_member_entry_json(
+    sender: &str,
+    state_key: &str,
+    origin_ts_ms: u64,
+    entry: &serde_json::Map<String, serde_json::Value>,
+    now_ms: u64,
+    seen_keys: &mut HashSet<(String, String, String)>,
+    out: &mut Vec<CallMemberRecord>,
+) {
+    if !is_room_call_membership_entry(entry) {
+        return;
+    }
+
+    let device_id = entry
+        .get("device_id")
+        .and_then(|v| v.as_str())
+        .filter(|d| !d.trim().is_empty() && d.trim() == *d)
+        .map(str::to_owned)
+        .or_else(|| {
+            entry
+                .get("member")
+                .and_then(|m| {
+                    m.get("claimed_device_id")
+                        .or_else(|| m.get("device_id"))
+                        .and_then(|v| v.as_str())
+                })
+                .filter(|d| !d.trim().is_empty() && d.trim() == *d)
+                .map(str::to_owned)
+        })
+        .or_else(|| parse_call_member_state_key_device_id(sender, state_key));
+
+    let Some(device_id) = device_id else {
+        return;
+    };
+
+    let created_ts_ms = resolve_authoritative_member_created_ts(
+        origin_ts_ms,
+        entry.get("created_ts").and_then(json_u64_lenient),
+    );
+    let expires_ms = if let Some(exp) = entry.get("expires").and_then(json_u64_lenient) {
+        exp
+    } else if let Some(exp_ts) = entry.get("expires_ts").and_then(json_u64_lenient) {
+        exp_ts.saturating_sub(created_ts_ms)
+    } else {
+        DEFAULT_CALL_MEMBER_EXPIRES_MS
+    };
+    if now_ms > created_ts_ms.saturating_add(expires_ms) {
+        return;
+    }
+
+    let foci = extract_livekit_foci_from_json(entry);
+    let dedup_key = (sender.to_owned(), device_id.clone(), state_key.to_owned());
+    if seen_keys.insert(dedup_key) {
+        out.push(CallMemberRecord {
+            user_id: sender.to_owned(),
+            device_id,
+            state_key: state_key.to_owned(),
+            created_ts_ms,
+            expires_ms,
+            foci_preferred: foci,
+        });
+    }
+}
+
+/// Parses both legacy `memberships` arrays and MSC4143 per-device `m.call.member` / `m.rtc.member`
+/// state-event `content` objects (including events omitting `expires`, `scope`, or `focus_active`
+/// that Ruma's untagged `CallMemberEventContent` would otherwise silently coerce to `Empty`).
+pub(crate) fn parse_call_member_state_event_json(
+    sender: &str,
+    state_key: &str,
+    origin_ts_ms: u64,
+    content: &serde_json::Value,
+    now_ms: u64,
+    seen_keys: &mut HashSet<(String, String, String)>,
+    out: &mut Vec<CallMemberRecord>,
+) {
+    let Some(obj) = content.as_object() else {
+        return;
+    };
+    if obj.is_empty() {
+        return;
+    }
+    if let Some(memberships) = obj.get("memberships").and_then(|v| v.as_array()) {
+        for item in memberships {
+            if let Some(entry) = item.as_object() {
+                parse_call_member_entry_json(
+                    sender,
+                    state_key,
+                    origin_ts_ms,
+                    entry,
+                    now_ms,
+                    seen_keys,
+                    out,
+                );
+            }
+        }
+        return;
+    }
+    parse_call_member_entry_json(sender, state_key, origin_ts_ms, obj, now_ms, seen_keys, out);
+}
+
+#[cfg(test)]
 fn push_active_call_memberships(
     sender: &str,
     state_key: &str,
@@ -1332,5 +1642,273 @@ mod tests {
             resolve_preserved_created_ts(&cache, "!room:hs", "@alice:hs", "DEV1", Some(rejoin_ts)),
             Some(rejoin_ts)
         );
+    }
+
+    #[test]
+    fn resolve_encrypted_to_device_sender_derives_omitted_device_and_rejects_unencrypted_or_spoofed(
+    ) {
+        use matrix_sdk::deserialized_responses::{AlgorithmInfo, VerificationState};
+
+        let alice = UserId::parse("@alice:matrix.org").expect("alice");
+        let valid_info = EncryptionInfo {
+            sender: alice,
+            sender_device: Some(OwnedDeviceId::from("ALICE_DEV")),
+            forwarder: None,
+            algorithm_info: AlgorithmInfo::OlmV1Curve25519AesSha2 {
+                curve25519_public_key_base64: "abc".to_owned(),
+            },
+            verification_state: VerificationState::Verified,
+        };
+
+        // Omitted device_id in JSON -> derived from Olm-verified `sender_device`.
+        assert_eq!(
+            resolve_encrypted_to_device_sender("@alice:matrix.org", Some(&valid_info), None),
+            Ok("ALICE_DEV".to_owned())
+        );
+
+        // Matching explicit device_id -> accepted.
+        assert_eq!(
+            resolve_encrypted_to_device_sender(
+                "@alice:matrix.org",
+                Some(&valid_info),
+                Some("ALICE_DEV")
+            ),
+            Ok("ALICE_DEV".to_owned())
+        );
+
+        // Unencrypted event even when device_id is omitted -> strictly rejected!
+        assert!(resolve_encrypted_to_device_sender("@alice:matrix.org", None, None).is_err());
+
+        // Explicit spoofed device_id -> strictly rejected!
+        assert!(resolve_encrypted_to_device_sender(
+            "@alice:matrix.org",
+            Some(&valid_info),
+            Some("SPOOFED_DEV")
+        )
+        .is_err());
+
+        // Explicit empty device_id -> strictly rejected!
+        assert!(resolve_encrypted_to_device_sender(
+            "@alice:matrix.org",
+            Some(&valid_info),
+            Some("")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn room_encryption_resolution_is_fail_closed_for_encrypted_and_unknown_rooms() {
+        assert!(resolve_room_encryption_for_call(
+            &EncryptionState::Encrypted
+        ));
+        assert!(resolve_room_encryption_for_call(&EncryptionState::Unknown));
+        assert!(!resolve_room_encryption_for_call(
+            &EncryptionState::NotEncrypted
+        ));
+    }
+
+    #[test]
+    fn parse_call_member_state_event_json_supports_msc4143_variants_and_outbound_parity() {
+        let now_ms = 1_765_870_300_000u64;
+        let origin_ts_ms = now_ms - 5_000;
+
+        // 1. Outbound `build_call_member_content` round-trips cleanly through our JSON parser.
+        let outbound = build_call_member_content(
+            OwnedDeviceId::from("bzkkkyEsqF"),
+            vec![LivekitFocusSpec {
+                alias: "!enc:localhost".to_owned(),
+                service_url: "http://127.0.0.1:8088".to_owned(),
+            }],
+            Some(origin_ts_ms),
+            14_400_000,
+        );
+        let outbound_val = serde_json::to_value(&outbound).expect("serialize outbound call.member");
+        assert_eq!(outbound_val["application"], "m.call");
+        assert_eq!(outbound_val["scope"], "m.room");
+        assert_eq!(outbound_val["call_id"], "");
+        assert_eq!(outbound_val["device_id"], "bzkkkyEsqF");
+        assert_eq!(outbound_val["focus_active"]["type"], "livekit");
+
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        parse_call_member_state_event_json(
+            "@alice:localhost",
+            "_@alice:localhost_bzkkkyEsqF_m.call",
+            origin_ts_ms,
+            &outbound_val,
+            now_ms,
+            &mut seen,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].user_id, "@alice:localhost");
+        assert_eq!(out[0].device_id, "bzkkkyEsqF");
+        assert_eq!(out[0].foci_preferred.len(), 1);
+        assert_eq!(
+            out[0].foci_preferred[0].service_url,
+            "http://127.0.0.1:8088"
+        );
+
+        // 2. MSC4143 per-device event omitting `expires` (which Ruma's untagged
+        //    `CallMemberEventContent` silently coerces to `Empty`!).
+        let msc4143_no_expires = serde_json::json!({
+            "application": "m.call",
+            "call_id": "",
+            "scope": "m.room",
+            "device_id": "LTf4g1Mn1I",
+            "focus_active": {
+                "type": "livekit",
+                "focus_selection": "oldest_membership"
+            },
+            "foci_preferred": [
+                {
+                    "type": "livekit",
+                    "livekit_alias": "!enc:localhost",
+                    "livekit_service_url": "http://127.0.0.1:8088"
+                }
+            ]
+        });
+        assert!(
+            matches!(
+                serde_json::from_value::<CallMemberEventContent>(msc4143_no_expires.clone())
+                    .expect("Ruma silently parses missing expires as Empty"),
+                CallMemberEventContent::Empty(_)
+            ),
+            "regression precondition: Ruma untagged enum drops MSC4143 events omitting `expires`"
+        );
+        parse_call_member_state_event_json(
+            "@bob:localhost",
+            "_@bob:localhost_LTf4g1Mn1I_m.call",
+            origin_ts_ms,
+            &msc4143_no_expires,
+            now_ms,
+            &mut seen,
+            &mut out,
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1].user_id, "@bob:localhost");
+        assert_eq!(out[1].device_id, "LTf4g1Mn1I");
+        assert_eq!(
+            out[1].foci_preferred[0].service_url,
+            "http://127.0.0.1:8088"
+        );
+
+        // 3. MSC4143 `m.rtc.member` style event with `slot_id`, nested `member.claimed_device_id`,
+        //    and `rtc_transports` (stripping non-loopback plaintext HTTP).
+        let rtc_member = serde_json::json!({
+            "slot_id": "m.call#ROOM",
+            "member": {
+                "id": "@carol:matrix.org:CDEV99",
+                "claimed_device_id": "CDEV99"
+            },
+            "rtc_transports": [
+                {
+                    "type": "livekit_multi_sfu",
+                    "livekit_alias": "!enc:matrix.org",
+                    "livekit_service_url": "http://evil-plaintext.example:8080"
+                },
+                {
+                    "type": "livekit_multi_sfu",
+                    "livekit_alias": "!enc:matrix.org",
+                    "livekit_service_url": "https://jwt.call.matrix.org"
+                }
+            ]
+        });
+        parse_call_member_state_event_json(
+            "@carol:matrix.org",
+            "_@carol:matrix.org_CDEV99_m.call",
+            origin_ts_ms,
+            &rtc_member,
+            now_ms,
+            &mut seen,
+            &mut out,
+        );
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[2].device_id, "CDEV99");
+        assert_eq!(out[2].foci_preferred.len(), 1);
+        assert_eq!(
+            out[2].foci_preferred[0].service_url,
+            "https://jwt.call.matrix.org"
+        );
+
+        // 4. Per-device event omitting `device_id` falls back cleanly to MSC4143 `state_key`.
+        let state_key_dev_only = serde_json::json!({
+            "application": "m.call",
+            "call_id": ""
+        });
+        parse_call_member_state_event_json(
+            "@dave:localhost",
+            "_@dave:localhost_DDEV42_m.call",
+            origin_ts_ms,
+            &state_key_dev_only,
+            now_ms,
+            &mut seen,
+            &mut out,
+        );
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[3].device_id, "DDEV42");
+
+        // 5. Legacy `memberships` array + empty leave events `{}` / `{ "leave_reason": ... }`.
+        let legacy = serde_json::json!({
+            "memberships": [
+                {
+                    "application": "m.call",
+                    "call_id": "",
+                    "scope": "m.room",
+                    "device_id": "LDEV1",
+                    "expires": 60_000,
+                    "foci_active": [
+                        {
+                            "type": "livekit",
+                            "livekit_alias": "!enc:localhost",
+                            "livekit_service_url": "http://127.0.0.1:8088"
+                        }
+                    ]
+                }
+            ]
+        });
+        parse_call_member_state_event_json(
+            "@erin:localhost",
+            "@erin:localhost",
+            origin_ts_ms,
+            &legacy,
+            now_ms,
+            &mut seen,
+            &mut out,
+        );
+        assert_eq!(out.len(), 5);
+        assert_eq!(out[4].device_id, "LDEV1");
+
+        // Empty / leave events must produce zero additional members.
+        parse_call_member_state_event_json(
+            "@frank:localhost",
+            "_@frank:localhost_FDEV_m.call",
+            origin_ts_ms,
+            &serde_json::json!({}),
+            now_ms,
+            &mut seen,
+            &mut out,
+        );
+        parse_call_member_state_event_json(
+            "@frank:localhost",
+            "_@frank:localhost_FDEV_m.call",
+            origin_ts_ms,
+            &serde_json::json!({ "leave_reason": "m.lost_connection" }),
+            now_ms,
+            &mut seen,
+            &mut out,
+        );
+        assert_eq!(out.len(), 5);
+
+        // Event type recognition includes legacy, stable, and MSC4143 types.
+        assert!(is_call_member_state_event_type(
+            "org.matrix.msc3401.call.member"
+        ));
+        assert!(is_call_member_state_event_type("m.call.member"));
+        assert!(is_call_member_state_event_type("m.rtc.member"));
+        assert!(is_call_member_state_event_type(
+            "org.matrix.msc4143.rtc.member"
+        ));
+        assert!(!is_call_member_state_event_type("m.room.member"));
     }
 }
