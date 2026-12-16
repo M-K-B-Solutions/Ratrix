@@ -6,7 +6,7 @@
 
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
     thread::{self, JoinHandle},
@@ -21,8 +21,8 @@ use ratrix_media::{DecodedSoundClip, FixedStereoOutputResampler, SoundboardMixer
 
 use crate::{
     audio_io::{
-        find_enumerated_fallback_output_device, resolve_cpal_output_device,
-        stream_reopen_backoff_ms,
+        find_enumerated_fallback_output_device, flag_stream_error_unless_xrun,
+        resolve_cpal_output_device, stream_reopen_backoff_ms,
     },
     error::RtcError,
 };
@@ -493,6 +493,7 @@ where
 {
     let mut engine = SoundboardMixerEngine::new();
     let mut resampler = FixedStereoOutputResampler::new(dst_rate);
+    let xruns = AtomicU64::new(0);
 
     device
         .build_output_stream(
@@ -543,11 +544,17 @@ where
                 }
             },
             move |err| {
-                stream_errored.store(true, Ordering::Release);
-                tracing::warn!(
-                    ?err,
-                    "cpal soundboard output audio stream error; scheduling fallback reopen"
-                );
+                if flag_stream_error_unless_xrun(
+                    err.kind(),
+                    "soundboard-output",
+                    &xruns,
+                    &stream_errored,
+                ) {
+                    tracing::warn!(
+                        ?err,
+                        "cpal soundboard output audio stream error; scheduling fallback reopen"
+                    );
+                }
             },
             None,
         )
