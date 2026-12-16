@@ -39,6 +39,8 @@ use crate::{
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WindowsScreenCapture;
 
+type WgcCaptureControl = CaptureControl<WgcHandler, Box<dyn std::error::Error + Send + Sync>>;
+
 struct WgcFlags {
     frame_tx: FrameSender<RawVideoFrame>,
     stop_flag: Arc<AtomicBool>,
@@ -101,7 +103,7 @@ const WGC_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct WgcController {
     stop_flag: Arc<AtomicBool>,
-    control: Mutex<Option<CaptureControl<WgcHandler, Box<dyn std::error::Error + Send + Sync>>>>,
+    control: Mutex<Option<WgcCaptureControl>>,
 }
 
 impl SessionController for WgcController {
@@ -247,13 +249,7 @@ fn start_wgc_on_item(
     req: ScreenCaptureRequest,
     frame_tx: FrameSender<RawVideoFrame>,
     stop_flag: Arc<AtomicBool>,
-) -> Result<
-    (
-        CaptureControl<WgcHandler, Box<dyn std::error::Error + Send + Sync>>,
-        ScreenCaptureMetadata,
-    ),
-    MediaError,
-> {
+) -> Result<(WgcCaptureControl, ScreenCaptureMetadata), MediaError> {
     let cursor = match req.cursor_mode {
         CursorMode::Hidden => CursorCaptureSettings::WithoutCursor,
         CursorMode::Embedded | CursorMode::Metadata => CursorCaptureSettings::WithCursor,

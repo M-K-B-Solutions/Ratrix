@@ -35,9 +35,15 @@ pub const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 /// Detected installation source used to tailor the update command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallMethod {
-    GitSource { repo_dir: PathBuf },
+    GitSource {
+        repo_dir: PathBuf,
+    },
+    // Package-manager variants are only constructed by the Linux `probe_system_package`.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     Apt,
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     Dnf,
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     PacmanAur,
     Flatpak,
     Nix,
@@ -456,6 +462,7 @@ fn parse_http_status(headers_raw: &str) -> Option<u16> {
 
 /// Builds the interactive shell script displayed in the user's terminal emulator.
 /// Never auto-executes the update command; requires pressing `Enter` (or `Ctrl+C` to cancel).
+#[cfg(any(target_os = "linux", test))]
 pub fn build_interactive_update_shell_script(cmd: &str) -> String {
     let quoted_cmd = shell_quote_str(cmd);
     format!(
@@ -475,6 +482,7 @@ pub fn build_interactive_update_shell_script(cmd: &str) -> String {
 }
 
 /// Maps a terminal emulator binary name/path to its CLI args for running `sh -c <shell_script>`.
+#[cfg(any(target_os = "linux", test))]
 pub fn terminal_launch_args(term_bin: &str, shell_script: &str) -> Vec<String> {
     let base = Path::new(term_bin)
         .file_name()

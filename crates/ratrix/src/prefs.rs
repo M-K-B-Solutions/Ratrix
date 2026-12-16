@@ -341,6 +341,7 @@ pub fn save_rtc_prefs(store_dir: &Path, prefs: &PersistedRtcPrefs) -> Result<(),
 ///
 /// Inspects `card*/device/device` entries under `drm_root` so Linux startup GPU validation
 /// executes before `PlatformHardwareProbe::probe()` loads `libvulkan.so.1` or spawns threads.
+#[cfg(any(target_os = "linux", test))]
 pub fn read_drm_pci_device_ids_in(drm_root: &Path) -> Vec<u32> {
     let mut ids = Vec::new();
     let Ok(entries) = fs::read_dir(drm_root) else {
@@ -362,6 +363,7 @@ pub fn read_drm_pci_device_ids_in(drm_root: &Path) -> Vec<u32> {
     ids
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn read_hex_u32(path: &Path) -> Option<u32> {
     let raw = fs::read_to_string(path).ok()?;
     let trimmed = raw.trim();
@@ -373,6 +375,7 @@ fn read_hex_u32(path: &Path) -> Option<u32> {
 }
 
 /// Validates a persisted PCI device ID against live `/sys/class/drm` adapters.
+#[cfg(any(target_os = "linux", test))]
 #[inline]
 pub fn resolve_linux_startup_device_id(
     prefs: &PersistedRtcPrefs,
@@ -386,6 +389,7 @@ pub fn resolve_linux_startup_device_id(
 }
 
 /// Formats a 16-bit PCI device ID into the 4-digit hex literal expected by GPUI's `GPUI_DEVICE_ID`.
+#[cfg(any(target_os = "linux", test))]
 #[inline]
 pub fn format_gpui_device_id(device_id: u32) -> Option<String> {
     (1..=0xFFFF)
