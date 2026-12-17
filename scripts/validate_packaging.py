@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import os
 import pathlib
 import re
@@ -12,6 +13,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 
@@ -158,8 +160,36 @@ def validate_workflows_and_no_snap(root: pathlib.Path) -> None:
         raise ValidationError(f"Forbidden Snapcraft artifacts found: {snap_hits}")
 
 
+def validate_install_script(root: pathlib.Path) -> None:
+    script = root / "assets/linux/install.sh"
+    validate_bash_script(script)
+    text = script.read_text(encoding="utf-8")
+    for tok in (
+        "set -euo pipefail",
+        "${BASH_SOURCE[0]:-}",
+        "api.github.com/repos/${REPO_SLUG}/releases",
+        "${RELEASE_API_BASE}/latest",
+        "${RELEASE_API_BASE}/tags/${REQUESTED_VERSION}",
+        "SHA256SUMS.txt",
+        "ratrix-${tag}-${arch}-linux.tar.gz",
+        ".ratrix.new.$$",
+        "mv -f",
+        "mktemp -d",
+        "trap cleanup EXIT",
+        "--skip-checksum",
+        "RATRIX_RELEASE_ARCHIVE_URL",
+        "RATRIX_RELEASE_API_URL",
+    ):
+        if tok not in text:
+            raise ValidationError(f"install.sh missing '{tok}'")
+    rel = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    if 'STAGE_DIR="ratrix-${GITHUB_REF_NAME}-x86_64-linux"' not in rel or "SHA256SUMS.txt" not in rel:
+        raise ValidationError("release.yml archive/checksum naming no longer matches install.sh")
+
+
 def validate_repo(root: pathlib.Path) -> int:
     suites = (
+        validate_install_script,
         validate_linux_repos,
         validate_workflows_and_no_snap,
     )
@@ -204,11 +234,168 @@ def run_self_test() -> None:
         except ValidationError:
             passed += 1
 
+    if all(shutil.which(t) for t in ("bash", "tar", "sha256sum", "curl", "install")):
+        passed += _self_test_install_script_stdin_remote(REPO_ROOT)
+
     if shutil.which("gpg") and shutil.which("base64"):
         _self_test_pages_gpg_signing(REPO_ROOT / "packaging/linux-repos/publish_pages_repo.sh")
         passed += 1
 
     print(f"validate_packaging.py --self-test: ALL PASSED ({passed}/{passed})")
+
+
+def _build_mock_release(rel_dir: pathlib.Path, tag: str, version_text: str) -> pathlib.Path:
+    """Create ratrix-<tag>-x86_64-linux.tar.gz + SHA256SUMS.txt + release.json (file:// URLs)."""
+    rel_dir.mkdir(parents=True, exist_ok=True)
+    stage = rel_dir / "stage"
+    top = stage / f"ratrix-{tag}-x86_64-linux"
+    (top / "assets/linux").mkdir(parents=True)
+    (top / "assets/icons").mkdir(parents=True)
+    binary = top / "ratrix"
+    binary.write_text(f"#!/usr/bin/env bash\necho 'ratrix {version_text}'\n", encoding="utf-8")
+    binary.chmod(0o755)
+    shutil.copy(REPO_ROOT / "assets/linux/dev.ratrix.Ratrix.desktop", top / "assets/linux/")
+    shutil.copy(REPO_ROOT / "assets/linux/install.sh", top / "assets/linux/install.sh")
+    shutil.copy(REPO_ROOT / "assets/icons/ratrix.svg", top / "assets/icons/")
+    for size in (16, 24, 32, 48, 64, 128, 256, 512):
+        shutil.copy(REPO_ROOT / f"assets/icons/ratrix-{size}.png", top / "assets/icons/")
+    archive = rel_dir / f"ratrix-{tag}-x86_64-linux.tar.gz"
+    with tarfile.open(archive, "w:gz") as tf:
+        tf.add(top, arcname=top.name)
+    shutil.rmtree(stage)
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    (rel_dir / "SHA256SUMS.txt").write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+    api = (
+        '{"tag_name": "%s", "assets": [\n'
+        '  {"name": "%s", "browser_download_url": "%s"},\n'
+        '  {"name": "SHA256SUMS.txt", "browser_download_url": "%s"}\n]}\n'
+    ) % (tag, archive.name, archive.as_uri(), (rel_dir / "SHA256SUMS.txt").as_uri())
+    (rel_dir / "release.json").write_text(api, encoding="utf-8")
+    return archive
+
+
+def _self_test_install_script_stdin_remote(root: pathlib.Path) -> int:
+    """Simulate `curl ... | bash` (script on stdin, empty cwd) against a mock release."""
+    script = (root / "assets/linux/install.sh").read_bytes()
+    passed = 0
+
+    def run(tmp: pathlib.Path, home: pathlib.Path, extra_env: dict, args: list[str] | None = None,
+            path_prefix: pathlib.Path | None = None) -> subprocess.CompletedProcess:
+        cwd = tmp / "empty-cwd"
+        cwd.mkdir(exist_ok=True)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("RATRIX_", "XDG_"))}
+        env["HOME"] = str(home)
+        env["TMPDIR"] = str(tmp / "tmpdir")
+        (tmp / "tmpdir").mkdir(exist_ok=True)
+        if path_prefix:
+            env["PATH"] = f"{path_prefix}:{env['PATH']}"
+        env.update(extra_env)
+        return subprocess.run(["bash", "-s", "--", *(args or [])], input=script, cwd=cwd, env=env,
+                              capture_output=True)
+
+    def check_installed(home: pathlib.Path, version_text: str) -> None:
+        binp = home / ".local/bin/ratrix"
+        if not binp.is_file() or not os.access(binp, os.X_OK):
+            raise ValidationError("stdin install: ratrix binary not installed/executable")
+        if f"ratrix {version_text}" not in subprocess.check_output([str(binp), "--version"], text=True):
+            raise ValidationError(f"stdin install: expected installed version {version_text}")
+        data = home / ".local/share"
+        desktop = data / "applications/dev.ratrix.Ratrix.desktop"
+        if not desktop.is_file() or f"Exec={binp}" not in desktop.read_text(encoding="utf-8"):
+            raise ValidationError("stdin install: desktop entry missing or Exec= not rewritten")
+        if not (data / "icons/hicolor/scalable/apps/ratrix.svg").is_file():
+            raise ValidationError("stdin install: svg icon missing")
+        for size in (16, 24, 32, 48, 64, 128, 256, 512):
+            if not (data / f"icons/hicolor/{size}x{size}/apps/ratrix.png").is_file():
+                raise ValidationError(f"stdin install: {size}px icon missing")
+        if list((home / ".local/bin").glob(".ratrix.new.*")):
+            raise ValidationError("stdin install: leftover .ratrix.new.* temp file")
+
+    with tempfile.TemporaryDirectory() as t:
+        tmp = pathlib.Path(t)
+        rel = tmp / "rel"
+        archive = _build_mock_release(rel, "v9.9.9", "9.9.9")
+        home = tmp / "home"
+        home.mkdir()
+
+        # 1. Valid archive via archive-URL override; no local binary available.
+        res = run(tmp, home, {"RATRIX_RELEASE_ARCHIVE_URL": archive.as_uri()})
+        if res.returncode != 0:
+            raise ValidationError(f"stdin install (archive URL) failed: {res.stderr.decode()}")
+        if b"SHA-256 verified" not in res.stdout:
+            raise ValidationError("stdin install did not report checksum verification")
+        check_installed(home, "9.9.9")
+        passed += 1
+
+        # 2. Release-API path (RATRIX_RELEASE_API_URL) + atomic update over an existing binary.
+        inode_before = (home / ".local/bin/ratrix").stat().st_ino
+        _build_mock_release(tmp / "rel2", "v9.9.10", "9.9.10")
+        res = run(tmp, home, {"RATRIX_RELEASE_API_URL": (tmp / "rel2/release.json").as_uri()}, ["--remote"])
+        if res.returncode != 0:
+            raise ValidationError(f"stdin update (API URL) failed: {res.stderr.decode()}")
+        check_installed(home, "9.9.10")
+        if (home / ".local/bin/ratrix").stat().st_ino == inode_before:
+            raise ValidationError("update did not atomically replace the binary (same inode)")
+        passed += 1
+
+        # 3. Updating while the old binary is executing must not hit ETXTBSY.
+        busy_home = tmp / "busy-home"
+        (busy_home / ".local/bin").mkdir(parents=True)
+        sleeper = busy_home / ".local/bin/ratrix"
+        sleeper.write_text("#!/usr/bin/env bash\nexec sleep 30\n", encoding="utf-8")
+        sleeper.chmod(0o755)
+        proc = subprocess.Popen([str(sleeper)])
+        try:
+            res = run(tmp, busy_home, {"RATRIX_RELEASE_ARCHIVE_URL": archive.as_uri()})
+        finally:
+            proc.kill()
+            proc.wait()
+        if res.returncode != 0:
+            raise ValidationError(f"update over running binary failed: {res.stderr.decode()}")
+        check_installed(busy_home, "9.9.9")
+        passed += 1
+
+        # 4. Tampered archive fails closed and leaves the existing install untouched.
+        bad_rel = tmp / "bad"
+        bad_archive = _build_mock_release(bad_rel, "v9.9.9", "9.9.9")
+        evil = _build_mock_release(tmp / "evil", "v9.9.9", "6.6.6")  # valid tar, different content
+        bad_archive.write_bytes(evil.read_bytes())  # SHA256SUMS.txt still lists the original digest
+        bad_home = tmp / "bad-home"
+        bad_home.mkdir()
+        res = run(tmp, bad_home, {"RATRIX_RELEASE_ARCHIVE_URL": bad_archive.as_uri()})
+        if res.returncode == 0 or b"SHA-256 mismatch" not in res.stderr:
+            raise ValidationError("tampered archive did not fail closed with SHA-256 mismatch")
+        if (bad_home / ".local/bin/ratrix").exists():
+            raise ValidationError("tampered archive was installed despite checksum failure")
+        # Explicit opt-in bypass is honoured.
+        res = run(tmp, bad_home, {"RATRIX_RELEASE_ARCHIVE_URL": bad_archive.as_uri()}, ["--skip-checksum"])
+        if res.returncode != 0 or not (bad_home / ".local/bin/ratrix").is_file():
+            raise ValidationError(f"--skip-checksum did not install: {res.stderr.decode()}")
+        passed += 1
+
+        # 5. Missing checksum entry fails closed.
+        (rel / "SHA256SUMS.txt").write_text("0" * 64 + "  other-file.tar.gz\n", encoding="utf-8")
+        miss_home = tmp / "miss-home"
+        miss_home.mkdir()
+        res = run(tmp, miss_home, {"RATRIX_RELEASE_ARCHIVE_URL": archive.as_uri()})
+        if res.returncode == 0 or (miss_home / ".local/bin/ratrix").exists():
+            raise ValidationError("missing checksum entry did not fail closed")
+        passed += 1
+
+        # 6. Unsupported architecture is rejected before any download.
+        fake_bin = tmp / "fakebin"
+        fake_bin.mkdir()
+        uname = fake_bin / "uname"
+        uname.write_text("#!/usr/bin/env bash\necho aarch64\n", encoding="utf-8")
+        uname.chmod(0o755)
+        arch_home = tmp / "arch-home"
+        arch_home.mkdir()
+        res = run(tmp, arch_home, {"RATRIX_RELEASE_ARCHIVE_URL": archive.as_uri()}, path_prefix=fake_bin)
+        if res.returncode == 0 or b"unsupported architecture" not in res.stderr:
+            raise ValidationError("unsupported architecture was not rejected")
+        passed += 1
+
+    return passed
 
 
 def _self_test_pages_gpg_signing(script_path: pathlib.Path) -> None:
