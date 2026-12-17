@@ -4,6 +4,15 @@ on:
   push:
     tags:
       - "v*.*.*"
+  # Dry run: builds and checksums every asset and uploads them as workflow artifacts.
+  # Never creates a GitHub Release or deploys the APT/DNF Pages repo.
+  workflow_dispatch:
+    inputs:
+      version_label:
+        description: "Label for the dry-run bundle artifact"
+        type: string
+        required: false
+        default: dry-run
 
 permissions:
   contents: read
@@ -12,14 +21,33 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Windows release packaging will be added once Windows testing completes post-v0.3.0.
   build-linux:
     name: Build Linux (x86_64)
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+
+      # A tag push names assets after the tag. A dry run may be on a branch (whose name can
+      # contain "/"), so it names them after the workspace version instead.
+      # scripts/validate_packaging.py asserts the tag-path STAGE_DIR line verbatim.
+      - name: Resolve release version
+        id: version
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+            STAGE_DIR="ratrix-${GITHUB_REF_NAME}-x86_64-linux"
+          else
+            VERSION="v$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+            STAGE_DIR="ratrix-${VERSION}-x86_64-linux"
+          fi
+          echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
+          echo "STAGE_DIR=${STAGE_DIR}" >> "${GITHUB_ENV}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
 
       - name: Install system dependencies
         run: |
@@ -37,6 +65,18 @@ jobs:
             libclang-dev \
             binutils \
             dpkg
+
+      # webrtc-sys compiles against the hermetic libc++ shipped with LiveKit's libwebrtc,
+      # which requires clang >= 21. Ubuntu 24.04's default clang is 18.
+      - name: Install clang 21 for webrtc-sys
+        run: |
+          set -euo pipefail
+          if ! command -v clang++-21 >/dev/null; then
+            curl -fsSL https://apt.llvm.org/llvm.sh -o "${RUNNER_TEMP}/llvm.sh"
+            sudo bash "${RUNNER_TEMP}/llvm.sh" 21
+          fi
+          clang++-21 --version
+          echo "CXX=clang++-21" >> "${GITHUB_ENV}"
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -59,7 +99,6 @@ jobs:
       - name: Package Linux release tarball
         run: |
           set -euo pipefail
-          STAGE_DIR="ratrix-${GITHUB_REF_NAME}-x86_64-linux"
           TARBALL="${STAGE_DIR}.tar.gz"
 
           rm -rf "${STAGE_DIR}" "${TARBALL}"
@@ -78,12 +117,11 @@ jobs:
           rm -rf "${STAGE_DIR}"
 
       - name: Package Debian (.deb) artifact
-        run: ./packaging/linux-repos/build_deb.sh "${GITHUB_REF_NAME}" target/release/ratrix dist
+        run: ./packaging/linux-repos/build_deb.sh "${VERSION}" target/release/ratrix dist
 
       - name: Smoke-test packaged installer and uninstaller
         run: |
           set -euo pipefail
-          STAGE_DIR="ratrix-${GITHUB_REF_NAME}-x86_64-linux"
           TARBALL="${STAGE_DIR}.tar.gz"
           SMOKE_EXTRACT="$(mktemp -d)"
           SMOKE_HOME="/tmp/ratrix-smoke-home"
@@ -120,7 +158,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ratrix-linux-x86_64
-          path: ratrix-${{ github.ref_name }}-x86_64-linux.tar.gz
+          path: ratrix-${{ steps.version.outputs.version }}-x86_64-linux.tar.gz
           if-no-files-found: error
 
       - name: Upload Debian (.deb) artifact
@@ -147,11 +185,13 @@ jobs:
           path: dist
 
       - name: Extract release binary and build RPM in Fedora container
+        env:
+          VERSION: ${{ needs.build-linux.outputs.version }}
         run: |
           set -euo pipefail
-          STAGE_DIR="ratrix-${GITHUB_REF_NAME}-x86_64-linux"
+          STAGE_DIR="ratrix-${VERSION}-x86_64-linux"
           tar -xzf "dist/${STAGE_DIR}.tar.gz" -C dist "${STAGE_DIR}/ratrix"
-          ./packaging/linux-repos/build_rpm.sh "${GITHUB_REF_NAME}" "dist/${STAGE_DIR}/ratrix" dist
+          ./packaging/linux-repos/build_rpm.sh "${VERSION}" "dist/${STAGE_DIR}/ratrix" dist
 
       - name: Upload RPM artifact
         uses: actions/upload-artifact@v4
@@ -160,11 +200,118 @@ jobs:
           path: dist/ratrix-*.x86_64.rpm
           if-no-files-found: error
 
+  build-windows:
+    name: Build Windows (x86_64 MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    # CRITICAL INVARIANT: do NOT set RUSTFLAGS (or CARGO_ENCODED_RUSTFLAGS) in this job's env or
+    # the workflow-level env. .cargo/config.toml supplies `-C target-feature=+crt-static` for
+    # MSVC; either variable replaces it, and the link against LiveKit's /MT webrtc.lib fails
+    # with LNK2038.
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # Must precede checkout: webrtc-sys / matrix-sdk paths can exceed 260 characters.
+      - name: Enable Git long paths
+        run: git config --global core.longpaths true
+
+      - uses: actions/checkout@v4
+
+      - name: Assert RUSTFLAGS is unset
+        run: |
+          if ($env:RUSTFLAGS -or $env:CARGO_ENCODED_RUSTFLAGS) {
+            throw "RUSTFLAGS/CARGO_ENCODED_RUSTFLAGS is set and would override +crt-static"
+          }
+
+      # aws-lc-sys assembles with NASM on x86_64 MSVC. MSVC, CMake and the Windows SDK
+      # (fxc.exe for gpui's release shaders) come with the runner image.
+      - name: Ensure NASM is available
+        run: |
+          if (Get-Command nasm -ErrorAction SilentlyContinue) { nasm -v; exit 0 }
+          $dir = "$env:ProgramFiles\NASM"
+          if (-not (Test-Path "$dir\nasm.exe")) {
+            choco install nasm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install nasm failed ($LASTEXITCODE)" }
+          }
+          if (-not (Test-Path "$dir\nasm.exe")) { throw "nasm.exe not found in $dir" }
+          $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release -p ratrix --locked
+
+      # Release ratrix.exe uses the GUI subsystem (no console). Keep the pipe: piping a GUI-subsystem
+      # exe makes PowerShell redirect its stdout and wait for exit, so output and $LASTEXITCODE
+      # stay reliable. A bare `& ratrix.exe --version` would print nothing and not wait.
+      - name: Smoke-test ratrix.exe --version
+        run: |
+          $out = (& .\target\release\ratrix.exe --version 2>&1 | Out-String)
+          $code = $LASTEXITCODE
+          Write-Host $out
+          if ($code -ne 0) { throw "ratrix.exe --version exited with code $code" }
+          if ($out -notmatch 'ratrix') { throw "ratrix.exe --version output does not contain 'ratrix'" }
+
+      - name: Verify ratrix.exe GUI subsystem and embedded VERSIONINFO
+        run: |
+          $exe = (Resolve-Path .\target\release\ratrix.exe).Path
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          # Signature (4) + COFF header (20) + OptionalHeader.Subsystem offset (68, PE32 and PE32+).
+          $subsystem = [BitConverter]::ToUInt16($bytes, $peOffset + 24 + 68)
+          if ($subsystem -ne 2) { throw "ratrix.exe PE subsystem is $subsystem, expected 2 (IMAGE_SUBSYSTEM_WINDOWS_GUI)" }
+          $expected = ((& $exe --version 2>&1 | Out-String).Trim() -replace '^ratrix\s+', '')
+          $info = (Get-Item $exe).VersionInfo
+          Write-Host "ProductName=$($info.ProductName) ProductVersion=$($info.ProductVersion) FileVersion=$($info.FileVersion)"
+          if ($info.ProductName -ne 'Ratrix') { throw "VERSIONINFO ProductName '$($info.ProductName)' != 'Ratrix' (resource not embedded?)" }
+          if ($info.ProductVersion -ne $expected) { throw "VERSIONINFO ProductVersion '$($info.ProductVersion)' != '$expected'" }
+          if ($info.OriginalFilename -ne 'ratrix.exe') { throw "VERSIONINFO OriginalFilename '$($info.OriginalFilename)' != 'ratrix.exe'" }
+
+      # Same naming convention and bundled docs/licenses as the Linux tarball.
+      - name: Package Windows release zip
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $version = $env:GITHUB_REF_NAME
+          } else {
+            $meta = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed ($LASTEXITCODE)" }
+            $version = 'v' + ($meta.packages | Where-Object name -eq 'ratrix').version
+          }
+          $stage = "ratrix-$version-x86_64-pc-windows-msvc"
+          $zip = "$stage.zip"
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item -Path target\release\ratrix.exe, README.md, LICENSE-MIT, LICENSE-APACHE, THIRD_PARTY_LICENSES.md -Destination $stage
+          Compress-Archive -Path $stage -DestinationPath $zip
+
+          # Check the archive itself: expected layout, and the packaged exe still runs.
+          $check = Join-Path $env:RUNNER_TEMP 'ratrix-zip-check'
+          Expand-Archive -Path $zip -DestinationPath $check
+          foreach ($file in 'ratrix.exe', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD_PARTY_LICENSES.md') {
+            if (-not (Test-Path (Join-Path $check $stage $file))) { throw "$zip is missing $stage/$file" }
+          }
+          $out = (& (Join-Path $check $stage 'ratrix.exe') --version 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch 'ratrix') { throw "packaged ratrix.exe --version failed: $out" }
+
+      - name: Upload Windows release zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ratrix-windows-x86_64
+          path: ratrix-*-x86_64-pc-windows-msvc.zip
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
     needs:
       - build-linux
       - build-rpm
+      - build-windows
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -192,14 +339,46 @@ jobs:
           name: ratrix-linux-rpm
           path: dist
 
+      - name: Download Windows release zip artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ratrix-windows-x86_64
+          path: dist
+
       - name: Generate SHA256SUMS.txt
         working-directory: dist
         run: |
           set -euo pipefail
-          sha256sum ratrix-*.tar.gz ratrix_*_amd64.deb ratrix-*.x86_64.rpm > SHA256SUMS.txt
+          export LC_ALL=C
+          printf '%s\n' ratrix-*.tar.gz ratrix_*_amd64.deb ratrix-*.x86_64.rpm ratrix-*-x86_64-pc-windows-msvc.zip \
+            | sort \
+            | xargs -d '\n' sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Resolve bundle artifact name
+        id: bundle
+        env:
+          LABEL: ${{ github.event_name == 'push' && github.ref_name || inputs.version_label }}
+        run: |
+          set -euo pipefail
+          SAFE="$(printf '%s' "${LABEL:-dry-run}" | tr -c 'A-Za-z0-9._-' '-')"
+          echo "name=ratrix-release-bundle-${SAFE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload combined release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.bundle.outputs.name }}
+          path: |
+            dist/ratrix-*.tar.gz
+            dist/ratrix_*_amd64.deb
+            dist/ratrix-*.x86_64.rpm
+            dist/ratrix-*-x86_64-pc-windows-msvc.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
 
       - name: Generate release notes
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: |
           set -euo pipefail
           PREV_TAG="$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
@@ -214,12 +393,14 @@ jobs:
           fi
 
       - name: Create GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
           files: |
             dist/ratrix-*.tar.gz
             dist/ratrix_*_amd64.deb
             dist/ratrix-*.x86_64.rpm
+            dist/ratrix-*-x86_64-pc-windows-msvc.zip
             dist/SHA256SUMS.txt
           body_path: ${{ runner.temp }}/release_notes.md
           prerelease: ${{ contains(github.ref_name, '-') }}
@@ -230,6 +411,7 @@ jobs:
     name: Publish Signed APT & DNF GitHub Pages Repo
     needs:
       - publish
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     env:
       REPO_GPG_PRIVATE_KEY: ${{ secrets.REPO_GPG_PRIVATE_KEY }}

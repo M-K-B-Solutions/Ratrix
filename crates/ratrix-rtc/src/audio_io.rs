@@ -13,7 +13,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
@@ -52,6 +52,47 @@ pub(crate) fn stream_reopen_backoff_ms(attempt: usize) -> u64 {
     STREAM_REOPEN_BASE_DELAY_MS
         .saturating_mul(1u64 << shift)
         .min(STREAM_REOPEN_MAX_DELAY_MS)
+}
+
+/// Log the 1st xrun on a stream, then every Nth, so a glitchy device cannot flood the log.
+const XRUN_LOG_INTERVAL: u64 = 100;
+
+#[inline]
+fn is_transient_cpal_xrun(kind: cpal::ErrorKind) -> bool {
+    matches!(kind, cpal::ErrorKind::Xrun)
+}
+
+#[inline]
+fn should_log_xrun(count: u64) -> bool {
+    count == 1 || (count > 0 && count.is_multiple_of(XRUN_LOG_INTERVAL))
+}
+
+/// Shared policy for every `cpal` stream error callback in this crate.
+///
+/// An `Xrun` is a momentary glitch on a stream that is still running, so it is only counted and
+/// occasionally logged. Any other kind sets `stream_errored` so the owning I/O thread tears the
+/// stream down and reopens it (device unplug/hotplug recovery).
+///
+/// Returns `true` if recovery was scheduled, in which case the caller logs the error.
+pub(crate) fn flag_stream_error_unless_xrun(
+    kind: cpal::ErrorKind,
+    direction: &'static str,
+    xruns: &AtomicU64,
+    stream_errored: &AtomicBool,
+) -> bool {
+    if is_transient_cpal_xrun(kind) {
+        let count = xruns.fetch_add(1, Ordering::Relaxed) + 1;
+        if should_log_xrun(count) {
+            tracing::debug!(
+                direction,
+                count,
+                "cpal audio stream xrun; stream left running"
+            );
+        }
+        return false;
+    }
+    stream_errored.store(true, Ordering::Release);
+    true
 }
 
 /// Shared audio input/output device preference (`None` = `"System Default"`).
@@ -1153,6 +1194,7 @@ where
     f32: FromSample<T>,
 {
     let ch = src_channels.max(1);
+    let xruns = AtomicU64::new(0);
     device
         .build_input_stream(
             config,
@@ -1176,11 +1218,12 @@ where
                 }
             },
             move |err| {
-                stream_errored.store(true, Ordering::Release);
-                tracing::warn!(
-                    ?err,
-                    "cpal input audio stream error; scheduling fallback reopen"
-                );
+                if flag_stream_error_unless_xrun(err.kind(), "input", &xruns, &stream_errored) {
+                    tracing::warn!(
+                        ?err,
+                        "cpal input audio stream error; scheduling fallback reopen"
+                    );
+                }
             },
             None,
         )
@@ -1222,6 +1265,7 @@ fn build_output_for<T>(
 where
     T: SizedSample + FromSample<f32>,
 {
+    let xruns = AtomicU64::new(0);
     device
         .build_output_stream(
             config,
@@ -1235,11 +1279,12 @@ where
                 let _ = reader.fill_output(data);
             },
             move |err| {
-                stream_errored.store(true, Ordering::Release);
-                tracing::warn!(
-                    ?err,
-                    "cpal output audio stream error; scheduling fallback reopen"
-                );
+                if flag_stream_error_unless_xrun(err.kind(), "output", &xruns, &stream_errored) {
+                    tracing::warn!(
+                        ?err,
+                        "cpal output audio stream error; scheduling fallback reopen"
+                    );
+                }
             },
             None,
         )
@@ -1249,9 +1294,75 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        aligned_ring_samples, push_frame_aligned_samples, stream_reopen_backoff_ms,
-        PlaybackRingReader, PLAYBACK_MAX_QUEUED_MS, RING_CAPACITY_MS,
+        aligned_ring_samples, flag_stream_error_unless_xrun, is_transient_cpal_xrun,
+        push_frame_aligned_samples, should_log_xrun, stream_reopen_backoff_ms, PlaybackRingReader,
+        PLAYBACK_MAX_QUEUED_MS, RING_CAPACITY_MS,
     };
+    use cpal::ErrorKind;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    #[test]
+    fn xrun_is_transient_and_does_not_schedule_stream_recovery() {
+        assert!(is_transient_cpal_xrun(ErrorKind::Xrun));
+        for direction in ["input", "output", "soundboard-output"] {
+            let xruns = AtomicU64::new(0);
+            let stream_errored = AtomicBool::new(false);
+            for _ in 0..689 {
+                assert!(!flag_stream_error_unless_xrun(
+                    ErrorKind::Xrun,
+                    direction,
+                    &xruns,
+                    &stream_errored,
+                ));
+            }
+            assert!(!stream_errored.load(Ordering::Acquire));
+            assert_eq!(xruns.load(Ordering::Relaxed), 689);
+        }
+    }
+
+    #[test]
+    fn fatal_cpal_error_kinds_schedule_stream_recovery() {
+        for kind in [
+            ErrorKind::DeviceBusy,
+            ErrorKind::DeviceChanged,
+            ErrorKind::DeviceNotAvailable,
+            ErrorKind::HostUnavailable,
+            ErrorKind::InvalidInput,
+            ErrorKind::PermissionDenied,
+            ErrorKind::RealtimeDenied,
+            ErrorKind::ResourceExhausted,
+            ErrorKind::StreamInvalidated,
+            ErrorKind::UnsupportedConfig,
+            ErrorKind::UnsupportedOperation,
+            ErrorKind::BackendError,
+            ErrorKind::Other,
+        ] {
+            assert!(!is_transient_cpal_xrun(kind), "{kind:?}");
+            let xruns = AtomicU64::new(0);
+            let stream_errored = AtomicBool::new(false);
+            assert!(
+                flag_stream_error_unless_xrun(kind, "input", &xruns, &stream_errored),
+                "{kind:?}"
+            );
+            assert!(stream_errored.load(Ordering::Acquire), "{kind:?}");
+            assert_eq!(xruns.load(Ordering::Relaxed), 0, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn xrun_log_rate_limit_fires_on_first_and_every_hundredth() {
+        assert!(should_log_xrun(1));
+        for count in 2..=99 {
+            assert!(!should_log_xrun(count), "count {count}");
+        }
+        assert!(should_log_xrun(100));
+        for count in 101..=199 {
+            assert!(!should_log_xrun(count), "count {count}");
+        }
+        assert!(should_log_xrun(200));
+        assert!(should_log_xrun(600));
+        assert!(!should_log_xrun(689));
+    }
 
     #[test]
     fn stream_reopen_backoff_is_monotonic_and_bounded() {

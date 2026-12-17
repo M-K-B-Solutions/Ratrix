@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Native Windows support (`x86_64-pc-windows-msvc`):**
+  - MSVC build with bundled SQLite and a static (`/MT`) CRT aligned with LiveKit's `webrtc.lib`, configured in `.cargo/config.toml`.
+  - Runtime support with COM-isolated hardware probing on a dedicated thread, resilient handling of transient `cpal` `Xrun` audio errors, and main-thread system tray updates.
+  - GUI-subsystem release `ratrix.exe` (no console window) with an embedded application icon and `VERSIONINFO`.
+- **Dual-OS CI and release workflows:** CI builds and tests on Linux and Windows. Tagged releases add `ratrix-<tag>-x86_64-pc-windows-msvc.zip` next to the Linux `.tar.gz`, `.deb`, and `.rpm`, covered by a single `SHA256SUMS.txt`. The release workflow can be dry-run via `workflow_dispatch` without publishing.
+
+### Fixed
+- **Windows updater:** Standalone installs open the latest GitHub Release page instead of passing the Linux `install.sh | bash` command to `cmd.exe`, and background update helpers no longer flash a console window.
+
 ## [0.3.3] - 2026-12-16
 
 Stabilization release resolving MatrixRTC encrypted/unencrypted voice interop, multi-client call takeover, Wayland/PipeWire & NVENC screenshare reliability, 4S recovery & SAS verification UX, UI declutter with restrained semantic accents, CLI/updater fixes, and structured session diagnostics.
@@ -227,7 +237,9 @@ First public beta release of Ratrix — a pure-Rust, monochrome Matrix & MatrixR
 - **Packaging:** Arch Linux AUR (`ratrix-bin`) packaging is planned post-beta.
 - **Audit Status:** `v0.1.0-beta` has not undergone a formal third-party cryptographic audit (see [SECURITY.md](SECURITY.md)).
 
-[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.2...v0.3.3
+[0.3.2]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.2.0...v0.2.1

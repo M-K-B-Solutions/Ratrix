@@ -8,6 +8,7 @@ use std::ffi::{c_int, c_uint};
 use windows::{
     core::{s, w, Interface, GUID},
     Win32::{
+        Foundation::FreeLibrary,
         Graphics::Dxgi::{
             CreateDXGIFactory1, IDXGIFactory1, IDXGIFactory6, DXGI_ADAPTER_FLAG_SOFTWARE,
             DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
@@ -19,7 +20,7 @@ use windows::{
         },
         System::{
             Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED},
-            LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW},
+            LibraryLoader::{GetProcAddress, LoadLibraryW},
         },
     },
 };
@@ -171,9 +172,10 @@ fn probe_dxgi_gpus() -> Vec<GpuInfo> {
                     GpuClass::Other
                 } else if min_power_luid == Some(luid) && high_perf_luid != Some(luid) {
                     GpuClass::Integrated
-                } else if high_perf_luid == Some(luid) && min_power_luid != Some(luid) {
-                    GpuClass::Discrete
-                } else if vendor == GpuVendor::Nvidia || vram_mb >= 1024 {
+                } else if (high_perf_luid == Some(luid) && min_power_luid != Some(luid))
+                    || vendor == GpuVendor::Nvidia
+                    || vram_mb >= 1024
+                {
                     GpuClass::Discrete
                 } else {
                     GpuClass::Integrated
@@ -213,7 +215,10 @@ fn probe_nvenc_windows(gpus: &[GpuInfo]) -> Option<EncoderCapability> {
         };
         let proc = GetProcAddress(module, s!("NvEncodeAPIGetMaxSupportedVersion"));
         let ok = if let Some(func) = proc {
-            let typed: NvEncodeApiGetMaxSupportedVersion = std::mem::transmute(func);
+            let typed: NvEncodeApiGetMaxSupportedVersion = std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                NvEncodeApiGetMaxSupportedVersion,
+            >(func);
             let mut version: c_uint = 0;
             typed(&mut version) == 0 && version > 0
         } else {
@@ -273,7 +278,7 @@ fn probe_media_foundation_encoders(gpus: &[GpuInfo]) -> Option<EncoderCapability
             };
             let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
             let mut count: u32 = 0;
-            if MFTEnumEx(
+            let enumerated = MFTEnumEx(
                 MFT_CATEGORY_VIDEO_ENCODER,
                 MFT_ENUM_FLAG_HARDWARE,
                 None,
@@ -281,18 +286,16 @@ fn probe_media_foundation_encoders(gpus: &[GpuInfo]) -> Option<EncoderCapability
                 &mut activates,
                 &mut count,
             )
-            .is_ok()
-            {
-                if !activates.is_null() {
-                    if count > 0 {
-                        supported.push(codec);
-                        let slice = std::slice::from_raw_parts_mut(activates, count as usize);
-                        for slot in slice {
-                            drop(slot.take());
-                        }
+            .is_ok();
+            if enumerated && !activates.is_null() {
+                if count > 0 {
+                    supported.push(codec);
+                    let slice = std::slice::from_raw_parts_mut(activates, count as usize);
+                    for slot in slice {
+                        drop(slot.take());
                     }
-                    CoTaskMemFree(Some(activates.cast()));
                 }
+                CoTaskMemFree(Some(activates.cast()));
             }
         }
 

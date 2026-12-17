@@ -16,7 +16,7 @@
 
 <br />
 
-**Ratrix** is an early-stage beta (`v0.3.x`) Linux `x86_64` desktop client for **Matrix** and **MatrixRTC**, written in Rust on top of [GPUI](https://www.gpui.rs/), [`matrix-sdk`](https://github.com/matrix-org/matrix-rust-sdk), and [`livekit`](https://github.com/livekit/rust-sdks). It is under active development—expect rough edges and breaking changes.
+**Ratrix** is an early-stage beta (`v0.3.x`) desktop client for Linux and Windows (`x86_64`) for **Matrix** and **MatrixRTC**, written in Rust on top of [GPUI](https://www.gpui.rs/), [`matrix-sdk`](https://github.com/matrix-org/matrix-rust-sdk), and [`livekit`](https://github.com/livekit/rust-sdks). It is under active development—expect rough edges and breaking changes.
 
 ---
 
@@ -45,7 +45,7 @@
 
 ## Known Limitations
 
-- **Linux `x86_64` only:** Prebuilt releases and testing target Linux `x86_64` only. Experimental Windows (`WGC` + `WASAPI`) code exists in the tree, but it is untested and has no release builds; macOS is not supported.
+- **Linux first, Windows new (`x86_64` only):** Linux is the primary, most tested platform. Windows (`WGC` + `WASAPI`) support is new and has had far less real-world testing; Windows builds ship starting with the first release after `v0.3.3`. macOS is not supported.
 - **Early beta:** Expect UI and protocol edge cases, incomplete polish, and occasional regressions.
 - **Portal & PipeWire dependencies:** Screenshare and global Push-to-Talk depend on `xdg-desktop-portal` (and a compositor backend supporting `ScreenCast` / `GlobalShortcuts`) alongside PipeWire (`pipewire` + `wireplumber`).
 - **Hardware video encoding:** Currently supports **NVIDIA NVENC (H.264)** via proprietary NVIDIA drivers only. AMD/Intel GPUs and `nouveau` fall back to CPU software encoding (`OpenH264` / `libvpx`).
@@ -121,6 +121,24 @@ sudo dnf install ratrix
 ```
 
 Or download `ratrix-0.3.3-1.x86_64.rpm` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo dnf install ./ratrix-0.3.3-1.x86_64.rpm`.
+
+---
+
+## Install on Windows
+
+Available starting with the first release after `v0.3.3`.
+
+1. Download `ratrix-v<version>-x86_64-pc-windows-msvc.zip` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
+2. Optionally compare `Get-FileHash <zip>` against the matching line in `SHA256SUMS.txt`.
+3. Extract the archive and run `ratrix.exe`. There is no installer; to update, quit Ratrix and replace the folder with a newer release.
+
+To build locally, install Rust (MSVC toolchain), Visual Studio Build Tools with the C++ workload and Windows SDK, CMake, and NASM, then run:
+
+```powershell
+cargo build --release -p ratrix --locked
+```
+
+`.cargo/config.toml` enables the static CRT automatically. Do not set `RUSTFLAGS`, which would override it and break the link against LiveKit.
 
 ---
 

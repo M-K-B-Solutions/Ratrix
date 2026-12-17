@@ -1,7 +1,6 @@
 //! Root GPUI application shell, App-level ForegroundCoordinator, and window bootstrap.
 
 use std::{
-    any::Any,
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
@@ -33,6 +32,7 @@ use crate::{
         should_emit_desktop_notification, should_keep_alive_on_window_close, DesktopBridge,
         DesktopCommand, DesktopEvent, ForegroundTrayInit, RingtoneKind, StagedAttachment,
     },
+    foreground_tray::{ForegroundTraySlot, TrayUpdate},
     layouts::{
         layout_a::render_layout_a,
         layout_b::render_layout_b,
@@ -910,7 +910,8 @@ struct ForegroundCoordinator {
     session_bootstrap: SessionBootstrapInfo,
     update_status: UpdateUiStatus,
     update_bridge: Option<UpdateUiBridge>,
-    _tray_guard: Option<Box<dyn Any>>,
+    /// Main-thread tray (Windows) or forwarding stub (Linux); dropped on the foreground thread.
+    tray: ForegroundTraySlot,
 }
 
 /// Optional window dimensions and initial presentation overrides for [`run_app_with_options`].
@@ -9228,14 +9229,8 @@ fn open_or_focus_main_window(cx: &mut App) {
             match result {
                 Ok(window_handle) => {
                     coord.active_window = Some(window_handle);
-                    let unread_count = compute_unmuted_unread_total(&coord.latest_state);
-                    let logged_in = matches!(coord.latest_state.auth, AuthState::LoggedIn(_));
-                    coord.desktop_bridge.send(DesktopCommand::UpdateTray {
-                        tooltip: build_tray_tooltip(&coord.latest_state),
-                        unread_count,
-                        window_visible: true,
-                        logged_in,
-                    });
+                    let update = build_tray_update(&coord.latest_state, true);
+                    coord.tray.publish(update, &coord.desktop_bridge);
                 }
                 Err(err) => {
                     tracing::error!(?err, "Failed to open primary Ratrix GPUI window");
@@ -9263,6 +9258,15 @@ pub fn compute_unmuted_unread_total(state: &AppState) -> u32 {
 fn build_tray_tooltip(state: &AppState) -> String {
     let user = state.auth.user_id().unwrap_or("offline");
     format!("Ratrix ({user}) {}", state.e2ee.tag())
+}
+
+fn build_tray_update(state: &AppState, window_visible: bool) -> TrayUpdate {
+    TrayUpdate {
+        tooltip: build_tray_tooltip(state),
+        unread_count: compute_unmuted_unread_total(state),
+        window_visible,
+        logged_in: matches!(state.auth, AuthState::LoggedIn(_)),
+    }
 }
 
 /// Launches the foreground GPUI event loop and opens the primary Ratrix desktop window.
@@ -9340,7 +9344,10 @@ pub fn run_app_with_updater(
         ]);
         bind_text_input_keys(cx);
 
-        let tray_guard = foreground_tray_init.and_then(|init| init());
+        // Builds the Windows `!Send` tray here, on GPUI's foreground thread, where it stays.
+        let tray = ForegroundTraySlot::install(foreground_tray_init);
+        let mut desktop_bridge = desktop_bridge;
+        desktop_bridge.tray_available = tray.resolve_tray_available(desktop_bridge.tray_available);
 
         let evt_rx = ui_bridge.evt_rx.clone();
         let desktop_evt_rx = desktop_bridge.evt_rx.clone();
@@ -9368,8 +9375,18 @@ pub fn run_app_with_updater(
             session_bootstrap,
             update_status: initial_update_status.unwrap_or_default(),
             update_bridge,
-            _tray_guard: tray_guard,
+            tray,
         });
+
+        // Remove the tray icon on the foreground thread before GPUI tears down, so Windows never
+        // keeps a ghost `Shell_NotifyIconW` entry and the `!Send` handle never leaves this thread.
+        cx.on_app_quit(|cx| {
+            if cx.has_global::<ForegroundCoordinator>() {
+                cx.global_mut::<ForegroundCoordinator>().tray.shutdown();
+            }
+            async {}
+        })
+        .detach();
 
         // App-level fallbacks when window focus is `None`; view-handled actions call `cx.stop_propagation()` to stay single-fire.
         cx.on_action(|_: &ToggleQuickJump, cx| {
@@ -9452,7 +9469,7 @@ pub fn run_app_with_updater(
                 match event {
                     CoreEvent::StateChanged(next_state) => {
                         cx.update(|cx| {
-                            let (active_window, desktop_bridge) = {
+                            let active_window = {
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
                                 if matches!(next_state.auth, AuthState::LoggedOut) {
                                     coord.attached_video_streams.clear();
@@ -9462,16 +9479,13 @@ pub fn run_app_with_updater(
                                 if coord.active_window.is_none() {
                                     sync_coordinator_ringtone(coord);
                                 }
-                                (coord.active_window, coord.desktop_bridge.clone())
+                                let update = build_tray_update(
+                                    &next_state,
+                                    coord.active_window.is_some(),
+                                );
+                                coord.tray.publish(update, &coord.desktop_bridge);
+                                coord.active_window
                             };
-                            let unread_count = compute_unmuted_unread_total(&next_state);
-                            let logged_in = matches!(next_state.auth, AuthState::LoggedIn(_));
-                            desktop_bridge.send(DesktopCommand::UpdateTray {
-                                tooltip: build_tray_tooltip(&next_state),
-                                unread_count,
-                                window_visible: active_window.is_some(),
-                                logged_in,
-                            });
 
                             if let Some(handle) = active_window {
                                 let _ = handle.update(cx, |shell, window, cx| {
@@ -10172,15 +10186,7 @@ pub fn run_app_with_updater(
 
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
-                let (
-                    keep_alive,
-                    unread_count,
-                    tooltip,
-                    logged_in,
-                    ui_bridge,
-                    rtc_bridge,
-                    desktop_bridge,
-                ) = {
+                let (keep_alive, ui_bridge, rtc_bridge, desktop_bridge) = {
                     let coord = cx.global_mut::<ForegroundCoordinator>();
                     coord.active_window = None;
                     let keep_alive = should_keep_alive_on_window_close(
@@ -10188,14 +10194,12 @@ pub fn run_app_with_updater(
                         coord.desktop_bridge.tray_available,
                         coord.quitting,
                     );
-                    let unread_count = compute_unmuted_unread_total(&coord.latest_state);
-                    let tooltip = build_tray_tooltip(&coord.latest_state);
-                    let logged_in = matches!(coord.latest_state.auth, AuthState::LoggedIn(_));
+                    if keep_alive {
+                        let update = build_tray_update(&coord.latest_state, false);
+                        coord.tray.publish(update, &coord.desktop_bridge);
+                    }
                     (
                         keep_alive,
-                        unread_count,
-                        tooltip,
-                        logged_in,
                         coord.ui_bridge.clone(),
                         coord.rtc_bridge.clone(),
                         coord.desktop_bridge.clone(),
@@ -10204,12 +10208,6 @@ pub fn run_app_with_updater(
 
                 if keep_alive {
                     ui_bridge.send(CoreCommand::WipePrivateRamCache);
-                    desktop_bridge.send(DesktopCommand::UpdateTray {
-                        tooltip,
-                        unread_count,
-                        window_visible: false,
-                        logged_in,
-                    });
                 } else {
                     rtc_bridge.send(RtcViewCommand::Shutdown);
                     desktop_bridge.send(DesktopCommand::Shutdown);

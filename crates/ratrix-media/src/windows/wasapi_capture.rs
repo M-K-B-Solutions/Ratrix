@@ -259,7 +259,7 @@ fn run_wasapi_loop(
             let desired = WaveFormat::new(
                 32,
                 32,
-                &SampleType::Float,
+                SampleType::Float,
                 CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize,
                 dst_channels.count(),
                 None,
@@ -320,7 +320,7 @@ fn run_wasapi_loop(
             let desired = WaveFormat::new(
                 32,
                 32,
-                &SampleType::Float,
+                SampleType::Float,
                 src_rate as usize,
                 src_channels,
                 None,

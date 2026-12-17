@@ -9,6 +9,14 @@
 //!   and `desktop` tray/notification tasks.
 //! - Runs `ratrix-ui` (`gpui`) exclusively on the foreground main thread,
 //!   communicating over bounded `flume` channels.
+//!
+//! Release Windows builds link with the GUI subsystem so launching Ratrix never opens a console
+//! window. `--version` still prints to redirected stdout (pipes, `| Out-String`, `> file`), but an
+//! interactive console that does not redirect gets no output, since the process has no console.
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 compile_error!("Ratrix targets Linux and Windows desktop platforms only.");
@@ -70,6 +78,24 @@ where
     CliAction::RunGui
 }
 
+/// Runs `probe_fn` to completion on a short-lived `ratrix-hw-probe` thread and returns its result.
+///
+/// COM apartment state is per-thread, so MTA initialization done by the Windows probe stays off
+/// the calling thread. A panic inside `probe_fn` is re-raised on the calling thread.
+fn run_hardware_probe_isolated<F, T>(probe_fn: F) -> T
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let worker = std::thread::Builder::new()
+        .name("ratrix-hw-probe".into())
+        .spawn(probe_fn)
+        .expect("failed to spawn ratrix-hw-probe thread");
+    worker
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 fn main() {
     if let CliAction::PrintVersion(version_line) = resolve_cli_action(std::env::args()) {
         println!("{version_line}");
@@ -82,11 +108,14 @@ fn main() {
     let _ = std::fs::create_dir_all(&raw_store_dir);
     let store_dir = canonicalize_store_path(&raw_store_dir);
 
-    // Guard 3: Validate and apply persisted startup UI GPU preference strictly single-threaded
-    // BEFORE PlatformHardwareProbe::probe() loads Vulkan or spawns any background threads.
+    // Guard 3: Validate and apply persisted startup UI GPU preference strictly single-threaded,
+    // BEFORE any thread is spawned and before PlatformHardwareProbe::probe() loads Vulkan/DXGI.
+    // The probe itself then runs on a short-lived worker thread that is joined before
+    // `bg_runtime` and GPUI start: on Windows it initializes COM as MTA, which on the main thread
+    // would make GPUI's `OleInitialize` (STA) fail with RPC_E_CHANGED_MODE (0x80010106).
     let rtc_prefs = load_rtc_prefs(&store_dir);
     let applied_linux_dev_id = apply_pre_probe_startup_gpu_preference(&rtc_prefs);
-    let hardware_caps = PlatformHardwareProbe.probe();
+    let hardware_caps = run_hardware_probe_isolated(|| PlatformHardwareProbe.probe());
     let active_startup_gpu_id =
         resolve_active_startup_gpu_id(&rtc_prefs, &hardware_caps, applied_linux_dev_id);
 
@@ -208,6 +237,11 @@ fn main() {
     bg_runtime.shutdown_timeout(std::time::Duration::from_secs(5));
 }
 
+/// Pure `.rc` renderer shared with `build.rs`, compiled here only so its unit tests run.
+#[cfg(test)]
+#[path = "../build_support/windows_resource.rs"]
+mod windows_resource;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +257,16 @@ mod tests {
             resolve_cli_action(["ratrix", "-V"]),
             CliAction::PrintVersion(expected)
         );
+    }
+
+    #[test]
+    fn hardware_probe_runs_on_a_different_thread_and_returns_its_result() {
+        let caller = std::thread::current().id();
+        let (probe_thread, result) = run_hardware_probe_isolated(|| {
+            (std::thread::current().id(), "probe-result".to_owned())
+        });
+        assert_ne!(probe_thread, caller);
+        assert_eq!(result, "probe-result");
     }
 
     #[test]

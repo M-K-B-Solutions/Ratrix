@@ -4,7 +4,15 @@ on:
   push:
     branches:
       - main
+      - "feat/**"
   pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -204,17 +212,19 @@ jobs:
   linux:
     name: Linux (Ubuntu)
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
+      # sqlite is compiled in (matrix-sdk `bundled-sqlite`); Vulkan is loaded at runtime.
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libpipewire-0.3-dev libglib2.0-dev \
+            libpipewire-0.3-dev \
+            libglib2.0-dev \
             libdbus-1-dev \
             libasound2-dev \
-            libsqlite3-dev \
             libxcb1-dev \
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
@@ -222,6 +232,18 @@ jobs:
             pkg-config \
             libclang-dev \
             binutils
+
+      # webrtc-sys compiles against the hermetic libc++ shipped with LiveKit's libwebrtc,
+      # which requires clang >= 21. Ubuntu 24.04's default clang is 18.
+      - name: Install clang 21 for webrtc-sys
+        run: |
+          set -euo pipefail
+          if ! command -v clang++-21 >/dev/null; then
+            curl -fsSL https://apt.llvm.org/llvm.sh -o "${RUNNER_TEMP}/llvm.sh"
+            sudo bash "${RUNNER_TEMP}/llvm.sh" 21
+          fi
+          clang++-21 --version
+          echo "CXX=clang++-21" >> "${GITHUB_ENV}"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -231,12 +253,6 @@ jobs:
 
       - name: Check formatting
         run: cargo fmt --all -- --check
-
-      - name: Check ratrix-core without default features
-        run: cargo check -p ratrix-core --no-default-features --locked
-
-      - name: Check ratrix-rtc without default features
-        run: cargo check -p ratrix-rtc --no-default-features --locked
 
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -250,11 +266,95 @@ jobs:
       - name: Run PipeWire/WebRTC link regression test
         run: cargo test --test pipewire_webrtc_link_regression --locked
 
+      - name: Check workspace without CUDA
+        run: env -u CUDA_HOME cargo check --workspace --all-targets --locked
+
+      - name: Check ratrix-core without default features
+        run: cargo check -p ratrix-core --no-default-features --locked
+
+      - name: Check ratrix-rtc without default features
+        run: cargo check -p ratrix-rtc --no-default-features --locked
+
       - name: Build ratrix binary
         run: cargo build -p ratrix --locked
 
       - name: Verify dynamic PipeWire pw_init symbol
         run: nm -D target/debug/ratrix | grep -E '\bU pw_init\b'
 
-  # Windows CI job omitted for the Linux-scoped v0.3.0 release;
-  # Windows support is currently untested and planned post-v0.3.0.
+  windows:
+    name: Windows (MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 150
+    # INVARIANT: never set RUSTFLAGS (or CARGO_ENCODED_RUSTFLAGS) for this job or in the
+    # workflow-level env. Either one replaces the `-C target-feature=+crt-static` from
+    # .cargo/config.toml, and the link against LiveKit's /MT webrtc.lib fails with LNK2038.
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      # Must precede checkout: webrtc-sys / matrix-sdk paths can exceed 260 characters.
+      - name: Enable Git long paths
+        run: git config --global core.longpaths true
+
+      - uses: actions/checkout@v4
+
+      - name: Assert RUSTFLAGS is unset
+        run: |
+          if ($env:RUSTFLAGS -or $env:CARGO_ENCODED_RUSTFLAGS) {
+            throw "RUSTFLAGS/CARGO_ENCODED_RUSTFLAGS is set and would override +crt-static"
+          }
+
+      # aws-lc-sys assembles with NASM on x86_64 MSVC. MSVC, CMake and the Windows SDK
+      # (fxc.exe for gpui's release shaders) come with the runner image.
+      - name: Ensure NASM is available
+        run: |
+          if (Get-Command nasm -ErrorAction SilentlyContinue) { nasm -v; exit 0 }
+          $dir = "$env:ProgramFiles\NASM"
+          if (-not (Test-Path "$dir\nasm.exe")) {
+            choco install nasm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install nasm failed ($LASTEXITCODE)" }
+          }
+          if (-not (Test-Path "$dir\nasm.exe")) { throw "nasm.exe not found in $dir" }
+          $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        run: cargo build --release -p ratrix --locked
+
+      # Release ratrix.exe uses the GUI subsystem (no console). Keep the pipe: piping a GUI-subsystem
+      # exe makes PowerShell redirect its stdout and wait for exit, so output and $LASTEXITCODE
+      # stay reliable. A bare `& ratrix.exe --version` would print nothing and not wait.
+      - name: Smoke-test ratrix.exe --version
+        run: |
+          $out = (& .\target\release\ratrix.exe --version 2>&1 | Out-String)
+          $code = $LASTEXITCODE
+          Write-Host $out
+          if ($code -ne 0) { throw "ratrix.exe --version exited with code $code" }
+          if ($out -notmatch 'ratrix') { throw "ratrix.exe --version output does not contain 'ratrix'" }
+
+      - name: Verify ratrix.exe GUI subsystem and embedded VERSIONINFO
+        run: |
+          $exe = (Resolve-Path .\target\release\ratrix.exe).Path
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          # Signature (4) + COFF header (20) + OptionalHeader.Subsystem offset (68, PE32 and PE32+).
+          $subsystem = [BitConverter]::ToUInt16($bytes, $peOffset + 24 + 68)
+          if ($subsystem -ne 2) { throw "ratrix.exe PE subsystem is $subsystem, expected 2 (IMAGE_SUBSYSTEM_WINDOWS_GUI)" }
+          $expected = ((& $exe --version 2>&1 | Out-String).Trim() -replace '^ratrix\s+', '')
+          $info = (Get-Item $exe).VersionInfo
+          Write-Host "ProductName=$($info.ProductName) ProductVersion=$($info.ProductVersion) FileVersion=$($info.FileVersion)"
+          if ($info.ProductName -ne 'Ratrix') { throw "VERSIONINFO ProductName '$($info.ProductName)' != 'Ratrix' (resource not embedded?)" }
+          if ($info.ProductVersion -ne $expected) { throw "VERSIONINFO ProductVersion '$($info.ProductVersion)' != '$expected'" }
+          if ($info.OriginalFilename -ne 'ratrix.exe') { throw "VERSIONINFO OriginalFilename '$($info.OriginalFilename)' != 'ratrix.exe'" }

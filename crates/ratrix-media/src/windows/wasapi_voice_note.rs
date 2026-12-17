@@ -127,7 +127,7 @@ fn run_wasapi_voice_note_loop(
     let desired = WaveFormat::new(
         32,
         32,
-        &SampleType::Float,
+        SampleType::Float,
         src_rate as usize,
         src_channels,
         None,
