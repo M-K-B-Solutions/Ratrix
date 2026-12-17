@@ -11,6 +11,7 @@ compile_error!("Ratrix targets Linux and Windows desktop platforms only.");
 pub mod components;
 pub mod composer_state;
 pub mod desktop_bridge;
+pub mod foreground_tray;
 pub mod inline_content;
 pub mod layouts;
 pub mod media_assets;
@@ -28,6 +29,9 @@ pub use desktop_bridge::{
     create_desktop_bridge, DesktopBridge, DesktopCommand, DesktopEvent, DesktopWorkerEndpoints,
     ForegroundTrayInit, StagedAttachment, MAX_DROPPED_ATTACHMENTS_PER_BATCH,
     MAX_STAGED_ATTACHMENT_BYTES,
+};
+pub use foreground_tray::{
+    ForegroundTray, ForegroundTraySlot, TrayPublishOutcome, TrayUpdate, TrayVisual, TrayVisualDelta,
 };
 pub use modals::settings_modal::SettingsTab;
 pub use rtc_bridge::{

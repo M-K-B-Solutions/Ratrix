@@ -5,7 +5,6 @@
 //! Windows (`tray-icon` + `notify-rust`) and communicates exclusively via bounded `flume` channels.
 
 use std::{
-    any::Any,
     io::Cursor,
     path::{Path, PathBuf},
     sync::Arc,
@@ -65,9 +64,9 @@ pub struct NormalizedClipboardImage {
     pub height: u32,
 }
 
-/// Opaque main-thread tray guard initializer (used on Windows to register `Shell_NotifyIconW`
-/// directly on GPUI's Win32 message pump without `tokio` or `unsafe` in workspace crates).
-pub type ForegroundTrayInit = Box<dyn FnOnce() -> Option<Box<dyn Any>>>;
+/// Main-thread tray initializer (used on Windows to register `Shell_NotifyIconW` directly on
+/// GPUI's Win32 message pump without `tokio` or `unsafe` in workspace crates).
+pub use crate::foreground_tray::ForegroundTrayInit;
 
 /// Kind of synthesized desktop call ringtone played via [`DesktopMediaHost`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

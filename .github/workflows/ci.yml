@@ -333,6 +333,9 @@ jobs:
       - name: Build release binary
         run: cargo build --release -p ratrix --locked
 
+      # Release ratrix.exe uses the GUI subsystem (no console). Keep the pipe: piping a GUI-subsystem
+      # exe makes PowerShell redirect its stdout and wait for exit, so output and $LASTEXITCODE
+      # stay reliable. A bare `& ratrix.exe --version` would print nothing and not wait.
       - name: Smoke-test ratrix.exe --version
         run: |
           $out = (& .\target\release\ratrix.exe --version 2>&1 | Out-String)
@@ -340,3 +343,18 @@ jobs:
           Write-Host $out
           if ($code -ne 0) { throw "ratrix.exe --version exited with code $code" }
           if ($out -notmatch 'ratrix') { throw "ratrix.exe --version output does not contain 'ratrix'" }
+
+      - name: Verify ratrix.exe GUI subsystem and embedded VERSIONINFO
+        run: |
+          $exe = (Resolve-Path .\target\release\ratrix.exe).Path
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          # Signature (4) + COFF header (20) + OptionalHeader.Subsystem offset (68, PE32 and PE32+).
+          $subsystem = [BitConverter]::ToUInt16($bytes, $peOffset + 24 + 68)
+          if ($subsystem -ne 2) { throw "ratrix.exe PE subsystem is $subsystem, expected 2 (IMAGE_SUBSYSTEM_WINDOWS_GUI)" }
+          $expected = ((& $exe --version 2>&1 | Out-String).Trim() -replace '^ratrix\s+', '')
+          $info = (Get-Item $exe).VersionInfo
+          Write-Host "ProductName=$($info.ProductName) ProductVersion=$($info.ProductVersion) FileVersion=$($info.FileVersion)"
+          if ($info.ProductName -ne 'Ratrix') { throw "VERSIONINFO ProductName '$($info.ProductName)' != 'Ratrix' (resource not embedded?)" }
+          if ($info.ProductVersion -ne $expected) { throw "VERSIONINFO ProductVersion '$($info.ProductVersion)' != '$expected'" }
+          if ($info.OriginalFilename -ne 'ratrix.exe') { throw "VERSIONINFO OriginalFilename '$($info.OriginalFilename)' != 'ratrix.exe'" }

@@ -9,6 +9,14 @@
 //!   and `desktop` tray/notification tasks.
 //! - Runs `ratrix-ui` (`gpui`) exclusively on the foreground main thread,
 //!   communicating over bounded `flume` channels.
+//!
+//! Release Windows builds link with the GUI subsystem so launching Ratrix never opens a console
+//! window. `--version` still prints to redirected stdout (pipes, `| Out-String`, `> file`), but an
+//! interactive console that does not redirect gets no output, since the process has no console.
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 compile_error!("Ratrix targets Linux and Windows desktop platforms only.");
@@ -228,6 +236,11 @@ fn main() {
     drop(matrix_backend);
     bg_runtime.shutdown_timeout(std::time::Duration::from_secs(5));
 }
+
+/// Pure `.rc` renderer shared with `build.rs`, compiled here only so its unit tests run.
+#[cfg(test)]
+#[path = "../build_support/windows_resource.rs"]
+mod windows_resource;
 
 #[cfg(test)]
 mod tests {

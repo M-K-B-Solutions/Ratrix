@@ -1,17 +1,17 @@
 //! Windows `Shell_NotifyIconW` system tray (`tray-icon`) & WinRT toast notifications (`notify-rust`).
 //!
 //! Zero `unsafe` code: attaches to GPUI's existing Win32 message pump via `ForegroundTrayInit`.
+//! The `!Send` `TrayIcon` is built, updated (`ForegroundTray::apply`), and dropped exclusively on
+//! GPUI's foreground thread by `ratrix_ui::ForegroundTraySlot`; it never crosses into Tokio.
 
-use std::{
-    any::Any,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
 };
 
 use ratrix_ui::{
-    create_desktop_bridge, DesktopBridge, DesktopCommand, DesktopEvent, ForegroundTrayInit,
+    create_desktop_bridge, DesktopBridge, DesktopCommand, DesktopEvent, ForegroundTray,
+    ForegroundTrayInit, TrayVisual, TrayVisualDelta,
 };
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
@@ -23,8 +23,48 @@ use crate::desktop::{
     media_host::DesktopMediaHost,
 };
 
-struct WindowsTrayGuard {
-    _tray_icon: TrayIcon,
+/// Main-thread owner of the `Shell_NotifyIconW` entry. Dropping it removes the icon.
+struct WindowsForegroundTray {
+    tray_icon: TrayIcon,
+    active: Arc<AtomicBool>,
+}
+
+impl ForegroundTray for WindowsForegroundTray {
+    fn apply(&mut self, delta: TrayVisualDelta<'_>) {
+        if let Some(tooltip) = delta.tooltip {
+            if let Err(err) = self.tray_icon.set_tooltip(Some(tooltip)) {
+                tracing::debug!(?err, "Failed to update Windows tray tooltip");
+            }
+        }
+        if let Some(has_unread) = delta.has_unread {
+            match build_tray_icon(has_unread) {
+                Ok(icon) => {
+                    if let Err(err) = self.tray_icon.set_icon(Some(icon)) {
+                        tracing::debug!(?err, "Failed to update Windows tray icon");
+                    }
+                }
+                Err(err) => tracing::warn!(?err, "Failed to build Windows tray icon"),
+            }
+        }
+    }
+}
+
+impl Drop for WindowsForegroundTray {
+    fn drop(&mut self) {
+        // Stop forwarding clicks and release the handlers' `evt_tx` clones before the
+        // `TrayIcon` field drops (which issues `NIM_DELETE`).
+        self.active.store(false, Ordering::Release);
+        TrayIconEvent::set_event_handler(None::<fn(TrayIconEvent)>);
+        MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+    }
+}
+
+fn build_tray_icon(has_unread: bool) -> Result<Icon, tray_icon::BadIcon> {
+    Icon::from_rgba(
+        generate_rgba32(has_unread),
+        TRAY_ICON_SIZE as u32,
+        TRAY_ICON_SIZE as u32,
+    )
 }
 
 pub fn start_windows_host(
@@ -50,11 +90,9 @@ pub fn start_windows_host(
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&quit_item);
 
-        let icon = match Icon::from_rgba(
-            generate_rgba32(false),
-            TRAY_ICON_SIZE as u32,
-            TRAY_ICON_SIZE as u32,
-        ) {
+        // Must match `TrayVisual::initial()`: the slot diffs every later update against it.
+        let initial = TrayVisual::initial();
+        let icon = match build_tray_icon(initial.has_unread) {
             Ok(i) => i,
             Err(err) => {
                 tracing::warn!(?err, "Failed to build Windows tray icon");
@@ -64,7 +102,7 @@ pub fn start_windows_host(
 
         let tray_icon = match TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("Ratrix")
+            .with_tooltip(&initial.tooltip)
             .with_icon(icon)
             .build()
         {
@@ -108,9 +146,10 @@ pub fn start_windows_host(
             }
         }));
 
-        Some(Box::new(WindowsTrayGuard {
-            _tray_icon: tray_icon,
-        }) as Box<dyn Any>)
+        Some(Box::new(WindowsForegroundTray {
+            tray_icon,
+            active: active_for_init,
+        }) as Box<dyn ForegroundTray>)
     });
 
     let evt_tx_media = endpoints.evt_tx.clone();
@@ -118,7 +157,9 @@ pub fn start_windows_host(
         let mut media_host = DesktopMediaHost::new(evt_tx_media);
         while let Ok(cmd) = endpoints.cmd_rx.recv_async().await {
             match cmd {
-                // TODO(windows-tray-p4): Dispatch tooltip & unread-dot updates onto the GPUI foreground thread.
+                // Tooltip & unread-dot updates are applied synchronously on GPUI's foreground
+                // thread by `ForegroundTraySlot` (the `TrayIcon` is `!Send`), which never forwards
+                // them here while a foreground tray is installed.
                 DesktopCommand::UpdateTray { .. } => {}
                 DesktopCommand::SendNotification {
                     room_name,

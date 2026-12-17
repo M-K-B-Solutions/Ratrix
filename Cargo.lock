@@ -7102,6 +7102,7 @@ name = "ratrix"
 version = "0.3.3"
 dependencies = [
  "dirs 5.0.1",
+ "embed-resource",
  "flume",
  "getrandom 0.3.4",
  "keyring",

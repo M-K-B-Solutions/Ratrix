@@ -44,3 +44,10 @@ winreg = "0.56"
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# Unconditional on purpose: `[target.'cfg(..)'.build-dependencies]` is matched against the
+# *host*, which would drop it for cargo-xwin (Linux host -> MSVC target). `build.rs` returns
+# early unless `CARGO_CFG_TARGET_OS == "windows"`. Same version GPUI already locks for its manifest.
+[build-dependencies]
+embed-resource = "3.0"
+
