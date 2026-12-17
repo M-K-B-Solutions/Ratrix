@@ -32,6 +32,41 @@ pub fn flatpak_update_command(flatpak_id: Option<&str>) -> String {
 /// Minimum interval between automatic network checks (24 hours).
 pub const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
+/// Operating system an update action is built for. Passed explicitly so both branches are
+/// unit-testable from either host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetOs {
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    Linux,
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    Windows,
+}
+
+impl TargetOs {
+    #[cfg(target_os = "linux")]
+    pub const fn current() -> Self {
+        Self::Linux
+    }
+
+    #[cfg(target_os = "windows")]
+    pub const fn current() -> Self {
+        Self::Windows
+    }
+}
+
+/// What `[UPDATE]` does, beyond the UI copying the update command to the clipboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateLaunch {
+    /// Open a terminal that runs the command after the user confirms.
+    Terminal(String),
+    /// Open a fixed URL in the default browser. Nothing is executed.
+    OpenUrl(&'static str),
+}
+
+/// Human-facing page for the latest release; the manual update path on Windows.
+pub const GITHUB_LATEST_RELEASE_PAGE_URL: &str =
+    "https://github.com/M-K-B-Solutions/Ratrix/releases/latest";
+
 /// Detected installation source used to tailor the update command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallMethod {
@@ -66,20 +101,44 @@ impl InstallMethod {
 
     /// Exact shell command to update Ratrix for this installation method.
     pub fn update_command(&self) -> String {
+        self.update_command_for(TargetOs::current())
+    }
+
+    /// Action taken when the user clicks `[UPDATE]` on `os`.
+    pub fn launch_action_for(&self, os: TargetOs) -> UpdateLaunch {
+        match (self, os) {
+            (Self::StandaloneBinary, TargetOs::Windows) => {
+                UpdateLaunch::OpenUrl(GITHUB_LATEST_RELEASE_PAGE_URL)
+            }
+            _ => UpdateLaunch::Terminal(self.update_command_for(os)),
+        }
+    }
+
+    /// [`Self::update_command`] for an explicit target OS.
+    pub fn update_command_for(&self, os: TargetOs) -> String {
         match self {
-            Self::GitSource { repo_dir } => format!(
-                "cd {} && git fetch --tags && git pull --ff-only && cargo build --release --locked",
-                shell_quote_path(repo_dir)
-            ),
+            Self::GitSource { repo_dir } => {
+                let cd = match os {
+                    TargetOs::Linux => format!("cd {}", shell_quote_path(repo_dir)),
+                    // cmd.exe does not treat `'` as a quote, and needs `/d` to change drives.
+                    // `"` cannot occur in a Windows path, so no escaping is needed.
+                    TargetOs::Windows => format!("cd /d \"{}\"", repo_dir.display()),
+                };
+                format!("{cd} && git fetch --tags && git pull --ff-only && cargo build --release --locked")
+            }
             Self::Apt => "sudo apt update && sudo apt install --only-upgrade ratrix".to_owned(),
             Self::Dnf => "sudo dnf upgrade ratrix".to_owned(),
             Self::PacmanAur => "yay -Syu ratrix-bin".to_owned(),
             Self::Flatpak => flatpak_update_command(env::var("FLATPAK_ID").ok().as_deref()),
             Self::Nix => "nix profile upgrade ratrix".to_owned(),
-            Self::StandaloneBinary => {
-                "curl -fsSL https://raw.githubusercontent.com/M-K-B-Solutions/Ratrix/main/assets/linux/install.sh | bash"
-                    .to_owned()
-            }
+            Self::StandaloneBinary => match os {
+                TargetOs::Linux => {
+                    "curl -fsSL https://raw.githubusercontent.com/M-K-B-Solutions/Ratrix/main/assets/linux/install.sh | bash"
+                        .to_owned()
+                }
+                // No installer on Windows: the user downloads the release `.zip`.
+                TargetOs::Windows => GITHUB_LATEST_RELEASE_PAGE_URL.to_owned(),
+            },
         }
     }
 }
@@ -386,6 +445,21 @@ fn extract_header_ci(headers_raw: &str, name: &str) -> Option<String> {
     None
 }
 
+/// Builds a [`Command`] for a helper process that must not show a console of its own.
+/// Release `ratrix.exe` uses the GUI subsystem, so without `CREATE_NO_WINDOW` Windows
+/// allocates a visible console for every console child such as `curl.exe`.
+fn background_command(program: &str) -> Command {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Checks GitHub Releases using `curl` with `ETag` and 24-hour cache throttling.
 pub fn check_for_updates_sync(
     cache_path: &Path,
@@ -403,7 +477,7 @@ pub fn check_for_updates_sync(
         ));
     }
 
-    let mut cmd = Command::new("curl");
+    let mut cmd = background_command("curl");
     cmd.args([
         "-sS",
         "-i",
@@ -580,18 +654,77 @@ pub fn launch_terminal_with_confirmation(cmd: &str) -> bool {
     false
 }
 
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_UPDATE_CMD_ENV: &str = "RATRIX_UPDATE_CMD";
+
+#[cfg(any(target_os = "windows", test))]
+struct WindowsTerminalLaunch {
+    args: Vec<String>,
+    envs: Vec<(&'static str, String)>,
+}
+
+/// Builds the `cmd.exe` invocation for the Windows confirmation prompt.
+///
+/// `cmd` never appears on the command line, which two `cmd.exe` instances parse: text there
+/// containing `&&`, `|`, `>` etc. would run before the `pause`. It travels in an environment
+/// variable instead. `!VAR!` (delayed expansion) is substituted after operators are parsed, so
+/// `echo` prints it literally, and after the `pause` a child `cmd.exe /C` parses and runs it.
+#[cfg(any(target_os = "windows", test))]
+fn windows_terminal_launch(cmd: &str) -> WindowsTerminalLaunch {
+    let var = WINDOWS_UPDATE_CMD_ENV;
+    let prompt_cmd = format!(
+        "echo Ratrix Update & echo. & echo Command copied to clipboard: & echo   !{var}! & echo. & pause & cmd.exe /C !{var}!"
+    );
+    WindowsTerminalLaunch {
+        args: [
+            "/C",
+            "start",
+            "Ratrix Update",
+            "cmd.exe",
+            "/V:ON",
+            "/K",
+            &prompt_cmd,
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        envs: vec![(var, cmd.to_owned())],
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn launch_terminal_with_confirmation(cmd: &str) -> bool {
-    let prompt_cmd = format!(
-        "echo Ratrix Update & echo. & echo Command copied to clipboard: & echo   {cmd} & echo. & pause & {cmd}"
-    );
-    Command::new("cmd.exe")
-        .args(["/C", "start", "Ratrix Update", "cmd.exe", "/K", &prompt_cmd])
+    let launch = windows_terminal_launch(cmd);
+    background_command("cmd.exe")
+        .args(&launch.args)
+        .envs(launch.envs)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .is_ok()
+}
+
+/// Opens `url` in the default browser. Returns `true` if the opener was spawned.
+fn open_url_in_browser(url: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    let opener = "xdg-open";
+    #[cfg(target_os = "windows")]
+    let opener = "explorer.exe";
+
+    Command::new(opener)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+fn launch_update(action: &UpdateLaunch) -> bool {
+    match action {
+        UpdateLaunch::Terminal(cmd) => launch_terminal_with_confirmation(cmd),
+        UpdateLaunch::OpenUrl(url) => open_url_in_browser(url),
+    }
 }
 
 /// Starts the background update-check actor and returns the initial UI status + bridge.
@@ -603,6 +736,7 @@ pub fn start_updater_host(
     let current_version = env!("CARGO_PKG_VERSION").to_owned();
     let install_method = detect_install_method();
     let update_command = install_method.update_command();
+    let launch_action = install_method.launch_action_for(TargetOs::current());
     let cache_path = resolve_update_cache_path();
 
     let mut initial_status = UpdateUiStatus {
@@ -689,12 +823,10 @@ pub fn start_updater_host(
                         .await;
                 }
                 UpdateUiCommand::LaunchTerminalUpdate => {
-                    let cmd_to_run = actor_status.update_command.clone();
-                    let launched = tokio::task::spawn_blocking(move || {
-                        launch_terminal_with_confirmation(&cmd_to_run)
-                    })
-                    .await
-                    .unwrap_or(false);
+                    let action = launch_action.clone();
+                    let launched = tokio::task::spawn_blocking(move || launch_update(&action))
+                        .await
+                        .unwrap_or(false);
                     let _ = evt_tx
                         .send_async(UpdateUiEvent::TerminalLaunchResult {
                             launched,
@@ -780,7 +912,7 @@ mod tests {
             repo_dir: PathBuf::from("/tmp/my 'repo'/ratrix"),
         };
         assert_eq!(
-            git.update_command(),
+            git.update_command_for(TargetOs::Linux),
             "cd '/tmp/my '\\''repo'\\''/ratrix' && git fetch --tags && git pull --ff-only && cargo build --release --locked"
         );
         assert_eq!(
@@ -823,7 +955,7 @@ mod tests {
             "nix profile upgrade ratrix"
         );
         assert_eq!(
-            InstallMethod::StandaloneBinary.update_command(),
+            InstallMethod::StandaloneBinary.update_command_for(TargetOs::Linux),
             "curl -fsSL https://raw.githubusercontent.com/M-K-B-Solutions/Ratrix/main/assets/linux/install.sh | bash"
         );
 
@@ -847,6 +979,134 @@ mod tests {
             terminal_launch_args("wezterm", "echo hi"),
             vec!["start", "--", "sh", "-c", "echo hi"]
         );
+    }
+
+    #[test]
+    fn windows_standalone_update_command_never_runs_the_linux_installer() {
+        let cmd = InstallMethod::StandaloneBinary.update_command_for(TargetOs::Windows);
+        assert!(!cmd.contains("install.sh"), "{cmd}");
+        assert!(!cmd.contains("| bash"), "{cmd}");
+        assert_eq!(
+            cmd,
+            "https://github.com/M-K-B-Solutions/Ratrix/releases/latest"
+        );
+    }
+
+    #[test]
+    fn windows_standalone_update_opens_the_release_page_instead_of_a_terminal() {
+        assert_eq!(
+            InstallMethod::StandaloneBinary.launch_action_for(TargetOs::Windows),
+            UpdateLaunch::OpenUrl("https://github.com/M-K-B-Solutions/Ratrix/releases/latest")
+        );
+    }
+
+    #[test]
+    fn linux_update_actions_stay_terminal_commands() {
+        let cases = [
+            (
+                InstallMethod::StandaloneBinary,
+                "curl -fsSL https://raw.githubusercontent.com/M-K-B-Solutions/Ratrix/main/assets/linux/install.sh | bash",
+            ),
+            (
+                InstallMethod::Apt,
+                "sudo apt update && sudo apt install --only-upgrade ratrix",
+            ),
+            (InstallMethod::Dnf, "sudo dnf upgrade ratrix"),
+            (InstallMethod::PacmanAur, "yay -Syu ratrix-bin"),
+        ];
+        for (method, expected) in cases {
+            assert_eq!(method.update_command_for(TargetOs::Linux), expected);
+            assert_eq!(
+                method.launch_action_for(TargetOs::Linux),
+                UpdateLaunch::Terminal(expected.to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn git_source_path_quoting_matches_the_target_shell() {
+        let windows = InstallMethod::GitSource {
+            repo_dir: PathBuf::from(r"D:\My Code & Tools\ratrix"),
+        }
+        .update_command_for(TargetOs::Windows);
+        assert_eq!(
+            windows,
+            r#"cd /d "D:\My Code & Tools\ratrix" && git fetch --tags && git pull --ff-only && cargo build --release --locked"#
+        );
+        assert!(!windows.contains('\''));
+
+        let linux = InstallMethod::GitSource {
+            repo_dir: PathBuf::from("/home/user/My Code & Tools/ratrix"),
+        }
+        .update_command_for(TargetOs::Linux);
+        assert_eq!(
+            linux,
+            "cd '/home/user/My Code & Tools/ratrix' && git fetch --tags && git pull --ff-only && cargo build --release --locked"
+        );
+    }
+
+    #[test]
+    fn windows_confirmation_displays_git_source_command_without_parsing_it() {
+        let cmd = InstallMethod::GitSource {
+            repo_dir: PathBuf::from(r"C:\src\ratrix"),
+        }
+        .update_command_for(TargetOs::Windows);
+        assert!(cmd.contains(" && git pull --ff-only && cargo build"));
+
+        let launch = windows_terminal_launch(&cmd);
+        let line = launch.args.join(" ");
+        let (before_pause, _) = line.split_once(" pause ").expect("must pause");
+
+        // Anything from the command that reaches cmd.exe's parser here can run unconfirmed.
+        for fragment in ["&&", "git fetch", "git pull", "cargo build"] {
+            assert!(
+                !before_pause.contains(fragment),
+                "`{fragment}` reaches cmd.exe before the pause: {before_pause}"
+            );
+        }
+        // Delayed expansion substitutes the value only after operators have been parsed.
+        assert!(launch.args.contains(&"/V:ON".to_owned()));
+        assert!(before_pause.contains("echo   !RATRIX_UPDATE_CMD!"));
+        assert_eq!(launch.envs, vec![(WINDOWS_UPDATE_CMD_ENV, cmd)]);
+
+        // The command line is constant: no command text can alter it.
+        for hostile in [
+            "a && b",
+            "a | b",
+            "a & b",
+            "a > b",
+            "a < b",
+            "a ^& b",
+            "a \" & b",
+            "a %PATH% & b",
+        ] {
+            let other = windows_terminal_launch(hostile);
+            assert_eq!(other.args, launch.args, "{hostile}");
+            assert_eq!(
+                other.envs,
+                vec![(WINDOWS_UPDATE_CMD_ENV, hostile.to_owned())]
+            );
+        }
+    }
+
+    // `Command` does not expose its creation flags and the flash is only visible on a real
+    // Windows desktop, so this pins the call sites to the helper that sets the flag.
+    #[test]
+    fn background_update_subprocesses_suppress_the_console_window() {
+        let src = include_str!("updater.rs");
+        let prod = &src[..src.find("mod tests {").expect("test module marker")];
+        for program in ["curl", "cmd.exe"] {
+            assert!(
+                prod.contains(&format!("background_command(\"{program}\")")),
+                "{program} must be spawned through background_command"
+            );
+            assert!(
+                !prod.contains(&format!("Command::new(\"{program}\")")),
+                "{program} must not be spawned with a bare Command::new"
+            );
+        }
+        assert!(prod.contains("const CREATE_NO_WINDOW: u32 = 0x0800_0000;"));
+        assert!(prod.contains("cmd.creation_flags(CREATE_NO_WINDOW);"));
     }
 
     #[test]
