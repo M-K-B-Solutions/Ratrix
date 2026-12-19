@@ -101,9 +101,10 @@ webrtc-sys-build = { path = "vendor/webrtc-sys-build" }
 # decoding or encoding, and hardware codec creation falls back cleanly to software.
 # Exact copy of the locked 0.4.0 release; diff documented in vendor/webrtc-sys/RATRIX_PATCH.md.
 webrtc-sys = { path = "vendor/webrtc-sys" }
-# GPUI Linux idle-footprint patches (P02 D-2): Vulkan-first wgpu backend selection with the
-# upstream Vulkan+GL path as fallback, and a 4-thread cap on the background `Worker` pool.
-# Exact copies of the locked 0.3.0 releases; diffs are documented in each crate's RATRIX_PATCH.md.
+# GPUI patches: Linux Vulkan-first wgpu backend selection (P02 D-2), direct upload & idle-expiring
+# video texture pool in `wgpu_atlas.rs` (P10), and a 4-thread cap on the Linux background `Worker`
+# pool (P02 D-2). Exact copies of the locked 0.3.0 releases; diffs are documented in each crate's
+# RATRIX_PATCH.md.
 gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
 gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
 

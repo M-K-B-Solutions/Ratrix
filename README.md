@@ -165,7 +165,7 @@ Install the Rust stable toolchain (`rustup`) and the native Linux build dependen
   ```bash
   sudo apt-get update && sudo apt-get install -y --no-install-recommends \
     build-essential libpipewire-0.3-dev libglib2.0-dev libdbus-1-dev libasound2-dev \
-    libsqlite3-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+    libva-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
     libfontconfig1-dev pkg-config libclang-dev binutils
   ```
 - **Fedora (`dnf`):**

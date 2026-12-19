@@ -47,6 +47,8 @@ Full specification reference: `@docs/SPEC.md`
   `cargo check -p ratrix-rtc --no-default-features --locked`
 - Strict lints:
   `cargo clippy --workspace --all-targets -- -D warnings`
+- Windows MSVC pre-flight from Linux (`cargo-xwin`):
+  `scripts/check-windows.sh` (or `scripts/check-windows.sh --clippy`)
 
 ### 2. Unit & Cross-Crate Integration Suites
 - Full workspace test suite:
@@ -55,7 +57,7 @@ Full specification reference: `@docs/SPEC.md`
   - `cargo test -p ratrix-integration-tests --test pipewire_webrtc_link_regression --locked`
   - `cargo test -p ratrix-integration-tests --test v020_feature_matrix --locked`
   - `cargo test -p ratrix-integration-tests --test v030_feature_matrix --locked`
-  - `tests/v031_feature_matrix.rs` (for `v0.3.1+` regressions once added)
+  - `cargo test -p ratrix-integration-tests --test v031_feature_matrix --locked`
 
 ### 3. Live Matrix + LiveKit Local Stack (`scripts/local_test_stack.py`)
 - Offline deterministic harness check:

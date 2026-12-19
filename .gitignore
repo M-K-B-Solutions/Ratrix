@@ -7,13 +7,7 @@
 cargo-timing*.html
 flamegraph.svg
 
-# Flatpak local build outputs
-packaging/flatpak/builddir/
-packaging/flatpak/repo/
-packaging/flatpak/.flatpak-builder/
-*.flatpak
-
-# Linux packaging, GitHub Pages, AUR & release outputs
+# Linux packaging, GitHub Pages & release outputs
 dist/
 gh-pages-dist/
 *.deb
@@ -25,14 +19,6 @@ gh-pages-dist/
 *.msi
 *.sha256
 SHA256SUMS.txt
-packaging/aur/pkg/
-packaging/aur/src/
-*.pkg.tar.*
-
-# Nix
-result
-result-*
-.direnv/
 
 # Secrets, keys & environment files (defense-in-depth)
 *.asc

@@ -2,7 +2,7 @@
 
 ## Beta Security Disclaimer
 
-Ratrix `v0.3.0` is a solo open-source release. **It has not yet undergone a formal third-party cryptographic or security audit.** While Ratrix delegates core Matrix cryptography and transport primitives to audited upstream libraries (`matrix-sdk`, `vodozemac`, `rustls`, `livekit`) and enforces strict validation boundaries in application code, please evaluate your threat model accordingly before relying on it for high-risk communications.
+Ratrix `v0.4.0` is a solo open-source release covering Linux (Wayland/X11 + PipeWire) and native Windows (WGC + WASAPI). **It has not yet undergone a formal third-party cryptographic or security audit.** While Ratrix delegates core Matrix cryptography and transport primitives to audited upstream libraries (`matrix-sdk`, `vodozemac`, `rustls`, `livekit`) and enforces strict validation boundaries in application code, please evaluate your threat model accordingly before relying on it for high-risk communications.
 
 ---
 
@@ -22,9 +22,9 @@ Ratrix is engineered around defense-in-depth and strict separation between UI re
 
 ---
 
-## Dependency Security Notes (`v0.3.0`)
+## Dependency Security Notes (`v0.4.0`)
 
-- **Dynamic Host SQLite Linking (`libsqlite3-sys 0.39.1`):** Locked builds resolve `libsqlite3-sys 0.39.1` via `matrix-sdk-sqlite 0.20.0` (updating past `0.38.2` / `RUSTSEC-2026-0459`). In addition, Ratrix does **not** enable `libsqlite3-sys`'s `bundled` feature on Linux; Linux builds link dynamically against the host operating system's `libsqlite3.so` via `pkg-config` (`libsqlite3-dev`). Keep your Linux distribution's `sqlite` package up to date.
+- **Bundled SQLite (`libsqlite3-sys 0.39.1`):** Ratrix enables `matrix-sdk`'s `bundled-sqlite` feature in root `Cargo.toml`, so SQLite is compiled directly into the binary rather than linked dynamically against a host `libsqlite3.so`. Locked builds resolve `libsqlite3-sys 0.39.1` via `matrix-sdk-sqlite 0.20.0` (updating past `0.38.2` / `RUSTSEC-2026-0459`). Keep Ratrix itself updated to pick up SQLite security fixes.
 - **Eliminated `grid` (`CVE-2026-42199`):** Upgrading to `gpui 0.3.0` and `taffy 0.16.1` completely removed the `grid` crate from `Cargo.lock`.
 
 ---

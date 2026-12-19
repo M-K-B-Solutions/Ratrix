@@ -2,10 +2,10 @@
 
 Thank you for your interest in contributing to Ratrix! Please read the workspace invariants and verification steps below before opening a pull request.
 
-## Scope Notice (`v0.3.0`)
+## Scope Notice (`v0.4.0`)
 
-- **Linux (Wayland/X11 + PipeWire)** is the verified and actively tested target for `v0.3.0`.
-- **Windows (WGC + WASAPI)** has not been tested yet and is planned post-`v0.3.0`. Keep Windows code clean where it already exists, and do not introduce broken cross-platform abstractions or untested platform claims.
+- **Linux (Wayland/X11 + PipeWire)** is the primary target for `v0.4.0`.
+- **Windows (WGC + WASAPI)** is supported natively in `v0.4.0`, built and verified on MSVC in CI and release workflows. For Linux-host pre-flight checks against `x86_64-pc-windows-msvc`, use `scripts/check-windows.sh [--clippy]` (`cargo-xwin`).
 
 ---
 
@@ -24,9 +24,10 @@ Every pull request must uphold these rules (enforced automatically in `.github/w
    - Never block the GPUI foreground thread. All Matrix sync, SQLite, RTC, and media I/O run on background Tokio/worker threads communicating with `ratrix-ui` exclusively over bounded async channels (`flume`).
 4. **Platform Boundary (Linux & Windows Only):**
    - **Zero `target_os = "macos"` branches** and **zero `cfg(unix)` / `cfg!(unix)` gates** in `crates/` or `tests/`. Use explicit `target_os = "linux"` or `target_os = "windows"`.
-5. **100% Pure Monochrome Dark UI (`ratrix-theme` & `ratrix-ui`):**
-   - Dark mode only. Use **only** the 12 locked pure-grayscale tokens in `ratrix-theme::palette` (`R == G == B`, `#000000` to `#FFFFFF`): `BG_VOID`, `BG_BASE`, `BG_ELEVATED`, `BG_HOVER`, `BORDER_SUBTLE`, `BORDER_STRONG`, `BORDER_BRIGHT`, `TEXT_MUTED`, `TEXT_SECONDARY`, `TEXT_PRIMARY`, `PURE_WHITE`, `INVERT_FG`.
-   - **Zero hue saturation**, zero light theme, zero gradients, zero backdrop blur, zero soft shadows, and **sharp corners only** (`0px` default, `2px` absolute max).
+5. **Technical Neo-Brutalist Monochrome Dark UI with Restrained Semantic Accents (`ratrix-theme` & `ratrix-ui`):**
+   - Dark mode only. Use the 12 locked pure-grayscale tokens in `ratrix-theme::palette` (`MonoColor`, `R == G == B`, `#000000` to `#FFFFFF`): `BG_VOID`, `BG_BASE`, `BG_ELEVATED`, `BG_HOVER`, `BORDER_SUBTLE`, `BORDER_STRONG`, `BORDER_BRIGHT`, `TEXT_MUTED`, `TEXT_SECONDARY`, `TEXT_PRIMARY`, `PURE_WHITE`, `INVERT_FG`.
+   - Semantic color accents are strictly scoped via `ratrix-theme::semantic` (`SemanticColor`) to three dark-first functional states only: Green (`OK`), Amber (`WARN`), and Red (`DANGER`).
+   - Zero light theme, zero decorative colors outside the three semantic states, zero gradients, zero backdrop blur, zero soft shadows, and **sharp corners only** (`0px` default, `2px` absolute max).
    - **GPUI `.active(...)` rules:** Interactive buttons and toggles use GPUI's `.active(...)` state to preserve exact geometry without jarring `#FFFFFF` flashes—dimming luminance calmly on press and snapping zero-blur hard offset shadows (`2px 2px 0px`) flat (`Vec::new()`).
 6. **Performance & Reclamation Rules:**
    - Do not add custom global allocators (`mimalloc`, `jemalloc`) or `mallopt(...)`.
@@ -60,10 +61,16 @@ cargo build -p ratrix --locked
 nm -D target/debug/ratrix | grep -E '\bU pw_init\b'
 
 # 6. Audit & profiler script validation
-python3 -m py_compile scripts/local_test_stack.py scripts/ratrix_live_audit.py scripts/perf_profile.py
+python3 -m py_compile scripts/local_test_stack.py scripts/ratrix_live_audit.py scripts/perf_profile.py scripts/ratrix_mem_probe.py scripts/validate_packaging.py
 python3 scripts/local_test_stack.py --self-test
 python3 scripts/ratrix_live_audit.py --self-test
 python3 scripts/perf_profile.py --self-test
+python3 scripts/ratrix_mem_probe.py --self-test
+python3 scripts/validate_packaging.py --self-test
+python3 scripts/validate_packaging.py
+
+# 7. Optional Windows MSVC cross-check from Linux (requires cargo-xwin + llvm)
+scripts/check-windows.sh --clippy
 ```
 
 ## Submitting a Pull Request

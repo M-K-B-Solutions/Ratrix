@@ -110,12 +110,12 @@ Dedicated toggles under **`Settings → System`**, each accompanied by a clear i
 
 ---
 
-## 5. UI/UX Specification: 100% Pure Monochrome Dark Technical Neo-Brutalism
+## 5. UI/UX Specification: Monochrome Dark Technical Neo-Brutalism with Restrained Semantic Accents
 
 ### 5.1 Theme Scope (LOCKED)
 - **Dark UI ONLY.** Do not build a light theme, accent color picker, or theme switcher.
-- **100% Pure Neutral Grayscale (`R == G == B`):** True black, true white, and crisp intermediate shades of gray ONLY. **Zero hue saturation anywhere in the UI** (no amber, no lime, no orange, no blue/slate grays, no colored status badges).
-- All visual tokens must live inside the centralized `ratrix-theme` crate and be verified by unit tests asserting `r == g && g == b`.
+- **Neutral Grayscale Foundation (`MonoColor`, `R == G == B`) + Scoped Semantic Accents (`SemanticColor`):** True black, true white, and crisp intermediate shades of gray form the entire surface, border, and typography foundation. Color accents are strictly scoped in `ratrix-theme::semantic` to three dark-first functional states only: Green (`OK`), Amber (`WARN`), and Red (`DANGER`). No decorative colors, no blue/slate grays, and no neon fills.
+- All visual tokens must live inside the centralized `ratrix-theme` crate, with unit tests enforcing `r == g && g == b` on every `MonoColor` token.
 
 ### 5.2 Centralized Monochrome Design Tokens (`ratrix-theme`)
 | Token | Hex | Role |
@@ -166,7 +166,7 @@ ratrix/
 │   ├── ratrix-core/           # matrix-sdk wrapper, Tokio actor, pure AppState reducers, split cache, MSC2545
 │   ├── ratrix-rtc/            # MatrixRTC (MSC4143/MSC4195) wrapper, LiveKit E2EE, voice profiles, MSC4577 soundboard
 │   ├── ratrix-media/          # Linux (PipeWire/Portal) + Windows (WGC/WASAPI) capture, GPU probe, audio mixer
-│   ├── ratrix-theme/          # 100% pure monochrome dark Design Tokens & typography
+│   ├── ratrix-theme/          # Dark monochrome foundation + scoped semantic accent tokens & typography
 │   └── ratrix-ui/             # Raw GPUI views, Layouts A/B/C, VideoViewport, encoder rack, soundboard
 └── tests/                     # Integration and link-regression tests
 ```

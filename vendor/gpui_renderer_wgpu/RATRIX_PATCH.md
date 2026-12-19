@@ -260,4 +260,717 @@ above, which `tests/gpui_vendor_patches.rs` compiles unchanged; it runs in `carg
  struct RenderingParameters {
      gamma_ratios: [f32; 4],
      grayscale_enhanced_contrast: f32,
+--- a/src/wgpu_atlas.rs
++++ b/src/wgpu_atlas.rs
+@@ -10,7 +10,7 @@
+ #[cfg(not(target_family = "wasm"))]
+ use std::{
+     sync::atomic::{AtomicBool, Ordering},
+-    time::Duration,
++    time::{Duration, Instant},
+ };
+ 
+ use crate::WgpuContext;
+@@ -22,11 +22,43 @@
+ 
+ const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
+ const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
++// RATRIX PATCH (P10): recycle dedicated video-sized (>= 1024x1024) image textures with idle TTL.
++#[cfg(not(target_family = "wasm"))]
++const RECYCLED_DEDICATED_MIN_EDGE: u32 = 1024;
++#[cfg(not(target_family = "wasm"))]
++const RECYCLED_DEDICATED_CAP: usize = 2;
++#[cfg(not(target_family = "wasm"))]
++const RECYCLED_DEDICATED_TTL: Duration = Duration::from_secs(2);
+ 
+ fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
+     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
+ }
+ 
++#[cfg(not(target_family = "wasm"))]
++fn is_recyclable_video_size(size: Size<DevicePixels>) -> bool {
++    size.width.0 >= RECYCLED_DEDICATED_MIN_EDGE as i32
++        && size.height.0 >= RECYCLED_DEDICATED_MIN_EDGE as i32
++}
++
++#[cfg(not(target_family = "wasm"))]
++fn is_recyclable_video_texture(texture: &WgpuAtlasTexture) -> bool {
++    texture.dedicated
++        && texture.is_image
++        && texture.texture.width() >= RECYCLED_DEDICATED_MIN_EDGE
++        && texture.texture.height() >= RECYCLED_DEDICATED_MIN_EDGE
++}
++
++#[cfg(not(target_family = "wasm"))]
++struct RecycledDedicatedTexture {
++    kind: AtlasTextureKind,
++    format: wgpu::TextureFormat,
++    width: u32,
++    height: u32,
++    texture: wgpu::Texture,
++    view: wgpu::TextureView,
++    recycled_at: Instant,
++}
++
+ fn device_size_to_etagere(size: Size<DevicePixels>) -> etagere::Size {
+     size2(size.width.0, size.height.0)
+ }
+@@ -47,14 +79,19 @@
+ }
+ 
+ pub struct WgpuAtlas {
+-    state: Mutex<AtlasState<WgpuAtlasTextures>>,
++    state: Arc<Mutex<AtlasState<WgpuAtlasTextures>>>,
+     glyphs_invalidated: AtlasInvalidationFlag,
+ }
+ 
+ #[cfg(not(target_family = "wasm"))]
+ impl Drop for WgpuAtlas {
+     fn drop(&mut self) {
+-        self.state.lock().backend.reclaim_poll.lock().stopped = true;
++        let recycled = {
++            let mut lock = self.state.lock();
++            lock.backend.reclaim_poll.lock().stopped = true;
++            std::mem::take(&mut lock.backend.recycled_dedicated)
++        };
++        drop(recycled);
+     }
+ }
+ 
+@@ -74,6 +111,12 @@
+     dropped_textures: bool,
+     dropped_texture_count: u64,
+     #[cfg(not(target_family = "wasm"))]
++    recycled_dedicated: Vec<RecycledDedicatedTexture>,
++    #[cfg(not(target_family = "wasm"))]
++    recycled_hits: u64,
++    #[cfg(not(target_family = "wasm"))]
++    recycle_sweep_running: bool,
++    #[cfg(not(target_family = "wasm"))]
+     reclaim_poll: Arc<Mutex<ReclaimPollState>>,
+ }
+ 
+@@ -101,11 +144,17 @@
+             dropped_textures: false,
+             dropped_texture_count: 0,
+             #[cfg(not(target_family = "wasm"))]
++            recycled_dedicated: Vec::new(),
++            #[cfg(not(target_family = "wasm"))]
++            recycled_hits: 0,
++            #[cfg(not(target_family = "wasm"))]
++            recycle_sweep_running: false,
++            #[cfg(not(target_family = "wasm"))]
+             reclaim_poll: Arc::new(Mutex::new(ReclaimPollState::default())),
+         });
+         let glyphs_invalidated = state.glyphs_invalidated_flag();
+         WgpuAtlas {
+-            state: Mutex::new(state),
++            state: Arc::new(Mutex::new(state)),
+             glyphs_invalidated,
+         }
+     }
+@@ -119,6 +168,18 @@
+     }
+ 
+     pub fn before_frame(&self) {
++        #[cfg(not(target_family = "wasm"))]
++        let expired = {
++            let mut lock = self.state.lock();
++            let expired = lock
++                .backend
++                .drain_expired_recycled_dedicated(Instant::now());
++            lock.backend.flush_uploads();
++            expired
++        };
++        #[cfg(not(target_family = "wasm"))]
++        drop(expired);
++        #[cfg(target_family = "wasm")]
+         self.state.lock().backend.flush_uploads();
+     }
+ 
+@@ -242,9 +303,94 @@
+         })
+     }
+ 
++    #[cfg(not(target_family = "wasm"))]
++    fn spawn_recycle_sweep(&self) {
++        let weak_state = Arc::downgrade(&self.state);
++        let generation_poll = Arc::clone(&self.state.lock().backend.reclaim_poll);
++        if let Err(error) = std::thread::Builder::new()
++            .name("wgpu-atlas-recycle-sweep".to_owned())
++            .spawn(move || {
++                loop {
++                    let Some(state) = weak_state.upgrade() else {
++                        return;
++                    };
++                    let (expired, reclaim_targets, next_sleep) = {
++                        let mut lock = state.lock();
++                        if !Arc::ptr_eq(&lock.backend.reclaim_poll, &generation_poll) {
++                            return;
++                        }
++                        if lock.backend.reclaim_poll.lock().stopped {
++                            lock.backend.recycle_sweep_running = false;
++                            return;
++                        }
++                        let now = Instant::now();
++                        let expired = lock.backend.drain_expired_recycled_dedicated(now);
++                        let reclaim_targets = (!expired.is_empty()).then(|| {
++                            (
++                                Arc::clone(&lock.backend.device),
++                                Arc::clone(&lock.backend.queue),
++                                Arc::clone(&lock.backend.reclaim_poll),
++                            )
++                        });
++                        let next_sleep = lock.backend.recycled_dedicated.first().map(|entry| {
++                            RECYCLED_DEDICATED_TTL
++                                .saturating_sub(now.duration_since(entry.recycled_at))
++                        });
++                        if next_sleep.is_none() {
++                            lock.backend.recycle_sweep_running = false;
++                        }
++                        (expired, reclaim_targets, next_sleep)
++                    };
++                    // Drop recycled `wgpu::Texture`s outside the atlas mutex.
++                    drop(expired);
++                    drop(state);
++
++                    if let Some((device, queue, reclaim_poll)) = reclaim_targets {
++                        match device.poll(wgpu::PollType::Poll) {
++                            Ok(wgpu::PollStatus::QueueEmpty) => {}
++                            Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
++                            Err(error) => {
++                                log::debug!("wgpu atlas recycle sweep poll skipped: {error}")
++                            }
++                        }
++                    }
++
++                    let Some(dur) = next_sleep else {
++                        return;
++                    };
++                    std::thread::sleep(dur.max(Duration::from_millis(1)));
++                }
++            })
++        {
++            log::warn!("failed to spawn wgpu atlas recycle sweep thread: {error}");
++            self.state.lock().backend.recycle_sweep_running = false;
++        }
++    }
++
+     /// Clears all cached textures and tiles, forcing them to be recreated.
+     /// Use this for incremental recovery when the device is still valid.
+     pub fn clear(&self) {
++        #[cfg(not(target_family = "wasm"))]
++        let recycled = {
++            let mut lock = self.state.lock();
++            let mut recycled = Vec::new();
++            lock.clear(|textures| {
++                recycled = std::mem::take(&mut textures.recycled_dedicated);
++                textures.dropped_textures |=
++                    textures.storage.has_live_textures() || !recycled.is_empty();
++                if !recycled.is_empty() {
++                    textures.dropped_texture_count = textures
++                        .dropped_texture_count
++                        .wrapping_add(recycled.len() as u64);
++                }
++                textures.storage = WgpuAtlasStorage::default();
++                textures.pending_uploads.clear();
++            });
++            recycled
++        };
++        #[cfg(not(target_family = "wasm"))]
++        drop(recycled);
++        #[cfg(target_family = "wasm")]
+         self.state.lock().clear(|textures| {
+             textures.dropped_textures |= textures.storage.has_live_textures();
+             textures.storage = WgpuAtlasStorage::default();
+@@ -255,6 +401,27 @@
+     /// Handles device lost by clearing all textures and cached tiles.
+     /// The atlas will lazily recreate textures as needed on subsequent frames.
+     pub fn handle_device_lost(&self, context: &WgpuContext) {
++        #[cfg(not(target_family = "wasm"))]
++        let recycled = {
++            let mut lock = self.state.lock();
++            let mut recycled = Vec::new();
++            lock.clear(|textures| {
++                recycled = std::mem::take(&mut textures.recycled_dedicated);
++                textures.device = context.device.clone();
++                textures.queue = context.queue.clone();
++                textures.color_texture_format = context.color_texture_format();
++                textures.storage = WgpuAtlasStorage::default();
++                textures.pending_uploads.clear();
++                textures.dropped_textures = false;
++                textures.reclaim_poll.lock().stopped = true;
++                textures.reclaim_poll = Arc::new(Mutex::new(ReclaimPollState::default()));
++                textures.recycle_sweep_running = false;
++            });
++            recycled
++        };
++        #[cfg(not(target_family = "wasm"))]
++        drop(recycled);
++        #[cfg(target_family = "wasm")]
+         self.state.lock().clear(|textures| {
+             textures.device = context.device.clone();
+             textures.queue = context.queue.clone();
+@@ -262,11 +429,6 @@
+             textures.storage = WgpuAtlasStorage::default();
+             textures.pending_uploads.clear();
+             textures.dropped_textures = false;
+-            #[cfg(not(target_family = "wasm"))]
+-            {
+-                textures.reclaim_poll.lock().stopped = true;
+-                textures.reclaim_poll = Arc::new(Mutex::new(ReclaimPollState::default()));
+-            }
+         });
+     }
+ }
+@@ -282,52 +444,84 @@
+ 
+     fn remove(&self, key: &AtlasKey) {
+         #[cfg(not(target_family = "wasm"))]
+-        let reclaim_targets = {
++        let (reclaim_targets, start_sweep) = {
+             let mut lock = self.state.lock();
+             let dropped_before = lock.backend.dropped_texture_count;
+             lock.remove(key);
+-            (lock.backend.dropped_texture_count != dropped_before).then(|| {
+-                (
+-                    Arc::clone(&lock.backend.device),
+-                    Arc::clone(&lock.backend.queue),
+-                    Arc::clone(&lock.backend.reclaim_poll),
+-                )
+-            })
++            let reclaim_targets =
++                (lock.backend.dropped_texture_count != dropped_before).then(|| {
++                    (
++                        Arc::clone(&lock.backend.device),
++                        Arc::clone(&lock.backend.queue),
++                        Arc::clone(&lock.backend.reclaim_poll),
++                    )
++                });
++            let start_sweep = if !lock.backend.recycled_dedicated.is_empty()
++                && !lock.backend.recycle_sweep_running
++                && !lock.backend.reclaim_poll.lock().stopped
++            {
++                lock.backend.recycle_sweep_running = true;
++                true
++            } else {
++                false
++            };
++            (reclaim_targets, start_sweep)
+         };
+         #[cfg(target_family = "wasm")]
+         self.state.lock().remove(key);
+         #[cfg(not(target_family = "wasm"))]
+-        if let Some((device, queue, reclaim_poll)) = reclaim_targets {
+-            match device.poll(wgpu::PollType::Poll) {
+-                Ok(wgpu::PollStatus::QueueEmpty) => {}
+-                Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
+-                Err(error) => log::debug!("wgpu atlas remove poll skipped: {error}"),
++        {
++            if let Some((device, queue, reclaim_poll)) = reclaim_targets {
++                match device.poll(wgpu::PollType::Poll) {
++                    Ok(wgpu::PollStatus::QueueEmpty) => {}
++                    Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
++                    Err(error) => log::debug!("wgpu atlas remove poll skipped: {error}"),
++                }
++            }
++            if start_sweep {
++                self.spawn_recycle_sweep();
+             }
+         }
+     }
+ 
+     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
+         #[cfg(not(target_family = "wasm"))]
+-        let reclaim_targets = {
++        let (reclaim_targets, start_sweep) = {
+             let mut lock = self.state.lock();
+             let dropped_before = lock.backend.dropped_texture_count;
+             lock.remove_where(predicate);
+-            (lock.backend.dropped_texture_count != dropped_before).then(|| {
+-                (
+-                    Arc::clone(&lock.backend.device),
+-                    Arc::clone(&lock.backend.queue),
+-                    Arc::clone(&lock.backend.reclaim_poll),
+-                )
+-            })
++            let reclaim_targets =
++                (lock.backend.dropped_texture_count != dropped_before).then(|| {
++                    (
++                        Arc::clone(&lock.backend.device),
++                        Arc::clone(&lock.backend.queue),
++                        Arc::clone(&lock.backend.reclaim_poll),
++                    )
++                });
++            let start_sweep = if !lock.backend.recycled_dedicated.is_empty()
++                && !lock.backend.recycle_sweep_running
++                && !lock.backend.reclaim_poll.lock().stopped
++            {
++                lock.backend.recycle_sweep_running = true;
++                true
++            } else {
++                false
++            };
++            (reclaim_targets, start_sweep)
+         };
+         #[cfg(target_family = "wasm")]
+         self.state.lock().remove_where(predicate);
+         #[cfg(not(target_family = "wasm"))]
+-        if let Some((device, queue, reclaim_poll)) = reclaim_targets {
+-            match device.poll(wgpu::PollType::Poll) {
+-                Ok(wgpu::PollStatus::QueueEmpty) => {}
+-                Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
+-                Err(error) => log::debug!("wgpu atlas remove_where poll skipped: {error}"),
++        {
++            if let Some((device, queue, reclaim_poll)) = reclaim_targets {
++                match device.poll(wgpu::PollType::Poll) {
++                    Ok(wgpu::PollStatus::QueueEmpty) => {}
++                    Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
++                    Err(error) => log::debug!("wgpu atlas remove_where poll skipped: {error}"),
++                }
++            }
++            if start_sweep {
++                self.spawn_recycle_sweep();
+             }
+         }
+     }
+@@ -367,6 +561,35 @@
+             texture.allocator.deallocate(tile.tile_id.into());
+             texture.decrement_ref_count();
+             if texture.is_unreferenced() {
++                // RATRIX PATCH (P10): recycle unreferenced >= 1024x1024 dedicated image textures
++                // instead of destroying them and triggering 60 Hz Vulkan free/alloc + device.poll.
++                #[cfg(not(target_family = "wasm"))]
++                if is_recyclable_video_texture(&texture) {
++                    let recycled = RecycledDedicatedTexture {
++                        kind: id.kind,
++                        format: texture.format,
++                        width: texture.texture.width(),
++                        height: texture.texture.height(),
++                        texture: texture.texture,
++                        view: texture.view,
++                        recycled_at: Instant::now(),
++                    };
++                    let mut evicted_count = 0u64;
++                    while self.recycled_dedicated.len() >= RECYCLED_DEDICATED_CAP {
++                        self.recycled_dedicated.remove(0);
++                        evicted_count += 1;
++                    }
++                    if evicted_count > 0 {
++                        self.dropped_textures = true;
++                        self.dropped_texture_count =
++                            self.dropped_texture_count.wrapping_add(evicted_count);
++                    }
++                    self.recycled_dedicated.push(recycled);
++                    self.storage[id.kind]
++                        .free_list
++                        .push(texture.id.index as usize);
++                    return;
++                }
+                 self.dropped_textures = true;
+                 self.dropped_texture_count = self.dropped_texture_count.wrapping_add(1);
+                 self.storage[id.kind]
+@@ -448,23 +671,67 @@
+             .saturating_mul(size.height.0 as usize)
+             .saturating_mul(bytes_per_pixel);
+ 
+-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+-            label: Some("atlas"),
+-            size: wgpu::Extent3d {
+-                width: size.width.0 as u32,
+-                height: size.height.0 as u32,
+-                depth_or_array_layers: 1,
+-            },
+-            mip_level_count: 1,
+-            sample_count: 1,
+-            dimension: wgpu::TextureDimension::D2,
+-            format,
+-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+-            view_formats: &[],
+-            texture_binding_view_dimension: None,
+-        });
++        #[cfg(not(target_family = "wasm"))]
++        let reused = if dedicated && is_image && is_recyclable_video_size(size) {
++            let target_w = size.width.0 as u32;
++            let target_h = size.height.0 as u32;
++            self.recycled_dedicated
++                .iter()
++                .rposition(|entry| {
++                    entry.kind == kind
++                        && entry.format == format
++                        && entry.width == target_w
++                        && entry.height == target_h
++                })
++                .map(|idx| self.recycled_dedicated.remove(idx))
++        } else {
++            None
++        };
++
++        #[cfg(not(target_family = "wasm"))]
++        let (texture, view) = if let Some(entry) = reused {
++            self.recycled_hits = self.recycled_hits.wrapping_add(1);
++            (entry.texture, entry.view)
++        } else {
++            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
++                label: Some("atlas"),
++                size: wgpu::Extent3d {
++                    width: size.width.0 as u32,
++                    height: size.height.0 as u32,
++                    depth_or_array_layers: 1,
++                },
++                mip_level_count: 1,
++                sample_count: 1,
++                dimension: wgpu::TextureDimension::D2,
++                format,
++                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
++                view_formats: &[],
++                texture_binding_view_dimension: None,
++            });
++            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
++            (texture, view)
++        };
+ 
+-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
++        #[cfg(target_family = "wasm")]
++        let (texture, view) = {
++            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
++                label: Some("atlas"),
++                size: wgpu::Extent3d {
++                    width: size.width.0 as u32,
++                    height: size.height.0 as u32,
++                    depth_or_array_layers: 1,
++                },
++                mip_level_count: 1,
++                sample_count: 1,
++                dimension: wgpu::TextureDimension::D2,
++                format,
++                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
++                view_formats: &[],
++                texture_binding_view_dimension: None,
++            });
++            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
++            (texture, view)
++        };
+ 
+         let texture_list = &mut self.storage[kind];
+         let index = texture_list.free_list.pop();
+@@ -504,6 +771,28 @@
+         }
+     }
+ 
++    #[cfg(not(target_family = "wasm"))]
++    fn drain_expired_recycled_dedicated(&mut self, now: Instant) -> Vec<RecycledDedicatedTexture> {
++        let mut expired = Vec::new();
++        let mut idx = 0;
++        while idx < self.recycled_dedicated.len() {
++            if now.duration_since(self.recycled_dedicated[idx].recycled_at)
++                >= RECYCLED_DEDICATED_TTL
++            {
++                expired.push(self.recycled_dedicated.remove(idx));
++            } else {
++                idx += 1;
++            }
++        }
++        if !expired.is_empty() {
++            self.dropped_textures = true;
++            self.dropped_texture_count = self
++                .dropped_texture_count
++                .wrapping_add(expired.len() as u64);
++        }
++        expired
++    }
++
+     fn upload_texture(
+         &mut self,
+         id: AtlasTextureId,
+@@ -511,6 +800,39 @@
+         bounds: Bounds<DevicePixels>,
+         bytes: &[u8],
+     ) {
++        // RATRIX PATCH (P10): write dedicated textures directly so video frames skip the
++        // per-frame `Vec<u8>` clone in `pending_uploads` (`Cow::Borrowed` on Bgra8Unorm).
++        if let Some(texture) = self.storage.get(id)
++            && texture.dedicated
++        {
++            let data = swizzle_upload_data(bytes, texture.format);
++            let bytes_per_pixel = texture.bytes_per_pixel();
++            self.queue.write_texture(
++                wgpu::TexelCopyTextureInfo {
++                    texture: &texture.texture,
++                    mip_level: 0,
++                    origin: wgpu::Origin3d {
++                        x: bounds.origin.x.0 as u32,
++                        y: bounds.origin.y.0 as u32,
++                        z: 0,
++                    },
++                    aspect: wgpu::TextureAspect::All,
++                },
++                &data,
++                wgpu::TexelCopyBufferLayout {
++                    offset: 0,
++                    bytes_per_row: Some(bounds.size.width.0 as u32 * bytes_per_pixel as u32),
++                    rows_per_image: None,
++                },
++                wgpu::Extent3d {
++                    width: bounds.size.width.0 as u32,
++                    height: bounds.size.height.0 as u32,
++                    depth_or_array_layers: 1,
++                },
++            );
++            return;
++        }
++
+         let data = self
+             .storage
+             .get(id)
+@@ -1090,4 +1412,149 @@
+         assert!(!atlas.take_glyphs_invalidated());
+         Ok(())
+     }
++
++    #[test]
++    fn video_sized_dedicated_textures_reuse_pool_with_new_generation() -> anyhow::Result<()> {
++        let (device, queue) = test_device_and_queue()?;
++        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
++        let size = Size {
++            width: DevicePixels(1024),
++            height: DevicePixels(1024),
++        };
++        let bytes = vec![0x22u8; 1024 * 1024 * 4];
++        let make_key = |id| {
++            AtlasKey::Image(RenderImageParams {
++                image_id: ImageId(id),
++                frame_index: 0,
++            })
++        };
++
++        let first = atlas
++            .get_or_insert_with(make_key(1), &mut || {
++                Ok(Some((size, Cow::Borrowed(bytes.as_slice()))))
++            })?
++            .context("first video tile")?;
++        let first_gen = atlas
++            .get_texture_info(first.texture_id)
++            .context("first info")?
++            .generation;
++        // Dedicated video upload goes directly to queue.write_texture, skipping pending_uploads.
++        assert!(atlas.state.lock().backend.pending_uploads.is_empty());
++
++        atlas.remove(&make_key(1));
++        assert!(atlas.get_texture_info(first.texture_id).is_none());
++        assert!(!atlas.take_dropped_textures());
++        assert_eq!(atlas.state.lock().backend.recycled_dedicated.len(), 1);
++
++        let second = atlas
++            .get_or_insert_with(make_key(2), &mut || {
++                Ok(Some((size, Cow::Borrowed(bytes.as_slice()))))
++            })?
++            .context("second video tile")?;
++        let second_gen = atlas
++            .get_texture_info(second.texture_id)
++            .context("second info")?
++            .generation;
++
++        assert_eq!(second.texture_id, first.texture_id);
++        assert_ne!(second_gen, first_gen);
++        assert_eq!(atlas.state.lock().backend.recycled_hits, 1);
++        assert!(atlas.state.lock().backend.recycled_dedicated.is_empty());
++        assert!(atlas.state.lock().backend.pending_uploads.is_empty());
++        Ok(())
++    }
++
++    #[test]
++    fn video_texture_pool_caps_at_two_and_evicts_oldest() -> anyhow::Result<()> {
++        let (device, queue) = test_device_and_queue()?;
++        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
++        let make_key = |id| {
++            AtlasKey::Image(RenderImageParams {
++                image_id: ImageId(id),
++                frame_index: 0,
++            })
++        };
++        let insert_and_remove = |id: usize, w: i32, h: i32| -> anyhow::Result<()> {
++            let size = Size {
++                width: DevicePixels(w),
++                height: DevicePixels(h),
++            };
++            let bytes = vec![0u8; (w as usize) * (h as usize) * 4];
++            let key = make_key(id);
++            atlas
++                .get_or_insert_with(key.clone(), &mut || {
++                    Ok(Some((size, Cow::Borrowed(bytes.as_slice()))))
++                })?
++                .context("tile allocated")?;
++            atlas.remove(&key);
++            Ok(())
++        };
++
++        insert_and_remove(1, 1024, 1024)?;
++        insert_and_remove(2, 1280, 1024)?;
++        assert!(!atlas.take_dropped_textures());
++        assert_eq!(atlas.state.lock().backend.recycled_dedicated.len(), 2);
++
++        // Third distinct resolution evicts the oldest (1024x1024) and marks dropped_textures.
++        insert_and_remove(3, 1920, 1080)?;
++        assert!(atlas.take_dropped_textures());
++        let lock = atlas.state.lock();
++        assert_eq!(
++            lock.backend.recycled_dedicated.len(),
++            RECYCLED_DEDICATED_CAP
++        );
++        assert_eq!(lock.backend.recycled_dedicated[0].width, 1280);
++        assert_eq!(lock.backend.recycled_dedicated[1].width, 1920);
++        Ok(())
++    }
++
++    #[test]
++    fn video_texture_pool_drops_on_ttl_sweep_and_clear() -> anyhow::Result<()> {
++        let (device, queue) = test_device_and_queue()?;
++        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
++        let size = Size {
++            width: DevicePixels(1024),
++            height: DevicePixels(1024),
++        };
++        let bytes = vec![0u8; 1024 * 1024 * 4];
++        let key1 = AtlasKey::Image(RenderImageParams {
++            image_id: ImageId(1),
++            frame_index: 0,
++        });
++        let key2 = AtlasKey::Image(RenderImageParams {
++            image_id: ImageId(2),
++            frame_index: 0,
++        });
++
++        // 1. Expired entries are reclaimed by drain_expired_recycled_dedicated / before_frame.
++        atlas
++            .get_or_insert_with(key1.clone(), &mut || {
++                Ok(Some((size, Cow::Borrowed(bytes.as_slice()))))
++            })?
++            .context("tile 1")?;
++        atlas.remove(&key1);
++        assert!(!atlas.take_dropped_textures());
++        {
++            let mut lock = atlas.state.lock();
++            lock.backend.recycled_dedicated[0].recycled_at =
++                Instant::now() - RECYCLED_DEDICATED_TTL - Duration::from_millis(10);
++        }
++        atlas.before_frame();
++        assert!(atlas.state.lock().backend.recycled_dedicated.is_empty());
++        assert!(atlas.take_dropped_textures());
++
++        // 2. clear() drops non-expired recycled entries immediately and marks dropped_textures.
++        atlas
++            .get_or_insert_with(key2.clone(), &mut || {
++                Ok(Some((size, Cow::Borrowed(bytes.as_slice()))))
++            })?
++            .context("tile 2")?;
++        atlas.remove(&key2);
++        assert_eq!(atlas.state.lock().backend.recycled_dedicated.len(), 1);
++        assert!(!atlas.take_dropped_textures());
++        atlas.clear();
++        assert!(atlas.state.lock().backend.recycled_dedicated.is_empty());
++        assert!(atlas.take_dropped_textures());
++        Ok(())
++    }
+ }
 ```
