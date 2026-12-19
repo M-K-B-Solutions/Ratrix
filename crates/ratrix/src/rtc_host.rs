@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     future::Future,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -37,6 +37,7 @@ use ratrix_rtc::{
     ScreenshareCaptureStopper, ScreenshareConfig, SoundboardPlaybackHandle, VoiceGate,
     VoiceInputMode, VoiceProfile,
 };
+use ratrix_ui::rtc_bridge::UiVideoBufferRecycler;
 use ratrix_ui::{
     create_rtc_view_bridge, create_ui_video_slot, rtc_bridge::UiAudioStreamKind, RtcViewBridge,
     RtcViewCommand, RtcViewEvent, RtcViewWorkerEndpoints, UiAppAudioTarget, UiAudioDeviceInfo,
@@ -402,31 +403,151 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
     }
 }
 
+/// Runtime encoder probe signature: `libwebrtc` in production, a counting stub in tests.
+pub(crate) type RuntimeEncoderProbeFn = Arc<dyn Fn() -> Vec<EncoderBackend> + Send + Sync>;
+
+/// P01 T1-1: runs the `libwebrtc` runtime encoder probe at most once, on demand.
+///
+/// The probe `dlopen`s `libcuda` / `libnvidia-encode` / `libva`, calls `cuInit` (a persistent
+/// `cuda…` driver thread) and briefly opens a CUDA context + NVENC session, so it must never run
+/// while Ratrix sits idle. The host loop resolves it on Tokio's blocking pool (never the GPUI
+/// foreground thread) the first time a call, screenshare, encoder rack, graphics settings or the
+/// first-run GPU prompt needs reconciled encoder capabilities; the result is cached for the
+/// process lifetime.
+pub(crate) struct LazyRuntimeEncoders {
+    probe: RuntimeEncoderProbeFn,
+    resolved: Option<Vec<EncoderBackend>>,
+}
+
+impl LazyRuntimeEncoders {
+    pub(crate) fn new(probe: RuntimeEncoderProbeFn) -> Self {
+        Self {
+            probe,
+            resolved: None,
+        }
+    }
+
+    /// Cached runtime backends, or `None` while the probe has not run yet.
+    #[cfg(test)]
+    pub(crate) fn resolved(&self) -> Option<&[EncoderBackend]> {
+        self.resolved.as_deref()
+    }
+
+    /// Runs the probe on the blocking pool if it has not run yet. Returns the backends only on the
+    /// call that performed the probe, so callers reconcile exactly once.
+    pub(crate) async fn resolve_once(&mut self) -> Option<Vec<EncoderBackend>> {
+        if self.resolved.is_some() {
+            return None;
+        }
+        let probe = Arc::clone(&self.probe);
+        let backends = match tokio::task::spawn_blocking(move || probe()).await {
+            Ok(backends) => backends,
+            Err(err) => {
+                tracing::warn!(%err, "libwebrtc runtime encoder probe failed; assuming Software only");
+                vec![EncoderBackend::Software]
+            }
+        };
+        self.resolved = Some(backends.clone());
+        Some(backends)
+    }
+}
+
+/// Reconciles probed host capabilities against the `libwebrtc` runtime encoder list and coerces
+/// persisted encoder/codec preferences to the result. Returns the reconciled capabilities and
+/// whether `prefs` changed. Shared by every reconciliation path so the lazy probe yields exactly
+/// what the former eager startup probe produced.
+pub(crate) fn reconcile_caps_and_prefs(
+    caps: HardwareCapabilities,
+    prefs: &mut PersistedRtcPrefs,
+    runtime_backends: &[EncoderBackend],
+) -> (HardwareCapabilities, bool) {
+    let reconciled = reconcile_hardware_with_runtime_encoders(caps, runtime_backends);
+    let prefs_changed = coerce_persisted_prefs_for_hardware(prefs, &reconciled);
+    (reconciled, prefs_changed)
+}
+
+/// Returns `true` for host view commands that need runtime-reconciled encoder capabilities.
+pub(crate) fn view_command_needs_runtime_encoders(cmd: &RtcViewCommand) -> bool {
+    matches!(
+        cmd,
+        RtcViewCommand::StartScreenshare(_)
+            | RtcViewCommand::UpdateScreenshare(_)
+            | RtcViewCommand::RefreshCaptureTargets
+            | RtcViewCommand::ProbeRuntimeEncoders
+    )
+}
+
+/// Mutable host-loop state touched when the lazy runtime encoder probe resolves.
+struct RuntimeEncoderReconcileCtx<'a> {
+    hardware_caps: &'a mut HardwareCapabilities,
+    prefs: &'a mut PersistedRtcPrefs,
+    ui_state: &'a mut UiRtcState,
+    store_dir: &'a Path,
+    active_startup_gpu_id: &'a Option<String>,
+    rtc_bridge: &'a RtcUiBridge,
+    evt_tx: &'a flume::Sender<RtcViewEvent>,
+}
+
+/// Resolves the lazy runtime encoder probe (first time only), reconciles host capabilities and
+/// persisted prefs, pushes the result to the RTC actor ahead of the triggering command, and
+/// publishes the refreshed UI state.
+async fn ensure_runtime_encoders_reconciled(
+    lazy: &mut LazyRuntimeEncoders,
+    ctx: RuntimeEncoderReconcileCtx<'_>,
+) {
+    let Some(runtime_backends) = lazy.resolve_once().await else {
+        return;
+    };
+    let (reconciled, prefs_changed) =
+        reconcile_caps_and_prefs(ctx.hardware_caps.clone(), ctx.prefs, &runtime_backends);
+    *ctx.hardware_caps = reconciled;
+    if prefs_changed {
+        if let Err(err) = save_rtc_prefs(ctx.store_dir, ctx.prefs) {
+            tracing::warn!(%err, "Failed saving coerced rtc_prefs.json");
+        } else {
+            tracing::info!(
+                codec = ?ctx.prefs.default_screenshare_codec,
+                encoder = ?ctx.prefs.default_encoder_backend,
+                "Coerced persisted RTC prefs to match probed hardware and runtime encoders"
+            );
+        }
+    }
+    let encoder_summary: Vec<String> = ctx
+        .hardware_caps
+        .available_encoders()
+        .into_iter()
+        .map(|e| format!("{:?}{:?}", e.backend, e.supported_codecs))
+        .collect();
+    tracing::info!(
+        runtime_backends = ?runtime_backends,
+        encoders = ?encoder_summary,
+        "Reconciled RTC hardware capabilities against libwebrtc runtime encoders (lazy)"
+    );
+    ctx.rtc_bridge.send(RtcCommand::UpdateHardwareCapabilities(
+        ctx.hardware_caps.clone(),
+    ));
+    ctx.ui_state.hardware = from_hardware_caps(ctx.hardware_caps);
+    ctx.ui_state.graphics_prefs = from_graphics_prefs(ctx.prefs, ctx.active_startup_gpu_id.clone());
+    let _ = ctx
+        .evt_tx
+        .try_send(RtcViewEvent::StateChanged(Arc::new(ctx.ui_state.clone())));
+}
+
 /// Spawns `ratrix-rtc`'s `run_rtc_actor` plus the thin `RtcViewBridge` adapter on `bg_runtime`.
 #[allow(clippy::too_many_arguments)]
 pub fn start_rtc_host(
     bg_runtime: &tokio::runtime::Runtime,
     store_dir: PathBuf,
     hardware_caps: HardwareCapabilities,
-    mut prefs: PersistedRtcPrefs,
+    prefs: PersistedRtcPrefs,
     active_startup_gpu_id: Option<String>,
     matrix_backend: Arc<MatrixSdkBackend>,
     media_cache: Arc<SplitMediaCache>,
     draft_watch_rx: tokio::sync::watch::Receiver<BTreeMap<String, RoomDraft>>,
 ) -> (RtcViewBridge, UiRtcState, JoinHandle<()>) {
-    let runtime_backends = probe_livekit_runtime_encoders();
-    let hardware_caps = reconcile_hardware_with_runtime_encoders(hardware_caps, &runtime_backends);
-    if coerce_persisted_prefs_for_hardware(&mut prefs, &hardware_caps) {
-        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
-            tracing::warn!(%err, "Failed saving coerced rtc_prefs.json");
-        } else {
-            tracing::info!(
-                codec = ?prefs.default_screenshare_codec,
-                encoder = ?prefs.default_encoder_backend,
-                "Coerced persisted RTC prefs to match probed hardware and runtime encoders"
-            );
-        }
-    }
+    // P01 T1-1: the libwebrtc runtime encoder probe (CUDA/NVENC/VA-API) is deferred to the first
+    // call/screenshare/encoder-settings use; startup only logs the OS hardware probe result.
+    let runtime_encoders = LazyRuntimeEncoders::new(Arc::new(probe_livekit_runtime_encoders));
 
     let gpu_names: Vec<&str> = hardware_caps.gpus.iter().map(|g| g.name.as_str()).collect();
     let encoder_summary: Vec<String> = hardware_caps
@@ -436,9 +557,8 @@ pub fn start_rtc_host(
         .collect();
     tracing::info!(
         gpus = ?gpu_names,
-        runtime_backends = ?runtime_backends,
         encoders = ?encoder_summary,
-        "Initialized reconciled RTC hardware capabilities"
+        "Initialized host hardware capabilities (libwebrtc runtime encoder probe deferred)"
     );
 
     let (view_bridge, view_endpoints) = create_rtc_view_bridge();
@@ -479,6 +599,7 @@ pub fn start_rtc_host(
         view_endpoints,
         store_dir,
         hardware_caps,
+        runtime_encoders,
         prefs,
         active_startup_gpu_id,
         seed_state,
@@ -495,6 +616,7 @@ async fn run_rtc_host_loop(
     endpoints: RtcViewWorkerEndpoints,
     store_dir: PathBuf,
     mut hardware_caps: HardwareCapabilities,
+    mut runtime_encoders: LazyRuntimeEncoders,
     mut prefs: PersistedRtcPrefs,
     active_startup_gpu_id: Option<String>,
     mut ui_state: UiRtcState,
@@ -576,6 +698,7 @@ async fn run_rtc_host_loop(
     let mut video_forwarders: HashMap<(String, String), (UiVideoFrameSender, JoinHandle<()>)> =
         HashMap::new();
     let local_preview_enabled = Arc::new(AtomicBool::new(true));
+    let mic_meter_detail_active = Arc::new(AtomicBool::new(false));
     let mut local_preview_forwarder: Option<(UiVideoFrameSender, JoinHandle<()>)> = None;
     let mut soundboard_slot = LazySoundboardSlot::<SoundboardPlaybackHandle>::new(
         ui_state.soundboard_master_volume,
@@ -597,6 +720,26 @@ async fn run_rtc_host_loop(
     let mut volume_prefs_flush_deadline: Option<tokio::time::Instant> = None;
     let mut draft_watch_closed = false;
 
+    // The first-run dual-GPU prompt lists encoders immediately, so reconcile up front for it.
+    if ratrix_ui::rtc_bridge::should_show_dual_gpu_modal(
+        &ui_state.hardware,
+        &ui_state.graphics_prefs,
+    ) {
+        ensure_runtime_encoders_reconciled(
+            &mut runtime_encoders,
+            RuntimeEncoderReconcileCtx {
+                hardware_caps: &mut hardware_caps,
+                prefs: &mut prefs,
+                ui_state: &mut ui_state,
+                store_dir: &store_dir,
+                active_startup_gpu_id: &active_startup_gpu_id,
+                rtc_bridge: &rtc_bridge,
+                evt_tx: &endpoints.evt_tx,
+            },
+        )
+        .await;
+    }
+
     // Capture and app-audio targets are discovered lazily when opening the Encoder Rack,
     // clicking Refresh Sources, or starting/updating a screenshare so Ratrix stays idle on launch.
     loop {
@@ -616,7 +759,23 @@ async fn run_rtc_host_loop(
                     rtc_bridge.send(RtcCommand::Shutdown);
                     break;
                 };
+                if view_command_needs_runtime_encoders(&cmd) {
+                    ensure_runtime_encoders_reconciled(
+                        &mut runtime_encoders,
+                        RuntimeEncoderReconcileCtx {
+                            hardware_caps: &mut hardware_caps,
+                            prefs: &mut prefs,
+                            ui_state: &mut ui_state,
+                            store_dir: &store_dir,
+                            active_startup_gpu_id: &active_startup_gpu_id,
+                            rtc_bridge: &rtc_bridge,
+                            evt_tx: &endpoints.evt_tx,
+                        },
+                    )
+                    .await;
+                }
                 match cmd {
+                    RtcViewCommand::ProbeRuntimeEncoders => {}
                     RtcViewCommand::JoinCall { room_id } => {
                         stop_idle_mic_test(&mut idle_mic_stop_tx, &mut idle_mic_task, &endpoints.evt_tx).await;
                         if !ui_state.connection.is_active() {
@@ -806,6 +965,10 @@ async fn run_rtc_host_loop(
                                 stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
                             }
                         }
+                    }
+                    RtcViewCommand::SetMicMeterStreaming(enabled) => {
+                        mic_meter_detail_active.store(enabled, Ordering::Release);
+                        rtc_bridge.send(RtcCommand::SetMicMeterStreaming(enabled));
                     }
                     RtcViewCommand::SetAudioInputDevice(device_name) => {
                         let normalized = device_name
@@ -1281,6 +1444,7 @@ async fn run_rtc_host_loop(
                         let (ui_tx, ui_rx) = create_ui_video_slot();
                         let fwd_tx = ui_tx.clone();
                         let gate = Arc::clone(&local_preview_enabled);
+                        let preview_pool = LocalPreviewBufferPool::new();
                         let fwd_task = tokio::spawn(async move {
                             while let Some(raw) = frames.recv().await {
                                 if !gate.load(Ordering::Acquire) {
@@ -1290,7 +1454,9 @@ async fn run_rtc_host_loop(
                                     Ok(newer) => newer,
                                     Err(_) => raw,
                                 };
-                                if let Some(ui_frame) = convert_local_preview_frame(latest) {
+                                if let Some(ui_frame) =
+                                    convert_local_preview_frame_with_pool(latest, Some(&preview_pool))
+                                {
                                     if fwd_tx.send_latest(ui_frame).is_err() {
                                         break;
                                     }
@@ -2540,6 +2706,59 @@ pub fn from_participant_state(p: &ParticipantState) -> UiParticipantState {
     }
 }
 
+const LOCAL_PREVIEW_POOL_MAX_BUFFERS: usize = 2;
+const LOCAL_PREVIEW_POOL_MAX_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+/// Stream-local bounded buffer pool for downscaled local screenshare preview frames.
+///
+/// Recycled buffers are automatically discarded once the preview forwarder task and all
+/// in-flight frames carrying the `UiVideoBufferRecycler` handle are dropped.
+pub(crate) struct LocalPreviewBufferPool {
+    buffers: Arc<StdMutex<Vec<Vec<u8>>>>,
+    recycler: UiVideoBufferRecycler,
+}
+
+impl LocalPreviewBufferPool {
+    fn new() -> Self {
+        let buffers = Arc::new(StdMutex::new(Vec::with_capacity(
+            LOCAL_PREVIEW_POOL_MAX_BUFFERS,
+        )));
+        let pool_ref = Arc::clone(&buffers);
+        let recycler: UiVideoBufferRecycler = Arc::new(move |mut buf: Vec<u8>| {
+            if buf.capacity() == 0 || buf.capacity() > LOCAL_PREVIEW_POOL_MAX_BUFFER_BYTES {
+                return;
+            }
+            buf.clear();
+            let mut guard = pool_ref.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() < LOCAL_PREVIEW_POOL_MAX_BUFFERS {
+                guard.push(buf);
+            }
+        });
+        Self { buffers, recycler }
+    }
+
+    fn take(&self) -> (Vec<u8>, UiVideoBufferRecycler) {
+        let buf = self
+            .buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_default();
+        (buf, Arc::clone(&self.recycler))
+    }
+
+    #[cfg(test)]
+    fn pooled_len(&self) -> usize {
+        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+fn return_preview_buf(buf: Vec<u8>, recycler: UiVideoBufferRecycler) {
+    if !buf.is_empty() {
+        recycler(buf);
+    }
+}
+
 pub fn convert_raw_video_frame(raw: RawVideoFrame) -> Option<UiVideoFrame> {
     let fmt = match raw.format() {
         PixelFormat::Nv12 => UiPixelFormat::Nv12,
@@ -2550,8 +2769,9 @@ pub fn convert_raw_video_frame(raw: RawVideoFrame) -> Option<UiVideoFrame> {
     let height = raw.height();
     let strides = raw.strides();
     let ts = raw.timestamp_us();
-    let bytes = raw.into_bytes();
-    UiVideoFrame::new(fmt, width, height, strides, bytes, ts).ok()
+    let (bytes, recycler) = raw.into_bytes_with_recycler();
+    let ui_recycler = recycler.map(|r| r.into_inner());
+    UiVideoFrame::new_with_recycler(fmt, width, height, strides, bytes, ts, ui_recycler).ok()
 }
 
 /// Computes aspect-preserving preview dimensions fitted within `max_w × max_h`,
@@ -2673,7 +2893,17 @@ fn bilinear_downsample_plane(src: PlaneSrc<'_>, dst: PlaneDst<'_>, channels: usi
 
 /// Converts a local screenshare preview [`RawVideoFrame`] into a [`UiVideoFrame`] bounded to
 /// `<= 1024×576` while preserving aspect ratio (never affecting the published LiveKit broadcast).
+#[allow(dead_code)] // Used by unpooled callers/tests; the call path uses the pooled variant.
 pub fn convert_local_preview_frame(raw: RawVideoFrame) -> Option<UiVideoFrame> {
+    convert_local_preview_frame_with_pool(raw, None)
+}
+
+/// Pooled variant of [`convert_local_preview_frame`] that reuses downscaled output allocations
+/// from `pool` when provided.
+pub(crate) fn convert_local_preview_frame_with_pool(
+    raw: RawVideoFrame,
+    pool: Option<&LocalPreviewBufferPool>,
+) -> Option<UiVideoFrame> {
     let src_w = raw.width();
     let src_h = raw.height();
     if src_w == 0 || src_h == 0 {
@@ -2699,8 +2929,16 @@ pub fn convert_local_preview_frame(raw: RawVideoFrame) -> Option<UiVideoFrame> {
             let src = raw.plane(0)?;
             let row_bytes = (dst_w as usize).checked_mul(4)?;
             let total = row_bytes.checked_mul(dst_h as usize)?;
-            let mut out = vec![0u8; total];
-            bilinear_downsample_plane(
+            let (mut out, recycler) = match pool {
+                Some(pool) => {
+                    let (buf, recycler) = pool.take();
+                    (buf, Some(recycler))
+                }
+                None => (Vec::new(), None),
+            };
+            out.clear();
+            out.resize(total, 0);
+            let downscaled = bilinear_downsample_plane(
                 PlaneSrc {
                     data: src,
                     width: src_w as usize,
@@ -2713,14 +2951,21 @@ pub fn convert_local_preview_frame(raw: RawVideoFrame) -> Option<UiVideoFrame> {
                     height: dst_h as usize,
                 },
                 4,
-            )?;
-            UiVideoFrame::new(
+            );
+            if downscaled.is_none() {
+                if let Some(recycler) = recycler {
+                    return_preview_buf(out, recycler);
+                }
+                return None;
+            }
+            UiVideoFrame::new_with_recycler(
                 UiPixelFormat::Bgra,
                 dst_w,
                 dst_h,
                 [dst_w * 4, 0, 0],
                 out,
                 ts,
+                recycler,
             )
             .ok()
         }
@@ -2731,9 +2976,17 @@ pub fn convert_local_preview_frame(raw: RawVideoFrame) -> Option<UiVideoFrame> {
             let uv_w = (dst_w as usize) / 2;
             let uv_h = (dst_h as usize) / 2;
             let uv_len = dst_w as usize * uv_h;
-            let mut out = vec![0u8; y_len + uv_len];
+            let (mut out, recycler) = match pool {
+                Some(pool) => {
+                    let (buf, recycler) = pool.take();
+                    (buf, Some(recycler))
+                }
+                None => (Vec::new(), None),
+            };
+            out.clear();
+            out.resize(y_len + uv_len, 0);
             let (out_y, out_uv) = out.split_at_mut(y_len);
-            bilinear_downsample_plane(
+            let luma = bilinear_downsample_plane(
                 PlaneSrc {
                     data: src_y,
                     width: src_w as usize,
@@ -2746,28 +2999,39 @@ pub fn convert_local_preview_frame(raw: RawVideoFrame) -> Option<UiVideoFrame> {
                     height: dst_h as usize,
                 },
                 1,
-            )?;
-            bilinear_downsample_plane(
-                PlaneSrc {
-                    data: src_uv,
-                    width: (src_w as usize) / 2,
-                    height: (src_h as usize) / 2,
-                    stride: raw.stride(1) as usize,
-                },
-                PlaneDst {
-                    data: out_uv,
-                    width: uv_w,
-                    height: uv_h,
-                },
-                2,
-            )?;
-            UiVideoFrame::new(
+            );
+            let chroma = if luma.is_some() {
+                bilinear_downsample_plane(
+                    PlaneSrc {
+                        data: src_uv,
+                        width: (src_w as usize) / 2,
+                        height: (src_h as usize) / 2,
+                        stride: raw.stride(1) as usize,
+                    },
+                    PlaneDst {
+                        data: out_uv,
+                        width: uv_w,
+                        height: uv_h,
+                    },
+                    2,
+                )
+            } else {
+                None
+            };
+            if luma.is_none() || chroma.is_none() {
+                if let Some(recycler) = recycler {
+                    return_preview_buf(out, recycler);
+                }
+                return None;
+            }
+            UiVideoFrame::new_with_recycler(
                 UiPixelFormat::Nv12,
                 dst_w,
                 dst_h,
                 [dst_w, dst_w, 0],
                 out,
                 ts,
+                recycler,
             )
             .ok()
         }
@@ -2779,10 +3043,18 @@ pub fn convert_local_preview_frame(raw: RawVideoFrame) -> Option<UiVideoFrame> {
             let cw = (dst_w as usize) / 2;
             let ch = (dst_h as usize) / 2;
             let c_len = cw * ch;
-            let mut out = vec![0u8; y_len + c_len * 2];
+            let (mut out, recycler) = match pool {
+                Some(pool) => {
+                    let (buf, recycler) = pool.take();
+                    (buf, Some(recycler))
+                }
+                None => (Vec::new(), None),
+            };
+            out.clear();
+            out.resize(y_len + c_len * 2, 0);
             let (out_y, out_uv) = out.split_at_mut(y_len);
             let (out_u, out_v) = out_uv.split_at_mut(c_len);
-            bilinear_downsample_plane(
+            let luma = bilinear_downsample_plane(
                 PlaneSrc {
                     data: src_y,
                     width: src_w as usize,
@@ -2795,42 +3067,57 @@ pub fn convert_local_preview_frame(raw: RawVideoFrame) -> Option<UiVideoFrame> {
                     height: dst_h as usize,
                 },
                 1,
-            )?;
-            bilinear_downsample_plane(
-                PlaneSrc {
-                    data: src_u,
-                    width: (src_w as usize) / 2,
-                    height: (src_h as usize) / 2,
-                    stride: raw.stride(1) as usize,
-                },
-                PlaneDst {
-                    data: out_u,
-                    width: cw,
-                    height: ch,
-                },
-                1,
-            )?;
-            bilinear_downsample_plane(
-                PlaneSrc {
-                    data: src_v,
-                    width: (src_w as usize) / 2,
-                    height: (src_h as usize) / 2,
-                    stride: raw.stride(2) as usize,
-                },
-                PlaneDst {
-                    data: out_v,
-                    width: cw,
-                    height: ch,
-                },
-                1,
-            )?;
-            UiVideoFrame::new(
+            );
+            let u_plane = if luma.is_some() {
+                bilinear_downsample_plane(
+                    PlaneSrc {
+                        data: src_u,
+                        width: (src_w as usize) / 2,
+                        height: (src_h as usize) / 2,
+                        stride: raw.stride(1) as usize,
+                    },
+                    PlaneDst {
+                        data: out_u,
+                        width: cw,
+                        height: ch,
+                    },
+                    1,
+                )
+            } else {
+                None
+            };
+            let v_plane = if u_plane.is_some() {
+                bilinear_downsample_plane(
+                    PlaneSrc {
+                        data: src_v,
+                        width: (src_w as usize) / 2,
+                        height: (src_h as usize) / 2,
+                        stride: raw.stride(2) as usize,
+                    },
+                    PlaneDst {
+                        data: out_v,
+                        width: cw,
+                        height: ch,
+                    },
+                    1,
+                )
+            } else {
+                None
+            };
+            if luma.is_none() || u_plane.is_none() || v_plane.is_none() {
+                if let Some(recycler) = recycler {
+                    return_preview_buf(out, recycler);
+                }
+                return None;
+            }
+            UiVideoFrame::new_with_recycler(
                 UiPixelFormat::I420,
                 dst_w,
                 dst_h,
                 [dst_w, dst_w / 2, dst_w / 2],
                 out,
                 ts,
+                recycler,
             )
             .ok()
         }
@@ -2846,6 +3133,181 @@ mod tests {
     use ratrix_rtc::ParticipantAudioState;
 
     use super::*;
+
+    fn gtx_1650_super_raw_caps() -> HardwareCapabilities {
+        let hw = |backend, codecs: Vec<VideoCodec>| EncoderCapability {
+            backend,
+            display_name: format!("{backend:?}"),
+            gpu_id: Some("dgpu".to_owned()),
+            gpu_class: Some(GpuClass::Discrete),
+            supported_codecs: codecs,
+            vram_fps_tradeoff: encoder_tradeoff_description(backend, Some(GpuClass::Discrete))
+                .to_owned(),
+            is_hardware: true,
+            available: true,
+        };
+        HardwareCapabilities {
+            encoders: vec![
+                hw(EncoderBackend::Nvenc, vec![VideoCodec::H264]),
+                hw(
+                    EncoderBackend::Vaapi,
+                    vec![VideoCodec::H264, VideoCodec::Vp9],
+                ),
+                software_fallback_encoder(),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn counting_probe(
+        backends: Vec<EncoderBackend>,
+    ) -> (RuntimeEncoderProbeFn, Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let probe: RuntimeEncoderProbeFn = Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            backends.clone()
+        });
+        (probe, calls)
+    }
+
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+    }
+
+    // P01 T1-1: the libwebrtc probe must not run at construction (startup) and must run at most
+    // once on demand, off the calling task via the blocking pool.
+    #[test]
+    fn lazy_runtime_encoder_probe_runs_at_most_once_on_demand() {
+        let (probe, calls) = counting_probe(vec![EncoderBackend::Nvenc, EncoderBackend::Software]);
+        let mut lazy = LazyRuntimeEncoders::new(probe);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "probe ran at construction");
+        assert!(lazy.resolved().is_none());
+
+        let rt = test_runtime();
+        let first = rt.block_on(lazy.resolve_once());
+        assert_eq!(
+            first,
+            Some(vec![EncoderBackend::Nvenc, EncoderBackend::Software])
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        for _ in 0..3 {
+            assert_eq!(rt.block_on(lazy.resolve_once()), None);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "probe must be cached");
+        assert_eq!(
+            lazy.resolved(),
+            Some(&[EncoderBackend::Nvenc, EncoderBackend::Software][..])
+        );
+    }
+
+    #[test]
+    fn lazy_runtime_encoder_probe_panic_falls_back_to_software_once() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let mut lazy = LazyRuntimeEncoders::new(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            panic!("simulated libwebrtc probe failure");
+        }));
+        let rt = test_runtime();
+        assert_eq!(
+            rt.block_on(lazy.resolve_once()),
+            Some(vec![EncoderBackend::Software])
+        );
+        assert_eq!(rt.block_on(lazy.resolve_once()), None);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    // The lazy path must yield exactly what the former eager startup path produced
+    // (reconcile_hardware_with_runtime_encoders + coerce_persisted_prefs_for_hardware).
+    #[test]
+    fn lazy_reconciliation_matches_former_eager_startup_reconciliation() {
+        let persisted = PersistedRtcPrefs {
+            default_encoder_backend: Some(EncoderBackend::Vaapi),
+            default_screenshare_codec: Some(VideoCodec::Av1),
+            ..Default::default()
+        };
+        for runtime in [
+            vec![EncoderBackend::Nvenc, EncoderBackend::Software],
+            vec![EncoderBackend::Vaapi, EncoderBackend::Software],
+            vec![EncoderBackend::Software],
+        ] {
+            let mut eager_prefs = persisted.clone();
+            let eager_caps =
+                reconcile_hardware_with_runtime_encoders(gtx_1650_super_raw_caps(), &runtime);
+            let eager_changed = coerce_persisted_prefs_for_hardware(&mut eager_prefs, &eager_caps);
+
+            let (probe, calls) = counting_probe(runtime.clone());
+            let mut lazy = LazyRuntimeEncoders::new(probe);
+            let backends = test_runtime()
+                .block_on(lazy.resolve_once())
+                .expect("first resolve");
+            let mut lazy_prefs = persisted.clone();
+            let (lazy_caps, lazy_changed) =
+                reconcile_caps_and_prefs(gtx_1650_super_raw_caps(), &mut lazy_prefs, &backends);
+
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(lazy_caps, eager_caps, "runtime {runtime:?}");
+            assert_eq!(lazy_prefs, eager_prefs, "runtime {runtime:?}");
+            assert_eq!(lazy_changed, eager_changed);
+            assert!(!lazy_caps.is_codec_selectable(VideoCodec::Av1));
+
+            // Reconciling an already reconciled snapshot (e.g. after audio refresh) is stable.
+            let mut again_prefs = lazy_prefs.clone();
+            let (again_caps, again_changed) =
+                reconcile_caps_and_prefs(lazy_caps.clone(), &mut again_prefs, &backends);
+            assert_eq!(again_caps, lazy_caps);
+            assert!(!again_changed);
+        }
+    }
+
+    #[test]
+    fn only_encoder_dependent_view_commands_trigger_runtime_probe() {
+        let cfg = UiScreenshareConfig::default();
+        for cmd in [
+            RtcViewCommand::StartScreenshare(cfg.clone()),
+            RtcViewCommand::UpdateScreenshare(cfg),
+            RtcViewCommand::RefreshCaptureTargets,
+            RtcViewCommand::ProbeRuntimeEncoders,
+        ] {
+            assert!(view_command_needs_runtime_encoders(&cmd), "{cmd:?}");
+        }
+        for cmd in [
+            RtcViewCommand::JoinCall {
+                room_id: "!r:x".to_owned(),
+            },
+            RtcViewCommand::ForceJoinCall {
+                room_id: "!r:x".to_owned(),
+            },
+            RtcViewCommand::LeaveCall,
+            RtcViewCommand::SetMicMuted(true),
+            RtcViewCommand::SetMicMeterStreaming(true),
+            RtcViewCommand::RefreshAudioDevices,
+            RtcViewCommand::StopScreenshare,
+            RtcViewCommand::DismissError,
+            RtcViewCommand::Shutdown,
+        ] {
+            assert!(!view_command_needs_runtime_encoders(&cmd), "{cmd:?}");
+        }
+    }
+
+    // Regression guard: startup (`start_rtc_host`) must never invoke the libwebrtc probe eagerly.
+    #[test]
+    fn start_rtc_host_defers_libwebrtc_runtime_encoder_probe() {
+        let src = include_str!("rtc_host.rs");
+        let start = src.find("pub fn start_rtc_host(").expect("start_rtc_host");
+        let end = src
+            .find("async fn run_rtc_host_loop(")
+            .expect("run_rtc_host_loop");
+        let body = &src[start..end];
+        assert!(!body.contains("probe_livekit_runtime_encoders()"));
+        assert!(!body.contains("reconcile_hardware_with_runtime_encoders("));
+        assert!(body.contains("LazyRuntimeEncoders::new(Arc::new(probe_livekit_runtime_encoders))"));
+    }
 
     #[test]
     fn dto_conversions_preserve_hardware_telemetry_and_participants() {
@@ -3538,5 +4000,88 @@ mod tests {
         let (_, tok_cleared) = provider.resolve_video_target();
         assert_eq!(tok_cleared, None);
         assert!(lock_unpoisoned(&selection).restore_token.is_none());
+    }
+
+    #[test]
+    fn convert_local_preview_frame_with_pool_reuses_buffers_across_formats_and_drops_cleanly() {
+        let pool = LocalPreviewBufferPool::new();
+
+        // 1920x1080 BGRA -> 1024x576
+        let bgra_raw = RawVideoFrame::new(
+            PixelFormat::Bgra,
+            1920,
+            1080,
+            [1920 * 4, 0, 0],
+            vec![0x40u8; 1920 * 4 * 1080],
+            1,
+        )
+        .unwrap();
+        let bgra_ui = convert_local_preview_frame_with_pool(bgra_raw, Some(&pool)).unwrap();
+        let ptr = bgra_ui.plane(0).unwrap().as_ptr();
+        drop(bgra_ui);
+        assert_eq!(pool.pooled_len(), 1);
+
+        // 1920x1080 NV12 -> 1024x576 reuses same buffer pointer
+        let nv12_y = vec![0x50u8; 1920 * 1080];
+        let nv12_uv = vec![0x60u8; 1920 * 540];
+        let nv12_raw = RawVideoFrame::from_planes(
+            PixelFormat::Nv12,
+            1920,
+            1080,
+            &[(&nv12_y, 1920), (&nv12_uv, 1920)],
+            2,
+        )
+        .unwrap();
+        let nv12_ui = convert_local_preview_frame_with_pool(nv12_raw, Some(&pool)).unwrap();
+        assert_eq!(
+            nv12_ui.plane(0).unwrap().as_ptr(),
+            ptr,
+            "NV12 preview must reuse pooled BGRA buffer"
+        );
+        drop(nv12_ui);
+        assert_eq!(pool.pooled_len(), 1);
+
+        // 1920x1080 I420 -> 1024x576 reuses same buffer pointer
+        let i420_y = vec![0x70u8; 1920 * 1080];
+        let i420_u = vec![0x80u8; 960 * 540];
+        let i420_v = vec![0x90u8; 960 * 540];
+        let i420_raw = RawVideoFrame::from_planes(
+            PixelFormat::I420,
+            1920,
+            1080,
+            &[(&i420_y, 1920), (&i420_u, 960), (&i420_v, 960)],
+            3,
+        )
+        .unwrap();
+        let i420_ui = convert_local_preview_frame_with_pool(i420_raw, Some(&pool)).unwrap();
+        assert_eq!(
+            i420_ui.plane(0).unwrap().as_ptr(),
+            ptr,
+            "I420 preview must reuse pooled buffer"
+        );
+        drop(i420_ui);
+        assert_eq!(pool.pooled_len(), 1);
+
+        // Cap = 2.
+        let mut live = Vec::new();
+        for _ in 0..4 {
+            let raw = RawVideoFrame::new(
+                PixelFormat::Bgra,
+                1920,
+                1080,
+                [1920 * 4, 0, 0],
+                vec![0u8; 1920 * 4 * 1080],
+                4,
+            )
+            .unwrap();
+            live.push(convert_local_preview_frame_with_pool(raw, Some(&pool)).unwrap());
+        }
+        drop(live);
+        assert_eq!(pool.pooled_len(), LOCAL_PREVIEW_POOL_MAX_BUFFERS);
+
+        // Drop cleanup.
+        let weak = Arc::downgrade(&pool.buffers);
+        drop(pool);
+        assert!(weak.upgrade().is_none());
     }
 }

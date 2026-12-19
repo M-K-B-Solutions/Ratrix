@@ -1,0 +1,51 @@
+
+
+#ifndef NVIDIA_VIDEO_ENCODER_FACTORY_H_
+#define NVIDIA_VIDEO_ENCODER_FACTORY_H_
+
+#include <vector>
+
+#include "api/environment/environment.h"
+#include "api/video_codecs/sdp_video_format.h"
+#include "api/video_codecs/video_encoder_factory.h"
+#include "cuda_context.h"
+
+namespace webrtc {
+
+class NvidiaVideoEncoderFactory : public VideoEncoderFactory {
+ public:
+  NvidiaVideoEncoderFactory();
+  ~NvidiaVideoEncoderFactory() override;
+
+  static bool IsSupported();
+  // RATRIX PATCH (P08): presence check for the NVIDIA control device and the
+  // CUDA/NVENC libraries without calling cuInit()/cuCtxCreate().
+  static bool IsRuntimeAvailable();
+  // RATRIX PATCH (P08): true once CachedNvencProbe() has completed the full
+  // hardware + AV1 probe.
+  static bool IsProbeCompleted();
+
+  std::unique_ptr<VideoEncoder> Create(const Environment& env,
+                                       const SdpVideoFormat& format) override;
+
+  // Returns a list of supported codecs in order of preference.
+  std::vector<SdpVideoFormat> GetSupportedFormats() const override;
+
+  std::vector<SdpVideoFormat> GetImplementations() const override;
+
+  std::unique_ptr<EncoderSelectorInterface> GetEncoderSelector()
+      const override {
+    return nullptr;
+  }
+
+ private:
+  static bool IsAv1Supported();
+  std::vector<SdpVideoFormat> EffectiveSupportedFormats() const;
+
+  std::vector<SdpVideoFormat> supported_formats_;
+  livekit_ffi::CudaContext* cu_context_ = nullptr;
+};
+
+}  // namespace webrtc
+
+#endif  // NVIDIA_VIDEO_ENCODER_FACTORY_H_

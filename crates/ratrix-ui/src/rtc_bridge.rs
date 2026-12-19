@@ -1057,8 +1057,10 @@ impl UiPixelFormat {
     }
 }
 
+/// Optional callback receiving a [`UiVideoFrame`]'s backing buffer once dropped.
+pub type UiVideoBufferRecycler = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
+
 /// Validated raw video frame transferred from `rtc_host` to `VideoViewport` with zero Tokio types.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiVideoFrame {
     format: UiPixelFormat,
     width: u32,
@@ -1068,6 +1070,64 @@ pub struct UiVideoFrame {
     plane_sizes: [usize; 3],
     data: Vec<u8>,
     timestamp_us: u64,
+    recycler: Option<UiVideoBufferRecycler>,
+}
+
+impl std::fmt::Debug for UiVideoFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UiVideoFrame")
+            .field("format", &self.format)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("strides", &self.strides)
+            .field("plane_offsets", &self.plane_offsets)
+            .field("plane_sizes", &self.plane_sizes)
+            .field("data", &self.data)
+            .field("timestamp_us", &self.timestamp_us)
+            .finish()
+    }
+}
+
+impl Clone for UiVideoFrame {
+    fn clone(&self) -> Self {
+        Self {
+            format: self.format,
+            width: self.width,
+            height: self.height,
+            strides: self.strides,
+            plane_offsets: self.plane_offsets,
+            plane_sizes: self.plane_sizes,
+            data: self.data.clone(),
+            timestamp_us: self.timestamp_us,
+            recycler: None,
+        }
+    }
+}
+
+impl PartialEq for UiVideoFrame {
+    fn eq(&self, other: &Self) -> bool {
+        self.format == other.format
+            && self.width == other.width
+            && self.height == other.height
+            && self.strides == other.strides
+            && self.plane_offsets == other.plane_offsets
+            && self.plane_sizes == other.plane_sizes
+            && self.data == other.data
+            && self.timestamp_us == other.timestamp_us
+    }
+}
+
+impl Eq for UiVideoFrame {}
+
+impl Drop for UiVideoFrame {
+    fn drop(&mut self) {
+        if let Some(recycler) = self.recycler.take() {
+            let data = std::mem::take(&mut self.data);
+            if !data.is_empty() {
+                recycler(data);
+            }
+        }
+    }
 }
 
 impl UiVideoFrame {
@@ -1080,10 +1140,33 @@ impl UiVideoFrame {
         data: Vec<u8>,
         timestamp_us: u64,
     ) -> Result<Self, String> {
+        Self::new_with_recycler(format, width, height, strides, data, timestamp_us, None)
+    }
+
+    /// Constructs and validates a frame whose backing buffer is returned to `recycler` on drop.
+    pub fn new_with_recycler(
+        format: UiPixelFormat,
+        width: u32,
+        height: u32,
+        strides: [u32; 3],
+        data: Vec<u8>,
+        timestamp_us: u64,
+        recycler: Option<UiVideoBufferRecycler>,
+    ) -> Result<Self, String> {
+        let return_buf = |data: Vec<u8>, recycler: Option<UiVideoBufferRecycler>| {
+            if let Some(r) = recycler {
+                if !data.is_empty() {
+                    r(data);
+                }
+            }
+        };
+
         if width == 0 || height == 0 {
+            return_buf(data, recycler);
             return Err(format!("invalid zero frame dimensions {width}x{height}"));
         }
         if width > MAX_UI_VIDEO_DIM || height > MAX_UI_VIDEO_DIM {
+            return_buf(data, recycler);
             return Err(format!(
                 "frame dimensions {width}x{height} exceed {MAX_UI_VIDEO_DIM}"
             ));
@@ -1091,6 +1174,7 @@ impl UiVideoFrame {
         if format.requires_even_dimensions()
             && (!width.is_multiple_of(2) || !height.is_multiple_of(2))
         {
+            return_buf(data, recycler);
             return Err(format!(
                 "subsampled YUV frame requires even dimensions, got {width}x{height}"
             ));
@@ -1106,13 +1190,23 @@ impl UiVideoFrame {
                 continue;
             }
             let min_stride = match (format, plane) {
-                (UiPixelFormat::Bgra, 0) => width.checked_mul(4).ok_or("stride overflow")?,
+                (UiPixelFormat::Bgra, 0) => match width.checked_mul(4) {
+                    Some(v) => v,
+                    None => {
+                        return_buf(data, recycler);
+                        return Err("stride overflow".to_owned());
+                    }
+                },
                 (UiPixelFormat::Nv12, 0 | 1) => width,
                 (UiPixelFormat::I420, 0) => width,
                 (UiPixelFormat::I420, 1 | 2) => width / 2,
-                _ => return Err("invalid plane index".to_owned()),
+                _ => {
+                    return_buf(data, recycler);
+                    return Err("invalid plane index".to_owned());
+                }
             };
             if stride < min_stride {
+                return_buf(data, recycler);
                 return Err(format!(
                     "plane {plane} stride {stride} smaller than minimum {min_stride}"
                 ));
@@ -1123,22 +1217,34 @@ impl UiVideoFrame {
                 (UiPixelFormat::Nv12, 1) => height / 2,
                 (UiPixelFormat::I420, 0) => height,
                 (UiPixelFormat::I420, 1 | 2) => height / 2,
-                _ => return Err("invalid plane index".to_owned()),
+                _ => {
+                    return_buf(data, recycler);
+                    return Err("invalid plane index".to_owned());
+                }
             };
-            let bytes = (stride as usize)
-                .checked_mul(rows as usize)
-                .ok_or("plane byte size overflow")?;
+            let bytes = match (stride as usize).checked_mul(rows as usize) {
+                Some(v) => v,
+                None => {
+                    return_buf(data, recycler);
+                    return Err("plane byte size overflow".to_owned());
+                }
+            };
             plane_offsets[plane] = cursor;
             plane_sizes[plane] = bytes;
-            cursor = cursor
-                .checked_add(bytes)
-                .ok_or("total frame byte size overflow")?;
+            cursor = match cursor.checked_add(bytes) {
+                Some(v) => v,
+                None => {
+                    return_buf(data, recycler);
+                    return Err("total frame byte size overflow".to_owned());
+                }
+            };
         }
 
         if data.len() < cursor {
+            let actual = data.len();
+            return_buf(data, recycler);
             return Err(format!(
-                "frame buffer too small: need {cursor} bytes, got {}",
-                data.len()
+                "frame buffer too small: need {cursor} bytes, got {actual}"
             ));
         }
 
@@ -1151,6 +1257,7 @@ impl UiVideoFrame {
             plane_sizes,
             data,
             timestamp_us,
+            recycler,
         })
     }
 
@@ -1353,11 +1460,15 @@ pub enum RtcViewCommand {
     SetPttShortcut(String),
     SetPttPressed(bool),
     SetIdleMicTest(bool),
+    SetMicMeterStreaming(bool),
     SetAudioInputDevice(Option<String>),
     SetAudioOutputDevice(Option<String>),
     RefreshAudioDevices,
     ResetAudioDefaults,
     RefreshCaptureTargets,
+    /// Asks the host to run its deferred `libwebrtc` runtime encoder probe now (cached; no-op
+    /// once resolved) because a view listing encoder capabilities was opened (P01 T1-1).
+    ProbeRuntimeEncoders,
     StartScreenshare(UiScreenshareConfig),
     UpdateScreenshare(UiScreenshareConfig),
     StopScreenshare,
@@ -1757,6 +1868,86 @@ mod tests {
         let f3 =
             UiVideoFrame::new(UiPixelFormat::Bgra, 4, 4, [16, 0, 0], vec![3; 64], 300).unwrap();
         assert!(tx.send_latest(f3).is_err());
+    }
+
+    #[test]
+    fn ui_video_frame_recycles_on_drop_and_slot_overwrite_and_clears_recycler_on_clone() {
+        let pool = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let pool_cb = Arc::clone(&pool);
+        let recycler: UiVideoBufferRecycler = Arc::new(move |mut buf| {
+            if pool_cb.lock().unwrap().len() < 3 {
+                buf.clear();
+                pool_cb.lock().unwrap().push(buf);
+            }
+        });
+
+        let data1 = vec![1u8; 64];
+        let ptr1 = data1.as_ptr();
+        let f1 = UiVideoFrame::new_with_recycler(
+            UiPixelFormat::Bgra,
+            4,
+            4,
+            [16, 0, 0],
+            data1,
+            100,
+            Some(Arc::clone(&recycler)),
+        )
+        .unwrap();
+
+        // Clone drops recycler handle so cloned frames never recycle their copy.
+        let cloned = f1.clone();
+        assert_eq!(f1, cloned);
+        drop(cloned);
+        assert!(pool.lock().unwrap().is_empty());
+
+        // Overwriting an unread frame in UiVideoFrameSender recycles the replaced frame buffer.
+        let (tx, rx) = create_ui_video_slot();
+        assert_eq!(tx.send_latest(f1), Ok(false));
+        let data2 = vec![2u8; 64];
+        let ptr2 = data2.as_ptr();
+        let f2 = UiVideoFrame::new_with_recycler(
+            UiPixelFormat::Bgra,
+            4,
+            4,
+            [16, 0, 0],
+            data2,
+            200,
+            Some(Arc::clone(&recycler)),
+        )
+        .unwrap();
+        assert_eq!(tx.send_latest(f2), Ok(true));
+        let returned = pool
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("overwritten frame recycled");
+        assert_eq!(returned.as_ptr(), ptr1);
+
+        // Consuming and dropping f2 recycles ptr2.
+        let latest = rx.take_latest().unwrap();
+        drop(latest);
+        let returned2 = pool.lock().unwrap().pop().expect("dropped frame recycled");
+        assert_eq!(returned2.as_ptr(), ptr2);
+
+        // Validation error returns non-empty buffer to recycler.
+        let bad = vec![0u8; 16];
+        let bad_ptr = bad.as_ptr();
+        assert!(UiVideoFrame::new_with_recycler(
+            UiPixelFormat::Bgra,
+            4,
+            4,
+            [16, 0, 0],
+            bad,
+            300,
+            Some(recycler),
+        )
+        .is_err());
+        let bad_returned = pool
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("rejected buffer recycled");
+        assert_eq!(bad_returned.as_ptr(), bad_ptr);
     }
 
     #[test]

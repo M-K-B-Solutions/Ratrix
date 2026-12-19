@@ -11,11 +11,11 @@ use gpui::{
     actions, div, prelude::*, px, size, App, AsyncApp, Bounds, ClipboardItem, Context, Entity,
     FocusHandle, Focusable, FontWeight, Global, KeyBinding, ListAlignment, ListState, MouseButton,
     MouseMoveEvent, PathPromptOptions, SharedString, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowHandle, WindowOptions,
+    WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
 };
 use ratrix_core::{
     format_typing_summary, mxid_localpart, sniff_audio_mime,
-    state::{CallNotificationType, IncomingCallState},
+    state::{CallNotificationType, IncomingCallState, REMOTE_TYPING_EXPIRY_TTL},
     validate_matrix_user_id, validate_soundboard_audio_mime, AccountDeviceItem, AppState,
     AuthState, CoreCommand, CoreEvent, LayoutMode, RecoveryState, RedactedSecret, RoomAliasAction,
     RoomMemberItem, SecretString, SyncLifecycle, TimelineEventItem, UiBridge, VerificationPhase,
@@ -26,7 +26,8 @@ use ratrix_theme::{palette, semantic, spacing, typography};
 use crate::{
     components::text_input::{bind_text_input_keys, InputEvent, MonoTextInput},
     composer_state::{
-        decide_draft_hydration, DraftSyncTracker, StagedAttachmentQueue, VoiceNoteRecorderUiState,
+        decide_draft_hydration, DraftDebounceStep, DraftDebounceTimer, DraftSyncTracker,
+        PendingRoomDraft, StagedAttachmentQueue, VoiceNoteRecorderUiState,
     },
     desktop_bridge::{
         should_emit_desktop_notification, should_keep_alive_on_window_close, DesktopBridge,
@@ -84,6 +85,7 @@ use crate::{
         quick_switcher_move_next, quick_switcher_move_prev, rank_quick_switcher_targets,
         QuickSwitcherItem, RecentNavHistory,
     },
+    repaint_gate::{mic_meter_needs_repaint, TelemetrySlot, TelemetrySurface},
     rtc_bridge::{
         is_local_preview_stream_key, local_preview_stream_key, should_show_dual_gpu_modal,
         RtcViewBridge, RtcViewCommand, RtcViewEvent, UiCallTakeoverPrompt, UiMicMeter, UiRtcState,
@@ -105,6 +107,7 @@ use crate::{
         should_show_unread_divider_before, TimelineRowFingerprint, TimelineRowGrouping,
         TimelineScrollAnchorAction, TimelineSyncOp,
     },
+    typing_idle::{TypingIdleStep, TypingIdleTimer},
     views::{
         account_settings::{validate_ignore_user_input, AccountSettingsState},
         call_stage::{
@@ -169,7 +172,6 @@ enum ActiveModal {
 
 const TYPING_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const TYPING_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
-const REMOTE_TYPING_EXPIRY_TTL: Duration = Duration::from_secs(35);
 
 /// Returns `true` when the main composer should dispatch an outbound `SetTyping { typing: true }`
 /// heartbeat for `active_room_id`.
@@ -892,6 +894,8 @@ pub struct UpdateUiBridge {
 struct ForegroundCoordinator {
     latest_state: Arc<AppState>,
     latest_rtc_state: Arc<UiRtcState>,
+    /// Newest telemetry sample since `latest_rtc_state`; merged in only when a window opens.
+    latest_telemetry: Option<crate::rtc_bridge::UiCallTelemetry>,
     latest_mic_meter: UiMicMeter,
     screenshare_audio_warning: ScreenshareAudioWarningState,
     attached_video_streams: BTreeMap<(String, String), UiVideoFrameReceiver>,
@@ -942,8 +946,8 @@ impl Default for ShellLaunchOptions {
 
 impl Global for ForegroundCoordinator {}
 
-const MAX_PRIVATE_PREVIEW_ASSETS: usize = 48;
-const MAX_PRIVATE_PREVIEW_BYTES_BUDGET: usize = 32 * 1024 * 1024;
+const MAX_PRIVATE_PREVIEW_ASSETS: usize = 32;
+const MAX_PRIVATE_PREVIEW_BYTES_BUDGET: usize = 16 * 1024 * 1024;
 const MAX_DROPPED_ATTACHMENT_BYTES: usize = 100 * 1024 * 1024;
 
 #[inline]
@@ -1016,6 +1020,8 @@ pub struct RatrixShell {
     rtc_bridge: RtcViewBridge,
     desktop_bridge: DesktopBridge,
     mic_meter: UiMicMeter,
+    mic_meter_streaming: bool,
+    telemetry_slot: TelemetrySlot,
     tray_available: bool,
     active_modal: Option<ActiveModal>,
     pub user_profile_target: Option<UserProfileTarget>,
@@ -1086,7 +1092,7 @@ pub struct RatrixShell {
     avatar_members_fetched_rooms: HashSet<String>,
     local_typing_room_id: Option<String>,
     last_typing_sent_at: Option<Instant>,
-    typing_idle_generation: u64,
+    typing_idle: TypingIdleTimer,
     typing_expiry_generation: u64,
     auto_read_generation: u64,
     auto_read_last_dispatched: Option<(String, String)>,
@@ -1097,6 +1103,7 @@ pub struct RatrixShell {
     pub composer_error_notice: Option<String>,
     pub voice_note_recorder: VoiceNoteRecorderUiState,
     draft_sync: DraftSyncTracker,
+    draft_debounce: DraftDebounceTimer,
     pub quick_jump_input: Entity<MonoTextInput>,
     pub quick_jump_selected_idx: usize,
     pub recent_nav_history: RecentNavHistory,
@@ -1473,7 +1480,8 @@ impl RatrixShell {
         subscriptions.push(cx.on_focus(&main_composer_focus, window, |_, _, cx| {
             cx.notify();
         }));
-        subscriptions.push(cx.on_blur(&main_composer_focus, window, |_, _, cx| {
+        subscriptions.push(cx.on_blur(&main_composer_focus, window, |this, _, cx| {
+            this.flush_main_room_draft();
             cx.notify();
         }));
 
@@ -1977,6 +1985,8 @@ impl RatrixShell {
             rtc_bridge,
             desktop_bridge,
             mic_meter: initial_mic_meter,
+            mic_meter_streaming: false,
+            telemetry_slot: TelemetrySlot::default(),
             tray_available,
             active_modal: initial_modal,
             user_profile_target: None,
@@ -2047,7 +2057,7 @@ impl RatrixShell {
             avatar_members_fetched_rooms: HashSet::new(),
             local_typing_room_id: None,
             last_typing_sent_at: None,
-            typing_idle_generation: 0,
+            typing_idle: TypingIdleTimer::new(TYPING_IDLE_TIMEOUT),
             typing_expiry_generation: 0,
             auto_read_generation: 0,
             auto_read_last_dispatched: None,
@@ -2058,6 +2068,7 @@ impl RatrixShell {
             composer_error_notice: None,
             voice_note_recorder: VoiceNoteRecorderUiState::default(),
             draft_sync,
+            draft_debounce: DraftDebounceTimer::default(),
             quick_jump_input,
             quick_jump_selected_idx: 0,
             recent_nav_history,
@@ -2148,6 +2159,22 @@ impl RatrixShell {
         self.active_modal == Some(ActiveModal::Settings)
     }
 
+    /// Whether the 20 Hz mic-meter stream should be requested from the RTC host.
+    fn mic_meter_detail_desired(&self) -> bool {
+        self.mic_meter.testing_idle_mic
+            || (self.active_modal == Some(ActiveModal::Settings)
+                && self.settings_tab == SettingsTab::Audio)
+    }
+
+    /// Sends `SetMicMeterStreaming` only when the desired detail state flips.
+    pub(crate) fn sync_mic_meter_streaming(&mut self) {
+        let desired = self.mic_meter_detail_desired();
+        if self.mic_meter_streaming != desired {
+            self.mic_meter_streaming = desired;
+            self.dispatch_rtc(RtcViewCommand::SetMicMeterStreaming(desired));
+        }
+    }
+
     #[inline]
     pub fn is_quick_jump_open(&self) -> bool {
         self.active_modal == Some(ActiveModal::QuickJump)
@@ -2193,9 +2220,15 @@ impl RatrixShell {
     /// Drops all decoded GPU `RenderImage`s (emoji/stickers + active video viewport textures)
     /// and halts any idle microphone test cleanly on close-to-tray, logout, or app exit.
     pub fn clear_gpu_resources(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        self.flush_main_room_draft();
         if self.mic_meter.testing_idle_mic {
             self.rtc_bridge.send(RtcViewCommand::SetIdleMicTest(false));
             self.mic_meter.testing_idle_mic = false;
+        }
+        if self.mic_meter_streaming {
+            self.mic_meter_streaming = false;
+            self.rtc_bridge
+                .send(RtcViewCommand::SetMicMeterStreaming(false));
         }
         self.media_assets.clear_all(window.as_deref_mut(), cx);
         self.private_image_assets
@@ -3855,6 +3888,7 @@ impl RatrixShell {
             self.outgoing_ringing_room_id = None;
         }
         self.rtc_state = next_rtc;
+        self.telemetry_slot.clear();
         reconcile_participant_mixer_popover(
             &mut self.participant_mixer_popover,
             &self.rtc_state,
@@ -4017,23 +4051,31 @@ impl RatrixShell {
         telemetry: crate::rtc_bridge::UiCallTelemetry,
         cx: &mut Context<Self>,
     ) {
-        let mut updated = (*self.rtc_state).clone();
-        updated.telemetry = telemetry;
-        self.rtc_state = Arc::new(updated);
-        if self.rtc_state.connection.is_active()
-            || self.call_stage_override == CallStageOverride::Expanded
-            || self.stage_fullscreen
+        let surface = TelemetrySurface::resolve(
+            self.rtc_state.connection.is_active()
+                || self.call_stage_override == CallStageOverride::Expanded
+                || self.stage_fullscreen,
+            self.telemetry_hud_expanded || self.voice_details_popover.is_some(),
+        );
+        if self
+            .telemetry_slot
+            .offer(&mut self.rtc_state, telemetry, surface)
         {
             cx.notify();
         }
     }
 
     pub fn apply_mic_meter(&mut self, meter: UiMicMeter, cx: &mut Context<Self>) {
-        self.mic_meter = meter;
-        if (self.active_modal == Some(ActiveModal::Settings)
-            && self.settings_tab == SettingsTab::Audio)
-            || self.rtc_state.connection.is_active()
-        {
+        let prev = std::mem::replace(&mut self.mic_meter, meter);
+        self.sync_mic_meter_streaming();
+        let audio_tab_open = self.active_modal == Some(ActiveModal::Settings)
+            && self.settings_tab == SettingsTab::Audio;
+        if mic_meter_needs_repaint(
+            &prev,
+            &meter,
+            self.rtc_state.connection.is_active(),
+            audio_tab_open,
+        ) {
             cx.notify();
         }
     }
@@ -4221,9 +4263,15 @@ impl RatrixShell {
         }
 
         let room_changed = self.prev_main_room_id != next_room_id;
+        let typing_now = Instant::now();
         let next_has_typing_strip = !next_room_id.is_empty()
             && !self.state.active_room().is_some_and(|r| r.is_invited)
-            && format_typing_summary(self.state.typing_users_for(&next_room_id)).is_some();
+            && format_typing_summary(self.state.active_typing_users_at(
+                &next_room_id,
+                typing_now,
+                REMOTE_TYPING_EXPIRY_TTL,
+            ))
+            .is_some();
         let anchor = reconcile_timeline_scroll_anchor(
             room_changed,
             self.main_timeline_scrolled_up,
@@ -4319,6 +4367,7 @@ impl RatrixShell {
 
         let space_changed = self.state.active_space_id != next_state.active_space_id;
         let room_changed = self.state.active_room_id != next_state.active_room_id;
+        let logging_out = was_logged_in && !is_logged_in;
         let prev_incoming_event_id = self
             .state
             .incoming_call
@@ -4327,6 +4376,10 @@ impl RatrixShell {
         let thread_opened = next_state.active_thread_root_id.is_some()
             && self.state.active_thread_root_id != next_state.active_thread_root_id;
         let layout_changed = self.state.layout != next_state.layout;
+        if room_changed || logging_out {
+            // Flush to the room recorded in the pending snapshot before swapping state.
+            self.flush_main_room_draft();
+        }
         if thread_opened {
             self.members_panel_open = false;
             self.search_panel_open = false;
@@ -4338,7 +4391,7 @@ impl RatrixShell {
         if room_changed {
             self.local_typing_room_id = None;
             self.last_typing_sent_at = None;
-            self.typing_idle_generation = self.typing_idle_generation.wrapping_add(1);
+            self.typing_idle.cancel();
             self.composer_error_notice = None;
             self.main_mention_autocomplete = AutocompleteState::default();
             self.inline_edit_target = None;
@@ -4541,6 +4594,20 @@ impl RatrixShell {
         }
         if private_cache_wiped {
             self.private_image_assets.clear_all(Some(window), cx);
+        } else if room_changed {
+            let active_prefix = if self.state.active_room_id.trim().is_empty() {
+                None
+            } else {
+                Some(format!("{}\u{001F}", self.state.active_room_id))
+            };
+            self.private_image_assets.evict_where(
+                |key| match active_prefix.as_deref() {
+                    Some(prefix) => !key.starts_with(prefix),
+                    None => true,
+                },
+                Some(window),
+                cx,
+            );
         }
         self.sync_timeline_lists();
         self.schedule_auto_mark_room_read(cx);
@@ -4605,7 +4672,7 @@ impl RatrixShell {
             self.auto_read_last_dispatched = None;
             self.local_typing_room_id = None;
             self.last_typing_sent_at = None;
-            self.typing_idle_generation = self.typing_idle_generation.wrapping_add(1);
+            self.typing_idle.cancel();
             self.attachment_downloads.clear();
             self.pending_attachment_saves.clear();
             self.in_flight_attachment_saves.clear();
@@ -4620,6 +4687,7 @@ impl RatrixShell {
                 self.dispatch_desktop(DesktopCommand::CancelVoiceNoteRecording);
             }
             self.voice_note_recorder.reset();
+            self.cancel_main_room_draft();
             self.draft_sync.reset();
             self.composer_input
                 .update(cx, |inp, cx| inp.set_text_silent(String::new(), cx));
@@ -4641,7 +4709,14 @@ impl RatrixShell {
             self.login_form.focus_initial(window, cx);
         }
 
-        if !self.state.typing_users.is_empty() {
+        let typing_now = Instant::now();
+        let has_live_typing = self.state.typing_users.iter().any(|(room_id, _)| {
+            !self
+                .state
+                .active_typing_users_at(room_id, typing_now, REMOTE_TYPING_EXPIRY_TTL)
+                .is_empty()
+        });
+        if has_live_typing {
             self.typing_expiry_generation = self.typing_expiry_generation.wrapping_add(1);
             let generation = self.typing_expiry_generation;
             let bg = cx.background_executor().clone();
@@ -4649,8 +4724,9 @@ impl RatrixShell {
                 bg.timer(REMOTE_TYPING_EXPIRY_TTL).await;
                 let _ = this.update(cx, |shell, cx| {
                     if shell.typing_expiry_generation == generation
-                        && Arc::make_mut(&mut shell.state)
-                            .prune_expired_typing_users(Instant::now(), REMOTE_TYPING_EXPIRY_TTL)
+                        && shell
+                            .state
+                            .has_expired_typing_users(Instant::now(), REMOTE_TYPING_EXPIRY_TTL)
                     {
                         cx.notify();
                     }
@@ -4739,6 +4815,8 @@ impl RatrixShell {
             } else if self.settings_tab == SettingsTab::Security {
                 self.on_enter_security_settings_tab(cx);
             }
+            self.on_enter_settings_tab_runtime_encoders(self.settings_tab);
+            self.sync_mic_meter_streaming();
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -4759,8 +4837,17 @@ impl RatrixShell {
         } else if tab == SettingsTab::Security {
             self.on_enter_security_settings_tab(cx);
         }
+        self.on_enter_settings_tab_runtime_encoders(tab);
+        self.sync_mic_meter_streaming();
         window.focus(&self.focus_handle, cx);
         cx.notify();
+    }
+
+    /// Requests the host's deferred runtime encoder probe when `tab` lists encoders.
+    pub fn on_enter_settings_tab_runtime_encoders(&self, tab: SettingsTab) {
+        if tab.needs_runtime_encoders() {
+            self.dispatch_rtc(RtcViewCommand::ProbeRuntimeEncoders);
+        }
     }
 
     pub fn on_enter_account_settings_tab(&mut self, cx: &mut Context<Self>) {
@@ -4927,6 +5014,7 @@ impl RatrixShell {
             self.emoji_picker.open_target = None;
             self.reaction_picker_target = None;
             self.active_modal = Some(ActiveModal::QuickJump);
+            self.sync_mic_meter_streaming();
             self.quick_jump_selected_idx = 0;
             self.quick_jump_input.update(cx, |input, cx| {
                 input.clear(cx);
@@ -5809,7 +5897,9 @@ impl RatrixShell {
 
     pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cleanup_modal_on_close(cx);
-        if self.active_modal.take().is_some() {
+        let had_modal = self.active_modal.take().is_some();
+        self.sync_mic_meter_streaming();
+        if had_modal {
             self.restore_workspace_focus(window, cx);
             cx.notify();
         }
@@ -5943,6 +6033,8 @@ impl RatrixShell {
     }
 
     pub fn quit_application(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_main_room_draft();
+        self.cancel_main_room_draft();
         self.clear_gpu_resources(Some(window), cx);
         if self.active_ringtone.take().is_some() {
             self.dispatch_desktop(DesktopCommand::StopRingtone);
@@ -6119,7 +6211,7 @@ impl RatrixShell {
     }
 
     fn stop_local_typing(&mut self, _cx: &mut Context<Self>) {
-        self.typing_idle_generation = self.typing_idle_generation.wrapping_add(1);
+        self.typing_idle.cancel();
         self.last_typing_sent_at = None;
         if let Some(room_id) = self.local_typing_room_id.take() {
             self.dispatch(CoreCommand::SetTyping {
@@ -6157,18 +6249,22 @@ impl RatrixShell {
             });
         }
 
-        self.typing_idle_generation = self.typing_idle_generation.wrapping_add(1);
-        let generation = self.typing_idle_generation;
+        if !self.typing_idle.keystroke(Instant::now()) {
+            return;
+        }
         let bg = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            bg.timer(TYPING_IDLE_TIMEOUT).await;
-            let _ = this.update(cx, |shell, cx| {
-                if shell.typing_idle_generation == generation
-                    && shell.local_typing_room_id.as_deref() == Some(room_id.as_str())
-                {
+        cx.spawn(async move |this, cx| loop {
+            let step = this.update(cx, |shell, cx| {
+                let step = shell.typing_idle.poll(Instant::now());
+                if step == TypingIdleStep::Expired {
                     shell.stop_local_typing(cx);
                 }
+                step
             });
+            match step {
+                Ok(TypingIdleStep::Sleep(remaining)) => bg.timer(remaining).await,
+                Ok(TypingIdleStep::Expired | TypingIdleStep::Idle) | Err(_) => break,
+            }
         })
         .detach();
     }
@@ -6445,6 +6541,39 @@ impl RatrixShell {
         self.sync_main_room_draft(Some(reply_to_event_id), cx);
     }
 
+    fn dispatch_pending_draft(&mut self, pending: PendingRoomDraft) {
+        if let Some(cmd) = self.draft_sync.next_command_if_changed(
+            &pending.room_id,
+            pending.body,
+            pending.reply_to_event_id,
+        ) {
+            self.dispatch(cmd);
+        }
+    }
+
+    /// Synchronously dispatches any trailing-debounced `SetRoomDraft` for its recorded room.
+    fn flush_main_room_draft(&mut self) {
+        if let Some(pending) = self.draft_debounce.take_pending() {
+            self.dispatch_pending_draft(pending);
+        }
+    }
+
+    /// Drops any pending debounced draft (programmatic clear/send).
+    fn cancel_main_room_draft(&mut self) {
+        let _ = self.draft_debounce.cancel();
+    }
+
+    fn poll_main_draft_debounce(&mut self) -> Option<Duration> {
+        match self.draft_debounce.poll(Instant::now()) {
+            DraftDebounceStep::Sleep(remaining) => Some(remaining),
+            DraftDebounceStep::Flush(pending) => {
+                self.dispatch_pending_draft(pending);
+                None
+            }
+            DraftDebounceStep::Idle => None,
+        }
+    }
+
     fn sync_main_room_draft(
         &mut self,
         reply_override: Option<Option<String>>,
@@ -6457,12 +6586,21 @@ impl RatrixShell {
         let body = self.composer_input.read(cx).text().to_owned();
         let reply_to = reply_override.unwrap_or_else(|| self.state.active_reply_to_id.clone());
         self.draft_sync.mark_room_hydrated(&room_id);
-        if let Some(cmd) = self
-            .draft_sync
-            .next_command_if_changed(&room_id, body, reply_to)
+        if !self
+            .draft_debounce
+            .schedule(Instant::now(), &room_id, body, reply_to)
         {
-            self.dispatch(cmd);
+            return;
         }
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| loop {
+            let next = this.update(cx, |shell, _cx| shell.poll_main_draft_debounce());
+            match next {
+                Ok(Some(remaining)) => bg.timer(remaining).await,
+                Ok(None) | Err(_) => break,
+            }
+        })
+        .detach();
     }
 
     pub fn stage_clipboard_image(
@@ -6611,6 +6749,7 @@ impl RatrixShell {
         ) {
             if let CoreCommand::SendVoiceNote { ref room_id, .. } = cmd {
                 if room_id == &self.state.active_room_id {
+                    self.cancel_main_room_draft();
                     self.composer_input
                         .update(cx, |inp, cx| inp.set_text_silent(String::new(), cx));
                     self.draft_sync.record_synced(room_id, String::new(), None);
@@ -6861,6 +7000,7 @@ impl RatrixShell {
             }
         }
         self.active_modal = None;
+        self.sync_mic_meter_streaming();
         self.quick_jump_selected_idx = 0;
         self.quick_jump_input
             .update(cx, |input, cx| input.clear(cx));
@@ -7231,6 +7371,8 @@ impl RatrixShell {
             })
             .detach();
         self.stop_local_typing(cx);
+        self.flush_main_room_draft();
+        self.cancel_main_room_draft();
         self.dispatch(CoreCommand::Logout);
         self.close_modal(window, cx);
     }
@@ -7248,6 +7390,8 @@ impl RatrixShell {
         }
 
         let reply_to_event_id = self.state.active_reply_to_id.clone();
+        self.flush_main_room_draft();
+        self.cancel_main_room_draft();
         self.stop_local_typing(cx);
         self.composer_input
             .update(cx, |input, cx| input.set_text_silent(String::new(), cx));
@@ -7551,6 +7695,7 @@ impl RatrixShell {
     pub fn open_account_recovery_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_tab = SettingsTab::Security;
         self.active_modal = Some(ActiveModal::Settings);
+        self.sync_mic_meter_streaming();
         self.on_enter_security_settings_tab(cx);
         let focus = self.recovery_key_input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
@@ -7597,6 +7742,7 @@ impl RatrixShell {
     ) {
         self.settings_tab = SettingsTab::Security;
         self.active_modal = Some(ActiveModal::Settings);
+        self.sync_mic_meter_streaming();
         cx.notify();
     }
 
@@ -7894,6 +8040,7 @@ impl RatrixShell {
 
 impl Render for RatrixShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.telemetry_slot.flush(&mut self.rtc_state);
         let is_logged_in = matches!(self.state.auth, AuthState::LoggedIn(_));
         let layout_label = format!("Layout {}", self.state.layout.code());
         let (sync_label, sync_color) = match self.state.sync {
@@ -9138,7 +9285,12 @@ fn open_or_focus_main_window(cx: &mut App) {
             let coord = cx.global_mut::<ForegroundCoordinator>();
             (
                 Arc::clone(&coord.latest_state),
-                Arc::clone(&coord.latest_rtc_state),
+                {
+                    if let Some(telemetry) = coord.latest_telemetry.take() {
+                        Arc::make_mut(&mut coord.latest_rtc_state).telemetry = telemetry;
+                    }
+                    Arc::clone(&coord.latest_rtc_state)
+                },
                 coord.latest_mic_meter,
                 coord.attached_video_streams.clone(),
                 coord.initial_settings_tab.take(),
@@ -9195,6 +9347,19 @@ fn open_or_focus_main_window(cx: &mut App) {
             shell
         });
         let weak_shell = shell.downgrade();
+        let visibility_weak = shell.downgrade();
+        let visibility_sub = window.observe_window_visibility(move |visibility, _window, cx| {
+            if visibility == WindowVisibility::Hidden {
+                if let Some(shell_ent) = visibility_weak.upgrade() {
+                    shell_ent.update(cx, |shell, _| {
+                        shell.flush_main_room_draft();
+                    });
+                }
+            }
+        });
+        shell.update(cx, |shell, _| {
+            shell._subscriptions.push(visibility_sub);
+        });
         window.on_window_should_close(cx, move |window, cx| {
             let Some(coord) = cx.try_global::<ForegroundCoordinator>() else {
                 return true;
@@ -9239,6 +9404,36 @@ fn open_or_focus_main_window(cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// Text antialiasing applied to the whole app at startup.
+#[cfg(any(target_os = "linux", test))]
+fn app_text_rendering_mode() -> gpui::TextRenderingMode {
+    #[cfg(target_os = "linux")]
+    return gpui::TextRenderingMode::Grayscale;
+    #[cfg(not(target_os = "linux"))]
+    gpui::TextRenderingMode::PlatformDefault
+}
+
+#[cfg(test)]
+mod text_rendering_tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_uses_grayscale_text_antialiasing() {
+        assert_eq!(
+            super::app_text_rendering_mode(),
+            gpui::TextRenderingMode::Grayscale
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_keeps_the_platform_default_text_antialiasing() {
+        assert_eq!(
+            super::app_text_rendering_mode(),
+            gpui::TextRenderingMode::PlatformDefault
+        );
+    }
 }
 
 /// Sums `unread_count` across all rooms that are not `RoomNotificationMode::Muted`.
@@ -9332,6 +9527,8 @@ pub fn run_app_with_updater(
     update_bridge: Option<UpdateUiBridge>,
 ) {
     gpui_platform::application().run(move |cx: &mut App| {
+        #[cfg(target_os = "linux")]
+        cx.set_text_rendering_mode(app_text_rendering_mode());
         cx.bind_keys([
             KeyBinding::new("ctrl-k", ToggleQuickJump, None),
             KeyBinding::new("ctrl-n", QuickSwitcherNext, Some("QuickSwitcher")),
@@ -9357,6 +9554,7 @@ pub fn run_app_with_updater(
         cx.set_global(ForegroundCoordinator {
             latest_state: Arc::new(initial_state),
             latest_rtc_state: Arc::new(initial_rtc_state),
+            latest_telemetry: None,
             latest_mic_meter: options.initial_mic_meter,
             screenshare_audio_warning: ScreenshareAudioWarningState::default(),
             attached_video_streams: options.initial_video_streams,
@@ -9665,6 +9863,7 @@ pub fn run_app_with_updater(
                                         .remove(&local_preview_stream_key());
                                 }
                                 coord.latest_rtc_state = Arc::clone(&next_rtc);
+                                coord.latest_telemetry = None;
                                 coord
                                     .screenshare_audio_warning
                                     .sync_with_rtc_state(&next_rtc);
@@ -9684,9 +9883,7 @@ pub fn run_app_with_updater(
                         cx.update(|cx| {
                             let active_window = {
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
-                                let mut updated = (*coord.latest_rtc_state).clone();
-                                updated.telemetry = telemetry.clone();
-                                coord.latest_rtc_state = Arc::new(updated);
+                                coord.latest_telemetry = Some(telemetry.clone());
                                 coord.active_window
                             };
                             if let Some(handle) = active_window {
@@ -10524,7 +10721,7 @@ mod tests {
             cross_signing_ready: true,
         });
         state.active_room_id = "!room:hs".to_owned();
-        state.rooms.push(RoomItem {
+        std::sync::Arc::make_mut(&mut state.rooms).push(RoomItem {
             id: "!room:hs".to_owned(),
             space_id: "!space:hs".to_owned(),
             name: "general".to_owned(),
@@ -10570,7 +10767,7 @@ mod tests {
             900.0,
             40.0,
         );
-        state.rooms.clear();
+        std::sync::Arc::make_mut(&mut state.rooms).clear();
         reconcile_room_leave_ui_state(&mut hdr_state, &mut ctx_menu, &state, false);
         assert_eq!(hdr_state, None);
         assert_eq!(ctx_menu, None);

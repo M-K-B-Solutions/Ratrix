@@ -356,7 +356,7 @@ mod tests {
         });
         state.e2ee = E2eeBannerState::Verified;
         state.active_room_id = "!dm:matrix.org".to_owned();
-        state.rooms.push(RoomItem {
+        std::sync::Arc::make_mut(&mut state.rooms).push(RoomItem {
             id: "!dm:matrix.org".to_owned(),
             space_id: "dm".to_owned(),
             name: "Sam".to_owned(),

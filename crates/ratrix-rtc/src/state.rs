@@ -403,6 +403,7 @@ impl RtcState {
                     RtcEffect::SetLocalScreensharePreviewEnabled(enabled),
                 )
             }
+            RtcCommand::SetMicMeterStreaming(_) => RtcReduceOutcome::noop(),
             RtcCommand::SetParticipantVoiceVolume {
                 participant_id,
                 volume,
@@ -492,6 +493,11 @@ impl RtcState {
                     self.connection = CallConnectionState::Idle;
                 }
                 RtcReduceOutcome::changed()
+            }
+            RtcCommand::UpdateHardwareCapabilities(hardware) => {
+                // Internal capability refresh: affects future validation only, nothing to render.
+                self.update_hardware_capabilities(hardware);
+                RtcReduceOutcome::noop()
             }
             RtcCommand::Shutdown => {
                 self.call_notice = None;
@@ -1060,6 +1066,88 @@ mod tests {
             encoders: vec![software_fallback_encoder()],
             ..Default::default()
         })
+    }
+
+    fn connected_state(hardware: HardwareCapabilities) -> RtcState {
+        let mut state = RtcState::new(hardware);
+        state.reduce_command(RtcCommand::JoinCall {
+            room_id: "!voice:localhost".to_owned(),
+        });
+        state.reduce_internal_event(RtcInternalEvent::FocusDiscovered {
+            room_id: "!voice:localhost".to_owned(),
+            focus: LivekitFocusSpec {
+                alias: "!voice:localhost".to_owned(),
+                service_url: "http://localhost:8080".to_owned(),
+            },
+        });
+        state.reduce_internal_event(RtcInternalEvent::TransportConnected {
+            room_id: "!voice:localhost".to_owned(),
+            local_participant_id: "@alice:localhost:ADEV".to_owned(),
+            e2ee_status: CallE2eeStatus::Locked {
+                cipher: "AES-GCM".to_owned(),
+                peers_verified: 0,
+            },
+        });
+        assert_eq!(state.connection, CallConnectionState::Connected);
+        state
+    }
+
+    // P01 T1-1: the host reconciles runtime encoders lazily and pushes the result to the actor;
+    // later screenshare validation must use the pushed (reconciled) capabilities.
+    #[test]
+    fn update_hardware_capabilities_command_drives_later_screenshare_validation() {
+        let nvenc = ratrix_media::EncoderCapability {
+            backend: EncoderBackend::Nvenc,
+            display_name: "NVIDIA NVENC".to_owned(),
+            gpu_id: Some("dgpu".to_owned()),
+            gpu_class: None,
+            supported_codecs: vec![VideoCodec::H264],
+            vram_fps_tradeoff: String::new(),
+            is_hardware: true,
+            available: true,
+        };
+        let raw = HardwareCapabilities {
+            encoders: vec![nvenc, software_fallback_encoder()],
+            ..Default::default()
+        };
+        let reconciled = crate::encoder::reconcile_hardware_with_runtime_encoders(
+            raw.clone(),
+            &[EncoderBackend::Software],
+        );
+        let cfg = ScreenshareConfig {
+            codec: VideoCodec::H264,
+            preferred_backend: Some(EncoderBackend::Nvenc),
+            ..Default::default()
+        };
+
+        let mut before = connected_state(raw);
+        before.reduce_command(RtcCommand::StartScreenshare(cfg.clone()));
+        assert_eq!(
+            before
+                .active_screenshare
+                .as_ref()
+                .unwrap()
+                .selected_encoder
+                .backend,
+            EncoderBackend::Nvenc
+        );
+
+        let mut after = connected_state(HardwareCapabilities::default());
+        let update =
+            after.reduce_command(RtcCommand::UpdateHardwareCapabilities(reconciled.clone()));
+        assert!(!update.state_changed);
+        assert!(update.effects.is_empty() && update.edge_events.is_empty());
+        assert_eq!(after.hardware, reconciled);
+        after.reduce_command(RtcCommand::StartScreenshare(cfg));
+        assert_eq!(
+            after
+                .active_screenshare
+                .as_ref()
+                .unwrap()
+                .selected_encoder
+                .backend,
+            EncoderBackend::Software
+        );
     }
 
     #[test]

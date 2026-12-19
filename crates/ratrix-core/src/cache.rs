@@ -35,8 +35,8 @@ pub const MAX_PUBLIC_SINGLE_ASSET_BYTES: usize = 32 * 1024 * 1024;
 /// Default encrypted-at-rest disk LRU cap for private room media (`256 MB`).
 pub const DEFAULT_PRIVATE_DISK_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Default bounded RAM-only LRU cap for private room media (`64 MB`).
-pub const DEFAULT_PRIVATE_RAM_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Default bounded RAM-only LRU cap for private room media (`16 MB`).
+pub const DEFAULT_PRIVATE_RAM_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Maximum concurrent upstream public media downloads.
 pub const MAX_CONCURRENT_PUBLIC_FETCHES: usize = 8;

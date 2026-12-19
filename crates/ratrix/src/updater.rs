@@ -5,7 +5,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use ratrix_ui::shell::{UpdateUiBridge, UpdateUiCommand, UpdateUiEvent, UpdateUiStatus};
@@ -31,6 +31,9 @@ pub fn flatpak_update_command(flatpak_id: Option<&str>) -> String {
 
 /// Minimum interval between automatic network checks (24 hours).
 pub const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
+/// Delay before the automatic startup update check runs, so first-frame startup stays I/O-free.
+pub const AUTO_UPDATE_STARTUP_DELAY: Duration = Duration::from_secs(15);
 
 /// Operating system an update action is built for. Passed explicitly so both branches are
 /// unit-testable from either host.
@@ -290,7 +293,7 @@ where
         if exe.starts_with("/nix/store") {
             return InstallMethod::Nix;
         }
-        if exe.starts_with("/usr") {
+        if is_system_install_prefix(exe) {
             if let Some(pkg) = pkg_probe(exe) {
                 return pkg;
             }
@@ -298,6 +301,22 @@ where
     }
 
     InstallMethod::StandaloneBinary
+}
+
+/// Returns `true` only for paths inside system package-manager install prefixes.
+///
+/// Guards `dpkg`/`rpm`/`pacman` probing so local/dev/cargo binaries never spawn subprocesses.
+fn is_system_install_prefix(exe: &Path) -> bool {
+    let path = exe.to_string_lossy();
+    [
+        "/usr/bin/",
+        "/usr/local/bin/",
+        "/usr/sbin/",
+        "/usr/local/sbin/",
+        "/opt/",
+    ]
+    .iter()
+    .any(|prefix| path.starts_with(prefix))
 }
 
 fn find_git_cargo_root(start: &Path) -> Option<PathBuf> {
@@ -449,8 +468,8 @@ fn extract_header_ci(headers_raw: &str, name: &str) -> Option<String> {
 /// Release `ratrix.exe` uses the GUI subsystem, so without `CREATE_NO_WINDOW` Windows
 /// allocates a visible console for every console child such as `curl.exe`.
 fn background_command(program: &str) -> Command {
-    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
     let mut cmd = Command::new(program);
+    ratrix::startup_env::scrub_injected_env(&mut cmd);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -639,7 +658,7 @@ pub fn launch_terminal_with_confirmation(cmd: &str) -> bool {
     for term in candidates {
         if let Some(exe) = find_executable_in_path(&term) {
             let args = terminal_launch_args(&term, &shell_script);
-            if Command::new(&exe)
+            if ratrix::startup_env::scrub_injected_env(&mut Command::new(&exe))
                 .args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -711,7 +730,7 @@ fn open_url_in_browser(url: &str) -> bool {
     #[cfg(target_os = "windows")]
     let opener = "explorer.exe";
 
-    Command::new(opener)
+    ratrix::startup_env::scrub_injected_env(&mut Command::new(opener))
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -759,80 +778,96 @@ pub fn start_updater_host(
 
     let mut actor_status = initial_status.clone();
     let handle = bg_runtime.spawn(async move {
-        if actor_status.auto_check_updates {
-            let cp = cache_path.clone();
-            let cv = current_version.clone();
-            if let Ok(Ok((avail, url))) =
-                tokio::task::spawn_blocking(move || check_for_updates_sync(&cp, &cv, false)).await
-            {
-                actor_status.available_version = avail;
-                actor_status.release_url = url;
-                let _ = evt_tx
-                    .send_async(UpdateUiEvent::StatusUpdated(actor_status.clone()))
-                    .await;
-            }
-        }
+        let mut pending_startup_auto_check = actor_status.auto_check_updates;
+        let startup_delay = tokio::time::sleep(AUTO_UPDATE_STARTUP_DELAY);
+        tokio::pin!(startup_delay);
 
-        while let Ok(cmd) = cmd_rx.recv_async().await {
-            match cmd {
-                UpdateUiCommand::CheckNow => {
-                    actor_status.checking = true;
-                    actor_status.last_check_error = None;
-                    let _ = evt_tx
-                        .send_async(UpdateUiEvent::StatusUpdated(actor_status.clone()))
-                        .await;
-
-                    let cp = cache_path.clone();
-                    let cv = current_version.clone();
-                    let res =
-                        tokio::task::spawn_blocking(move || check_for_updates_sync(&cp, &cv, true))
-                            .await;
-
-                    actor_status.checking = false;
-                    match res {
-                        Ok(Ok((avail, url))) => {
-                            actor_status.available_version = avail;
-                            actor_status.release_url = url;
+        loop {
+            tokio::select! {
+                biased;
+                cmd = cmd_rx.recv_async() => {
+                    let Ok(cmd) = cmd else {
+                        break;
+                    };
+                    match cmd {
+                        UpdateUiCommand::CheckNow => {
+                            pending_startup_auto_check = false;
+                            actor_status.checking = true;
                             actor_status.last_check_error = None;
+                            let _ = evt_tx
+                                .send_async(UpdateUiEvent::StatusUpdated(actor_status.clone()))
+                                .await;
+
+                            let cp = cache_path.clone();
+                            let cv = current_version.clone();
+                            let res =
+                                tokio::task::spawn_blocking(move || check_for_updates_sync(&cp, &cv, true))
+                                    .await;
+
+                            actor_status.checking = false;
+                            match res {
+                                Ok(Ok((avail, url))) => {
+                                    actor_status.available_version = avail;
+                                    actor_status.release_url = url;
+                                    actor_status.last_check_error = None;
+                                }
+                                Ok(Err(err)) => {
+                                    actor_status.last_check_error = Some(err);
+                                }
+                                Err(join_err) => {
+                                    actor_status.last_check_error =
+                                        Some(format!("Update check task error: {join_err}"));
+                                }
+                            }
+                            let _ = evt_tx
+                                .send_async(UpdateUiEvent::StatusUpdated(actor_status.clone()))
+                                .await;
                         }
-                        Ok(Err(err)) => {
-                            actor_status.last_check_error = Some(err);
+                        UpdateUiCommand::SetAutoCheck(enabled) => {
+                            actor_status.auto_check_updates = enabled;
+                            if !enabled {
+                                pending_startup_auto_check = false;
+                            }
+                            let sd = store_dir.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let mut prefs = load_rtc_prefs(&sd);
+                                prefs.auto_check_updates = enabled;
+                                if let Err(err) = save_rtc_prefs(&sd, &prefs) {
+                                    tracing::warn!(%err, "Failed saving auto_check_updates preference");
+                                }
+                            })
+                            .await;
+                            let _ = evt_tx
+                                .send_async(UpdateUiEvent::StatusUpdated(actor_status.clone()))
+                                .await;
                         }
-                        Err(join_err) => {
-                            actor_status.last_check_error =
-                                Some(format!("Update check task error: {join_err}"));
+                        UpdateUiCommand::LaunchTerminalUpdate => {
+                            let action = launch_action.clone();
+                            let launched = tokio::task::spawn_blocking(move || launch_update(&action))
+                                .await
+                                .unwrap_or(false);
+                            let _ = evt_tx
+                                .send_async(UpdateUiEvent::TerminalLaunchResult {
+                                    launched,
+                                    command: actor_status.update_command.clone(),
+                                })
+                                .await;
                         }
                     }
-                    let _ = evt_tx
-                        .send_async(UpdateUiEvent::StatusUpdated(actor_status.clone()))
-                        .await;
                 }
-                UpdateUiCommand::SetAutoCheck(enabled) => {
-                    actor_status.auto_check_updates = enabled;
-                    let sd = store_dir.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let mut prefs = load_rtc_prefs(&sd);
-                        prefs.auto_check_updates = enabled;
-                        if let Err(err) = save_rtc_prefs(&sd, &prefs) {
-                            tracing::warn!(%err, "Failed saving auto_check_updates preference");
-                        }
-                    })
-                    .await;
-                    let _ = evt_tx
-                        .send_async(UpdateUiEvent::StatusUpdated(actor_status.clone()))
-                        .await;
-                }
-                UpdateUiCommand::LaunchTerminalUpdate => {
-                    let action = launch_action.clone();
-                    let launched = tokio::task::spawn_blocking(move || launch_update(&action))
-                        .await
-                        .unwrap_or(false);
-                    let _ = evt_tx
-                        .send_async(UpdateUiEvent::TerminalLaunchResult {
-                            launched,
-                            command: actor_status.update_command.clone(),
-                        })
-                        .await;
+                () = &mut startup_delay, if pending_startup_auto_check => {
+                    pending_startup_auto_check = false;
+                    let cp = cache_path.clone();
+                    let cv = current_version.clone();
+                    if let Ok(Ok((avail, url))) =
+                        tokio::task::spawn_blocking(move || check_for_updates_sync(&cp, &cv, false)).await
+                    {
+                        actor_status.available_version = avail;
+                        actor_status.release_url = url;
+                        let _ = evt_tx
+                            .send_async(UpdateUiEvent::StatusUpdated(actor_status.clone()))
+                            .await;
+                    }
                 }
             }
         }
@@ -904,6 +939,45 @@ mod tests {
             detect_install_method_with(Some(local_exe), None, None, |_| None),
             InstallMethod::StandaloneBinary
         );
+    }
+
+    #[test]
+    fn package_manager_probe_skipped_for_non_system_install_paths() {
+        use std::cell::Cell;
+
+        let calls = Cell::new(0_u32);
+        let probe = |_: &Path| {
+            calls.set(calls.get() + 1);
+            Some(InstallMethod::Apt)
+        };
+
+        for local_exe in [
+            Path::new("/home/user/project/target/release/ratrix"),
+            Path::new("/tmp/ratrix-dev/target/debug/ratrix"),
+            Path::new("/home/user/.local/bin/ratrix"),
+            Path::new("/usr/share/ratrix/ratrix"),
+            Path::new("/srv/ratrix/ratrix"),
+        ] {
+            assert_eq!(
+                detect_install_method_with(Some(local_exe), None, None, probe),
+                InstallMethod::StandaloneBinary,
+                "{local_exe:?} must not probe package managers"
+            );
+        }
+        assert_eq!(calls.get(), 0);
+
+        for system_exe in [
+            Path::new("/usr/bin/ratrix"),
+            Path::new("/usr/local/bin/ratrix"),
+            Path::new("/opt/ratrix/bin/ratrix"),
+        ] {
+            assert_eq!(
+                detect_install_method_with(Some(system_exe), None, None, probe),
+                InstallMethod::Apt,
+                "{system_exe:?} should probe package managers"
+            );
+        }
+        assert_eq!(calls.get(), 3);
     }
 
     #[test]
@@ -1107,6 +1181,21 @@ mod tests {
         }
         assert!(prod.contains("const CREATE_NO_WINDOW: u32 = 0x0800_0000;"));
         assert!(prod.contains("cmd.creation_flags(CREATE_NO_WINDOW);"));
+    }
+
+    // P01 T1-2: Ratrix may pin `__EGL_VENDOR_LIBRARY_FILENAMES` for its own process; browsers,
+    // terminals and helpers it launches must see the user's original environment instead.
+    #[test]
+    fn child_processes_scrub_ratrix_injected_startup_env() {
+        let src = include_str!("updater.rs");
+        let prod = &src[..src.find("mod tests {").expect("test module marker")];
+        for spawn_site in [
+            "let mut cmd = Command::new(program);\n    ratrix::startup_env::scrub_injected_env(&mut cmd);",
+            "scrub_injected_env(&mut Command::new(&exe))",
+            "scrub_injected_env(&mut Command::new(opener))",
+        ] {
+            assert!(prod.contains(spawn_site), "missing env scrub at: {spawn_site}");
+        }
     }
 
     #[test]

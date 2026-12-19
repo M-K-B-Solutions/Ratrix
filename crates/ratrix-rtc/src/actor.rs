@@ -402,6 +402,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
     let mut state = RtcState::new(hardware);
     let voice_gate = Arc::new(StdMutex::new(VoiceGate::new(state.voice_input_mode)));
     let mute_deafen = Arc::new(StdMutex::new((state.mic_muted, state.deafened)));
+    let mic_meter_detail_active = Arc::new(AtomicBool::new(false));
     let shared_mixer = Arc::new(SharedMixerGains::default());
     let mut telemetry_agg = TelemetryAggregator::new();
     let mut soundboard_limiter = SoundboardRateLimiter::default();
@@ -428,6 +429,9 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                 had_active_share = state.active_screenshare.is_some(),
                                 "RtcActor received StopScreenshare command"
                             );
+                        }
+                        if let crate::protocol::RtcCommand::SetMicMeterStreaming(enabled) = &cmd {
+                            mic_meter_detail_active.store(*enabled, Ordering::Release);
                         }
                         let outcome = state.reduce_command(cmd);
                         if !emit_state_and_errors(&endpoints.evt_tx, &state, outcome.state_changed, &outcome.edge_events).await {
@@ -483,6 +487,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                         &shared_mixer,
                                         &mut soundboard_limiter,
                                         override_mic_rx.take(),
+                                        &mic_meter_detail_active,
                                     ).await {
                                         Err(err) => {
                                             tracing::error!(room_id = %room_id, error = %err, "LiveKit call join failed");
@@ -622,6 +627,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                                         Arc::clone(&mute_deafen),
                                                         endpoints.evt_tx.clone(),
                                                         audio_device.reports_device_loss(),
+                                                        Arc::clone(&mic_meter_detail_active),
                                                     ));
                                                 } else {
                                                     new_mic.stop().await;
@@ -1087,6 +1093,7 @@ async fn start_call<S, J, T, A>(
     shared_mixer: &Arc<SharedMixerGains>,
     soundboard_limiter: &mut SoundboardRateLimiter,
     override_mic_rx: Option<FrameReceiver<RawAudioFrame>>,
+    mic_meter_detail_active: &Arc<AtomicBool>,
 ) -> Result<StartCallOutcome, RtcError>
 where
     S: MatrixRtcSignalling,
@@ -1309,6 +1316,7 @@ where
             Arc::clone(mute_deafen),
             evt_tx.clone(),
             report_mic_device_loss,
+            Arc::clone(mic_meter_detail_active),
         );
 
         Ok(ActiveCallRuntime {
@@ -1371,6 +1379,8 @@ where
             }
             if let Some(mut session) = cleanup_session.take() {
                 let _ = tokio::time::timeout(RTC_TEARDOWN_TIMEOUT, session.disconnect()).await;
+                drop(session);
+                let _ = tokio::task::spawn_blocking(trim_allocator_after_call).await;
             }
             if let Some(delay_id) = cleanup_delayed_leave.take() {
                 let _ = tokio::time::timeout(
@@ -2724,13 +2734,28 @@ async fn stop_screenshare_streams(
             .await;
     }
 
-    if had_work && reclaim_heap {
+    if reason != "restart" {
+        // Return freed capture/encoder arenas to the OS promptly while staying in the call.
+        // Detach so teardown can continue to session.disconnect() without yielding.
+        drop(tokio::task::spawn_blocking(trim_allocator_after_call));
+    } else if had_work && reclaim_heap {
         let _ = tokio::task::spawn_blocking(ratrix_media::reclaim_os_heap_memory).await;
     }
 
     if had_work {
         tracing::info!(room_id = %rt.room_id, reason, "StopScreenshare teardown completed");
     }
+}
+
+/// Trims glibc arenas after a call session has been fully dropped.
+///
+/// `ratrix-rtc` inherits `unsafe_code = "forbid"` from the workspace lints, so this helper
+/// delegates to `ratrix_media::reclaim_os_heap_memory` (the documented Linux glibc
+/// `malloc_trim(0)` FFI; a no-op on Windows and non-GNU targets). Always run it off the async
+/// runtime via `spawn_blocking`, after the `LiveKitSession` (and its `LkRuntime`) is dropped.
+#[inline]
+pub(crate) fn trim_allocator_after_call() {
+    ratrix_media::reclaim_os_heap_memory();
 }
 
 async fn teardown_active_call<S: MatrixRtcSignalling>(
@@ -2765,6 +2790,10 @@ async fn teardown_active_call<S: MatrixRtcSignalling>(
     }
     if let Some(mut session) = rt.session.take() {
         let _ = tokio::time::timeout(RTC_TEARDOWN_TIMEOUT, session.disconnect()).await;
+        // Drop the LiveKit session (releasing `LkRuntime`/`PeerConnectionFactory`) before
+        // trimming the glibc arena so the large C++/Rust buffers are actually free.
+        drop(session);
+        let _ = tokio::task::spawn_blocking(trim_allocator_after_call).await;
     }
     if let Some(delay_id) = rt.delayed_leave_id.take() {
         let _ = tokio::time::timeout(
@@ -2794,6 +2823,46 @@ async fn teardown_active_call<S: MatrixRtcSignalling>(
     tracing::info!(room_id = %room_id, "LeaveCall teardown completed");
 }
 
+#[derive(Debug, Default)]
+struct MicMeterEmitGate {
+    last_emit_ms: Option<u64>,
+    last_gate_open: Option<bool>,
+    last_detail: bool,
+}
+
+impl MicMeterEmitGate {
+    /// Returns `true` when the pump should emit `MicLevelUpdated` for this frame.
+    ///
+    /// With `detail_active == true`, emits at most once per `MIC_METER_THROTTLE_MS`.
+    /// With `detail_active == false`, emits on the first frame and on `gate_open` transitions.
+    /// Toggling `detail_active` resets tracking so the next frame emits promptly.
+    fn should_emit(&mut self, ts_ms: u64, gate_open: bool, detail_active: bool) -> bool {
+        if detail_active != self.last_detail {
+            self.last_detail = detail_active;
+            self.last_gate_open = None;
+            self.last_emit_ms = None;
+        }
+        if detail_active {
+            let due = self
+                .last_emit_ms
+                .is_none_or(|last| ts_ms.saturating_sub(last) >= MIC_METER_THROTTLE_MS);
+            if due {
+                self.last_emit_ms = Some(ts_ms);
+                self.last_gate_open = Some(gate_open);
+            }
+            due
+        } else {
+            let emit = self.last_gate_open != Some(gate_open);
+            if emit {
+                self.last_gate_open = Some(gate_open);
+                self.last_emit_ms = Some(ts_ms);
+            }
+            emit
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_mic_gate_pump(
     mic_rx: FrameReceiver<RawAudioFrame>,
     sfu_tx_slot: Arc<StdMutex<Option<FrameSender<RawAudioFrame>>>>,
@@ -2801,17 +2870,18 @@ fn spawn_mic_gate_pump(
     mute_deafen: Arc<StdMutex<(bool, bool)>>,
     evt_tx: flume::Sender<RtcEvent>,
     report_device_loss: bool,
+    mic_meter_detail_active: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut last_meter_ms = 0u64;
+        let mut meter_gate = MicMeterEmitGate::default();
         while let Some(frame) = mic_rx.recv().await {
             let ts_ms = now_ms();
             let (muted, deafened) = *lock_unpoisoned(&mute_deafen);
             let decision =
                 lock_unpoisoned(&voice_gate).evaluate(frame.samples(), ts_ms, muted, deafened);
 
-            if ts_ms.saturating_sub(last_meter_ms) >= MIC_METER_THROTTLE_MS {
-                last_meter_ms = ts_ms;
+            let detail_active = mic_meter_detail_active.load(Ordering::Acquire);
+            if meter_gate.should_emit(ts_ms, decision.transmit, detail_active) {
                 let _ = evt_tx.try_send(RtcEvent::MicLevelUpdated {
                     level: decision.level,
                     gate_open: decision.transmit,
@@ -3120,6 +3190,59 @@ mod tests {
     };
 
     type SentKeyLog = Vec<(String, Vec<(String, String)>, u8)>;
+
+    #[test]
+    fn mic_meter_gate_detail_off_emits_first_frame_and_gate_flips_only() {
+        let mut gate = MicMeterEmitGate::default();
+        assert!(gate.should_emit(0, false, false), "first frame emits");
+        assert!(
+            !gate.should_emit(10, false, false),
+            "steady closed suppressed"
+        );
+        assert!(
+            !gate.should_emit(100, false, false),
+            "still steady suppressed"
+        );
+        assert!(gate.should_emit(110, true, false), "open edge emits");
+        assert!(
+            !gate.should_emit(120, true, false),
+            "steady open suppressed"
+        );
+        assert!(!gate.should_emit(500, true, false), "no periodic emission");
+        assert!(gate.should_emit(510, false, false), "close edge emits");
+        assert!(
+            !gate.should_emit(520, false, false),
+            "steady closed suppressed again"
+        );
+    }
+
+    #[test]
+    fn mic_meter_gate_detail_on_emits_every_throttle_window() {
+        let mut gate = MicMeterEmitGate::default();
+        assert!(gate.should_emit(0, false, true));
+        assert!(!gate.should_emit(25, false, true));
+        assert!(!gate.should_emit(49, false, true));
+        assert!(gate.should_emit(50, false, true));
+        assert!(!gate.should_emit(99, false, true));
+        assert!(gate.should_emit(100, true, true));
+        assert!(!gate.should_emit(149, true, true));
+        assert!(gate.should_emit(150, true, true));
+    }
+
+    #[test]
+    fn mic_meter_gate_false_to_true_emits_promptly_on_next_frame() {
+        let mut gate = MicMeterEmitGate::default();
+        assert!(gate.should_emit(0, false, false));
+        assert!(!gate.should_emit(10, false, false));
+        // Toggle detail on: must emit on the very next frame, not wait for throttle boundary.
+        assert!(gate.should_emit(15, false, true));
+        assert!(!gate.should_emit(20, false, true));
+        assert!(gate.should_emit(65, false, true));
+        // Toggle back off: reset tracking and emit on next frame, then edge-only.
+        assert!(gate.should_emit(70, false, false));
+        assert!(!gate.should_emit(80, false, false));
+        assert!(gate.should_emit(90, true, false));
+    }
 
     #[derive(Clone, Default)]
     struct MockSignalling {
@@ -7203,6 +7326,7 @@ mod tests {
         ));
 
         bridge.send(RtcCommand::SetVoiceInputMode(VoiceInputMode::OpenMic));
+        bridge.send(RtcCommand::SetMicMeterStreaming(true));
         bridge.send(RtcCommand::JoinCall {
             room_id: "!r:localhost:8008".to_owned(),
         });

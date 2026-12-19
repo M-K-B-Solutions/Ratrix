@@ -762,7 +762,7 @@ fn logged_in_state_with_room(room_id: &str) -> AppState {
         device_id: "DEV_CUR".to_owned(),
         cross_signing_ready: true,
     });
-    state.rooms = vec![RoomItem {
+    state.rooms = std::sync::Arc::new(vec![RoomItem {
         id: room_id.to_owned(),
         space_id: ratrix_core::SYNTHETIC_DM_SPACE_ID.to_owned(),
         name: "General".to_owned(),
@@ -774,7 +774,7 @@ fn logged_in_state_with_room(room_id: &str) -> AppState {
         is_invited: false,
         unread_count: 0,
         active_participants: 0,
-    }];
+    }]);
     state.active_room_id = room_id.to_owned();
     state
 }
@@ -1188,14 +1188,14 @@ async fn slice5_room_settings_round_trips_and_dirty_form_preservation() {
     let (init_name, init_topic, _) = form.open_for_room(
         "!r1:hs".to_owned(),
         None,
-        state.room_settings.get("!r1:hs"),
+        state.room_settings.get("!r1:hs").map(|s| s.as_ref()),
         &spaces,
     );
     assert_eq!(init_name, "Initial");
     assert_eq!(init_topic, "Old topic");
 
     form.profile_dirty = true;
-    let mut updated_snap = state.room_settings["!r1:hs"].clone();
+    let mut updated_snap = (*state.room_settings["!r1:hs"]).clone();
     updated_snap.name = "RemoteOverwrite".to_owned();
     assert!(form.hydrate_from_snapshot(&updated_snap, "").is_none());
 
@@ -1288,7 +1288,7 @@ async fn slice5_room_settings_round_trips_and_dirty_form_preservation() {
 #[tokio::test]
 async fn slice6_typing_read_receipts_and_mentions() {
     let mut initial = logged_in_state_with_room("!r1:hs");
-    initial.rooms.push(RoomItem {
+    std::sync::Arc::make_mut(&mut initial.rooms).push(RoomItem {
         id: "!r2:hs".to_owned(),
         space_id: ratrix_core::SYNTHETIC_DM_SPACE_ID.to_owned(),
         name: "Room 2".to_owned(),
@@ -1301,13 +1301,13 @@ async fn slice6_typing_read_receipts_and_mentions() {
         unread_count: 3,
         active_participants: 0,
     });
-    initial.rooms[0].unread_count = 4;
-    initial.room_read_states.insert(
+    std::sync::Arc::make_mut(&mut initial.rooms)[0].unread_count = 4;
+    std::sync::Arc::make_mut(&mut initial.room_read_states).insert(
         "!r1:hs".to_owned(),
-        ratrix_core::RoomReadState {
+        std::sync::Arc::new(ratrix_core::RoomReadState {
             unread_divider_after_event_id: Some("$old:hs".to_owned()),
             ..Default::default()
-        },
+        }),
     );
 
     let backend = Arc::new(MatrixFeatureMockBackend::default());
@@ -1403,12 +1403,12 @@ async fn slice7_in_room_search_and_pinned_messages() {
     let mut initial = logged_in_state_with_room("!r1:hs");
     let ev1 = make_text_event("$e1:hs", "!r1:hs", "@alice:hs", "alpha launch plan", 100);
     let ev2 = make_text_event("$e2:hs", "!r1:hs", "@bob:hs", "unrelated", 200);
-    initial.timelines.insert(
+    std::sync::Arc::make_mut(&mut initial.timelines).insert(
         "!r1:hs".to_owned(),
-        ratrix_core::RoomTimelineState {
+        std::sync::Arc::new(ratrix_core::RoomTimelineState {
             items: vec![ev1.clone(), ev2.clone()],
             ..Default::default()
-        },
+        }),
     );
 
     let backend = Arc::new(MatrixFeatureMockBackend::default());
@@ -1486,7 +1486,7 @@ async fn slice7_in_room_search_and_pinned_messages() {
             .is_some_and(|p| p.is_pinned("$e1:hs"))
     })
     .await;
-    let snap = state.room_pinned_messages.get("!r1:hs");
+    let snap = state.room_pinned_messages.get("!r1:hs").map(|s| s.as_ref());
     assert_eq!(
         can_toggle_pin_for_message(snap, "$e1:hs", false),
         Some(true)

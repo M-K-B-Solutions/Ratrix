@@ -265,7 +265,7 @@ fn find_parent_real_space<'a>(state: &'a AppState, room: &RoomItem) -> Option<&'
 
 fn count_space_channels(state: &AppState, space: &SpaceItem) -> usize {
     let mut ids = HashSet::new();
-    for room in &state.rooms {
+    for room in state.rooms.iter() {
         if !room.is_direct
             && (room.space_id == space.id || space.child_room_ids.iter().any(|c| c == &room.id))
         {
@@ -320,7 +320,7 @@ pub fn index_quick_switcher_targets(
         recent_rank: recent.rank_of(&RecentNavKey::Space(SYNTHETIC_DM_SPACE_ID.to_owned())),
     });
 
-    for space in &state.spaces {
+    for space in state.spaces.iter() {
         if space.is_synthetic_dm_bucket || space.id == SYNTHETIC_DM_SPACE_ID {
             continue;
         }
@@ -350,7 +350,7 @@ pub fn index_quick_switcher_targets(
         });
     }
 
-    for room in &state.rooms {
+    for room in state.rooms.iter() {
         let kind = if room.is_direct {
             QuickSwitcherKind::DirectMessage
         } else if room.kind == RoomKind::Voice {
@@ -810,6 +810,7 @@ pub fn plan_quick_switcher_activation_with_call_state(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     use ratrix_core::{
         AppState, AuthState, CoreCommand, DeliveryState, RoomDraft, RoomItem, RoomKind,
@@ -928,7 +929,7 @@ mod tests {
     #[test]
     fn indexing_populates_all_target_kinds_and_live_metadata() {
         let mut state = make_logged_in_state();
-        state.spaces = vec![
+        state.spaces = Arc::new(vec![
             SpaceItem::synthetic_dm_bucket(vec!["!dm1:hs".into()]),
             SpaceItem {
                 id: "!space1:hs".into(),
@@ -937,7 +938,7 @@ mod tests {
                 child_room_ids: vec!["!text1:hs".into(), "!voice1:hs".into()],
                 is_synthetic_dm_bucket: false,
             },
-        ];
+        ]);
         let mut dm = make_room(
             "!dm1:hs",
             SYNTHETIC_DM_SPACE_ID,
@@ -960,7 +961,7 @@ mod tests {
         );
         voice.active_participants = 1;
 
-        state.rooms = vec![dm, text, voice];
+        state.rooms = Arc::new(vec![dm, text, voice]);
         state.active_space_id = "!space1:hs".into();
         state.active_room_id = "!text1:hs".into();
         state.room_drafts.insert(
@@ -970,17 +971,17 @@ mod tests {
                 reply_to_event_id: None,
             },
         );
-        state.room_read_states.insert(
+        Arc::make_mut(&mut state.room_read_states).insert(
             "!text1:hs".into(),
-            RoomReadState {
+            Arc::new(RoomReadState {
                 last_read_event_id: Some("$e0".into()),
                 unread_divider_after_event_id: None,
                 receipts_by_event: BTreeMap::new(),
-            },
+            }),
         );
-        state.timelines.insert(
+        Arc::make_mut(&mut state.timelines).insert(
             "!text1:hs".into(),
-            RoomTimelineState {
+            Arc::new(RoomTimelineState {
                 items: vec![
                     make_text_event("$e0", "!text1:hs", "@bob:hs", "ping @me:example.org"),
                     make_text_event("$e1", "!text1:hs", "@me:example.org", "self @me"),
@@ -989,7 +990,7 @@ mod tests {
                 has_more_back: false,
                 loading_back: false,
                 pending_edits: BTreeMap::new(),
-            },
+            }),
         );
 
         let items =
@@ -1030,14 +1031,14 @@ mod tests {
     #[test]
     fn non_empty_query_ranks_exact_prefix_word_boundary_substring_and_fuzzy_deterministically() {
         let mut state = make_logged_in_state();
-        state.spaces = vec![SpaceItem {
+        state.spaces = Arc::new(vec![SpaceItem {
             id: "!s1:hs".into(),
             code: "RX".into(),
             name: "Core".into(),
             child_room_ids: Vec::new(),
             is_synthetic_dm_bucket: false,
-        }];
-        state.rooms = vec![
+        }]);
+        state.rooms = Arc::new(vec![
             make_room(
                 "!r_fuzzy_wide:hs",
                 "!s1:hs",
@@ -1050,7 +1051,7 @@ mod tests {
             make_room("!r_wb:hs", "!s1:hs", "wild-cat", RoomKind::Text, false),
             make_room("!r_prefix:hs", "!s1:hs", "catalog", RoomKind::Text, false),
             make_room("!r_exact:hs", "!s1:hs", "cat", RoomKind::Text, false),
-        ];
+        ]);
 
         let ranked = rank_quick_switcher_targets(&state, "cat", &RecentNavHistory::new(), None);
         let ids: Vec<&str> = ranked.iter().map(|i| i.id.as_str()).collect();
@@ -1070,14 +1071,14 @@ mod tests {
     #[test]
     fn prefix_filters_restrict_results_to_matching_kind() {
         let mut state = make_logged_in_state();
-        state.spaces = vec![SpaceItem {
+        state.spaces = Arc::new(vec![SpaceItem {
             id: "!s1:hs".into(),
             code: "GN".into(),
             name: "General Space".into(),
             child_room_ids: Vec::new(),
             is_synthetic_dm_bucket: false,
-        }];
-        state.rooms = vec![
+        }]);
+        state.rooms = Arc::new(vec![
             make_room(
                 "!dm:hs",
                 SYNTHETIC_DM_SPACE_ID,
@@ -1087,7 +1088,7 @@ mod tests {
             ),
             make_room("!txt:hs", "!s1:hs", "gen-text", RoomKind::Text, false),
             make_room("!vc:hs", "!s1:hs", "gen-voice", RoomKind::Voice, false),
-        ];
+        ]);
 
         let recent = RecentNavHistory::new();
         assert_eq!(
@@ -1120,19 +1121,19 @@ mod tests {
     #[test]
     fn empty_query_orders_by_mentions_unreads_drafts_recency_then_alphabetical() {
         let mut state = make_logged_in_state();
-        state.spaces = vec![SpaceItem {
+        state.spaces = Arc::new(vec![SpaceItem {
             id: "!s1:hs".into(),
             code: "S1".into(),
             name: "Zulu Space".into(),
             child_room_ids: Vec::new(),
             is_synthetic_dm_bucket: false,
-        }];
+        }]);
 
         let mut mention_room = make_room("!m:hs", "!s1:hs", "z-mention", RoomKind::Text, false);
         mention_room.unread_count = 1;
-        state.timelines.insert(
+        Arc::make_mut(&mut state.timelines).insert(
             "!m:hs".into(),
-            RoomTimelineState {
+            Arc::new(RoomTimelineState {
                 items: vec![make_text_event(
                     "$e1",
                     "!m:hs",
@@ -1142,7 +1143,7 @@ mod tests {
                 has_more_back: false,
                 loading_back: false,
                 pending_edits: BTreeMap::new(),
-            },
+            }),
         );
 
         let mut unread_room = make_room("!u:hs", "!s1:hs", "y-unread", RoomKind::Text, false);
@@ -1160,13 +1161,13 @@ mod tests {
         let recent_room = make_room("!r:hs", "!s1:hs", "w-recent", RoomKind::Text, false);
         let alpha_room = make_room("!a:hs", "!s1:hs", "alpha", RoomKind::Text, false);
 
-        state.rooms = vec![
+        state.rooms = Arc::new(vec![
             alpha_room,
             recent_room,
             draft_room,
             unread_room,
             mention_room,
-        ];
+        ]);
 
         let mut recent = RecentNavHistory::new();
         recent.record_room("!r:hs");
@@ -1207,7 +1208,7 @@ mod tests {
     fn results_are_capped_at_20() {
         let mut state = make_logged_in_state();
         for idx in 0..35 {
-            state.rooms.push(make_room(
+            Arc::make_mut(&mut state.rooms).push(make_room(
                 &format!("!r{idx:02}:hs"),
                 "",
                 &format!("chan-{idx:02}"),
@@ -1239,18 +1240,18 @@ mod tests {
     #[test]
     fn activation_plans_map_home_space_dm_text_and_voice_open_vs_join() {
         let mut state = make_logged_in_state();
-        state.spaces = vec![SpaceItem {
+        state.spaces = Arc::new(vec![SpaceItem {
             id: "!s1:hs".into(),
             code: "S1".into(),
             name: "Ops".into(),
             child_room_ids: vec!["!txt:hs".into(), "!vc:hs".into()],
             is_synthetic_dm_bucket: false,
-        }];
-        state.rooms = vec![
+        }]);
+        state.rooms = Arc::new(vec![
             make_room("!dm:hs", SYNTHETIC_DM_SPACE_ID, "Bob", RoomKind::Text, true),
             make_room("!txt:hs", "!s1:hs", "alerts", RoomKind::Text, false),
             make_room("!vc:hs", "!s1:hs", "war-room", RoomKind::Voice, false),
-        ];
+        ]);
 
         let items = index_quick_switcher_targets(&state, &RecentNavHistory::new(), None);
         let home = items

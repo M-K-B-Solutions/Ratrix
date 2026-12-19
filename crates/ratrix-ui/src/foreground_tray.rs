@@ -7,7 +7,8 @@
 //! cross-thread hop that could outlive GPUI's executor on shutdown.
 //!
 //! Platforms whose tray lives on the background Tokio runtime (Linux `ksni`) install no
-//! foreground tray; their updates keep flowing unchanged as [`DesktopCommand::UpdateTray`].
+//! foreground tray; their updates flow as [`DesktopCommand::UpdateTray`], minus consecutive
+//! duplicates.
 
 use crate::desktop_bridge::{DesktopBridge, DesktopCommand};
 
@@ -113,14 +114,18 @@ pub enum TrayPublishOutcome {
     Forwarded,
     /// Applied to the foreground tray.
     Applied,
-    /// Identical to the last applied visual: nothing touched.
+    /// Identical to the last applied visual or last forwarded update: nothing touched.
     Unchanged,
-    /// The foreground tray failed to start or is already shut down: dropped.
+    /// The foreground tray failed to start or is already shut down, or the background host's
+    /// channel rejected the update: dropped.
     Discarded,
 }
 
 enum SlotState {
-    Background,
+    Background {
+        /// Last update the host's channel accepted.
+        forwarded: Option<TrayUpdate>,
+    },
     Active {
         tray: Box<dyn ForegroundTray>,
         applied: TrayVisual,
@@ -138,7 +143,7 @@ impl ForegroundTraySlot {
     /// Runs `init` (on the calling, i.e. GPUI foreground, thread) and stores the resulting tray.
     pub fn install(init: Option<ForegroundTrayInit>) -> Self {
         let state = match init {
-            None => SlotState::Background,
+            None => SlotState::Background { forwarded: None },
             Some(init) => match init() {
                 Some(tray) => SlotState::Active {
                     tray,
@@ -155,7 +160,7 @@ impl ForegroundTraySlot {
     pub fn resolve_tray_available(&self, host_reports_tray: bool) -> bool {
         match self.state {
             SlotState::Failed => false,
-            SlotState::Background | SlotState::Active { .. } | SlotState::Closed => {
+            SlotState::Background { .. } | SlotState::Active { .. } | SlotState::Closed => {
                 host_reports_tray
             }
         }
@@ -165,8 +170,14 @@ impl ForegroundTraySlot {
     /// fields to the foreground tray.
     pub fn publish(&mut self, update: TrayUpdate, bridge: &DesktopBridge) -> TrayPublishOutcome {
         match &mut self.state {
-            SlotState::Background => {
-                bridge.send(update.into_command());
+            SlotState::Background { forwarded } => {
+                if forwarded.as_ref() == Some(&update) {
+                    return TrayPublishOutcome::Unchanged;
+                }
+                if !bridge.try_send(update.clone().into_command()) {
+                    return TrayPublishOutcome::Discarded;
+                }
+                *forwarded = Some(update);
                 TrayPublishOutcome::Forwarded
             }
             SlotState::Failed | SlotState::Closed => TrayPublishOutcome::Discarded,
@@ -191,7 +202,7 @@ impl ForegroundTraySlot {
                 self.state = SlotState::Closed;
                 true
             }
-            SlotState::Background | SlotState::Failed | SlotState::Closed => false,
+            SlotState::Background { .. } | SlotState::Failed | SlotState::Closed => false,
         }
     }
 }
@@ -366,26 +377,67 @@ mod tests {
     }
 
     #[test]
-    fn background_slot_forwards_every_update_unchanged_in_order() {
+    fn background_slot_skips_identical_consecutive_updates() {
         let (bridge, endpoints) = create_desktop_bridge(true);
         let mut slot = ForegroundTraySlot::install(None);
         let first = update("A", 0, true);
-        let second = update("A", 0, true); // identical: Linux host still receives it
-        let third = update("B", 7, false);
-        for u in [first.clone(), second.clone(), third.clone()] {
+        assert_eq!(
+            slot.publish(first.clone(), &bridge),
+            TrayPublishOutcome::Forwarded
+        );
+        for _ in 0..5 {
+            assert_eq!(
+                slot.publish(first.clone(), &bridge),
+                TrayPublishOutcome::Unchanged
+            );
+        }
+        let received: Vec<_> = endpoints.cmd_rx.try_iter().collect();
+        assert_eq!(received, [first.into_command()]);
+        assert!(!slot.shutdown());
+        assert!(slot.resolve_tray_available(true));
+    }
+
+    #[test]
+    fn background_slot_dispatches_a_change_in_any_field() {
+        let (bridge, endpoints) = create_desktop_bridge(true);
+        let mut slot = ForegroundTraySlot::install(None);
+        let steps = [
+            update("A", 0, true),
+            update("B", 0, true),  // tooltip
+            update("B", 7, true),  // unread count
+            update("B", 7, false), // window visibility (drives the Show/Hide menu label)
+            TrayUpdate {
+                logged_in: false,
+                ..update("B", 7, false)
+            },
+            update("A", 0, true), // returning to an earlier state is still a change
+        ];
+        for u in steps.clone() {
             assert_eq!(slot.publish(u, &bridge), TrayPublishOutcome::Forwarded);
         }
         let received: Vec<_> = endpoints.cmd_rx.try_iter().collect();
+        assert_eq!(received, steps.map(TrayUpdate::into_command));
+    }
+
+    #[test]
+    fn background_slot_retries_an_update_the_full_channel_dropped() {
+        let (bridge, endpoints) = create_desktop_bridge(true);
+        let mut slot = ForegroundTraySlot::install(None);
+        let filler = DesktopCommand::StopRingtone;
+        while endpoints.cmd_rx.len() < endpoints.cmd_rx.capacity().unwrap() {
+            bridge.send(filler.clone());
+        }
+        let wanted = update("A", 3, true);
         assert_eq!(
-            received,
-            [
-                first.into_command(),
-                second.into_command(),
-                third.into_command()
-            ]
+            slot.publish(wanted.clone(), &bridge),
+            TrayPublishOutcome::Discarded
         );
-        assert!(!slot.shutdown());
-        assert!(slot.resolve_tray_available(true));
+        endpoints.cmd_rx.drain();
+        assert_eq!(
+            slot.publish(wanted.clone(), &bridge),
+            TrayPublishOutcome::Forwarded
+        );
+        assert_eq!(endpoints.cmd_rx.try_recv(), Ok(wanted.into_command()));
     }
 
     #[test]

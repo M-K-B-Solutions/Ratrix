@@ -42,9 +42,9 @@ use livekit::{
     DataPacket, DataPacketKind,
 };
 use ratrix_media::{
-    frame_channel, AudioChannels, EncoderBackend, FrameReceiver, FrameSender, LinearResampler,
-    PixelFormat, RawAudioFrame, RawVideoFrame, VideoCodec, CANONICAL_AUDIO_SAMPLE_RATE_HZ,
-    DEFAULT_AUDIO_QUEUE_CAPACITY, DEFAULT_VIDEO_QUEUE_CAPACITY,
+    frame_channel, AudioChannels, EncoderBackend, FrameBufferRecycler, FrameReceiver, FrameSender,
+    LinearResampler, PixelFormat, RawAudioFrame, RawVideoFrame, VideoCodec,
+    CANONICAL_AUDIO_SAMPLE_RATE_HZ, DEFAULT_AUDIO_QUEUE_CAPACITY, DEFAULT_VIDEO_QUEUE_CAPACITY,
 };
 use tokio::{sync::Mutex as TokioMutex, task::JoinHandle};
 use zeroize::Zeroizing;
@@ -72,6 +72,47 @@ const DATA_PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_FRAME_TIMESTAMP_STEP_US: i64 = 1_000;
 const SCREENSHARE_IDLE_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(1_000);
 const SCREENSHARE_REFRESH_MIN_GAP: Duration = Duration::from_millis(50);
+const REMOTE_VIDEO_POOL_MAX_BUFFERS: usize = 3;
+const REMOTE_VIDEO_POOL_MAX_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+
+/// Stream-local bounded buffer pool for decoded remote video frames.
+///
+/// Recycled buffers are automatically discarded once the stream task and all in-flight frames
+/// carrying the `FrameBufferRecycler` handle are dropped.
+struct RemoteVideoBufferPool {
+    buffers: Arc<StdMutex<Vec<Vec<u8>>>>,
+    recycler: FrameBufferRecycler,
+}
+
+impl RemoteVideoBufferPool {
+    fn new() -> Self {
+        let buffers = Arc::new(StdMutex::new(Vec::with_capacity(
+            REMOTE_VIDEO_POOL_MAX_BUFFERS,
+        )));
+        let pool_ref = Arc::clone(&buffers);
+        let recycler = FrameBufferRecycler::new(move |mut buf: Vec<u8>| {
+            if buf.capacity() == 0 || buf.capacity() > REMOTE_VIDEO_POOL_MAX_BUFFER_BYTES {
+                return;
+            }
+            buf.clear();
+            let mut guard = pool_ref.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() < REMOTE_VIDEO_POOL_MAX_BUFFERS {
+                guard.push(buf);
+            }
+        });
+        Self { buffers, recycler }
+    }
+
+    fn take(&self) -> (Vec<u8>, FrameBufferRecycler) {
+        let buf = self
+            .buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_default();
+        (buf, self.recycler.clone())
+    }
+}
 
 /// Queries `libwebrtc` for the video encoder backends compiled and available in this runtime.
 pub fn probe_livekit_runtime_encoders() -> Vec<EncoderBackend> {
@@ -1675,10 +1716,11 @@ fn build_subscribed_track_event(
             let log_pid = participant_id.clone();
             let log_tid = track_id.clone();
             let handle = tokio::spawn(async move {
+                let pool = RemoteVideoBufferPool::new();
                 let mut last_dims: Option<(u32, u32)> = None;
                 let mut dropped_invalid: u64 = 0;
                 while let Some(frame) = stream.next().await {
-                    if let Some(raw) = convert_livekit_video_to_raw(&frame) {
+                    if let Some(raw) = convert_livekit_video_to_raw_with_pool(&frame, Some(&pool)) {
                         let dims = (raw.width(), raw.height());
                         match last_dims {
                             None => {
@@ -1892,6 +1934,43 @@ fn copy_plane(
 /// dimensions (`w & !1`, `h & !1`, rejecting `< 2`) guarantees valid 4:2:0 output without
 /// dropping every frame or reading past plane bounds.
 #[allow(clippy::too_many_arguments)]
+fn pack_i420_planes_to_raw_video_frame_with_buffer(
+    width: u32,
+    height: u32,
+    y: &[u8],
+    sy: u32,
+    u: &[u8],
+    su: u32,
+    v: &[u8],
+    sv: u32,
+    ts_us: u64,
+    buf: Vec<u8>,
+    recycler: Option<FrameBufferRecycler>,
+) -> Option<RawVideoFrame> {
+    let even_w = width & !1;
+    let even_h = height & !1;
+    if even_w < 2 || even_h < 2 {
+        if let Some(r) = recycler {
+            if buf.capacity() > 0 {
+                r.recycle(buf);
+            }
+        }
+        return None;
+    }
+    RawVideoFrame::from_planes_with_buffer(
+        PixelFormat::I420,
+        even_w,
+        even_h,
+        &[(y, sy), (u, su), (v, sv)],
+        ts_us,
+        buf,
+        recycler,
+    )
+    .ok()
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn pack_i420_planes_to_raw_video_frame(
     width: u32,
     height: u32,
@@ -1903,29 +1982,94 @@ fn pack_i420_planes_to_raw_video_frame(
     sv: u32,
     ts_us: u64,
 ) -> Option<RawVideoFrame> {
+    pack_i420_planes_to_raw_video_frame_with_buffer(
+        width,
+        height,
+        y,
+        sy,
+        u,
+        su,
+        v,
+        sv,
+        ts_us,
+        Vec::new(),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_nv12_planes_to_raw_video_frame_with_buffer(
+    width: u32,
+    height: u32,
+    y: &[u8],
+    sy: u32,
+    uv: &[u8],
+    suv: u32,
+    ts_us: u64,
+    buf: Vec<u8>,
+    recycler: Option<FrameBufferRecycler>,
+) -> Option<RawVideoFrame> {
     let even_w = width & !1;
     let even_h = height & !1;
     if even_w < 2 || even_h < 2 {
+        if let Some(r) = recycler {
+            if buf.capacity() > 0 {
+                r.recycle(buf);
+            }
+        }
         return None;
     }
-    RawVideoFrame::from_planes(
-        PixelFormat::I420,
+    RawVideoFrame::from_planes_with_buffer(
+        PixelFormat::Nv12,
         even_w,
         even_h,
-        &[(y, sy), (u, su), (v, sv)],
+        &[(y, sy), (uv, suv)],
         ts_us,
+        buf,
+        recycler,
     )
     .ok()
 }
 
-fn convert_livekit_video_to_raw(frame: &VideoFrame<BoxVideoBuffer>) -> Option<RawVideoFrame> {
+fn convert_livekit_video_to_raw_with_pool(
+    frame: &VideoFrame<BoxVideoBuffer>,
+    pool: Option<&RemoteVideoBufferPool>,
+) -> Option<RawVideoFrame> {
+    let ts_us = u64::try_from(frame.timestamp_us).unwrap_or(0);
+    let (buf, recycler) = match pool {
+        Some(pool) => {
+            let (b, r) = pool.take();
+            (b, Some(r))
+        }
+        None => (Vec::new(), None),
+    };
+
+    if let Some(i420) = frame.buffer.as_i420() {
+        let w = i420.width();
+        let h = i420.height();
+        let (sy, su, sv) = i420.strides();
+        let (y, u, v) = i420.data();
+        return pack_i420_planes_to_raw_video_frame_with_buffer(
+            w, h, y, sy, u, su, v, sv, ts_us, buf, recycler,
+        );
+    }
+
+    if let Some(nv12) = frame.buffer.as_nv12() {
+        let w = nv12.width();
+        let h = nv12.height();
+        let (sy, suv) = nv12.strides();
+        let (y, uv) = nv12.data();
+        return pack_nv12_planes_to_raw_video_frame_with_buffer(
+            w, h, y, sy, uv, suv, ts_us, buf, recycler,
+        );
+    }
+
     let i420 = frame.buffer.to_i420();
     let w = i420.width();
     let h = i420.height();
     let (sy, su, sv) = i420.strides();
     let (y, u, v) = i420.data();
-    let ts_us = u64::try_from(frame.timestamp_us).unwrap_or(0);
-    pack_i420_planes_to_raw_video_frame(w, h, y, sy, u, su, v, sv, ts_us)
+    pack_i420_planes_to_raw_video_frame_with_buffer(w, h, y, sy, u, su, v, sv, ts_us, buf, recycler)
 }
 
 fn extract_raw_stats(
@@ -2783,5 +2927,76 @@ mod tests {
         assert!(
             pack_i420_planes_to_raw_video_frame(1, 10, &ry, 16, &ru, 8, &rv, 8, 1000).is_none()
         );
+    }
+
+    #[test]
+    fn remote_video_buffer_pool_reuses_caps_and_frees_on_drop() {
+        let pool = RemoteVideoBufferPool::new();
+        let w = 64u32;
+        let h = 32u32;
+        let y = vec![16u8; (w * h) as usize];
+        let uv = vec![128u8; (w * (h / 2)) as usize];
+
+        // Steady-state single-buffer reuse: pointer and capacity stay identical across frames.
+        let (buf1, rec1) = pool.take();
+        let f1 = pack_nv12_planes_to_raw_video_frame_with_buffer(
+            w,
+            h,
+            &y,
+            w,
+            &uv,
+            w,
+            1,
+            buf1,
+            Some(rec1),
+        )
+        .expect("valid nv12");
+        assert_eq!(f1.format(), PixelFormat::Nv12);
+        let ptr1 = f1.as_bytes().as_ptr();
+        let cap = w as usize * h as usize * 3 / 2;
+        drop(f1);
+
+        let (buf2, rec2) = pool.take();
+        assert_eq!(buf2.as_ptr(), ptr1);
+        assert!(buf2.capacity() >= cap);
+        let f2 = pack_nv12_planes_to_raw_video_frame_with_buffer(
+            w,
+            h,
+            &y,
+            w,
+            &uv,
+            w,
+            2,
+            buf2,
+            Some(rec2),
+        )
+        .expect("valid recycled nv12");
+        assert_eq!(f2.as_bytes().as_ptr(), ptr1);
+        drop(f2);
+
+        // Pool caps at REMOTE_VIDEO_POOL_MAX_BUFFERS (3).
+        let frames: Vec<RawVideoFrame> = (0..5)
+            .map(|i| {
+                let (b, r) = pool.take();
+                pack_nv12_planes_to_raw_video_frame_with_buffer(w, h, &y, w, &uv, w, i, b, Some(r))
+                    .unwrap()
+            })
+            .collect();
+        drop(frames);
+        assert_eq!(
+            pool.buffers.lock().unwrap().len(),
+            REMOTE_VIDEO_POOL_MAX_BUFFERS
+        );
+
+        // Oversized (> 16 MiB) buffers are dropped immediately rather than retained.
+        let oversized = vec![0u8; REMOTE_VIDEO_POOL_MAX_BUFFER_BYTES + 1];
+        pool.buffers.lock().unwrap().clear();
+        pool.recycler.recycle(oversized);
+        assert!(pool.buffers.lock().unwrap().is_empty());
+
+        // Weak handle confirms pooled storage is freed once pool + frames drop.
+        let weak = Arc::downgrade(&pool.buffers);
+        drop(pool);
+        assert!(weak.upgrade().is_none());
     }
 }

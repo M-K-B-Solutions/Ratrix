@@ -25,6 +25,10 @@ path = "v030_feature_matrix.rs"
 name = "v031_feature_matrix"
 path = "v031_feature_matrix.rs"
 
+[[test]]
+name = "gpui_vendor_patches"
+path = "gpui_vendor_patches.rs"
+
 [dependencies]
 flume.workspace = true
 ratrix = { path = "../crates/ratrix" }

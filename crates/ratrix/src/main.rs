@@ -46,7 +46,8 @@ use crate::{
     rtc_host::start_rtc_host,
     session_store::{
         canonicalize_store_path, resolve_private_cache_dir, resolve_public_cache_dir,
-        resolve_store_dir, KeyringMediaKeyProvider, OsKeyringSecretStore, SessionBootstrap,
+        resolve_store_dir, InstanceLockError, KeyringMediaKeyProvider, OsKeyringSecretStore,
+        SessionBootstrap, StoreInstanceLock,
     },
     updater::start_updater_host,
 };
@@ -104,9 +105,30 @@ fn main() {
 
     let session_log_paths = ratrix::logging::init_tracing();
 
+    // P01 T1-2: on proprietary-NVIDIA-only Linux systems, pin glvnd to the NVIDIA EGL
+    // vendor before any thread exists, so GPUI's wgpu GL backend never maps Mesa EGL/libLLVM.
+    #[cfg(target_os = "linux")]
+    ratrix::startup_env::apply_linux_startup_env_guard();
+
     let raw_store_dir = resolve_store_dir();
     let _ = std::fs::create_dir_all(&raw_store_dir);
     let store_dir = canonicalize_store_path(&raw_store_dir);
+
+    // Hold an exclusive per-store-directory lock for the full lifetime of `main()` before any
+    // keyring probe, SQLite store init, or background worker touches the store.
+    let _instance_lock = match StoreInstanceLock::acquire(&store_dir) {
+        Ok(lock) => lock,
+        Err(err @ InstanceLockError::AlreadyRunning) => {
+            tracing::error!(%err, store_dir = %store_dir.display(), "Store directory is already in use");
+            eprintln!("ratrix: {err}: {}", store_dir.display());
+            std::process::exit(1);
+        }
+        Err(err) => {
+            tracing::error!(%err, store_dir = %store_dir.display(), "Failed to acquire store instance lock");
+            eprintln!("ratrix: {err}");
+            std::process::exit(1);
+        }
+    };
 
     // Guard 3: Validate and apply persisted startup UI GPU preference strictly single-threaded,
     // BEFORE any thread is spawned and before PlatformHardwareProbe::probe() loads Vulkan/DXGI.
@@ -120,7 +142,9 @@ fn main() {
         resolve_active_startup_gpu_id(&rtc_prefs, &hardware_caps, applied_linux_dev_id);
 
     let bg_runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
+        .worker_threads(2)
+        .max_blocking_threads(16)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
         .thread_name("ratrix-tokio-bg")
         .enable_all()
         .build()

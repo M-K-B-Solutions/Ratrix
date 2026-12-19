@@ -8,7 +8,8 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant},
 };
 
 use tokio::sync::Notify;
@@ -39,6 +40,13 @@ pub enum TryRecvError {
     Disconnected,
 }
 
+/// Error returned by [`FrameReceiver::recv_timeout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecvTimeoutError {
+    Timeout,
+    Disconnected,
+}
+
 /// Snapshot of queue capacity and drop-oldest counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameChannelMetrics {
@@ -59,6 +67,7 @@ struct QueueState<T> {
 
 struct FrameQueueInner<T> {
     state: Mutex<QueueState<T>>,
+    ready: Condvar,
     notify_rx: Notify,
 }
 
@@ -97,6 +106,7 @@ fn build_channel<T>(capacity: usize) -> (FrameSender<T>, FrameReceiver<T>) {
             enqueued_total: 0,
             dropped_oldest_total: 0,
         }),
+        ready: Condvar::new(),
         notify_rx: Notify::new(),
     });
 
@@ -134,6 +144,7 @@ impl<T> Drop for FrameSender<T> {
             guard.sender_count == 0
         };
         if last_sender {
+            self.inner.ready.notify_all();
             self.inner.notify_rx.notify_waiters();
         }
     }
@@ -175,6 +186,7 @@ impl<T> FrameSender<T> {
             outcome
         };
 
+        self.inner.ready.notify_one();
         self.inner.notify_rx.notify_one();
         Ok(outcome)
     }
@@ -207,6 +219,37 @@ impl<T> FrameReceiver<T> {
             Err(TryRecvError::Disconnected)
         } else {
             Err(TryRecvError::Empty)
+        }
+    }
+
+    /// Blocking pop of the oldest queued frame, waiting up to `timeout` on a condition variable.
+    ///
+    /// Wakes immediately when a producer enqueues a frame or closes the channel; on timeout
+    /// returns [`RecvTimeoutError::Timeout`].
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(item) = guard.buf.pop_front() {
+                return Ok(item);
+            }
+            if guard.sender_count == 0 {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            let (next_guard, _) = self
+                .inner
+                .ready
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next_guard;
         }
     }
 
@@ -301,6 +344,28 @@ mod tests {
         let _ = tx.send_drop_oldest(30);
         assert_eq!(rx.recv_latest(), Ok(30));
         assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn recv_timeout_wakes_on_send_and_times_out_when_idle() {
+        let (tx, rx) = frame_channel::<u32>(2);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(5)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            let _ = tx.send_drop_oldest(42);
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        let start = Instant::now();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(42));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        producer.join().unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(5)),
+            Err(RecvTimeoutError::Disconnected)
+        );
     }
 
     #[test]

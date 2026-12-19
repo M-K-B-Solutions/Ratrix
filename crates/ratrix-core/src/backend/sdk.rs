@@ -23,6 +23,7 @@ use matrix_sdk::{
         },
     },
     config::SyncSettings,
+    cross_process_lock::CrossProcessLockConfig,
     deserialized_responses::{RawAnySyncOrStrippedState, SyncOrStrippedState},
     encryption::{
         recovery::RecoveryState as SdkRecoveryState,
@@ -112,7 +113,7 @@ use matrix_sdk::{
     },
     utils::UrlOrQuery,
     AuthApi, AuthSession, Client, EncryptionState, RoomMemberships, RoomState, SessionChange,
-    SessionMeta as SdkSessionMeta, SessionTokens,
+    SessionMeta as SdkSessionMeta, SessionTokens, SqliteStoreConfig,
 };
 use mime::Mime;
 use tokio::{
@@ -202,6 +203,11 @@ const UTD_RETRY_BACKOFFS: [Duration; 3] = [
     Duration::from_secs(30),
 ];
 const UTD_RETRY_TRACKER_MAX_ENTRIES: usize = 512;
+const MAX_CACHED_MEDIA_SOURCES: usize = 4096;
+const MAX_SPACE_HIERARCHY_CACHE_ENTRIES: usize = 256;
+const SQLITE_POOL_MAX_SIZE: usize = 4;
+const SQLITE_CACHE_SIZE_BYTES: u32 = 500_000;
+const SQLITE_JOURNAL_SIZE_LIMIT_BYTES: u32 = 2_000_000;
 
 #[inline]
 fn current_unix_ms() -> u64 {
@@ -446,6 +452,7 @@ struct SdkRuntimeMaps {
     ver_requests: HashMap<String, VerificationRequest>,
     sas_verifications: HashMap<String, SasVerification>,
     media_sources: HashMap<(String, String), CachedMediaEntry>,
+    media_source_order: VecDeque<(String, String)>,
     utd_events: HashMap<(String, String), CachedUtdEvent>,
     utd_order: VecDeque<(String, String)>,
     utd_retry_tracker: UtdRetryTracker,
@@ -462,6 +469,7 @@ struct SdkRuntimeMaps {
     synced_account_packs: bool,
     /// Per-space cached hierarchy previews `(expires_at, previews)` for rate-limit-safe refreshes.
     space_hierarchy_cache: HashMap<String, (Instant, Vec<SpaceChildPreview>)>,
+    space_hierarchy_order: VecDeque<String>,
     /// Optimistic `m.space.child` overlays bridging local state writes until Sliding Sync echoes them back.
     pending_space_children: HashMap<(String, String), PendingSpaceChildOverlay>,
     /// Newly created room metadata bridging local `create_room` / `create_space_channel` until sync hydrates it.
@@ -585,6 +593,19 @@ impl SdkRuntimeMaps {
             .insert(key, (name, now + ttl));
     }
 
+    fn record_media_source(&mut self, room_id: String, event_id: String, entry: CachedMediaEntry) {
+        let key = (room_id, event_id);
+        if !self.media_sources.contains_key(&key) {
+            while self.media_source_order.len() >= MAX_CACHED_MEDIA_SOURCES {
+                if let Some(evicted) = self.media_source_order.pop_front() {
+                    self.media_sources.remove(&evicted);
+                }
+            }
+            self.media_source_order.push_back(key.clone());
+        }
+        self.media_sources.insert(key, entry);
+    }
+
     fn get_cached_space_hierarchy(
         &self,
         space_id: &str,
@@ -607,16 +628,33 @@ impl SdkRuntimeMaps {
         previews: Vec<SpaceChildPreview>,
         expires_at: Instant,
     ) {
-        self.space_hierarchy_cache
-            .insert(space_id, (expires_at, previews));
+        let now = Instant::now();
+        let Self {
+            space_hierarchy_cache,
+            space_hierarchy_order,
+            ..
+        } = self;
+        space_hierarchy_cache.retain(|_, (entry_expires_at, _)| *entry_expires_at > now);
+        space_hierarchy_order.retain(|id| space_hierarchy_cache.contains_key(id));
+        if !space_hierarchy_cache.contains_key(&space_id) {
+            while space_hierarchy_order.len() >= MAX_SPACE_HIERARCHY_CACHE_ENTRIES {
+                if let Some(evicted) = space_hierarchy_order.pop_front() {
+                    space_hierarchy_cache.remove(&evicted);
+                }
+            }
+            space_hierarchy_order.push_back(space_id.clone());
+        }
+        space_hierarchy_cache.insert(space_id, (expires_at, previews));
     }
 
     fn invalidate_space_hierarchy(&mut self, space_id: &str) {
         self.space_hierarchy_cache.remove(space_id);
+        self.space_hierarchy_order.retain(|id| id != space_id);
     }
 
     fn invalidate_all_space_hierarchies(&mut self) {
         self.space_hierarchy_cache.clear();
+        self.space_hierarchy_order.clear();
     }
 
     fn record_pending_space_child(
@@ -1027,6 +1065,20 @@ fn auth_session_to_envelope(
     Some(SessionEnvelopeV2::new(homeserver_url.to_owned(), auth))
 }
 
+fn ratrix_cross_process_lock_config() -> CrossProcessLockConfig {
+    CrossProcessLockConfig::SingleProcess
+}
+
+fn ratrix_sqlite_store_config(store_dir: &Path, passphrase: &str) -> SqliteStoreConfig {
+    // Keep the passphrase-based cipher (PBKDF2-derived) and default `Synchronous::Full`
+    // for E2EE/state durability; bound pool, page cache and WAL size instead.
+    SqliteStoreConfig::new(store_dir)
+        .passphrase(Some(passphrase))
+        .pool_max_size(SQLITE_POOL_MAX_SIZE)
+        .cache_size(SQLITE_CACHE_SIZE_BYTES)
+        .journal_size_limit(SQLITE_JOURNAL_SIZE_LIMIT_BYTES)
+}
+
 async fn build_sdk_client(
     server_or_url: &str,
     exact_homeserver_url: bool,
@@ -1039,7 +1091,12 @@ async fn build_sdk_client(
         Client::builder().server_name_or_homeserver_url(server_or_url)
     };
     builder
-        .sqlite_store(store_dir, Some(passphrase))
+        .sqlite_store_with_config_and_cache_path(
+            ratrix_sqlite_store_config(store_dir, passphrase),
+            None::<&Path>,
+        )
+        .cross_process_store_config(ratrix_cross_process_lock_config())
+        .with_event_cache(false)
         .handle_refresh_tokens()
         .with_encryption_settings(ratrix_encryption_settings())
         .build()
@@ -5894,6 +5951,24 @@ impl MatrixBackend for MatrixSdkBackend {
     }
 }
 
+async fn fetch_newest_room_event_id(room: &Room) -> Option<OwnedEventId> {
+    let mut options = MessagesOptions::backward();
+    options.limit = UInt::from(1u32);
+    let response = room.messages(options).await.ok()?;
+    response
+        .chunk
+        .into_iter()
+        .find_map(|event| event.event_id().map(ToOwned::to_owned))
+}
+
+fn select_receipt_target_event_id(
+    explicit: Option<OwnedEventId>,
+    latest_event: Option<OwnedEventId>,
+    fallback: Option<OwnedEventId>,
+) -> Option<OwnedEventId> {
+    explicit.or(latest_event).or(fallback)
+}
+
 impl MatrixSdkBackend {
     async fn mark_room_as_read_with_receipt_kind(
         &self,
@@ -5914,12 +5989,27 @@ impl MatrixSdkBackend {
                 .get_room(&parsed_room)
                 .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
 
-            let target_event_id: Option<OwnedEventId> = match event_id_owned {
+            let explicit_event_id: Option<OwnedEventId> = match event_id_owned {
                 Some(raw) => Some(EventId::parse(&raw).map_err(|e| {
                     BackendError::InvalidInput(format!("invalid event_id `{raw}`: {e}"))
                 })?),
-                None => room.latest_event().event_id(),
+                None => None,
             };
+            let latest_event_id = if explicit_event_id.is_none() {
+                room.latest_event().event_id()
+            } else {
+                None
+            };
+            let fallback_event_id = if explicit_event_id.is_none() && latest_event_id.is_none() {
+                fetch_newest_room_event_id(&room).await
+            } else {
+                None
+            };
+            let target_event_id = select_receipt_target_event_id(
+                explicit_event_id,
+                latest_event_id,
+                fallback_event_id,
+            );
 
             let Some(eid) = target_event_id else {
                 return Ok(None);
@@ -7088,6 +7178,8 @@ async fn run_native_sliding_sync_loop(
     let mut consecutive_transient_errors: u32 = 0;
     let mut first_sync_logged = false;
     let mut topology_throttle = TopologyBurstThrottle::new(TOPOLOGY_BURST_MIN_INTERVAL);
+    let mut lifecycle_gate = SyncLifecycleGate::default();
+    let mut initial_snapshots_emitted = false;
 
     loop {
         if *shutdown_rx.borrow() || evt_tx.is_disconnected() {
@@ -7132,16 +7224,21 @@ async fn run_native_sliding_sync_loop(
                     return;
                 }
                 match step {
-                    Ok(_summary) => {
+                    Ok(summary) => {
                         consecutive_unknown_pos = 0;
                         consecutive_transient_errors = 0;
-                        if evt_tx
-                            .send_async(BackendEvent::SyncLifecycleChanged(SyncLifecycle::Syncing))
-                            .await
-                            .is_err()
+                        if lifecycle_gate.should_emit_syncing()
+                            && evt_tx
+                                .send_async(BackendEvent::SyncLifecycleChanged(
+                                    SyncLifecycle::Syncing,
+                                ))
+                                .await
+                                .is_err()
                         {
                             return;
                         }
+                        // Topology has no dedicated SDK room-list/space watcher in
+                        // `install_session`, so it stays on the throttled scan path.
                         if topology_throttle.should_emit(Instant::now()) {
                             emit_topology_snapshot(client, maps, evt_tx).await;
                         }
@@ -7150,8 +7247,12 @@ async fn run_native_sliding_sync_loop(
                             tracing::info!("Initial Matrix sync topology ready");
                             emit_initial_room_notification_modes(client, evt_tx).await;
                         }
-                        emit_initial_image_packs(client, maps, evt_tx).await;
-                        emit_encryption_status(client, evt_tx).await;
+                        let has_updates = !summary.rooms.is_empty() || !summary.lists.is_empty();
+                        if should_emit_keepalive_snapshots(initial_snapshots_emitted, has_updates) {
+                            emit_initial_image_packs(client, maps, evt_tx).await;
+                            emit_encryption_status(client, evt_tx).await;
+                            initial_snapshots_emitted = true;
+                        }
                     }
                     Err(err) => {
                         err_out = Some(err);
@@ -7180,6 +7281,7 @@ async fn run_native_sliding_sync_loop(
                         "Sliding Sync session expired (M_UNKNOWN_POS); expiring session and backing off"
                     );
                     sliding_sync.expire_session().await;
+                    lifecycle_gate.on_reconnecting();
                     if evt_tx
                         .send_async(BackendEvent::SyncLifecycleChanged(
                             SyncLifecycle::Reconnecting,
@@ -7203,6 +7305,7 @@ async fn run_native_sliding_sync_loop(
                         backoff_ms = backoff.as_millis() as u64,
                         "Transient Sliding Sync error; backing off before reconnect"
                     );
+                    lifecycle_gate.on_reconnecting();
                     if evt_tx
                         .send_async(BackendEvent::SyncLifecycleChanged(
                             SyncLifecycle::Reconnecting,
@@ -7229,6 +7332,37 @@ async fn run_native_sliding_sync_loop(
     }
 }
 
+#[derive(Default)]
+struct SyncLifecycleGate {
+    syncing_emitted: bool,
+}
+
+impl SyncLifecycleGate {
+    fn on_reconnecting(&mut self) {
+        self.syncing_emitted = false;
+    }
+
+    fn should_emit_syncing(&mut self) -> bool {
+        if self.syncing_emitted {
+            false
+        } else {
+            self.syncing_emitted = true;
+            true
+        }
+    }
+}
+
+fn should_emit_keepalive_snapshots(
+    initial_snapshots_emitted: bool,
+    has_sync_updates: bool,
+) -> bool {
+    !initial_snapshots_emitted || has_sync_updates
+}
+
+fn legacy_sync_has_updates(rooms_empty: bool, account_data_empty: bool) -> bool {
+    !rooms_empty || !account_data_empty
+}
+
 async fn run_legacy_sync_v2_loop(
     client: &Client,
     maps: &Arc<StdMutex<SdkRuntimeMaps>>,
@@ -7238,6 +7372,8 @@ async fn run_legacy_sync_v2_loop(
     let mut settings = SyncSettings::default().timeout(Duration::from_secs(15));
     let mut consecutive_errors: u32 = 0;
     let mut first_sync_logged = false;
+    let mut lifecycle_gate = SyncLifecycleGate::default();
+    let mut initial_snapshots_emitted = false;
     loop {
         if *shutdown_rx.borrow() || evt_tx.is_disconnected() {
             return;
@@ -7259,21 +7395,29 @@ async fn run_legacy_sync_v2_loop(
                 if *shutdown_rx.borrow() {
                     return;
                 }
-                if evt_tx
-                    .send_async(BackendEvent::SyncLifecycleChanged(SyncLifecycle::Syncing))
-                    .await
-                    .is_err()
+                if lifecycle_gate.should_emit_syncing()
+                    && evt_tx
+                        .send_async(BackendEvent::SyncLifecycleChanged(SyncLifecycle::Syncing))
+                        .await
+                        .is_err()
                 {
                     return;
                 }
+                // Topology has no dedicated SDK room-list/space watcher in
+                // `install_session`, so it stays on the sync-driven path.
                 emit_topology_snapshot(client, maps, evt_tx).await;
                 if !first_sync_logged {
                     first_sync_logged = true;
                     tracing::info!("Initial Matrix sync topology ready");
                     emit_initial_room_notification_modes(client, evt_tx).await;
                 }
-                emit_initial_image_packs(client, maps, evt_tx).await;
-                emit_encryption_status(client, evt_tx).await;
+                let has_updates =
+                    legacy_sync_has_updates(resp.rooms.is_empty(), resp.account_data.is_empty());
+                if should_emit_keepalive_snapshots(initial_snapshots_emitted, has_updates) {
+                    emit_initial_image_packs(client, maps, evt_tx).await;
+                    emit_encryption_status(client, evt_tx).await;
+                    initial_snapshots_emitted = true;
+                }
             }
             Err(err) => {
                 consecutive_errors = consecutive_errors.saturating_add(1);
@@ -7284,6 +7428,7 @@ async fn run_legacy_sync_v2_loop(
                     backoff_ms = backoff.as_millis() as u64,
                     "Legacy /sync v2 iteration failed; backing off"
                 );
+                lifecycle_gate.on_reconnecting();
                 if evt_tx
                     .send_async(BackendEvent::SyncLifecycleChanged(
                         SyncLifecycle::Reconnecting,
@@ -9182,8 +9327,9 @@ fn cache_attachment_source(
     let media_encrypted = matches!(&source, Some(MediaSource::Encrypted(_)));
     if let Some(src) = source {
         let mut guard = lock_maps(maps);
-        guard.media_sources.insert(
-            (room_id.to_owned(), event_id.to_owned()),
+        guard.record_media_source(
+            room_id.to_owned(),
+            event_id.to_owned(),
             CachedMediaEntry {
                 filename: filename.clone(),
                 mime_type: mime_type.clone(),
@@ -11157,5 +11303,126 @@ mod tests {
             .expect("watcher task should terminate on stream end")
             .expect("watcher task should not panic");
         assert!(emitted_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn single_process_lock_and_bounded_sqlite_store_config_use_expected_constants() {
+        let lock_config = ratrix_cross_process_lock_config();
+        assert!(matches!(lock_config, CrossProcessLockConfig::SingleProcess));
+        assert_eq!(lock_config.holder_name(), None);
+
+        assert_eq!(SQLITE_POOL_MAX_SIZE, 4);
+        assert_eq!(SQLITE_CACHE_SIZE_BYTES, 500_000);
+        assert_eq!(SQLITE_JOURNAL_SIZE_LIMIT_BYTES, 2_000_000);
+        let _config = ratrix_sqlite_store_config(Path::new("/tmp/ratrix-store"), "test-passphrase");
+    }
+
+    #[test]
+    fn mark_read_target_prefers_explicit_latest_and_falls_back_to_messages_query() {
+        let explicit = EventId::parse("$explicit").expect("explicit id");
+        let latest = EventId::parse("$latest").expect("latest id");
+        let fallback = EventId::parse("$fallback").expect("fallback id");
+
+        assert_eq!(
+            select_receipt_target_event_id(
+                Some(explicit.clone()),
+                Some(latest.clone()),
+                Some(fallback.clone())
+            ),
+            Some(explicit)
+        );
+        assert_eq!(
+            select_receipt_target_event_id(None, Some(latest.clone()), Some(fallback.clone())),
+            Some(latest)
+        );
+        assert_eq!(
+            select_receipt_target_event_id(None, None, Some(fallback.clone())),
+            Some(fallback)
+        );
+        assert_eq!(select_receipt_target_event_id(None, None, None), None);
+    }
+
+    #[test]
+    fn sync_lifecycle_gate_deduplicates_syncing_until_reconnecting() {
+        let mut gate = SyncLifecycleGate::default();
+        assert!(gate.should_emit_syncing());
+        assert!(!gate.should_emit_syncing());
+        assert!(!gate.should_emit_syncing());
+        gate.on_reconnecting();
+        assert!(gate.should_emit_syncing());
+        assert!(!gate.should_emit_syncing());
+    }
+
+    #[test]
+    fn empty_keepalive_syncs_emit_initial_snapshot_then_skip_until_updates() {
+        // First sync response always emits the initial image-pack/encryption snapshot.
+        let mut initial_snapshots_emitted = false;
+        assert!(should_emit_keepalive_snapshots(
+            initial_snapshots_emitted,
+            false
+        ));
+        initial_snapshots_emitted = true;
+        // Empty keepalive (no room/list updates) skips redundant emitters.
+        assert!(!should_emit_keepalive_snapshots(
+            initial_snapshots_emitted,
+            false
+        ));
+        // Non-empty room/list update emits again.
+        assert!(should_emit_keepalive_snapshots(
+            initial_snapshots_emitted,
+            true
+        ));
+
+        // Legacy /sync predicate: rooms or account-data updates count as updates.
+        assert!(!legacy_sync_has_updates(true, true));
+        assert!(legacy_sync_has_updates(false, true));
+        assert!(legacy_sync_has_updates(true, false));
+        assert!(legacy_sync_has_updates(false, false));
+    }
+
+    #[test]
+    fn media_sources_and_space_hierarchy_caches_are_bounded_and_prune_expired() {
+        let mut maps = SdkRuntimeMaps::default();
+        let t0 = Instant::now();
+        for idx in 0..(MAX_CACHED_MEDIA_SOURCES + 8) {
+            maps.record_media_source(
+                "!r:hs".to_owned(),
+                format!("$ev{idx}"),
+                CachedMediaEntry {
+                    filename: "file.bin".to_owned(),
+                    mime_type: "application/octet-stream".to_owned(),
+                    source: MediaSource::Plain("mxc://example.org/id".into()),
+                },
+            );
+        }
+        assert_eq!(maps.media_sources.len(), MAX_CACHED_MEDIA_SOURCES);
+        assert!(!maps
+            .media_sources
+            .contains_key(&("!r:hs".to_owned(), "$ev0".to_owned())));
+        assert!(maps.media_sources.contains_key(&(
+            "!r:hs".to_owned(),
+            format!("$ev{}", MAX_CACHED_MEDIA_SOURCES + 7)
+        )));
+
+        // Expired entry is pruned when a new hierarchy is cached.
+        let expired_at = t0.checked_sub(Duration::from_secs(1)).unwrap_or(t0);
+        maps.set_cached_space_hierarchy("!expired:hs".to_owned(), Vec::new(), expired_at);
+        for idx in 0..(MAX_SPACE_HIERARCHY_CACHE_ENTRIES + 8) {
+            maps.set_cached_space_hierarchy(
+                format!("!space{idx}:hs"),
+                Vec::new(),
+                t0 + Duration::from_secs(60),
+            );
+        }
+        assert_eq!(
+            maps.space_hierarchy_cache.len(),
+            MAX_SPACE_HIERARCHY_CACHE_ENTRIES
+        );
+        assert!(!maps.space_hierarchy_cache.contains_key("!expired:hs"));
+        assert!(!maps.space_hierarchy_cache.contains_key("!space0:hs"));
+        assert!(maps.space_hierarchy_cache.contains_key(&format!(
+            "!space{}:hs",
+            MAX_SPACE_HIERARCHY_CACHE_ENTRIES + 7
+        )));
     }
 }

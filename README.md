@@ -16,7 +16,7 @@
 
 <br />
 
-**Ratrix** is an early-stage beta (`v0.3.x`) desktop client for Linux and Windows (`x86_64`) for **Matrix** and **MatrixRTC**, written in Rust on top of [GPUI](https://www.gpui.rs/), [`matrix-sdk`](https://github.com/matrix-org/matrix-rust-sdk), and [`livekit`](https://github.com/livekit/rust-sdks). It is under active development—expect rough edges and breaking changes.
+**Ratrix** is an early-stage beta (`v0.4.x`) desktop client for Linux and Windows (`x86_64`) for **Matrix** and **MatrixRTC**, written in Rust on top of [GPUI](https://www.gpui.rs/), [`matrix-sdk`](https://github.com/matrix-org/matrix-rust-sdk), and [`livekit`](https://github.com/livekit/rust-sdks). It is under active development—expect rough edges and breaking changes.
 
 ---
 
@@ -45,7 +45,7 @@
 
 ## Known Limitations
 
-- **Linux first, Windows new (`x86_64` only):** Linux is the primary, most tested platform. Windows (`WGC` + `WASAPI`) support is new and has had far less real-world testing; Windows builds ship starting with the first release after `v0.3.3`. macOS is not supported.
+- **Linux first, Windows new (`x86_64` only):** Linux is the primary, most tested platform. Windows (`WGC` + `WASAPI`) support is new and has had far less real-world testing; Windows builds ship starting with `v0.4.0`. macOS is not supported.
 - **Early beta:** Expect UI and protocol edge cases, incomplete polish, and occasional regressions.
 - **Portal & PipeWire dependencies:** Screenshare and global Push-to-Talk depend on `xdg-desktop-portal` (and a compositor backend supporting `ScreenCast` / `GlobalShortcuts`) alongside PipeWire (`pipewire` + `wireplumber`).
 - **Hardware video encoding:** Currently supports **NVIDIA NVENC (H.264)** via proprietary NVIDIA drivers only. AMD/Intel GPUs and `nouveau` fall back to CPU software encoding (`OpenH264` / `libvpx`).
@@ -59,8 +59,9 @@
 
 Rough ballpark measured on a Linux (Wayland + PipeWire + NVIDIA) test machine:
 
-- **Idle (3 E2EE rooms, RAM-only media cache):** ~160 MB RSS
-- **Active 1080p screenshare:** ~410 MB RSS peak
+- **Idle (3 E2EE rooms, RAM-only media cache):** `199.6 MB` RSS (`48.8 MB` `Private_Dirty`), `23` threads, `35 MB` VRAM, `0.17%` steady CPU
+- **Voice-only call:** `313.3 MB` RSS, `52.7 MB` VRAM (lazy CUDA initialization)
+- **Active 1080p remote screenshare:** `428.4 MiB` RSS peak
 - Actual memory and CPU usage vary with room count, cached media, active video streams, and whether NVENC or CPU software encoding is used.
 
 ---
@@ -79,15 +80,15 @@ Rough ballpark measured on a Linux (Wayland + PipeWire + NVIDIA) test machine:
 
 Works on **Arch Linux / CachyOS** and other `x86_64` Linux distributions:
 
-1. Download `ratrix-v0.3.3-x86_64-linux.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
+1. Download `ratrix-v0.4.0-x86_64-linux.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
 2. Verify the archive checksum:
    ```bash
    sha256sum -c SHA256SUMS.txt
    ```
 3. Extract and install into `~/.local/bin/ratrix`, `~/.local/share/applications/dev.ratrix.Ratrix.desktop`, and `~/.local/share/icons/hicolor/`:
    ```bash
-   tar -xzf ratrix-v0.3.3-x86_64-linux.tar.gz
-   cd ratrix-v0.3.3-x86_64-linux
+   tar -xzf ratrix-v0.4.0-x86_64-linux.tar.gz
+   cd ratrix-v0.4.0-x86_64-linux
    ./assets/linux/install.sh
    ```
 4. To remove the user-local installation later:
@@ -111,7 +112,7 @@ EOF
 sudo apt update && sudo apt install ratrix
 ```
 
-Or download `ratrix_0.3.3_amd64.deb` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo apt install ./ratrix_0.3.3_amd64.deb`.
+Or download `ratrix_0.4.0_amd64.deb` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo apt install ./ratrix_0.4.0_amd64.deb`.
 
 ### Fedora (`dnf` + direct `.rpm`)
 
@@ -120,13 +121,13 @@ sudo dnf config-manager addrepo --from-repofile=https://m-k-b-solutions.github.i
 sudo dnf install ratrix
 ```
 
-Or download `ratrix-0.3.3-1.x86_64.rpm` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo dnf install ./ratrix-0.3.3-1.x86_64.rpm`.
+Or download `ratrix-0.4.0-1.x86_64.rpm` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo dnf install ./ratrix-0.4.0-1.x86_64.rpm`.
 
 ---
 
 ## Install on Windows
 
-Available starting with the first release after `v0.3.3`.
+Available starting with `v0.4.0`.
 
 1. Download `ratrix-v<version>-x86_64-pc-windows-msvc.zip` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
 2. Optionally compare `Get-FileHash <zip>` against the matching line in `SHA256SUMS.txt`.

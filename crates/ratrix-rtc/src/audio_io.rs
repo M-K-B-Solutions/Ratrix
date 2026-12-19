@@ -28,7 +28,7 @@ use ratrix_media::{
     convert_interleaved_channels, frame_channel, is_virtual_or_pseudo_audio_device,
     normalize_audio_devices, resolve_preferred_or_fallback_device, AudioChannels,
     AudioDeviceDirection, AudioDeviceInfo, FrameReceiver, FrameSender, LinearResampler,
-    RawAudioFrame, CANONICAL_AUDIO_SAMPLE_RATE_HZ, DEFAULT_AUDIO_QUEUE_CAPACITY,
+    RawAudioFrame, RecvTimeoutError, CANONICAL_AUDIO_SAMPLE_RATE_HZ, DEFAULT_AUDIO_QUEUE_CAPACITY,
 };
 
 use crate::{
@@ -39,7 +39,8 @@ use crate::{
 const RING_CAPACITY_MS: usize = 250;
 const PLAYBACK_PRE_ROLL_MS: usize = 30;
 const PLAYBACK_MAX_QUEUED_MS: usize = 120;
-const IO_POLL_SLEEP: Duration = Duration::from_millis(2);
+const PLAYBACK_IDLE_WAIT: Duration = Duration::from_millis(25);
+const MIC_IDLE_WAIT: Duration = Duration::from_millis(25);
 const CAPTURE_CHUNK_FRAMES_48K: usize = CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize / 100; // 10 ms
 const STREAM_REOPEN_MAX_ATTEMPTS: usize = 8;
 const STREAM_REOPEN_BASE_DELAY_MS: u64 = 150;
@@ -394,6 +395,29 @@ pub(crate) fn pop_frame_aligned_samples(
     }
 }
 
+/// Wait-free wakeup from the real-time `cpal` input callback (zero alloc, zero mutex).
+///
+/// Only calls `unpark` when the worker has actually parked, so the audio callback stays
+/// wait-free on the common hot path while avoiding lost wakeups.
+#[inline]
+fn signal_mic_worker(parked: &AtomicBool, worker: &thread::Thread) {
+    if parked.swap(false, Ordering::AcqRel) {
+        worker.unpark();
+    }
+}
+
+/// Parks the mic worker until `has_work()` becomes true, the wakeup signal fires, or `timeout`.
+///
+/// Stores `parked = true` before re-checking `has_work()` so a producer that signals after the
+/// check either sees `parked == true` and unparks us, or already made `has_work()` true.
+fn mic_worker_wait(parked: &AtomicBool, has_work: impl Fn() -> bool, timeout: Duration) {
+    parked.store(true, Ordering::Release);
+    if !has_work() {
+        thread::park_timeout(timeout);
+    }
+    parked.store(false, Ordering::Relaxed);
+}
+
 /// Wait-free, frame-aligned real-time playback reader with jitter pre-roll priming.
 ///
 /// Ensures `cpal` output callbacks never suffer mutex contention, never misalign multi-channel
@@ -667,6 +691,8 @@ fn sleep_interruptible(stop_flag: &AtomicBool, total_ms: u64) -> bool {
 fn try_open_input_device(
     device: &cpal::Device,
     stream_errored: &Arc<AtomicBool>,
+    mic_worker_parked: &Arc<AtomicBool>,
+    worker_thread: &thread::Thread,
 ) -> Result<OpenedInputStream, String> {
     let supported = device
         .default_input_config()
@@ -686,6 +712,8 @@ fn try_open_input_device(
         src_channels,
         producer,
         Arc::clone(stream_errored),
+        Arc::clone(mic_worker_parked),
+        worker_thread.clone(),
     )?;
     stream
         .play()
@@ -710,10 +738,17 @@ fn open_input_stream_with_fallback(
     host: &cpal::Host,
     preferred_input: Option<&str>,
     stream_errored: &Arc<AtomicBool>,
+    mic_worker_parked: &Arc<AtomicBool>,
+    worker_thread: &thread::Thread,
 ) -> Result<OpenedInputStream, String> {
     if let Some(preferred_dev) = resolve_cpal_input_device(host, preferred_input) {
         let dev_name = device_display_name(&preferred_dev);
-        match try_open_input_device(&preferred_dev, stream_errored) {
+        match try_open_input_device(
+            &preferred_dev,
+            stream_errored,
+            mic_worker_parked,
+            worker_thread,
+        ) {
             Ok(opened) => {
                 tracing::info!(
                     requested = ?preferred_input,
@@ -737,7 +772,12 @@ fn open_input_stream_with_fallback(
 
     if let Some(default_dev) = host.default_input_device() {
         let dev_name = device_display_name(&default_dev);
-        if let Ok(opened) = try_open_input_device(&default_dev, stream_errored) {
+        if let Ok(opened) = try_open_input_device(
+            &default_dev,
+            stream_errored,
+            mic_worker_parked,
+            worker_thread,
+        ) {
             tracing::warn!(
                 requested = ?preferred_input,
                 selected = %dev_name,
@@ -752,7 +792,12 @@ fn open_input_stream_with_fallback(
 
     if let Some(first_valid) = find_enumerated_fallback_input_device(host) {
         let dev_name = device_display_name(&first_valid);
-        let opened = try_open_input_device(&first_valid, stream_errored)?;
+        let opened = try_open_input_device(
+            &first_valid,
+            stream_errored,
+            mic_worker_parked,
+            worker_thread,
+        )?;
         tracing::warn!(
             requested = ?preferred_input,
             selected = %dev_name,
@@ -877,15 +922,22 @@ fn run_mic_thread(
 ) {
     let host = cpal::default_host();
     let stream_errored = Arc::new(AtomicBool::new(false));
+    let mic_worker_parked = Arc::new(AtomicBool::new(false));
+    let worker_thread = thread::current();
 
-    let opened =
-        match open_input_stream_with_fallback(&host, preferred_input.as_deref(), &stream_errored) {
-            Ok(o) => o,
-            Err(msg) => {
-                let _ = init_tx.send(Err(msg));
-                return;
-            }
-        };
+    let opened = match open_input_stream_with_fallback(
+        &host,
+        preferred_input.as_deref(),
+        &stream_errored,
+        &mic_worker_parked,
+        &worker_thread,
+    ) {
+        Ok(o) => o,
+        Err(msg) => {
+            let _ = init_tx.send(Err(msg));
+            return;
+        }
+    };
     let _ = init_tx.send(Ok(()));
 
     let mut stream = Some(opened.stream);
@@ -916,6 +968,8 @@ fn run_mic_thread(
                     &host,
                     preferred_input.as_deref(),
                     &stream_errored,
+                    &mic_worker_parked,
+                    &worker_thread,
                 ) {
                     Ok(o) => {
                         tracing::warn!(
@@ -962,7 +1016,10 @@ fn run_mic_thread(
         let popped = pop_frame_aligned_samples(&mut consumer, &mut raw_scratch, src_channels);
 
         if popped > 0 {
-            if let Ok(ch_converted) =
+            if src_rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ && src_channels == target_channels.count()
+            {
+                accum_48k.extend_from_slice(&raw_scratch[..popped]);
+            } else if let Ok(ch_converted) =
                 convert_interleaved_channels(&raw_scratch[..popped], src_channels, target_channels)
             {
                 let resampled = if src_rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ {
@@ -973,19 +1030,27 @@ fn run_mic_thread(
                     ch_converted
                 };
                 accum_48k.extend_from_slice(&resampled);
+            }
 
-                while accum_48k.len() >= chunk_len {
-                    let pkt: Vec<f32> = accum_48k.drain(..chunk_len).collect();
-                    if let Ok(frame) = RawAudioFrame::new_48khz(target_channels, pkt, ts_us) {
-                        ts_us = ts_us.saturating_add(frame.duration_us());
-                        if tx.send_drop_oldest(frame).is_err() {
-                            break;
-                        }
+            while accum_48k.len() >= chunk_len {
+                let pkt: Vec<f32> = accum_48k.drain(..chunk_len).collect();
+                if let Ok(frame) = RawAudioFrame::new_48khz(target_channels, pkt, ts_us) {
+                    ts_us = ts_us.saturating_add(frame.duration_us());
+                    if tx.send_drop_oldest(frame).is_err() {
+                        break;
                     }
                 }
             }
         } else {
-            thread::sleep(IO_POLL_SLEEP);
+            mic_worker_wait(
+                &mic_worker_parked,
+                || {
+                    consumer.slots() >= src_channels
+                        || stop_flag.load(Ordering::Acquire)
+                        || stream_errored.load(Ordering::Acquire)
+                },
+                MIC_IDLE_WAIT,
+            );
         }
     }
 
@@ -1028,6 +1093,7 @@ fn run_playback_thread(
     };
     let mut resampler =
         LinearResampler::new(dst_layout, CANONICAL_AUDIO_SAMPLE_RATE_HZ, dst_rate).ok();
+    let mut expand_scratch = Vec::<f32>::new();
 
     while !stop_flag.load(Ordering::Acquire) {
         if stream_errored.swap(false, Ordering::AcqRel) {
@@ -1089,74 +1155,81 @@ fn run_playback_thread(
             }
         }
 
-        let mut received_any = false;
-        let mut disconnected = false;
-        loop {
-            match rx.try_recv() {
-                Ok(frame) => {
-                    received_any = true;
-                    if output_muted.load(Ordering::Acquire) {
-                        continue;
+        // Block for the first frame (event-driven, zero polling lag on 10 ms mixer cadence),
+        // then drain any additional already-queued frames without blocking.
+        let first_frame = match rx.recv_timeout(PLAYBACK_IDLE_WAIT) {
+            Ok(frame) => Some(frame),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        if let Some(frame) = first_frame {
+            let mut next = Some(frame);
+            loop {
+                let frame = match next.take() {
+                    Some(f) => f,
+                    None => match rx.try_recv() {
+                        Ok(f) => f,
+                        Err(ratrix_media::TryRecvError::Disconnected) => break,
+                        Err(ratrix_media::TryRecvError::Empty) => break,
+                    },
+                };
+                if output_muted.load(Ordering::Acquire) {
+                    continue;
+                }
+                let src_ch = frame.channels().count();
+                let layout_samples = if src_ch == dst_layout.count() {
+                    frame.into_samples()
+                } else {
+                    match convert_interleaved_channels(frame.samples(), src_ch, dst_layout) {
+                        Ok(v) => v,
+                        Err(_) => continue,
                     }
-                    let src_ch = frame.channels().count();
-                    let layout_samples = if src_ch == dst_layout.count() {
-                        frame.into_samples()
-                    } else {
-                        match convert_interleaved_channels(frame.samples(), src_ch, dst_layout) {
-                            Ok(v) => v,
-                            Err(_) => continue,
-                        }
-                    };
+                };
 
-                    let resampled = if dst_rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ {
-                        layout_samples
-                    } else if let Some(r) = resampler.as_mut() {
-                        r.process(&layout_samples).unwrap_or(layout_samples)
-                    } else {
-                        layout_samples
-                    };
+                let resampled = if dst_rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ {
+                    layout_samples
+                } else if let Some(r) = resampler.as_mut() {
+                    r.process(&layout_samples).unwrap_or(layout_samples)
+                } else {
+                    layout_samples
+                };
 
-                    let final_samples = if dst_channels_usize == dst_layout.count() {
-                        resampled
-                    } else {
-                        // Expand stereo -> multi-channel (e.g. 5.1/7.1) on L/R without allocating in callback.
-                        let frames = resampled.len() / dst_layout.count();
-                        let mut out = vec![0.0_f32; frames * dst_channels_usize];
-                        for (idx, chunk) in resampled.chunks_exact(dst_layout.count()).enumerate() {
-                            let base = idx * dst_channels_usize;
-                            out[base] = chunk[0];
-                            if dst_channels_usize > 1 && chunk.len() > 1 {
-                                out[base + 1] = chunk[1];
-                            }
-                        }
-                        out
-                    };
-
+                if dst_channels_usize == dst_layout.count() {
                     let _ = push_frame_aligned_samples(
                         &mut producer,
-                        &final_samples,
+                        &resampled,
+                        dst_channels_usize,
+                        max_queued_samples,
+                    );
+                } else {
+                    // Expand stereo -> multi-channel (e.g. 5.1/7.1) on L/R using a persistent
+                    // scratch buffer so playback never allocates per frame.
+                    let frames = resampled.len() / dst_layout.count();
+                    let out_len = frames * dst_channels_usize;
+                    expand_scratch.clear();
+                    expand_scratch.resize(out_len, 0.0);
+                    for (idx, chunk) in resampled.chunks_exact(dst_layout.count()).enumerate() {
+                        let base = idx * dst_channels_usize;
+                        expand_scratch[base] = chunk[0];
+                        if dst_channels_usize > 1 && chunk.len() > 1 {
+                            expand_scratch[base + 1] = chunk[1];
+                        }
+                    }
+                    let _ = push_frame_aligned_samples(
+                        &mut producer,
+                        &expand_scratch,
                         dst_channels_usize,
                         max_queued_samples,
                     );
                 }
-                Err(ratrix_media::TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
-                Err(ratrix_media::TryRecvError::Empty) => break,
             }
-        }
-        if disconnected {
-            break;
-        }
-        if !received_any {
-            thread::sleep(IO_POLL_SLEEP);
         }
     }
 
     drop(stream.take());
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_typed_input_stream(
     device: &cpal::Device,
     config: StreamConfig,
@@ -1164,20 +1237,46 @@ fn build_typed_input_stream(
     src_channels: usize,
     producer: rtrb::Producer<f32>,
     stream_errored: Arc<AtomicBool>,
+    mic_worker_parked: Arc<AtomicBool>,
+    worker_thread: thread::Thread,
 ) -> Result<Stream, String> {
     match sample_format {
-        SampleFormat::F32 => {
-            build_input_for::<f32>(device, config, src_channels, producer, stream_errored)
-        }
-        SampleFormat::I16 => {
-            build_input_for::<i16>(device, config, src_channels, producer, stream_errored)
-        }
-        SampleFormat::I32 => {
-            build_input_for::<i32>(device, config, src_channels, producer, stream_errored)
-        }
-        SampleFormat::U16 => {
-            build_input_for::<u16>(device, config, src_channels, producer, stream_errored)
-        }
+        SampleFormat::F32 => build_input_for::<f32>(
+            device,
+            config,
+            src_channels,
+            producer,
+            stream_errored,
+            mic_worker_parked,
+            worker_thread,
+        ),
+        SampleFormat::I16 => build_input_for::<i16>(
+            device,
+            config,
+            src_channels,
+            producer,
+            stream_errored,
+            mic_worker_parked,
+            worker_thread,
+        ),
+        SampleFormat::I32 => build_input_for::<i32>(
+            device,
+            config,
+            src_channels,
+            producer,
+            stream_errored,
+            mic_worker_parked,
+            worker_thread,
+        ),
+        SampleFormat::U16 => build_input_for::<u16>(
+            device,
+            config,
+            src_channels,
+            producer,
+            stream_errored,
+            mic_worker_parked,
+            worker_thread,
+        ),
         other => Err(format!("unsupported cpal input sample format: {other:?}")),
     }
 }
@@ -1188,6 +1287,8 @@ fn build_input_for<T>(
     src_channels: usize,
     mut producer: rtrb::Producer<f32>,
     stream_errored: Arc<AtomicBool>,
+    mic_worker_parked: Arc<AtomicBool>,
+    worker_thread: thread::Thread,
 ) -> Result<Stream, String>
 where
     T: SizedSample,
@@ -1215,6 +1316,7 @@ where
                         *dst = src.to_sample::<f32>();
                     }
                     chunk.commit_all();
+                    signal_mic_worker(&mic_worker_parked, &worker_thread);
                 }
             },
             move |err| {
@@ -1295,11 +1397,65 @@ where
 mod tests {
     use super::{
         aligned_ring_samples, flag_stream_error_unless_xrun, is_transient_cpal_xrun,
-        push_frame_aligned_samples, should_log_xrun, stream_reopen_backoff_ms, PlaybackRingReader,
-        PLAYBACK_MAX_QUEUED_MS, RING_CAPACITY_MS,
+        mic_worker_wait, push_frame_aligned_samples, should_log_xrun, signal_mic_worker,
+        stream_reopen_backoff_ms, PlaybackRingReader, PLAYBACK_MAX_QUEUED_MS, RING_CAPACITY_MS,
     };
     use cpal::ErrorKind;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn mic_worker_unpark_wakes_parked_consumer_without_lost_wakeups() {
+        let parked = std::sync::Arc::new(AtomicBool::new(false));
+        let ready = std::sync::Arc::new(AtomicBool::new(false));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+
+        let parked_worker = std::sync::Arc::clone(&parked);
+        let ready_worker = std::sync::Arc::clone(&ready);
+        let stop_worker = std::sync::Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            while !stop_worker.load(Ordering::Acquire) {
+                if !ready_worker.load(Ordering::Acquire) {
+                    mic_worker_wait(
+                        &parked_worker,
+                        || {
+                            ready_worker.load(Ordering::Acquire)
+                                || stop_worker.load(Ordering::Acquire)
+                        },
+                        Duration::from_millis(250),
+                    );
+                } else {
+                    let _ = tx.send(());
+                    ready_worker.store(false, Ordering::Release);
+                    if stop_worker.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Return to idle; next producer signal must wake us.
+                }
+            }
+        });
+        let thread_handle = worker.thread().clone();
+
+        // Wait until the worker is parked, then signal like the cpal callback would.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !parked.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        ready.store(true, Ordering::Release);
+        signal_mic_worker(&parked, &thread_handle);
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("unparked worker must observe ready flag");
+
+        // Clean shutdown while parked: stop flag is visible after the bounded idle wait.
+        stop.store(true, Ordering::Release);
+        signal_mic_worker(&parked, &thread_handle);
+        let join_deadline = Instant::now() + Duration::from_secs(2);
+        while !worker.is_finished() && Instant::now() < join_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        worker.join().expect("mic worker thread must exit cleanly");
+    }
 
     #[test]
     fn xrun_is_transient_and_does_not_schedule_stream_recovery() {

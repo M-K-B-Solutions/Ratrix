@@ -54,7 +54,7 @@ use crate::{
     },
     channel::{frame_channel, FrameSender},
     error::MediaError,
-    frame::{PixelFormat, RawVideoFrame},
+    frame::{FrameBufferRecycler, PixelFormat, RawVideoFrame},
     linux::portal::open_screencast_portal,
     traits::{
         AppAudioCaptureRequest, AppAudioCaptureSource, AppAudioTarget, AppAudioTargetDescriptor,
@@ -421,10 +421,58 @@ impl CaptureFpsGate {
     }
 }
 
+const CAPTURE_VIDEO_POOL_MAX_BUFFERS: usize = 3;
+const CAPTURE_VIDEO_POOL_MAX_BUFFER_BYTES: usize = 36 * 1024 * 1024;
+
+/// Stream-local bounded buffer pool for captured PipeWire video frames.
+///
+/// Recycled buffers are automatically discarded once the capture thread and all in-flight
+/// frames carrying the `FrameBufferRecycler` handle are dropped.
+struct CaptureVideoBufferPool {
+    buffers: Arc<Mutex<Vec<Vec<u8>>>>,
+    recycler: FrameBufferRecycler,
+}
+
+impl CaptureVideoBufferPool {
+    fn new() -> Self {
+        let buffers = Arc::new(Mutex::new(Vec::with_capacity(
+            CAPTURE_VIDEO_POOL_MAX_BUFFERS,
+        )));
+        let pool_ref = Arc::clone(&buffers);
+        let recycler = FrameBufferRecycler::new(move |mut buf: Vec<u8>| {
+            if buf.capacity() == 0 || buf.capacity() > CAPTURE_VIDEO_POOL_MAX_BUFFER_BYTES {
+                return;
+            }
+            buf.clear();
+            let mut guard = pool_ref.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() < CAPTURE_VIDEO_POOL_MAX_BUFFERS {
+                guard.push(buf);
+            }
+        });
+        Self { buffers, recycler }
+    }
+
+    fn take(&self) -> (Vec<u8>, FrameBufferRecycler) {
+        let buf = self
+            .buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_default();
+        (buf, self.recycler.clone())
+    }
+
+    #[cfg(test)]
+    fn pooled_len(&self) -> usize {
+        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
 struct VideoStreamState {
     info: VideoInfoRaw,
     negotiated: bool,
     fps_gate: CaptureFpsGate,
+    pool: CaptureVideoBufferPool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -491,6 +539,7 @@ fn run_video_loop(
         info: VideoInfoRaw::default(),
         negotiated: false,
         fps_gate: CaptureFpsGate::new(target_fps),
+        pool: CaptureVideoBufferPool::new(),
     }));
     let mainloop_err = mainloop.clone();
     let ctrl_tx_proc = Arc::clone(&ctrl_tx);
@@ -617,7 +666,7 @@ fn run_video_loop(
                     width,
                     height,
                     spa_format,
-                    extract_video_frame(spa_format, width, height, datas),
+                    extract_video_frame(spa_format, width, height, datas, Some(&state.pool)),
                 )
             };
             let _ = (width, height, spa_format);
@@ -772,22 +821,35 @@ fn build_cpu_mappable_buffers_pod() -> Result<Vec<u8>, String> {
     let obj = SpaObject {
         type_: SpaTypes::ObjectParamBuffers.as_raw(),
         id: ParamType::Buffers.as_raw(),
-        properties: vec![SpaProperty::new(
-            spa_sys::SPA_PARAM_BUFFERS_dataType,
-            SpaValue::Int(mem_mask),
-        )],
+        properties: vec![
+            SpaProperty::new(spa_sys::SPA_PARAM_BUFFERS_buffers, buffers_choice()),
+            SpaProperty::new(spa_sys::SPA_PARAM_BUFFERS_dataType, SpaValue::Int(mem_mask)),
+        ],
     };
     PodSerializer::serialize(Cursor::new(Vec::new()), &SpaValue::Object(obj))
         .map(|(cursor, _)| cursor.into_inner())
         .map_err(|err| format!("{err:?}"))
 }
 
-fn pack_rows_tightly(
+fn buffers_choice() -> SpaValue {
+    SpaValue::Choice(ChoiceValue::Int(Choice(
+        ChoiceFlags::empty(),
+        ChoiceEnum::Range {
+            default: 3,
+            min: 2,
+            max: 6,
+        },
+    )))
+}
+
+/// Packs `rows` rows of `row_bytes` from `src` into `out` (cleared first, preserving capacity).
+fn append_rows_tightly_into(
     src: &[u8],
     src_stride: usize,
     row_bytes: usize,
     rows: usize,
-) -> Option<Vec<u8>> {
+    out: &mut Vec<u8>,
+) -> Option<()> {
     if rows == 0 || row_bytes == 0 || src_stride < row_bytes {
         return None;
     }
@@ -796,20 +858,61 @@ fn pack_rows_tightly(
         return None;
     }
     let total = row_bytes.checked_mul(rows)?;
-    let mut out = Vec::with_capacity(total);
+    out.reserve(total);
     for r in 0..rows {
         let start = r * src_stride;
         out.extend_from_slice(&src[start..start + row_bytes]);
     }
-    Some(out)
+    Some(())
 }
 
+fn pack_rows_tightly_into(
+    src: &[u8],
+    src_stride: usize,
+    row_bytes: usize,
+    rows: usize,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    out.clear();
+    append_rows_tightly_into(src, src_stride, row_bytes, rows, out)
+}
+
+fn recycle_buf(buf: Vec<u8>, recycler: Option<&FrameBufferRecycler>) {
+    if let Some(r) = recycler {
+        if buf.capacity() > 0 {
+            r.recycle(buf);
+        }
+    }
+}
+
+fn take_pool_buf(pool: Option<&CaptureVideoBufferPool>) -> (Vec<u8>, Option<FrameBufferRecycler>) {
+    match pool {
+        Some(pool) => {
+            let (buf, recycler) = pool.take();
+            (buf, Some(recycler))
+        }
+        None => (Vec::new(), None),
+    }
+}
+
+#[cfg(test)]
 fn extract_bgra_frame_from_chunk(
     width: u32,
     height: u32,
     raw_stride: u32,
     slice: &[u8],
     timestamp_us: u64,
+) -> Option<RawVideoFrame> {
+    extract_bgra_frame_from_chunk_pooled(width, height, raw_stride, slice, timestamp_us, None)
+}
+
+fn extract_bgra_frame_from_chunk_pooled(
+    width: u32,
+    height: u32,
+    raw_stride: u32,
+    slice: &[u8],
+    timestamp_us: u64,
+    pool: Option<&CaptureVideoBufferPool>,
 ) -> Option<RawVideoFrame> {
     if width == 0 || height == 0 {
         return None;
@@ -824,34 +927,50 @@ fn extract_bgra_frame_from_chunk(
         return None;
     }
     let full_len = (stride as usize).checked_mul(height as usize)?;
+    let (mut buf, recycler) = take_pool_buf(pool);
     if slice.len() >= full_len {
         // Downstream `libyuv::argb_to_i420` ignores byte 3 (`A`/`X`) and
         // `VideoViewport::convert_frame_to_render_image` enforces `px[3] = 0xFF`, so no
         // per-pixel BGRx alpha sweep is needed on the PipeWire capture thread.
-        RawVideoFrame::new(
+        buf.clear();
+        buf.reserve_exact(full_len);
+        buf.extend_from_slice(&slice[..full_len]);
+        RawVideoFrame::new_with_recycler(
             PixelFormat::Bgra,
             width,
             height,
             [stride, 0, 0],
-            slice[..full_len].to_vec(),
+            buf,
             timestamp_us,
+            recycler,
         )
         .ok()
     } else {
-        let packed =
-            pack_rows_tightly(slice, stride as usize, row_bytes as usize, height as usize)?;
-        RawVideoFrame::new(
+        let packed = pack_rows_tightly_into(
+            slice,
+            stride as usize,
+            row_bytes as usize,
+            height as usize,
+            &mut buf,
+        );
+        if packed.is_none() {
+            recycle_buf(buf, recycler.as_ref());
+            return None;
+        }
+        RawVideoFrame::new_with_recycler(
             PixelFormat::Bgra,
             width,
             height,
             [row_bytes, 0, 0],
-            packed,
+            buf,
             timestamp_us,
+            recycler,
         )
         .ok()
     }
 }
 
+#[cfg(test)]
 fn extract_nv12_multi_plane_frame(
     width: u32,
     height: u32,
@@ -860,6 +979,29 @@ fn extract_nv12_multi_plane_frame(
     uv_slice: &[u8],
     raw_s1: u32,
     timestamp_us: u64,
+) -> Option<RawVideoFrame> {
+    extract_nv12_multi_plane_frame_pooled(
+        width,
+        height,
+        y_slice,
+        raw_s0,
+        uv_slice,
+        raw_s1,
+        timestamp_us,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_nv12_multi_plane_frame_pooled(
+    width: u32,
+    height: u32,
+    y_slice: &[u8],
+    raw_s0: u32,
+    uv_slice: &[u8],
+    raw_s1: u32,
+    timestamp_us: u64,
+    pool: Option<&CaptureVideoBufferPool>,
 ) -> Option<RawVideoFrame> {
     let even_w = width & !1;
     let even_h = height & !1;
@@ -874,35 +1016,71 @@ fn extract_nv12_multi_plane_frame(
     let y_need = (s0 as usize).checked_mul(even_h as usize)?;
     let uv_rows = (even_h / 2) as usize;
     let uv_need = (s1 as usize).checked_mul(uv_rows)?;
+    let (mut buf, recycler) = take_pool_buf(pool);
     if y_slice.len() >= y_need && uv_slice.len() >= uv_need {
-        RawVideoFrame::from_planes(
+        RawVideoFrame::from_planes_with_buffer(
             PixelFormat::Nv12,
             even_w,
             even_h,
             &[(&y_slice[..y_need], s0), (&uv_slice[..uv_need], s1)],
             timestamp_us,
+            buf,
+            recycler,
         )
         .ok()
     } else {
-        let y_packed = pack_rows_tightly(y_slice, s0 as usize, even_w as usize, even_h as usize)?;
-        let uv_packed = pack_rows_tightly(uv_slice, s1 as usize, even_w as usize, uv_rows)?;
-        RawVideoFrame::from_planes(
+        let total = (even_w as usize)
+            .checked_mul(even_h as usize)?
+            .checked_add((even_w as usize).checked_mul(uv_rows)?)?;
+        buf.clear();
+        buf.reserve_exact(total);
+        let y_packed = append_rows_tightly_into(
+            y_slice,
+            s0 as usize,
+            even_w as usize,
+            even_h as usize,
+            &mut buf,
+        );
+        let uv_packed = if y_packed.is_some() {
+            append_rows_tightly_into(uv_slice, s1 as usize, even_w as usize, uv_rows, &mut buf)
+        } else {
+            None
+        };
+        if y_packed.is_none() || uv_packed.is_none() {
+            recycle_buf(buf, recycler.as_ref());
+            return None;
+        }
+        RawVideoFrame::new_with_recycler(
             PixelFormat::Nv12,
             even_w,
             even_h,
-            &[(&y_packed, even_w), (&uv_packed, even_w)],
+            [even_w, even_w, 0],
+            buf,
             timestamp_us,
+            recycler,
         )
         .ok()
     }
 }
 
+#[cfg(test)]
 fn extract_nv12_single_plane_frame(
     width: u32,
     height: u32,
     raw_stride: u32,
     slice: &[u8],
     timestamp_us: u64,
+) -> Option<RawVideoFrame> {
+    extract_nv12_single_plane_frame_pooled(width, height, raw_stride, slice, timestamp_us, None)
+}
+
+fn extract_nv12_single_plane_frame_pooled(
+    width: u32,
+    height: u32,
+    raw_stride: u32,
+    slice: &[u8],
+    timestamp_us: u64,
+    pool: Option<&CaptureVideoBufferPool>,
 ) -> Option<RawVideoFrame> {
     let even_w = width & !1;
     let even_h = height & !1;
@@ -923,13 +1101,18 @@ fn extract_nv12_single_plane_frame(
     if height == even_h {
         let full_len = uv_off_full.checked_add(stride_usize.checked_mul(uv_rows)?)?;
         if slice.len() >= full_len {
-            return RawVideoFrame::new(
+            let (mut buf, recycler) = take_pool_buf(pool);
+            buf.clear();
+            buf.reserve_exact(full_len);
+            buf.extend_from_slice(&slice[..full_len]);
+            return RawVideoFrame::new_with_recycler(
                 PixelFormat::Nv12,
                 even_w,
                 even_h,
                 [stride, stride, 0],
-                slice[..full_len].to_vec(),
+                buf,
                 timestamp_us,
+                recycler,
             )
             .ok();
         }
@@ -947,7 +1130,7 @@ fn extract_nv12_single_plane_frame(
     };
     let y_slice = slice.get(..uv_offset)?;
     let uv_slice = slice.get(uv_offset..)?;
-    extract_nv12_multi_plane_frame(
+    extract_nv12_multi_plane_frame_pooled(
         even_w,
         even_h,
         y_slice,
@@ -955,9 +1138,11 @@ fn extract_nv12_single_plane_frame(
         uv_slice,
         stride,
         timestamp_us,
+        pool,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn extract_i420_multi_plane_frame(
     width: u32,
@@ -969,6 +1154,33 @@ fn extract_i420_multi_plane_frame(
     v_slice: &[u8],
     raw_s2: u32,
     timestamp_us: u64,
+) -> Option<RawVideoFrame> {
+    extract_i420_multi_plane_frame_pooled(
+        width,
+        height,
+        y_slice,
+        raw_s0,
+        u_slice,
+        raw_s1,
+        v_slice,
+        raw_s2,
+        timestamp_us,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_i420_multi_plane_frame_pooled(
+    width: u32,
+    height: u32,
+    y_slice: &[u8],
+    raw_s0: u32,
+    u_slice: &[u8],
+    raw_s1: u32,
+    v_slice: &[u8],
+    raw_s2: u32,
+    timestamp_us: u64,
+    pool: Option<&CaptureVideoBufferPool>,
 ) -> Option<RawVideoFrame> {
     let even_w = width & !1;
     let even_h = height & !1;
@@ -987,8 +1199,9 @@ fn extract_i420_multi_plane_frame(
     let y_need = (s0 as usize).checked_mul(even_h as usize)?;
     let u_need = (s1 as usize).checked_mul(half_h)?;
     let v_need = (s2 as usize).checked_mul(half_h)?;
+    let (mut buf, recycler) = take_pool_buf(pool);
     if y_slice.len() >= y_need && u_slice.len() >= u_need && v_slice.len() >= v_need {
-        RawVideoFrame::from_planes(
+        RawVideoFrame::from_planes_with_buffer(
             PixelFormat::I420,
             even_w,
             even_h,
@@ -998,33 +1211,65 @@ fn extract_i420_multi_plane_frame(
                 (&v_slice[..v_need], s2),
             ],
             timestamp_us,
+            buf,
+            recycler,
         )
         .ok()
     } else {
-        let y_packed = pack_rows_tightly(y_slice, s0 as usize, even_w as usize, even_h as usize)?;
-        let u_packed = pack_rows_tightly(u_slice, s1 as usize, half_w as usize, half_h)?;
-        let v_packed = pack_rows_tightly(v_slice, s2 as usize, half_w as usize, half_h)?;
-        RawVideoFrame::from_planes(
+        let c_plane = (half_w as usize).checked_mul(half_h)?;
+        let total = (even_w as usize)
+            .checked_mul(even_h as usize)?
+            .checked_add(c_plane.checked_mul(2)?)?;
+        buf.clear();
+        buf.reserve_exact(total);
+        let ok = append_rows_tightly_into(
+            y_slice,
+            s0 as usize,
+            even_w as usize,
+            even_h as usize,
+            &mut buf,
+        )
+        .and_then(|()| {
+            append_rows_tightly_into(u_slice, s1 as usize, half_w as usize, half_h, &mut buf)
+        })
+        .and_then(|()| {
+            append_rows_tightly_into(v_slice, s2 as usize, half_w as usize, half_h, &mut buf)
+        });
+        if ok.is_none() {
+            recycle_buf(buf, recycler.as_ref());
+            return None;
+        }
+        RawVideoFrame::new_with_recycler(
             PixelFormat::I420,
             even_w,
             even_h,
-            &[
-                (&y_packed, even_w),
-                (&u_packed, half_w),
-                (&v_packed, half_w),
-            ],
+            [even_w, half_w, half_w],
+            buf,
             timestamp_us,
+            recycler,
         )
         .ok()
     }
 }
 
+#[cfg(test)]
 fn extract_i420_single_plane_frame(
     width: u32,
     height: u32,
     raw_y_stride: u32,
     slice: &[u8],
     timestamp_us: u64,
+) -> Option<RawVideoFrame> {
+    extract_i420_single_plane_frame_pooled(width, height, raw_y_stride, slice, timestamp_us, None)
+}
+
+fn extract_i420_single_plane_frame_pooled(
+    width: u32,
+    height: u32,
+    raw_y_stride: u32,
+    slice: &[u8],
+    timestamp_us: u64,
+    pool: Option<&CaptureVideoBufferPool>,
 ) -> Option<RawVideoFrame> {
     let even_w = width & !1;
     let even_h = height & !1;
@@ -1055,13 +1300,18 @@ fn extract_i420_single_plane_frame(
     if height == even_h {
         let full_len = v_off_full.checked_add(uv_stride_usize.checked_mul(half_h)?)?;
         if slice.len() >= full_len {
-            return RawVideoFrame::new(
+            let (mut buf, recycler) = take_pool_buf(pool);
+            buf.clear();
+            buf.reserve_exact(full_len);
+            buf.extend_from_slice(&slice[..full_len]);
+            return RawVideoFrame::new_with_recycler(
                 PixelFormat::I420,
                 even_w,
                 even_h,
                 [y_stride, uv_stride, uv_stride],
-                slice[..full_len].to_vec(),
+                buf,
                 timestamp_us,
+                recycler,
             )
             .ok();
         }
@@ -1081,7 +1331,7 @@ fn extract_i420_single_plane_frame(
     let y_slice = slice.get(..u_off)?;
     let u_slice = slice.get(u_off..v_off)?;
     let v_slice = slice.get(v_off..)?;
-    extract_i420_multi_plane_frame(
+    extract_i420_multi_plane_frame_pooled(
         even_w,
         even_h,
         y_slice,
@@ -1091,6 +1341,7 @@ fn extract_i420_single_plane_frame(
         v_slice,
         uv_stride,
         timestamp_us,
+        pool,
     )
 }
 
@@ -1099,6 +1350,7 @@ fn extract_video_frame(
     width: u32,
     height: u32,
     datas: &mut [pw::spa::buffer::Data],
+    pool: Option<&CaptureVideoBufferPool>,
 ) -> Option<RawVideoFrame> {
     let timestamp_us = now_us();
 
@@ -1115,7 +1367,7 @@ fn extract_video_frame(
             };
             let end = offset.checked_add(size)?;
             let slice = raw.get(offset..end)?;
-            extract_bgra_frame_from_chunk(width, height, stride, slice, timestamp_us)
+            extract_bgra_frame_from_chunk_pooled(width, height, stride, slice, timestamp_us, pool)
         }
         VideoFormat::NV12 => {
             if datas.len() >= 2 {
@@ -1133,7 +1385,16 @@ fn extract_video_frame(
                 };
                 let p0 = raw0.get(off0..off0.checked_add(sz0)?)?;
                 let p1 = raw1.get(off1..off1.checked_add(sz1)?)?;
-                extract_nv12_multi_plane_frame(width, height, p0, s0, p1, s1, timestamp_us)
+                extract_nv12_multi_plane_frame_pooled(
+                    width,
+                    height,
+                    p0,
+                    s0,
+                    p1,
+                    s1,
+                    timestamp_us,
+                    pool,
+                )
             } else {
                 let data = datas.first_mut()?;
                 let stride = u32::try_from(data.chunk().stride()).ok().unwrap_or(0);
@@ -1144,7 +1405,14 @@ fn extract_video_frame(
                     return None;
                 };
                 let slice = raw.get(offset..offset.checked_add(size)?)?;
-                extract_nv12_single_plane_frame(width, height, stride, slice, timestamp_us)
+                extract_nv12_single_plane_frame_pooled(
+                    width,
+                    height,
+                    stride,
+                    slice,
+                    timestamp_us,
+                    pool,
+                )
             }
         }
         VideoFormat::I420 => {
@@ -1169,7 +1437,18 @@ fn extract_video_frame(
                 let p0 = raw0.get(off0..off0.checked_add(sz0)?)?;
                 let p1 = raw1.get(off1..off1.checked_add(sz1)?)?;
                 let p2 = raw2.get(off2..off2.checked_add(sz2)?)?;
-                extract_i420_multi_plane_frame(width, height, p0, s0, p1, s1, p2, s2, timestamp_us)
+                extract_i420_multi_plane_frame_pooled(
+                    width,
+                    height,
+                    p0,
+                    s0,
+                    p1,
+                    s1,
+                    p2,
+                    s2,
+                    timestamp_us,
+                    pool,
+                )
             } else {
                 let data = datas.first_mut()?;
                 let y_stride = u32::try_from(data.chunk().stride()).ok().unwrap_or(0);
@@ -1180,7 +1459,14 @@ fn extract_video_frame(
                     return None;
                 };
                 let slice = raw.get(offset..offset.checked_add(size)?)?;
-                extract_i420_single_plane_frame(width, height, y_stride, slice, timestamp_us)
+                extract_i420_single_plane_frame_pooled(
+                    width,
+                    height,
+                    y_stride,
+                    slice,
+                    timestamp_us,
+                    pool,
+                )
             }
         }
         other => {
@@ -1807,8 +2093,127 @@ mod tests {
         assert_eq!(i420_frame.plane(1).unwrap()[0], 0x60);
         assert_eq!(i420_frame.plane(2).unwrap()[0], 0xC0);
 
+        let y_mp = vec![0x21u8; (32 * 6) as usize];
+        let u_mp = vec![0x41u8; (16 * 3) as usize];
+        let v_mp = vec![0xC1u8; (16 * 3) as usize];
+        let i420_mp = extract_i420_multi_plane_frame(13, 7, &y_mp, 32, &u_mp, 16, &v_mp, 16, 301)
+            .expect("i420mp");
+        assert_eq!((i420_mp.width(), i420_mp.height()), (12, 6));
+        assert_eq!(i420_mp.plane(0).unwrap()[0], 0x21);
+        assert_eq!(i420_mp.plane(1).unwrap()[0], 0x41);
+        assert_eq!(i420_mp.plane(2).unwrap()[0], 0xC1);
+
         // 5. Sub-2px dimensions are rejected cleanly without panicking.
         assert!(extract_nv12_single_plane_frame(1, 100, 16, &[0u8; 4096], 400).is_none());
         assert!(extract_i420_single_plane_frame(100, 1, 128, &[0u8; 4096], 401).is_none());
+    }
+
+    #[test]
+    fn cpu_mappable_buffers_pod_bounds_buffers_and_mem_types() {
+        let bytes = build_cpu_mappable_buffers_pod().expect("buffers pod serializes");
+        let (_, value) =
+            pw::spa::pod::deserialize::PodDeserializer::deserialize_from::<SpaValue>(&bytes)
+                .expect("buffers pod deserializes");
+        let SpaValue::Object(object) = value else {
+            panic!("buffers pod is an object");
+        };
+        assert_eq!(Id(object.id), Id(ParamType::Buffers.as_raw()));
+
+        let buffers_value = &object
+            .properties
+            .iter()
+            .find(|prop| prop.key == spa_sys::SPA_PARAM_BUFFERS_buffers)
+            .expect("buffers count property present")
+            .value;
+        match buffers_value {
+            SpaValue::Choice(ChoiceValue::Int(Choice(
+                _,
+                ChoiceEnum::Range {
+                    default: 3,
+                    min: 2,
+                    max: 6,
+                },
+            ))) => {}
+            other => panic!("unexpected buffers count value: {other:?}"),
+        }
+
+        let data_type_value = &object
+            .properties
+            .iter()
+            .find(|prop| prop.key == spa_sys::SPA_PARAM_BUFFERS_dataType)
+            .expect("dataType property present")
+            .value;
+        let expected_mask =
+            (1i32 << DataType::MemFd.as_raw() as i32) | (1i32 << DataType::MemPtr.as_raw() as i32);
+        assert_eq!(data_type_value, &SpaValue::Int(expected_mask));
+    }
+
+    #[test]
+    fn capture_video_pool_reuses_buffers_across_formats_enforces_cap_and_drop_cleanup() {
+        let pool = CaptureVideoBufferPool::new();
+
+        // BGRA tight copy.
+        let w = 16u32;
+        let h = 8u32;
+        let bgra = vec![0x11u8; (w * h * 4) as usize];
+        let f1 = extract_bgra_frame_from_chunk_pooled(w, h, w * 4, &bgra, 1, Some(&pool))
+            .expect("bgra frame");
+        let ptr1 = f1.as_bytes().as_ptr();
+        drop(f1);
+        assert_eq!(pool.pooled_len(), 1);
+
+        // NV12 single-plane reuses the same allocation.
+        let nv12 = vec![0x22u8; (w * h + w * (h / 2)) as usize];
+        let f2 = extract_nv12_single_plane_frame_pooled(w, h, w, &nv12, 2, Some(&pool))
+            .expect("nv12 frame");
+        assert_eq!(
+            f2.as_bytes().as_ptr(),
+            ptr1,
+            "NV12 must reuse pooled BGRA buffer"
+        );
+        drop(f2);
+        assert_eq!(pool.pooled_len(), 1);
+
+        // I420 single-plane reuses it too.
+        let i420 = vec![0x33u8; (w * h + 2 * (w / 2) * (h / 2)) as usize];
+        let f3 = extract_i420_single_plane_frame_pooled(w, h, w, &i420, 3, Some(&pool))
+            .expect("i420 frame");
+        assert_eq!(
+            f3.as_bytes().as_ptr(),
+            ptr1,
+            "I420 must reuse pooled buffer"
+        );
+        drop(f3);
+        assert_eq!(pool.pooled_len(), 1);
+
+        // Cap = 3: extra buffers beyond 3 are discarded.
+        let mut live = Vec::new();
+        for _ in 0..6 {
+            live.push(
+                extract_bgra_frame_from_chunk_pooled(w, h, w * 4, &bgra, 4, Some(&pool))
+                    .expect("bgra frame"),
+            );
+        }
+        drop(live);
+        assert_eq!(pool.pooled_len(), CAPTURE_VIDEO_POOL_MAX_BUFFERS);
+
+        // > 36 MiB buffers are rejected by the recycler.
+        let oversized = vec![0u8; CAPTURE_VIDEO_POOL_MAX_BUFFER_BYTES + 1];
+        let oversized_ptr = oversized.as_ptr();
+        pool.recycler.recycle(oversized);
+        assert_eq!(pool.pooled_len(), CAPTURE_VIDEO_POOL_MAX_BUFFERS);
+        let drained = pool.take().0;
+        assert_ne!(drained.as_ptr(), oversized_ptr);
+
+        // Early-return None path recycles the taken buffer.
+        let before = pool.pooled_len();
+        assert!(extract_bgra_frame_from_chunk_pooled(0, h, w * 4, &bgra, 5, Some(&pool)).is_none());
+        assert_eq!(pool.pooled_len(), before);
+
+        // Drop cleanup: all buffers freed once pool and frames drop.
+        let weak = Arc::downgrade(&pool.buffers);
+        drop(drained);
+        drop(pool);
+        assert!(weak.upgrade().is_none(), "pool buffers must drop with pool");
     }
 }

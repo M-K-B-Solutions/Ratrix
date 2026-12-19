@@ -1,13 +1,15 @@
 //! Shared monochrome room header, virtualized unboxed message feed, and interactive composer.
 
+use std::time::Instant;
+
 use gpui::{
     div, img, list, prelude::*, px, AnyElement, ClickEvent, Context, CursorStyle, ExternalPaths,
     FontWeight, ImageSource, MouseButton, MouseDownEvent, ObjectFit, SharedString, Window,
 };
 use ratrix_core::{
-    format_typing_summary, AppState, CoreCommand, DeliveryState, DmPeerStatus, LayoutMode,
-    PendingInvite, RecoveryState, RoomItem, RoomKind, RoomNotificationMode, TimelineEventItem,
-    TimelinePayload,
+    format_typing_summary, state::REMOTE_TYPING_EXPIRY_TTL, AppState, CoreCommand, DeliveryState,
+    DmPeerStatus, LayoutMode, PendingInvite, RecoveryState, RoomItem, RoomKind,
+    RoomNotificationMode, TimelineEventItem, TimelinePayload,
 };
 use ratrix_theme::{borders, palette, semantic, spacing, typography};
 
@@ -1141,7 +1143,11 @@ pub fn render_room_chat_pane(
     );
 
     let typing_summary = if !active_room_id.is_empty() && !is_invited {
-        format_typing_summary(state.typing_users_for(&active_room_id))
+        format_typing_summary(state.active_typing_users_at(
+            &active_room_id,
+            Instant::now(),
+            REMOTE_TYPING_EXPIRY_TTL,
+        ))
     } else {
         None
     };
@@ -5610,7 +5616,7 @@ mod tests {
         let mut raw_named = sample_room("!rawonly:matrix.org", RoomKind::Voice, false);
         raw_named.id = "!rawonly:matrix.org".to_owned();
 
-        state.rooms = vec![voice, text, dm, raw_named];
+        state.rooms = std::sync::Arc::new(vec![voice, text, dm, raw_named]);
         state.active_room_id = "!voice_room_demo:example.org".to_owned();
 
         let voice_name =
@@ -5936,9 +5942,9 @@ mod tests {
             display_name: "Me".to_owned(),
             avatar_url: Some("mxc://matrix.org/my_avatar".to_owned()),
         });
-        state.room_members.insert(
+        std::sync::Arc::make_mut(&mut state.room_members).insert(
             "!welcome:matrix.org".to_owned(),
-            ratrix_core::RoomMembersSnapshot {
+            std::sync::Arc::new(ratrix_core::RoomMembersSnapshot {
                 members: vec![
                     ratrix_core::RoomMemberItem {
                         user_id: "@matrix:matrix.org".to_owned(),
@@ -5961,7 +5967,7 @@ mod tests {
                 invite_level: 0,
                 kick_level: 50,
                 ban_level: 50,
-            },
+            }),
         );
 
         assert_eq!(

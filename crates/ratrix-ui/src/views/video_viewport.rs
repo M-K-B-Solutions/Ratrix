@@ -343,6 +343,76 @@ impl<T> VideoSlotBookkeeping<T> {
     }
 }
 
+/// 1-frame paint backpressure gate coordinating the persistent background decode loop with
+/// `VideoViewportCanvas::paint()`. Starts armed so the first frame always decodes immediately.
+#[derive(Clone)]
+pub(crate) struct VideoPaintGate {
+    inner: Arc<VideoPaintGateInner>,
+}
+
+struct VideoPaintGateInner {
+    ready: AtomicBool,
+    closed: AtomicBool,
+    notify_tx: flume::Sender<()>,
+    notify_rx: flume::Receiver<()>,
+}
+
+impl VideoPaintGate {
+    pub(crate) fn new() -> Self {
+        let (notify_tx, notify_rx) = flume::bounded(1);
+        Self {
+            inner: Arc::new(VideoPaintGateInner {
+                ready: AtomicBool::new(true),
+                closed: AtomicBool::new(false),
+                notify_tx,
+                notify_rx,
+            }),
+        }
+    }
+
+    /// Waits until a frame has been painted (or the gate starts armed).
+    /// Returns `false` if the gate was closed (stream detached/suspended/dropped).
+    pub(crate) async fn wait_ready_async(&self) -> bool {
+        loop {
+            if self.inner.closed.load(Ordering::Acquire) {
+                return false;
+            }
+            if self.inner.ready.swap(false, Ordering::AcqRel) {
+                return true;
+            }
+            if self.inner.notify_rx.recv_async().await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    /// Non-blocking readiness check used by unit tests and immediate resume checks.
+    #[cfg(test)]
+    pub(crate) fn try_acquire(&self) -> bool {
+        !self.inner.closed.load(Ordering::Acquire) && self.inner.ready.swap(false, Ordering::AcqRel)
+    }
+
+    /// Signals that the latest presented frame has been painted, allowing the next decode.
+    #[inline]
+    pub(crate) fn mark_painted(&self) {
+        self.inner.ready.store(true, Ordering::Release);
+        let _ = self.inner.notify_tx.try_send(());
+    }
+
+    /// Re-arms the gate when a decode attempt fails and no frame will be presented/painted.
+    #[inline]
+    pub(crate) fn rearm(&self) {
+        self.inner.ready.store(true, Ordering::Release);
+    }
+
+    /// Closes the gate and wakes any parked background decode task so it exits promptly.
+    #[inline]
+    pub(crate) fn close(&self) {
+        self.inner.closed.store(true, Ordering::Release);
+        let _ = self.inner.notify_tx.try_send(());
+    }
+}
+
 /// Self-contained GPUI entity managing double-buffered 60 FPS video decoding and explicit
 /// GPU sprite-atlas texture lifetime (`cx.drop_image(...)`).
 pub struct VideoViewport {
@@ -351,7 +421,17 @@ pub struct VideoViewport {
     last_raw_frame: Option<UiVideoFrame>,
     suspended_stream_key: Option<(String, String)>,
     suspended_raw_frame: Option<UiVideoFrame>,
+    paint_gate: Option<VideoPaintGate>,
+    bg_decode_task: Option<gpui::Task<()>>,
     decode_task: Option<gpui::Task<()>>,
+}
+
+impl Drop for VideoViewport {
+    fn drop(&mut self) {
+        if let Some(gate) = self.paint_gate.take() {
+            gate.close();
+        }
+    }
 }
 
 impl Default for VideoViewport {
@@ -368,6 +448,8 @@ impl VideoViewport {
             last_raw_frame: None,
             suspended_stream_key: None,
             suspended_raw_frame: None,
+            paint_gate: None,
+            bg_decode_task: None,
             decode_task: None,
         }
     }
@@ -427,50 +509,61 @@ impl VideoViewport {
         self.active_stream_key = Some(stream_key);
         let gen = self.slots.stream_generation();
         let bg = cx.background_executor().clone();
+        let paint_gate = VideoPaintGate::new();
+        let bg_gate = paint_gate.clone();
+        let (decoded_tx, decoded_rx) =
+            flume::bounded::<(ConvertedVideoFrame, Option<UiVideoFrame>)>(1);
 
-        let task = cx.spawn(async move |this, cx| {
+        let bg_task = bg.spawn(async move {
             // Prefer any newer frame queued while suspended; otherwise immediately repaint resume_raw.
             let initial_raw = receiver.take_latest().or(resume_raw);
             if let Some(raw) = initial_raw {
-                let converted = bg
-                    .spawn(async move {
-                        let res = convert_frame_to_render_image(&raw);
-                        let kept = if retain_raw { Some(raw) } else { None };
-                        (res, kept)
-                    })
-                    .await;
-                if let (Ok(frame), kept_raw) = converted {
-                    let alive = this
-                        .update(cx, |vp, cx| {
-                            vp.present_converted_frame(gen, frame, kept_raw, cx)
-                        })
-                        .is_ok();
-                    if !alive {
-                        return;
+                if !bg_gate.wait_ready_async().await {
+                    return;
+                }
+                match convert_frame_to_render_image(&raw) {
+                    Ok(frame) => {
+                        let kept_raw = if retain_raw { Some(raw) } else { None };
+                        if decoded_tx.send_async((frame, kept_raw)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(%err, "VideoViewport failed to convert initial video frame");
+                        bg_gate.rearm();
                     }
                 }
             }
 
-            while let Some(raw) = receiver.recv_latest_async().await {
-                let converted = bg
-                    .spawn(async move {
-                        let res = convert_frame_to_render_image(&raw);
-                        let kept = if retain_raw { Some(raw) } else { None };
-                        (res, kept)
-                    })
-                    .await;
-                let (frame, kept_raw) = match converted {
-                    (Ok(frame), kept_raw) => (frame, kept_raw),
-                    (Err(err), _) => {
-                        tracing::debug!(%err, "VideoViewport failed to convert video frame");
-                        continue;
-                    }
+            loop {
+                if !bg_gate.wait_ready_async().await {
+                    break;
+                }
+                let Some(raw) = receiver.recv_latest_async().await else {
+                    break;
                 };
+                match convert_frame_to_render_image(&raw) {
+                    Ok(frame) => {
+                        let kept_raw = if retain_raw { Some(raw) } else { None };
+                        if decoded_tx.send_async((frame, kept_raw)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(%err, "VideoViewport failed to convert video frame");
+                        bg_gate.rearm();
+                    }
+                }
+            }
+        });
+
+        let task = cx.spawn(async move |this, cx| {
+            while let Ok((frame, kept_raw)) = decoded_rx.recv_async().await {
                 let alive = this
                     .update(cx, |vp, cx| {
                         vp.present_converted_frame(gen, frame, kept_raw, cx)
                     })
-                    .is_ok();
+                    .unwrap_or(false);
                 if !alive {
                     return;
                 }
@@ -481,6 +574,8 @@ impl VideoViewport {
             });
         });
 
+        self.paint_gate = Some(paint_gate);
+        self.bg_decode_task = Some(bg_task);
         self.decode_task = Some(task);
         cx.notify();
     }
@@ -493,7 +588,7 @@ impl VideoViewport {
         converted: ConvertedVideoFrame,
         raw_frame: Option<UiVideoFrame>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let presented = self.slots.present(
             generation,
             converted.image,
@@ -513,6 +608,7 @@ impl VideoViewport {
             }
             cx.notify();
         }
+        presented
     }
 
     /// Suspends decoding & releases all heavy GPU/CPU `RenderImage` buffers when the Call Stage
@@ -530,6 +626,10 @@ impl VideoViewport {
                 self.last_raw_frame = None;
             }
         }
+        if let Some(gate) = self.paint_gate.take() {
+            gate.close();
+        }
+        self.bg_decode_task = None;
         self.decode_task = None;
         self.slots.clear(|img| {
             cx.drop_image(img, window.as_deref_mut());
@@ -539,6 +639,10 @@ impl VideoViewport {
 
     /// Clears the active stream and drops all GPU atlas textures immediately via `cx.drop_image(...)`.
     pub fn clear_stream(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if let Some(gate) = self.paint_gate.take() {
+            gate.close();
+        }
+        self.bg_decode_task = None;
         self.decode_task = None;
         self.active_stream_key = None;
         self.last_raw_frame = None;
@@ -567,6 +671,10 @@ impl VideoViewport {
         for img in dropped {
             cx.drop_image(img, None);
         }
+        if let Some(gate) = self.paint_gate.take() {
+            gate.close();
+        }
+        self.bg_decode_task = None;
         self.decode_task = None;
         let ended_key = self.active_stream_key.take();
         self.last_raw_frame = None;
@@ -651,7 +759,7 @@ impl Element for VideoViewportCanvas {
         // Pure #000000 (`BG_VOID`) video stage backdrop.
         window.paint_quad(fill(bounds, mono_rgb(palette::BG_VOID)));
 
-        let (frame_info, has_retired) = {
+        let (frame_info, has_retired, paint_gate) = {
             let vp = self.viewport.read(cx);
             let info = vp.slots.front.as_ref().map(|f| {
                 (
@@ -663,7 +771,7 @@ impl Element for VideoViewportCanvas {
                     Arc::clone(&f.painted),
                 )
             });
-            (info, vp.slots.retired.is_some())
+            (info, vp.slots.retired.is_some(), vp.paint_gate.clone())
         };
 
         let Some((image, cw, ch, pw, ph, painted)) = frame_info else {
@@ -690,6 +798,9 @@ impl Element for VideoViewportCanvas {
         let clip_bounds = display_bounds.intersect(&window.content_mask().bounds);
 
         painted.store(true, Ordering::Release);
+        if let Some(gate) = paint_gate {
+            gate.mark_painted();
+        }
         window.with_content_mask(
             Some(ContentMask {
                 bounds: clip_bounds,
@@ -1193,5 +1304,44 @@ mod tests {
         slots.clear(|id| dropped.push(id));
         assert_eq!(dropped, vec![1, 2, 3]);
         assert!(!slots.has_retained_images());
+    }
+
+    #[test]
+    fn video_paint_gate_blocks_second_decode_until_painted_and_unblocks_on_close() {
+        let gate = VideoPaintGate::new();
+
+        // Frame 1 proceeds immediately because gate starts armed.
+        assert!(gate.try_acquire());
+        // Frame 2 is blocked until paint() signals readiness.
+        assert!(!gate.try_acquire());
+
+        // Async waiter blocks until mark_painted() runs on another thread.
+        let waiter_gate = gate.clone();
+        let handle = std::thread::spawn(move || gpui::block_on(waiter_gate.wait_ready_async()));
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert!(!handle.is_finished());
+
+        gate.mark_painted();
+        assert!(handle.join().unwrap());
+        // Subsequent decode is blocked again until next paint.
+        assert!(!gate.try_acquire());
+
+        // Closing the gate unblocks a parked waiter and returns false.
+        let close_gate = gate.clone();
+        let close_handle =
+            std::thread::spawn(move || gpui::block_on(close_gate.wait_ready_async()));
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert!(!close_handle.is_finished());
+
+        gate.close();
+        assert!(!close_handle.join().unwrap());
+        assert!(!gate.try_acquire());
+
+        // Failed-decode rearm allows retrying without waiting for paint.
+        let rearm_gate = VideoPaintGate::new();
+        assert!(rearm_gate.try_acquire());
+        assert!(!rearm_gate.try_acquire());
+        rearm_gate.rearm();
+        assert!(rearm_gate.try_acquire());
     }
 }

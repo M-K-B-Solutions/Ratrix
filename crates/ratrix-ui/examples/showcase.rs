@@ -259,11 +259,11 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
         },
     ];
 
-    let mut timelines = BTreeMap::new();
+    let mut timelines: BTreeMap<String, std::sync::Arc<RoomTimelineState>> = BTreeMap::new();
 
     timelines.insert(
         "room-ratrix-core".to_owned(),
-        RoomTimelineState {
+        std::sync::Arc::new(RoomTimelineState {
             items: vec![
                 text_msg(
                     "$ev-rc-01",
@@ -370,12 +370,12 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
             has_more_back: false,
             loading_back: false,
             pending_edits: BTreeMap::new(),
-        },
+        }),
     );
 
     timelines.insert(
         "room-general".to_owned(),
-        RoomTimelineState {
+        std::sync::Arc::new(RoomTimelineState {
             items: vec![
                 text_msg(
                     "$ev-gen-01",
@@ -405,12 +405,12 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
             has_more_back: false,
             loading_back: false,
             pending_edits: BTreeMap::new(),
-        },
+        }),
     );
 
     timelines.insert(
         "room-release-ops".to_owned(),
-        RoomTimelineState {
+        std::sync::Arc::new(RoomTimelineState {
             items: vec![
                 text_msg(
                     "$ev-rel-01",
@@ -440,12 +440,12 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
             has_more_back: false,
             loading_back: false,
             pending_edits: BTreeMap::new(),
-        },
+        }),
     );
 
     timelines.insert(
         "room-voice-lounge".to_owned(),
-        RoomTimelineState {
+        std::sync::Arc::new(RoomTimelineState {
             items: vec![
                 text_msg(
                     "$ev-vl-01",
@@ -478,12 +478,12 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
             has_more_back: false,
             loading_back: false,
             pending_edits: BTreeMap::new(),
-        },
+        }),
     );
 
     timelines.insert(
         "dm-kai".to_owned(),
-        RoomTimelineState {
+        std::sync::Arc::new(RoomTimelineState {
             items: vec![text_msg(
                 "$ev-kai-01",
                 "dm-kai",
@@ -499,12 +499,12 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
             has_more_back: false,
             loading_back: false,
             pending_edits: BTreeMap::new(),
-        },
+        }),
     );
 
     timelines.insert(
         "dm-mina".to_owned(),
-        RoomTimelineState {
+        std::sync::Arc::new(RoomTimelineState {
             items: vec![text_msg(
                 "$ev-mina-01",
                 "dm-mina",
@@ -520,7 +520,7 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
             has_more_back: false,
             loading_back: false,
             pending_edits: BTreeMap::new(),
-        },
+        }),
     );
 
     let (layout, active_room_id) = match scene {
@@ -542,9 +542,9 @@ fn build_demo_app_state(scene: ShowcaseScene) -> ratrix_core::AppState {
     state.e2ee = E2eeBannerState::Verified;
     state.session_verified = true;
     state.recovery_state = RecoveryState::Enabled;
-    state.spaces = spaces;
-    state.rooms = rooms;
-    state.timelines = timelines;
+    state.spaces = std::sync::Arc::new(spaces);
+    state.rooms = std::sync::Arc::new(rooms);
+    state.timelines = std::sync::Arc::new(timelines);
     state.active_space_id = "space-ratrix-hq".to_owned();
     state.active_room_id = active_room_id;
     state.right_chat_drawer_open = true;

@@ -7,3 +7,4 @@ pub mod logging;
 #[path = "desktop/media_host.rs"]
 pub mod media_host;
 pub mod prefs;
+pub mod startup_env;

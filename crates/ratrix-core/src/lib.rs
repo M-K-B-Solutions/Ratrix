@@ -5,6 +5,7 @@
 compile_error!("Ratrix targets Linux and Windows desktop platforms only.");
 
 pub mod actor;
+pub mod arc_serde;
 pub mod backend;
 pub mod cache;
 pub mod domain;

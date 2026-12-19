@@ -203,8 +203,17 @@ pub struct DesktopBridge {
 impl DesktopBridge {
     /// Non-blocking dispatch suitable for GPUI callbacks.
     pub fn send(&self, cmd: DesktopCommand) {
-        if let Err(err) = self.cmd_tx.try_send(cmd) {
-            tracing::debug!(?err, "Dropped DesktopCommand (channel full or closed)");
+        self.try_send(cmd);
+    }
+
+    /// Like [`Self::send`], but reports whether the command was queued.
+    pub(crate) fn try_send(&self, cmd: DesktopCommand) -> bool {
+        match self.cmd_tx.try_send(cmd) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::debug!(?err, "Dropped DesktopCommand (channel full or closed)");
+                false
+            }
         }
     }
 

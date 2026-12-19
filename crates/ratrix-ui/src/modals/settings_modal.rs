@@ -71,6 +71,13 @@ impl SettingsTab {
             Self::Security => "Security",
         }
     }
+
+    /// Whether entering this tab lists encoder capabilities that need the host's deferred
+    /// `libwebrtc` runtime encoder probe ([`crate::RtcViewCommand::ProbeRuntimeEncoders`]).
+    #[inline]
+    pub const fn needs_runtime_encoders(self) -> bool {
+        matches!(self, Self::GraphicsEncoding)
+    }
 }
 
 /// Monochrome status badge specification for 4S recovery & E2EE state cells.
@@ -227,11 +234,13 @@ pub fn render_settings_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>)
                         this.recovery_reset_confirm.cancel();
                     }
                     this.settings_tab = tab;
+                    this.sync_mic_meter_streaming();
                     if tab == SettingsTab::Account {
                         this.on_enter_account_settings_tab(cx);
                     } else if tab == SettingsTab::Security {
                         this.on_enter_security_settings_tab(cx);
                     }
+                    this.on_enter_settings_tab_runtime_encoders(tab);
                     if tab == SettingsTab::Audio {
                         this.dispatch_rtc(RtcViewCommand::RefreshAudioDevices);
                         if matches!(
@@ -2987,6 +2996,15 @@ fn render_on_off_description_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_graphics_encoding_tab_requests_runtime_encoder_probe() {
+        let requesting: Vec<SettingsTab> = SettingsTab::ALL
+            .into_iter()
+            .filter(|tab| tab.needs_runtime_encoders())
+            .collect();
+        assert_eq!(requesting, [SettingsTab::GraphicsEncoding]);
+    }
 
     #[test]
     fn recovery_state_badge_maps_all_four_variants() {

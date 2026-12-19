@@ -84,9 +84,38 @@ pub struct ValidatedFrameLayout {
     pub total_bytes: usize,
 }
 
+/// Callback receiving a frame's backing `Vec<u8>` buffer for reuse once the last
+/// [`RawVideoFrame`] referencing it drops without calling [`RawVideoFrame::into_bytes`].
+#[derive(Clone)]
+pub struct FrameBufferRecycler(Arc<dyn Fn(Vec<u8>) + Send + Sync>);
+
+impl FrameBufferRecycler {
+    #[inline]
+    pub fn new(recycler: impl Fn(Vec<u8>) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(recycler))
+    }
+
+    #[inline]
+    pub fn recycle(&self, buf: Vec<u8>) {
+        (self.0)(buf);
+    }
+
+    /// Unwraps the inner callback `Arc` so downstream crates (e.g. `ratrix-ui`) can recycle
+    /// buffers without depending on `ratrix-media`.
+    #[inline]
+    pub fn into_inner(self) -> Arc<dyn Fn(Vec<u8>) + Send + Sync> {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for FrameBufferRecycler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FrameBufferRecycler(..)")
+    }
+}
+
 /// Validated raw video frame stored in a single reference-counted contiguous buffer to allow
 /// O(1) zero-copy sharing across the local preview tee and encode pipeline.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawVideoFrame {
     format: PixelFormat,
     width: u32,
@@ -94,8 +123,65 @@ pub struct RawVideoFrame {
     strides: [u32; 3],
     plane_offsets: [usize; 3],
     plane_sizes: [usize; 3],
-    data: Arc<Vec<u8>>,
+    data: Option<Arc<Vec<u8>>>,
+    recycler: Option<FrameBufferRecycler>,
     timestamp_us: u64,
+}
+
+impl std::fmt::Debug for RawVideoFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawVideoFrame")
+            .field("format", &self.format)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("strides", &self.strides)
+            .field("plane_offsets", &self.plane_offsets)
+            .field("plane_sizes", &self.plane_sizes)
+            .field("data", &self.data)
+            .field("timestamp_us", &self.timestamp_us)
+            .finish()
+    }
+}
+
+impl Clone for RawVideoFrame {
+    fn clone(&self) -> Self {
+        Self {
+            format: self.format,
+            width: self.width,
+            height: self.height,
+            strides: self.strides,
+            plane_offsets: self.plane_offsets,
+            plane_sizes: self.plane_sizes,
+            data: self.data.clone(),
+            recycler: self.recycler.clone(),
+            timestamp_us: self.timestamp_us,
+        }
+    }
+}
+
+impl PartialEq for RawVideoFrame {
+    fn eq(&self, other: &Self) -> bool {
+        self.format == other.format
+            && self.width == other.width
+            && self.height == other.height
+            && self.strides == other.strides
+            && self.plane_offsets == other.plane_offsets
+            && self.plane_sizes == other.plane_sizes
+            && self.data == other.data
+            && self.timestamp_us == other.timestamp_us
+    }
+}
+
+impl Eq for RawVideoFrame {}
+
+impl Drop for RawVideoFrame {
+    fn drop(&mut self) {
+        if let (Some(recycler), Some(arc)) = (self.recycler.take(), self.data.take()) {
+            if let Ok(buf) = Arc::try_unwrap(arc) {
+                recycler.recycle(buf);
+            }
+        }
+    }
 }
 
 impl RawVideoFrame {
@@ -180,11 +266,41 @@ impl RawVideoFrame {
         data: Vec<u8>,
         timestamp_us: u64,
     ) -> Result<Self, MediaValidationError> {
-        let layout = Self::validate_layout(format, width, height, strides)?;
+        Self::new_with_recycler(format, width, height, strides, data, timestamp_us, None)
+    }
+
+    /// Constructs a validated [`RawVideoFrame`] from a contiguous byte buffer, returning `data`
+    /// to `recycler` on validation failure or when the frame drops.
+    pub fn new_with_recycler(
+        format: PixelFormat,
+        width: u32,
+        height: u32,
+        strides: [u32; 3],
+        data: Vec<u8>,
+        timestamp_us: u64,
+        recycler: Option<FrameBufferRecycler>,
+    ) -> Result<Self, MediaValidationError> {
+        let return_buf = |data: Vec<u8>, recycler: Option<FrameBufferRecycler>| {
+            if let Some(r) = recycler {
+                if data.capacity() > 0 {
+                    r.recycle(data);
+                }
+            }
+        };
+
+        let layout = match Self::validate_layout(format, width, height, strides) {
+            Ok(layout) => layout,
+            Err(err) => {
+                return_buf(data, recycler);
+                return Err(err);
+            }
+        };
         if data.len() < layout.total_bytes {
+            let actual = data.len();
+            return_buf(data, recycler);
             return Err(MediaValidationError::BufferTooSmall {
                 required: layout.total_bytes,
-                actual: data.len(),
+                actual,
             });
         }
 
@@ -195,7 +311,8 @@ impl RawVideoFrame {
             strides,
             plane_offsets: layout.plane_offsets,
             plane_sizes: layout.plane_sizes,
-            data: Arc::new(data),
+            data: Some(Arc::new(data)),
+            recycler,
             timestamp_us,
         })
     }
@@ -209,8 +326,39 @@ impl RawVideoFrame {
         planes: &[(&[u8], u32)],
         timestamp_us: u64,
     ) -> Result<Self, MediaValidationError> {
+        Self::from_planes_with_buffer(
+            format,
+            width,
+            height,
+            planes,
+            timestamp_us,
+            Vec::new(),
+            None,
+        )
+    }
+
+    /// Packs separate plane slices into the supplied reusable `buf`, attaching `recycler` so
+    /// the buffer returns to its pool when the frame drops without being unwrapped.
+    pub fn from_planes_with_buffer(
+        format: PixelFormat,
+        width: u32,
+        height: u32,
+        planes: &[(&[u8], u32)],
+        timestamp_us: u64,
+        mut buf: Vec<u8>,
+        recycler: Option<FrameBufferRecycler>,
+    ) -> Result<Self, MediaValidationError> {
+        let return_buf = |buf: Vec<u8>, recycler: Option<FrameBufferRecycler>| {
+            if let Some(r) = recycler {
+                if buf.capacity() > 0 {
+                    r.recycle(buf);
+                }
+            }
+        };
+
         let plane_count = format.plane_count();
         if planes.len() < plane_count {
+            return_buf(buf, recycler);
             return Err(MediaValidationError::BufferTooSmall {
                 required: plane_count,
                 actual: planes.len(),
@@ -221,18 +369,32 @@ impl RawVideoFrame {
         for (idx, (_, stride)) in planes.iter().take(plane_count).enumerate() {
             strides[idx] = *stride;
         }
-        let layout = Self::validate_layout(format, width, height, strides)?;
+        let layout = match Self::validate_layout(format, width, height, strides) {
+            Ok(layout) => layout,
+            Err(err) => {
+                return_buf(buf, recycler);
+                return Err(err);
+            }
+        };
 
-        let mut data = Vec::with_capacity(layout.total_bytes);
         for (idx, &(slice, _)) in planes.iter().take(plane_count).enumerate() {
             let needed = layout.plane_sizes[idx];
             if slice.len() < needed {
+                return_buf(buf, recycler);
                 return Err(MediaValidationError::BufferTooSmall {
                     required: needed,
                     actual: slice.len(),
                 });
             }
-            data.extend_from_slice(&slice[..needed]);
+        }
+
+        buf.clear();
+        if buf.capacity() < layout.total_bytes {
+            buf.reserve_exact(layout.total_bytes);
+        }
+        for (idx, &(slice, _)) in planes.iter().take(plane_count).enumerate() {
+            let needed = layout.plane_sizes[idx];
+            buf.extend_from_slice(&slice[..needed]);
         }
 
         Ok(Self {
@@ -242,7 +404,8 @@ impl RawVideoFrame {
             strides,
             plane_offsets: layout.plane_offsets,
             plane_sizes: layout.plane_sizes,
-            data: Arc::new(data),
+            data: Some(Arc::new(buf)),
+            recycler,
             timestamp_us,
         })
     }
@@ -283,14 +446,27 @@ impl RawVideoFrame {
 
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        self.data.as_slice()
+        self.data.as_deref().map(Vec::as_slice).unwrap_or(&[])
     }
 
     /// Consumes the frame and returns ownership of its backing contiguous buffer without copying
     /// when the internal `Arc` reference count is 1; falls back to cloning only if shared.
     #[inline]
     pub fn into_bytes(self) -> Vec<u8> {
-        Arc::try_unwrap(self.data).unwrap_or_else(|arc| (*arc).clone())
+        self.into_bytes_with_recycler().0
+    }
+
+    /// Consumes the frame and returns its backing buffer along with the attached recycler when
+    /// uniquely owned. When shared, clones the bytes and returns `None` for the recycler so the
+    /// original holder still returns the pooled buffer.
+    #[inline]
+    pub fn into_bytes_with_recycler(mut self) -> (Vec<u8>, Option<FrameBufferRecycler>) {
+        let recycler = self.recycler.take();
+        let data = self.data.take().expect("RawVideoFrame data present");
+        match Arc::try_unwrap(data) {
+            Ok(vec) => (vec, recycler),
+            Err(arc) => ((*arc).clone(), None),
+        }
     }
 
     #[inline]
@@ -300,7 +476,7 @@ impl RawVideoFrame {
         }
         let start = self.plane_offsets[index];
         let end = start.checked_add(self.plane_sizes[index])?;
-        self.data.get(start..end)
+        self.data.as_deref()?.get(start..end)
     }
 
     #[inline]
@@ -496,5 +672,161 @@ mod tests {
         let unwrapped = frame.into_bytes();
         assert_eq!(unwrapped.as_ptr(), orig_ptr);
         assert_eq!(unwrapped.len(), 64 * 4 * 32);
+    }
+
+    #[test]
+    fn new_with_recycler_recycles_on_drop_error_and_transfers_on_unwrap() {
+        use std::sync::Mutex;
+
+        let pool = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let pool_cb = Arc::clone(&pool);
+        let recycler = FrameBufferRecycler::new(move |mut buf| {
+            buf.clear();
+            pool_cb.lock().unwrap().push(buf);
+        });
+
+        // Recycles on drop.
+        let backing = vec![0xAAu8; 64 * 4 * 32];
+        let orig_ptr = backing.as_ptr();
+        let frame = RawVideoFrame::new_with_recycler(
+            PixelFormat::Bgra,
+            64,
+            32,
+            [64 * 4, 0, 0],
+            backing,
+            7,
+            Some(recycler.clone()),
+        )
+        .expect("valid bgra frame");
+        let clone = frame.clone();
+        drop(frame);
+        assert!(pool.lock().unwrap().is_empty());
+        drop(clone);
+        let mut recycled = pool.lock().unwrap().pop().expect("recycled on drop");
+        assert_eq!(recycled.as_ptr(), orig_ptr);
+        recycled.resize(64 * 4 * 32, 0xAA);
+
+        // Recycles on validation error (both layout and buffer-too-small).
+        let too_small = Vec::with_capacity(16);
+        let too_small_ptr = too_small.as_ptr();
+        assert_eq!(
+            RawVideoFrame::new_with_recycler(
+                PixelFormat::Bgra,
+                10,
+                10,
+                [40, 0, 0],
+                too_small,
+                0,
+                Some(recycler.clone()),
+            )
+            .unwrap_err(),
+            MediaValidationError::BufferTooSmall {
+                required: 400,
+                actual: 0
+            }
+        );
+        let recycled_small = pool.lock().unwrap().pop().unwrap();
+        assert_eq!(recycled_small.as_ptr(), too_small_ptr);
+        let bad_layout = Vec::with_capacity(400);
+        let bad_layout_ptr = bad_layout.as_ptr();
+        assert!(RawVideoFrame::new_with_recycler(
+            PixelFormat::Bgra,
+            0,
+            10,
+            [40, 0, 0],
+            bad_layout,
+            0,
+            Some(recycler.clone()),
+        )
+        .is_err());
+        let recycled_bad = pool.lock().unwrap().pop().unwrap();
+        assert_eq!(recycled_bad.as_ptr(), bad_layout_ptr);
+
+        // into_bytes_with_recycler transfers ownership without recycling.
+        let frame2 = RawVideoFrame::new_with_recycler(
+            PixelFormat::Bgra,
+            64,
+            32,
+            [64 * 4, 0, 0],
+            recycled,
+            8,
+            Some(recycler),
+        )
+        .expect("valid recycled frame");
+        let (owned, attached) = frame2.into_bytes_with_recycler();
+        assert_eq!(owned.as_ptr(), orig_ptr);
+        assert!(attached.is_some());
+        assert!(pool.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn from_planes_with_buffer_recycles_on_drop_and_transfers_on_unwrap() {
+        use std::sync::Mutex;
+
+        let pool = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let pool_cb = Arc::clone(&pool);
+        let recycler = FrameBufferRecycler::new(move |mut buf| {
+            buf.clear();
+            pool_cb.lock().unwrap().push(buf);
+        });
+
+        let y = vec![16u8; 32 * 16];
+        let uv = vec![128u8; 32 * 8];
+        let backing = Vec::with_capacity(32 * 24);
+        let orig_ptr = backing.as_ptr();
+
+        // Drop returns the uniquely owned buffer to the recycler.
+        let frame = RawVideoFrame::from_planes_with_buffer(
+            PixelFormat::Nv12,
+            32,
+            16,
+            &[(&y, 32), (&uv, 32)],
+            1,
+            backing,
+            Some(recycler.clone()),
+        )
+        .expect("valid nv12 frame");
+        let clone = frame.clone();
+        drop(frame);
+        assert!(
+            pool.lock().unwrap().is_empty(),
+            "shared frame must not recycle until last ref drops"
+        );
+        drop(clone);
+        let recycled = pool.lock().unwrap().pop().expect("buffer recycled on drop");
+        assert_eq!(recycled.as_ptr(), orig_ptr);
+
+        // into_bytes_with_recycler transfers ownership without double-recycling.
+        let frame2 = RawVideoFrame::from_planes_with_buffer(
+            PixelFormat::Nv12,
+            32,
+            16,
+            &[(&y, 32), (&uv, 32)],
+            2,
+            recycled,
+            Some(recycler),
+        )
+        .expect("valid recycled frame");
+        let (owned, attached_recycler) = frame2.into_bytes_with_recycler();
+        assert_eq!(owned.as_ptr(), orig_ptr);
+        assert!(attached_recycler.is_some());
+        assert!(pool.lock().unwrap().is_empty());
+        drop(owned);
+        assert!(pool.lock().unwrap().is_empty());
+
+        // PartialEq ignores recycler.
+        let a = RawVideoFrame::from_planes(PixelFormat::Nv12, 32, 16, &[(&y, 32), (&uv, 32)], 3)
+            .unwrap();
+        let b = RawVideoFrame::from_planes_with_buffer(
+            PixelFormat::Nv12,
+            32,
+            16,
+            &[(&y, 32), (&uv, 32)],
+            3,
+            Vec::new(),
+            attached_recycler,
+        )
+        .unwrap();
+        assert_eq!(a, b);
     }
 }

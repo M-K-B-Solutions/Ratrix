@@ -14,11 +14,17 @@ use image::{
 };
 use ratrix_core::{AttachmentMeta, TimelineEventItem, TimelinePayload};
 
-/// Maximum decoded pixel buffer budget retained in the foreground GPU atlas (`32 MB`).
-pub const MAX_DECODED_BYTES_BUDGET: usize = 32 * 1024 * 1024;
+/// Maximum decoded pixel buffer budget retained in the foreground GPU atlas (`16 MB`).
+pub const MAX_DECODED_BYTES_BUDGET: usize = 16 * 1024 * 1024;
 
 /// Maximum number of decoded `RenderImage` entries retained simultaneously.
-pub const MAX_CACHED_IMAGES: usize = 256;
+pub const MAX_CACHED_IMAGES: usize = 192;
+
+/// Maximum decoded bytes collected for a single animated GIF/WebP asset (`4 MB`).
+pub const MAX_SINGLE_ANIMATION_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum number of `Failed` entries retained so broken URLs cannot grow the cache unboundedly.
+pub const MAX_FAILED_ENTRIES: usize = 128;
 
 /// Maximum decoded animation frames per animated GIF/WebP asset.
 pub const MAX_ANIMATION_FRAMES: usize = 60;
@@ -45,7 +51,10 @@ enum MediaAssetEntry {
         approx_bytes: usize,
         last_used: u64,
     },
-    Failed(String),
+    Failed {
+        reason: String,
+        seq: u64,
+    },
 }
 
 /// Bounded foreground LRU registry mapping asset keys (`mxc://` or `(room_id, event_id)`)
@@ -100,7 +109,7 @@ impl UiImageCache {
             None => 0,
             Some(MediaAssetEntry::Fetching) | Some(MediaAssetEntry::Decoding) => 1,
             Some(MediaAssetEntry::Ready { .. }) => 2,
-            Some(MediaAssetEntry::Failed(_)) => 3,
+            Some(MediaAssetEntry::Failed { .. }) => 3,
         }
     }
 
@@ -119,7 +128,7 @@ impl UiImageCache {
                 *last_used = clock;
                 MediaAssetView::Ready(image)
             }
-            Some(MediaAssetEntry::Failed(reason)) => MediaAssetView::Failed(reason.as_str()),
+            Some(MediaAssetEntry::Failed { reason, .. }) => MediaAssetView::Failed(reason.as_str()),
         }
     }
 
@@ -173,8 +182,37 @@ impl UiImageCache {
             self.total_bytes = self.total_bytes.saturating_sub(approx_bytes);
             drop_fn(image);
         }
+        self.clock = self.clock.saturating_add(1);
+        let seq = self.clock;
         self.entries
-            .insert(mxc_uri.to_owned(), MediaAssetEntry::Failed(reason));
+            .insert(mxc_uri.to_owned(), MediaAssetEntry::Failed { reason, seq });
+        self.enforce_failed_cap();
+    }
+
+    fn enforce_failed_cap(&mut self) {
+        loop {
+            let failed_count = self
+                .entries
+                .values()
+                .filter(|v| matches!(v, MediaAssetEntry::Failed { .. }))
+                .count();
+            if failed_count <= MAX_FAILED_ENTRIES {
+                break;
+            }
+            let Some(victim_key) = self
+                .entries
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    MediaAssetEntry::Failed { seq, .. } => Some((k.clone(), *seq)),
+                    _ => None,
+                })
+                .min_by_key(|(k, seq)| (*seq, k.clone()))
+                .map(|(k, _)| k)
+            else {
+                break;
+            };
+            self.entries.remove(&victim_key);
+        }
     }
 
     /// Inserts a background-decoded `RenderImage`, evicting LRU GPU textures via `cx.drop_image`.
@@ -186,6 +224,18 @@ impl UiImageCache {
         mut window: Option<&mut Window>,
         cx: &mut App,
     ) {
+        self.insert_ready_with(mxc_uri, image, approx_bytes, |img| {
+            cx.drop_image(img, window.as_deref_mut());
+        });
+    }
+
+    fn insert_ready_with(
+        &mut self,
+        mxc_uri: String,
+        image: Arc<RenderImage>,
+        approx_bytes: usize,
+        mut drop_fn: impl FnMut(Arc<RenderImage>),
+    ) {
         if let Some(MediaAssetEntry::Ready {
             image: old_img,
             approx_bytes: old_bytes,
@@ -193,11 +243,12 @@ impl UiImageCache {
         }) = self.entries.remove(&mxc_uri)
         {
             self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
-            cx.drop_image(old_img, window.as_deref_mut());
+            drop_fn(old_img);
         }
 
         self.clock = self.clock.saturating_add(1);
         self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        let inserted_key = mxc_uri.clone();
         self.entries.insert(
             mxc_uri,
             MediaAssetEntry::Ready {
@@ -212,7 +263,9 @@ impl UiImageCache {
                 .entries
                 .iter()
                 .filter_map(|(k, v)| match v {
-                    MediaAssetEntry::Ready { last_used, .. } => Some((k, *last_used)),
+                    MediaAssetEntry::Ready { last_used, .. } if *k != inserted_key => {
+                        Some((k, *last_used))
+                    }
                     _ => None,
                 })
                 .min_by_key(|(k, last_used)| (*last_used, *k))
@@ -228,7 +281,7 @@ impl UiImageCache {
             }) = self.entries.remove(&victim_key)
             {
                 self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
-                cx.drop_image(evicted, window.as_deref_mut());
+                drop_fn(evicted);
             }
         }
     }
@@ -242,6 +295,48 @@ impl UiImageCache {
                 cx.drop_image(image, window.as_deref_mut());
             }
         }
+    }
+
+    /// Removes every entry whose key matches `predicate`, freeing GPU atlas tiles for `Ready`
+    /// entries via `cx.drop_image` and updating `total_bytes`. Returns the number of entries removed.
+    pub fn evict_where(
+        &mut self,
+        predicate: impl FnMut(&str) -> bool,
+        mut window: Option<&mut Window>,
+        cx: &mut App,
+    ) -> usize {
+        self.evict_where_with(predicate, |img| {
+            cx.drop_image(img, window.as_deref_mut());
+        })
+    }
+
+    fn evict_where_with(
+        &mut self,
+        mut predicate: impl FnMut(&str) -> bool,
+        mut drop_fn: impl FnMut(Arc<RenderImage>),
+    ) -> usize {
+        let keys: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|k| predicate(k.as_str()))
+            .cloned()
+            .collect();
+        let mut removed = 0;
+        for key in keys {
+            if let Some(entry) = self.entries.remove(&key) {
+                removed += 1;
+                if let MediaAssetEntry::Ready {
+                    image,
+                    approx_bytes,
+                    ..
+                } = entry
+                {
+                    self.total_bytes = self.total_bytes.saturating_sub(approx_bytes);
+                    drop_fn(image);
+                }
+            }
+        }
+        removed
     }
 
     fn ready_count(&self) -> usize {
@@ -321,7 +416,10 @@ pub fn decode_bytes_to_render_image(
             let mut out = Vec::new();
             for frame_res in decoder.into_frames().take(MAX_ANIMATION_FRAMES) {
                 let frame = frame_res.map_err(|e| format!("GIF frame decode failed: {e}"))?;
-                out.push(resize_and_swizzle_frame(frame, max_edge_px));
+                let frame = resize_and_swizzle_frame(frame, max_edge_px);
+                if !push_frame_within_cap(&mut out, frame, MAX_SINGLE_ANIMATION_BYTES) {
+                    break;
+                }
             }
             out
         }
@@ -333,7 +431,10 @@ pub fn decode_bytes_to_render_image(
                 let mut out = Vec::new();
                 for frame_res in decoder.into_frames().take(MAX_ANIMATION_FRAMES) {
                     let frame = frame_res.map_err(|e| format!("WebP frame decode failed: {e}"))?;
-                    out.push(resize_and_swizzle_frame(frame, max_edge_px));
+                    let frame = resize_and_swizzle_frame(frame, max_edge_px);
+                    if !push_frame_within_cap(&mut out, frame, MAX_SINGLE_ANIMATION_BYTES) {
+                        break;
+                    }
                 }
                 out
             } else {
@@ -358,6 +459,18 @@ pub fn decode_bytes_to_render_image(
     let approx_bytes: usize = frames.iter().map(|f| f.buffer().as_raw().len()).sum();
     let render_img = Arc::new(RenderImage::new(std::mem::take(&mut frames)));
     Ok((render_img, approx_bytes))
+}
+
+/// Appends `frame` only if the accumulated decoded bytes stay within `max_bytes`, always
+/// accepting the first frame so an oversized animation still renders as a still image.
+fn push_frame_within_cap(frames: &mut Vec<Frame>, frame: Frame, max_bytes: usize) -> bool {
+    let current: usize = frames.iter().map(|f| f.buffer().as_raw().len()).sum();
+    let next = frame.buffer().as_raw().len();
+    if !frames.is_empty() && current.saturating_add(next) > max_bytes {
+        return false;
+    }
+    frames.push(frame);
+    true
 }
 
 fn resize_and_swizzle_frame(frame: Frame, max_edge_px: u32) -> Frame {
@@ -650,5 +763,125 @@ mod tests {
             cache.lookup("mxc://matrix.org/av1"),
             MediaAssetView::Failed("network err")
         ));
+    }
+
+    #[test]
+    fn push_frame_within_cap_stops_on_animation_ceiling_keeping_first_frame() {
+        let mk =
+            |w: u32, h: u32, v: u8| Frame::new(RgbaImage::from_pixel(w, h, Rgba([v, v, v, 255])));
+        let cap = 2 * 4 * 4 * 4; // room for two 4x4 frames
+        let mut frames = Vec::new();
+        assert!(push_frame_within_cap(&mut frames, mk(4, 4, 1), cap));
+        assert!(push_frame_within_cap(&mut frames, mk(4, 4, 2), cap)); // exactly cap
+        assert!(!push_frame_within_cap(&mut frames, mk(4, 4, 3), cap)); // over cap
+        assert_eq!(frames.len(), 2);
+
+        // Oversized first frame is still kept so the asset renders as a still image.
+        let mut single = Vec::new();
+        let cap = 4 * 4 * 4; // one 4x4 frame
+        assert!(push_frame_within_cap(&mut single, mk(8, 8, 9), cap));
+        assert!(!push_frame_within_cap(&mut single, mk(8, 8, 10), cap));
+        assert_eq!(single.len(), 1);
+    }
+
+    #[test]
+    fn failed_entry_cap_evicts_oldest_failed_entries() {
+        let mut cache = UiImageCache::new();
+        for i in 0..(MAX_FAILED_ENTRIES + 10) {
+            cache.clock += 1;
+            let seq = cache.clock;
+            cache.entries.insert(
+                format!("mxc://matrix.org/broken/{i}"),
+                MediaAssetEntry::Failed {
+                    reason: "404".to_owned(),
+                    seq,
+                },
+            );
+        }
+        // Inserting through mark_failed_with also enforces the cap.
+        cache.mark_failed_with("mxc://matrix.org/broken/extra", "410".to_owned(), |_| {});
+        assert!(cache.len() <= MAX_FAILED_ENTRIES);
+        assert_eq!(cache.state_tag("mxc://matrix.org/broken/0"), 0);
+        assert_eq!(cache.state_tag("mxc://matrix.org/broken/extra"), 3);
+    }
+
+    #[test]
+    fn insert_ready_never_self_evicts_oversized_entry() {
+        let png = encode_test_png(8, 8, 255, 255, 255, 255);
+        let (small_img, small_bytes) = decode_bytes_to_render_image(&png, 64).expect("decode");
+        let mut cache = UiImageCache::with_limits(8, 1024);
+        let mut dropped = Vec::new();
+
+        cache.insert_ready_with("mxc://h/small".to_owned(), small_img.clone(), 512, |img| {
+            dropped.push(img)
+        });
+        assert_eq!(cache.state_tag("mxc://h/small"), 2);
+
+        // Inserting a single entry larger than the budget evicts the older entry but keeps itself.
+        cache.insert_ready_with(
+            "mxc://h/huge".to_owned(),
+            small_img.clone(),
+            small_bytes.clamp(2048, 4096),
+            |img| dropped.push(img),
+        );
+        assert_eq!(cache.state_tag("mxc://h/huge"), 2);
+        assert_eq!(cache.state_tag("mxc://h/small"), 0);
+        assert_eq!(dropped.len(), 1);
+        assert!(Arc::ptr_eq(&dropped[0], &small_img));
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn evict_where_drops_matching_ready_images_and_zeroes_total_bytes() {
+        let png = encode_test_png(8, 8, 255, 255, 255, 255);
+        let (img_a, bytes_a) = decode_bytes_to_render_image(&png, 64).expect("decode");
+        let (img_b, bytes_b) = decode_bytes_to_render_image(&png, 64).expect("decode");
+        let mut cache = UiImageCache::new();
+        cache.clock += 1;
+        let seq1 = cache.clock;
+        cache.total_bytes = bytes_a + bytes_b;
+        cache.entries.insert(
+            "!roomA\u{001F}$ev1".to_owned(),
+            MediaAssetEntry::Ready {
+                image: img_a.clone(),
+                approx_bytes: bytes_a,
+                last_used: 1,
+            },
+        );
+        cache.entries.insert(
+            "!roomB\u{001F}$ev2".to_owned(),
+            MediaAssetEntry::Ready {
+                image: img_b.clone(),
+                approx_bytes: bytes_b,
+                last_used: 2,
+            },
+        );
+        let _ = seq1;
+        cache.entries.insert(
+            "!roomA\u{001F}$ev3".to_owned(),
+            MediaAssetEntry::Failed {
+                reason: "404".to_owned(),
+                seq: 99,
+            },
+        );
+
+        let mut dropped = Vec::new();
+        let removed = cache.evict_where_with(
+            |k| !k.starts_with("!roomA\u{001F}"),
+            |img| dropped.push(img),
+        );
+        assert_eq!(removed, 1);
+        assert_eq!(dropped.len(), 1);
+        assert!(Arc::ptr_eq(&dropped[0], &img_b));
+        assert_eq!(cache.total_bytes(), bytes_a);
+        assert_eq!(cache.state_tag("!roomA\u{001F}$ev1"), 2);
+        assert_eq!(cache.state_tag("!roomB\u{001F}$ev2"), 0);
+
+        let removed_rest =
+            cache.evict_where_with(|k| k.starts_with("!roomA\u{001F}"), |img| dropped.push(img));
+        assert_eq!(removed_rest, 2);
+        assert_eq!(cache.total_bytes(), 0);
+        assert!(cache.is_empty());
+        assert_eq!(dropped.len(), 2);
     }
 }

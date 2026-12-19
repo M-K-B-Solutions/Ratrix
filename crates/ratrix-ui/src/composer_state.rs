@@ -1,7 +1,10 @@
 //! Pure presentation-layer state machines and formatters for Composer Power Features:
 //! per-room draft hydration/deduplication, staged attachment queues, and voice-note recording.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use ratrix_core::{CoreCommand, RoomDraft};
 
@@ -96,6 +99,107 @@ pub fn decide_draft_hydration(
     }
 
     None
+}
+
+/// Trailing debounce interval for `CoreCommand::SetRoomDraft` dispatch.
+pub const DRAFT_SYNC_DEBOUNCE: Duration = Duration::from_millis(400);
+
+/// Draft snapshot waiting for the trailing debounce deadline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRoomDraft {
+    pub room_id: String,
+    pub body: String,
+    pub reply_to_event_id: Option<String>,
+}
+
+/// Outcome of polling [`DraftDebounceTimer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DraftDebounceStep {
+    /// Keep the timer task alive and check again after this long.
+    Sleep(Duration),
+    /// Deadline reached: dispatch this draft synchronously and end the task.
+    Flush(PendingRoomDraft),
+    /// Timer was cancelled/flushed: end the task.
+    Idle,
+}
+
+/// Trailing debounce state machine for main-room draft sync.
+///
+/// One timer task serves a whole typing burst (matching `typing_idle.rs`); each keystroke moves
+/// the deadline and replaces the pending snapshot. A generation counter advances on every
+/// schedule, synchronous flush, and cancel so stale timer generations cannot flush stale drafts.
+#[derive(Debug, Default)]
+pub struct DraftDebounceTimer {
+    deadline: Option<Instant>,
+    pending: Option<PendingRoomDraft>,
+    task_running: bool,
+    generation: u64,
+}
+
+impl DraftDebounceTimer {
+    /// Re-arms the trailing deadline for `(room_id, body, reply_to_event_id)`.
+    /// Returns `true` if the caller must spawn the timer task.
+    #[must_use]
+    pub fn schedule(
+        &mut self,
+        now: Instant,
+        room_id: &str,
+        body: String,
+        reply_to_event_id: Option<String>,
+    ) -> bool {
+        if room_id.trim().is_empty() {
+            return false;
+        }
+        self.pending = Some(PendingRoomDraft {
+            room_id: room_id.to_owned(),
+            body,
+            reply_to_event_id,
+        });
+        self.deadline = Some(now + DRAFT_SYNC_DEBOUNCE);
+        self.generation = self.generation.wrapping_add(1);
+        !std::mem::replace(&mut self.task_running, true)
+    }
+
+    /// Called by the timer task on start and after every sleep.
+    pub fn poll(&mut self, now: Instant) -> DraftDebounceStep {
+        match self.deadline {
+            Some(deadline) if now < deadline => DraftDebounceStep::Sleep(deadline - now),
+            Some(_) => {
+                self.deadline = None;
+                self.task_running = false;
+                match self.pending.take() {
+                    Some(pending) => DraftDebounceStep::Flush(pending),
+                    None => DraftDebounceStep::Idle,
+                }
+            }
+            None => {
+                self.task_running = false;
+                DraftDebounceStep::Idle
+            }
+        }
+    }
+
+    /// Synchronously consumes the pending draft and cancels the trailing timer.
+    pub fn take_pending(&mut self) -> Option<PendingRoomDraft> {
+        self.deadline = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.pending.take()
+    }
+
+    /// Drops the pending draft and cancels the trailing timer.
+    pub fn cancel(&mut self) -> Option<PendingRoomDraft> {
+        self.take_pending()
+    }
+
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 /// Tracks per-room draft synchronization to prevent redundant `CoreCommand::SetRoomDraft` dispatches.
@@ -514,5 +618,123 @@ mod tests {
         assert!(rec.error.is_none());
         rec.finish_cancelled();
         assert!(!rec.is_recording());
+    }
+
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
+    #[test]
+    fn rapid_keystrokes_coalesce_to_one_draft_dispatch_after_debounce_window() {
+        let t0 = Instant::now();
+        let mut timer = DraftDebounceTimer::default();
+        let mut tracker = DraftSyncTracker::default();
+        let mut commands = Vec::new();
+
+        for (i, body) in ["h", "he", "hel", "hell", "hello"].iter().enumerate() {
+            let spawn = timer.schedule(t0 + ms(i as u64 * 40), "!r1:hs", (*body).to_owned(), None);
+            assert_eq!(
+                spawn,
+                i == 0,
+                "only the first keystroke spawns the timer task"
+            );
+            assert_eq!(
+                timer.poll(t0 + ms(i as u64 * 40)),
+                DraftDebounceStep::Sleep(DRAFT_SYNC_DEBOUNCE)
+            );
+        }
+
+        // Last keystroke at +160 ms; no flush before +560 ms.
+        assert_eq!(timer.poll(t0 + ms(559)), DraftDebounceStep::Sleep(ms(1)));
+        match timer.poll(t0 + ms(560)) {
+            DraftDebounceStep::Flush(pending) => {
+                assert_eq!(pending.room_id, "!r1:hs");
+                assert_eq!(pending.body, "hello");
+                if let Some(cmd) = tracker.next_command_if_changed(
+                    &pending.room_id,
+                    pending.body,
+                    pending.reply_to_event_id,
+                ) {
+                    commands.push(cmd);
+                }
+            }
+            other => panic!("expected Flush, got {other:?}"),
+        }
+        assert_eq!(commands.len(), 1);
+        assert!(matches!(
+            &commands[0],
+            CoreCommand::SetRoomDraft { room_id, body, reply_to_event_id: None }
+                if room_id == "!r1:hs" && body == "hello"
+        ));
+        assert_eq!(timer.poll(t0 + ms(600)), DraftDebounceStep::Idle);
+    }
+
+    #[test]
+    fn flushing_before_room_switch_dispatches_to_previous_room_and_cancels_stale_timer() {
+        let t0 = Instant::now();
+        let mut timer = DraftDebounceTimer::default();
+        let mut tracker = DraftSyncTracker::default();
+
+        assert!(timer.schedule(
+            t0,
+            "!old:hs",
+            "draft in old room".to_owned(),
+            Some("$ev1".to_owned())
+        ));
+        let gen_before = timer.generation();
+
+        let pending = timer.take_pending().expect("pending draft flushed");
+        assert_eq!(pending.room_id, "!old:hs");
+        assert_eq!(pending.body, "draft in old room");
+        assert_eq!(pending.reply_to_event_id.as_deref(), Some("$ev1"));
+        assert!(timer.generation() != gen_before);
+        assert!(!timer.has_pending());
+
+        let cmd = tracker
+            .next_command_if_changed(&pending.room_id, pending.body, pending.reply_to_event_id)
+            .expect("previous room command");
+        assert!(matches!(
+            cmd,
+            CoreCommand::SetRoomDraft {
+                room_id,
+                body,
+                reply_to_event_id
+            } if room_id == "!old:hs"
+                && body == "draft in old room"
+                && reply_to_event_id.as_deref() == Some("$ev1")
+        ));
+
+        // The stale timer must not emit or match a new room's pending draft.
+        assert_eq!(timer.poll(t0 + ms(400)), DraftDebounceStep::Idle);
+        assert!(timer.schedule(t0 + ms(500), "!new:hs", "new draft".to_owned(), None));
+        assert_eq!(timer.poll(t0 + ms(899)), DraftDebounceStep::Sleep(ms(1)));
+        match timer.poll(t0 + ms(900)) {
+            DraftDebounceStep::Flush(p) => {
+                assert_eq!(p.room_id, "!new:hs");
+                assert_eq!(p.body, "new draft");
+            }
+            other => panic!("expected new room flush, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn send_and_programmatic_clear_cancel_pending_draft() {
+        let t0 = Instant::now();
+        let mut timer = DraftDebounceTimer::default();
+        assert!(timer.schedule(t0, "!r1:hs", "half typed".to_owned(), None));
+        assert!(timer.has_pending());
+
+        let dropped = timer.cancel().expect("pending draft cancelled");
+        assert_eq!(dropped.body, "half typed");
+        assert!(!timer.has_pending());
+        assert_eq!(timer.poll(t0 + ms(400)), DraftDebounceStep::Idle);
+
+        // Re-arming after a clear starts a fresh burst and deadline.
+        assert!(timer.schedule(t0 + ms(500), "!r1:hs", "fresh".to_owned(), None));
+        assert_eq!(timer.poll(t0 + ms(899)), DraftDebounceStep::Sleep(ms(1)));
+        assert!(matches!(
+            timer.poll(t0 + ms(900)),
+            DraftDebounceStep::Flush(PendingRoomDraft { body, .. }) if body == "fresh"
+        ));
     }
 }

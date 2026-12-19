@@ -6,15 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-19
+
+Native Windows support, a 12-piece memory and performance teardown across idle, voice, and screenshare paths, and profiling/audit budget gates for verified resource targets.
+
 ### Added
 - **Native Windows support (`x86_64-pc-windows-msvc`):**
   - MSVC build with bundled SQLite and a static (`/MT`) CRT aligned with LiveKit's `webrtc.lib`, configured in `.cargo/config.toml`.
   - Runtime support with COM-isolated hardware probing on a dedicated thread, resilient handling of transient `cpal` `Xrun` audio errors, and main-thread system tray updates.
   - GUI-subsystem release `ratrix.exe` (no console window) with an embedded application icon and `VERSIONINFO`.
 - **Dual-OS CI and release workflows:** CI builds and tests on Linux and Windows. Tagged releases add `ratrix-<tag>-x86_64-pc-windows-msvc.zip` next to the Linux `.tar.gz`, `.deb`, and `.rpm`, covered by a single `SHA256SUMS.txt`. The release workflow can be dry-run via `workflow_dispatch` without publishing.
+- **Memory, VRAM & thread profiling and live audit gates:** added a Linux memory/VRAM/thread profiler (Pass 0) and expanded `scripts/ratrix_live_audit.py` with `/proc/<pid>/smaps` and VRAM telemetry, deduplicated checks, and calibrated `v0.4.0` budget gates.
+
+### Changed
+- **Vendored Linux renderer and codec patches:** vendored minimal Linux GPUI patches (`gpui_renderer_wgpu` Vulkan-first backend selection with the upstream Vulkan+GL fallback; `gpui_platform_linux` 4-worker pool cap) and `webrtc-sys` lazy CUDA/NVENC/NVDEC probing, with diffs documented in each crate's `RATRIX_PATCH.md`.
+- **Matrix SDK, storage, and state lifecycle:** single-process SDK lock and per-store instance lock, event cache disabled, bounded SQLite caches/maps, trimmed Tokio worker pool, `Arc` copy-on-write `AppState`, `CoreActor` burst coalescing, bounded room timelines, capped animations/failures, off-room preview eviction, tighter `RenderImage` and private RAM budgets, deferred updater, and capped session logs.
+- **Audio and video pipelines:** event-driven audio I/O wakeups with a zero-allocation hot path and soundboard idle pause; zero-copy YUV and pooled video buffers with paint-gated decode and `WgpuAtlas` video texture pooling; bounded PipeWire capture buffers with pooled capture/preview frames and post-share heap trimming.
+
+### Performance
+- **Verified `v0.4.0` resource highlights:**
+  - Idle: `199.6 MB` RSS, `48.8 MB` `Private_Dirty`, `23` threads, `0.17%` steady CPU, `35 MB` VRAM.
+  - Voice-only call: `313.3 MB` RSS, `52.7 MB` VRAM with lazy CUDA and zero `cuda-EvtHandlr` wakeups.
+  - 1080p remote screenshare: `428.4 MiB` RSS with paint-gated hidden decode (`0.00/s`) and `WgpuAtlas` video texture pooling.
+  - 1080p60 NVENC send: bounded PipeWire buffers, pooled capture/preview frames, `+0.035 MB` `[heap]` and `0.0 MB` PipeWire `memfd` delta across cycles.
 
 ### Fixed
 - **Windows updater:** Standalone installs open the latest GitHub Release page instead of passing the Linux `install.sh | bash` command to `cmd.exe`, and background update helpers no longer flash a console window.
+- **Linux remote install:** `assets/linux/install.sh` supports remote `curl | bash` mode for standalone updater flows.
 
 ## [0.3.3] - 2026-12-16
 
@@ -237,7 +255,8 @@ First public beta release of Ratrix — a pure-Rust, monochrome Matrix & MatrixR
 - **Packaging:** Arch Linux AUR (`ratrix-bin`) packaging is planned post-beta.
 - **Audit Status:** `v0.1.0-beta` has not undergone a formal third-party cryptographic audit (see [SECURITY.md](SECURITY.md)).
 
-[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.0...v0.3.1

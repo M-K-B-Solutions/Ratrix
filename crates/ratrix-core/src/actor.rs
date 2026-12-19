@@ -41,6 +41,10 @@ pub const PACK_WRITE_CHANNEL_CAPACITY: usize = 64;
 /// Bounded queue capacity for pack upload completion / write-finished notifications back to `CoreActor`.
 pub const PACK_ACTOR_MSG_CHANNEL_CAPACITY: usize = 128;
 
+/// Maximum number of already-queued `BackendEvent`s drained and reduced per
+/// coalesced `CoreEvent::StateChanged` publication.
+pub const MAX_COALESCE_BATCH: usize = 32;
+
 /// Foreground UI half of the bounded `flume` bridge (zero `tokio` or `matrix-sdk` coupling).
 #[derive(Clone)]
 pub struct UiBridge {
@@ -134,7 +138,7 @@ pub async fn run_core_actor_with_cache_and_draft_sink<B: MatrixBackend>(
 
     loop {
         let mut suppress_draft_sink = false;
-        let outcome = tokio::select! {
+        let mut outcome = tokio::select! {
             biased;
             cmd_res = endpoints.cmd_rx.recv_async() => {
                 match cmd_res {
@@ -159,32 +163,12 @@ pub async fn run_core_actor_with_cache_and_draft_sink<B: MatrixBackend>(
             }
             bevt_res = backend_evt_rx.recv_async() => {
                 match bevt_res {
-                    Ok(bevt) => {
-                        if let BackendEvent::SyncLifecycleChanged(next_sync) = &bevt {
-                            if state.sync != *next_sync {
-                                tracing::info!(
-                                    from = ?state.sync,
-                                    to = ?next_sync,
-                                    "Sync lifecycle transitioned"
-                                );
-                            }
-                        }
-                        if matches!(
-                            bevt,
-                            BackendEvent::SessionEstablished { .. }
-                                | BackendEvent::LoggedOut
-                                | BackendEvent::SessionExpired { .. }
-                        ) {
-                            pack_coord.clear();
-                        }
-                        if matches!(
-                            bevt,
-                            BackendEvent::SessionEstablished(_) | BackendEvent::AuthFailed { .. }
-                        ) {
-                            suppress_draft_sink = true;
-                        }
-                        state.reduce_backend_event(bevt)
-                    }
+                    Ok(bevt) => reduce_actor_backend_event(
+                        &mut state,
+                        bevt,
+                        &mut pack_coord,
+                        &mut suppress_draft_sink,
+                    ),
                     Err(_) => continue,
                 }
             }
@@ -202,6 +186,15 @@ pub async fn run_core_actor_with_cache_and_draft_sink<B: MatrixBackend>(
                 continue;
             }
         };
+
+        // Coalesce only BackendEvents already sitting in the bounded queue; never wait for more.
+        outcome = coalesce_queued_backend_events(
+            &mut state,
+            &backend_evt_rx,
+            outcome,
+            &mut pack_coord,
+            &mut suppress_draft_sink,
+        );
 
         if state.room_drafts != last_synced_drafts {
             last_synced_drafts = state.room_drafts.clone();
@@ -241,6 +234,73 @@ pub async fn run_core_actor_with_cache_and_draft_sink<B: MatrixBackend>(
             break;
         }
     }
+}
+
+fn coalesce_queued_backend_events(
+    state: &mut AppState,
+    backend_evt_rx: &flume::Receiver<BackendEvent>,
+    mut outcome: ReduceOutcome,
+    pack_coord: &mut PackCoordinator,
+    suppress_draft_sink: &mut bool,
+) -> ReduceOutcome {
+    if outcome_has_shutdown_effect(&outcome) {
+        return outcome;
+    }
+    let mut drained = 0usize;
+    while drained < MAX_COALESCE_BATCH {
+        let Ok(bevt) = backend_evt_rx.try_recv() else {
+            break;
+        };
+        drained += 1;
+        let next = reduce_actor_backend_event(state, bevt, pack_coord, suppress_draft_sink);
+        outcome.state_changed |= next.state_changed;
+        let shutdown = outcome_has_shutdown_effect(&next);
+        outcome.edge_events.extend(next.edge_events);
+        outcome.effects.extend(next.effects);
+        if shutdown {
+            break;
+        }
+    }
+    outcome
+}
+
+fn outcome_has_shutdown_effect(outcome: &ReduceOutcome) -> bool {
+    outcome
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, BackendEffect::ShutdownActor))
+}
+
+fn reduce_actor_backend_event(
+    state: &mut AppState,
+    bevt: BackendEvent,
+    pack_coord: &mut PackCoordinator,
+    suppress_draft_sink: &mut bool,
+) -> ReduceOutcome {
+    if let BackendEvent::SyncLifecycleChanged(next_sync) = &bevt {
+        if state.sync != *next_sync {
+            tracing::info!(
+                from = ?state.sync,
+                to = ?next_sync,
+                "Sync lifecycle transitioned"
+            );
+        }
+    }
+    if matches!(
+        bevt,
+        BackendEvent::SessionEstablished { .. }
+            | BackendEvent::LoggedOut
+            | BackendEvent::SessionExpired { .. }
+    ) {
+        pack_coord.clear();
+    }
+    if matches!(
+        bevt,
+        BackendEvent::SessionEstablished(_) | BackendEvent::AuthFailed { .. }
+    ) {
+        *suppress_draft_sink = true;
+    }
+    state.reduce_backend_event(bevt)
 }
 
 type PackSlotKey = (String, String);
@@ -5050,10 +5110,9 @@ mod tests {
             );
 
         let mut initial = AppState::empty_logged_out();
-        initial
-            .spaces
+        Arc::make_mut(&mut initial.spaces)
             .push(crate::domain::SpaceItem::synthetic_dm_bucket(Vec::new()));
-        initial.spaces.push(crate::domain::SpaceItem {
+        Arc::make_mut(&mut initial.spaces).push(crate::domain::SpaceItem {
             id: space_id.clone(),
             code: "OP".to_owned(),
             name: "Ops".to_owned(),
@@ -5494,7 +5553,7 @@ mod tests {
     async fn actor_search_and_pinned_messages_round_trip() {
         let mut initial = AppState::empty_logged_out();
         let room_id = "!search:localhost".to_owned();
-        initial.rooms.push(crate::domain::RoomItem {
+        Arc::make_mut(&mut initial.rooms).push(crate::domain::RoomItem {
             id: room_id.clone(),
             space_id: String::new(),
             name: "search".to_owned(),
@@ -5507,9 +5566,9 @@ mod tests {
             unread_count: 0,
             active_participants: 0,
         });
-        initial.timelines.insert(
+        Arc::make_mut(&mut initial.timelines).insert(
             room_id.clone(),
-            crate::domain::RoomTimelineState {
+            Arc::new(crate::domain::RoomTimelineState {
                 items: vec![crate::domain::TimelineEventItem {
                     event_id: "$local-1".to_owned(),
                     room_id: room_id.clone(),
@@ -5533,7 +5592,7 @@ mod tests {
                 has_more_back: false,
                 loading_back: false,
                 pending_edits: std::collections::BTreeMap::new(),
-            },
+            }),
         );
 
         let backend = Arc::new(MockMatrixBackend::default());
@@ -5788,9 +5847,9 @@ mod tests {
     async fn actor_round_trips_retry_message_decryption_success_and_missing_key() {
         let mut initial = AppState::empty_logged_out();
         let room_id = "!r1:hs".to_owned();
-        initial.timelines.insert(
+        Arc::make_mut(&mut initial.timelines).insert(
             room_id.clone(),
-            crate::domain::RoomTimelineState {
+            Arc::new(crate::domain::RoomTimelineState {
                 items: vec![crate::domain::TimelineEventItem {
                     event_id: "$utd-1".to_owned(),
                     room_id: room_id.clone(),
@@ -5813,7 +5872,7 @@ mod tests {
                 has_more_back: false,
                 loading_back: false,
                 pending_edits: std::collections::BTreeMap::new(),
-            },
+            }),
         );
 
         let backend = Arc::new(MockMatrixBackend::default());
@@ -6454,6 +6513,106 @@ mod tests {
             "SessionEstablished must not push an overwrite to draft_sink"
         );
         assert_eq!(*draft_rx.borrow(), initial_drafts);
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits cleanly");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn burst_of_queued_backend_events_coalesces_into_single_state_changed_snapshot() {
+        let initial = AppState::empty_logged_out();
+        let (bridge, endpoints) = create_bridge();
+        let backend = Arc::new(MockMatrixBackend::default());
+        let actor_handle = tokio::spawn(run_core_actor(initial, Arc::clone(&backend), endpoints));
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::Login {
+                homeserver_url: "http://localhost:8008".to_owned(),
+                username: "burst".to_owned(),
+                password: crate::domain::SecretString::new("pw"),
+                store_dir: PathBuf::from("/tmp/ratrix-burst"),
+                store_passphrase: crate::domain::SecretString::new("pw"),
+            })
+            .await
+            .expect("send Login");
+        let _ = wait_for_actor_state(&bridge.evt_rx, |s| {
+            matches!(s.auth, AuthState::LoggedIn(_)) && s.sync == SyncLifecycle::Syncing
+        })
+        .await;
+
+        let evt_tx = backend
+            .evt_tx
+            .lock()
+            .expect("lock evt_tx")
+            .clone()
+            .expect("captured evt_tx");
+
+        // On a current-thread runtime the actor cannot run during this synchronous try_send
+        // loop, so all events are guaranteed to be queued before the actor wakes.
+        for idx in 0..12 {
+            evt_tx
+                .try_send(BackendEvent::TypingUsersUpdated {
+                    room_id: format!("!burst{idx}:hs"),
+                    users: vec![crate::domain::TypingUser {
+                        user_id: format!("@u{idx}:hs"),
+                        display_name: format!("User {idx}"),
+                    }],
+                })
+                .expect("queue typing event");
+        }
+        // Edge events with deterministic FIFO payloads.
+        for idx in 0..3 {
+            evt_tx
+                .try_send(BackendEvent::MessageDeliveryFailed {
+                    room_id: format!("!burst{idx}:hs"),
+                    client_txn_id: format!("txn-{idx}"),
+                    error: format!("boom-{idx}"),
+                })
+                .expect("queue delivery failure");
+        }
+
+        let mut state_changed_snapshots = 0usize;
+        let mut error_messages = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while error_messages.len() < 3 && tokio::time::Instant::now() < deadline {
+            let evt = tokio::time::timeout(Duration::from_millis(200), bridge.evt_rx.recv_async())
+                .await
+                .expect("timed out waiting for coalesced events")
+                .expect("evt stream closed");
+            match evt {
+                CoreEvent::StateChanged(snap) => {
+                    state_changed_snapshots += 1;
+                    if error_messages.is_empty() {
+                        for idx in 0..12 {
+                            assert_eq!(
+                                snap.typing_users_for(&format!("!burst{idx}:hs")).len(),
+                                1,
+                                "all queued mutations must be in the single snapshot"
+                            );
+                        }
+                    }
+                }
+                CoreEvent::ErrorOccurred { message, .. } => {
+                    error_messages.push(message);
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(state_changed_snapshots, 1);
+        assert_eq!(
+            error_messages,
+            vec![
+                "boom-0".to_owned(),
+                "boom-1".to_owned(),
+                "boom-2".to_owned()
+            ]
+        );
 
         bridge
             .cmd_tx

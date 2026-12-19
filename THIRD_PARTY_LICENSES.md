@@ -22,6 +22,16 @@ In the modernized `Cargo.lock` dependency graph (`1,040` resolved packages: `7` 
 
 Legacy `grid` and `vendor/xattr-compat` have been removed and are no longer present in the dependency graph.
 
+## Vendored and Modified Crates
+
+These crates replace their crates.io releases via `[patch.crates-io]` in the workspace `Cargo.toml`. Each keeps its upstream license; modified files carry `RATRIX PATCH` notices, and each GPUI crate's `RATRIX_PATCH.md` records the exact upstream version and diff.
+
+| Crate | Version | SPDX License | Upstream Repository | Ratrix change |
+| :--- | :--- | :--- | :--- | :--- |
+| `gpui_renderer_wgpu` | `0.3.0` | `Apache-2.0` | https://github.com/zed-industries/gpui | Linux: Vulkan-only wgpu instance first, upstream Vulkan+GL path as fallback (`vendor/gpui_renderer_wgpu`) |
+| `gpui_platform_linux` | `0.3.0` | `Apache-2.0` | https://github.com/zed-industries/gpui | Background `Worker` pool capped at 4 threads (`vendor/gpui_platform_linux`) |
+| `webrtc-sys-build` | `0.3.22` | `Apache-2.0` | https://github.com/livekit/rust-sdks | Linux: isolates `libwebrtc.a` PipeWire stubs from system `libpipewire-0.3` (`vendor/webrtc-sys-build`) |
+
 ## Transitive `MPL-2.0` / `MPL-2.0+` Dependencies
 
 Under the Mozilla Public License 2.0, modifications to MPL-licensed files remain subject to `MPL-2.0` and their upstream source remains accessible. The following transitive `MPL-2.0` / `MPL-2.0+` crates are present in the locked dependency graph (`1,040` resolved packages):

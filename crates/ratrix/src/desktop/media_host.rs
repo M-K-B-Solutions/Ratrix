@@ -221,7 +221,8 @@ impl DesktopMediaHost {
                 c
             };
 
-            cmd.stdin(std::process::Stdio::null())
+            crate::startup_env::scrub_injected_env(&mut cmd)
+                .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
 

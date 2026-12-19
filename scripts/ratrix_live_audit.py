@@ -220,50 +220,6 @@ def evaluate_v031_checks(
     return out
 
 
-def evaluate_rtc_log_checks(
-    *,
-    parsed_snapshot: Dict[str, Any],
-) -> List[Dict[str, Any]]:
-    """Fail the scorecard if RTC/E2EE key-exchange or ratrix_rtc/ratrix_media ERROR lines appear."""
-    out: List[Dict[str, Any]] = []
-
-    def emit(name: str, passed: bool, detail: str, required: bool = True) -> None:
-        out.append(
-            {
-                "name": name,
-                "status": "PASS" if passed else ("FAIL" if required else "INFO"),
-                "required": required,
-                "detail": detail,
-            }
-        )
-
-    malformed = list(parsed_snapshot.get("malformed_rtc_encryption_keys_errors") or [])
-    emit(
-        "rtc_no_malformed_encryption_keys",
-        len(malformed) == 0,
-        f"malformed_rtc_encryption_keys={len(malformed)}"
-        + (f" ({malformed[0][:100]})" if malformed else ""),
-    )
-
-    rejected = list(parsed_snapshot.get("rejected_rtc_encryption_keys_errors") or [])
-    emit(
-        "rtc_no_rejected_encryption_keys",
-        len(rejected) == 0,
-        f"rejected_rtc_encryption_keys={len(rejected)}"
-        + (f" ({rejected[0][:100]})" if rejected else ""),
-    )
-
-    rtc_media_errs = list(parsed_snapshot.get("rtc_media_error_lines") or [])
-    emit(
-        "rtc_media_zero_error_lines",
-        len(rtc_media_errs) == 0,
-        f"rtc_media_error_lines={len(rtc_media_errs)}"
-        + (f" ({rtc_media_errs[0][:100]})" if rtc_media_errs else ""),
-    )
-
-    return out
-
-
 def parse_bracket_list(line: str, key: str) -> List[str]:
     m = re.search(rf"\b{re.escape(key)}\s*=\s*\[", line)
     if not m:
@@ -609,6 +565,204 @@ def sample_nvidia_smi() -> Tuple[Optional[float], Optional[float], Optional[floa
     return to_opt(parts[0]), to_opt(parts[1]), to_opt(parts[2]), to_opt(parts[3])
 
 
+def parse_smaps_rollup_text(text: str) -> Tuple[Optional[float], Optional[float]]:
+    pss_kb: Optional[int] = None
+    private_dirty_kb: Optional[int] = None
+    for line in text.splitlines():
+        pss_match = re.match(r"^\s*Pss:\s+(\d+)\s+kB\b", line)
+        if pss_match:
+            pss_kb = int(pss_match.group(1))
+        dirty_match = re.match(r"^\s*Private_Dirty:\s+(\d+)\s+kB\b", line)
+        if dirty_match:
+            private_dirty_kb = int(dirty_match.group(1))
+    pss_mb = round(pss_kb / 1024.0, 2) if pss_kb is not None else None
+    private_dirty_mb = (
+        round(private_dirty_kb / 1024.0, 2) if private_dirty_kb is not None else None
+    )
+    return pss_mb, private_dirty_mb
+
+
+def read_proc_smaps_rollup_mb(pid: int) -> Tuple[Optional[float], Optional[float]]:
+    try:
+        text = Path(f"/proc/{pid}/smaps_rollup").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return None, None
+    return parse_smaps_rollup_text(text)
+
+
+def parse_nvidia_proc_vram_csv(text: str, pid: int) -> Optional[float]:
+    for raw_line in text.splitlines():
+        parts = [part.strip() for part in raw_line.split(",")]
+        if len(parts) < 2 or not parts[0]:
+            continue
+        try:
+            row_pid = int(parts[0])
+        except ValueError:
+            continue
+        if row_pid != pid:
+            continue
+        raw_mem = (
+            parts[1].replace("[", "").replace("]", "").replace("MiB", "").strip()
+        )
+        if raw_mem in ("", "N/A", "Not Supported"):
+            return None
+        try:
+            return float(raw_mem)
+        except ValueError:
+            return None
+    return None
+
+
+def sample_nvidia_proc_vram_mb(pid: int) -> Optional[float]:
+    if shutil.which("nvidia-smi") is None:
+        return None
+    try:
+        res = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-compute-apps=pid,used_gpu_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    return parse_nvidia_proc_vram_csv(res.stdout, pid)
+
+
+def nvenc_runtime_backend_satisfied(parsed_snapshot: Dict[str, Any]) -> bool:
+    runtime_backends = list(parsed_snapshot.get("runtime_backends") or [])
+    if any("Nvenc" in str(backend) for backend in runtime_backends):
+        return True
+    encoders = list(parsed_snapshot.get("encoders") or [])
+    return (
+        bool(parsed_snapshot.get("hw_probe_deferred"))
+        and not runtime_backends
+        and any(
+            str(encoder).strip("\"'").startswith("Nvenc[")
+            for encoder in encoders
+        )
+    )
+
+
+def compute_idle_steady_avg_cpu_pct(samples: List[Dict[str, Any]]) -> Optional[float]:
+    """Mean CPU% over steady-state idle samples (elapsed_s >= 2.0s, else second half)."""
+    idle_cpu = [
+        s["cpu_pct"]
+        for s in samples
+        if s.get("phase") == "idle" and s.get("cpu_pct") is not None
+    ]
+    if not idle_cpu:
+        return None
+    steady = [
+        s["cpu_pct"]
+        for s in samples
+        if s.get("phase") == "idle"
+        and s.get("cpu_pct") is not None
+        and float(s.get("elapsed_s", 0.0)) >= 2.0
+    ]
+    if not steady:
+        steady = idle_cpu[len(idle_cpu) // 2 :]
+    return round(statistics.mean(steady), 2) if steady else None
+
+
+def evaluate_v040_budget_checks(
+    *,
+    mode: str,
+    summary: Dict[str, Any],
+    max_idle_rss_mb: float = 260.0,
+    max_idle_private_dirty_mb: float = 85.0,
+    max_idle_threads: int = 28,
+    max_idle_cpu_pct: float = 2.0,
+    max_voice_rss_mb: float = 360.0,
+    max_voice_proc_vram_mb: float = 75.0,
+    max_sharing_rss_mb: float = 620.0,
+    max_sharing_private_dirty_mb: float = 220.0,
+) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+
+    def emit(name: str, passed: bool, detail: str) -> None:
+        out.append(
+            {
+                "name": name,
+                "status": "PASS" if passed else "FAIL",
+                "required": True,
+                "detail": detail,
+            }
+        )
+
+    if mode == "idle":
+        peak_rss = summary.get("peak_rss_mb")
+        emit(
+            "v040_idle_peak_rss_within_budget",
+            peak_rss is not None and peak_rss <= max_idle_rss_mb,
+            f"peak_rss_mb={peak_rss} <= max_idle_rss_mb={max_idle_rss_mb}",
+        )
+        peak_pd = summary.get("peak_private_dirty_mb")
+        emit(
+            "v040_idle_peak_private_dirty_within_budget",
+            peak_pd is not None and peak_pd <= max_idle_private_dirty_mb,
+            f"peak_private_dirty_mb={peak_pd} <= max_idle_private_dirty_mb={max_idle_private_dirty_mb}",
+        )
+        peak_threads = summary.get("peak_threads")
+        emit(
+            "v040_idle_peak_threads_within_budget",
+            peak_threads is not None and peak_threads <= max_idle_threads,
+            f"peak_threads={peak_threads} <= max_idle_threads={max_idle_threads}",
+        )
+        avg_cpu = summary.get("idle_steady_avg_cpu_pct")
+        if avg_cpu is not None:
+            emit(
+                "v040_idle_avg_cpu_within_budget",
+                avg_cpu <= max_idle_cpu_pct,
+                f"idle_steady_avg_cpu_pct={avg_cpu} <= max_idle_cpu_pct={max_idle_cpu_pct}",
+            )
+        peak_vram = summary.get("peak_proc_vram_mb")
+        if peak_vram is not None:
+            emit(
+                "v040_idle_peak_proc_vram_within_budget",
+                peak_vram <= max_voice_proc_vram_mb,
+                f"peak_proc_vram_mb={peak_vram} <= max_voice_proc_vram_mb={max_voice_proc_vram_mb}",
+            )
+    elif mode == "interactive":
+        baseline_rss = summary.get("in_call_baseline_rss_mb")
+        emit(
+            "v040_interactive_voice_baseline_rss_within_budget",
+            baseline_rss is not None and baseline_rss <= max_voice_rss_mb,
+            f"in_call_baseline_rss_mb={baseline_rss} <= max_voice_rss_mb={max_voice_rss_mb}",
+        )
+        baseline_vram = summary.get("in_call_baseline_proc_vram_mb")
+        if baseline_vram is not None:
+            emit(
+                "v040_interactive_voice_baseline_proc_vram_within_budget",
+                baseline_vram <= max_voice_proc_vram_mb,
+                f"in_call_baseline_proc_vram_mb={baseline_vram} <= max_voice_proc_vram_mb={max_voice_proc_vram_mb}",
+            )
+        sharing_rss = summary.get("sharing_peak_rss_mb")
+        if sharing_rss is not None:
+            emit(
+                "v040_interactive_sharing_peak_rss_within_budget",
+                sharing_rss <= max_sharing_rss_mb,
+                f"sharing_peak_rss_mb={sharing_rss} <= max_sharing_rss_mb={max_sharing_rss_mb}",
+            )
+        sharing_pd = summary.get("sharing_peak_private_dirty_mb")
+        if sharing_pd is not None:
+            emit(
+                "v040_interactive_sharing_peak_private_dirty_within_budget",
+                sharing_pd <= max_sharing_private_dirty_mb,
+                f"sharing_peak_private_dirty_mb={sharing_pd} <= "
+                f"max_sharing_private_dirty_mb={max_sharing_private_dirty_mb}",
+            )
+    return out
+
+
 def _extract_kv_str(line: str, key: str) -> Optional[str]:
     m = re.search(rf'\b{re.escape(key)}=(?:"([^"]+)"|\'([^\']+)\'|([^\s,]+))', line)
     if not m:
@@ -644,6 +798,21 @@ def parse_screenshare_publish_line(
         "backend": _extract_kv_str(clean, "backend"),
         "line": redacted,
     }
+
+
+DEFAULT_POST_SHARE_RSS_TOLERANCE_MB = 95.0
+DEFERRED_CUDA_POST_SHARE_RSS_TOLERANCE_MB = 210.0
+
+
+def resolve_post_share_rss_tolerance_mb(
+    explicit_mb: Optional[float], parsed_snapshot: Dict[str, Any]
+) -> float:
+    """Use an explicit CLI override, else widen to 210 MB when P08 deferred CUDA init to Cycle 1."""
+    if explicit_mb is not None:
+        return float(explicit_mb)
+    if parsed_snapshot.get("hw_probe_deferred") is True:
+        return DEFERRED_CUDA_POST_SHARE_RSS_TOLERANCE_MB
+    return DEFAULT_POST_SHARE_RSS_TOLERANCE_MB
 
 
 def evaluate_post_share_rss_recovery(
@@ -745,6 +914,7 @@ def build_isolated_xdg_env(
 def new_parsed_state() -> Dict[str, Any]:
     return {
         "t_hw_caps_s": None,
+        "hw_probe_deferred": False,
         "t_sliding_sync_start_s": None,
         "t_first_sync_response_s": None,
         "t_screenshare_stop_completed_s": None,
@@ -782,6 +952,16 @@ def parse_log_line_into_state(
 ) -> Dict[str, Any]:
     """Update parsed telemetry state for one log line and return matched transition hints."""
     signals: Dict[str, Any] = {}
+
+    if (
+        "Initialized host hardware capabilities (libwebrtc runtime encoder probe deferred)"
+        in clean
+    ):
+        if parsed["t_hw_caps_s"] is None:
+            parsed["t_hw_caps_s"] = round(elapsed, 3)
+        parsed["gpus"] = parse_bracket_list(clean, "gpus")
+        parsed["encoders"] = parse_bracket_list(clean, "encoders")
+        parsed["hw_probe_deferred"] = True
 
     if "Initialized reconciled RTC hardware capabilities" in clean:
         if parsed["t_hw_caps_s"] is None:
@@ -936,6 +1116,14 @@ def parse_log_line_into_state(
     return signals
 
 
+def post_exit_pipewire_clean_passed(
+    post_exit_pw_nodes: int, baseline_pw_nodes: Optional[int]
+) -> bool:
+    return post_exit_pw_nodes == 0 or (
+        baseline_pw_nodes is not None and post_exit_pw_nodes <= baseline_pw_nodes
+    )
+
+
 def evaluate_v030_checks(
     *,
     parsed_snapshot: Dict[str, Any],
@@ -967,6 +1155,15 @@ def evaluate_v030_checks(
         any(tok in b for tok in ("Nvenc", "Vaapi", "MediaFoundation", "Software"))
         for b in runtime_backends
     )
+    if (
+        parsed_snapshot.get("hw_probe_deferred")
+        and not runtime_backends
+        and any(
+            any(tok in str(e) for tok in ("Nvenc", "Vaapi", "MediaFoundation", "Software"))
+            for e in encoders
+        )
+    ):
+        has_usable_backend = True
     if parsed_snapshot.get("t_hw_caps_s") is not None:
         enc_mode = (
             f"hardware={hw_encoders}"
@@ -1062,165 +1259,6 @@ def evaluate_v030_checks(
     return out
 
 
-def evaluate_rtc_log_checks(
-    *,
-    parsed_snapshot: Dict[str, Any],
-) -> List[Dict[str, Any]]:
-    """Fail the scorecard if RTC/E2EE key-exchange or ratrix_rtc/ratrix_media ERROR lines appear."""
-    out: List[Dict[str, Any]] = []
-
-    def emit(name: str, passed: bool, detail: str, required: bool = True) -> None:
-        out.append(
-            {
-                "name": name,
-                "status": "PASS" if passed else ("FAIL" if required else "INFO"),
-                "required": required,
-                "detail": detail,
-            }
-        )
-
-    malformed = list(parsed_snapshot.get("malformed_rtc_encryption_keys_errors") or [])
-    emit(
-        "rtc_no_malformed_encryption_keys",
-        len(malformed) == 0,
-        f"malformed_rtc_encryption_keys={len(malformed)}"
-        + (f" ({malformed[0][:100]})" if malformed else ""),
-    )
-
-    rejected = list(parsed_snapshot.get("rejected_rtc_encryption_keys_errors") or [])
-    emit(
-        "rtc_no_rejected_encryption_keys",
-        len(rejected) == 0,
-        f"rejected_rtc_encryption_keys={len(rejected)}"
-        + (f" ({rejected[0][:100]})" if rejected else ""),
-    )
-
-    rtc_media_errs = list(parsed_snapshot.get("rtc_media_error_lines") or [])
-    emit(
-        "rtc_media_zero_error_lines",
-        len(rtc_media_errs) == 0,
-        f"rtc_media_error_lines={len(rtc_media_errs)}"
-        + (f" ({rtc_media_errs[0][:100]})" if rtc_media_errs else ""),
-    )
-
-    return out
-
-
-def evaluate_v031_checks(
-    *,
-    parsed_snapshot: Dict[str, Any],
-) -> List[Dict[str, Any]]:
-    """Evaluate v0.3.1 typing TTL, unread divider, mic profile republish, restore & ring checks."""
-    out: List[Dict[str, Any]] = []
-
-    def emit(name: str, passed: bool, detail: str, required: bool = True) -> None:
-        out.append(
-            {
-                "name": name,
-                "status": "PASS" if passed else ("FAIL" if required else "INFO"),
-                "required": required,
-                "detail": detail,
-            }
-        )
-
-    typing_events = list(parsed_snapshot.get("typing_notice_sent_events") or [])
-    active_typing = [ev for ev in typing_events if ev.get("typing") is not False]
-    if active_typing:
-        bad_ttl = [
-            ev
-            for ev in active_typing
-            if ev.get("timeout_ms") is None or int(ev["timeout_ms"]) <= 5000
-        ]
-        emit(
-            "v031_typing_notice_ttl_gt_5s",
-            len(bad_ttl) == 0,
-            f"active_typing={len(active_typing)}, bad_ttl={len(bad_ttl)}",
-        )
-
-    divider_events = list(parsed_snapshot.get("unread_divider_frozen_events") or [])
-    if divider_events:
-        bad_divider = [
-            ev for ev in divider_events if ev.get("has_remote_after_last_read") is not True
-        ]
-        emit(
-            "v031_unread_divider_remote_only",
-            len(bad_divider) == 0,
-            f"divider_events={len(divider_events)}, false_own_only={len(bad_divider)}",
-        )
-
-    mic_repubs = list(parsed_snapshot.get("mic_profile_republished_events") or [])
-    if mic_repubs:
-        emit(
-            "v031_mic_profile_republished",
-            True,
-            f"republish_events={len(mic_repubs)}",
-        )
-
-    restores = list(parsed_snapshot.get("session_auto_restored_events") or [])
-    if restores:
-        valid_restores = [ev for ev in restores if ev.get("user_id") and ev.get("device_id")]
-        emit(
-            "v031_session_auto_restored",
-            len(valid_restores) == len(restores),
-            f"restored={len(valid_restores)}/{len(restores)}",
-        )
-
-    rings = list(parsed_snapshot.get("incoming_call_ring_events") or [])
-    if rings:
-        valid_rings = [ev for ev in rings if ev.get("room_id") and ev.get("caller")]
-        emit(
-            "v031_incoming_call_ring",
-            len(valid_rings) == len(rings),
-            f"rings={len(valid_rings)}/{len(rings)}",
-        )
-
-    return out
-
-
-def evaluate_rtc_log_checks(
-    *,
-    parsed_snapshot: Dict[str, Any],
-) -> List[Dict[str, Any]]:
-    """Fail the scorecard if RTC/E2EE key-exchange or ratrix_rtc/ratrix_media ERROR lines appear."""
-    out: List[Dict[str, Any]] = []
-
-    def emit(name: str, passed: bool, detail: str, required: bool = True) -> None:
-        out.append(
-            {
-                "name": name,
-                "status": "PASS" if passed else ("FAIL" if required else "INFO"),
-                "required": required,
-                "detail": detail,
-            }
-        )
-
-    malformed = list(parsed_snapshot.get("malformed_rtc_encryption_keys_errors") or [])
-    emit(
-        "rtc_no_malformed_encryption_keys",
-        len(malformed) == 0,
-        f"malformed_rtc_encryption_keys={len(malformed)}"
-        + (f" ({malformed[0][:100]})" if malformed else ""),
-    )
-
-    rejected = list(parsed_snapshot.get("rejected_rtc_encryption_keys_errors") or [])
-    emit(
-        "rtc_no_rejected_encryption_keys",
-        len(rejected) == 0,
-        f"rejected_rtc_encryption_keys={len(rejected)}"
-        + (f" ({rejected[0][:100]})" if rejected else ""),
-    )
-
-    rtc_media_errs = list(parsed_snapshot.get("rtc_media_error_lines") or [])
-    emit(
-        "rtc_media_zero_error_lines",
-        len(rtc_media_errs) == 0,
-        f"rtc_media_error_lines={len(rtc_media_errs)}"
-        + (f" ({rtc_media_errs[0][:100]})" if rtc_media_errs else ""),
-    )
-
-    return out
-
-
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Live runtime, Sliding Sync, NVENC & screenshare audit for Ratrix."
@@ -1285,8 +1323,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--post-share-rss-tolerance-mb",
         type=float,
-        default=95.0,
-        help="Allowed Cycle 1 cold-init RSS delta in MB above in-call baseline after stopping screenshare (default: 95.0)",
+        default=None,
+        help=(
+            "Allowed Cycle 1 cold-init RSS delta in MB above in-call baseline after stopping "
+            "screenshare (default: 210.0 when the P08 deferred-CUDA probe is active, else 95.0)"
+        ),
     )
     p.add_argument(
         "--share-cycles",
@@ -1330,6 +1371,60 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--expect-voice-note",
         action="store_true",
         help="Assert voice-note recording/send activity occurred with zero voice-note errors",
+    )
+    p.add_argument(
+        "--enforce-v040-budgets",
+        action="store_true",
+        default=False,
+        help="Enforce v0.4.0 idle/voice/sharing performance budgets in the scorecard",
+    )
+    p.add_argument(
+        "--max-idle-rss-mb",
+        type=float,
+        default=260.0,
+        help="v0.4.0 idle peak RSS budget in MB (default: 260.0)",
+    )
+    p.add_argument(
+        "--max-idle-private-dirty-mb",
+        type=float,
+        default=85.0,
+        help="v0.4.0 idle peak Private_Dirty budget in MB (default: 85.0)",
+    )
+    p.add_argument(
+        "--max-idle-threads",
+        type=int,
+        default=28,
+        help="v0.4.0 idle peak thread-count budget (default: 28)",
+    )
+    p.add_argument(
+        "--max-idle-cpu-pct",
+        type=float,
+        default=2.0,
+        help="v0.4.0 idle average CPU budget in percent (default: 2.0)",
+    )
+    p.add_argument(
+        "--max-voice-rss-mb",
+        type=float,
+        default=360.0,
+        help="v0.4.0 in-call baseline RSS budget in MB (default: 360.0)",
+    )
+    p.add_argument(
+        "--max-voice-proc-vram-mb",
+        type=float,
+        default=75.0,
+        help="v0.4.0 per-PID NVIDIA VRAM budget in MB (default: 75.0)",
+    )
+    p.add_argument(
+        "--max-sharing-rss-mb",
+        type=float,
+        default=620.0,
+        help="v0.4.0 screenshare peak RSS budget in MB (default: 620.0)",
+    )
+    p.add_argument(
+        "--max-sharing-private-dirty-mb",
+        type=float,
+        default=220.0,
+        help="v0.4.0 screenshare peak Private_Dirty budget in MB (default: 220.0)",
     )
     p.add_argument(
         "--self-test",
@@ -1617,6 +1712,247 @@ def run_self_test() -> int:
     finally:
         shutil.rmtree(tmp_xdg, ignore_errors=True)
 
+    # 8. P08 deferred startup hardware-capability log line & --require-nvenc compatibility
+    deferred_parsed = new_parsed_state()
+    deferred_line = (
+        "INFO ratrix: Initialized host hardware capabilities "
+        "(libwebrtc runtime encoder probe deferred) "
+        'gpus=["NVIDIA GeForce RTX 4090"] '
+        'encoders=["Nvenc[H264]", "Software[H264, Vp8, Vp9]"]'
+    )
+    parse_log_line_into_state(
+        deferred_line, redact_line(deferred_line), 0.25, deferred_parsed
+    )
+    check(
+        "p08_deferred_hw_caps_log_parsing",
+        deferred_parsed["t_hw_caps_s"] == 0.25
+        and any("RTX 4090" in g for g in deferred_parsed["gpus"])
+        and any("Nvenc[H264]" in e for e in deferred_parsed["encoders"])
+        and deferred_parsed["hw_probe_deferred"] is True
+        and deferred_parsed["runtime_backends"] == []
+        and nvenc_runtime_backend_satisfied(deferred_parsed),
+        (
+            f"t={deferred_parsed['t_hw_caps_s']}, gpus={deferred_parsed['gpus']}, "
+            f"encoders={deferred_parsed['encoders']}, "
+            f"deferred={deferred_parsed['hw_probe_deferred']}, "
+            f"backends={deferred_parsed['runtime_backends']}"
+        ),
+    )
+    reconciled_line = (
+        "INFO ratrix: Initialized reconciled RTC hardware capabilities "
+        'gpus=["NVIDIA GeForce RTX 4090"] runtime_backends=[Nvenc, Software] '
+        'encoders=["Nvenc[H264]", "Software[H264, Vp8, Vp9]"]'
+    )
+    parse_log_line_into_state(
+        reconciled_line, redact_line(reconciled_line), 0.50, deferred_parsed
+    )
+    no_deferred_parsed = new_parsed_state()
+    no_deferred_parsed["encoders"] = ["Nvenc[H264]"]
+    check(
+        "p08_deferred_nvenc_require_compat",
+        any("Nvenc" in b for b in deferred_parsed["runtime_backends"])
+        and deferred_parsed["hw_probe_deferred"] is True
+        and nvenc_runtime_backend_satisfied(deferred_parsed)
+        and not nvenc_runtime_backend_satisfied(no_deferred_parsed),
+        f"runtime_backends={deferred_parsed['runtime_backends']}",
+    )
+
+    # 9. /proc/<pid>/smaps_rollup parsing
+    rollup_pss_mb, rollup_private_dirty_mb = parse_smaps_rollup_text(
+        "55d0c0000000-7ffc00000000 ---p 00000000 00:00 0\n"
+        "Rss:               10240 kB\n"
+        "Pss:                2048 kB\n"
+        "Pss_Dirty:          1500 kB\n"
+        "Private_Dirty:       512 kB\n"
+    )
+    check(
+        "smaps_rollup_pss_private_dirty_parsing",
+        rollup_pss_mb == 2.0 and rollup_private_dirty_mb == 0.5,
+        f"pss_mb={rollup_pss_mb}, private_dirty_mb={rollup_private_dirty_mb}",
+    )
+
+    # 10. nvidia-smi --query-compute-apps per-PID VRAM parsing
+    proc_vram_mb = parse_nvidia_proc_vram_csv("1111, 2048\n4242, 51\n", 4242)
+    missing_vram_mb = parse_nvidia_proc_vram_csv("1111, 2048\n", 4242)
+    check(
+        "nvidia_proc_vram_csv_parsing",
+        proc_vram_mb == 51.0 and missing_vram_mb is None,
+        f"proc_vram_mb={proc_vram_mb}, missing={missing_vram_mb}",
+    )
+
+    # 11. v0.4.0 performance budget enforcement
+    idle_pass_map = {
+        c["name"]: c["status"]
+        for c in evaluate_v040_budget_checks(
+            mode="idle",
+            summary={
+                "peak_rss_mb": 240.0,
+                "peak_private_dirty_mb": 80.0,
+                "peak_threads": 24,
+                "avg_cpu_pct": 9.9,
+                "idle_steady_avg_cpu_pct": 1.0,
+                "peak_proc_vram_mb": 50.0,
+            },
+        )
+    }
+    idle_fail_map = {
+        c["name"]: c["status"]
+        for c in evaluate_v040_budget_checks(
+            mode="idle",
+            summary={
+                "peak_rss_mb": 261.0,
+                "peak_private_dirty_mb": 86.0,
+                "peak_threads": 29,
+                "avg_cpu_pct": 0.5,
+                "idle_steady_avg_cpu_pct": 2.1,
+                "peak_proc_vram_mb": 76.0,
+            },
+        )
+    }
+    interactive_pass_map = {
+        c["name"]: c["status"]
+        for c in evaluate_v040_budget_checks(
+            mode="interactive",
+            summary={
+                "in_call_baseline_rss_mb": 340.0,
+                "in_call_baseline_proc_vram_mb": 70.0,
+                "sharing_peak_rss_mb": 600.0,
+                "sharing_peak_private_dirty_mb": 200.0,
+            },
+        )
+    }
+    interactive_fail_map = {
+        c["name"]: c["status"]
+        for c in evaluate_v040_budget_checks(
+            mode="interactive",
+            summary={
+                "in_call_baseline_rss_mb": 361.0,
+                "in_call_baseline_proc_vram_mb": 76.0,
+                "sharing_peak_rss_mb": 621.0,
+                "sharing_peak_private_dirty_mb": 221.0,
+            },
+        )
+    }
+    check(
+        "v040_budget_checks_happy_and_fail",
+        bool(idle_pass_map)
+        and all(status == "PASS" for status in idle_pass_map.values())
+        and bool(idle_fail_map)
+        and all(status == "FAIL" for status in idle_fail_map.values())
+        and bool(interactive_pass_map)
+        and all(status == "PASS" for status in interactive_pass_map.values())
+        and bool(interactive_fail_map)
+        and all(status == "FAIL" for status in interactive_fail_map.values()),
+        (
+            f"idle_pass={idle_pass_map}, idle_fail={idle_fail_map}, "
+            f"interactive_pass={interactive_pass_map}, "
+            f"interactive_fail={interactive_fail_map}"
+        ),
+    )
+
+    check(
+        "v040_sharing_private_dirty_budget_check",
+        interactive_pass_map.get(
+            "v040_interactive_sharing_peak_private_dirty_within_budget"
+        )
+        == "PASS"
+        and interactive_fail_map.get(
+            "v040_interactive_sharing_peak_private_dirty_within_budget"
+        )
+        == "FAIL",
+        f"pass={interactive_pass_map.get('v040_interactive_sharing_peak_private_dirty_within_budget')}, "
+        f"fail={interactive_fail_map.get('v040_interactive_sharing_peak_private_dirty_within_budget')}",
+    )
+
+    deferred_tol_snapshot = {"hw_probe_deferred": True}
+    non_deferred_tol_snapshot = {"hw_probe_deferred": False}
+    deferred_tol = resolve_post_share_rss_tolerance_mb(None, deferred_tol_snapshot)
+    non_deferred_tol = resolve_post_share_rss_tolerance_mb(None, non_deferred_tol_snapshot)
+    override_tol = resolve_post_share_rss_tolerance_mb(123.0, deferred_tol_snapshot)
+    check(
+        "post_share_rss_tolerance_deferred_cuda_defaults",
+        deferred_tol == 210.0
+        and non_deferred_tol == 95.0
+        and override_tol == 123.0
+        and resolve_post_share_rss_tolerance_mb(None, {}) == 95.0,
+        (
+            f"deferred={deferred_tol}, non_deferred={non_deferred_tol}, "
+            f"override={override_tol}"
+        ),
+    )
+
+    # 12. False-positive fixes: deferred hw probe, steady-state idle CPU, post-exit baseline PW
+    deferred_check_parsed = new_parsed_state()
+    deferred_check_parsed["t_hw_caps_s"] = 0.25
+    deferred_check_parsed["hw_probe_deferred"] = True
+    deferred_check_parsed["runtime_backends"] = []
+    deferred_check_parsed["encoders"] = ["Nvenc[H264]", "Software[H264, Vp8, Vp9]"]
+    deferred_check_map = {
+        c["name"]: c["status"]
+        for c in evaluate_v030_checks(
+            parsed_snapshot=deferred_check_parsed,
+            post_stop_pw_snapshots=[],
+            post_exit_pw_info=None,
+            expect_screenshare_audio=False,
+            expect_voice_note=False,
+            exit_code=0,
+            sent_signal=None,
+        )
+    }
+    no_prefix_parsed = dict(deferred_check_parsed)
+    no_prefix_parsed["encoders"] = ["Unknown[H264]"]
+    no_prefix_map = {
+        c["name"]: c["status"]
+        for c in evaluate_v030_checks(
+            parsed_snapshot=no_prefix_parsed,
+            post_stop_pw_snapshots=[],
+            post_exit_pw_info=None,
+            expect_screenshare_audio=False,
+            expect_voice_note=False,
+            exit_code=0,
+            sent_signal=None,
+        )
+    }
+    check(
+        "deferred_hw_probe_encoder_capabilities",
+        deferred_check_map.get("encoder_capabilities_valid") == "PASS"
+        and no_prefix_map.get("encoder_capabilities_valid") == "FAIL",
+        f"deferred={deferred_check_map.get('encoder_capabilities_valid')}, "
+        f"no_prefix={no_prefix_map.get('encoder_capabilities_valid')}",
+    )
+
+    steady_samples = [
+        {"phase": "idle", "elapsed_s": 0.0, "cpu_pct": 50.0},
+        {"phase": "idle", "elapsed_s": 0.5, "cpu_pct": 40.0},
+        {"phase": "idle", "elapsed_s": 1.0, "cpu_pct": 30.0},
+        {"phase": "idle", "elapsed_s": 2.0, "cpu_pct": 1.0},
+        {"phase": "idle", "elapsed_s": 2.5, "cpu_pct": 1.0},
+    ]
+    short_idle_samples = [
+        {"phase": "idle", "elapsed_s": 0.0, "cpu_pct": 20.0},
+        {"phase": "idle", "elapsed_s": 0.5, "cpu_pct": 20.0},
+        {"phase": "idle", "elapsed_s": 1.0, "cpu_pct": 2.0},
+        {"phase": "idle", "elapsed_s": 1.5, "cpu_pct": 2.0},
+    ]
+    steady_avg = compute_idle_steady_avg_cpu_pct(steady_samples)
+    short_avg = compute_idle_steady_avg_cpu_pct(short_idle_samples)
+    check(
+        "idle_steady_avg_cpu",
+        steady_avg == 1.0 and short_avg == 2.0,
+        f"steady_avg={steady_avg}, short_avg={short_avg}",
+    )
+
+    check(
+        "post_exit_pipewire_clean_baseline",
+        post_exit_pipewire_clean_passed(0, 2)
+        and post_exit_pipewire_clean_passed(2, 2)
+        and post_exit_pipewire_clean_passed(1, 2)
+        and not post_exit_pipewire_clean_passed(3, 2)
+        and not post_exit_pipewire_clean_passed(1, None)
+        and not post_exit_pipewire_clean_passed(1, 0),
+        "baseline-tolerant post_exit_pipewire_clean",
+    )
+
     passed = sum(1 for _, ok, _ in results if ok)
     total = len(results)
     print(f"[ratrix_live_audit --self-test] {passed}/{total} checks passed")
@@ -1856,6 +2192,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         open_fds = read_proc_fds(proc.pid)
         pw_nodes = count_pipewire_ratrix_nodes(proc.pid)
         gpu_util, gpu_enc, gpu_dec, gpu_vram = sample_nvidia_smi()
+        pss_mb, private_dirty_mb = read_proc_smaps_rollup_mb(proc.pid)
+        proc_vram_mb = sample_nvidia_proc_vram_mb(proc.pid)
 
         samples.append(
             {
@@ -1870,6 +2208,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "gpu_enc_pct": gpu_enc,
                 "gpu_dec_pct": gpu_dec,
                 "gpu_vram_mb": gpu_vram,
+                "pss_mb": pss_mb,
+                "private_dirty_mb": private_dirty_mb,
+                "proc_vram_mb": (
+                    round(proc_vram_mb, 2) if proc_vram_mb is not None else None
+                ),
             }
         )
 
@@ -2051,6 +2394,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         "gpu_enc_pct",
         "gpu_dec_pct",
         "gpu_vram_mb",
+        "pss_mb",
+        "private_dirty_mb",
+        "proc_vram_mb",
     ]
     with csv_path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=csv_fields)
@@ -2112,6 +2458,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     if in_call_baseline_rss_mb is None:
         in_call_baseline_rss_mb = mean_metric("rss_mb", phase_filter="CONNECTING_CALL")
     sharing_peak_rss_mb = max_metric("rss_mb", phase_filter="SHARING_SAMPLING")
+    sharing_peak_private_dirty_mb = max_metric(
+        "private_dirty_mb", phase_filter="SHARING_SAMPLING"
+    )
+
+    def phase_baseline_metric(key: str) -> Optional[float]:
+        vals = [
+            s[key]
+            for s in samples
+            if s["phase"] == "IN_CALL_WAIT_SHARE"
+            and s[key] is not None
+            and (first_share_s is None or s["elapsed_s"] < first_share_s)
+        ]
+        if vals:
+            return round(statistics.mean(vals), 2)
+        return mean_metric(key, phase_filter="CONNECTING_CALL")
+
+    in_call_baseline_private_dirty_mb = phase_baseline_metric("private_dirty_mb")
+    in_call_baseline_proc_vram_mb = phase_baseline_metric("proc_vram_mb")
+    peak_proc_vram_mb = max_metric("proc_vram_mb")
     post_share_rss_mb = (
         cycle_records[-1]["post_share_rss_mb"]
         if cycle_records and cycle_records[-1]["post_share_rss_mb"] is not None
@@ -2220,12 +2585,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"sync_duration_s={sync_duration_s} <= max_sync_secs={args.max_sync_secs}",
         )
     if args.require_nvenc:
-        has_nvenc_backend = any("Nvenc" in b for b in parsed_snapshot["runtime_backends"])
+        has_nvenc_backend = nvenc_runtime_backend_satisfied(parsed_snapshot)
         has_nvenc_h264 = any("Nvenc" in e and "H264" in e for e in parsed_snapshot["encoders"])
         add_check(
             "nvenc_runtime_backend",
             has_nvenc_backend,
-            f"runtime_backends={parsed_snapshot['runtime_backends']}",
+            (
+                f"runtime_backends={parsed_snapshot['runtime_backends']}, "
+                f"hw_probe_deferred={bool(parsed_snapshot.get('hw_probe_deferred'))}, "
+                f"encoders={parsed_snapshot['encoders']}"
+            ),
         )
         add_check(
             "nvenc_h264_encoder",
@@ -2251,7 +2620,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if post_exit_pw_nodes is not None:
         add_check(
             "post_exit_pipewire_clean",
-            post_exit_pw_nodes == 0,
+            post_exit_pipewire_clean_passed(post_exit_pw_nodes, baseline_pw_nodes),
             f"post_exit_pw_ratrix_nodes={post_exit_pw_nodes} (baseline={baseline_pw_nodes})",
         )
 
@@ -2301,10 +2670,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     f"t_first_stop={parsed_snapshot['t_screenshare_stop_completed_s']}s"
                 ),
             )
+            post_share_rss_tolerance_mb = resolve_post_share_rss_tolerance_mb(
+                args.post_share_rss_tolerance_mb, parsed_snapshot
+            )
             rss_recovered, _, rss_detail = evaluate_post_share_rss_recovery(
                 in_call_baseline_rss_mb,
                 stop_1_rss_mb,
-                args.post_share_rss_tolerance_mb,
+                post_share_rss_tolerance_mb,
             )
             add_check(
                 "post_share_rss_recovered",
@@ -2391,6 +2763,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         if initial_rss_mb is not None and final_rss_mb is not None
         else None
     )
+    private_dirty_series = [
+        s["private_dirty_mb"]
+        for s in samples
+        if s["private_dirty_mb"] is not None
+    ]
+    final_private_dirty_mb = private_dirty_series[-1] if private_dirty_series else None
     fd_series = [s["open_fds"] for s in samples if s["open_fds"] is not None]
     initial_open_fds = fd_series[0] if fd_series else None
     final_open_fds = fd_series[-1] if fd_series else None
@@ -2521,10 +2899,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             "rss_delta_mb": rss_delta_mb,
             "in_call_baseline_rss_mb": in_call_baseline_rss_mb,
             "sharing_peak_rss_mb": sharing_peak_rss_mb,
+            "sharing_peak_private_dirty_mb": sharing_peak_private_dirty_mb,
             "stop_1_rss_mb": stop_1_rss_mb,
             "post_share_rss_mb": post_share_rss_mb,
             "cold_init_rss_delta_mb": cold_init_rss_delta_mb,
+            "peak_private_dirty_mb": max_metric("private_dirty_mb"),
+            "final_private_dirty_mb": final_private_dirty_mb,
+            "in_call_baseline_private_dirty_mb": in_call_baseline_private_dirty_mb,
+            "in_call_baseline_proc_vram_mb": in_call_baseline_proc_vram_mb,
+            "peak_proc_vram_mb": peak_proc_vram_mb,
             "avg_cpu_pct": mean_metric("cpu_pct"),
+            "idle_steady_avg_cpu_pct": compute_idle_steady_avg_cpu_pct(samples),
             "peak_cpu_pct": max_metric("cpu_pct"),
             "peak_threads": max_metric("threads"),
             "initial_open_fds": initial_open_fds,
@@ -2553,12 +2938,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         },
         "checks": checks,
     }
+    if args.enforce_v040_budgets:
+        checks.extend(
+            evaluate_v040_budget_checks(
+                mode=mode,
+                summary=report["summary"],
+                max_idle_rss_mb=args.max_idle_rss_mb,
+                max_idle_private_dirty_mb=args.max_idle_private_dirty_mb,
+                max_idle_threads=args.max_idle_threads,
+                max_idle_cpu_pct=args.max_idle_cpu_pct,
+                max_voice_rss_mb=args.max_voice_rss_mb,
+                max_voice_proc_vram_mb=args.max_voice_proc_vram_mb,
+                max_sharing_rss_mb=args.max_sharing_rss_mb,
+                max_sharing_private_dirty_mb=args.max_sharing_private_dirty_mb,
+            )
+        )
     report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     def fmt_secs(val: Optional[float]) -> str:
         return f"{val}s" if val is not None else "N/A"
 
-    print("\n=== Ratrix Live Audit Scorecard (v0.3.0) ===")
+    print("\n=== Ratrix Live Audit Scorecard (v0.4.0) ===")
     print(f"Mode      : {mode}" + (" [local-stack]" if args.local_stack else ""))
     if args.xdg_root:
         print(f"XDG Root  : {Path(args.xdg_root).resolve()}")
@@ -2600,7 +3000,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"RSS Recov : stop_1={stop_1_rss_mb} MB, "
             f"baseline={in_call_baseline_rss_mb} MB, "
             f"cold_init_delta={cold_init_rss_delta_mb} MB "
-            f"(tolerance={args.post_share_rss_tolerance_mb} MB), "
+            f"(tolerance={resolve_post_share_rss_tolerance_mb(args.post_share_rss_tolerance_mb, parsed_snapshot)} MB), "
             f"sharing_peak={sharing_peak_rss_mb} MB, "
             f"post_share={post_share_rss_mb} MB"
         )

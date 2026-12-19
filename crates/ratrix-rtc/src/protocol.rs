@@ -87,6 +87,9 @@ pub enum RtcCommand {
     },
     /// Toggles zero-copy/zero-overhead cloning of local screenshare frames for UI preview.
     SetLocalScreensharePreviewEnabled(bool),
+    /// Enables continuous 20 Hz `MicLevelUpdated` emission while Audio Settings or a mic test
+    /// is visible; when false, only first-frame and gate-open edge updates are emitted.
+    SetMicMeterStreaming(bool),
     SetParticipantVoiceVolume {
         participant_id: String,
         volume: f32,
@@ -121,6 +124,10 @@ pub enum RtcCommand {
         muted: bool,
     },
     DismissError,
+    /// Replaces the actor's host [`ratrix_media::HardwareCapabilities`] once the host has
+    /// lazily reconciled them against the `libwebrtc` runtime encoder list (P01 T1-1), so later
+    /// screenshare validation sees exactly the startup-era reconciled capabilities.
+    UpdateHardwareCapabilities(ratrix_media::HardwareCapabilities),
     Shutdown,
 }
 

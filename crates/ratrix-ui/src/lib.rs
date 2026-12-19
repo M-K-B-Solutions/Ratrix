@@ -18,11 +18,13 @@ pub mod media_assets;
 pub mod mention_autocomplete;
 pub mod modals;
 pub mod quick_jump;
+mod repaint_gate;
 pub mod rtc_bridge;
 pub mod shell;
 pub mod shortcode_autocomplete;
 pub mod style;
 pub mod timeline_state;
+mod typing_idle;
 pub mod views;
 
 pub use desktop_bridge::{

@@ -33,7 +33,7 @@ zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
-ksni = "0.3"
+ksni = { version = "0.3", default-features = false, features = ["async-io"] }
 notify-rust = { version = "4.11", default-features = false, features = ["z-with-tokio"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

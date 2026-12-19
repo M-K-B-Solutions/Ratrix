@@ -2526,8 +2526,13 @@ def run_auto_checks(stack: LocalTestStack) -> int:
         ]
         if stack.args.require_nvenc:
             audit_cmd.append("--require-nvenc")
+        ab = ratrix_ab_overrides_for(stack)
         print(f"[auto] Running isolated Ratrix audit: {' '.join(audit_cmd)}", flush=True)
-        audit_res = subprocess.run(audit_cmd, check=False)
+        audit_res = subprocess.run(
+            wrap_ratrix_command(audit_cmd, ab),
+            env=apply_ratrix_env_overlay(dict(os.environ), ab),
+            check=False,
+        )
         report_file = stack.layout["audit_dir"] / "report.json"
         audit_detail = f"exit={audit_res.returncode}"
         if report_file.exists():
@@ -2559,6 +2564,107 @@ def run_auto_checks(stack: LocalTestStack) -> int:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Ratrix process A/B overrides (P01 allocator / THP experiments, zero code edits)
+# ---------------------------------------------------------------------------
+
+_RATRIX_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Keys that would break the isolation invariant (never touch the real ~/.config/ratrix).
+PROTECTED_RATRIX_ENV_KEYS = frozenset(
+    {
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "RATRIX_STORE_DIR",
+        "RATRIX_CACHE_DIR",
+    }
+)
+PR_SET_THP_DISABLE = 41
+# prctl(PR_SET_THP_DISABLE) survives fork+execve, so the wrapped process (and only its subtree)
+# runs with transparent huge pages disabled regardless of the system-wide THP mode.
+THP_OFF_EXEC_SNIPPET = (
+    "import ctypes, os, sys\n"
+    "libc = ctypes.CDLL(None, use_errno=True)\n"
+    f"if libc.prctl({PR_SET_THP_DISABLE}, 1, 0, 0, 0) != 0:\n"
+    "    raise SystemExit('prctl(PR_SET_THP_DISABLE) failed: errno=%d' % ctypes.get_errno())\n"
+    "os.execvp(sys.argv[1], sys.argv[1:])\n"
+)
+
+
+@dataclass(frozen=True)
+class RatrixAbOverrides:
+    """Environment overlay + argv wrapper applied only to the launched Ratrix (or audit) process."""
+
+    env: Dict[str, str] = field(default_factory=dict)
+    wrapper: Tuple[str, ...] = ()
+
+    def is_empty(self) -> bool:
+        return not self.env and not self.wrapper
+
+    def describe(self) -> str:
+        if self.is_empty():
+            return "none (default)"
+        parts = [f"{k}={v}" for k, v in sorted(self.env.items())]
+        if self.wrapper:
+            parts.append("THP disabled (prctl PR_SET_THP_DISABLE)")
+        return ", ".join(parts)
+
+
+def parse_ratrix_env_pairs(pairs: Sequence[str]) -> Dict[str, str]:
+    """Parse repeatable --ratrix-env KEY=VAL values; reject malformed, duplicate or isolation keys."""
+    out: Dict[str, str] = {}
+    for raw in pairs:
+        key, sep, value = raw.partition("=")
+        if not sep or not _RATRIX_ENV_KEY_RE.match(key):
+            raise ValueError(f"--ratrix-env expects KEY=VAL, got {raw!r}")
+        if key in PROTECTED_RATRIX_ENV_KEYS:
+            raise ValueError(f"--ratrix-env must not override isolation variable {key}")
+        if key in out:
+            raise ValueError(f"--ratrix-env sets {key} more than once")
+        out[key] = value
+    return out
+
+
+def build_ratrix_ab_overrides(
+    env_pairs: Sequence[str] = (),
+    ld_preload: Optional[str] = None,
+    thp_off: bool = False,
+    path_exists: Callable[[str], bool] = os.path.exists,
+    python_exe: str = sys.executable,
+) -> RatrixAbOverrides:
+    """Validate A/B flags into an env overlay and an optional THP-off exec wrapper."""
+    env = parse_ratrix_env_pairs(env_pairs)
+    if ld_preload is not None:
+        if "LD_PRELOAD" in env:
+            raise ValueError("use either --ratrix-ld-preload or --ratrix-env LD_PRELOAD=..., not both")
+        if not os.path.isabs(ld_preload) or not path_exists(ld_preload):
+            raise ValueError(f"--ratrix-ld-preload must be an existing absolute path, got {ld_preload!r}")
+        env["LD_PRELOAD"] = ld_preload
+    wrapper: Tuple[str, ...] = (python_exe, "-I", "-c", THP_OFF_EXEC_SNIPPET) if thp_off else ()
+    return RatrixAbOverrides(env=env, wrapper=wrapper)
+
+
+def apply_ratrix_env_overlay(base_env: Dict[str, str], overrides: RatrixAbOverrides) -> Dict[str, str]:
+    """Return a copy of base_env with the overlay applied (LD_PRELOAD is prepended, not replaced)."""
+    env = dict(base_env)
+    for key, value in overrides.env.items():
+        if key == "LD_PRELOAD" and env.get("LD_PRELOAD"):
+            env[key] = f"{value}:{env['LD_PRELOAD']}"
+        else:
+            env[key] = value
+    return env
+
+
+def wrap_ratrix_command(cmd: Sequence[str], overrides: RatrixAbOverrides) -> List[str]:
+    return [*overrides.wrapper, *cmd]
+
+
+def ratrix_ab_overrides_for(stack: "LocalTestStack") -> RatrixAbOverrides:
+    return getattr(stack.args, "ratrix_ab", None) or RatrixAbOverrides()
+
+
 def print_interactive_banner(stack: LocalTestStack) -> None:
     alice = stack.accounts["alice"]
     bob = stack.accounts["bob"]
@@ -2577,6 +2683,7 @@ def print_interactive_banner(stack: LocalTestStack) -> None:
     print("-" * 78)
     print(f"  LiveKit SFU               : {stack.livekit_url}  (JWT focus: {stack.jwt_service_url})")
     print(f"  Isolated XDG Root         : {stack.layout['xdg_root']}")
+    print(f"  Ratrix A/B Overrides      : {ratrix_ab_overrides_for(stack).describe()}")
     print(f"  Ratrix Diagnostic Log     : {stack.layout['diagnostic_log_path']}")
     print("-" * 78)
     print("  Dual MatrixRTC Test Rooms (both @alice and @bob joined):")
@@ -2609,7 +2716,8 @@ def run_interactive_mode(stack: LocalTestStack) -> int:
         return 1
 
     warn_if_binary_stale(bin_path)
-    iso_env = build_isolated_xdg_env(stack.layout["xdg_root"])
+    ab = ratrix_ab_overrides_for(stack)
+    iso_env = apply_ratrix_env_overlay(build_isolated_xdg_env(stack.layout["xdg_root"]), ab)
     stdout_log_path = stack.layout["ratrix_stdout_log_path"]
     print(
         "[stack] Launching Ratrix directly in manual QA mode (close Ratrix or press Ctrl+C to stop)...",
@@ -2619,7 +2727,7 @@ def run_interactive_mode(stack: LocalTestStack) -> int:
 
     prev_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
     proc = subprocess.Popen(
-        [str(bin_path)],
+        wrap_ratrix_command([str(bin_path)], ab),
         env=iso_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -2691,8 +2799,13 @@ def run_audit_mode(stack: LocalTestStack) -> int:
     if stack.args.expect_voice_note:
         audit_cmd.append("--expect-voice-note")
 
+    ab = ratrix_ab_overrides_for(stack)
     print(f"[stack] Launching interactive audit: {' '.join(audit_cmd)}", flush=True)
-    res = subprocess.run(audit_cmd, check=False)
+    res = subprocess.run(
+        wrap_ratrix_command(audit_cmd, ab),
+        env=apply_ratrix_env_overlay(dict(os.environ), ab),
+        check=False,
+    )
     return int(res.returncode)
 
 
@@ -3500,6 +3613,90 @@ def run_self_test() -> int:
     )
     check("cli_flags_save_logs_keep_temp_binary_audit", cli_ok, "new CLI flags parsed")
 
+    # 35. P01 A/B harness: defaults unchanged, flags parsed, validation, overlay and THP wrapper
+    default_args = parse_args([])
+    default_ab = build_ratrix_ab_overrides(
+        default_args.ratrix_env, default_args.ratrix_ld_preload, default_args.ratrix_thp_off
+    )
+    base = {"PATH": "/usr/bin", "XDG_CONFIG_HOME": "/iso/config"}
+    check(
+        "ratrix_ab_defaults_are_noop",
+        default_ab.is_empty()
+        and apply_ratrix_env_overlay(base, default_ab) == base
+        and wrap_ratrix_command(["/bin/ratrix"], default_ab) == ["/bin/ratrix"],
+        f"default overrides: {default_ab}",
+    )
+    ab_args = parse_args(
+        [
+            "--ratrix-env",
+            "GLIBC_TUNABLES=glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=1048576",
+            "--ratrix-env",
+            "MALLOC_CONF=background_thread:true,narenas:4",
+            "--ratrix-ld-preload",
+            "/usr/lib/libjemalloc.so.2",
+            "--ratrix-thp-off",
+        ]
+    )
+    ab = build_ratrix_ab_overrides(
+        ab_args.ratrix_env,
+        ab_args.ratrix_ld_preload,
+        ab_args.ratrix_thp_off,
+        path_exists=lambda p: p == "/usr/lib/libjemalloc.so.2",
+        python_exe="/usr/bin/python3",
+    )
+    overlaid = apply_ratrix_env_overlay({**base, "LD_PRELOAD": "/opt/existing.so"}, ab)
+    check(
+        "ratrix_ab_flags_build_overlay_and_wrapper",
+        ab.env
+        == {
+            "GLIBC_TUNABLES": "glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=1048576",
+            "MALLOC_CONF": "background_thread:true,narenas:4",
+            "LD_PRELOAD": "/usr/lib/libjemalloc.so.2",
+        }
+        and overlaid["LD_PRELOAD"] == "/usr/lib/libjemalloc.so.2:/opt/existing.so"
+        and overlaid["XDG_CONFIG_HOME"] == "/iso/config"
+        and wrap_ratrix_command(["/bin/ratrix"], ab)
+        == ["/usr/bin/python3", "-I", "-c", THP_OFF_EXEC_SNIPPET, "/bin/ratrix"],
+        f"overlay={ab.env} wrapper={ab.wrapper[:3]}",
+    )
+    rejected = []
+    for bad_pairs, bad_preload in [
+        (["NOEQUALS"], None),
+        (["1BAD=x"], None),
+        (["XDG_CONFIG_HOME=/home/u/.config"], None),
+        (["RATRIX_STORE_DIR=/tmp/x"], None),
+        (["A=1", "A=2"], None),
+        ([], "relative/libjemalloc.so.2"),
+        ([], "/nonexistent/libjemalloc.so.2"),
+        (["LD_PRELOAD=/a.so"], "/usr/lib/libjemalloc.so.2"),
+    ]:
+        try:
+            build_ratrix_ab_overrides(
+                bad_pairs, bad_preload, path_exists=lambda p: p == "/usr/lib/libjemalloc.so.2"
+            )
+            rejected.append(False)
+        except ValueError:
+            rejected.append(True)
+    check("ratrix_ab_rejects_invalid_and_isolation_breaking_flags", all(rejected), f"rejected={rejected}")
+    if sys.platform.startswith("linux") and "THP_enabled" in Path("/proc/self/status").read_text():
+        probe_cmd = [
+            sys.executable,
+            "-I",
+            "-c",
+            "print([l.split()[1] for l in open('/proc/self/status') if l.startswith('THP_enabled')][0])",
+        ]
+        thp_ab = build_ratrix_ab_overrides(thp_off=True)
+        thp_res = subprocess.run(
+            wrap_ratrix_command(probe_cmd, thp_ab), capture_output=True, text=True, check=False
+        )
+        check(
+            "ratrix_ab_thp_off_wrapper_disables_thp_in_child",
+            thp_res.returncode == 0 and thp_res.stdout.strip() == "0",
+            f"rc={thp_res.returncode} stdout={thp_res.stdout.strip()!r} stderr={thp_res.stderr.strip()!r}",
+        )
+    else:
+        check("ratrix_ab_thp_off_wrapper_disables_thp_in_child", True, "skipped: no THP_enabled in /proc")
+
     passed = sum(1 for _, ok, _ in results if ok)
     total = len(results)
     print(f"[local_test_stack --self-test] {passed}/{total} checks passed")
@@ -3665,6 +3862,28 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help=f"Persistent directory to copy diagnostic logs on exit (default: {DEFAULT_SAVE_LOGS_DIR})",
     )
     p.add_argument(
+        "--ratrix-env",
+        action="append",
+        default=[],
+        metavar="KEY=VAL",
+        help="A/B: extra environment variable for the launched Ratrix (repeatable), e.g. "
+        "GLIBC_TUNABLES=glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=1048576. "
+        "Isolation variables (XDG_*, RATRIX_STORE_DIR, RATRIX_CACHE_DIR, HOME) are refused. "
+        "In audit/auto modes the overlay is applied to ratrix_live_audit.py and inherited by Ratrix",
+    )
+    p.add_argument(
+        "--ratrix-ld-preload",
+        default=None,
+        metavar="PATH",
+        help="A/B: absolute path of a shared allocator to LD_PRELOAD into Ratrix, e.g. /usr/lib/libjemalloc.so.2 "
+        "(combine with --ratrix-env MALLOC_CONF=...)",
+    )
+    p.add_argument(
+        "--ratrix-thp-off",
+        action="store_true",
+        help="A/B: launch Ratrix with transparent huge pages disabled via prctl(PR_SET_THP_DISABLE)",
+    )
+    p.add_argument(
         "--self-test",
         action="store_true",
         help="Run offline deterministic self-tests without starting containers",
@@ -3676,6 +3895,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     if args.self_test:
         return run_self_test()
+    try:
+        args.ratrix_ab = build_ratrix_ab_overrides(
+            args.ratrix_env, args.ratrix_ld_preload, args.ratrix_thp_off
+        )
+    except ValueError as exc:
+        print(f"[stack] ERROR: {exc}", file=sys.stderr, flush=True)
+        return 2
+    if not args.ratrix_ab.is_empty():
+        print(f"[stack] Ratrix A/B overrides: {args.ratrix_ab.describe()}", flush=True)
 
     stack = LocalTestStack(args)
 

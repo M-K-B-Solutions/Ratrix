@@ -3,6 +3,7 @@
 use std::{
     ffi::OsString,
     fmt,
+    fs::{File, OpenOptions, TryLockError},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -100,6 +101,58 @@ pub fn resolve_store_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("ratrix")
         .join("session")
+}
+
+const INSTANCE_LOCK_FILENAME: &str = ".ratrix-instance.lock";
+
+/// Error returned when acquiring [`StoreInstanceLock`] fails.
+#[derive(Debug)]
+pub enum InstanceLockError {
+    /// Another Ratrix process already holds the lock for this store directory.
+    AlreadyRunning,
+    /// The lock file could not be created, opened, or locked.
+    Io(std::io::Error),
+}
+
+impl fmt::Display for InstanceLockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyRunning => {
+                f.write_str("another Ratrix instance is already using this store directory")
+            }
+            Self::Io(err) => write!(f, "failed to acquire store directory instance lock: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for InstanceLockError {}
+
+/// Cross-platform exclusive lock held for the lifetime of a process for one `store_dir`.
+///
+/// Uses `std::fs::File::try_lock()` (`flock` on Unix, `LockFileEx` on Windows); distinct
+/// `store_dir` paths (e.g. via `RATRIX_STORE_DIR`) lock independently.
+pub struct StoreInstanceLock {
+    _file: File,
+}
+
+impl StoreInstanceLock {
+    /// Creates `store_dir` if needed and attempts to take the exclusive instance lock.
+    pub fn acquire(store_dir: &Path) -> Result<Self, InstanceLockError> {
+        std::fs::create_dir_all(store_dir).map_err(InstanceLockError::Io)?;
+        let lock_path = store_dir.join(INSTANCE_LOCK_FILENAME);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(InstanceLockError::Io)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(TryLockError::WouldBlock) => Err(InstanceLockError::AlreadyRunning),
+            Err(TryLockError::Error(err)) => Err(InstanceLockError::Io(err)),
+        }
+    }
 }
 
 /// Derives a deterministic per-store-directory OS keyring account key via FNV-1a 64-bit hash.
@@ -519,6 +572,37 @@ mod tests {
             self.entries.lock().expect("mutex").remove(account_key);
             Ok(())
         }
+    }
+
+    #[test]
+    fn instance_lock_rejects_second_acquire_and_releases_on_drop() {
+        let dir = TempDir::new().expect("tempdir");
+        let store_dir = dir.path().join("session");
+
+        let first = super::StoreInstanceLock::acquire(&store_dir).expect("first lock");
+        assert!(matches!(
+            super::StoreInstanceLock::acquire(&store_dir),
+            Err(super::InstanceLockError::AlreadyRunning)
+        ));
+
+        drop(first);
+        let _reacquired =
+            super::StoreInstanceLock::acquire(&store_dir).expect("reacquire after drop");
+
+        // Local session reset must never remove or break the instance lock file.
+        super::clean_local_session_store_files(&store_dir);
+        assert!(store_dir.join(super::INSTANCE_LOCK_FILENAME).is_file());
+        assert!(super::StoreInstanceLock::acquire(&store_dir).is_err());
+    }
+
+    #[test]
+    fn instance_locks_on_distinct_store_dirs_are_independent() {
+        let base = TempDir::new().expect("tempdir");
+        let dir_a = base.path().join("store-a");
+        let dir_b = base.path().join("store-b");
+
+        let _lock_a = super::StoreInstanceLock::acquire(&dir_a).expect("lock a");
+        let _lock_b = super::StoreInstanceLock::acquire(&dir_b).expect("lock b");
     }
 
     #[test]

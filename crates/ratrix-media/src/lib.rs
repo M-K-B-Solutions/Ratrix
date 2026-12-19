@@ -31,11 +31,13 @@ pub use audio::{
 };
 pub use channel::{
     frame_channel, try_frame_channel, ChannelClosed, FrameChannelMetrics, FrameReceiver,
-    FrameSender, SendOutcome, TryRecvError, DEFAULT_AUDIO_QUEUE_CAPACITY,
+    FrameSender, RecvTimeoutError, SendOutcome, TryRecvError, DEFAULT_AUDIO_QUEUE_CAPACITY,
     DEFAULT_VIDEO_QUEUE_CAPACITY,
 };
 pub use error::{MediaError, MediaValidationError};
-pub use frame::{PixelFormat, RawVideoFrame, ValidatedFrameLayout, MAX_VIDEO_DIMENSION};
+pub use frame::{
+    FrameBufferRecycler, PixelFormat, RawVideoFrame, ValidatedFrameLayout, MAX_VIDEO_DIMENSION,
+};
 pub use hardware::{
     encoder_tradeoff_description, format_gpu_display_name, format_nvenc_display_name,
     is_virtual_or_pseudo_audio_device, normalize_audio_devices,

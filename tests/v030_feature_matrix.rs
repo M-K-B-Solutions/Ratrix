@@ -1917,7 +1917,7 @@ fn slice6_global_quick_switcher_indexing_filters_ranking_and_voice_activation() 
         device_id: "DEV".to_owned(),
         cross_signing_ready: true,
     });
-    state.spaces = vec![
+    state.spaces = std::sync::Arc::new(vec![
         SpaceItem::synthetic_dm_bucket(vec!["!dm_bob:hs".into()]),
         SpaceItem {
             id: "!ops:hs".into(),
@@ -1926,8 +1926,8 @@ fn slice6_global_quick_switcher_indexing_filters_ranking_and_voice_activation() 
             child_room_ids: vec!["!gen:hs".into(), "!war:hs".into()],
             is_synthetic_dm_bucket: false,
         },
-    ];
-    state.rooms = vec![
+    ]);
+    state.rooms = std::sync::Arc::new(vec![
         RoomItem {
             id: "!dm_bob:hs".into(),
             space_id: SYNTHETIC_DM_SPACE_ID.into(),
@@ -1967,7 +1967,7 @@ fn slice6_global_quick_switcher_indexing_filters_ranking_and_voice_activation() 
             unread_count: 0,
             active_participants: 2,
         },
-    ];
+    ]);
 
     let mut recent = RecentNavHistory::new();
     recent.record_room("!gen:hs");

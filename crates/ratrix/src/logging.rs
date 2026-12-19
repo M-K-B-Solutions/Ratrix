@@ -6,6 +6,7 @@
 
 use std::{
     fs::{self, File, OpenOptions},
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -17,6 +18,12 @@ pub const SESSION_LOG_FILENAME: &str = "ratrix-session.log";
 
 /// Maximum number of session log files retained (1 active + 4 rotated backups).
 pub const MAX_LOG_FILES: usize = 5;
+
+/// Maximum bytes written to the active session log file per process session (16 MiB).
+pub const MAX_SESSION_LOG_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Single marker line written once when the session log hits [`MAX_SESSION_LOG_BYTES`].
+const SESSION_LOG_TRUNCATION_SENTINEL: &[u8] = b"[ratrix: session log truncated at 16 MiB limit]\n";
 
 /// Default `EnvFilter` directive for stdout output when `RUST_LOG` is unset.
 pub const DEFAULT_STDOUT_FILTER: &str =
@@ -163,6 +170,74 @@ pub fn rotate_and_open_session_log(
     ))
 }
 
+/// Size-capped writer for the session log file.
+///
+/// Once `max_bytes` have been accepted it writes a single truncation sentinel line and silently
+/// discards all subsequent writes for the rest of the session.
+pub struct BoundedLogWriter<W: Write> {
+    inner: W,
+    written: u64,
+    max_bytes: u64,
+    sentinel_written: bool,
+}
+
+impl<W: Write> BoundedLogWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self::with_cap(inner, MAX_SESSION_LOG_BYTES)
+    }
+
+    pub fn with_cap(inner: W, max_bytes: u64) -> Self {
+        Self {
+            inner,
+            written: 0,
+            max_bytes,
+            sentinel_written: false,
+        }
+    }
+
+    pub fn into_inner(self) -> W {
+        self.inner
+    }
+
+    fn write_sentinel_once(&mut self) {
+        if self.sentinel_written {
+            return;
+        }
+        self.sentinel_written = true;
+        let _ = self.inner.write_all(SESSION_LOG_TRUNCATION_SENTINEL);
+        let _ = self.inner.flush();
+    }
+}
+
+impl<W: Write> Write for BoundedLogWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.sentinel_written {
+            return Ok(buf.len());
+        }
+        let remaining = self.max_bytes.saturating_sub(self.written);
+        if (buf.len() as u64) <= remaining {
+            let written = self.inner.write(buf)?;
+            self.written += written as u64;
+            if self.written >= self.max_bytes {
+                self.write_sentinel_once();
+            }
+            Ok(written)
+        } else {
+            let allowed = remaining as usize;
+            if allowed > 0 {
+                self.inner.write_all(&buf[..allowed])?;
+                self.written += allowed as u64;
+            }
+            self.write_sentinel_once();
+            Ok(buf.len())
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Initializes dual-layer tracing (`stdout` at `INFO` + non-ANSI session file at `DEBUG`),
 /// honoring `RUST_LOG` overrides for both layers. Never panics if the log file cannot be opened.
 pub fn init_tracing() -> Option<SessionLogPaths> {
@@ -181,7 +256,7 @@ pub fn init_tracing() -> Option<SessionLogPaths> {
             let file_layer = tracing_subscriber::fmt::layer()
                 .with_ansi(false)
                 .with_target(true)
-                .with_writer(Mutex::new(file))
+                .with_writer(Mutex::new(BoundedLogWriter::new(file)))
                 .with_filter(file_filter);
 
             let _ = tracing_subscriber::registry()
@@ -247,6 +322,27 @@ mod tests {
         );
         #[cfg(target_os = "windows")]
         assert_eq!(fallback_home, PathBuf::from("/home/user/ratrix/logs"));
+    }
+
+    #[test]
+    fn bounded_log_writer_caps_size_and_writes_sentinel_once() {
+        let mut writer = BoundedLogWriter::with_cap(Vec::new(), 16);
+        writer.write_all(b"0123456789").expect("first write");
+        writer.write_all(b"abcdefghij").expect("write past cap");
+        writer.write_all(b"discarded").expect("post-cap write");
+        writer.flush().expect("flush");
+
+        let bytes = writer.into_inner();
+        assert_eq!(bytes.len(), 16 + SESSION_LOG_TRUNCATION_SENTINEL.len());
+        assert!(bytes.starts_with(b"0123456789abcdef"));
+        assert!(bytes.ends_with(SESSION_LOG_TRUNCATION_SENTINEL));
+        assert_eq!(
+            bytes
+                .windows(SESSION_LOG_TRUNCATION_SENTINEL.len())
+                .filter(|window| *window == SESSION_LOG_TRUNCATION_SENTINEL)
+                .count(),
+            1
+        );
     }
 
     #[test]

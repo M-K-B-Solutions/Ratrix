@@ -9,10 +9,14 @@ members = [
     "crates/ratrix",
     "tests",
 ]
-exclude = ["vendor/webrtc-sys-build"]
+exclude = [
+    "vendor/webrtc-sys-build",
+    "vendor/gpui_renderer_wgpu",
+    "vendor/gpui_platform_linux",
+]
 
 [workspace.package]
-version = "0.3.3"
+version = "0.4.0"
 edition = "2021"
 description = "Pure-Rust, monochrome Matrix & MatrixRTC desktop client built with GPUI."
 repository = "https://github.com/M-K-B-Solutions/Ratrix"
@@ -92,6 +96,16 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 # patch sanitizes those stubs on Linux before `webrtc-sys` links `static=webrtc`.
 [patch.crates-io]
 webrtc-sys-build = { path = "vendor/webrtc-sys-build" }
+# Lazy CUDA/NVENC/NVDEC probe patch (P08): PeerConnectionFactory construction and voice-only
+# calls never call cuInit()/cuCtxCreate(); CUDA initializes only when a video track starts
+# decoding or encoding, and hardware codec creation falls back cleanly to software.
+# Exact copy of the locked 0.4.0 release; diff documented in vendor/webrtc-sys/RATRIX_PATCH.md.
+webrtc-sys = { path = "vendor/webrtc-sys" }
+# GPUI Linux idle-footprint patches (P02 D-2): Vulkan-first wgpu backend selection with the
+# upstream Vulkan+GL path as fallback, and a 4-thread cap on the background `Worker` pool.
+# Exact copies of the locked 0.3.0 releases; diffs are documented in each crate's RATRIX_PATCH.md.
+gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
 
 [profile.release]
 opt-level = 3

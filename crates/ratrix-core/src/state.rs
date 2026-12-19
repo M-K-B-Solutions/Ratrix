@@ -6,6 +6,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -42,6 +43,15 @@ use crate::{
 };
 
 pub const REMOTE_TYPING_EXPIRY_TTL: Duration = Duration::from_secs(35);
+/// Maximum number of events retained in the active room's live timeline before
+/// trimming the oldest non-protected items from the front.
+pub const MAX_ACTIVE_TIMELINE_ITEMS: usize = 1000;
+/// Number of recently visited inactive rooms whose trimmed timelines stay warm.
+pub const MAX_WARM_INACTIVE_TIMELINES: usize = 5;
+/// Number of newest items retained when trimming an inactive warm timeline.
+pub const INACTIVE_TIMELINE_KEEP_ITEMS: usize = 100;
+/// Backward pagination page size used when reloading an evicted room timeline.
+pub const EVICTED_TIMELINE_RELOAD_LIMIT: u16 = 50;
 pub const INCOMING_CALL_DEFAULT_LIFETIME_MS: u64 = 60_000;
 pub const MAX_CALL_MEMBER_FUTURE_SKEW_MS: u64 = 30_000;
 pub const MAX_CALL_NOTIFICATION_SENDER_TS_SKEW_MS: u64 = 20_000;
@@ -203,22 +213,24 @@ pub struct AppState {
     pub recovery_busy: bool,
     #[serde(default)]
     pub recovery_banner_dismissed: bool,
-    pub spaces: Vec<SpaceItem>,
+    #[serde(with = "crate::arc_serde")]
+    pub spaces: Arc<Vec<SpaceItem>>,
     #[serde(default)]
     pub space_topics: BTreeMap<String, String>,
     #[serde(default)]
     pub space_unjoined_rooms: BTreeMap<String, Vec<SpaceChildPreview>>,
     #[serde(default)]
     pub space_settings: Option<SpaceSettingsSnapshot>,
-    pub rooms: Vec<RoomItem>,
+    #[serde(with = "crate::arc_serde")]
+    pub rooms: Arc<Vec<RoomItem>>,
     #[serde(default)]
     pub dm_peer_statuses: BTreeMap<String, DmPeerStatus>,
-    #[serde(default)]
-    pub room_members: BTreeMap<String, RoomMembersSnapshot>,
+    #[serde(default, with = "crate::arc_serde::map_arc")]
+    pub room_members: Arc<BTreeMap<String, Arc<RoomMembersSnapshot>>>,
     #[serde(default)]
     pub loading_members_room_id: Option<String>,
-    #[serde(default)]
-    pub room_settings: BTreeMap<String, RoomSettingsSnapshot>,
+    #[serde(default, with = "crate::arc_serde::map_arc")]
+    pub room_settings: Arc<BTreeMap<String, Arc<RoomSettingsSnapshot>>>,
     #[serde(default)]
     pub loading_room_settings_id: Option<String>,
     #[serde(default)]
@@ -229,22 +241,25 @@ pub struct AppState {
     pub user_search_results: Vec<UserSearchResult>,
     #[serde(default)]
     pub user_search_loading: bool,
-    pub timelines: BTreeMap<String, RoomTimelineState>,
-    pub room_image_packs: BTreeMap<String, BTreeMap<String, ImagePack>>,
-    pub account_image_packs: BTreeMap<String, ImagePack>,
+    #[serde(with = "crate::arc_serde::map_arc")]
+    pub timelines: Arc<BTreeMap<String, Arc<RoomTimelineState>>>,
+    #[serde(with = "crate::arc_serde::map")]
+    pub room_image_packs: Arc<BTreeMap<String, BTreeMap<String, ImagePack>>>,
+    #[serde(with = "crate::arc_serde::map")]
+    pub account_image_packs: Arc<BTreeMap<String, ImagePack>>,
     pub account_pack_rooms: BTreeMap<String, BTreeSet<String>>,
-    #[serde(default)]
-    pub room_soundboards: BTreeMap<String, BTreeMap<String, SoundboardPack>>,
+    #[serde(default, with = "crate::arc_serde::map")]
+    pub room_soundboards: Arc<BTreeMap<String, BTreeMap<String, SoundboardPack>>>,
     #[serde(default)]
     pub account_soundboard_rooms: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
     pub typing_users: BTreeMap<String, Vec<TypingUser>>,
-    #[serde(default)]
-    pub room_read_states: BTreeMap<String, RoomReadState>,
+    #[serde(default, with = "crate::arc_serde::map_arc")]
+    pub room_read_states: Arc<BTreeMap<String, Arc<RoomReadState>>>,
     #[serde(default)]
     pub room_search: Option<RoomSearchState>,
-    #[serde(default)]
-    pub room_pinned_messages: BTreeMap<String, RoomPinnedSnapshot>,
+    #[serde(default, with = "crate::arc_serde::map_arc")]
+    pub room_pinned_messages: Arc<BTreeMap<String, Arc<RoomPinnedSnapshot>>>,
     #[serde(default)]
     pub loading_pinned_room_id: Option<String>,
     #[serde(default)]
@@ -296,6 +311,12 @@ pub struct AppState {
     local_typing_room_id: Option<String>,
     #[serde(default, skip)]
     typing_updated_at: BTreeMap<String, Instant>,
+    /// Most-recently-visited room IDs (newest first) for inactive timeline bounds.
+    #[serde(default, skip)]
+    room_lru: Vec<String>,
+    /// Rooms whose cached timeline was evicted and must reload on next selection.
+    #[serde(default, skip)]
+    evicted_timeline_rooms: BTreeSet<String>,
 }
 
 impl Default for AppState {
@@ -322,30 +343,30 @@ impl AppState {
             recovery_status: RecoveryStatusSnapshot::default(),
             recovery_busy: false,
             recovery_banner_dismissed: false,
-            spaces: Vec::new(),
+            spaces: Arc::new(Vec::new()),
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
             space_settings: None,
-            rooms: Vec::new(),
+            rooms: Arc::new(Vec::new()),
             dm_peer_statuses: BTreeMap::new(),
-            room_members: BTreeMap::new(),
+            room_members: Arc::new(BTreeMap::new()),
             loading_members_room_id: None,
-            room_settings: BTreeMap::new(),
+            room_settings: Arc::new(BTreeMap::new()),
             loading_room_settings_id: None,
             pending_invites: Vec::new(),
             user_search_query: String::new(),
             user_search_results: Vec::new(),
             user_search_loading: false,
-            timelines: BTreeMap::new(),
-            room_image_packs: BTreeMap::new(),
-            account_image_packs: BTreeMap::new(),
+            timelines: Arc::new(BTreeMap::new()),
+            room_image_packs: Arc::new(BTreeMap::new()),
+            account_image_packs: Arc::new(BTreeMap::new()),
             account_pack_rooms: BTreeMap::new(),
-            room_soundboards: BTreeMap::new(),
+            room_soundboards: Arc::new(BTreeMap::new()),
             account_soundboard_rooms: BTreeMap::new(),
             typing_users: BTreeMap::new(),
-            room_read_states: BTreeMap::new(),
+            room_read_states: Arc::new(BTreeMap::new()),
             room_search: None,
-            room_pinned_messages: BTreeMap::new(),
+            room_pinned_messages: Arc::new(BTreeMap::new()),
             loading_pinned_room_id: None,
             room_notification_modes: BTreeMap::new(),
             room_drafts: BTreeMap::new(),
@@ -376,6 +397,8 @@ impl AppState {
             leaving_room_ids: BTreeSet::new(),
             local_typing_room_id: None,
             typing_updated_at: BTreeMap::new(),
+            room_lru: Vec::new(),
+            evicted_timeline_rooms: BTreeSet::new(),
         }
     }
 
@@ -509,7 +532,7 @@ impl AppState {
         let mut timelines = BTreeMap::new();
         timelines.insert(
             "room-general".to_owned(),
-            RoomTimelineState {
+            Arc::new(RoomTimelineState {
                 items: vec![
                     Self::seed_msg(
                         "msg-1",
@@ -539,7 +562,7 @@ impl AppState {
                 has_more_back: false,
                 loading_back: false,
                 pending_edits: BTreeMap::new(),
-            },
+            }),
         );
 
         Self {
@@ -557,30 +580,30 @@ impl AppState {
             recovery_status: RecoveryStatusSnapshot::default(),
             recovery_busy: false,
             recovery_banner_dismissed: false,
-            spaces,
+            spaces: Arc::new(spaces),
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
             space_settings: None,
-            rooms,
+            rooms: Arc::new(rooms),
             dm_peer_statuses: BTreeMap::new(),
-            room_members: BTreeMap::new(),
+            room_members: Arc::new(BTreeMap::new()),
             loading_members_room_id: None,
-            room_settings: BTreeMap::new(),
+            room_settings: Arc::new(BTreeMap::new()),
             loading_room_settings_id: None,
             pending_invites: Vec::new(),
             user_search_query: String::new(),
             user_search_results: Vec::new(),
             user_search_loading: false,
-            timelines,
-            room_image_packs: BTreeMap::new(),
-            account_image_packs: BTreeMap::new(),
+            timelines: Arc::new(timelines),
+            room_image_packs: Arc::new(BTreeMap::new()),
+            account_image_packs: Arc::new(BTreeMap::new()),
             account_pack_rooms: BTreeMap::new(),
-            room_soundboards: BTreeMap::new(),
+            room_soundboards: Arc::new(BTreeMap::new()),
             account_soundboard_rooms: BTreeMap::new(),
             typing_users: BTreeMap::new(),
-            room_read_states: BTreeMap::new(),
+            room_read_states: Arc::new(BTreeMap::new()),
             room_search: None,
-            room_pinned_messages: BTreeMap::new(),
+            room_pinned_messages: Arc::new(BTreeMap::new()),
             loading_pinned_room_id: None,
             room_notification_modes: BTreeMap::new(),
             room_drafts: BTreeMap::new(),
@@ -611,6 +634,8 @@ impl AppState {
             leaving_room_ids: BTreeSet::new(),
             local_typing_room_id: None,
             typing_updated_at: BTreeMap::new(),
+            room_lru: vec!["room-general".to_owned()],
+            evicted_timeline_rooms: BTreeSet::new(),
         }
     }
 
@@ -657,11 +682,11 @@ impl AppState {
     }
 
     pub fn room_members_for(&self, room_id: &str) -> Option<&RoomMembersSnapshot> {
-        self.room_members.get(room_id)
+        self.room_members.get(room_id).map(Arc::as_ref)
     }
 
     pub fn room_settings_for(&self, room_id: &str) -> Option<&RoomSettingsSnapshot> {
-        self.room_settings.get(room_id)
+        self.room_settings.get(room_id).map(Arc::as_ref)
     }
 
     pub fn space_settings_for(&self, space_id: &str) -> Option<&SpaceSettingsSnapshot> {
@@ -695,6 +720,37 @@ impl AppState {
             .unwrap_or(&[])
     }
 
+    /// Returns remote typing users for `room_id` without mutating state.
+    ///
+    /// Users are considered live until `ttl` has elapsed since the room's last typing update.
+    /// Missing timestamps are treated as live so legacy/synthetic state is never hidden.
+    pub fn active_typing_users_at(
+        &self,
+        room_id: &str,
+        now: Instant,
+        ttl: Duration,
+    ) -> &[TypingUser] {
+        let users = self.typing_users_for(room_id);
+        if users.is_empty() {
+            return users;
+        }
+        match self.typing_updated_at.get(room_id) {
+            Some(&updated_at) if now.saturating_duration_since(updated_at) >= ttl => &[],
+            _ => users,
+        }
+    }
+
+    /// Returns `true` when at least one room has remote typing users older than `ttl`.
+    pub fn has_expired_typing_users(&self, now: Instant, ttl: Duration) -> bool {
+        self.typing_updated_at.iter().any(|(room_id, &updated_at)| {
+            now.saturating_duration_since(updated_at) >= ttl
+                && self
+                    .typing_users
+                    .get(room_id)
+                    .is_some_and(|users| !users.is_empty())
+        })
+    }
+
     /// Prunes remote `typing_users` entries whose last update is at least `ttl` old.
     pub fn prune_expired_typing_users(&mut self, now: Instant, ttl: Duration) -> bool {
         let expired_rooms: Vec<String> = self
@@ -717,11 +773,11 @@ impl AppState {
     }
 
     pub fn room_read_state_for(&self, room_id: &str) -> Option<&RoomReadState> {
-        self.room_read_states.get(room_id)
+        self.room_read_states.get(room_id).map(Arc::as_ref)
     }
 
     pub fn room_pinned_for(&self, room_id: &str) -> Option<&RoomPinnedSnapshot> {
-        self.room_pinned_messages.get(room_id)
+        self.room_pinned_messages.get(room_id).map(Arc::as_ref)
     }
 
     pub fn room_notification_mode_for(&self, room_id: &str) -> RoomNotificationMode {
@@ -809,7 +865,50 @@ impl AppState {
     }
 
     pub fn room_timeline(&self, room_id: &str) -> Option<&RoomTimelineState> {
-        self.timelines.get(room_id)
+        self.timelines.get(room_id).map(Arc::as_ref)
+    }
+
+    /// Mutable access to the shared timeline map (copy-on-write on first mutation).
+    pub fn timelines_mut(&mut self) -> &mut BTreeMap<String, Arc<RoomTimelineState>> {
+        Arc::make_mut(&mut self.timelines)
+    }
+
+    fn timeline_mut_in<'a>(
+        timelines: &'a mut Arc<BTreeMap<String, Arc<RoomTimelineState>>>,
+        room_id: &str,
+    ) -> Option<&'a mut RoomTimelineState> {
+        Arc::make_mut(timelines).get_mut(room_id).map(Arc::make_mut)
+    }
+
+    fn timeline_or_default_mut_in<'a>(
+        timelines: &'a mut Arc<BTreeMap<String, Arc<RoomTimelineState>>>,
+        room_id: &str,
+    ) -> &'a mut RoomTimelineState {
+        let map = Arc::make_mut(timelines);
+        let entry = map
+            .entry(room_id.to_owned())
+            .or_insert_with(|| Arc::new(RoomTimelineState::default()));
+        Arc::make_mut(entry)
+    }
+
+    fn read_state_mut_in<'a>(
+        read_states: &'a mut Arc<BTreeMap<String, Arc<RoomReadState>>>,
+        room_id: &str,
+    ) -> Option<&'a mut RoomReadState> {
+        Arc::make_mut(read_states)
+            .get_mut(room_id)
+            .map(Arc::make_mut)
+    }
+
+    fn read_state_or_default_mut_in<'a>(
+        read_states: &'a mut Arc<BTreeMap<String, Arc<RoomReadState>>>,
+        room_id: &str,
+    ) -> &'a mut RoomReadState {
+        let map = Arc::make_mut(read_states);
+        let entry = map
+            .entry(room_id.to_owned())
+            .or_insert_with(|| Arc::new(RoomReadState::default()));
+        Arc::make_mut(entry)
     }
 
     /// Resolves all inherited MSC2545 image packs, emoticons, and stickers for `room_id`.
@@ -952,7 +1051,7 @@ impl AppState {
 
     fn maybe_freeze_unread_divider(&mut self, room_id: &str, force_if_has_last_read: bool) -> bool {
         let own_user = self.auth.user_id().map(str::to_owned);
-        let Some(rs) = self.room_read_states.get_mut(room_id) else {
+        let Some(rs) = Self::read_state_mut_in(&mut self.room_read_states, room_id) else {
             return false;
         };
         if rs.unread_divider_after_event_id.is_some() {
@@ -1098,13 +1197,15 @@ impl AppState {
                 let prev_room_id = self.active_room_id.clone();
                 let mut effects = Vec::new();
                 if !prev_room_id.is_empty() && prev_room_id != room_id {
-                    if let Some(prev_rs) = self.room_read_states.get_mut(&prev_room_id) {
+                    if let Some(prev_rs) =
+                        Self::read_state_mut_in(&mut self.room_read_states, &prev_room_id)
+                    {
                         prev_rs.unread_divider_after_event_id = None;
                     }
                     if self.local_typing_room_id.as_deref() == Some(prev_room_id.as_str()) {
                         self.local_typing_room_id = None;
                         effects.push(BackendEffect::SetTyping {
-                            room_id: prev_room_id,
+                            room_id: prev_room_id.clone(),
                             typing: false,
                         });
                     }
@@ -1126,10 +1227,14 @@ impl AppState {
                 if self.timeline_loading_room_id.as_deref() != Some(room_id.as_str()) {
                     self.timeline_loading_room_id = None;
                 }
-                if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id) {
+                if let Some(room) = Arc::make_mut(&mut self.rooms)
+                    .iter_mut()
+                    .find(|r| r.id == room_id)
+                {
                     room.unread_count = 0;
                 }
                 self.maybe_freeze_unread_divider(&room_id, target_had_unread);
+                self.handle_room_switch(&prev_room_id, &room_id, &mut effects);
                 self.recompute_e2ee_banner();
                 self.reconcile_loading_toast();
                 ReduceOutcome {
@@ -1817,7 +1922,7 @@ impl AppState {
                     if !room.space_id.is_empty() && room.space_id != SYNTHETIC_DM_SPACE_ID {
                         parent_space_ids.insert(room.space_id.clone());
                     }
-                    for space in &self.spaces {
+                    for space in self.spaces.iter() {
                         if !space.is_synthetic_dm_bucket
                             && space.id != SYNTHETIC_DM_SPACE_ID
                             && space.child_room_ids.iter().any(|id| id == &trimmed_room_id)
@@ -1855,19 +1960,19 @@ impl AppState {
                     }
                 }
                 self.leaving_room_ids.insert(trimmed_room_id.clone());
-                self.rooms.retain(|r| r.id != trimmed_room_id);
+                Arc::make_mut(&mut self.rooms).retain(|r| r.id != trimmed_room_id);
                 self.dm_peer_statuses.remove(&trimmed_room_id);
-                self.room_members.remove(&trimmed_room_id);
+                Arc::make_mut(&mut self.room_members).remove(&trimmed_room_id);
                 if self.loading_members_room_id.as_deref() == Some(trimmed_room_id.as_str()) {
                     self.loading_members_room_id = None;
                 }
-                self.room_settings.remove(&trimmed_room_id);
+                Arc::make_mut(&mut self.room_settings).remove(&trimmed_room_id);
                 if self.loading_room_settings_id.as_deref() == Some(trimmed_room_id.as_str()) {
                     self.loading_room_settings_id = None;
                 }
                 self.typing_users.remove(&trimmed_room_id);
-                self.room_read_states.remove(&trimmed_room_id);
-                self.room_pinned_messages.remove(&trimmed_room_id);
+                Arc::make_mut(&mut self.room_read_states).remove(&trimmed_room_id);
+                Arc::make_mut(&mut self.room_pinned_messages).remove(&trimmed_room_id);
                 self.room_notification_modes.remove(&trimmed_room_id);
                 self.room_drafts.remove(&trimmed_room_id);
                 if self.loading_pinned_room_id.as_deref() == Some(trimmed_room_id.as_str()) {
@@ -1883,7 +1988,7 @@ impl AppState {
                 if self.local_typing_room_id.as_deref() == Some(trimmed_room_id.as_str()) {
                     self.local_typing_room_id = None;
                 }
-                for space in &mut self.spaces {
+                for space in Arc::make_mut(&mut self.spaces).iter_mut() {
                     space.child_room_ids.retain(|id| id != &trimmed_room_id);
                 }
                 if self.active_room_id == trimmed_room_id {
@@ -2218,7 +2323,7 @@ impl AppState {
                 )
             }
             CoreCommand::PaginateBack { room_id, limit } => {
-                let tl = self.timelines.entry(room_id.clone()).or_default();
+                let tl = Self::timeline_or_default_mut_in(&mut self.timelines, &room_id);
                 if tl.loading_back {
                     return ReduceOutcome::noop();
                 }
@@ -2302,7 +2407,7 @@ impl AppState {
                 if self.local_typing_room_id.as_deref() == Some(room_id.as_str()) {
                     self.local_typing_room_id = None;
                 }
-                if let Some(rs) = self.room_read_states.get_mut(&room_id) {
+                if let Some(rs) = Self::read_state_mut_in(&mut self.room_read_states, &room_id) {
                     rs.unread_divider_after_event_id = None;
                 }
 
@@ -2346,7 +2451,7 @@ impl AppState {
                     let resolved = self.resolved_packs_for_room(&room_id);
                     render_safe_matrix_html(&body, &resolved.emoticons)
                 };
-                if let Some(tl) = self.timelines.get_mut(&room_id) {
+                if let Some(tl) = Self::timeline_mut_in(&mut self.timelines, &room_id) {
                     if let Some(item) = tl.items.iter_mut().find(|item| {
                         item.event_id == message_id
                             && matches!(item.delivery, DeliveryState::Failed { .. })
@@ -2373,7 +2478,7 @@ impl AppState {
                 room_id,
                 message_id,
             } => {
-                let Some(tl) = self.timelines.get_mut(&room_id) else {
+                let Some(tl) = Self::timeline_mut_in(&mut self.timelines, &room_id) else {
                     return ReduceOutcome::noop();
                 };
                 let before = tl.items.len();
@@ -2413,7 +2518,7 @@ impl AppState {
                     .map(|(sc, r)| (sc, r.entry.mxc_uri))
                     .collect();
                 let mut state_changed = false;
-                if let Some(tl) = self.timelines.get_mut(&room_id) {
+                if let Some(tl) = Self::timeline_mut_in(&mut self.timelines, &room_id) {
                     if let Some(target) =
                         tl.items.iter_mut().find(|i| i.event_id == target_event_id)
                     {
@@ -2467,7 +2572,7 @@ impl AppState {
             } => {
                 let own_user = self.auth.user_id().map(str::to_owned);
                 let mut state_changed = false;
-                if let Some(tl) = self.timelines.get_mut(&room_id) {
+                if let Some(tl) = Self::timeline_mut_in(&mut self.timelines, &room_id) {
                     if let Some(target) =
                         tl.items.iter_mut().find(|i| i.event_id == target_event_id)
                     {
@@ -2707,12 +2812,16 @@ impl AppState {
                         })
                     });
 
-                let entry = self.room_read_states.entry(trimmed.clone()).or_default();
+                let entry =
+                    Self::read_state_or_default_mut_in(&mut self.room_read_states, &trimmed);
                 entry.unread_divider_after_event_id = None;
                 if let Some(ref eid) = effective_event_id {
                     entry.last_read_event_id = Some(eid.clone());
                 }
-                if let Some(room) = self.rooms.iter_mut().find(|r| r.id == trimmed) {
+                if let Some(room) = Arc::make_mut(&mut self.rooms)
+                    .iter_mut()
+                    .find(|r| r.id == trimmed)
+                {
                     room.unread_count = 0;
                 }
                 ReduceOutcome::with_effect(
@@ -3073,7 +3182,7 @@ impl AppState {
                 pack.default_usage = usage;
                 if pack.images.is_empty() {
                     // Matrix v1.19 `m.room.image_pack` requires at least one image or we keep it locally staged until first upload.
-                    self.room_image_packs
+                    Arc::make_mut(&mut self.room_image_packs)
                         .entry(target_id)
                         .or_default()
                         .insert(state_key, pack);
@@ -3097,7 +3206,7 @@ impl AppState {
                     .get(&target_id)
                     .and_then(|m| m.get(&state_key))
                     .is_some_and(|p| !p.images.is_empty());
-                if let Some(map) = self.room_image_packs.get_mut(&target_id) {
+                if let Some(map) = Arc::make_mut(&mut self.room_image_packs).get_mut(&target_id) {
                     map.remove(&state_key);
                 }
                 if had_entries {
@@ -3667,29 +3776,31 @@ impl AppState {
                 self.recovery_busy = false;
                 self.recovery_banner_dismissed = false;
                 self.active_verification = None;
-                self.spaces.clear();
+                Arc::make_mut(&mut self.spaces).clear();
                 self.space_topics.clear();
                 self.space_unjoined_rooms.clear();
-                self.rooms.clear();
+                Arc::make_mut(&mut self.rooms).clear();
                 self.dm_peer_statuses.clear();
-                self.room_members.clear();
+                Arc::make_mut(&mut self.room_members).clear();
                 self.loading_members_room_id = None;
-                self.room_settings.clear();
+                Arc::make_mut(&mut self.room_settings).clear();
                 self.loading_room_settings_id = None;
                 self.pending_invites.clear();
                 self.user_search_query.clear();
                 self.user_search_results.clear();
                 self.user_search_loading = false;
-                self.timelines.clear();
-                self.room_image_packs.clear();
-                self.account_image_packs.clear();
+                Arc::make_mut(&mut self.timelines).clear();
+                self.room_lru.clear();
+                self.evicted_timeline_rooms.clear();
+                Arc::make_mut(&mut self.room_image_packs).clear();
+                Arc::make_mut(&mut self.account_image_packs).clear();
                 self.account_pack_rooms.clear();
-                self.room_soundboards.clear();
+                Arc::make_mut(&mut self.room_soundboards).clear();
                 self.account_soundboard_rooms.clear();
                 self.typing_users.clear();
-                self.room_read_states.clear();
+                Arc::make_mut(&mut self.room_read_states).clear();
                 self.room_search = None;
-                self.room_pinned_messages.clear();
+                Arc::make_mut(&mut self.room_pinned_messages).clear();
                 self.loading_pinned_room_id = None;
                 self.room_notification_modes.clear();
                 // Preserve persisted `room_drafts` across session restore / establishment.
@@ -3787,16 +3898,18 @@ impl AppState {
                 self.space_unjoined_rooms.clear();
                 self.space_settings = None;
                 self.dm_peer_statuses.clear();
-                self.room_members.clear();
+                Arc::make_mut(&mut self.room_members).clear();
                 self.loading_members_room_id = None;
-                self.room_settings.clear();
+                Arc::make_mut(&mut self.room_settings).clear();
                 self.loading_room_settings_id = None;
                 self.typing_users.clear();
-                self.room_read_states.clear();
+                Arc::make_mut(&mut self.room_read_states).clear();
                 self.room_search = None;
-                self.room_pinned_messages.clear();
+                Arc::make_mut(&mut self.room_pinned_messages).clear();
                 self.loading_pinned_room_id = None;
                 self.room_notification_modes.clear();
+                self.room_lru.clear();
+                self.evicted_timeline_rooms.clear();
                 // Preserve persisted `room_drafts` when login/restore fails so drafts on disk are never wiped.
                 self.account_profile = None;
                 self.account_devices.clear();
@@ -3918,7 +4031,7 @@ impl AppState {
                     .collect();
 
                 let prev_members_len = self.room_members.len();
-                self.room_members
+                Arc::make_mut(&mut self.room_members)
                     .retain(|room_id, _| active_room_ids.contains(room_id.as_str()));
                 let members_pruned = self.room_members.len() != prev_members_len;
                 let loading_members_cleared = self
@@ -3930,7 +4043,7 @@ impl AppState {
                 }
 
                 let prev_settings_len = self.room_settings.len();
-                self.room_settings
+                Arc::make_mut(&mut self.room_settings)
                     .retain(|room_id, _| active_room_ids.contains(room_id.as_str()));
                 let settings_pruned = self.room_settings.len() != prev_settings_len;
                 let loading_settings_cleared = self
@@ -3970,12 +4083,12 @@ impl AppState {
                 let typing_pruned = self.typing_users.len() != prev_typing_len;
 
                 let prev_read_len = self.room_read_states.len();
-                self.room_read_states
+                Arc::make_mut(&mut self.room_read_states)
                     .retain(|room_id, _| active_room_ids.contains(room_id.as_str()));
                 let read_states_pruned = self.room_read_states.len() != prev_read_len;
 
                 let prev_pinned_len = self.room_pinned_messages.len();
-                self.room_pinned_messages
+                Arc::make_mut(&mut self.room_pinned_messages)
                     .retain(|room_id, _| active_room_ids.contains(room_id.as_str()));
                 let pinned_pruned = self.room_pinned_messages.len() != prev_pinned_len;
 
@@ -4082,8 +4195,8 @@ impl AppState {
                 if self.pending_action_status.take().is_some() {
                     changed = true;
                 }
-                if self.spaces != final_spaces {
-                    self.spaces = final_spaces;
+                if self.spaces.as_ref() != &final_spaces {
+                    self.spaces = Arc::new(final_spaces);
                     changed = true;
                 }
                 if self.space_topics != filtered_space_topics {
@@ -4107,8 +4220,8 @@ impl AppState {
                         room.unread_count = 0;
                     }
                 }
-                if self.rooms != rooms {
-                    self.rooms = rooms;
+                if self.rooms.as_ref() != &rooms {
+                    self.rooms = Arc::new(rooms);
                     changed = true;
                 }
                 if self.dm_peer_statuses != filtered_dm_peer_statuses {
@@ -4162,6 +4275,7 @@ impl AppState {
                         if self.active_space_id != pending_space
                             || self.active_room_id != next_room_id
                         {
+                            let prev_room_id = self.active_room_id.clone();
                             self.active_space_id = pending_space;
                             self.active_room_id = next_room_id.clone();
                             self.active_thread_root_id = None;
@@ -4173,12 +4287,14 @@ impl AppState {
                                 self.timeline_loading_room_id = None;
                             }
                             if !next_room_id.is_empty() {
-                                if let Some(room) =
-                                    self.rooms.iter_mut().find(|r| r.id == next_room_id)
+                                if let Some(room) = Arc::make_mut(&mut self.rooms)
+                                    .iter_mut()
+                                    .find(|r| r.id == next_room_id)
                                 {
                                     room.unread_count = 0;
                                 }
                             }
+                            self.handle_room_switch(&prev_room_id, &next_room_id, &mut Vec::new());
                             changed = true;
                         }
                     } else if self.rooms.iter().any(|r| r.id == pending_space) {
@@ -4325,7 +4441,7 @@ impl AppState {
                 }
             }
             BackendEvent::RoomMembersUpdated { room_id, snapshot } => {
-                self.room_members.insert(room_id.clone(), snapshot);
+                Arc::make_mut(&mut self.room_members).insert(room_id.clone(), Arc::new(snapshot));
                 if self.loading_members_room_id.as_deref() == Some(room_id.as_str()) {
                     self.loading_members_room_id = None;
                 }
@@ -4348,7 +4464,7 @@ impl AppState {
                 ReduceOutcome::changed()
             }
             BackendEvent::RoomSettingsUpdated { room_id, snapshot } => {
-                self.room_settings.insert(room_id.clone(), snapshot);
+                Arc::make_mut(&mut self.room_settings).insert(room_id.clone(), Arc::new(snapshot));
                 if self.loading_room_settings_id.as_deref() == Some(room_id.as_str()) {
                     self.loading_room_settings_id = None;
                 }
@@ -4378,8 +4494,8 @@ impl AppState {
                 if !trimmed_room.is_empty() {
                     if valid_space {
                         repair_room_space_assignment(
-                            &mut self.spaces,
-                            &mut self.rooms,
+                            Arc::make_mut(&mut self.spaces).as_mut_slice(),
+                            Arc::make_mut(&mut self.rooms).as_mut_slice(),
                             &trimmed_room,
                             &trimmed_space,
                         );
@@ -4456,8 +4572,8 @@ impl AppState {
                 let parent_space_hint = self.pending_room_parent_space.take();
                 if let Some(parent_sid) = parent_space_hint.as_deref() {
                     repair_room_space_assignment(
-                        &mut self.spaces,
-                        &mut self.rooms,
+                        Arc::make_mut(&mut self.spaces).as_mut_slice(),
+                        Arc::make_mut(&mut self.rooms).as_mut_slice(),
                         &room_id,
                         parent_sid,
                     );
@@ -4506,6 +4622,7 @@ impl AppState {
                         });
                     let next_room_id = first_child_room_id.unwrap_or_default();
                     if self.active_space_id != room_id || self.active_room_id != next_room_id {
+                        let prev_room_id = self.active_room_id.clone();
                         self.active_space_id = room_id.clone();
                         self.active_room_id = next_room_id.clone();
                         self.active_thread_root_id = None;
@@ -4517,11 +4634,14 @@ impl AppState {
                             self.timeline_loading_room_id = None;
                         }
                         if !next_room_id.is_empty() {
-                            if let Some(room) = self.rooms.iter_mut().find(|r| r.id == next_room_id)
+                            if let Some(room) = Arc::make_mut(&mut self.rooms)
+                                .iter_mut()
+                                .find(|r| r.id == next_room_id)
                             {
                                 room.unread_count = 0;
                             }
                         }
+                        self.handle_room_switch(&prev_room_id, &next_room_id, &mut Vec::new());
                         self.recompute_e2ee_banner();
                         changed = true;
                     }
@@ -4600,6 +4720,7 @@ impl AppState {
                     .map(|r| r.space_id.clone())
                 {
                     if self.active_room_id != room_id || self.active_space_id != room_space_id {
+                        let prev_room_id = self.active_room_id.clone();
                         self.active_space_id = room_space_id;
                         self.active_room_id = room_id.clone();
                         self.active_thread_root_id = None;
@@ -4607,14 +4728,19 @@ impl AppState {
                         if self.timeline_loading_room_id.as_deref() != Some(room_id.as_str()) {
                             self.timeline_loading_room_id = None;
                         }
-                        if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id) {
+                        if let Some(room) = Arc::make_mut(&mut self.rooms)
+                            .iter_mut()
+                            .find(|r| r.id == room_id)
+                        {
                             room.unread_count = 0;
                         }
+                        self.handle_room_switch(&prev_room_id, &room_id, &mut Vec::new());
                         changed = true;
                     }
                 } else if self.active_room_id != room_id
                     || self.active_space_id != SYNTHETIC_DM_SPACE_ID
                 {
+                    let prev_room_id = self.active_room_id.clone();
                     self.active_space_id = SYNTHETIC_DM_SPACE_ID.to_owned();
                     self.active_room_id = room_id.clone();
                     self.active_thread_root_id = None;
@@ -4622,6 +4748,7 @@ impl AppState {
                     if self.timeline_loading_room_id.as_deref() != Some(room_id.as_str()) {
                         self.timeline_loading_room_id = None;
                     }
+                    self.handle_room_switch(&prev_room_id, &room_id, &mut Vec::new());
                     changed = true;
                 }
                 if changed {
@@ -4757,7 +4884,8 @@ impl AppState {
                     changed = true;
                 }
                 if let Some(own_eid) = latest_own_main_event_id {
-                    let rs = self.room_read_states.entry(room_id.clone()).or_default();
+                    let rs =
+                        Self::read_state_or_default_mut_in(&mut self.room_read_states, &room_id);
                     if rs.last_read_event_id.as_ref() != Some(&own_eid) {
                         rs.last_read_event_id = Some(own_eid);
                         changed = true;
@@ -4791,7 +4919,7 @@ impl AppState {
                 client_txn_id,
                 event_id,
             } => {
-                let Some(tl) = self.timelines.get_mut(&room_id) else {
+                let Some(tl) = Self::timeline_mut_in(&mut self.timelines, &room_id) else {
                     return ReduceOutcome::noop();
                 };
 
@@ -4830,7 +4958,7 @@ impl AppState {
             } => {
                 let formatted = format_user_facing_error(&error);
                 let mut state_changed = false;
-                if let Some(tl) = self.timelines.get_mut(&room_id) {
+                if let Some(tl) = Self::timeline_mut_in(&mut self.timelines, &room_id) {
                     if let Some(item) = tl.items.iter_mut().find(|i| {
                         i.event_id == client_txn_id
                             || matches!(&i.delivery, DeliveryState::Sending { client_txn_id: txn } if *txn == client_txn_id)
@@ -4857,7 +4985,7 @@ impl AppState {
                 sender,
                 key,
             } => {
-                let Some(tl) = self.timelines.get_mut(&room_id) else {
+                let Some(tl) = Self::timeline_mut_in(&mut self.timelines, &room_id) else {
                     return ReduceOutcome::noop();
                 };
                 let Some(target) = tl.items.iter_mut().find(|i| i.event_id == target_event_id)
@@ -4882,7 +5010,7 @@ impl AppState {
                 sender,
                 key,
             } => {
-                let Some(tl) = self.timelines.get_mut(&room_id) else {
+                let Some(tl) = Self::timeline_mut_in(&mut self.timelines, &room_id) else {
                     return ReduceOutcome::noop();
                 };
                 let Some(target) = tl.items.iter_mut().find(|i| i.event_id == target_event_id)
@@ -4906,7 +5034,7 @@ impl AppState {
                 room_id,
                 target_event_id,
             } => {
-                let Some(tl) = self.timelines.get_mut(&room_id) else {
+                let Some(tl) = Self::timeline_mut_in(&mut self.timelines, &room_id) else {
                     return ReduceOutcome::noop();
                 };
                 tl.pending_edits.remove(&target_event_id);
@@ -4931,7 +5059,7 @@ impl AppState {
                 inline_emotes,
                 edited_ts_ms,
             } => {
-                let tl = self.timelines.entry(room_id).or_default();
+                let tl = Self::timeline_or_default_mut_in(&mut self.timelines, &room_id);
                 if let Some(target) = tl.items.iter_mut().find(|i| i.event_id == target_event_id) {
                     if target.sender != sender
                         || matches!(target.payload, TimelinePayload::Redacted)
@@ -5336,7 +5464,8 @@ impl AppState {
                             })
                     })
                 });
-                let entry = self.room_read_states.entry(room_id).or_default();
+                let entry =
+                    Self::read_state_or_default_mut_in(&mut self.room_read_states, &room_id);
                 let mut changed = false;
 
                 if let Some(eid) = last_read_event_id {
@@ -5431,7 +5560,8 @@ impl AppState {
                 ReduceOutcome::changed()
             }
             BackendEvent::RoomPinnedMessagesUpdated { room_id, snapshot } => {
-                self.room_pinned_messages.insert(room_id.clone(), snapshot);
+                Arc::make_mut(&mut self.room_pinned_messages)
+                    .insert(room_id.clone(), Arc::new(snapshot));
                 if self.loading_pinned_room_id.as_deref() == Some(room_id.as_str()) {
                     self.loading_pinned_room_id = None;
                 }
@@ -5504,7 +5634,9 @@ impl AppState {
             } => {
                 let changed = match pack {
                     Some(p) => {
-                        let map = self.room_image_packs.entry(room_id).or_default();
+                        let map = Arc::make_mut(&mut self.room_image_packs)
+                            .entry(room_id)
+                            .or_default();
                         if map.get(&state_key) == Some(&p) {
                             false
                         } else {
@@ -5512,8 +5644,7 @@ impl AppState {
                             true
                         }
                     }
-                    None => self
-                        .room_image_packs
+                    None => Arc::make_mut(&mut self.room_image_packs)
                         .get_mut(&room_id)
                         .is_some_and(|map| map.remove(&state_key).is_some()),
                 };
@@ -5529,11 +5660,13 @@ impl AppState {
                         if self.account_image_packs.get(&state_key) == Some(&p) {
                             false
                         } else {
-                            self.account_image_packs.insert(state_key, p);
+                            Arc::make_mut(&mut self.account_image_packs).insert(state_key, p);
                             true
                         }
                     }
-                    None => self.account_image_packs.remove(&state_key).is_some(),
+                    None => Arc::make_mut(&mut self.account_image_packs)
+                        .remove(&state_key)
+                        .is_some(),
                 };
                 if changed {
                     ReduceOutcome::changed()
@@ -5555,7 +5688,9 @@ impl AppState {
             } => {
                 let changed = match pack {
                     Some(p) => {
-                        let map = self.room_soundboards.entry(room_id).or_default();
+                        let map = Arc::make_mut(&mut self.room_soundboards)
+                            .entry(room_id)
+                            .or_default();
                         if map.get(&state_key) == Some(&p) {
                             false
                         } else {
@@ -5563,8 +5698,7 @@ impl AppState {
                             true
                         }
                     }
-                    None => self
-                        .room_soundboards
+                    None => Arc::make_mut(&mut self.room_soundboards)
                         .get_mut(&room_id)
                         .is_some_and(|map| map.remove(&state_key).is_some()),
                 };
@@ -5615,7 +5749,10 @@ impl AppState {
                     }
                     changed = true;
                 }
-                if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id) {
+                if let Some(room) = Arc::make_mut(&mut self.rooms)
+                    .iter_mut()
+                    .find(|r| r.id == room_id)
+                {
                     if room.active_participants != members.len() {
                         room.active_participants = members.len();
                         changed = true;
@@ -5762,7 +5899,7 @@ impl AppState {
                     self.pending_room_parent_space = None;
                 }
                 if let Some(loading_room) = self.timeline_loading_room_id.take() {
-                    if let Some(tl) = self.timelines.get_mut(&loading_room) {
+                    if let Some(tl) = Self::timeline_mut_in(&mut self.timelines, &loading_room) {
                         tl.loading_back = false;
                     }
                 }
@@ -5782,6 +5919,121 @@ impl AppState {
         }
     }
 
+    fn timeline_item_is_optimistic(item: &TimelineEventItem) -> bool {
+        matches!(
+            item.delivery,
+            DeliveryState::Sending { .. } | DeliveryState::Failed { .. }
+        )
+    }
+
+    fn timeline_has_optimistic_items(tl: &RoomTimelineState) -> bool {
+        tl.items.iter().any(Self::timeline_item_is_optimistic)
+    }
+
+    /// Drops the oldest non-optimistic items until at most `keep_items` remain.
+    /// Optimistic (`Sending` / `Failed`) items are always preserved.
+    fn trim_timeline_items(items: &mut Vec<TimelineEventItem>, keep_items: usize) -> bool {
+        if items.len() <= keep_items {
+            return false;
+        }
+        let mut to_drop = items.len() - keep_items;
+        let mut kept = Vec::with_capacity(items.len());
+        for item in items.drain(..) {
+            if to_drop > 0 && !Self::timeline_item_is_optimistic(&item) {
+                to_drop -= 1;
+                continue;
+            }
+            kept.push(item);
+        }
+        *items = kept;
+        true
+    }
+
+    fn record_room_visit(&mut self, room_id: &str) {
+        if room_id.is_empty() {
+            return;
+        }
+        self.room_lru.retain(|id| id != room_id);
+        self.room_lru.insert(0, room_id.to_owned());
+        let max_lru = MAX_WARM_INACTIVE_TIMELINES + 1;
+        self.room_lru.truncate(max_lru);
+    }
+
+    fn enforce_inactive_timeline_bounds(&mut self) {
+        let active_room_id = self.active_room_id.clone();
+        let warm_rooms: BTreeSet<String> = self
+            .room_lru
+            .iter()
+            .filter(|id| id.as_str() != active_room_id.as_str())
+            .take(MAX_WARM_INACTIVE_TIMELINES)
+            .cloned()
+            .collect();
+        let room_ids: Vec<String> = self.timelines.keys().cloned().collect();
+        let mut evicted = Vec::new();
+        {
+            let map = Arc::make_mut(&mut self.timelines);
+            for room_id in room_ids {
+                if room_id == active_room_id {
+                    continue;
+                }
+                if warm_rooms.contains(&room_id) {
+                    if let Some(tl_arc) = map.get_mut(&room_id) {
+                        let tl = Arc::make_mut(tl_arc);
+                        let protected = !tl.pending_edits.is_empty()
+                            || Self::timeline_has_optimistic_items(tl)
+                            || tl.loading_back;
+                        if !protected
+                            && Self::trim_timeline_items(
+                                &mut tl.items,
+                                INACTIVE_TIMELINE_KEEP_ITEMS,
+                            )
+                        {
+                            tl.has_more_back = true;
+                            Self::rebuild_room_relations(&mut tl.items);
+                        }
+                    }
+                } else {
+                    let protected = map.get(&room_id).is_some_and(|tl| {
+                        !tl.pending_edits.is_empty()
+                            || Self::timeline_has_optimistic_items(tl)
+                            || tl.loading_back
+                    });
+                    if !protected {
+                        map.remove(&room_id);
+                        evicted.push(room_id);
+                    }
+                }
+            }
+        }
+        for room_id in evicted {
+            self.evicted_timeline_rooms.insert(room_id);
+        }
+    }
+
+    fn handle_room_switch(
+        &mut self,
+        prev_room_id: &str,
+        new_room_id: &str,
+        effects: &mut Vec<BackendEffect>,
+    ) {
+        if new_room_id.is_empty() {
+            return;
+        }
+        self.record_room_visit(new_room_id);
+        if self.evicted_timeline_rooms.remove(new_room_id) {
+            let tl = Self::timeline_or_default_mut_in(&mut self.timelines, new_room_id);
+            tl.loading_back = true;
+            self.timeline_loading_room_id = Some(new_room_id.to_owned());
+            effects.push(BackendEffect::PaginateBack {
+                room_id: new_room_id.to_owned(),
+                limit: EVICTED_TIMELINE_RELOAD_LIMIT,
+            });
+        }
+        if prev_room_id != new_room_id {
+            self.enforce_inactive_timeline_bounds();
+        }
+    }
+
     fn select_room_in_space(
         &mut self,
         room_id: &str,
@@ -5793,13 +6045,15 @@ impl AppState {
         }
         let prev_room_id = self.active_room_id.clone();
         if !prev_room_id.is_empty() && prev_room_id != room_id {
-            if let Some(prev_rs) = self.room_read_states.get_mut(&prev_room_id) {
+            if let Some(prev_rs) =
+                Self::read_state_mut_in(&mut self.room_read_states, &prev_room_id)
+            {
                 prev_rs.unread_divider_after_event_id = None;
             }
             if self.local_typing_room_id.as_deref() == Some(prev_room_id.as_str()) {
                 self.local_typing_room_id = None;
                 effects.push(BackendEffect::SetTyping {
-                    room_id: prev_room_id,
+                    room_id: prev_room_id.clone(),
                     typing: false,
                 });
             }
@@ -5818,9 +6072,13 @@ impl AppState {
         if self.timeline_loading_room_id.as_deref() != Some(room_id) {
             self.timeline_loading_room_id = None;
         }
-        if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id) {
+        if let Some(room) = Arc::make_mut(&mut self.rooms)
+            .iter_mut()
+            .find(|r| r.id == room_id)
+        {
             room.unread_count = 0;
         }
+        self.handle_room_switch(&prev_room_id, room_id, effects);
         self.recompute_e2ee_banner();
         true
     }
@@ -5924,7 +6182,8 @@ impl AppState {
                         .map(|mxid| (mxid.clone(), trimmed.to_owned()))
                 })?
             });
-        let tl = self.timelines.entry(room_id.to_owned()).or_default();
+        let is_active_room = self.active_room_id == room_id;
+        let tl = Self::timeline_or_default_mut_in(&mut self.timelines, room_id);
         let mut changed = false;
 
         if prepend_history {
@@ -5974,6 +6233,29 @@ impl AppState {
                     }
                 } else {
                     tl.items.push(item);
+                    changed = true;
+                }
+            }
+            if is_active_room && tl.items.len() > MAX_ACTIVE_TIMELINE_ITEMS {
+                let pending_ids: BTreeSet<&str> =
+                    tl.pending_edits.keys().map(String::as_str).collect();
+                let before = tl.items.len();
+                let mut to_drop = before - MAX_ACTIVE_TIMELINE_ITEMS;
+                let mut dropped = 0usize;
+                let mut kept = Vec::with_capacity(before);
+                for item in tl.items.drain(..) {
+                    let protected = Self::timeline_item_is_optimistic(&item)
+                        || pending_ids.contains(item.event_id.as_str());
+                    if to_drop > 0 && !protected {
+                        to_drop -= 1;
+                        dropped += 1;
+                        continue;
+                    }
+                    kept.push(item);
+                }
+                tl.items = kept;
+                if dropped > 0 {
+                    tl.has_more_back = true;
                     changed = true;
                 }
             }
@@ -6944,14 +7226,14 @@ mod tests {
         let wipe_out = state.reduce_command(CoreCommand::WipePrivateRamCache);
         assert_eq!(wipe_out.effects, vec![BackendEffect::WipePrivateRamCache]);
 
-        state.spaces = vec![SpaceItem {
+        state.spaces = Arc::new(vec![SpaceItem {
             id: "sp1".to_owned(),
             name: "Space".to_owned(),
             code: "SP".to_owned(),
             child_room_ids: vec!["!r1:hs".to_owned(), "!r2:hs".to_owned()],
             is_synthetic_dm_bucket: false,
-        }];
-        state.rooms = vec![
+        }]);
+        state.rooms = Arc::new(vec![
             RoomItem {
                 id: "!r1:hs".to_owned(),
                 space_id: "sp1".to_owned(),
@@ -6978,7 +7260,7 @@ mod tests {
                 is_direct: false,
                 dm_peer_mxid: None,
             },
-        ];
+        ]);
         state.active_space_id = "sp1".to_owned();
         state.active_room_id = "!r1:hs".to_owned();
 
@@ -10564,9 +10846,9 @@ mod tests {
     fn retry_message_decryption_validates_inputs_and_clears_status_on_timeline_diff() {
         let mut state = AppState::empty_logged_out();
         let room_id = "!r1:hs".to_owned();
-        state.timelines.insert(
+        Arc::make_mut(&mut state.timelines).insert(
             room_id.clone(),
-            crate::domain::RoomTimelineState {
+            Arc::new(crate::domain::RoomTimelineState {
                 items: vec![TimelineEventItem {
                     event_id: "$utd-1".to_owned(),
                     room_id: room_id.clone(),
@@ -10589,7 +10871,7 @@ mod tests {
                 has_more_back: false,
                 loading_back: false,
                 pending_edits: BTreeMap::new(),
-            },
+            }),
         );
 
         // Blank room_id rejected
@@ -11258,7 +11540,7 @@ mod tests {
     #[test]
     fn space_settings_commands_and_events_manage_busy_validation_and_sync() {
         let mut state = AppState::empty_logged_out();
-        state.spaces = vec![
+        state.spaces = Arc::new(vec![
             SpaceItem::synthetic_dm_bucket(Vec::new()),
             SpaceItem {
                 id: "!ops:matrix.org".to_owned(),
@@ -11267,7 +11549,7 @@ mod tests {
                 child_room_ids: vec!["!general:matrix.org".to_owned()],
                 is_synthetic_dm_bucket: false,
             },
-        ];
+        ]);
         state
             .space_topics
             .insert("!ops:matrix.org".to_owned(), "Infra".to_owned());
@@ -12548,5 +12830,397 @@ mod tests {
         });
         assert!(state.expire_incoming_call_if_needed(now + 60_000));
         assert!(state.incoming_call.is_none());
+    }
+
+    #[test]
+    fn active_typing_users_at_reads_live_and_expired_without_mutating_state() {
+        use crate::state::{Duration, Instant, REMOTE_TYPING_EXPIRY_TTL};
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::TypingUsersUpdated {
+            room_id: "!r1:hs".to_owned(),
+            users: vec![TypingUser {
+                user_id: "@bob:hs".to_owned(),
+                display_name: "Bob".to_owned(),
+            }],
+        });
+        let before_users = state.typing_users.clone();
+        let before_updated = state.typing_updated_at.clone();
+        let now = Instant::now();
+
+        // Live before the TTL.
+        let live = state.active_typing_users_at(
+            "!r1:hs",
+            now + Duration::from_secs(10),
+            REMOTE_TYPING_EXPIRY_TTL,
+        );
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].user_id, "@bob:hs");
+        assert!(!state
+            .has_expired_typing_users(now + Duration::from_secs(10), REMOTE_TYPING_EXPIRY_TTL));
+
+        // Expired at/after the TTL, hidden from the read helper without mutating AppState.
+        assert!(state
+            .active_typing_users_at(
+                "!r1:hs",
+                now + REMOTE_TYPING_EXPIRY_TTL,
+                REMOTE_TYPING_EXPIRY_TTL,
+            )
+            .is_empty());
+        assert!(state
+            .has_expired_typing_users(now + REMOTE_TYPING_EXPIRY_TTL, REMOTE_TYPING_EXPIRY_TTL));
+        assert_eq!(state.typing_users, before_users);
+        assert_eq!(state.typing_updated_at, before_updated);
+        assert_eq!(state.typing_users_for("!r1:hs").len(), 1);
+
+        // Unknown room is always empty and never marks any other room expired.
+        assert!(state
+            .active_typing_users_at("!missing:hs", now, REMOTE_TYPING_EXPIRY_TTL)
+            .is_empty());
+    }
+
+    fn timeline_state_for_test(room_ids: &[&str]) -> AppState {
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            homeserver_url: "https://hs".to_owned(),
+            user_id: "@me:hs".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: true,
+        }));
+        let rooms: Vec<RoomItem> = room_ids
+            .iter()
+            .map(|rid| RoomItem {
+                id: (*rid).to_owned(),
+                space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                name: (*rid).to_owned(),
+                topic: String::new(),
+                kind: RoomKind::Text,
+                is_direct: false,
+                dm_peer_mxid: None,
+                is_encrypted: false,
+                is_invited: false,
+                unread_count: 0,
+                active_participants: 0,
+            })
+            .collect();
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms,
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        state
+    }
+
+    fn seed_event(room_id: &str, idx: usize, delivery: DeliveryState) -> TimelineEventItem {
+        TimelineEventItem {
+            event_id: format!("$e{idx}"),
+            room_id: room_id.to_owned(),
+            sender: "@bob:hs".to_owned(),
+            sender_display_name: Some("Bob".to_owned()),
+            timestamp_ms: idx as u64,
+            formatted_time: "00:00:00".to_owned(),
+            payload: TimelinePayload::Text {
+                body: format!("msg {idx}"),
+                inline_emotes: BTreeMap::new(),
+            },
+            in_reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: Vec::new(),
+            is_encrypted: false,
+            delivery,
+            is_edited: false,
+            latest_edit_ts_ms: None,
+        }
+    }
+
+    #[test]
+    fn app_state_arc_fields_serialize_round_trip_identically() {
+        let mut state = timeline_state_for_test(&["!r1:hs", "!r2:hs"]);
+        state.reduce_command(CoreCommand::SelectRoom("!r1:hs".to_owned()));
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!r1:hs".to_owned(),
+            items: vec![
+                seed_event("!r1:hs", 1, DeliveryState::Sent),
+                seed_event("!r1:hs", 2, DeliveryState::Sent),
+            ],
+            prepend_history: false,
+            has_more_back: Some(true),
+        });
+        state.reduce_backend_event(BackendEvent::RoomReadStateUpdated {
+            room_id: "!r1:hs".to_owned(),
+            last_read_event_id: Some("$e1".to_owned()),
+            receipts_by_event: Some(BTreeMap::from([(
+                "$e1".to_owned(),
+                vec![TypingUser {
+                    user_id: "@bob:hs".to_owned(),
+                    display_name: "Bob".to_owned(),
+                }],
+            )])),
+        });
+        let json = serde_json::to_value(&state).expect("serialize AppState");
+        assert!(json.get("timelines").and_then(|v| v.as_object()).is_some());
+        assert!(json.get("rooms").and_then(|v| v.as_array()).is_some());
+        assert!(json.get("spaces").and_then(|v| v.as_array()).is_some());
+        let decoded: AppState = serde_json::from_value(json.clone()).expect("deserialize AppState");
+        assert_eq!(
+            serde_json::to_value(&decoded).expect("re-serialize AppState"),
+            json
+        );
+        assert_eq!(decoded.timelines["!r1:hs"].items.len(), 2);
+        assert!(decoded.timelines["!r1:hs"].has_more_back);
+        assert_eq!(
+            decoded.room_read_states["!r1:hs"]
+                .last_read_event_id
+                .as_deref(),
+            Some("$e1")
+        );
+    }
+
+    #[test]
+    fn app_state_clone_shares_arc_pointers_for_unchanged_collections() {
+        let mut state = timeline_state_for_test(&["!r1:hs", "!r2:hs"]);
+        state.reduce_command(CoreCommand::SelectRoom("!r1:hs".to_owned()));
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!r1:hs".to_owned(),
+            items: vec![seed_event("!r1:hs", 1, DeliveryState::Sent)],
+            prepend_history: false,
+            has_more_back: Some(false),
+        });
+        state.reduce_backend_event(BackendEvent::RoomImagePackUpdated {
+            room_id: "!r1:hs".to_owned(),
+            state_key: "pack".to_owned(),
+            pack: None,
+        });
+        let cloned = state.clone();
+        assert!(Arc::ptr_eq(&state.rooms, &cloned.rooms));
+        assert!(Arc::ptr_eq(&state.spaces, &cloned.spaces));
+        assert!(Arc::ptr_eq(&state.timelines, &cloned.timelines));
+        assert!(Arc::ptr_eq(&state.room_members, &cloned.room_members));
+        assert!(Arc::ptr_eq(
+            &state.room_image_packs,
+            &cloned.room_image_packs
+        ));
+        assert!(Arc::ptr_eq(
+            &state.room_read_states,
+            &cloned.room_read_states
+        ));
+        assert!(Arc::ptr_eq(&state.room_settings, &cloned.room_settings));
+        assert!(Arc::ptr_eq(
+            &state.room_pinned_messages,
+            &cloned.room_pinned_messages
+        ));
+        assert!(Arc::ptr_eq(
+            &state.room_soundboards,
+            &cloned.room_soundboards
+        ));
+        assert!(Arc::ptr_eq(
+            &state.account_image_packs,
+            &cloned.account_image_packs
+        ));
+
+        let mut mutated = state.clone();
+        mutated.reduce_command(CoreCommand::SetRoomDraft {
+            room_id: "!r1:hs".to_owned(),
+            body: "draft".to_owned(),
+            reply_to_event_id: None,
+        });
+        mutated.reduce_command(CoreCommand::SetTyping {
+            room_id: "!r1:hs".to_owned(),
+            typing: true,
+        });
+        assert!(Arc::ptr_eq(&state.rooms, &mutated.rooms));
+        assert!(Arc::ptr_eq(&state.timelines, &mutated.timelines));
+        assert!(Arc::ptr_eq(&state.room_members, &mutated.room_members));
+        assert!(Arc::ptr_eq(
+            &state.room_image_packs,
+            &mutated.room_image_packs
+        ));
+    }
+
+    #[test]
+    fn mutating_one_room_timeline_only_copies_that_rooms_arc() {
+        let mut state = timeline_state_for_test(&["!r1:hs", "!r2:hs", "!r3:hs"]);
+        state.reduce_command(CoreCommand::SelectRoom("!r1:hs".to_owned()));
+        for (idx, room_id) in ["!r1:hs", "!r2:hs", "!r3:hs"].iter().enumerate() {
+            state.reduce_backend_event(BackendEvent::TimelineDiff {
+                room_id: (*room_id).to_owned(),
+                items: vec![seed_event(room_id, idx + 1, DeliveryState::Sent)],
+                prepend_history: false,
+                has_more_back: Some(false),
+            });
+        }
+        let before = state.clone();
+        assert!(Arc::ptr_eq(
+            &before.timelines["!r1:hs"],
+            &state.timelines["!r1:hs"]
+        ));
+        assert!(Arc::ptr_eq(
+            &before.timelines["!r2:hs"],
+            &state.timelines["!r2:hs"]
+        ));
+        assert!(Arc::ptr_eq(
+            &before.timelines["!r3:hs"],
+            &state.timelines["!r3:hs"]
+        ));
+
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!r2:hs".to_owned(),
+            items: vec![seed_event("!r2:hs", 9, DeliveryState::Sent)],
+            prepend_history: false,
+            has_more_back: None,
+        });
+        assert!(Arc::ptr_eq(
+            &before.timelines["!r1:hs"],
+            &state.timelines["!r1:hs"]
+        ));
+        assert!(!Arc::ptr_eq(
+            &before.timelines["!r2:hs"],
+            &state.timelines["!r2:hs"]
+        ));
+        assert!(Arc::ptr_eq(
+            &before.timelines["!r3:hs"],
+            &state.timelines["!r3:hs"]
+        ));
+        assert_eq!(state.timelines["!r2:hs"].items.len(), 2);
+    }
+
+    #[test]
+    fn active_room_timeline_cap_sets_has_more_back_and_preserves_newest_and_unsent() {
+        let mut state = timeline_state_for_test(&["!r1:hs"]);
+        state.reduce_command(CoreCommand::SelectRoom("!r1:hs".to_owned()));
+        let cap = crate::state::MAX_ACTIVE_TIMELINE_ITEMS;
+        let mut items: Vec<TimelineEventItem> = (0..cap + 25)
+            .map(|i| seed_event("!r1:hs", i, DeliveryState::Sent))
+            .collect();
+        let failed = TimelineEventItem {
+            event_id: "local-failed".to_owned(),
+            delivery: DeliveryState::Failed {
+                error: "offline".to_owned(),
+            },
+            ..seed_event("!r1:hs", 0, DeliveryState::Sent)
+        };
+        let sending = TimelineEventItem {
+            event_id: "local-sending".to_owned(),
+            delivery: DeliveryState::Sending {
+                client_txn_id: "txn-1".to_owned(),
+            },
+            ..seed_event("!r1:hs", 0, DeliveryState::Sent)
+        };
+        items.insert(0, failed);
+        items.push(sending);
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!r1:hs".to_owned(),
+            items,
+            prepend_history: false,
+            has_more_back: Some(false),
+        });
+        let tl = state.room_timeline("!r1:hs").expect("timeline");
+        assert!(tl.has_more_back);
+        assert!(tl.items.len() <= cap + 2);
+        assert!(tl.items.iter().any(|i| i.event_id == "local-failed"));
+        assert!(tl.items.iter().any(|i| i.event_id == "local-sending"));
+        assert!(tl
+            .items
+            .iter()
+            .any(|i| i.event_id == format!("$e{}", cap + 24)));
+        assert!(!tl.items.iter().any(|i| i.event_id == "$e0"));
+    }
+
+    #[test]
+    fn room_switching_trims_warm_inactive_and_evicts_beyond_lru_window() {
+        let room_ids: Vec<String> = (0..9).map(|i| format!("!r{i}:hs")).collect();
+        let refs: Vec<&str> = room_ids.iter().map(String::as_str).collect();
+        let mut state = timeline_state_for_test(&refs);
+        let warm = crate::state::MAX_WARM_INACTIVE_TIMELINES;
+        let keep = crate::state::INACTIVE_TIMELINE_KEEP_ITEMS;
+        for room_id in &room_ids {
+            state.reduce_command(CoreCommand::SelectRoom(room_id.clone()));
+            let items: Vec<TimelineEventItem> = (0..keep + 30)
+                .map(|i| seed_event(room_id, i, DeliveryState::Sent))
+                .collect();
+            state.reduce_backend_event(BackendEvent::TimelineDiff {
+                room_id: room_id.clone(),
+                items,
+                prepend_history: false,
+                has_more_back: Some(false),
+            });
+        }
+        // Active room is last visited and remains intact.
+        let active = room_ids[8].clone();
+        let tl_active = state.room_timeline(&active).expect("active timeline");
+        assert_eq!(tl_active.items.len(), keep + 30);
+
+        // Recently visited inactive room is trimmed to keep with has_more_back = true.
+        let warm_recent = &room_ids[7];
+        let tl_warm = state.room_timeline(warm_recent).expect("warm timeline");
+        assert_eq!(tl_warm.items.len(), keep);
+        assert!(tl_warm.has_more_back);
+
+        // Older inactive rooms beyond the warm window are evicted.
+        assert!(state.room_timeline(&room_ids[0]).is_none());
+        assert!(state.evicted_timeline_rooms.contains(&room_ids[0]));
+        assert_eq!(
+            state
+                .timelines
+                .keys()
+                .filter(|k| k.as_str() != active.as_str())
+                .count(),
+            warm
+        );
+
+        // Revisiting an evicted room requests timeline reload cleanly.
+        let out = state.reduce_command(CoreCommand::SelectRoom(room_ids[0].clone()));
+        assert_eq!(
+            out.effects,
+            vec![BackendEffect::PaginateBack {
+                room_id: room_ids[0].clone(),
+                limit: crate::state::EVICTED_TIMELINE_RELOAD_LIMIT,
+            }]
+        );
+        assert_eq!(
+            state.timeline_loading_room_id.as_deref(),
+            Some(room_ids[0].as_str())
+        );
+        assert!(state
+            .room_timeline(&room_ids[0])
+            .is_some_and(|tl| tl.loading_back));
+    }
+
+    #[test]
+    fn inactive_eviction_never_drops_pending_edits_or_optimistic_items() {
+        let room_ids: Vec<String> = (0..8).map(|i| format!("!r{i}:hs")).collect();
+        let refs: Vec<&str> = room_ids.iter().map(String::as_str).collect();
+        let mut state = timeline_state_for_test(&refs);
+        let keep = crate::state::INACTIVE_TIMELINE_KEEP_ITEMS;
+        for room_id in &room_ids {
+            state.reduce_command(CoreCommand::SelectRoom(room_id.clone()));
+            let mut items: Vec<TimelineEventItem> = (0..keep + 10)
+                .map(|i| seed_event(room_id, i, DeliveryState::Sent))
+                .collect();
+            if room_id == &room_ids[0] {
+                items.push(TimelineEventItem {
+                    event_id: "local-failed".to_owned(),
+                    delivery: DeliveryState::Failed {
+                        error: "offline".to_owned(),
+                    },
+                    ..seed_event(room_id, 0, DeliveryState::Sent)
+                });
+            }
+            state.reduce_backend_event(BackendEvent::TimelineDiff {
+                room_id: room_id.clone(),
+                items,
+                prepend_history: false,
+                has_more_back: Some(false),
+            });
+        }
+        assert!(state.room_timeline(&room_ids[0]).is_some());
+        assert!(state
+            .room_timeline(&room_ids[0])
+            .expect("protected room")
+            .items
+            .iter()
+            .any(|i| i.event_id == "local-failed"));
     }
 }
