@@ -7,6 +7,8 @@
 
 #include "NvDecoder/NvDecoder.h"
 #include "Utils/NvCodecUtils.h"
+#include "cuda_context.h"
+#include "nvdec_surface_size.h"
 #include "rtc_base/checks.h"
 #include "rtc_base/logging.h"
 
@@ -24,8 +26,9 @@ static ColorSpace ExtractColorSpaceFromFormat(const CUVIDEOFORMAT& format) {
           format.video_signal_description.video_full_range_flag));
 }
 
-NvidiaH265DecoderImpl::NvidiaH265DecoderImpl(CUcontext context)
-    : cu_context_(context),
+NvidiaH265DecoderImpl::NvidiaH265DecoderImpl()
+    : cuda_context_(nullptr),
+      cu_context_(nullptr),
       decoder_(nullptr),
       is_configured_decoder_(false),
       decoded_complete_callback_(nullptr),
@@ -45,11 +48,18 @@ bool NvidiaH265DecoderImpl::Configure(const Settings& settings) {
     RTC_LOG(LS_ERROR) << "initialization failed: codec type is not H265";
     return false;
   }
-  if (!settings.max_render_resolution().Valid()) {
-    RTC_LOG(LS_ERROR)
-        << "initialization failed on codec_settings width < 0 or height < 0";
+
+  // RATRIX PATCH (v0.4.1): tear down any previous state (including the
+  // previous CudaContext reference) before re-acquiring a fresh one.
+  Release();
+
+  auto* ctx = livekit_ffi::CudaContext::GetInstance();
+  if (!ctx->Initialize()) {
+    RTC_LOG(LS_ERROR) << "initialization failed: CUDA context unavailable";
     return false;
   }
+  cuda_context_ = ctx;
+  cu_context_ = cuda_context_->GetContext();
 
   settings_ = settings;
 
@@ -57,15 +67,30 @@ bool NvidiaH265DecoderImpl::Configure(const Settings& settings) {
   if (!ck(result)) {
     RTC_LOG(LS_ERROR) << "initialization failed on cuCtxSetCurrent result"
                       << result;
+    Release();
     return false;
   }
 
-  int maxWidth = 4096;
-  int maxHeight = 4096;
+  // RATRIX PATCH (v0.4.1): size the NVDEC surface pool from the decoder's
+  // max_render_resolution() hint instead of always allocating a 4096x4096
+  // pool. When the hint is unset, pass 0x0 so NVDEC sizes surfaces to the
+  // incoming stream on the first sequence header.
+  int maxWidth = 0;
+  int maxHeight = 0;
+  ComputeNvdecMaxDimensions(settings, &maxWidth, &maxHeight);
 
-  decoder_ = std::make_unique<NvDecoder>(
-      cu_context_, false, cudaVideoCodec_HEVC, true, false, nullptr, nullptr,
-      false, maxWidth, maxHeight);
+  try {
+    decoder_ = std::make_unique<NvDecoder>(
+        cu_context_, false, cudaVideoCodec_HEVC, true, false, nullptr, nullptr,
+        false, maxWidth, maxHeight);
+  } catch (const NVDECException& e) {
+    RTC_LOG(LS_ERROR) << "Failed to create NvDecoder: " << e.what();
+    Release();
+    return false;
+  }
+  RTC_LOG(LS_INFO) << "NVIDIA H265 NVDEC configured: max surface pool "
+                   << maxWidth << "x" << maxHeight
+                   << " (0 = auto from stream)";
   return true;
 }
 
@@ -79,22 +104,28 @@ int32_t NvidiaH265DecoderImpl::Release() {
   buffer_pool_.Release();
   // RATRIX PATCH (v0.4.1): free the NVDEC decoder (surfaces and CUDA stream)
   // immediately on track detach instead of waiting for destructor teardown.
+  // All CUDA objects must be destroyed before the CudaContext ref is dropped.
   decoder_.reset();
   is_configured_decoder_ = false;
+  if (cuda_context_) {
+    RTC_LOG(LS_INFO) << "NvidiaH265DecoderImpl::Release: releasing CUDA "
+                        "context ref.";
+    cuda_context_->Shutdown();
+    cuda_context_ = nullptr;
+    cu_context_ = nullptr;
+  }
   return WEBRTC_VIDEO_CODEC_OK;
 }
 
 int32_t NvidiaH265DecoderImpl::Decode(const EncodedImage& input_image,
                                       bool /*missing_frames*/,
                                       int64_t /*render_time_ms*/) {
-  CUcontext current;
-  if (!ck(cuCtxGetCurrent(&current))) {
-    RTC_LOG(LS_ERROR) << "decode failed on cuCtxGetCurrent";
+  if (!decoder_ || cu_context_ == nullptr) {
+    RTC_LOG(LS_ERROR) << "decode failed: decoder is not configured";
     return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
   }
-  if (current != cu_context_) {
-    RTC_LOG(LS_ERROR)
-        << "decode failed: current context does not match held context";
+  if (!ck(cuCtxSetCurrent(cu_context_))) {
+    RTC_LOG(LS_ERROR) << "decode failed: cuCtxSetCurrent failed";
     return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
   }
   if (decoded_complete_callback_ == nullptr) {

@@ -234,9 +234,51 @@ int NvDecoder::HandleVideoSequence(CUVIDEOFORMAT *pVideoFormat)
     }
 
     if (m_nWidth && m_nLumaHeight && m_nChromaHeight) {
+        // RATRIX PATCH (v0.4.1): if the incoming stream grew beyond the
+        // surface pool dimensions, ReconfigureDecoder() would throw. Destroy
+        // the old decoder and its output buffers, grow the max dimensions and
+        // fall through to recreate the decoder at the larger size.
+        if (m_hDecoder && ((int)pVideoFormat->coded_width > (int)m_nMaxWidth ||
+                           (int)pVideoFormat->coded_height > (int)m_nMaxHeight)) {
+            CUDA_DRVAPI_CALL(cuCtxPushCurrent(m_cuContext));
+            cuvidDestroyDecoder(m_hDecoder);
+            m_hDecoder = NULL;
+            CUDA_DRVAPI_CALL(cuCtxPopCurrent(NULL));
 
-        // cuvidCreateDecoder() has been called before, and now there's possible config change
-        return ReconfigureDecoder(pVideoFormat);
+            {
+                std::lock_guard<std::mutex> lock(m_mtxVPFrame);
+                for (uint8_t *pFrame : m_vpFrame)
+                {
+                    if (m_bUseDeviceFrame)
+                    {
+                        CUDA_DRVAPI_CALL(cuCtxPushCurrent(m_cuContext));
+                        cuMemFree((CUdeviceptr)pFrame);
+                        CUDA_DRVAPI_CALL(cuCtxPopCurrent(NULL));
+                    }
+                    else
+                    {
+                        delete[] pFrame;
+                    }
+                }
+                m_vpFrame.clear();
+                m_vTimestamp.clear();
+            }
+
+            int alignedWidth = (pVideoFormat->coded_width + 15) & ~15;
+            int alignedHeight = (pVideoFormat->coded_height + 15) & ~15;
+            m_nMaxWidth = std::min(std::max((int)m_nMaxWidth, alignedWidth), 4096);
+            m_nMaxHeight = std::min(std::max((int)m_nMaxHeight, alignedHeight), 4096);
+
+            m_nWidth = 0;
+            m_nLumaHeight = 0;
+            m_nChromaHeight = 0;
+            m_nSurfaceWidth = 0;
+            m_nSurfaceHeight = 0;
+            m_videoFormat = {};
+        } else {
+            // cuvidCreateDecoder() has been called before, and now there's possible config change
+            return ReconfigureDecoder(pVideoFormat);
+        }
     }
 
     // eCodec has been set in the constructor (for parser). Here it's set again for potential correction
@@ -503,7 +545,9 @@ int NvDecoder::setReconfigParams(const Rect *pCropRect, const Dim *pResizeDim)
         }
         else
         {
-            delete pFrame;
+            // RATRIX PATCH (v0.4.1): buffers are allocated with new uint8_t[],
+            // so release them with delete[].
+            delete[] pFrame;
         }
     }
 

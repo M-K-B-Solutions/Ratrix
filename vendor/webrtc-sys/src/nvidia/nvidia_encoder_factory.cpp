@@ -304,16 +304,7 @@ NvidiaVideoEncoderFactory::NvidiaVideoEncoderFactory() {
   // calls cuInit() or ProbeNvencSupport().
 }
 
-NvidiaVideoEncoderFactory::~NvidiaVideoEncoderFactory() {
-  if (cu_context_) {
-    // This ownership model relies on WebRTC releasing encoders before their
-    // owning factory, so the factory lifetime bounds this context reference.
-    RTC_LOG(LS_INFO) << "NvidiaVideoEncoderFactory destroyed; releasing CUDA "
-                        "context.";
-    cu_context_->Shutdown();
-    cu_context_ = nullptr;
-  }
-}
+NvidiaVideoEncoderFactory::~NvidiaVideoEncoderFactory() = default;
 
 namespace {
 
@@ -387,34 +378,27 @@ std::unique_ptr<VideoEncoder> NvidiaVideoEncoderFactory::Create(
       if (format.name == "AV1" && !IsAv1Supported()) {
         return nullptr;
       }
-      if (!cu_context_) {
-        auto* ctx = livekit_ffi::CudaContext::GetInstance();
-        if (!ctx->Initialize()) {
-          RTC_LOG(LS_ERROR) << "Failed to initialize CUDA context.";
-          return nullptr;
-        }
-        cu_context_ = ctx;
-      }
-
+      // RATRIX PATCH (v0.4.1): the factory no longer pins a CUDA context.
+      // Each encoder instance owns its own CudaContext reference from
+      // InitEncode() until Release(). Probe for availability without keeping
+      // the context alive; if initialization succeeds, hand the reference to
+      // the new encoder instance (which will release it on Release()).
       if (format.name == "H264") {
         RTC_LOG(LS_INFO) << "Using NVIDIA HW encoder (NVENC) for H264";
         return std::make_unique<NvidiaH264EncoderImpl>(
-            env, cu_context_->GetContext(), CU_MEMORYTYPE_DEVICE,
-            NV_ENC_BUFFER_FORMAT_IYUV, format);
+            env, CU_MEMORYTYPE_DEVICE, NV_ENC_BUFFER_FORMAT_IYUV, format);
       }
 
       if (format.name == "H265" || format.name == "HEVC") {
         RTC_LOG(LS_INFO) << "Using NVIDIA HW encoder (NVENC) for H265/HEVC";
         return std::make_unique<NvidiaH265EncoderImpl>(
-            env, cu_context_->GetContext(), CU_MEMORYTYPE_DEVICE,
-            NV_ENC_BUFFER_FORMAT_IYUV, format);
+            env, CU_MEMORYTYPE_DEVICE, NV_ENC_BUFFER_FORMAT_IYUV, format);
       }
 
       if (format.name == "AV1") {
         RTC_LOG(LS_INFO) << "Using NVIDIA HW encoder (NVENC) for AV1";
         return std::make_unique<NvidiaAV1EncoderImpl>(
-            env, cu_context_->GetContext(), CU_MEMORYTYPE_DEVICE,
-            NV_ENC_BUFFER_FORMAT_IYUV, format);
+            env, CU_MEMORYTYPE_DEVICE, NV_ENC_BUFFER_FORMAT_IYUV, format);
       }
     }
   }

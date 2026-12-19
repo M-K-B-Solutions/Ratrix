@@ -218,6 +218,7 @@ void CudaContext::Shutdown() {
   }
 
   if (cu_context_) {
+    RTC_LOG(LS_INFO) << "CUDA context refcount reached 0; destroying context.";
     const CUresult result = cuCtxDestroy(cu_context_);
     // NVIDIA documents that cuCtxDestroy() may report an error from an earlier
     // asynchronous launch, so the context state is indeterminate after this

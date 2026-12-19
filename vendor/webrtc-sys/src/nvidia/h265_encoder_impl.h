@@ -18,6 +18,10 @@
 #include "api/video_codecs/scalability_mode.h"
 #include "api/video_codecs/video_encoder.h"
 
+namespace livekit_ffi {
+class CudaContext;
+}
+
 namespace webrtc {
 
 class NvidiaH265EncoderImpl : public VideoEncoder {
@@ -40,7 +44,6 @@ class NvidiaH265EncoderImpl : public VideoEncoder {
 
  public:
   NvidiaH265EncoderImpl(const webrtc::Environment& env,
-                        CUcontext context,
                         CUmemorytype memory_type,
                         NV_ENC_BUFFER_FORMAT nv_format,
                         const SdpVideoFormat& format);
@@ -69,7 +72,8 @@ class NvidiaH265EncoderImpl : public VideoEncoder {
   EncodedImageCallback* encoded_image_callback_ = nullptr;
 
   std::unique_ptr<NvEncoder> encoder_;
-  CUcontext cu_context_;
+  livekit_ffi::CudaContext* cuda_context_ = nullptr;
+  CUcontext cu_context_ = nullptr;
   CUmemorytype cu_memory_type_;
   CUarray cu_scaled_array_;
   NV_ENC_BUFFER_FORMAT nv_format_;

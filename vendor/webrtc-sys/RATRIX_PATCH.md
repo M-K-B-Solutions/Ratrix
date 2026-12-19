@@ -81,6 +81,63 @@ is queried:
     `factory->Create(...)` is non-null, so a runtime NVDEC/CUDA init failure falls through cleanly
     to software decoding.
 
+## v0.4.1 Slice 2A: per-instance `CudaContext` ownership + dynamic NVDEC surface sizing
+
+### Per-instance `CudaContext` reference counting
+
+- `src/nvidia/nvidia_encoder_factory.{h,cpp}` and `src/nvidia/nvidia_decoder_factory.{h,cpp}`
+  - Removed the persistent `cu_context_` member and the factory destructor's `Shutdown()` call.
+    Factories no longer pin a CUDA context for the lifetime of the `PeerConnectionFactory` /
+    call; capability and format-support checks are unchanged (still non-loading probes / cached
+    NVENC probe).
+  - `Create()` constructs encoder/decoder instances without touching `CudaContext`.
+- `src/nvidia/h264_encoder_impl.{h,cpp}`, `src/nvidia/h265_encoder_impl.{h,cpp}`,
+  `src/nvidia/av1_encoder_impl.{h,cpp}`
+  - Constructors no longer take a `CUcontext`; each instance holds
+    `livekit_ffi::CudaContext* cuda_context_` + `CUcontext cu_context_` (both null until init).
+  - `InitEncode()` calls `Release()` first, then acquires its own reference via
+    `CudaContext::GetInstance()->Initialize()` and caches `GetContext()`. Every failure path after
+    acquisition calls `Release()`, so a failed init never leaks a reference.
+  - `Release()` (also called from `~Impl()`) destroys `encoder_` and `cu_scaled_array_` first,
+    then logs `RTC_LOG(LS_INFO)` and calls `cuda_context_->Shutdown()`, nulling both pointers.
+    This makes double-`Shutdown()` (explicit `Release()` followed by destructor) a no-op and lets a
+    reused instance re-acquire a fresh reference on the next `InitEncode()`.
+- `src/nvidia/h264_decoder_impl.{h,cpp}` and `src/nvidia/h265_decoder_impl.{h,cpp}`
+  - Same ownership model: no-arg constructors, acquire in `Configure()` (after an initial
+    `Release()`), release in `Release()` (also called from `~Impl()`) only after
+    `buffer_pool_.Release()` and `decoder_.reset()` have destroyed all CUDA objects.
+  - `Decode()` makes the held context current (`cuCtxSetCurrent`) instead of requiring it to
+    already be current on the calling thread, and returns `UNINITIALIZED` when not configured.
+- `src/nvidia/cuda_context.cpp`
+  - Logs `RTC_LOG(LS_INFO)` when the refcount reaches 0 and `cuCtxDestroy()` is about to run, and
+    keeps the existing log on successful destruction, so context teardown timing is visible in
+    live logs.
+
+### Dynamic `NvDecoder` surface pool sizing
+
+- `src/nvidia/nvdec_surface_size.h` (new)
+  - `ComputeNvdecMaxDimensions(settings, &w, &h)` derives the NVDEC max surface dimensions from
+    `VideoDecoder::Settings::max_render_resolution()`, aligned up to a multiple of 16 and clamped
+    to `[640, 4096] x [360, 4096]`. When the hint is unset it returns `0x0`, letting NVDEC size
+    the surface pool to the incoming stream on the first sequence header instead of always
+    allocating a 4096x4096 pool (~25 MB per surface).
+- `src/nvidia/h264_decoder_impl.cpp` and `src/nvidia/h265_decoder_impl.cpp`
+  - `Configure()` uses `ComputeNvdecMaxDimensions()` instead of the hardcoded `4096x4096`; the
+    previous `max_render_resolution().Valid()` rejection was removed since `0x0` (auto) is now
+    valid.
+
+### Mid-stream upscale handling in `NvDecoder`
+
+- `src/nvidia/NvCodec/NvCodec/NvDecoder/NvDecoder.cpp`
+  - `HandleVideoSequence()`: when the decoder already exists and the incoming coded width/height
+    exceeds `m_nMaxWidth` / `m_nMaxHeight` (where `ReconfigureDecoder()` would throw
+    `NVDECException`), the old decoder and its output buffers are destroyed inside the CUDA
+    context, `m_nMaxWidth` / `m_nMaxHeight` are grown to the aligned incoming size (capped at
+    4096), and the function falls through to `cuvidCreateDecoder()` to recreate the decoder at
+    the larger dimensions. Same-or-smaller changes still go through `ReconfigureDecoder()`.
+  - `setReconfigParams()`: host output buffers allocated with `new uint8_t[]` are now freed with
+    `delete[]` (previously `delete`, a mismatched deallocation).
+
 ## Windows / non-CUDA builds
 
 All modified `src/nvidia/*` files are compiled only under `USE_NVIDIA_VIDEO_CODEC` (Linux with

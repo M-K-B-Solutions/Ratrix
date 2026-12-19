@@ -17,6 +17,10 @@
 #include "api/video_codecs/video_encoder.h"
 #include "modules/video_coding/svc/scalable_video_controller_no_layering.h"
 
+namespace livekit_ffi {
+class CudaContext;
+}
+
 namespace webrtc {
 
 class NvidiaAV1EncoderImpl : public VideoEncoder {
@@ -39,7 +43,6 @@ class NvidiaAV1EncoderImpl : public VideoEncoder {
 
  public:
   NvidiaAV1EncoderImpl(const webrtc::Environment& env,
-                       CUcontext context,
                        CUmemorytype memory_type,
                        NV_ENC_BUFFER_FORMAT nv_format,
                        const SdpVideoFormat& format);
@@ -69,7 +72,8 @@ class NvidiaAV1EncoderImpl : public VideoEncoder {
   EncodedImageCallback* encoded_image_callback_ = nullptr;
 
   std::unique_ptr<NvEncoder> encoder_;
-  const CUcontext cu_context_;
+  livekit_ffi::CudaContext* cuda_context_ = nullptr;
+  CUcontext cu_context_ = nullptr;
   const CUmemorytype cu_memory_type_;
   CUarray cu_scaled_array_ = nullptr;
   const NV_ENC_BUFFER_FORMAT nv_format_;

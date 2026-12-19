@@ -184,8 +184,7 @@ std::vector<SdpVideoFormat> SupportedNvDecoderCodecs(CUcontext context) {
   return supportedFormats;
 }
 
-NvidiaVideoDecoderFactory::NvidiaVideoDecoderFactory()
-    : cu_context_(nullptr) {
+NvidiaVideoDecoderFactory::NvidiaVideoDecoderFactory() {
   if (IsNvdecDisabledByEnv()) {
     LogNvdecDisabledByEnv();
     return;
@@ -206,16 +205,7 @@ NvidiaVideoDecoderFactory::NvidiaVideoDecoderFactory()
                    << supported_formats_.size() << " supported formats.";
 }
 
-NvidiaVideoDecoderFactory::~NvidiaVideoDecoderFactory() {
-  if (cu_context_) {
-    // This ownership model relies on WebRTC releasing decoders before their
-    // owning factory, so the factory lifetime bounds this context reference.
-    RTC_LOG(LS_INFO) << "NvidiaVideoDecoderFactory destroyed; releasing CUDA "
-                        "context.";
-    cu_context_->Shutdown();
-    cu_context_ = nullptr;
-  }
-}
+NvidiaVideoDecoderFactory::~NvidiaVideoDecoderFactory() = default;
 
 bool NvidiaVideoDecoderFactory::IsSupported() {
   if (IsNvdecDisabledByEnv()) {
@@ -243,22 +233,16 @@ std::unique_ptr<VideoDecoder> NvidiaVideoDecoderFactory::Create(
   // Check if the requested format is supported.
   for (const auto& supported_format : supported_formats_) {
     if (format.IsSameCodec(supported_format)) {
-      // If the format is supported, create and return the decoder.
-      if (!cu_context_) {
-        auto* ctx = livekit_ffi::CudaContext::GetInstance();
-        if (!ctx->Initialize()) {
-          RTC_LOG(LS_ERROR) << "Failed to initialize CUDA context.";
-          return nullptr;
-        }
-        cu_context_ = ctx;
-      }
+      // RATRIX PATCH (v0.4.1): the factory no longer pins a CUDA context.
+      // Each decoder instance owns its own CudaContext reference from
+      // Configure() until Release().
       if (format.name == "H264") {
         RTC_LOG(LS_INFO) << "Using NVIDIA HW decoder (NVDEC) for H264";
-        return std::make_unique<NvidiaH264DecoderImpl>(cu_context_->GetContext());
+        return std::make_unique<NvidiaH264DecoderImpl>();
       }
       if (format.name == "H265" || format.name == "HEVC") {
         RTC_LOG(LS_INFO) << "Using NVIDIA HW decoder (NVDEC) for H265/HEVC";
-        return std::make_unique<NvidiaH265DecoderImpl>(cu_context_->GetContext());
+        return std::make_unique<NvidiaH265DecoderImpl>();
       }
     }
   }

@@ -6,6 +6,7 @@
 #include <string>
 
 #include "i420_buffer_cuda.h"
+#include "cuda_context.h"
 #include "absl/strings/match.h"
 #include "absl/types/optional.h"
 #include "api/video/video_codec_constants.h"
@@ -34,13 +35,13 @@ enum H265EncoderImplEvent {
 
 NvidiaH265EncoderImpl::NvidiaH265EncoderImpl(
     const webrtc::Environment& env,
-    CUcontext context,
     CUmemorytype memory_type,
     NV_ENC_BUFFER_FORMAT nv_format,
     const SdpVideoFormat& format)
     : env_(env),
       encoder_(nullptr),
-      cu_context_(context),
+      cuda_context_(nullptr),
+      cu_context_(nullptr),
       cu_memory_type_(memory_type),
       cu_scaled_array_(nullptr),
       nv_format_(nv_format),
@@ -90,6 +91,19 @@ int32_t NvidiaH265EncoderImpl::InitEncode(
     return release_ret;
   }
 
+  // RATRIX PATCH (v0.4.1): each encoder instance owns a CudaContext
+  // reference from InitEncode() until Release().
+  if (!cuda_context_) {
+    auto* ctx = livekit_ffi::CudaContext::GetInstance();
+    if (!ctx->Initialize()) {
+      RTC_LOG(LS_ERROR) << "Failed to initialize CUDA context.";
+      ReportError();
+      return WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
+    }
+    cuda_context_ = ctx;
+    cu_context_ = cuda_context_->GetContext();
+  }
+
   codec_ = *inst;
 
   if (codec_.numberOfSimulcastStreams == 0) {
@@ -117,6 +131,7 @@ int32_t NvidiaH265EncoderImpl::InitEncode(
 
   const CUresult result = cuCtxSetCurrent(cu_context_);
   if (result != CUDA_SUCCESS) {
+    Release();
     return WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
   }
 
@@ -129,6 +144,7 @@ int32_t NvidiaH265EncoderImpl::InitEncode(
     }
   } catch (const NVENCException& e) {
     RTC_LOG(LS_ERROR) << "Failed Initialize NvEncoder " << e.what();
+    Release();
     return WEBRTC_VIDEO_CODEC_ERROR;
   }
 
@@ -166,6 +182,7 @@ int32_t NvidiaH265EncoderImpl::InitEncode(
     encoder_->CreateEncoder(&nv_initialize_params_);
   } catch (const NVENCException& e) {
     RTC_LOG(LS_ERROR) << "Failed Initialize NvEncoder " << e.what();
+    Release();
     return WEBRTC_VIDEO_CODEC_ERROR;
   }
 
@@ -189,6 +206,8 @@ int32_t NvidiaH265EncoderImpl::RegisterEncodeCompleteCallback(
 }
 
 int32_t NvidiaH265EncoderImpl::Release() {
+  // RATRIX PATCH (v0.4.1): destroy every CUDA/NVENC object while the CUDA
+  // context is still alive, then release this instance's CudaContext ref.
   if (encoder_) {
     encoder_->DestroyEncoder();
     encoder_ = nullptr;
@@ -196,6 +215,13 @@ int32_t NvidiaH265EncoderImpl::Release() {
   if (cu_scaled_array_) {
     cuArrayDestroy(cu_scaled_array_);
     cu_scaled_array_ = nullptr;
+  }
+  if (cuda_context_) {
+    RTC_LOG(LS_INFO) << "NvidiaH265EncoderImpl::Release: releasing CUDA "
+                        "context ref.";
+    cuda_context_->Shutdown();
+    cuda_context_ = nullptr;
+    cu_context_ = nullptr;
   }
   return WEBRTC_VIDEO_CODEC_OK;
 }

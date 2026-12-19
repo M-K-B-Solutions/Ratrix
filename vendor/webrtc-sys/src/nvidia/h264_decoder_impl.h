@@ -16,6 +16,10 @@
 
 #include "NvDecoder/NvDecoder.h"
 
+namespace livekit_ffi {
+class CudaContext;
+}
+
 namespace webrtc {
 
 class H264BitstreamParserEx : public ::webrtc::H264BitstreamParser {
@@ -26,7 +30,7 @@ class H264BitstreamParserEx : public ::webrtc::H264BitstreamParser {
 
 class NvidiaH264DecoderImpl : public VideoDecoder {
  public:
-  NvidiaH264DecoderImpl(CUcontext context);
+  NvidiaH264DecoderImpl();
   NvidiaH264DecoderImpl(const NvidiaH264DecoderImpl&) = delete;
   NvidiaH264DecoderImpl& operator=(const NvidiaH264DecoderImpl&) = delete;
   ~NvidiaH264DecoderImpl() override;
@@ -41,7 +45,8 @@ class NvidiaH264DecoderImpl : public VideoDecoder {
   DecoderInfo GetDecoderInfo() const override;
 
  private:
-  CUcontext cu_context_;
+  livekit_ffi::CudaContext* cuda_context_ = nullptr;
+  CUcontext cu_context_ = nullptr;
   std::unique_ptr<NvDecoder> decoder_;
   bool is_configured_decoder_;
 
