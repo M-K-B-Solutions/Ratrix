@@ -982,6 +982,7 @@ pub struct ParticipantKeyRing {
     local_key: Zeroizing<[u8; 32]>,
     delivered_to_peers: BTreeMap<(String, String), u8>,
     remote_keys: BTreeMap<(String, String), Vec<RemoteParticipantKey>>,
+    remote_key_sent_ts: BTreeMap<(String, String), u64>,
     known_peers: BTreeSet<(String, String)>,
 }
 
@@ -1009,6 +1010,7 @@ impl ParticipantKeyRing {
             local_key: key,
             delivered_to_peers: BTreeMap::new(),
             remote_keys: BTreeMap::new(),
+            remote_key_sent_ts: BTreeMap::new(),
             known_peers: BTreeSet::new(),
         })
     }
@@ -1022,6 +1024,7 @@ impl ParticipantKeyRing {
             local_key: Zeroizing::new(seed),
             delivered_to_peers: BTreeMap::new(),
             remote_keys: BTreeMap::new(),
+            remote_key_sent_ts: BTreeMap::new(),
             known_peers: BTreeSet::new(),
         }
     }
@@ -1075,6 +1078,7 @@ impl ParticipantKeyRing {
         if !left.is_empty() {
             for peer in &left {
                 self.remote_keys.remove(peer);
+                self.remote_key_sent_ts.remove(peer);
                 self.delivered_to_peers.remove(peer);
             }
             self.ratchet_local_key()?;
@@ -1118,27 +1122,73 @@ impl ParticipantKeyRing {
     }
 
     /// Stores validated remote keys (even if the SFU `RemoteParticipant` hasn't connected yet).
+    ///
+    /// Returns `true` when any key index was new or carried different key material than what
+    /// was previously stored for this peer device.
     pub fn ingest_remote_keys(
         &mut self,
         user_id: &str,
         device_id: &str,
         keys: Vec<(u8, Zeroizing<Vec<u8>>)>,
-    ) {
+    ) -> bool {
+        let mut changed = false;
         let entry = self
             .remote_keys
             .entry((user_id.to_owned(), device_id.to_owned()))
             .or_default();
         for (idx, bytes) in keys {
             if let Some(existing) = entry.iter_mut().find(|k| k.index == idx) {
-                existing.key = bytes;
-                existing.applied_to_sfu = false;
+                if existing.key.as_slice() != bytes.as_slice() {
+                    existing.key = bytes;
+                    existing.applied_to_sfu = false;
+                    changed = true;
+                }
             } else {
                 entry.push(RemoteParticipantKey {
                     index: idx,
                     key: bytes,
                     applied_to_sfu: false,
                 });
+                changed = true;
             }
+        }
+        changed
+    }
+
+    /// Records a peer key announcement timestamp and returns `true` when it is strictly newer
+    /// than the last timestamp seen for this peer device (or the first timestamp observed).
+    pub fn note_remote_key_sent_ts(
+        &mut self,
+        user_id: &str,
+        device_id: &str,
+        sent_ts: Option<u64>,
+    ) -> bool {
+        let Some(ts) = sent_ts else {
+            return false;
+        };
+        let key = (user_id.to_owned(), device_id.to_owned());
+        match self.remote_key_sent_ts.get(&key) {
+            Some(prev) if *prev >= ts => false,
+            _ => {
+                self.remote_key_sent_ts.insert(key, ts);
+                true
+            }
+        }
+    }
+
+    /// Returns `true` when at least one remote key is stored for this peer device.
+    ///
+    /// When `device_id` is empty (SFU identity did not carry a device suffix), matches any
+    /// stored remote key belonging to `user_id`.
+    pub fn peer_has_remote_keys(&self, user_id: &str, device_id: &str) -> bool {
+        if device_id.is_empty() {
+            self.remote_keys
+                .iter()
+                .any(|((uid, _), keys)| uid == user_id && !keys.is_empty())
+        } else {
+            self.remote_keys
+                .get(&(user_id.to_owned(), device_id.to_owned()))
+                .is_some_and(|keys| !keys.is_empty())
         }
     }
 

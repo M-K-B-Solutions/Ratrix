@@ -123,6 +123,17 @@ pub trait MatrixRtcSignalling: Send + Sync + 'static {
 
     fn clear_membership(&self, room_id: &str) -> impl Future<Output = Result<(), RtcError>> + Send;
 
+    /// Cancels stale pending MSC4140 delayed leaves targeting our own `(room_id, state_key)`.
+    ///
+    /// Defaults to a no-op for signalling backends without MSC4140 support.
+    fn cancel_stale_delayed_leaves(
+        &self,
+        _room_id: &str,
+        _state_key: &str,
+    ) -> impl Future<Output = Result<usize, RtcError>> + Send {
+        async { Ok(0) }
+    }
+
     /// Schedules an MSC4140 delayed empty leave state event; returns `Ok(None)` if unsupported.
     fn schedule_delayed_leave(
         &self,

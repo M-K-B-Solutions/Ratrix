@@ -189,6 +189,43 @@ struct Msc4140DelayedEventResponse {
     delay_id: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct Msc4140DelayedEventsResponse {
+    #[serde(default)]
+    delayed_events: Vec<Msc4140DelayedEventEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Msc4140DelayedEventEntry {
+    delay_id: String,
+    #[serde(default)]
+    room_id: String,
+    #[serde(rename = "type", default)]
+    event_type: String,
+    #[serde(default)]
+    state_key: Option<String>,
+    #[serde(default)]
+    finalised_ts: Option<serde_json::Value>,
+}
+
+fn select_stale_delayed_leave_ids(
+    response: &Msc4140DelayedEventsResponse,
+    room_id: &str,
+    state_key: &str,
+) -> Vec<String> {
+    response
+        .delayed_events
+        .iter()
+        .filter(|ev| {
+            ev.finalised_ts.is_none()
+                && ev.room_id == room_id
+                && is_call_member_state_event_type(&ev.event_type)
+                && ev.state_key.as_deref() == Some(state_key)
+        })
+        .map(|ev| ev.delay_id.clone())
+        .collect()
+}
+
 fn extract_livekit_focus_from_transport(transport: &RtcTransport) -> Option<LivekitFocusSpec> {
     #[allow(deprecated)]
     let (service_url, url) = match transport {
@@ -298,6 +335,25 @@ fn build_msc4140_schedule_url(
             "delayed_event",
             event_type,
             txn_id,
+        ]);
+    }
+    Ok(url)
+}
+
+fn build_msc4140_list_url(homeserver: &str) -> Result<reqwest::Url, RtcError> {
+    let mut url = reqwest::Url::parse(homeserver)
+        .map_err(|e| RtcError::Signalling(format!("invalid homeserver URL `{homeserver}`: {e}")))?;
+    {
+        let mut segs = url
+            .path_segments_mut()
+            .map_err(|_| RtcError::Signalling("homeserver URL cannot be a base".to_owned()))?;
+        segs.pop_if_empty();
+        segs.extend([
+            "_matrix",
+            "client",
+            "unstable",
+            "org.matrix.msc4140",
+            "delayed_events",
         ]);
     }
     Ok(url)
@@ -653,6 +709,93 @@ impl MatrixRtcSignalling for MatrixSdkSignalling {
 
     async fn cancel_delayed_leave(&self, delay_id: &str) -> Result<(), RtcError> {
         self.update_delayed_leave(delay_id, "cancel").await
+    }
+
+    async fn cancel_stale_delayed_leaves(
+        &self,
+        room_id: &str,
+        state_key: &str,
+    ) -> Result<usize, RtcError> {
+        let client = self.client().await?;
+        let hs_key = client
+            .homeserver()
+            .as_str()
+            .trim_end_matches('/')
+            .to_owned();
+        if self.is_msc4140_unavailable(&hs_key) {
+            return Ok(0);
+        }
+        let Some(access_token) = client.access_token() else {
+            return Ok(0);
+        };
+        let url = match build_msc4140_list_url(client.homeserver().as_str()) {
+            Ok(url) => url,
+            Err(err) => {
+                tracing::debug!(?err, "Failed building MSC4140 delayed_events list URL");
+                return Ok(0);
+            }
+        };
+        let resp = match self.http.get(url).bearer_auth(&access_token).send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                tracing::debug!(
+                    ?err,
+                    room_id,
+                    "Failed querying MSC4140 delayed_events for stale leave cleanup"
+                );
+                return Ok(0);
+            }
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            // Do not mark MSC4140 scheduling unavailable solely because the list endpoint
+            // is unsupported on this homeserver.
+            tracing::debug!(
+                status = %status,
+                errcode = ?extract_safe_matrix_errcode(&body),
+                body_len = body.len(),
+                room_id,
+                "MSC4140 delayed_events list unavailable; skipping stale delayed leave cleanup"
+            );
+            return Ok(0);
+        }
+        let parsed = match resp.json::<Msc4140DelayedEventsResponse>().await {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::debug!(
+                    ?err,
+                    room_id,
+                    "Failed parsing MSC4140 delayed_events list; skipping stale cleanup"
+                );
+                return Ok(0);
+            }
+        };
+        let stale_ids = select_stale_delayed_leave_ids(&parsed, room_id, state_key);
+        if stale_ids.is_empty() {
+            tracing::debug!(room_id, state_key, "No stale MSC4140 delayed leaves found");
+            return Ok(0);
+        }
+        let mut cancelled = 0usize;
+        for delay_id in stale_ids {
+            if let Err(err) = self.cancel_delayed_leave(&delay_id).await {
+                tracing::debug!(
+                    ?err,
+                    room_id,
+                    delay_id = %delay_id,
+                    "Failed cancelling stale MSC4140 delayed leave"
+                );
+            } else {
+                cancelled += 1;
+            }
+        }
+        tracing::debug!(
+            room_id,
+            state_key,
+            cancelled,
+            "Cancelled stale MSC4140 delayed leaves before rejoining call"
+        );
+        Ok(cancelled)
     }
 
     async fn request_openid_token(&self) -> Result<OpenIdTokenPayload, RtcError> {
@@ -1394,6 +1537,86 @@ mod tests {
         assert_eq!(
             restart.as_str(),
             "http://localhost:8008/_matrix/client/unstable/org.matrix.msc4140/delayed_events/delay%2Fid+1/restart"
+        );
+
+        let list = build_msc4140_list_url("http://localhost:8008/").expect("list url");
+        assert_eq!(
+            list.as_str(),
+            "http://localhost:8008/_matrix/client/unstable/org.matrix.msc4140/delayed_events"
+        );
+    }
+
+    #[test]
+    fn msc4140_stale_leave_selection_filters_pending_matching_entries() {
+        let response: Msc4140DelayedEventsResponse = serde_json::from_str(
+            r#"{
+                "delayed_events": [
+                    {
+                        "delay_id": "match-pending",
+                        "room_id": "!room:localhost:8008",
+                        "type": "org.matrix.msc3401.call.member",
+                        "state_key": "_@alice:localhost:8008_ADEV_m.call",
+                        "delay": 8000,
+                        "running_since": 1000
+                    },
+                    {
+                        "delay_id": "match-finalised",
+                        "room_id": "!room:localhost:8008",
+                        "type": "m.call.member",
+                        "state_key": "_@alice:localhost:8008_ADEV_m.call",
+                        "delay": 8000,
+                        "running_since": 1000,
+                        "finalised_ts": 2000
+                    },
+                    {
+                        "delay_id": "match-null-finalised",
+                        "room_id": "!room:localhost:8008",
+                        "type": "m.call.member",
+                        "state_key": "_@alice:localhost:8008_ADEV_m.call",
+                        "delay": 8000,
+                        "running_since": 1000,
+                        "finalised_ts": null
+                    },
+                    {
+                        "delay_id": "other-room",
+                        "room_id": "!other:localhost:8008",
+                        "type": "org.matrix.msc3401.call.member",
+                        "state_key": "_@alice:localhost:8008_ADEV_m.call",
+                        "delay": 8000,
+                        "running_since": 1000
+                    },
+                    {
+                        "delay_id": "other-state-key",
+                        "room_id": "!room:localhost:8008",
+                        "type": "org.matrix.msc3401.call.member",
+                        "state_key": "_@alice:localhost:8008_OTHER_m.call",
+                        "delay": 8000,
+                        "running_since": 1000
+                    },
+                    {
+                        "delay_id": "other-type",
+                        "room_id": "!room:localhost:8008",
+                        "type": "m.room.message",
+                        "state_key": "_@alice:localhost:8008_ADEV_m.call",
+                        "delay": 8000,
+                        "running_since": 1000
+                    }
+                ]
+            }"#,
+        )
+        .expect("parse delayed events");
+
+        let ids = select_stale_delayed_leave_ids(
+            &response,
+            "!room:localhost:8008",
+            "_@alice:localhost:8008_ADEV_m.call",
+        );
+        assert_eq!(
+            ids,
+            vec![
+                "match-pending".to_owned(),
+                "match-null-finalised".to_owned()
+            ]
         );
     }
 
