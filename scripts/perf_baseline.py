@@ -1,0 +1,2022 @@
+#!/usr/bin/env python3
+"""10-phase interactive performance baseline & release-comparison harness for Ratrix.
+
+Uses Python 3 standard library only and reuses the existing /proc, FD/memfd, smaps,
+and nvidia-smi sampling primitives from scripts/ratrix_live_audit.py and
+scripts/ratrix_mem_probe.py.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import dataclasses
+import datetime as dt
+import hashlib
+import io
+import json
+import math
+import os
+import platform
+import re
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import ratrix_live_audit as live_audit  # noqa: E402
+import ratrix_mem_probe as mem_probe  # noqa: E402
+
+
+SCHEMA_VERSION = 1
+DEFAULT_OUTPUT_DIR = "docs/perf/baselines"
+DEFAULT_SAMPLE_SECONDS = 15.0
+DEFAULT_SAMPLE_INTERVAL = 0.5
+DEFAULT_SETTLE_SECONDS = 10.0
+DEFAULT_SHUTDOWN_BUDGET_MS = 5000.0
+DEFAULT_SHUTDOWN_HARD_TIMEOUT_MS = 15000.0
+
+# Exact marker strings verified by .github/workflows/release.yml.
+NVENC_BINARY_MARKER = b"Using NVIDIA HW encoder (NVENC) for H264"
+VAAPI_BINARY_MARKER = b"VAAPI is supported."
+
+# Regression thresholds for --compare / --diff.
+DEFAULT_THRESHOLDS: Dict[str, Any] = {
+    "rss_abs_reg_mb": 25.0,
+    "rss_abs_warn_mb": 12.5,
+    "rss_pct_reg": 15.0,
+    "rss_pct_warn": 7.5,
+    "private_dirty_abs_reg_mb": 15.0,
+    "private_dirty_abs_warn_mb": 7.5,
+    "private_dirty_pct_reg": 15.0,
+    "private_dirty_pct_warn": 7.5,
+    "heap_abs_reg_mb": 15.0,
+    "heap_abs_warn_mb": 7.5,
+    "anon_abs_reg_mb": 15.0,
+    "anon_abs_warn_mb": 7.5,
+    "vram_abs_reg_mb": 20.0,
+    "vram_abs_warn_mb": 10.0,
+    "threads_reg": 3,
+    "threads_warn": 1,
+    "fds_reg": 10,
+    "fds_warn": 4,
+    "pipewire_memfd_count_reg": 2,
+    "pipewire_memfd_count_warn": 0,
+    "pipewire_memfd_mb_reg": 16.0,
+    "pipewire_memfd_mb_warn": 4.0,
+    "nvidia_dev_fds_reg": 2,
+    "nvidia_dev_fds_warn": 0,
+    "cpu_idle_reg_pp": 2.0,
+    "cpu_idle_warn_pp": 1.0,
+    "cpu_post_share_reg_pp": 5.0,
+    "cpu_post_share_warn_pp": 2.5,
+    "cpu_active_reg_pp": 10.0,
+    "cpu_active_warn_pp": 5.0,
+    "shutdown_budget_ms": DEFAULT_SHUTDOWN_BUDGET_MS,
+    "shutdown_warn_delta_ms": 1000.0,
+}
+
+IDLE_CPU_PHASES = frozenset({
+    "logged_out_idle",
+    "logged_in_idle",
+    "post_voice_call",
+    "post_full_disconnect",
+})
+POST_SHARE_CPU_PHASES = frozenset({
+    "post_local_share",
+    "post_remote_share",
+})
+
+
+@dataclasses.dataclass(frozen=True)
+class PhaseSpec:
+    index: int
+    name: str
+    title: str
+    instruction: str
+    settle_before_sample: bool = False
+    is_shutdown: bool = False
+
+
+PHASES: Tuple[PhaseSpec, ...] = (
+    PhaseSpec(
+        1,
+        "logged_out_idle",
+        "Logged-out idle",
+        "Fresh launch on login screen (before signing in). Leave untouched, then press Enter.",
+    ),
+    PhaseSpec(
+        2,
+        "logged_in_idle",
+        "Logged-in idle",
+        "Sign in, wait for initial sync to finish, and stay idle on the main window. Press Enter.",
+    ),
+    PhaseSpec(
+        3,
+        "voice_call_encrypted",
+        "E2EE voice call",
+        "Join an E2EE voice call (no screenshare). Wait until connected, then press Enter.",
+    ),
+    PhaseSpec(
+        4,
+        "post_voice_call",
+        "Post-voice recovery",
+        "Leave the voice call now, then press Enter immediately (settle countdown runs first).",
+        settle_before_sample=True,
+    ),
+    PhaseSpec(
+        5,
+        "local_share_1080p60",
+        "Local share 1080p60",
+        "Rejoin the E2EE call and start sharing your local screen at 1080p60. Press Enter once live.",
+    ),
+    PhaseSpec(
+        6,
+        "post_local_share",
+        "Post-local-share recovery",
+        "Stop your own screenshare while staying in the call, then press Enter immediately.",
+        settle_before_sample=True,
+    ),
+    PhaseSpec(
+        7,
+        "remote_share_1080p60",
+        "Remote share 1080p60",
+        "Watch another Ratrix user's default 1080p60 screenshare. Press Enter once rendering smoothly.",
+    ),
+    PhaseSpec(
+        8,
+        "post_remote_share",
+        "Post-remote-share recovery",
+        "Stop watching (or have the peer stop) the remote share while staying in the call, then press Enter immediately.",
+        settle_before_sample=True,
+    ),
+    PhaseSpec(
+        9,
+        "post_full_disconnect",
+        "Post-full-disconnect recovery",
+        "Disconnect from the call completely back to the main window, then press Enter immediately.",
+        settle_before_sample=True,
+    ),
+    PhaseSpec(
+        10,
+        "app_shutdown",
+        "App shutdown",
+        "Press Enter to send SIGTERM and measure exit time, or type 'manual' + Enter to quit from the UI.",
+        is_shutdown=True,
+    ),
+)
+
+PHASE_BY_NAME: Dict[str, PhaseSpec] = {p.name: p for p in PHASES}
+PHASE_NAMES: Tuple[str, ...] = tuple(p.name for p in PHASES)
+
+RECOVERY_DELTA_SPECS: Tuple[Tuple[str, str, str], ...] = (
+    ("post_voice_vs_idle_delta", "logged_in_idle", "post_voice_call"),
+    ("post_local_share_vs_voice_delta", "voice_call_encrypted", "post_local_share"),
+    ("post_remote_share_vs_voice_delta", "voice_call_encrypted", "post_remote_share"),
+    ("post_full_disconnect_vs_idle_delta", "logged_in_idle", "post_full_disconnect"),
+)
+
+
+class BaselineError(RuntimeError):
+    """User-facing error printed without a traceback."""
+
+
+# --- pure helpers ---------------------------------------------------------
+
+
+def _round_opt(value: Optional[float], digits: int = 2) -> Optional[float]:
+    return None if value is None else round(float(value), digits)
+
+
+def _percentile(values: Sequence[float], q: float) -> Optional[float]:
+    if not values:
+        return None
+    ordered = sorted(values)
+    idx = max(0, min(len(ordered) - 1, math.ceil(q * len(ordered)) - 1))
+    return float(ordered[idx])
+
+
+def _mean_opt(values: Sequence[Optional[float]]) -> Optional[float]:
+    known = [float(v) for v in values if v is not None]
+    return round(statistics.mean(known), 2) if known else None
+
+
+def _max_opt(values: Sequence[Optional[float]]) -> Optional[float]:
+    known = [v for v in values if v is not None]
+    return max(known) if known else None
+
+
+def _last_known(values: Sequence[Optional[float]]) -> Optional[float]:
+    return values[-1] if values else None
+
+
+def _sub_opt(base: Optional[float], current: Optional[float], digits: int = 2) -> Optional[float]:
+    if base is None or current is None:
+        return None
+    return round(float(current) - float(base), digits)
+
+
+def _sub_int_opt(base: Optional[int], current: Optional[int]) -> Optional[int]:
+    if base is None or current is None:
+        return None
+    return int(current) - int(base)
+
+
+def sanitize_filename_label(label: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._+-]+", "_", label.strip()).strip("._")
+    return cleaned or "baseline"
+
+
+def parse_skip_phases(raw: Optional[str]) -> List[str]:
+    if not raw or not raw.strip():
+        return []
+    skipped: List[str] = []
+    seen = set()
+    invalid: List[str] = []
+    for tok in raw.split(","):
+        name = tok.strip()
+        if not name:
+            continue
+        if name not in PHASE_BY_NAME:
+            invalid.append(name)
+        elif name not in seen:
+            seen.add(name)
+            skipped.append(name)
+    if invalid:
+        raise BaselineError(
+            f"unknown phase(s) in --skip-phases: {', '.join(invalid)}. "
+            f"Valid phases: {', '.join(PHASE_NAMES)}"
+        )
+    if len(skipped) >= len(PHASE_NAMES):
+        raise BaselineError("cannot skip all 10 phases")
+    return skipped
+
+
+def is_pipewire_memfd_name(path: str) -> bool:
+    low = path.lower()
+    return "memfd" in low and "pipewire" in low
+
+
+def is_nvidia_dev_path(path: str) -> bool:
+    return path.startswith("/dev/nvidia")
+
+
+def extract_fd_metrics(fd_snap: Dict[str, Any]) -> Dict[str, int]:
+    """Derive FD, PipeWire memfd, and /dev/nvidia* FD counts from ratrix_live_audit.snapshot_fds()."""
+    by_cat: Dict[str, int] = fd_snap.get("by_category") or {}
+    pw_memfd_count = 0
+    nvidia_dev_fds = 0
+    for target, count in by_cat.items():
+        if is_pipewire_memfd_name(target):
+            pw_memfd_count += int(count)
+        if is_nvidia_dev_path(target):
+            nvidia_dev_fds += int(count)
+    return {
+        "fds_total": int(fd_snap.get("total", 0)),
+        "pipewire_memfd_count": pw_memfd_count,
+        "nvidia_dev_fds": nvidia_dev_fds,
+    }
+
+
+def compute_smaps_phase_metrics(maps: Sequence[Dict[str, Any]]) -> Dict[str, float]:
+    """Derive heap, anon, and PipeWire memfd RSS MiB from ratrix_mem_probe.parse_smaps()."""
+    buckets, _top = mem_probe.summarize_mappings(maps)
+    pw_memfd_kib = sum(int(m.get("Rss", 0)) for m in maps if is_pipewire_memfd_name(str(m.get("path", ""))))
+    return {
+        "heap_mb": round(buckets["heap"]["Rss"] / 1024.0, 2),
+        "anon_mb": round(buckets["anon"]["Rss"] / 1024.0, 2),
+        "pipewire_memfd_mb": round(pw_memfd_kib / 1024.0, 2),
+    }
+
+
+def detect_binary_markers(
+    path: Path,
+    markers: Sequence[bytes] = (NVENC_BINARY_MARKER, VAAPI_BINARY_MARKER),
+    chunk_size: int = 1024 * 1024,
+) -> Dict[bytes, bool]:
+    """Scan a binary file in chunks (with boundary overlap) for literal marker bytes."""
+    found = {m: False for m in markers}
+    if not markers:
+        return found
+    overlap_len = max(len(m) for m in markers) - 1
+    tail = b""
+    with path.open("rb") as fh:
+        while not all(found.values()):
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            window = tail + chunk
+            for marker in markers:
+                if not found[marker] and marker in window:
+                    found[marker] = True
+            tail = window[-overlap_len:] if overlap_len > 0 else b""
+    return found
+
+
+def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def parse_os_release_pretty_name(text: str) -> Optional[str]:
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key.strip() == "PRETTY_NAME":
+            return value.strip().strip('"').strip("'") or None
+    return None
+
+
+def parse_cpuinfo_model_name(text: str) -> Optional[str]:
+    for line in text.splitlines():
+        key, sep, value = line.partition(":")
+        if sep and key.strip() == "model name":
+            return value.strip() or None
+    return None
+
+
+def summarize_phase_samples(
+    samples: Sequence[Dict[str, Any]],
+    end_smaps: Dict[str, float],
+    end_fds: Dict[str, int],
+    duration_s: float,
+    settle_s: float = 0.0,
+) -> Dict[str, Any]:
+    rss_vals = [s.get("rss_mb") for s in samples]
+    rss_known = [float(v) for v in rss_vals if v is not None]
+    pd_vals = [s.get("private_dirty_mb") for s in samples]
+    vram_vals = [s.get("vram_mb") for s in samples]
+    thread_vals = [s.get("threads") for s in samples]
+    fd_vals = [s.get("fds_total") for s in samples]
+    cpu_vals = [s.get("cpu_pct") for s in samples]
+    vram_sources = [s.get("vram_source") for s in samples if s.get("vram_source")]
+
+    end_threads_raw = _last_known(thread_vals)
+    max_threads_raw = _max_opt(thread_vals)
+    max_fd_candidates = [int(v) for v in fd_vals if v is not None]
+    if "fds_total" in end_fds:
+        max_fd_candidates.append(int(end_fds["fds_total"]))
+
+    return {
+        "status": "completed",
+        "sample_count": len(samples),
+        "duration_s": round(float(duration_s), 2),
+        "settle_s": round(float(settle_s), 2),
+        "rss_mb": {
+            "avg": _mean_opt(rss_vals),
+            "p95": _round_opt(_percentile(rss_known, 0.95)),
+            "max": _round_opt(_max_opt(rss_vals)),
+            "end": _round_opt(_last_known(rss_vals)),
+        },
+        "private_dirty_mb": {
+            "avg": _mean_opt(pd_vals),
+            "max": _round_opt(_max_opt(pd_vals)),
+            "end": _round_opt(_last_known(pd_vals)),
+        },
+        "heap_mb": {"end": _round_opt(end_smaps.get("heap_mb"))},
+        "anon_mb": {"end": _round_opt(end_smaps.get("anon_mb"))},
+        "vram_mb": {
+            "avg": _mean_opt(vram_vals),
+            "max": _round_opt(_max_opt(vram_vals)),
+            "end": _round_opt(_last_known(vram_vals)),
+        },
+        "vram_source": vram_sources[-1] if vram_sources else None,
+        "threads": {
+            "avg": _mean_opt(thread_vals),
+            "max": int(max_threads_raw) if max_threads_raw is not None else None,
+            "end": int(end_threads_raw) if end_threads_raw is not None else None,
+        },
+        "fds_total": {
+            "max": max(max_fd_candidates) if max_fd_candidates else None,
+            "end": int(end_fds["fds_total"]) if "fds_total" in end_fds else None,
+        },
+        "pipewire_memfd_count": {
+            "end": int(end_fds["pipewire_memfd_count"]) if "pipewire_memfd_count" in end_fds else None,
+        },
+        "pipewire_memfd_mb": {"end": _round_opt(end_smaps.get("pipewire_memfd_mb"))},
+        "nvidia_dev_fds": {
+            "end": int(end_fds["nvidia_dev_fds"]) if "nvidia_dev_fds" in end_fds else None,
+        },
+        "cpu_pct": {
+            "avg": _mean_opt(cpu_vals),
+            "max": _round_opt(_max_opt(cpu_vals)),
+        },
+    }
+
+
+def _nested_end(phase: Optional[Dict[str, Any]], key: str) -> Optional[float]:
+    if not phase or phase.get("status") != "completed":
+        return None
+    val = phase.get(key)
+    if isinstance(val, dict):
+        return val.get("end")
+    return None
+
+
+def compute_recovery_deltas(phases: Dict[str, Any]) -> Dict[str, Optional[Dict[str, Any]]]:
+    deltas: Dict[str, Optional[Dict[str, Any]]] = {}
+    for delta_name, from_name, to_name in RECOVERY_DELTA_SPECS:
+        src = phases.get(from_name)
+        dst = phases.get(to_name)
+        if not src or not dst or src.get("status") != "completed" or dst.get("status") != "completed":
+            deltas[delta_name] = None
+            continue
+        deltas[delta_name] = {
+            "from_phase": from_name,
+            "to_phase": to_name,
+            "rss_mb": _sub_opt(_nested_end(src, "rss_mb"), _nested_end(dst, "rss_mb")),
+            "private_dirty_mb": _sub_opt(_nested_end(src, "private_dirty_mb"), _nested_end(dst, "private_dirty_mb")),
+            "heap_mb": _sub_opt(_nested_end(src, "heap_mb"), _nested_end(dst, "heap_mb")),
+            "anon_mb": _sub_opt(_nested_end(src, "anon_mb"), _nested_end(dst, "anon_mb")),
+            "vram_mb": _sub_opt(_nested_end(src, "vram_mb"), _nested_end(dst, "vram_mb")),
+            "threads": _sub_int_opt(_nested_end(src, "threads"), _nested_end(dst, "threads")),
+            "fds_total": _sub_int_opt(_nested_end(src, "fds_total"), _nested_end(dst, "fds_total")),
+            "pipewire_memfd_count": _sub_int_opt(
+                _nested_end(src, "pipewire_memfd_count"), _nested_end(dst, "pipewire_memfd_count")
+            ),
+            "pipewire_memfd_mb": _sub_opt(
+                _nested_end(src, "pipewire_memfd_mb"), _nested_end(dst, "pipewire_memfd_mb")
+            ),
+            "nvidia_dev_fds": _sub_int_opt(_nested_end(src, "nvidia_dev_fds"), _nested_end(dst, "nvidia_dev_fds")),
+        }
+    return deltas
+
+
+def compute_shutdown_check(
+    shutdown_phase: Optional[Dict[str, Any]],
+    budget_ms: float = DEFAULT_SHUTDOWN_BUDGET_MS,
+) -> Dict[str, Any]:
+    if not shutdown_phase or shutdown_phase.get("status") != "completed":
+        return {
+            "shutdown_ms": None,
+            "budget_ms": round(float(budget_ms), 2),
+            "status": "SKIPPED",
+            "hung": False,
+            "timed_out": False,
+        }
+    shutdown_ms = shutdown_phase.get("shutdown_ms")
+    timed_out = bool(shutdown_phase.get("timed_out"))
+    already_exited = bool(shutdown_phase.get("already_exited"))
+    if already_exited and shutdown_ms is None:
+        return {
+            "shutdown_ms": None,
+            "budget_ms": round(float(budget_ms), 2),
+            "status": "UNKNOWN",
+            "hung": False,
+            "timed_out": False,
+        }
+    hung = timed_out or (shutdown_ms is not None and float(shutdown_ms) > float(budget_ms))
+    return {
+        "shutdown_ms": _round_opt(shutdown_ms),
+        "budget_ms": round(float(budget_ms), 2),
+        "status": "FAIL" if hung else "PASS",
+        "hung": hung,
+        "timed_out": timed_out,
+    }
+
+
+def serialize_report(report: Dict[str, Any]) -> str:
+    return json.dumps(report, indent=2, sort_keys=False) + "\n"
+
+
+def deserialize_report(text: str) -> Dict[str, Any]:
+    data = json.loads(text)
+    if not isinstance(data, dict) or "phases" not in data or not isinstance(data["phases"], dict):
+        raise BaselineError("invalid baseline JSON: missing top-level 'phases' object")
+    if "provenance" not in data or not isinstance(data["provenance"], dict):
+        raise BaselineError("invalid baseline JSON: missing top-level 'provenance' object")
+    return data
+
+
+def load_report(path: Path) -> Dict[str, Any]:
+    try:
+        return deserialize_report(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise BaselineError(f"cannot load baseline {path}: {exc}") from exc
+
+
+# --- provenance & sampling ------------------------------------------------
+
+
+def _run_git(args: Sequence[str]) -> Optional[str]:
+    try:
+        res = subprocess.run(
+            ["git", *args],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    return res.stdout.strip()
+
+
+def resolve_default_version() -> str:
+    return _run_git(["describe", "--tags", "--always", "--dirty"]) or "unknown"
+
+
+def _resolve_pid_binary(pid: int) -> Optional[Path]:
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return None
+    cleaned = exe.removesuffix(" (deleted)")
+    path = Path(cleaned)
+    return path if path.exists() else None
+
+
+def collect_provenance(
+    version: str,
+    binary_path: Optional[Path],
+    attach_mode: bool,
+    extra_args: Sequence[str] = (),
+) -> Dict[str, Any]:
+    git_commit = _run_git(["rev-parse", "--short=12", "HEAD"])
+    git_status = _run_git(["status", "--porcelain"])
+    git_dirty: Optional[bool] = None if git_status is None else bool(git_status)
+
+    binary_sha256: Optional[str] = None
+    binary_size_mb: Optional[float] = None
+    nvenc_compiled: Optional[bool] = None
+    vaapi_compiled: Optional[bool] = None
+    if binary_path is not None and binary_path.is_file():
+        try:
+            binary_size_mb = round(binary_path.stat().st_size / (1024.0 * 1024.0), 2)
+            binary_sha256 = sha256_file(binary_path)
+            markers = detect_binary_markers(binary_path)
+            nvenc_compiled = markers[NVENC_BINARY_MARKER]
+            vaapi_compiled = markers[VAAPI_BINARY_MARKER]
+        except OSError:
+            pass
+
+    try:
+        os_name = parse_os_release_pretty_name(
+            Path("/etc/os-release").read_text(encoding="utf-8", errors="replace")
+        )
+    except OSError:
+        os_name = None
+    if not os_name:
+        os_name = platform.platform()
+
+    try:
+        cpu_name = parse_cpuinfo_model_name(
+            Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
+        )
+    except OSError:
+        cpu_name = None
+    if not cpu_name:
+        cpu_name = platform.processor() or platform.machine() or "unknown"
+
+    gpu_name: Optional[str] = None
+    driver_version: Optional[str] = None
+    if shutil.which("nvidia-smi") is not None:
+        gpu_out = mem_probe._run_nvidia_smi(["--query-gpu=name,driver_version", "--format=csv,noheader"])
+        if gpu_out and gpu_out.strip():
+            parts = [p.strip() for p in gpu_out.strip().splitlines()[0].split(",", 1)]
+            if parts and parts[0]:
+                gpu_name = parts[0]
+            if len(parts) > 1 and parts[1]:
+                driver_version = parts[1]
+
+    xdg_session = os.environ.get("XDG_SESSION_TYPE", "").strip()
+    xdg_desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").strip()
+    if xdg_session and xdg_desktop:
+        session_type = f"{xdg_session} ({xdg_desktop})"
+    else:
+        session_type = xdg_session or xdg_desktop or "unknown"
+
+    return {
+        "version": version,
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
+        "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "mode": "attach" if attach_mode else "launch",
+        "binary_path": str(binary_path) if binary_path is not None else None,
+        "binary_sha256": binary_sha256,
+        "binary_size_mb": binary_size_mb,
+        "nvenc_compiled": nvenc_compiled,
+        "vaapi_compiled": vaapi_compiled,
+        "os": os_name,
+        "kernel": platform.release(),
+        "cpu": cpu_name,
+        "gpu": gpu_name,
+        "driver_version": driver_version,
+        "session_type": session_type,
+        "extra_args": list(extra_args),
+    }
+
+
+def _pid_is_alive(pid: int, proc: Optional[subprocess.Popen[bytes]]) -> Tuple[bool, Optional[int]]:
+    if proc is not None:
+        code = proc.poll()
+        return (code is None, code)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return (False, None)
+    except PermissionError:
+        return (True, None)
+    # Treat zombie state as exited for attached PIDs.
+    try:
+        stat_text = mem_probe._read(f"/proc/{pid}/stat")
+        state = stat_text.rsplit(")", 1)[1].split()[0]
+        if state == "Z":
+            return (False, None)
+    except (OSError, IndexError):
+        return (False, None)
+    return (True, None)
+
+
+def _sample_gpu_vram(pid: int, has_nvidia_smi: bool) -> Tuple[Optional[float], Optional[str]]:
+    if not has_nvidia_smi:
+        return None, None
+    gpu = mem_probe.collect_gpu(pid)
+    return gpu.get("process_vram_mib"), gpu.get("source")
+
+
+def sample_tick(
+    pid: int,
+    cpu_prev: Optional[Tuple[int, float]],
+    cpu_starttime: Optional[int],
+    hz: int,
+    has_nvidia_smi: bool,
+) -> Tuple[Dict[str, Any], Tuple[int, float], int]:
+    rss_mb = live_audit.read_proc_rss_mb(pid)
+    _pss_mb, private_dirty_mb = live_audit.read_proc_smaps_rollup_mb(pid)
+    threads = live_audit.read_proc_threads(pid)
+    fds_total = live_audit.read_proc_fds(pid)
+    try:
+        cpu_cur, starttime = mem_probe.read_cpu_sample(pid)
+    except OSError as exc:
+        raise BaselineError(f"process {pid} exited during sampling") from exc
+    if cpu_starttime is not None and starttime != cpu_starttime:
+        raise BaselineError(f"pid {pid} was reused during sampling")
+    cpu_pct = mem_probe.cpu_percent(cpu_prev, cpu_cur, hz) if cpu_prev is not None else None
+    vram_mb, vram_source = _sample_gpu_vram(pid, has_nvidia_smi)
+    sample = {
+        "rss_mb": rss_mb,
+        "private_dirty_mb": private_dirty_mb,
+        "vram_mb": vram_mb,
+        "vram_source": vram_source,
+        "threads": threads,
+        "fds_total": fds_total,
+        "cpu_pct": cpu_pct,
+    }
+    return sample, cpu_cur, starttime
+
+
+def collect_phase_end_deep_metrics(pid: int) -> Tuple[Dict[str, float], Dict[str, int]]:
+    try:
+        smaps_text = mem_probe._read(f"/proc/{pid}/smaps")
+    except OSError as exc:
+        raise BaselineError(f"cannot read /proc/{pid}/smaps: {exc}") from exc
+    end_smaps = compute_smaps_phase_metrics(mem_probe.parse_smaps(smaps_text))
+    end_fds = extract_fd_metrics(live_audit.snapshot_fds(pid))
+    return end_smaps, end_fds
+
+
+def _countdown(seconds: float, label: str) -> None:
+    if seconds <= 0:
+        return
+    remaining = seconds
+    while remaining > 0:
+        step = min(1.0, remaining)
+        sys.stdout.write(f"\r  {label}: {remaining:4.1f}s remaining... ")
+        sys.stdout.flush()
+        time.sleep(step)
+        remaining -= step
+    sys.stdout.write(f"\r  {label}: done.{' ' * 24}\n")
+    sys.stdout.flush()
+
+
+def capture_sampling_phase(
+    spec: PhaseSpec,
+    pid: int,
+    proc: Optional[subprocess.Popen[bytes]],
+    sample_seconds: float,
+    sample_interval: float,
+    settle_seconds: float,
+    has_nvidia_smi: bool,
+) -> Dict[str, Any]:
+    print(f"\n[{spec.index}/10] {spec.name} — {spec.title}")
+    print(f"  Action: {spec.instruction}")
+    input("  Press [Enter] when ready > ")
+
+    alive, code = _pid_is_alive(pid, proc)
+    if not alive:
+        raise BaselineError(f"pid {pid} exited before phase '{spec.name}' (exit_code={code})")
+
+    applied_settle = settle_seconds if spec.settle_before_sample else 0.0
+    if applied_settle > 0:
+        _countdown(applied_settle, "Settling")
+        alive, code = _pid_is_alive(pid, proc)
+        if not alive:
+            raise BaselineError(f"pid {pid} exited while settling for '{spec.name}' (exit_code={code})")
+
+    hz = live_audit.CLK_TCK
+    samples: List[Dict[str, Any]] = []
+    cpu_prev: Optional[Tuple[int, float]] = None
+    starttime: Optional[int] = None
+    t0 = time.monotonic()
+    deadline = t0 + sample_seconds
+    tick = 0
+    while True:
+        alive, code = _pid_is_alive(pid, proc)
+        if not alive:
+            raise BaselineError(f"pid {pid} exited during phase '{spec.name}' (exit_code={code})")
+        sample, cpu_prev, starttime = sample_tick(pid, cpu_prev, starttime, hz, has_nvidia_smi)
+        samples.append(sample)
+        elapsed = time.monotonic() - t0
+        rss_str = f"{sample['rss_mb']:.1f}MB" if sample["rss_mb"] is not None else "N/A"
+        cpu_str = f"{sample['cpu_pct']:.1f}%" if sample["cpu_pct"] is not None else "--"
+        vram_str = f"{sample['vram_mb']:.0f}MB" if sample["vram_mb"] is not None else "N/A"
+        sys.stdout.write(
+            f"\r  Sampling: {min(elapsed, sample_seconds):4.1f}/{sample_seconds:.1f}s "
+            f"(n={len(samples):2d})  RSS={rss_str}  CPU={cpu_str}  VRAM={vram_str}  "
+            f"THR={sample['threads'] or '?'}  FD={sample['fds_total'] or '?'}   "
+        )
+        sys.stdout.flush()
+        tick += 1
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        next_at = t0 + tick * sample_interval
+        sleep_for = min(max(0.0, next_at - now), max(0.0, deadline - now))
+        if sleep_for > 0:
+            time.sleep(sleep_for)
+    duration_s = time.monotonic() - t0
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+
+    end_smaps, end_fds = collect_phase_end_deep_metrics(pid)
+    result = summarize_phase_samples(
+        samples=samples,
+        end_smaps=end_smaps,
+        end_fds=end_fds,
+        duration_s=duration_s,
+        settle_s=applied_settle,
+    )
+    print(
+        f"  Recorded: RSS avg={result['rss_mb']['avg']} / max={result['rss_mb']['max']} MB, "
+        f"PrivDirty end={result['private_dirty_mb']['end']} MB, "
+        f"heap={result['heap_mb']['end']} MB, anon={result['anon_mb']['end']} MB, "
+        f"pw_memfd={result['pipewire_memfd_count']['end']} ({result['pipewire_memfd_mb']['end']} MB), "
+        f"nv_fds={result['nvidia_dev_fds']['end']}"
+    )
+    return result
+
+
+def capture_shutdown_phase(
+    spec: PhaseSpec,
+    pid: int,
+    proc: Optional[subprocess.Popen[bytes]],
+    budget_ms: float = DEFAULT_SHUTDOWN_BUDGET_MS,
+    hard_timeout_ms: float = DEFAULT_SHUTDOWN_HARD_TIMEOUT_MS,
+) -> Dict[str, Any]:
+    print(f"\n[{spec.index}/10] {spec.name} — {spec.title}")
+    print(f"  Action: {spec.instruction}")
+    choice = input("  Press [Enter] for SIGTERM, or type 'manual' then [Enter] > ").strip().lower()
+    trigger = "manual" if choice == "manual" else "sigterm"
+
+    alive, exit_code = _pid_is_alive(pid, proc)
+    if not alive:
+        print(f"  Process {pid} had already exited (exit_code={exit_code}).")
+        return {
+            "status": "completed",
+            "trigger": trigger,
+            "already_exited": True,
+            "shutdown_ms": None,
+            "exit_code": exit_code,
+            "budget_ms": round(float(budget_ms), 2),
+            "hung": False,
+            "timed_out": False,
+            "forced_kill": False,
+            "budget_pass": None,
+            "sample_count": 0,
+            "duration_s": 0.0,
+        }
+
+    t0 = time.monotonic()
+    if trigger == "sigterm":
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    else:
+        print("  Waiting for manual quit (close Ratrix now)...")
+
+    wait_limit_ms = max(float(hard_timeout_ms), float(budget_ms) * 3.0)
+    if trigger == "manual":
+        wait_limit_ms = max(wait_limit_ms, 30000.0)
+    timed_out = False
+    forced_kill = False
+    while True:
+        alive, exit_code = _pid_is_alive(pid, proc)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        if not alive:
+            break
+        if elapsed_ms >= wait_limit_ms:
+            timed_out = True
+            if proc is not None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                    forced_kill = True
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            break
+        time.sleep(0.01)
+
+    shutdown_ms = round(elapsed_ms, 2)
+    hung = timed_out or shutdown_ms > float(budget_ms)
+    status_word = "FAIL (HANG)" if hung else "PASS"
+    print(
+        f"  Shutdown [{status_word}]: {shutdown_ms:.1f} ms "
+        f"(budget <= {budget_ms:.0f} ms, trigger={trigger}, exit_code={exit_code})"
+    )
+    return {
+        "status": "completed",
+        "trigger": trigger,
+        "already_exited": False,
+        "shutdown_ms": shutdown_ms,
+        "exit_code": exit_code,
+        "budget_ms": round(float(budget_ms), 2),
+        "hung": hung,
+        "timed_out": timed_out,
+        "forced_kill": forced_kill,
+        "budget_pass": not hung,
+        "sample_count": 0,
+        "duration_s": round(shutdown_ms / 1000.0, 3),
+    }
+
+
+# --- comparison & regression diff ----------------------------------------
+
+
+def _classify_threshold(
+    delta: float,
+    reg_abs: float,
+    warn_abs: float,
+    base: Optional[float] = None,
+    reg_pct: Optional[float] = None,
+    warn_pct: Optional[float] = None,
+) -> str:
+    pct = None
+    if base is not None and base > 0 and reg_pct is not None:
+        pct = (delta / base) * 100.0
+    if delta > reg_abs or (pct is not None and reg_pct is not None and pct > reg_pct):
+        return "REGRESSION"
+    if delta > warn_abs or (pct is not None and warn_pct is not None and pct > warn_pct):
+        return "WARN"
+    return "PASS"
+
+
+def _nested_get(phase: Optional[Dict[str, Any]], metric: str, stat: str) -> Optional[float]:
+    if not phase or phase.get("status") != "completed":
+        return None
+    obj = phase.get(metric)
+    if not isinstance(obj, dict):
+        return None
+    return obj.get(stat)
+
+
+def _cpu_thresholds_for_phase(phase_name: str, th: Dict[str, Any]) -> Tuple[float, float]:
+    if phase_name in IDLE_CPU_PHASES:
+        return float(th["cpu_idle_reg_pp"]), float(th["cpu_idle_warn_pp"])
+    if phase_name in POST_SHARE_CPU_PHASES:
+        return float(th["cpu_post_share_reg_pp"]), float(th["cpu_post_share_warn_pp"])
+    return float(th["cpu_active_reg_pp"]), float(th["cpu_active_warn_pp"])
+
+
+def compare_reports(
+    base: Dict[str, Any],
+    current: Dict[str, Any],
+    thresholds: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    th = {**DEFAULT_THRESHOLDS, **(thresholds or {})}
+    rows: List[Dict[str, Any]] = []
+    base_phases = base.get("phases") or {}
+    cur_phases = current.get("phases") or {}
+
+    def add_row(
+        section: str,
+        metric: str,
+        unit: str,
+        base_val: Optional[float],
+        cur_val: Optional[float],
+        status: str,
+    ) -> None:
+        delta = _sub_opt(base_val, cur_val) if (base_val is not None and cur_val is not None) else None
+        pct = None
+        if base_val is not None and cur_val is not None and base_val > 0:
+            pct = round(((float(cur_val) - float(base_val)) / float(base_val)) * 100.0, 1)
+        rows.append({
+            "section": section,
+            "metric": metric,
+            "unit": unit,
+            "base": base_val,
+            "current": cur_val,
+            "delta": delta,
+            "delta_pct": pct,
+            "status": status,
+        })
+
+    for spec in PHASES:
+        bp = base_phases.get(spec.name)
+        cp = cur_phases.get(spec.name)
+        if not bp or not cp or bp.get("status") != "completed" or cp.get("status") != "completed":
+            continue
+        if spec.is_shutdown:
+            b_ms = bp.get("shutdown_ms")
+            c_ms = cp.get("shutdown_ms")
+            budget_ms = float(th["shutdown_budget_ms"])
+            if cp.get("timed_out") or (c_ms is not None and float(c_ms) > budget_ms):
+                st = "REGRESSION"
+            elif c_ms is None:
+                st = "N/A"
+            elif b_ms is not None and (float(c_ms) - float(b_ms)) > float(th["shutdown_warn_delta_ms"]):
+                st = "WARN"
+            else:
+                st = "PASS"
+            add_row(spec.name, "shutdown_ms", "ms", b_ms, c_ms, st)
+            continue
+
+        cpu_reg, cpu_warn = _cpu_thresholds_for_phase(spec.name, th)
+        phase_metrics: List[Tuple[str, str, str, Callable[[float, float], str]]] = [
+            (
+                "rss_mb", "avg", "MB",
+                lambda b, c: _classify_threshold(
+                    c - b, th["rss_abs_reg_mb"], th["rss_abs_warn_mb"],
+                    base=b, reg_pct=th["rss_pct_reg"], warn_pct=th["rss_pct_warn"],
+                ),
+            ),
+            (
+                "rss_mb", "max", "MB",
+                lambda b, c: _classify_threshold(
+                    c - b, th["rss_abs_reg_mb"], th["rss_abs_warn_mb"],
+                    base=b, reg_pct=th["rss_pct_reg"], warn_pct=th["rss_pct_warn"],
+                ),
+            ),
+            (
+                "rss_mb", "end", "MB",
+                lambda b, c: _classify_threshold(
+                    c - b, th["rss_abs_reg_mb"], th["rss_abs_warn_mb"],
+                    base=b, reg_pct=th["rss_pct_reg"], warn_pct=th["rss_pct_warn"],
+                ),
+            ),
+            (
+                "private_dirty_mb", "end", "MB",
+                lambda b, c: _classify_threshold(
+                    c - b, th["private_dirty_abs_reg_mb"], th["private_dirty_abs_warn_mb"],
+                    base=b, reg_pct=th["private_dirty_pct_reg"], warn_pct=th["private_dirty_pct_warn"],
+                ),
+            ),
+            (
+                "heap_mb", "end", "MB",
+                lambda b, c: _classify_threshold(c - b, th["heap_abs_reg_mb"], th["heap_abs_warn_mb"]),
+            ),
+            (
+                "anon_mb", "end", "MB",
+                lambda b, c: _classify_threshold(c - b, th["anon_abs_reg_mb"], th["anon_abs_warn_mb"]),
+            ),
+            (
+                "vram_mb", "max", "MB",
+                lambda b, c: _classify_threshold(c - b, th["vram_abs_reg_mb"], th["vram_abs_warn_mb"]),
+            ),
+            (
+                "threads", "end", "",
+                lambda b, c: _classify_threshold(c - b, th["threads_reg"], th["threads_warn"]),
+            ),
+            (
+                "fds_total", "end", "",
+                lambda b, c: _classify_threshold(c - b, th["fds_reg"], th["fds_warn"]),
+            ),
+            (
+                "pipewire_memfd_count", "end", "",
+                lambda b, c: _classify_threshold(
+                    c - b, th["pipewire_memfd_count_reg"], th["pipewire_memfd_count_warn"]
+                ),
+            ),
+            (
+                "pipewire_memfd_mb", "end", "MB",
+                lambda b, c: _classify_threshold(
+                    c - b, th["pipewire_memfd_mb_reg"], th["pipewire_memfd_mb_warn"]
+                ),
+            ),
+            (
+                "nvidia_dev_fds", "end", "",
+                lambda b, c: _classify_threshold(c - b, th["nvidia_dev_fds_reg"], th["nvidia_dev_fds_warn"]),
+            ),
+            (
+                "cpu_pct", "avg", "%",
+                lambda b, c, r=cpu_reg, w=cpu_warn: _classify_threshold(c - b, r, w),
+            ),
+        ]
+        for metric_key, stat, unit, classifier in phase_metrics:
+            bv = _nested_get(bp, metric_key, stat)
+            cv = _nested_get(cp, metric_key, stat)
+            st = "N/A" if (bv is None or cv is None) else classifier(float(bv), float(cv))
+            add_row(spec.name, f"{metric_key}.{stat}", unit, bv, cv, st)
+
+    base_deltas = base.get("recovery_deltas") or {}
+    cur_deltas = current.get("recovery_deltas") or {}
+    delta_specs: List[Tuple[str, str, str, str]] = [
+        ("rss_mb", "MB", "rss_abs_reg_mb", "rss_abs_warn_mb"),
+        ("private_dirty_mb", "MB", "private_dirty_abs_reg_mb", "private_dirty_abs_warn_mb"),
+        ("heap_mb", "MB", "heap_abs_reg_mb", "heap_abs_warn_mb"),
+        ("anon_mb", "MB", "anon_abs_reg_mb", "anon_abs_warn_mb"),
+        ("vram_mb", "MB", "vram_abs_reg_mb", "vram_abs_warn_mb"),
+        ("threads", "", "threads_reg", "threads_warn"),
+        ("fds_total", "", "fds_reg", "fds_warn"),
+        ("pipewire_memfd_count", "", "pipewire_memfd_count_reg", "pipewire_memfd_count_warn"),
+        ("pipewire_memfd_mb", "MB", "pipewire_memfd_mb_reg", "pipewire_memfd_mb_warn"),
+        ("nvidia_dev_fds", "", "nvidia_dev_fds_reg", "nvidia_dev_fds_warn"),
+    ]
+    for delta_name, _from, _to in RECOVERY_DELTA_SPECS:
+        bd = base_deltas.get(delta_name)
+        cd = cur_deltas.get(delta_name)
+        if not isinstance(bd, dict) or not isinstance(cd, dict):
+            continue
+        for key, unit, reg_k, warn_k in delta_specs:
+            bv = bd.get(key)
+            cv = cd.get(key)
+            if bv is None or cv is None:
+                st = "N/A"
+            else:
+                st = _classify_threshold(float(cv) - float(bv), float(th[reg_k]), float(th[warn_k]))
+            add_row(f"delta:{delta_name}", key, unit, bv, cv, st)
+
+    regressions = [r for r in rows if r["status"] == "REGRESSION"]
+    warnings = [r for r in rows if r["status"] == "WARN"]
+    overall = "REGRESSION" if regressions else ("WARN" if warnings else "PASS")
+    return {
+        "base_version": base.get("provenance", {}).get("version", "base"),
+        "current_version": current.get("provenance", {}).get("version", "current"),
+        "overall": overall,
+        "regression_count": len(regressions),
+        "warn_count": len(warnings),
+        "thresholds": th,
+        "rows": rows,
+    }
+
+
+def _fmt_metric_val(value: Optional[float], unit: str) -> str:
+    if value is None:
+        return "N/A"
+    if unit == "":
+        return f"{int(round(value))}" if float(value).is_integer() else f"{value:.2f}"
+    if unit == "ms":
+        return f"{value:.1f} ms"
+    return f"{value:.2f} {unit}"
+
+
+def _fmt_delta_val(delta: Optional[float], pct: Optional[float], unit: str) -> str:
+    if delta is None:
+        return "N/A"
+    if unit == "":
+        base = f"{int(round(delta)):+d}" if float(delta).is_integer() else f"{delta:+.2f}"
+    elif unit == "ms":
+        base = f"{delta:+.1f} ms"
+    else:
+        base = f"{delta:+.2f} {unit}"
+    if pct is not None:
+        return f"{base} ({pct:+.1f}%)"
+    return base
+
+
+def format_comparison_markdown(diff: Dict[str, Any]) -> str:
+    lines = [
+        f"## Comparison: {diff['base_version']} -> {diff['current_version']}",
+        "",
+        f"Overall: **{diff['overall']}** "
+        f"(regressions={diff['regression_count']}, warnings={diff['warn_count']})",
+        "",
+        "| Section | Metric | Base | Current | Delta | Status |",
+        "| --- | --- | ---: | ---: | ---: | --- |",
+    ]
+    for r in diff["rows"]:
+        lines.append(
+            f"| `{r['section']}` | `{r['metric']}` "
+            f"| {_fmt_metric_val(r['base'], r['unit'])} "
+            f"| {_fmt_metric_val(r['current'], r['unit'])} "
+            f"| {_fmt_delta_val(r['delta'], r['delta_pct'], r['unit'])} "
+            f"| {r['status']} |"
+        )
+    th = diff["thresholds"]
+    lines.extend([
+        "",
+        "Default regression thresholds: "
+        f"RSS `> +{th['rss_pct_reg']:.0f}%` or `> +{th['rss_abs_reg_mb']:.0f} MB`, "
+        f"Private_Dirty `> +{th['private_dirty_abs_reg_mb']:.0f} MB` (or `> +{th['private_dirty_pct_reg']:.0f}%` on phases), "
+        f"VRAM `> +{th['vram_abs_reg_mb']:.0f} MB`, "
+        f"Threads `> +{th['threads_reg']}`, "
+        f"Idle CPU `> +{th['cpu_idle_reg_pp']:.1f}%`, "
+        f"Shutdown `> {th['shutdown_budget_ms']:.0f} ms`.",
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def format_report_markdown(
+    report: Dict[str, Any],
+    comparison: Optional[Dict[str, Any]] = None,
+) -> str:
+    prov = report.get("provenance") or {}
+    phases = report.get("phases") or {}
+    deltas = report.get("recovery_deltas") or {}
+    shutdown_check = report.get("shutdown_check") or {}
+
+    lines = [
+        f"# Ratrix Performance Baseline — {prov.get('version', 'unknown')}",
+        "",
+        "## Provenance & Environment",
+        "",
+        f"- **Version:** `{prov.get('version', 'unknown')}`",
+        f"- **Git Commit:** `{prov.get('git_commit') or 'N/A'}` (dirty: `{prov.get('git_dirty')}`)",
+        f"- **Timestamp (UTC):** `{prov.get('timestamp_utc', 'N/A')}`",
+        f"- **Mode:** `{prov.get('mode', 'N/A')}`",
+        f"- **Binary:** `{prov.get('binary_path') or 'N/A'}` "
+        f"({prov.get('binary_size_mb') if prov.get('binary_size_mb') is not None else 'N/A'} MB, "
+        f"sha256: `{prov.get('binary_sha256') or 'N/A'}`)",
+        f"- **Compiled Encoders:** NVENC=`{prov.get('nvenc_compiled')}`, VA-API=`{prov.get('vaapi_compiled')}`",
+        f"- **OS / Kernel:** `{prov.get('os', 'N/A')}` / `{prov.get('kernel', 'N/A')}`",
+        f"- **CPU:** `{prov.get('cpu', 'N/A')}`",
+        f"- **GPU / Driver:** `{prov.get('gpu') or 'N/A'}` / `{prov.get('driver_version') or 'N/A'}`",
+        f"- **Session:** `{prov.get('session_type', 'unknown')}`",
+        "",
+        "## Phase Summary",
+        "",
+        "| # | Phase | RSS avg/p95/max/end (MB) | PrivDirty end (MB) | Heap/Anon (MB) | VRAM avg/max (MB) | Threads end/max | FDs end/max | PW memfd (cnt/MB) | NV FDs | CPU avg/max (%) |",
+        "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+
+    for spec in PHASES:
+        p = phases.get(spec.name)
+        if spec.is_shutdown:
+            continue
+        if not p or p.get("status") != "completed":
+            lines.append(f"| {spec.index} | `{spec.name}` | skipped | - | - | - | - | - | - | - | - |")
+            continue
+        rss = p.get("rss_mb") or {}
+        pd = p.get("private_dirty_mb") or {}
+        heap = (p.get("heap_mb") or {}).get("end")
+        anon = (p.get("anon_mb") or {}).get("end")
+        vram = p.get("vram_mb") if isinstance(p.get("vram_mb"), dict) else {}
+        thr = p.get("threads") or {}
+        fds = p.get("fds_total") or {}
+        pw_cnt = (p.get("pipewire_memfd_count") or {}).get("end")
+        pw_mb = (p.get("pipewire_memfd_mb") or {}).get("end")
+        nv_fds = (p.get("nvidia_dev_fds") or {}).get("end")
+        cpu = p.get("cpu_pct") or {}
+
+        def n(v: Optional[float], d: int = 1) -> str:
+            return "N/A" if v is None else f"{v:.{d}f}"
+
+        def ni(v: Optional[int]) -> str:
+            return "N/A" if v is None else str(v)
+
+        lines.append(
+            f"| {spec.index} | `{spec.name}` "
+            f"| {n(rss.get('avg'))}/{n(rss.get('p95'))}/{n(rss.get('max'))}/{n(rss.get('end'))} "
+            f"| {n(pd.get('end'))} "
+            f"| {n(heap)}/{n(anon)} "
+            f"| {n(vram.get('avg'), 0)}/{n(vram.get('max'), 0)} "
+            f"| {ni(thr.get('end'))}/{ni(thr.get('max'))} "
+            f"| {ni(fds.get('end'))}/{ni(fds.get('max'))} "
+            f"| {ni(pw_cnt)}/{n(pw_mb)} "
+            f"| {ni(nv_fds)} "
+            f"| {n(cpu.get('avg'), 2)}/{n(cpu.get('max'), 2)} |"
+        )
+
+    lines.extend([
+        "",
+        "## Recovery & Leak Deltas",
+        "",
+        "| Check | RSS (MB) | PrivDirty (MB) | Heap (MB) | Anon (MB) | VRAM (MB) | Threads | FDs | PW memfd (cnt/MB) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    for delta_name, _from, _to in RECOVERY_DELTA_SPECS:
+        d = deltas.get(delta_name)
+        if not isinstance(d, dict):
+            lines.append(f"| `{delta_name}` | skipped | - | - | - | - | - | - | - |")
+            continue
+
+        def sd(v: Optional[float], digits: int = 2) -> str:
+            return "N/A" if v is None else f"{v:+.{digits}f}"
+
+        def si(v: Optional[int]) -> str:
+            return "N/A" if v is None else f"{v:+d}"
+
+        lines.append(
+            f"| `{delta_name}` "
+            f"| {sd(d.get('rss_mb'))} "
+            f"| {sd(d.get('private_dirty_mb'))} "
+            f"| {sd(d.get('heap_mb'))} "
+            f"| {sd(d.get('anon_mb'))} "
+            f"| {sd(d.get('vram_mb'), 1)} "
+            f"| {si(d.get('threads'))} "
+            f"| {si(d.get('fds_total'))} "
+            f"| {si(d.get('pipewire_memfd_count'))}/{sd(d.get('pipewire_memfd_mb'))} |"
+        )
+
+    lines.extend([
+        "",
+        "## Shutdown Check",
+        "",
+        f"- **Status:** `{shutdown_check.get('status', 'SKIPPED')}` "
+        f"(shutdown_ms=`{shutdown_check.get('shutdown_ms')}`, "
+        f"budget_ms=`{shutdown_check.get('budget_ms', DEFAULT_SHUTDOWN_BUDGET_MS)}`, "
+        f"hung=`{shutdown_check.get('hung', False)}`)",
+    ])
+    shutdown_phase = phases.get("app_shutdown")
+    if isinstance(shutdown_phase, dict) and shutdown_phase.get("status") == "completed":
+        lines.append(
+            f"- **Trigger / Exit Code:** `{shutdown_phase.get('trigger')}` / `{shutdown_phase.get('exit_code')}`"
+        )
+
+    if comparison is not None:
+        lines.extend(["", format_comparison_markdown(comparison).rstrip()])
+
+    return "\n".join(lines) + "\n"
+
+
+# --- history generator ----------------------------------------------------
+
+
+def _version_sort_key(report: Dict[str, Any], path: Path) -> Tuple[Any, ...]:
+    prov = report.get("provenance") or {}
+    ver = str(prov.get("version") or path.stem)
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9._-]+))?", ver)
+    if m:
+        major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        pre = m.group(4) or ""
+        # Release (no pre-release suffix) sorts after pre-releases of the same version.
+        pre_rank = 1 if pre == "" else 0
+        return (0, major, minor, patch, pre_rank, pre, str(prov.get("timestamp_utc") or ""), path.name)
+    return (1, 0, 0, 0, 0, ver, str(prov.get("timestamp_utc") or ""), path.name)
+
+
+def generate_history_markdown(baselines_dir: Path) -> str:
+    entries: List[Tuple[Path, Dict[str, Any]]] = []
+    if baselines_dir.is_dir():
+        for json_path in sorted(baselines_dir.glob("*.json")):
+            try:
+                rep = load_report(json_path)
+            except BaselineError as exc:
+                print(f"[perf_baseline] skipping {json_path}: {exc}", file=sys.stderr)
+                continue
+            entries.append((json_path, rep))
+
+    entries.sort(key=lambda item: _version_sort_key(item[1], item[0]))
+
+    lines = [
+        "# Ratrix Performance History",
+        "",
+        "Generated automatically by `scripts/perf_baseline.py --update-history`.",
+        "",
+        "| Version | Date (UTC) | Logged-out RSS | Idle RSS | Idle PrivDirty | Idle CPU% | Idle VRAM | Idle Threads | Voice RSS | Local 1080p60 Peak | Remote 1080p60 Peak | Post-Disc ΔRSS | Shutdown ms |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+
+    if not entries:
+        lines.append("| _none_ | - | - | - | - | - | - | - | - | - | - | - | - |")
+    else:
+        for json_path, rep in entries:
+            prov = rep.get("provenance") or {}
+            phases = rep.get("phases") or {}
+            deltas = rep.get("recovery_deltas") or {}
+            sc = rep.get("shutdown_check") or {}
+
+            def cell(val: Optional[float], unit: str = "", digits: int = 1, signed: bool = False) -> str:
+                if val is None:
+                    return "N/A"
+                fmt = f"{val:+.{digits}f}" if signed else f"{val:.{digits}f}"
+                return f"{fmt}{unit}"
+
+            def p_val(phase_name: str, key: str, stat: str) -> Optional[float]:
+                return _nested_get(phases.get(phase_name), key, stat)
+
+            ts = str(prov.get("timestamp_utc") or "N/A")[:10]
+            version = str(prov.get("version") or json_path.stem)
+            disc_delta = (deltas.get("post_full_disconnect_vs_idle_delta") or {}).get("rss_mb")
+            sd_ms = sc.get("shutdown_ms")
+            if sd_ms is None:
+                sd_cell = "N/A"
+            else:
+                sd_cell = f"{sd_ms:.0f} ms" + (" (FAIL)" if sc.get("hung") else "")
+
+            lines.append(
+                f"| `{version}` | {ts} "
+                f"| {cell(p_val('logged_out_idle', 'rss_mb', 'avg'), ' MB')} "
+                f"| {cell(p_val('logged_in_idle', 'rss_mb', 'avg'), ' MB')} "
+                f"| {cell(p_val('logged_in_idle', 'private_dirty_mb', 'end'), ' MB')} "
+                f"| {cell(p_val('logged_in_idle', 'cpu_pct', 'avg'), '%', 2)} "
+                f"| {cell(p_val('logged_in_idle', 'vram_mb', 'avg'), ' MB', 0)} "
+                f"| {cell(p_val('logged_in_idle', 'threads', 'end'), '', 0)} "
+                f"| {cell(p_val('voice_call_encrypted', 'rss_mb', 'avg'), ' MB')} "
+                f"| {cell(p_val('local_share_1080p60', 'rss_mb', 'max'), ' MB')} "
+                f"| {cell(p_val('remote_share_1080p60', 'rss_mb', 'max'), ' MB')} "
+                f"| {cell(disc_delta, ' MB', 1, signed=True)} "
+                f"| {sd_cell} |"
+            )
+
+        lines.extend([
+            "",
+            "## Build & Environment Notes",
+            "",
+            "| Version | Commit | Binary (MB) | NVENC / VA-API | GPU | Driver | Session |",
+            "| --- | --- | ---: | --- | --- | --- | --- |",
+        ])
+        for json_path, rep in entries:
+            prov = rep.get("provenance") or {}
+            version = str(prov.get("version") or json_path.stem)
+            commit = str(prov.get("git_commit") or "N/A")
+            if prov.get("git_dirty"):
+                commit += "*"
+            bsize = f"{prov['binary_size_mb']:.2f}" if prov.get("binary_size_mb") is not None else "N/A"
+            enc = f"{prov.get('nvenc_compiled')}/{prov.get('vaapi_compiled')}"
+            lines.append(
+                f"| `{version}` | `{commit}` | {bsize} | `{enc}` "
+                f"| {prov.get('gpu') or 'N/A'} | {prov.get('driver_version') or 'N/A'} "
+                f"| {prov.get('session_type') or 'unknown'} |"
+            )
+
+    return "\n".join(lines) + "\n"
+
+
+def update_history(baselines_dir: Path, history_out: Optional[Path] = None) -> Path:
+    target = history_out if history_out is not None else baselines_dir.parent / "HISTORY.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(generate_history_markdown(baselines_dir), encoding="utf-8")
+    return target
+
+
+# --- CLI & runner ---------------------------------------------------------
+
+
+def _positive_float(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number") from exc
+    if not 0 < value < float("inf"):
+        raise argparse.ArgumentTypeError("must be positive and finite")
+    return value
+
+
+def _nonneg_float(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number") from exc
+    if not 0 <= value < float("inf"):
+        raise argparse.ArgumentTypeError("must be non-negative and finite")
+    return value
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--attach", type=int, metavar="PID", help="attach to an already-running Ratrix PID")
+    mode.add_argument("--launch", metavar="BINARY", help="launch Ratrix binary (e.g. target/release/ratrix)")
+    mode.add_argument(
+        "--diff",
+        nargs=2,
+        metavar=("BASE_JSON", "TARGET_JSON"),
+        help="standalone comparison of two baseline JSON files",
+    )
+    mode.add_argument("--self-test", action="store_true", help="run offline deterministic self-tests")
+
+    parser.add_argument("--store-dir", help="set RATRIX_STORE_DIR when using --launch")
+    parser.add_argument("--version", help="version label (default: git describe --tags --always --dirty)")
+    parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR, help=f"baseline directory (default: {DEFAULT_OUTPUT_DIR})")
+    parser.add_argument("--history-out", help="override HISTORY.md output path for --update-history")
+    parser.add_argument(
+        "--sample-seconds",
+        type=_positive_float,
+        default=DEFAULT_SAMPLE_SECONDS,
+        help=f"sampling duration per phase in seconds (default: {DEFAULT_SAMPLE_SECONDS})",
+    )
+    parser.add_argument(
+        "--sample-interval",
+        type=_positive_float,
+        default=DEFAULT_SAMPLE_INTERVAL,
+        help=f"sampling interval in seconds (default: {DEFAULT_SAMPLE_INTERVAL})",
+    )
+    parser.add_argument(
+        "--settle-seconds",
+        type=_nonneg_float,
+        default=DEFAULT_SETTLE_SECONDS,
+        help=f"settle countdown for recovery phases in seconds (default: {DEFAULT_SETTLE_SECONDS})",
+    )
+    parser.add_argument("--skip-phases", help="comma-separated phase names to skip")
+    parser.add_argument("--compare", metavar="BASELINE_JSON", help="inline comparison baseline during capture")
+    parser.add_argument(
+        "--fail-on-regression",
+        action="store_true",
+        help="exit with status 2 if any metric classifies as REGRESSION",
+    )
+    parser.add_argument(
+        "--update-history",
+        action="store_true",
+        help="scan <output-dir>/*.json and regenerate HISTORY.md",
+    )
+    parser.add_argument(
+        "extra_args",
+        nargs=argparse.REMAINDER,
+        help="extra arguments forwarded to --launch binary after '--'",
+    )
+    args = parser.parse_args(argv)
+    if args.extra_args and args.extra_args[0] == "--":
+        args.extra_args = args.extra_args[1:]
+    if not (args.self_test or args.diff or args.attach is not None or args.launch or args.update_history):
+        parser.error("choose --launch, --attach, --diff, --update-history, or --self-test")
+    if args.extra_args and not args.launch:
+        parser.error("extra arguments after '--' are only valid with --launch")
+    if args.store_dir and not args.launch:
+        parser.error("--store-dir is only valid with --launch")
+    return args
+
+
+def _launch_binary(binary: str, store_dir: Optional[str], extra_args: Sequence[str]) -> Tuple[subprocess.Popen[bytes], Path]:
+    resolved = shutil.which(binary)
+    bin_path = Path(resolved).resolve() if resolved else Path(binary).resolve()
+    if not bin_path.is_file():
+        raise BaselineError(f"binary not found: {binary}")
+    env = dict(os.environ)
+    if store_dir:
+        Path(store_dir).mkdir(parents=True, exist_ok=True)
+        env["RATRIX_STORE_DIR"] = str(Path(store_dir).resolve())
+    proc = subprocess.Popen(
+        [str(bin_path), *extra_args],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    # Brief pause to surface immediate startup errors.
+    time.sleep(0.25)
+    code = proc.poll()
+    if code is not None:
+        raise BaselineError(f"launched binary exited immediately with code {code}: {bin_path}")
+    return proc, bin_path
+
+
+def run_capture(args: argparse.Namespace) -> int:
+    skipped = set(parse_skip_phases(args.skip_phases))
+    base_report = load_report(Path(args.compare)) if args.compare else None
+    version = args.version or resolve_default_version()
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    proc: Optional[subprocess.Popen[bytes]] = None
+    binary_path: Optional[Path] = None
+    attach_mode = args.attach is not None
+
+    if attach_mode:
+        pid = int(args.attach)
+        alive, _ = _pid_is_alive(pid, None)
+        if not alive:
+            raise BaselineError(f"pid {pid} is not running")
+        binary_path = _resolve_pid_binary(pid)
+    else:
+        proc, binary_path = _launch_binary(args.launch, args.store_dir, args.extra_args)
+        pid = proc.pid
+        print(f"Launched {binary_path} (pid={pid})")
+
+    has_nvidia_smi = shutil.which("nvidia-smi") is not None
+    provenance = collect_provenance(
+        version=version,
+        binary_path=binary_path,
+        attach_mode=attach_mode,
+        extra_args=args.extra_args,
+    )
+    phases_out: Dict[str, Any] = {}
+    aborted = False
+
+    try:
+        print(
+            f"\nRatrix 10-phase baseline capture — version={version}, pid={pid}, "
+            f"sample={args.sample_seconds}s @ {args.sample_interval}s, settle={args.settle_seconds}s"
+        )
+        if skipped:
+            print(f"Skipping phases: {', '.join(p for p in PHASE_NAMES if p in skipped)}")
+        for spec in PHASES:
+            if spec.name in skipped:
+                phases_out[spec.name] = {"status": "skipped"}
+                continue
+            if spec.is_shutdown:
+                phases_out[spec.name] = capture_shutdown_phase(spec, pid, proc)
+            else:
+                phases_out[spec.name] = capture_sampling_phase(
+                    spec=spec,
+                    pid=pid,
+                    proc=proc,
+                    sample_seconds=args.sample_seconds,
+                    sample_interval=args.sample_interval,
+                    settle_seconds=args.settle_seconds,
+                    has_nvidia_smi=has_nvidia_smi,
+                )
+    except KeyboardInterrupt:
+        aborted = True
+        print("\nInterrupted by user; aborting capture.", file=sys.stderr)
+    finally:
+        if proc is not None and aborted:
+            alive, _ = _pid_is_alive(proc.pid, proc)
+            if alive:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3.0)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
+    if aborted:
+        return 130
+
+    report: Dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "provenance": provenance,
+        "config": {
+            "sample_seconds": args.sample_seconds,
+            "sample_interval": args.sample_interval,
+            "settle_seconds": args.settle_seconds,
+            "skipped_phases": [p for p in PHASE_NAMES if p in skipped],
+        },
+        "phases": phases_out,
+        "recovery_deltas": compute_recovery_deltas(phases_out),
+        "shutdown_check": compute_shutdown_check(phases_out.get("app_shutdown")),
+    }
+
+    comparison: Optional[Dict[str, Any]] = None
+    if base_report is not None:
+        comparison = compare_reports(base_report, report)
+
+    stem = sanitize_filename_label(version)
+    json_path = out_dir / f"{stem}.json"
+    md_path = out_dir / f"{stem}.md"
+    json_path.write_text(serialize_report(report), encoding="utf-8")
+    md_path.write_text(format_report_markdown(report, comparison), encoding="utf-8")
+    print(f"\nWrote baseline JSON: {json_path}")
+    print(f"Wrote baseline report: {md_path}")
+
+    if comparison is not None:
+        print("\n" + format_comparison_markdown(comparison))
+
+    if args.update_history:
+        history_path = update_history(out_dir, Path(args.history_out) if args.history_out else None)
+        print(f"Updated history: {history_path}")
+
+    if comparison is not None and args.fail_on_regression and comparison["overall"] == "REGRESSION":
+        return 2
+    return 0
+
+
+def run_diff(base_path: str, target_path: str, fail_on_regression: bool) -> int:
+    base = load_report(Path(base_path))
+    target = load_report(Path(target_path))
+    diff = compare_reports(base, target)
+    print(format_comparison_markdown(diff), end="")
+    if fail_on_regression and diff["overall"] == "REGRESSION":
+        return 2
+    return 0
+
+
+# --- self-test ------------------------------------------------------------
+
+
+def _make_synthetic_phase(
+    *,
+    rss_avg: float = 200.0,
+    rss_max: Optional[float] = None,
+    rss_end: Optional[float] = None,
+    pd_end: float = 65.0,
+    heap_end: float = 20.0,
+    anon_end: float = 45.0,
+    vram_avg: Optional[float] = 50.0,
+    vram_max: Optional[float] = None,
+    vram_end: Optional[float] = None,
+    threads: int = 24,
+    fds: int = 80,
+    pw_memfd_count: int = 0,
+    pw_memfd_mb: float = 0.0,
+    nv_fds: int = 4,
+    cpu_avg: float = 0.8,
+) -> Dict[str, Any]:
+    r_max = rss_avg + 5.0 if rss_max is None else rss_max
+    r_end = rss_avg if rss_end is None else rss_end
+    if vram_avg is None:
+        vram_dict: Dict[str, Optional[float]] = {"avg": None, "max": None, "end": None}
+    else:
+        vram_dict = {
+            "avg": vram_avg,
+            "max": vram_avg if vram_max is None else vram_max,
+            "end": vram_avg if vram_end is None else vram_end,
+        }
+    return {
+        "status": "completed",
+        "sample_count": 30,
+        "duration_s": 15.0,
+        "settle_s": 0.0,
+        "rss_mb": {"avg": rss_avg, "p95": r_max, "max": r_max, "end": r_end},
+        "private_dirty_mb": {"avg": pd_end, "max": pd_end + 1.0, "end": pd_end},
+        "heap_mb": {"end": heap_end},
+        "anon_mb": {"end": anon_end},
+        "vram_mb": vram_dict,
+        "vram_source": "compute-apps" if vram_avg is not None else None,
+        "threads": {"avg": float(threads), "max": threads + 1, "end": threads},
+        "fds_total": {"max": fds + 2, "end": fds},
+        "pipewire_memfd_count": {"end": pw_memfd_count},
+        "pipewire_memfd_mb": {"end": pw_memfd_mb},
+        "nvidia_dev_fds": {"end": nv_fds},
+        "cpu_pct": {"avg": cpu_avg, "max": cpu_avg + 0.5},
+    }
+
+
+def _make_synthetic_report(
+    version: str,
+    *,
+    timestamp_utc: str = "2026-12-19T12:00:00+00:00",
+    idle_rss: float = 190.0,
+    idle_pd: float = 60.0,
+    idle_cpu: float = 0.7,
+    idle_vram: Optional[float] = 48.0,
+    idle_threads: int = 22,
+    voice_rss: float = 280.0,
+    post_voice_rss: float = 192.0,
+    local_rss_max: float = 520.0,
+    post_local_rss: float = 282.0,
+    remote_rss_max: float = 490.0,
+    post_remote_rss: float = 281.0,
+    post_disc_rss: float = 193.0,
+    shutdown_ms: float = 420.0,
+    skip: Sequence[str] = (),
+) -> Dict[str, Any]:
+    skip_set = set(skip)
+    phases: Dict[str, Any] = {
+        "logged_out_idle": _make_synthetic_phase(rss_avg=140.0, pd_end=40.0, vram_avg=idle_vram, threads=16, cpu_avg=0.3),
+        "logged_in_idle": _make_synthetic_phase(
+            rss_avg=idle_rss, pd_end=idle_pd, vram_avg=idle_vram, threads=idle_threads, cpu_avg=idle_cpu
+        ),
+        "voice_call_encrypted": _make_synthetic_phase(
+            rss_avg=voice_rss, pd_end=95.0, vram_avg=idle_vram, threads=36, fds=110, cpu_avg=4.5
+        ),
+        "post_voice_call": _make_synthetic_phase(
+            rss_avg=post_voice_rss, pd_end=idle_pd + 1.0, vram_avg=idle_vram, threads=idle_threads, cpu_avg=idle_cpu
+        ),
+        "local_share_1080p60": _make_synthetic_phase(
+            rss_avg=local_rss_max - 20.0, rss_max=local_rss_max, pd_end=180.0,
+            vram_avg=140.0 if idle_vram is not None else None, threads=46, fds=140,
+            pw_memfd_count=4, pw_memfd_mb=32.0, cpu_avg=9.0,
+        ),
+        "post_local_share": _make_synthetic_phase(
+            rss_avg=post_local_rss, pd_end=96.0, vram_avg=idle_vram, threads=36, fds=111, cpu_avg=4.6
+        ),
+        "remote_share_1080p60": _make_synthetic_phase(
+            rss_avg=remote_rss_max - 15.0, rss_max=remote_rss_max, pd_end=165.0,
+            vram_avg=120.0 if idle_vram is not None else None, threads=44, fds=125, cpu_avg=8.0,
+        ),
+        "post_remote_share": _make_synthetic_phase(
+            rss_avg=post_remote_rss, pd_end=95.5, vram_avg=idle_vram, threads=36, fds=110, cpu_avg=4.5
+        ),
+        "post_full_disconnect": _make_synthetic_phase(
+            rss_avg=post_disc_rss, pd_end=idle_pd + 2.0, vram_avg=idle_vram, threads=idle_threads, cpu_avg=idle_cpu
+        ),
+        "app_shutdown": {
+            "status": "completed",
+            "trigger": "sigterm",
+            "already_exited": False,
+            "shutdown_ms": shutdown_ms,
+            "exit_code": 0,
+            "budget_ms": DEFAULT_SHUTDOWN_BUDGET_MS,
+            "hung": shutdown_ms > DEFAULT_SHUTDOWN_BUDGET_MS,
+            "timed_out": False,
+            "forced_kill": False,
+            "budget_pass": shutdown_ms <= DEFAULT_SHUTDOWN_BUDGET_MS,
+            "sample_count": 0,
+            "duration_s": round(shutdown_ms / 1000.0, 3),
+        },
+    }
+    for name in skip_set:
+        phases[name] = {"status": "skipped"}
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "provenance": {
+            "version": version,
+            "git_commit": "abcdef123456",
+            "git_dirty": False,
+            "timestamp_utc": timestamp_utc,
+            "mode": "launch",
+            "binary_path": "/tmp/ratrix",
+            "binary_sha256": "0" * 64,
+            "binary_size_mb": 42.5,
+            "nvenc_compiled": True,
+            "vaapi_compiled": True,
+            "os": "Test Linux",
+            "kernel": "6.12.0",
+            "cpu": "Test CPU",
+            "gpu": "Test GPU" if idle_vram is not None else None,
+            "driver_version": "570.00" if idle_vram is not None else None,
+            "session_type": "wayland (KDE)",
+            "extra_args": [],
+        },
+        "config": {
+            "sample_seconds": 15.0,
+            "sample_interval": 0.5,
+            "settle_seconds": 10.0,
+            "skipped_phases": list(skip_set),
+        },
+        "phases": phases,
+        "recovery_deltas": compute_recovery_deltas(phases),
+        "shutdown_check": compute_shutdown_check(phases.get("app_shutdown")),
+    }
+
+
+def run_self_test() -> int:
+    results: List[Tuple[str, bool, str]] = []
+
+    def check(name: str, fn: Callable[[], Any], expected: Any) -> None:
+        try:
+            got = fn()
+        except Exception as exc:  # pragma: no cover - test harness capture
+            results.append((name, False, f"{type(exc).__name__}: {exc}"))
+            return
+        results.append((name, got == expected, f"expected {expected!r}, got {got!r}"))
+
+    # 1. Reused parsing helpers (mem_probe + live_audit integration).
+    fd_fixture = {
+        "total": 9,
+        "by_category": {
+            "socket": 2,
+            "/memfd:pipewire-memfd (deleted)": 3,
+            "/memfd:wayland-shm (deleted)": 1,
+            "/dev/nvidia0": 2,
+            "/dev/nvidiactl": 1,
+        },
+    }
+    check(
+        "fd metrics: pipewire memfd excludes wayland shm and counts nvidia devs",
+        lambda: extract_fd_metrics(fd_fixture),
+        {"fds_total": 9, "pipewire_memfd_count": 3, "nvidia_dev_fds": 3},
+    )
+
+    smaps_fixture = (
+        "01000000-02000000 rw-p 00000000 00:00 0 [heap]\nRss: 20480 kB\nPss: 20480 kB\nPrivate_Dirty: 18000 kB\n"
+        "7f0000000000-7f0004000000 rw-p 00000000 00:00 0 \nRss: 10240 kB\nPss: 10240 kB\nPrivate_Dirty: 10240 kB\n"
+        "7f0030000000-7f0031000000 rw-s 00000000 00:01 4 /memfd:pipewire-memfd (deleted)\nRss: 8192 kB\nPss: 8192 kB\nPrivate_Dirty: 0 kB\n"
+        "7f0031000000-7f0032000000 rw-s 00000000 00:01 5 /memfd:wayland-shm (deleted)\nRss: 4096 kB\nPss: 4096 kB\nPrivate_Dirty: 0 kB\n"
+    )
+    check(
+        "smaps phase metrics via mem_probe.parse_smaps",
+        lambda: compute_smaps_phase_metrics(mem_probe.parse_smaps(smaps_fixture)),
+        {"heap_mb": 20.0, "anon_mb": 10.0, "pipewire_memfd_mb": 8.0},
+    )
+
+    # 2. Sample summarization (including no-GPU null VRAM).
+    sample_summary = summarize_phase_samples(
+        samples=[
+            {"rss_mb": 100.0, "private_dirty_mb": 50.0, "vram_mb": None, "vram_source": None, "threads": 10, "fds_total": 40, "cpu_pct": None},
+            {"rss_mb": 200.0, "private_dirty_mb": 60.0, "vram_mb": None, "vram_source": None, "threads": 12, "fds_total": 45, "cpu_pct": 1.0},
+        ],
+        end_smaps={"heap_mb": 15.0, "anon_mb": 25.0, "pipewire_memfd_mb": 2.0},
+        end_fds={"fds_total": 44, "pipewire_memfd_count": 1, "nvidia_dev_fds": 0},
+        duration_s=15.0,
+        settle_s=10.0,
+    )
+    check("summary: rss stats", lambda: sample_summary["rss_mb"], {"avg": 150.0, "p95": 200.0, "max": 200.0, "end": 200.0})
+    check("summary: no GPU VRAM is null", lambda: sample_summary["vram_mb"], {"avg": None, "max": None, "end": None})
+    check("summary: fds max includes live sample max", lambda: sample_summary["fds_total"], {"max": 45, "end": 44})
+    check("summary: single cpu_pct ignores None", lambda: sample_summary["cpu_pct"], {"avg": 1.0, "max": 1.0})
+
+    # 3. JSON schema round-trip & recovery delta math.
+    base = _make_synthetic_report("v0.4.0", timestamp_utc="2026-12-01T10:00:00+00:00")
+    roundtrip = deserialize_report(serialize_report(base))
+    check("json round-trip matches", lambda: roundtrip == base, True)
+    check(
+        "recovery delta: post_voice_vs_idle_delta rss_mb",
+        lambda: base["recovery_deltas"]["post_voice_vs_idle_delta"]["rss_mb"],
+        2.0,
+    )
+    check(
+        "recovery delta: post_full_disconnect_vs_idle_delta rss_mb",
+        lambda: base["recovery_deltas"]["post_full_disconnect_vs_idle_delta"]["rss_mb"],
+        3.0,
+    )
+    check(
+        "recovery delta: post_local_share_vs_voice_delta rss_mb",
+        lambda: base["recovery_deltas"]["post_local_share_vs_voice_delta"]["rss_mb"],
+        2.0,
+    )
+    check(
+        "recovery delta: post_remote_share_vs_voice_delta rss_mb",
+        lambda: base["recovery_deltas"]["post_remote_share_vs_voice_delta"]["rss_mb"],
+        1.0,
+    )
+    no_gpu = _make_synthetic_report("v0.4.0-nogpu", idle_vram=None, skip=["post_voice_call"])
+    check(
+        "recovery delta: skipped endpoint yields None",
+        lambda: no_gpu["recovery_deltas"]["post_voice_vs_idle_delta"],
+        None,
+    )
+    check(
+        "recovery delta: null VRAM stays None",
+        lambda: no_gpu["recovery_deltas"]["post_full_disconnect_vs_idle_delta"]["vram_mb"],
+        None,
+    )
+
+    # 4. Shutdown budget check.
+    check("shutdown check: <= 5000ms PASS", lambda: compute_shutdown_check(base["phases"]["app_shutdown"])["status"], "PASS")
+    hung = _make_synthetic_report("v0.4.1-hung", shutdown_ms=5400.0)
+    check("shutdown check: > 5000ms FAIL", lambda: compute_shutdown_check(hung["phases"]["app_shutdown"])["status"], "FAIL")
+
+    # 5. Diff classification (PASS / WARN / REGRESSION) + VRAM N/A handling.
+    diff_pass = compare_reports(base, _make_synthetic_report("v0.4.0-same"))
+    check("diff: identical is PASS", lambda: diff_pass["overall"], "PASS")
+
+    diff_warn = compare_reports(base, _make_synthetic_report("v0.4.1-warn", idle_rss=205.0))
+    check("diff: +15 MB idle RSS is WARN", lambda: diff_warn["overall"], "WARN")
+
+    diff_reg = compare_reports(
+        base,
+        _make_synthetic_report("v0.4.1-reg", idle_rss=230.0, idle_cpu=3.5, idle_threads=27, shutdown_ms=5200.0),
+    )
+    check("diff: multiple regressions detected", lambda: diff_reg["overall"], "REGRESSION")
+    check(
+        "diff: shutdown > 5000ms flagged REGRESSION",
+        lambda: next(r["status"] for r in diff_reg["rows"] if r["section"] == "app_shutdown"),
+        "REGRESSION",
+    )
+    check(
+        "diff: idle CPU +2.8 pp flagged REGRESSION",
+        lambda: next(
+            r["status"] for r in diff_reg["rows"]
+            if r["section"] == "logged_in_idle" and r["metric"] == "cpu_pct.avg"
+        ),
+        "REGRESSION",
+    )
+    check(
+        "diff: threads +5 flagged REGRESSION",
+        lambda: next(
+            r["status"] for r in diff_reg["rows"]
+            if r["section"] == "logged_in_idle" and r["metric"] == "threads.end"
+        ),
+        "REGRESSION",
+    )
+    diff_nogpu = compare_reports(base, no_gpu)
+    check(
+        "diff: missing VRAM side is N/A, not regression",
+        lambda: next(
+            r["status"] for r in diff_nogpu["rows"]
+            if r["section"] == "logged_in_idle" and r["metric"] == "vram_mb.max"
+        ),
+        "N/A",
+    )
+
+    # 6. Markdown rendering.
+    md = format_report_markdown(base, diff_reg)
+    check(
+        "markdown report contains provenance, phases, deltas, shutdown, comparison",
+        lambda: all(
+            token in md
+            for token in (
+                "# Ratrix Performance Baseline — v0.4.0",
+                "## Provenance & Environment",
+                "`logged_in_idle`",
+                "`post_full_disconnect_vs_idle_delta`",
+                "## Shutdown Check",
+                "## Comparison: v0.4.0 -> v0.4.1-reg",
+                "REGRESSION",
+            )
+        ),
+        True,
+    )
+
+    # 7. --skip-phases parsing.
+    check(
+        "skip-phases: trims whitespace and deduplicates",
+        lambda: parse_skip_phases(" logged_out_idle, voice_call_encrypted ,logged_out_idle, "),
+        ["logged_out_idle", "voice_call_encrypted"],
+    )
+
+    def _expect_skip_error(raw: str) -> bool:
+        try:
+            parse_skip_phases(raw)
+        except BaselineError:
+            return True
+        return False
+
+    check("skip-phases: rejects unknown phase", lambda: _expect_skip_error("bogus_phase"), True)
+    check("skip-phases: rejects skipping all 10", lambda: _expect_skip_error(",".join(PHASE_NAMES)), True)
+
+    # 8. Binary marker chunk boundary scan + --diff CLI + --update-history ordering.
+    with tempfile.TemporaryDirectory(prefix="ratrix-perf-baseline-test-") as td:
+        tmp = Path(td)
+        fake_bin = tmp / "ratrix"
+        fake_bin.write_bytes(b"X" * 10 + NVENC_BINARY_MARKER + b"Y" * 5 + VAAPI_BINARY_MARKER + b"Z")
+        check(
+            "binary markers: found across tiny chunk boundary",
+            lambda: detect_binary_markers(fake_bin, chunk_size=16),
+            {NVENC_BINARY_MARKER: True, VAAPI_BINARY_MARKER: True},
+        )
+
+        baselines_dir = tmp / "baselines"
+        baselines_dir.mkdir()
+        for ver, ts, sd in [
+            ("v0.5.0", "2027-01-10T00:00:00+00:00", 390.0),
+            ("v0.4.10", "2027-01-05T00:00:00+00:00", 410.0),
+            ("v0.4.1", "2026-12-25T00:00:00+00:00", 5200.0),
+            ("v0.4.1-rc1", "2026-12-22T00:00:00+00:00", 440.0),
+            ("v0.4.0", "2026-12-19T00:00:00+00:00", 420.0),
+        ]:
+            (baselines_dir / f"{ver}.json").write_text(
+                serialize_report(_make_synthetic_report(ver, timestamp_utc=ts, shutdown_ms=sd)),
+                encoding="utf-8",
+            )
+        (baselines_dir / "reg.json").write_text(
+            serialize_report(_make_synthetic_report("v0.4.9", idle_rss=240.0)),
+            encoding="utf-8",
+        )
+        (baselines_dir / "warn.json").write_text(
+            serialize_report(_make_synthetic_report("v0.4.8", idle_rss=205.0)),
+            encoding="utf-8",
+        )
+
+        # CLI exit codes for --diff (capture stdout so --self-test output stays concise)
+        def _quiet_diff(a: str, b: str, fail_flag: bool) -> int:
+            with contextlib.redirect_stdout(io.StringIO()):
+                return run_diff(a, b, fail_flag)
+
+        check(
+            "cli --diff: PASS returns 0",
+            lambda: _quiet_diff(str(baselines_dir / "v0.4.0.json"), str(baselines_dir / "v0.4.0.json"), True),
+            0,
+        )
+        check(
+            "cli --diff: WARN with --fail-on-regression returns 0",
+            lambda: _quiet_diff(str(baselines_dir / "v0.4.0.json"), str(baselines_dir / "warn.json"), True),
+            0,
+        )
+        check(
+            "cli --diff: REGRESSION with --fail-on-regression returns 2",
+            lambda: _quiet_diff(str(baselines_dir / "v0.4.0.json"), str(baselines_dir / "reg.json"), True),
+            2,
+        )
+        check(
+            "cli --diff: REGRESSION without flag returns 0",
+            lambda: _quiet_diff(str(baselines_dir / "v0.4.0.json"), str(baselines_dir / "reg.json"), False),
+            0,
+        )
+
+        history_path = update_history(baselines_dir)
+        history_text = history_path.read_text(encoding="utf-8")
+        order_positions = [
+            history_text.index(f"| `{v}` |")
+            for v in ("v0.4.0", "v0.4.1-rc1", "v0.4.1", "v0.4.10", "v0.5.0")
+        ]
+        check("update-history: semver ordering", lambda: order_positions == sorted(order_positions), True)
+        check("update-history: marks hung shutdown FAIL", lambda: "5200 ms (FAIL)" in history_text, True)
+        check("update-history: writes parent HISTORY.md", lambda: history_path == tmp / "HISTORY.md", True)
+
+    failed = [(name, detail) for name, ok, detail in results if not ok]
+    for name, detail in failed:
+        print(f"[perf_baseline --self-test] FAIL {name}: {detail}", file=sys.stderr)
+    print(f"[perf_baseline --self-test] {len(results) - len(failed)}/{len(results)} checks passed")
+    return 1 if failed else 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    if args.self_test:
+        return run_self_test()
+    try:
+        if args.diff:
+            return run_diff(args.diff[0], args.diff[1], args.fail_on_regression)
+        if args.update_history and not (args.launch or args.attach is not None):
+            out_dir = Path(args.output_dir)
+            history_path = update_history(out_dir, Path(args.history_out) if args.history_out else None)
+            print(f"Updated history: {history_path}")
+            return 0
+        return run_capture(args)
+    except BaselineError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
