@@ -64,7 +64,8 @@ jobs:
             pkg-config \
             libclang-dev \
             binutils \
-            dpkg
+            dpkg \
+            file
 
       # webrtc-sys compiles against the hermetic libc++ shipped with LiveKit's libwebrtc,
       # which requires clang >= 21. Ubuntu 24.04's default clang is 18.
@@ -119,6 +120,56 @@ jobs:
       - name: Package Debian (.deb) artifact
         run: ./packaging/linux-repos/build_deb.sh "${VERSION}" target/release/ratrix dist
 
+      - name: Package Linux AppImage artifact
+        run: |
+          set -euo pipefail
+          APPDIR="Ratrix.AppDir"
+          OUT_APPIMAGE="dist/ratrix-${VERSION}-x86_64.AppImage"
+          APPIMAGETOOL="${RUNNER_TEMP}/appimagetool-x86_64.AppImage"
+
+          rm -rf "${APPDIR}" "${OUT_APPIMAGE}"
+          mkdir -p \
+            dist \
+            "${APPDIR}/usr/bin" \
+            "${APPDIR}/usr/share/applications" \
+            "${APPDIR}/usr/share/icons/hicolor/scalable/apps"
+
+          install -m 0755 target/release/ratrix "${APPDIR}/usr/bin/ratrix"
+          install -m 0644 assets/linux/dev.ratrix.Ratrix.desktop "${APPDIR}/dev.ratrix.Ratrix.desktop"
+          install -m 0644 assets/linux/dev.ratrix.Ratrix.desktop "${APPDIR}/usr/share/applications/dev.ratrix.Ratrix.desktop"
+          install -m 0644 assets/icons/ratrix-256.png "${APPDIR}/ratrix.png"
+          ln -s ratrix.png "${APPDIR}/.DirIcon"
+          install -m 0644 assets/icons/ratrix.svg "${APPDIR}/usr/share/icons/hicolor/scalable/apps/ratrix.svg"
+          for size in 16 24 32 48 64 128 256 512; do
+            mkdir -p "${APPDIR}/usr/share/icons/hicolor/${size}x${size}/apps"
+            install -m 0644 "assets/icons/ratrix-${size}.png" "${APPDIR}/usr/share/icons/hicolor/${size}x${size}/apps/ratrix.png"
+          done
+
+          cat > "${APPDIR}/AppRun" <<'EOF'
+          #!/bin/sh
+          set -eu
+          APPDIR="${APPDIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}"
+          exec "$APPDIR/usr/bin/ratrix" "$@"
+          EOF
+          chmod +x "${APPDIR}/AppRun"
+
+          curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage" -o "${APPIMAGETOOL}"
+          chmod +x "${APPIMAGETOOL}"
+
+          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 VERSION="${VERSION}" \
+            "${APPIMAGETOOL}" --no-appstream "${APPDIR}" "${OUT_APPIMAGE}"
+          chmod +x "${OUT_APPIMAGE}"
+          rm -rf "${APPDIR}"
+
+      - name: Smoke-test packaged AppImage
+        run: |
+          set -euo pipefail
+          APPIMAGE="dist/ratrix-${VERSION}-x86_64.AppImage"
+          test -x "${APPIMAGE}"
+          OUT="$(APPIMAGE_EXTRACT_AND_RUN=1 "${APPIMAGE}" --version)"
+          echo "${OUT}"
+          printf '%s\n' "${OUT}" | grep -q 'ratrix'
+
       - name: Smoke-test packaged installer and uninstaller
         run: |
           set -euo pipefail
@@ -166,6 +217,13 @@ jobs:
         with:
           name: ratrix-linux-deb
           path: dist/ratrix_*_amd64.deb
+          if-no-files-found: error
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ratrix-linux-appimage
+          path: dist/ratrix-${{ steps.version.outputs.version }}-x86_64.AppImage
           if-no-files-found: error
 
   build-rpm:
@@ -333,6 +391,12 @@ jobs:
           name: ratrix-linux-deb
           path: dist
 
+      - name: Download Linux AppImage artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ratrix-linux-appimage
+          path: dist
+
       - name: Download RPM (.rpm) artifact
         uses: actions/download-artifact@v4
         with:
@@ -350,7 +414,7 @@ jobs:
         run: |
           set -euo pipefail
           export LC_ALL=C
-          printf '%s\n' ratrix-*.tar.gz ratrix_*_amd64.deb ratrix-*.x86_64.rpm ratrix-*-x86_64-pc-windows-msvc.zip \
+          printf '%s\n' ratrix-*.tar.gz ratrix-*-x86_64.AppImage ratrix_*_amd64.deb ratrix-*.x86_64.rpm ratrix-*-x86_64-pc-windows-msvc.zip \
             | sort \
             | xargs -d '\n' sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -371,6 +435,7 @@ jobs:
           name: ${{ steps.bundle.outputs.name }}
           path: |
             dist/ratrix-*.tar.gz
+            dist/ratrix-*-x86_64.AppImage
             dist/ratrix_*_amd64.deb
             dist/ratrix-*.x86_64.rpm
             dist/ratrix-*-x86_64-pc-windows-msvc.zip
@@ -398,6 +463,7 @@ jobs:
         with:
           files: |
             dist/ratrix-*.tar.gz
+            dist/ratrix-*-x86_64.AppImage
             dist/ratrix_*_amd64.deb
             dist/ratrix-*.x86_64.rpm
             dist/ratrix-*-x86_64-pc-windows-msvc.zip
