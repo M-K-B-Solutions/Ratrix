@@ -27,7 +27,7 @@ mod rtc_host;
 mod session_store;
 mod updater;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use ratrix_core::{
     create_bridge, run_core_actor_with_cache_and_draft_sink, AppState, CoreCommand,
@@ -57,6 +57,56 @@ use crate::{
 enum CliAction {
     RunGui,
     PrintVersion(String),
+}
+
+const SHUTDOWN_TOTAL_BUDGET: Duration = Duration::from_secs(4);
+const SHUTDOWN_PRE_CORE_BUDGET: Duration = Duration::from_secs(3);
+const SHUTDOWN_CMD_SEND_TIMEOUT: Duration = Duration::from_millis(250);
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn send_shutdown_bounded<T>(tx: &flume::Sender<T>, cmd: T, subsystem: &str) {
+    match tx.send_timeout(cmd, SHUTDOWN_CMD_SEND_TIMEOUT) {
+        Ok(()) => {}
+        Err(flume::SendTimeoutError::Timeout(_)) => {
+            tracing::warn!(
+                subsystem,
+                "Timed out sending shutdown command; continuing bounded teardown"
+            );
+        }
+        Err(flume::SendTimeoutError::Disconnected(_)) => {
+            tracing::warn!(
+                subsystem,
+                "Shutdown channel disconnected; continuing bounded teardown"
+            );
+        }
+    }
+}
+
+fn finish_shutdown_handle(
+    subsystem: &str,
+    result: Result<Result<(), tokio::task::JoinError>, tokio::time::error::Elapsed>,
+    abort_handle: tokio::task::AbortHandle,
+) {
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) if err.is_cancelled() => {
+            tracing::debug!(subsystem, "Shutdown task was cancelled");
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                subsystem,
+                error = %err,
+                "Background subsystem failed during shutdown"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                subsystem,
+                "Background subsystem shutdown timed out; aborting task"
+            );
+            abort_handle.abort();
+        }
+    }
 }
 
 fn format_version_banner() -> String {
@@ -239,26 +289,56 @@ fn main() {
         Some(update_bridge),
     );
 
-    // Ordered clean shutdown once the foreground GPUI event loop exits:
-    // 1. Drain RTC & desktop hosts FIRST while MatrixSdkBackend is still live so active
-    //    calls can cancel delayed leaves and clear `m.call.member` state cleanly.
-    rtc_bridge.send(RtcViewCommand::Shutdown);
-    desktop_bridge.send(DesktopCommand::Shutdown);
-    let _ = bg_runtime.block_on(rtc_handle);
-    let _ = bg_runtime.block_on(desktop_handle);
-    let _ = bg_runtime.block_on(updater_handle);
+    // Bounded, non-dropping shutdown once the foreground GPUI event loop exits:
+    // signal the core actor immediately so it cannot stay blocked on a full UI event channel,
+    // then drain RTC & desktop hosts FIRST while MatrixSdkBackend is still live so active
+    // calls can cancel delayed leaves and clear `m.call.member` state cleanly.
+    ui_bridge.request_shutdown();
 
-    // 2. Drain core actor (wipes RamOnly private cache, stops Sliding Sync, and flushes
-    //    SQLite cleanly before the Tokio runtime drops).
-    ui_bridge.send(CoreCommand::Shutdown);
-    let _ = bg_runtime.block_on(actor_handle);
+    let (rtc_cmd_tx, rtc_evt_rx) = (rtc_bridge.cmd_tx, rtc_bridge.evt_rx);
+    let (desktop_cmd_tx, desktop_evt_rx) = (desktop_bridge.cmd_tx, desktop_bridge.evt_rx);
+    drop(rtc_evt_rx);
+    drop(desktop_evt_rx);
+    let core_cmd_tx = ui_bridge.into_shutdown_sender();
 
-    // 3. Drop remaining bridges & backend handles, then shut down Tokio with a bounded grace period.
-    drop(ui_bridge);
-    drop(rtc_bridge);
-    drop(desktop_bridge);
+    send_shutdown_bounded(&rtc_cmd_tx, RtcViewCommand::Shutdown, "ratrix-rtc");
+    send_shutdown_bounded(&desktop_cmd_tx, DesktopCommand::Shutdown, "ratrix-desktop");
+    drop(rtc_cmd_tx);
+    drop(desktop_cmd_tx);
+
+    // Never let a slow background update check (curl) block process exit.
+    updater_handle.abort();
+
+    let shutdown_start = tokio::time::Instant::now();
+    let pre_core_deadline = shutdown_start + SHUTDOWN_PRE_CORE_BUDGET;
+    let overall_deadline = shutdown_start + SHUTDOWN_TOTAL_BUDGET;
+
+    let rtc_abort = rtc_handle.abort_handle();
+    let desktop_abort = desktop_handle.abort_handle();
+    let updater_abort = updater_handle.abort_handle();
+    let (rtc_res, desktop_res, updater_res) = bg_runtime.block_on(async {
+        tokio::join!(
+            tokio::time::timeout_at(pre_core_deadline, rtc_handle),
+            tokio::time::timeout_at(pre_core_deadline, desktop_handle),
+            tokio::time::timeout_at(pre_core_deadline, updater_handle),
+        )
+    });
+    finish_shutdown_handle("ratrix-rtc", rtc_res, rtc_abort);
+    finish_shutdown_handle("ratrix-desktop", desktop_res, desktop_abort);
+    finish_shutdown_handle("ratrix-updater", updater_res, updater_abort);
+
+    // Drain core actor (wipes RamOnly private cache, stops Sliding Sync, and flushes
+    // SQLite cleanly before the Tokio runtime drops).
+    send_shutdown_bounded(&core_cmd_tx, CoreCommand::Shutdown, "ratrix-core");
+    drop(core_cmd_tx);
+    let actor_abort = actor_handle.abort_handle();
+    let actor_res = bg_runtime.block_on(tokio::time::timeout_at(overall_deadline, actor_handle));
+    finish_shutdown_handle("ratrix-core", actor_res, actor_abort);
+
+    // Drop remaining backend handles, then shut down Tokio with a bounded grace period so any
+    // lingering spawn_blocking thread cannot stall process exit.
     drop(matrix_backend);
-    bg_runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    bg_runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
 }
 
 /// Pure `.rc` renderer shared with `build.rs`, compiled here only so its unit tests run.

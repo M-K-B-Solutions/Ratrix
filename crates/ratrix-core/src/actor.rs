@@ -50,6 +50,7 @@ pub const MAX_COALESCE_BATCH: usize = 32;
 pub struct UiBridge {
     pub cmd_tx: flume::Sender<CoreCommand>,
     pub evt_rx: flume::Receiver<CoreEvent>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
 impl UiBridge {
@@ -62,22 +63,82 @@ impl UiBridge {
             );
         }
     }
+
+    /// Signals the background actor to begin bounded shutdown immediately, even if its
+    /// UI event channel is full or the UI is no longer draining events.
+    pub fn request_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Consumes the UI bridge for shutdown: drops the UI event receiver and shutdown
+    /// sender, then returns the command sender for a bounded final `Shutdown` dispatch.
+    pub fn into_shutdown_sender(self) -> flume::Sender<CoreCommand> {
+        let UiBridge {
+            cmd_tx,
+            evt_rx,
+            shutdown_tx,
+        } = self;
+        drop(evt_rx);
+        drop(shutdown_tx);
+        cmd_tx
+    }
 }
 
 /// Background Tokio worker half of the bounded `flume` bridge.
 pub struct CoreWorkerEndpoints {
     pub cmd_rx: flume::Receiver<CoreCommand>,
     pub evt_tx: flume::Sender<CoreEvent>,
+    pub shutdown_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 /// Creates the bounded `CoreCommand` and `CoreEvent` channel pair.
 pub fn create_bridge() -> (UiBridge, CoreWorkerEndpoints) {
     let (cmd_tx, cmd_rx) = flume::bounded(BOUNDED_CHANNEL_CAPACITY);
     let (evt_tx, evt_rx) = flume::bounded(BOUNDED_CHANNEL_CAPACITY);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     (
-        UiBridge { cmd_tx, evt_rx },
-        CoreWorkerEndpoints { cmd_rx, evt_tx },
+        UiBridge {
+            cmd_tx,
+            evt_rx,
+            shutdown_tx,
+        },
+        CoreWorkerEndpoints {
+            cmd_rx,
+            evt_tx,
+            shutdown_rx,
+        },
     )
+}
+
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    loop {
+        match shutdown_rx.changed().await {
+            Ok(()) => {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+async fn send_ui_event(
+    ui_evt_tx: &flume::Sender<CoreEvent>,
+    event: CoreEvent,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    if *shutdown_rx.borrow() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        res = ui_evt_tx.send_async(event) => res.is_ok(),
+        _ = shutdown_rx.changed() => false,
+    }
 }
 
 /// Runs the background core actor loop on the dedicated Tokio runtime, multiplexing
@@ -115,6 +176,11 @@ pub async fn run_core_actor_with_cache_and_draft_sink<B: MatrixBackend>(
     endpoints: CoreWorkerEndpoints,
     draft_sink: Option<watch::Sender<BTreeMap<String, RoomDraft>>>,
 ) {
+    let CoreWorkerEndpoints {
+        cmd_rx,
+        evt_tx,
+        mut shutdown_rx,
+    } = endpoints;
     let (backend_evt_tx, backend_evt_rx) = flume::bounded::<BackendEvent>(BACKEND_EVENT_CAPACITY);
     let mut effect_tasks: JoinSet<()> = JoinSet::new();
     let (pack_tx_inner, pack_rx) = mpsc::channel::<PackWriteOp>(PACK_WRITE_CHANNEL_CAPACITY);
@@ -140,7 +206,7 @@ pub async fn run_core_actor_with_cache_and_draft_sink<B: MatrixBackend>(
         let mut suppress_draft_sink = false;
         let mut outcome = tokio::select! {
             biased;
-            cmd_res = endpoints.cmd_rx.recv_async() => {
+            cmd_res = cmd_rx.recv_async() => {
                 match cmd_res {
                     Ok(cmd) => {
                         suppress_draft_sink = matches!(cmd, CoreCommand::HydrateRoomDrafts { .. });
@@ -185,6 +251,19 @@ pub async fn run_core_actor_with_cache_and_draft_sink<B: MatrixBackend>(
             _ = effect_tasks.join_next(), if !effect_tasks.is_empty() => {
                 continue;
             }
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                tracing::info!("Shutdown signal received; draining ratrix-core actor");
+                drop(pack_msg_rx);
+                drain_shutdown(
+                    &mut effect_tasks,
+                    pack_tx.take(),
+                    pack_writer_handle.take(),
+                    &backend,
+                    &media_cache,
+                )
+                .await;
+                break;
+            }
         };
 
         // Coalesce only BackendEvents already sitting in the bounded queue; never wait for more.
@@ -210,12 +289,13 @@ pub async fn run_core_actor_with_cache_and_draft_sink<B: MatrixBackend>(
             outcome,
             &backend,
             &media_cache,
-            &endpoints.evt_tx,
+            &evt_tx,
             &backend_evt_tx,
             &pack_msg_tx,
             &mut pack_tx,
             &mut pack_coord,
             &mut effect_tasks,
+            &mut shutdown_rx,
         )
         .await
         else {
@@ -613,7 +693,7 @@ async fn drain_shutdown<B: MatrixBackend>(
 ) {
     // Allow brief in-flight SQLite / Matrix effects to finish cleanly before aborting stragglers
     // so deadpool-sqlite / matrix-sdk-sqlite never panics with `Cancelled` during runtime teardown.
-    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(1_500);
     while !effect_tasks.is_empty() {
         let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -624,8 +704,13 @@ async fn drain_shutdown<B: MatrixBackend>(
             Ok(None) | Err(_) => break,
         }
     }
-    if !effect_tasks.is_empty() {
-        effect_tasks.shutdown().await;
+    if !effect_tasks.is_empty()
+        && tokio::time::timeout(Duration::from_millis(1_500), effect_tasks.shutdown())
+            .await
+            .is_err()
+    {
+        tracing::warn!("Timed out draining effect tasks during shutdown; aborting remaining tasks");
+        effect_tasks.abort_all();
     }
 
     drop(pack_tx);
@@ -640,10 +725,22 @@ async fn drain_shutdown<B: MatrixBackend>(
     }
 
     let cache_for_wipe = Arc::clone(media_cache);
-    let _ = tokio::task::spawn_blocking(move || {
-        cache_for_wipe.shutdown_wipe_ram();
-    })
-    .await;
+    match tokio::time::timeout(
+        Duration::from_secs(1),
+        tokio::task::spawn_blocking(move || {
+            cache_for_wipe.shutdown_wipe_ram();
+        }),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "Private RAM cache wipe task failed during shutdown");
+        }
+        Err(_) => {
+            tracing::warn!("Timed out waiting for private RAM cache wipe during shutdown");
+        }
+    }
     let _ = backend.shutdown().await;
 }
 
@@ -659,19 +756,24 @@ async fn publish_outcome<B: MatrixBackend>(
     pack_tx: &mut Option<mpsc::Sender<PackWriteOp>>,
     pack_coord: &mut PackCoordinator,
     effect_tasks: &mut JoinSet<()>,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Option<bool> {
     if outcome.state_changed
-        && ui_evt_tx
-            .send_async(CoreEvent::StateChanged(Arc::new(state.clone())))
-            .await
-            .is_err()
+        && !send_ui_event(
+            ui_evt_tx,
+            CoreEvent::StateChanged(Arc::new(state.clone())),
+            shutdown_rx,
+        )
+        .await
     {
-        tracing::info!("UI event receiver dropped; stopping ratrix-core actor");
+        tracing::info!(
+            "UI event receiver dropped or shutdown requested; stopping ratrix-core actor"
+        );
         return None;
     }
 
     for edge in outcome.edge_events {
-        if ui_evt_tx.send_async(edge).await.is_err() {
+        if !send_ui_event(ui_evt_tx, edge, shutdown_rx).await {
             return None;
         }
     }
@@ -708,14 +810,17 @@ async fn publish_outcome<B: MatrixBackend>(
                                 state_key = %state_key,
                                 "Pack write queue full; dropping explicit image pack write"
                             );
-                            let _ = ui_evt_tx
-                                .send_async(CoreEvent::ErrorOccurred {
+                            let _ = send_ui_event(
+                                ui_evt_tx,
+                                CoreEvent::ErrorOccurred {
                                     scope: "image_pack".to_owned(),
                                     message:
                                         "Image pack write queue is full; please retry shortly."
                                             .to_owned(),
-                                })
-                                .await;
+                                },
+                                shutdown_rx,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -746,14 +851,17 @@ async fn publish_outcome<B: MatrixBackend>(
                                 state_key = %state_key,
                                 "Pack write queue full; dropping explicit soundboard write"
                             );
-                            let _ = ui_evt_tx
-                                .send_async(CoreEvent::ErrorOccurred {
+                            let _ = send_ui_event(
+                                ui_evt_tx,
+                                CoreEvent::ErrorOccurred {
                                     scope: "soundboard".to_owned(),
                                     message:
                                         "Soundboard write queue is full; please retry shortly."
                                             .to_owned(),
-                                })
-                                .await;
+                                },
+                                shutdown_rx,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -2854,6 +2962,7 @@ mod tests {
         shutdown_calls: AtomicUsize,
         public_fetch_calls: AtomicUsize,
         fail_pack_puts: AtomicBool,
+        stall_create_space: AtomicBool,
         evt_tx: StdMutex<Option<flume::Sender<BackendEvent>>>,
         recorded_image_packs: StdMutex<Vec<Option<ImagePack>>>,
         recorded_soundboards: StdMutex<Vec<Option<SoundboardPack>>>,
@@ -2981,6 +3090,9 @@ mod tests {
                     topic.as_deref().unwrap_or(""),
                     invite_user_ids.join(",")
                 ));
+            if self.stall_create_space.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
             Ok("!space:localhost:8008".to_owned())
         }
 
@@ -6620,5 +6732,94 @@ mod tests {
             .await
             .expect("send Shutdown");
         actor_handle.await.expect("actor exits cleanly");
+    }
+
+    #[tokio::test]
+    async fn core_actor_shutdown_unblocks_when_ui_event_channel_is_full() {
+        let initial = AppState::empty_logged_out();
+        let (ui_bridge, worker_endpoints) = create_bridge();
+        let fill_evt_tx = worker_endpoints.evt_tx.clone();
+        for idx in 0..crate::actor::BOUNDED_CHANNEL_CAPACITY {
+            fill_evt_tx
+                .try_send(CoreEvent::ErrorOccurred {
+                    scope: "fill".to_owned(),
+                    message: format!("queued-{idx}"),
+                })
+                .expect("fill UI event channel");
+        }
+        let backend = Arc::new(MockMatrixBackend::default());
+        let actor_handle = tokio::spawn(run_core_actor(
+            initial,
+            Arc::clone(&backend),
+            worker_endpoints,
+        ));
+
+        ui_bridge.send(CoreCommand::SetLayout(LayoutMode::LayoutB));
+
+        let start = tokio::time::Instant::now();
+        ui_bridge.request_shutdown();
+        tokio::time::timeout(Duration::from_secs(2), actor_handle)
+            .await
+            .expect("actor must exit promptly when shutdown is requested")
+            .expect("actor task join");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "actor exit took {:?}",
+            start.elapsed()
+        );
+        drop(fill_evt_tx);
+    }
+
+    #[tokio::test]
+    async fn core_actor_drain_shutdown_bounds_stalled_effect_and_wipes_private_cache() {
+        let initial = AppState::empty_logged_out();
+        let cache = SplitMediaCache::new_ephemeral_ram_only();
+        let stats = cache.put_private("!r:hs", "$e1", "secret.png", "image/png", b"secret-bytes");
+        assert!(stats.private_ram_bytes_used > 0);
+
+        let (ui_bridge, worker_endpoints) = create_bridge();
+        let backend = Arc::new(MockMatrixBackend::default());
+        backend.stall_create_space.store(true, Ordering::SeqCst);
+        let actor_handle = tokio::spawn(run_core_actor_with_cache(
+            initial,
+            Arc::clone(&backend),
+            Arc::clone(&cache),
+            worker_endpoints,
+        ));
+
+        ui_bridge.send(CoreCommand::CreateSpace {
+            name: "Stalled".to_owned(),
+            topic: None,
+            invite_user_ids: Vec::new(),
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if backend
+                    .recorded_space_ops
+                    .lock()
+                    .expect("lock recorded_space_ops")
+                    .iter()
+                    .any(|op| op.starts_with("create:"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("stalled CreateSpace effect should start");
+
+        let start = tokio::time::Instant::now();
+        ui_bridge.send(CoreCommand::Shutdown);
+        tokio::time::timeout(Duration::from_secs(4), actor_handle)
+            .await
+            .expect("actor must exit within bounded shutdown budget")
+            .expect("actor task join");
+        assert!(
+            start.elapsed() < Duration::from_millis(3_500),
+            "bounded shutdown took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(cache.stats().private_ram_bytes_used, 0);
     }
 }
