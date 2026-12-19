@@ -331,7 +331,7 @@ fn find_git_cargo_root(start: &Path) -> Option<PathBuf> {
 #[cfg(target_os = "linux")]
 fn probe_system_package(exe: &Path) -> Option<InstallMethod> {
     let exe_str = exe.to_string_lossy();
-    if Command::new("dpkg")
+    if ratrix::startup_env::scrub_injected_env(&mut Command::new("dpkg"))
         .args(["-S", exe_str.as_ref()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -340,7 +340,7 @@ fn probe_system_package(exe: &Path) -> Option<InstallMethod> {
     {
         return Some(InstallMethod::Apt);
     }
-    if Command::new("rpm")
+    if ratrix::startup_env::scrub_injected_env(&mut Command::new("rpm"))
         .args(["-qf", exe_str.as_ref()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -349,7 +349,7 @@ fn probe_system_package(exe: &Path) -> Option<InstallMethod> {
     {
         return Some(InstallMethod::Dnf);
     }
-    if Command::new("pacman")
+    if ratrix::startup_env::scrub_injected_env(&mut Command::new("pacman"))
         .args(["-Qo", exe_str.as_ref()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1187,12 +1187,16 @@ mod tests {
     // terminals and helpers it launches must see the user's original environment instead.
     #[test]
     fn child_processes_scrub_ratrix_injected_startup_env() {
-        let src = include_str!("updater.rs");
+        // Normalize CRLF so the source-text assertions hold on Windows checkouts too.
+        let src = include_str!("updater.rs").replace("\r\n", "\n");
         let prod = &src[..src.find("mod tests {").expect("test module marker")];
         for spawn_site in [
             "let mut cmd = Command::new(program);\n    ratrix::startup_env::scrub_injected_env(&mut cmd);",
             "scrub_injected_env(&mut Command::new(&exe))",
             "scrub_injected_env(&mut Command::new(opener))",
+            "scrub_injected_env(&mut Command::new(\"dpkg\"))",
+            "scrub_injected_env(&mut Command::new(\"rpm\"))",
+            "scrub_injected_env(&mut Command::new(\"pacman\"))",
         ] {
             assert!(prod.contains(spawn_site), "missing env scrub at: {spawn_site}");
         }
