@@ -15,7 +15,7 @@ Native Windows support, a 12-piece memory and performance teardown across idle, 
   - MSVC build with bundled SQLite and a static (`/MT`) CRT aligned with LiveKit's `webrtc.lib`, configured in `.cargo/config.toml`.
   - Runtime support with COM-isolated hardware probing on a dedicated thread, resilient handling of transient `cpal` `Xrun` audio errors, and main-thread system tray updates.
   - GUI-subsystem release `ratrix.exe` (no console window) with an embedded application icon and `VERSIONINFO`.
-- **Dual-OS CI and release workflows:** CI builds and tests on Linux and Windows. Tagged releases add `ratrix-<tag>-x86_64-pc-windows-msvc.zip` next to the Linux `.tar.gz`, `.deb`, and `.rpm`, covered by a single `SHA256SUMS.txt`. The release workflow can be dry-run via `workflow_dispatch` without publishing.
+- **Dual-OS CI and release workflows:** CI builds and tests on Linux and Windows. Tagged releases add `ratrix-<tag>-x86_64-pc-windows-msvc.zip` next to the Linux `.AppImage`, `.tar.gz`, `.deb`, and `.rpm`, covered by a single `SHA256SUMS.txt`. The release workflow can be dry-run via `workflow_dispatch` without publishing.
 - **Memory, VRAM & thread profiling and live audit gates:** added a Linux memory/VRAM/thread profiler (Pass 0) and expanded `scripts/ratrix_live_audit.py` with `/proc/<pid>/smaps` and VRAM telemetry, deduplicated checks, and calibrated `v0.4.0` budget gates.
 
 ### Changed

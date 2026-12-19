@@ -1760,7 +1760,7 @@ pub fn render_call_stage(
                         .child(
                             mono_toggle_button(
                                 "stage-encoder-rack-btn",
-                                "Encoder",
+                                "Screenshare",
                                 rack_enc_active,
                             )
                             .on_click(cx.listener(

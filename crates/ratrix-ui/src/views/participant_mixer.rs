@@ -701,6 +701,56 @@ pub fn render_participant_volume_mixer_popover(
     )
 }
 
+/// Status/mixer badges rendered on the second line of a sidebar voice participant row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SidebarParticipantStatusBadges {
+    pub muted: bool,
+    pub voice_override: bool,
+    pub live: bool,
+    pub audio: bool,
+}
+
+impl SidebarParticipantStatusBadges {
+    /// Returns `true` when any status/mixer badge should be rendered.
+    #[inline]
+    pub fn has_any(self) -> bool {
+        self.muted || self.voice_override || self.live || self.audio
+    }
+
+    /// Returns `true` when the row needs a second line for badges instead of a single clean line.
+    #[inline]
+    pub fn needs_second_line(self) -> bool {
+        self.has_any()
+    }
+}
+
+/// Pure predicate selecting which sidebar voice participant status badges are active.
+pub fn sidebar_participant_status_badges(
+    badge: &CallParticipantBadge,
+) -> SidebarParticipantStatusBadges {
+    SidebarParticipantStatusBadges {
+        muted: if badge.is_local {
+            badge.is_muted
+        } else {
+            badge.mic_muted_remotely
+        },
+        voice_override: !badge.is_local && badge.voice_override_badge.is_some(),
+        live: badge.is_sharing_screen,
+        audio: badge.is_sharing_screen && badge.has_screenshare_audio,
+    }
+}
+
+/// Left padding (px) that aligns second-line badges under the username after the presence dot
+/// and optional 18px avatar tile.
+#[inline]
+fn sidebar_badge_indent_px(compact: bool) -> f32 {
+    if compact {
+        10.0
+    } else {
+        32.0
+    }
+}
+
 /// Shared sidebar voice participant row renderer for Layout A and Layout B.
 pub fn render_sidebar_voice_participant_row(
     id_prefix: &'static str,
@@ -719,6 +769,7 @@ pub fn render_sidebar_voice_participant_row(
     let pid_ctx = badge.key.clone();
     let pid_audio = badge.key.clone();
     let pid_vol = badge.key.clone();
+    let status_badges = sidebar_participant_status_badges(badge);
 
     div()
         .id(SharedString::from(format!(
@@ -743,13 +794,11 @@ pub fn render_sidebar_voice_participant_row(
                 )
         })
         .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(spacing::SPACE_1))
+        .flex_col()
+        .gap(px(spacing::SPACE_MICRO))
         .child(
+            // Line 1: presence dot + avatar + full username + pinned [VOL] button.
             div()
-                .min_w_0()
-                .flex_1()
                 .flex()
                 .items_center()
                 .gap(px(spacing::SPACE_1))
@@ -778,61 +827,87 @@ pub fn render_sidebar_voice_participant_row(
                         .when(badge.is_speaking, |el| el.font_weight(FontWeight::BOLD))
                         .text_color(mono_rgb(text_col))
                         .child(SharedString::from(badge.display_name.clone())),
-                ),
+                )
+                .when(!badge.is_local, |row| {
+                    row.child(
+                        div().flex_shrink_0().child(
+                            mono_toggle_button(
+                                SharedString::from(format!(
+                                    "{id_prefix}-voice-vol-{room_id}-{}",
+                                    badge.key
+                                )),
+                                "[VOL]",
+                                mixer_open_for_peer,
+                            )
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_participant_volume_mixer(
+                                        pid_vol.clone(),
+                                        f32::from(ev.position.x),
+                                        f32::from(ev.position.y),
+                                        cx,
+                                    );
+                                }),
+                            ),
+                        ),
+                    )
+                }),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(spacing::SPACE_1))
-                .flex_shrink_0()
-                .when(
-                    if badge.is_local {
-                        badge.is_muted
-                    } else {
-                        badge.mic_muted_remotely
-                    },
-                    |badges| {
+        .when(status_badges.needs_second_line(), |row| {
+            // Line 2: status/mixer badges wrap cleanly under the username at 196px/240px widths.
+            row.child(
+                div()
+                    .min_w_0()
+                    .pl(px(sidebar_badge_indent_px(compact)))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(spacing::SPACE_1))
+                    .when(status_badges.muted, |badges| {
                         badges.child(
                             div()
+                                .flex_shrink_0()
                                 .font_family(typography::FONT_TABULAR_MONO)
                                 .text_size(px(typography::TEXT_2XS))
                                 .text_color(mono_rgb(palette::TEXT_MUTED))
                                 .child("MUTED"),
                         )
-                    },
-                )
-                .when_some(
-                    (!badge.is_local)
-                        .then_some(badge.voice_override_badge.clone())
-                        .flatten(),
-                    |badges, label| {
-                        badges.child(mono_inline_audio_badge(
-                            SharedString::from(format!(
-                                "{id_prefix}-voice-ovr-{room_id}-{}",
-                                badge.key
-                            )),
-                            label,
-                            badge.voice_locally_muted,
-                            false,
-                        ))
-                    },
-                )
-                .when(badge.is_sharing_screen, |badges| {
-                    badges.child(
-                        div()
-                            .px(px(3.0))
-                            .bg(mono_rgb(palette::PURE_WHITE))
-                            .text_color(mono_rgb(palette::INVERT_FG))
-                            .font_family(typography::FONT_TABULAR_MONO)
-                            .text_size(px(typography::TEXT_2XS))
-                            .font_weight(FontWeight::BOLD)
-                            .child("LIVE"),
+                    })
+                    .when_some(
+                        status_badges
+                            .voice_override
+                            .then_some(badge.voice_override_badge.clone())
+                            .flatten(),
+                        |badges, label| {
+                            badges.child(mono_inline_audio_badge(
+                                SharedString::from(format!(
+                                    "{id_prefix}-voice-ovr-{room_id}-{}",
+                                    badge.key
+                                )),
+                                label,
+                                badge.voice_locally_muted,
+                                false,
+                            ))
+                        },
                     )
-                })
-                .when(
-                    badge.is_sharing_screen && badge.has_screenshare_audio,
-                    |badges| {
+                    .when(status_badges.live, |badges| {
+                        badges.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(3.0))
+                                .bg(mono_rgb(palette::PURE_WHITE))
+                                .text_color(mono_rgb(palette::INVERT_FG))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .child("LIVE"),
+                        )
+                    })
+                    .when(status_badges.audio, |badges| {
                         if badge.is_local {
                             badges.child(mono_screenshare_audio_badge())
                         } else {
@@ -864,35 +939,9 @@ pub fn render_sidebar_voice_participant_row(
                                 ),
                             )
                         }
-                    },
-                )
-                .when(!badge.is_local, |badges| {
-                    badges.child(
-                        mono_toggle_button(
-                            SharedString::from(format!(
-                                "{id_prefix}-voice-vol-{room_id}-{}",
-                                badge.key
-                            )),
-                            "[VOL]",
-                            mixer_open_for_peer,
-                        )
-                        .px(px(4.0))
-                        .py(px(1.0))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_participant_volume_mixer(
-                                    pid_vol.clone(),
-                                    f32::from(ev.position.x),
-                                    f32::from(ev.position.y),
-                                    cx,
-                                );
-                            }),
-                        ),
-                    )
-                }),
-        )
+                    }),
+            )
+        })
         .into_any_element()
 }
 
@@ -1096,5 +1145,74 @@ mod tests {
             format_remote_screenshare_audio_badge(true, 1.4, true),
             Some("[AUDIO: MUTED]".to_owned())
         );
+    }
+
+    #[test]
+    fn sidebar_participant_status_badges_gate_second_line_and_badge_visibility() {
+        let base = CallParticipantBadge {
+            key: "p-1".to_owned(),
+            display_name: "Alice".to_owned(),
+            initials: "A".to_owned(),
+            is_local: false,
+            is_speaking: false,
+            is_muted: false,
+            mic_muted_remotely: false,
+            voice_locally_muted: false,
+            voice_override_badge: None,
+            is_sharing_screen: false,
+            has_screenshare_audio: false,
+            screenshare_audio_locally_muted: false,
+            screenshare_audio_badge: None,
+        };
+
+        // Clean participant: no badges -> single line.
+        let clean = sidebar_participant_status_badges(&base);
+        assert!(!clean.has_any());
+        assert!(!clean.needs_second_line());
+
+        // Remote mute uses `mic_muted_remotely`, not `is_muted`.
+        let mut remote_muted = base.clone();
+        remote_muted.is_muted = true;
+        assert!(!sidebar_participant_status_badges(&remote_muted).has_any());
+        remote_muted.mic_muted_remotely = true;
+        let badges = sidebar_participant_status_badges(&remote_muted);
+        assert!(badges.muted);
+        assert!(!badges.voice_override && !badges.live && !badges.audio);
+        assert!(badges.needs_second_line());
+
+        // Local mute uses `is_muted`.
+        let mut local_muted = base.clone();
+        local_muted.is_local = true;
+        local_muted.is_muted = true;
+        assert!(sidebar_participant_status_badges(&local_muted).muted);
+
+        // Gain/local-mute override badge only applies to remote participants.
+        let mut remote_override = base.clone();
+        remote_override.voice_override_badge = Some("[150%]".to_owned());
+        let badges = sidebar_participant_status_badges(&remote_override);
+        assert!(badges.voice_override);
+        assert!(badges.needs_second_line());
+        let mut local_override = remote_override.clone();
+        local_override.is_local = true;
+        assert!(!sidebar_participant_status_badges(&local_override).voice_override);
+
+        // Screenshare shows LIVE; AUDIO only when screenshare audio is active.
+        let mut live_only = base.clone();
+        live_only.is_sharing_screen = true;
+        let badges = sidebar_participant_status_badges(&live_only);
+        assert!(badges.live && !badges.audio);
+        assert!(badges.needs_second_line());
+
+        let mut live_audio = live_only;
+        live_audio.has_screenshare_audio = true;
+        live_audio.screenshare_audio_badge = Some("[AUDIO 140%]".to_owned());
+        let badges = sidebar_participant_status_badges(&live_audio);
+        assert!(badges.live && badges.audio);
+        assert!(badges.needs_second_line());
+
+        // Audio flag without sharing does not produce an AUDIO badge.
+        let mut audio_without_share = base;
+        audio_without_share.has_screenshare_audio = true;
+        assert!(!sidebar_participant_status_badges(&audio_without_share).audio);
     }
 }
