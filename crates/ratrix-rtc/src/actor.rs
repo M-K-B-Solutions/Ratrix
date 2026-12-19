@@ -1945,6 +1945,7 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
                 .remote_video_tracks
                 .remove(&participant_id)
                 .unwrap_or_default();
+            let had_active_video = !orphaned_video_tracks.is_empty();
             let out =
                 state.reduce_internal_event(RtcInternalEvent::RemoteParticipantDisconnected {
                     participant_id: participant_id.clone(),
@@ -1963,6 +1964,9 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
                         track_id,
                     })
                     .await;
+            }
+            if had_active_video {
+                let _ = tokio::task::spawn_blocking(trim_allocator_after_call).await;
             }
             false
         }
@@ -2063,6 +2067,7 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
                     track_id,
                 })
                 .await;
+            let _ = tokio::task::spawn_blocking(trim_allocator_after_call).await;
             false
         }
         TransportEvent::ParticipantSpeakingChanged {
@@ -2734,10 +2739,14 @@ async fn stop_screenshare_streams(
             .await;
     }
 
-    if reason != "restart" {
-        // Return freed capture/encoder arenas to the OS promptly while staying in the call.
-        // Detach so teardown can continue to session.disconnect() without yielding.
+    if reason == "leave_call" {
+        // Full call teardown trims again after dropping the session/runtime. Keep this trim
+        // detached so `session.disconnect()` runs before yielding back to the actor loop or
+        // callers observing disconnect completion.
         drop(tokio::task::spawn_blocking(trim_allocator_after_call));
+    } else if reason != "restart" {
+        // Return freed capture/encoder arenas to the OS promptly while staying in the call.
+        let _ = tokio::task::spawn_blocking(trim_allocator_after_call).await;
     } else if had_work && reclaim_heap {
         let _ = tokio::task::spawn_blocking(ratrix_media::reclaim_os_heap_memory).await;
     }

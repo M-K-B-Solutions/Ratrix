@@ -68,6 +68,14 @@ is queried:
     never runs `ProbeNvencSupport()`. `video_encoder_backend_list()` still calls `IsSupported()`.
   - The automatic fallback loop in `InternalFactory::Create()` only returns when
     `backend_factory.factory->Create(...)` is non-null, falling through to software encoders.
+- `src/nvidia/NvCodec/NvCodec/NvDecoder/NvDecoder.cpp`
+  - `~NvDecoder()` now destroys the constructor-created CUDA stream with
+    `cuStreamDestroy(m_cuvidStream)` (inside the existing `cuCtxPushCurrent`/`cuCtxPopCurrent`
+    guard) and clears `m_cuvidStream`, fixing one leaked `CUstream` per decoder instance.
+- `src/nvidia/h264_decoder_impl.cpp` and `src/nvidia/h265_decoder_impl.cpp`
+  - `Release()` now calls `decoder_.reset()` after `buffer_pool_.Release()` (and clears
+    `is_configured_decoder_`) so NVDEC decoder surfaces and the CUDA stream are freed
+    immediately on track detach instead of waiting for destructor teardown.
 - `src/video_decoder_factory.cpp`
   - Both decode loops in `VideoDecoderFactory::Create()` only return when
     `factory->Create(...)` is non-null, so a runtime NVDEC/CUDA init failure falls through cleanly

@@ -84,6 +84,10 @@ int32_t NvidiaH264DecoderImpl::RegisterDecodeCompleteCallback(
 
 int32_t NvidiaH264DecoderImpl::Release() {
   buffer_pool_.Release();
+  // RATRIX PATCH (v0.4.1): free the NVDEC decoder (surfaces and CUDA stream)
+  // immediately on track detach instead of waiting for destructor teardown.
+  decoder_.reset();
+  is_configured_decoder_ = false;
   return WEBRTC_VIDEO_CODEC_OK;
 }
 

@@ -777,6 +777,14 @@ NvDecoder::~NvDecoder() {
             delete[] pFrame;
         }
     }
+    // RATRIX PATCH (v0.4.1): destroy the CUDA stream created in the
+    // constructor (inside the existing context push/pop guard) so each
+    // NvDecoder instance does not leak a CUstream on teardown.
+    if (m_cuvidStream)
+    {
+        cuStreamDestroy(m_cuvidStream);
+        m_cuvidStream = nullptr;
+    }
     cuCtxPopCurrent(NULL);
 
     cuvidCtxLockDestroy(m_ctxLock);
