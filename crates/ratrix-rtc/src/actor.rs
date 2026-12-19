@@ -968,6 +968,9 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                 raw.active_resolution = None;
                                 raw.reported_fps = None;
                                 raw.encoder_implementation = None;
+                                raw.decoder_implementation = None;
+                                raw.inbound_video_resolution = None;
+                                raw.inbound_video_codec = None;
                             }
                             let e2ee_status = compute_e2ee_status(rt, session.as_ref());
                             let backend = state.active_screenshare.as_ref().map(|s| s.selected_encoder.backend);

@@ -765,6 +765,7 @@ impl RtcTransport for LiveKitTransport {
             screen_audio_pump: None,
             remote_stream_tasks,
             event_task: Some(event_task),
+            last_logged_decoder_implementation: StdMutex::new(None),
         };
 
         Ok((Box::new(session), evt_rx))
@@ -791,6 +792,9 @@ struct LiveKitSession {
     screen_audio_pump: Option<JoinHandle<()>>,
     remote_stream_tasks: RemoteStreamTaskMap,
     event_task: Option<JoinHandle<()>>,
+    /// Last `decoder_implementation` logged for inbound remote video stats; used to emit a
+    /// single `tracing::info!` when it first appears or changes.
+    last_logged_decoder_implementation: StdMutex<Option<String>>,
 }
 
 impl Drop for LiveKitSession {
@@ -1370,12 +1374,15 @@ impl RtcTransportSession for LiveKitSession {
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
 
-            Ok(extract_raw_stats(
+            let raw = extract_raw_stats(
                 now_ms,
                 &stats.publisher_stats,
                 &stats.subscriber_stats,
                 self.screen_video_pub_sid.is_some(),
-            ))
+            );
+            log_decoder_implementation_change(&self.last_logged_decoder_implementation, &raw);
+
+            Ok(raw)
         })
     }
 
@@ -2148,46 +2155,19 @@ fn extract_raw_stats(
         }
     }
 
+    // `livekit 0.13` defaults to `single_peer_connection: true` (and falls back to dual PC when
+    // the server doesn't support single PC). In single-PC mode there is no separate subscriber
+    // peer connection, so inbound `InboundRtp` stats arrive in `publisher_stats`. Prefer
+    // `subscriber_stats` whenever it carries `InboundRtp` entries so dual-PC behavior is
+    // unchanged, and only fall back to `publisher_stats` otherwise (no double-counting).
+    let subscriber_has_inbound = subscriber_stats
+        .iter()
+        .any(|stat| matches!(stat, RtcStats::InboundRtp(_)));
+
     for stat in subscriber_stats {
         match stat {
-            RtcStats::InboundRtp(i) => {
-                if i.stream.kind == "video" {
-                    if out.video_bytes_total == 0 {
-                        out.video_bytes_total = out
-                            .video_bytes_total
-                            .saturating_add(i.inbound.bytes_received);
-                        out.video_frames_total = out
-                            .video_frames_total
-                            .saturating_add(u64::from(i.inbound.frames_decoded));
-                    }
-                    if out.active_resolution.is_none()
-                        && i.inbound.frame_width > 0
-                        && i.inbound.frame_height > 0
-                    {
-                        out.active_resolution =
-                            Some((i.inbound.frame_width, i.inbound.frame_height));
-                    }
-                    if out.reported_fps.is_none() && i.inbound.frames_per_second > 0.0 {
-                        out.reported_fps = Some(i.inbound.frames_per_second as f32);
-                    }
-                    if out.active_video_codec.is_none() {
-                        if let Some(&vc) = codecs_by_id.get(i.stream.codec_id.as_str()) {
-                            out.active_video_codec = Some(vc);
-                        }
-                    }
-                } else if i.stream.kind == "audio" && out.audio_bytes_total == 0 {
-                    out.audio_bytes_total = out
-                        .audio_bytes_total
-                        .saturating_add(i.inbound.bytes_received);
-                }
-                out.packets_received_or_sent_total = out
-                    .packets_received_or_sent_total
-                    .saturating_add(i.received.packets_received);
-                if i.received.packets_lost > 0 {
-                    out.packets_lost_total = out
-                        .packets_lost_total
-                        .saturating_add(i.received.packets_lost as u64);
-                }
+            RtcStats::InboundRtp(i) if subscriber_has_inbound => {
+                apply_inbound_rtp(&mut out, i, &codecs_by_id);
             }
             RtcStats::CandidatePair(cp)
                 if out.rtt_ms.is_none()
@@ -2201,7 +2181,98 @@ fn extract_raw_stats(
         }
     }
 
+    if !subscriber_has_inbound {
+        for stat in publisher_stats {
+            if let RtcStats::InboundRtp(i) = stat {
+                apply_inbound_rtp(&mut out, i, &codecs_by_id);
+            }
+        }
+    }
+
     out
+}
+
+fn apply_inbound_rtp(
+    out: &mut RawTransportStats,
+    i: &livekit::webrtc::stats::InboundRtpStats,
+    codecs_by_id: &HashMap<&str, VideoCodec>,
+) {
+    if i.stream.kind == "video" {
+        if out.video_bytes_total == 0 {
+            out.video_bytes_total = out
+                .video_bytes_total
+                .saturating_add(i.inbound.bytes_received);
+            out.video_frames_total = out
+                .video_frames_total
+                .saturating_add(u64::from(i.inbound.frames_decoded));
+        }
+        if out.active_resolution.is_none()
+            && i.inbound.frame_width > 0
+            && i.inbound.frame_height > 0
+        {
+            out.active_resolution = Some((i.inbound.frame_width, i.inbound.frame_height));
+        }
+        if out.reported_fps.is_none() && i.inbound.frames_per_second > 0.0 {
+            out.reported_fps = Some(i.inbound.frames_per_second as f32);
+        }
+        if out.active_video_codec.is_none() {
+            if let Some(&vc) = codecs_by_id.get(i.stream.codec_id.as_str()) {
+                out.active_video_codec = Some(vc);
+            }
+        }
+        if out.decoder_implementation.is_none() && !i.inbound.decoder_implementation.is_empty() {
+            out.decoder_implementation = Some(i.inbound.decoder_implementation.clone());
+        }
+        if out.inbound_video_resolution.is_none()
+            && i.inbound.frame_width > 0
+            && i.inbound.frame_height > 0
+        {
+            out.inbound_video_resolution = Some((i.inbound.frame_width, i.inbound.frame_height));
+        }
+        if out.inbound_video_codec.is_none() {
+            if let Some(&vc) = codecs_by_id.get(i.stream.codec_id.as_str()) {
+                out.inbound_video_codec = Some(vc);
+            }
+        }
+    } else if i.stream.kind == "audio" && out.audio_bytes_total == 0 {
+        out.audio_bytes_total = out
+            .audio_bytes_total
+            .saturating_add(i.inbound.bytes_received);
+    }
+    out.packets_received_or_sent_total = out
+        .packets_received_or_sent_total
+        .saturating_add(i.received.packets_received);
+    if i.received.packets_lost > 0 {
+        out.packets_lost_total = out
+            .packets_lost_total
+            .saturating_add(i.received.packets_lost as u64);
+    }
+}
+
+/// Emits one `tracing::info!` the first time an inbound remote video `decoder_implementation`
+/// appears and again only when it changes, avoiding per-second log spam.
+fn log_decoder_implementation_change(
+    last_logged: &StdMutex<Option<String>>,
+    stats: &RawTransportStats,
+) {
+    let Some(decoder) = stats
+        .decoder_implementation
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let mut guard = last_logged.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_deref() == Some(decoder) {
+        return;
+    }
+    *guard = Some(decoder.to_owned());
+    tracing::info!(
+        decoder_implementation = %decoder,
+        resolution = ?stats.inbound_video_resolution,
+        codec = ?stats.inbound_video_codec,
+        "Remote inbound video decoder implementation"
+    );
 }
 
 fn parse_mime_video_codec(mime: &str) -> Option<VideoCodec> {
@@ -2330,6 +2401,148 @@ mod tests {
         let third = ts.next_timestamp_us(t0 + Duration::from_millis(33));
         assert!(third >= first + 33_000);
         assert!(third >= second + MIN_FRAME_TIMESTAMP_STEP_US);
+    }
+
+    #[test]
+    fn extract_raw_stats_handles_single_pc_inbound_stats_in_publisher_stats() {
+        use livekit::webrtc::stats::InboundRtpStats;
+
+        let codec_stat = RtcStats::Codec(CodecStats {
+            rtc: dictionaries::RtcStats {
+                id: "codec-h264".to_owned(),
+                ..Default::default()
+            },
+            codec: dictionaries::CodecStats {
+                mime_type: "video/H264".to_owned(),
+                ..Default::default()
+            },
+        });
+        let inbound_video = RtcStats::InboundRtp(InboundRtpStats {
+            stream: dictionaries::RtpStreamStats {
+                kind: "video".to_owned(),
+                codec_id: "codec-h264".to_owned(),
+                ..Default::default()
+            },
+            received: dictionaries::ReceivedRtpStreamStats {
+                packets_received: 400,
+                packets_lost: 3,
+                ..Default::default()
+            },
+            inbound: dictionaries::InboundRtpStreamStats {
+                bytes_received: 250_000,
+                frames_decoded: 120,
+                frame_width: 1920,
+                frame_height: 1080,
+                frames_per_second: 30.0,
+                decoder_implementation: "NVDEC".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        // Single-PC mode: subscriber_stats is empty; inbound stats arrive in publisher_stats.
+        let single_pc = extract_raw_stats(
+            1_000,
+            &[codec_stat.clone(), inbound_video.clone()],
+            &[],
+            false,
+        );
+        assert_eq!(single_pc.decoder_implementation.as_deref(), Some("NVDEC"));
+        assert_eq!(single_pc.inbound_video_resolution, Some((1920, 1080)));
+        assert_eq!(single_pc.inbound_video_codec, Some(VideoCodec::H264));
+        assert_eq!(single_pc.active_resolution, Some((1920, 1080)));
+        assert_eq!(single_pc.active_video_codec, Some(VideoCodec::H264));
+        assert_eq!(single_pc.video_bytes_total, 250_000);
+        assert_eq!(single_pc.video_frames_total, 120);
+        assert_eq!(single_pc.reported_fps, Some(30.0));
+        assert_eq!(single_pc.packets_received_or_sent_total, 400);
+        assert_eq!(single_pc.packets_lost_total, 3);
+
+        // Dual-PC mode: subscriber_stats carries InboundRtp, so the same publisher_stats entry
+        // is not counted a second time.
+        let dual_pc = extract_raw_stats(
+            2_000,
+            &[codec_stat, inbound_video.clone()],
+            &[inbound_video],
+            false,
+        );
+        assert_eq!(dual_pc.video_bytes_total, 250_000);
+        assert_eq!(dual_pc.video_frames_total, 120);
+        assert_eq!(dual_pc.packets_received_or_sent_total, 400);
+        assert_eq!(dual_pc.packets_lost_total, 3);
+        assert_eq!(dual_pc.decoder_implementation.as_deref(), Some("NVDEC"));
+    }
+
+    #[test]
+    fn extract_raw_stats_extracts_inbound_decoder_implementation_and_tracks_changes_only() {
+        use livekit::webrtc::stats::InboundRtpStats;
+
+        let codec_stat = RtcStats::Codec(CodecStats {
+            rtc: dictionaries::RtcStats {
+                id: "codec-h264".to_owned(),
+                ..Default::default()
+            },
+            codec: dictionaries::CodecStats {
+                mime_type: "video/H264".to_owned(),
+                ..Default::default()
+            },
+        });
+        let inbound = RtcStats::InboundRtp(InboundRtpStats {
+            stream: dictionaries::RtpStreamStats {
+                kind: "video".to_owned(),
+                codec_id: "codec-h264".to_owned(),
+                ..Default::default()
+            },
+            inbound: dictionaries::InboundRtpStreamStats {
+                frame_width: 1280,
+                frame_height: 720,
+                decoder_implementation: "NVDEC".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let stats = extract_raw_stats(1_000, &[], &[codec_stat.clone(), inbound.clone()], false);
+        assert_eq!(stats.decoder_implementation.as_deref(), Some("NVDEC"));
+        assert_eq!(stats.inbound_video_resolution, Some((1280, 720)));
+        assert_eq!(stats.inbound_video_codec, Some(VideoCodec::H264));
+
+        // Empty decoder_implementation yields None rather than Some("").
+        let empty_inbound = RtcStats::InboundRtp(InboundRtpStats {
+            stream: dictionaries::RtpStreamStats {
+                kind: "video".to_owned(),
+                codec_id: "codec-h264".to_owned(),
+                ..Default::default()
+            },
+            inbound: dictionaries::InboundRtpStreamStats {
+                frame_width: 1280,
+                frame_height: 720,
+                decoder_implementation: String::new(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let empty_stats = extract_raw_stats(1_500, &[], &[codec_stat, empty_inbound], false);
+        assert_eq!(empty_stats.decoder_implementation, None);
+
+        // Change-only tracking: logs once for a new value, stays silent on repeats and
+        // empty values, and logs again only when the implementation changes.
+        let last = StdMutex::new(None);
+        log_decoder_implementation_change(&last, &stats);
+        assert_eq!(last.lock().unwrap().as_deref(), Some("NVDEC"));
+        // Same implementation -> no change (state remains "NVDEC").
+        log_decoder_implementation_change(&last, &stats);
+        assert_eq!(last.lock().unwrap().as_deref(), Some("NVDEC"));
+        // Empty implementation is ignored and does not clear the tracked value.
+        log_decoder_implementation_change(&last, &empty_stats);
+        assert_eq!(last.lock().unwrap().as_deref(), Some("NVDEC"));
+        // Changed implementation updates the tracked value.
+        let switched = RawTransportStats {
+            decoder_implementation: Some("libvpx".to_owned()),
+            ..stats
+        };
+        log_decoder_implementation_change(&last, &switched);
+        assert_eq!(last.lock().unwrap().as_deref(), Some("libvpx"));
     }
 
     #[test]

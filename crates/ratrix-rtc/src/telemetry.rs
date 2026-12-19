@@ -151,6 +151,13 @@ pub struct RawTransportStats {
     pub reported_fps: Option<f32>,
     pub rtt_ms: Option<u32>,
     pub encoder_implementation: Option<String>,
+    /// Decoder implementation reported by remote video `inbound-rtp` stats (e.g. `NVDEC` or
+    /// `libvpx`), when non-empty.
+    pub decoder_implementation: Option<String>,
+    /// Resolution of the first active remote video `inbound-rtp` stream, when reported.
+    pub inbound_video_resolution: Option<(u32, u32)>,
+    /// Codec of the first active remote video `inbound-rtp` stream, when reported.
+    pub inbound_video_codec: Option<VideoCodec>,
 }
 
 /// Computes delta rates (`kbps`, `fps`, `packet_loss_pct`) between consecutive 1 Hz stats polls.
@@ -178,6 +185,9 @@ impl TelemetryAggregator {
             prev.active_resolution = None;
             prev.reported_fps = None;
             prev.encoder_implementation = None;
+            prev.decoder_implementation = None;
+            prev.inbound_video_resolution = None;
+            prev.inbound_video_codec = None;
         }
     }
 
@@ -269,6 +279,7 @@ mod tests {
                 reported_fps: None,
                 rtt_ms: Some(14),
                 encoder_implementation: Some("VAAPI".to_owned()),
+                ..Default::default()
             },
             Some(EncoderBackend::Vaapi),
             CallE2eeStatus::NegotiatingKeys {
@@ -294,6 +305,7 @@ mod tests {
                 reported_fps: None,
                 rtt_ms: Some(14),
                 encoder_implementation: Some("VAAPI".to_owned()),
+                ..Default::default()
             },
             Some(EncoderBackend::Vaapi),
             CallE2eeStatus::Locked {
@@ -327,6 +339,7 @@ mod tests {
                 reported_fps: None,
                 rtt_ms: None,
                 encoder_implementation: None,
+                ..Default::default()
             },
             None,
             CallE2eeStatus::Unencrypted,
