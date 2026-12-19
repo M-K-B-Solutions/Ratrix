@@ -1,0 +1,570 @@
+{
+  "schema_version": 1,
+  "provenance": {
+    "version": "v0.4.0",
+    "git_commit": "322d75691b7b",
+    "git_dirty": false,
+    "timestamp_utc": "2026-12-19T15:05:33+00:00",
+    "mode": "launch",
+    "binary_path": "/home/shi5memes/Documents/ratrix/target/release/ratrix",
+    "binary_sha256": "5bedcbcb3d15f1862eaed1463f3c2f26deab881b3ca8fff846a4d8ffa12fd92b",
+    "binary_size_mb": 119.55,
+    "nvenc_compiled": true,
+    "vaapi_compiled": true,
+    "os": "CachyOS",
+    "kernel": "7.3.9-1-cachyos",
+    "cpu": "AMD Ryzen 5 5600 6-Core Processor",
+    "gpu": "NVIDIA GeForce GTX 1650 SUPER",
+    "driver_version": "620.85.02",
+    "session_type": "wayland (KDE)",
+    "local_stack": true,
+    "peer_on_same_host": true,
+    "extra_args": []
+  },
+  "config": {
+    "sample_seconds": 15.0,
+    "sample_interval": 0.5,
+    "settle_seconds": 10.0,
+    "skipped_phases": []
+  },
+  "phases": {
+    "logged_out_idle": {
+      "status": "completed",
+      "sample_count": 31,
+      "duration_s": 15.03,
+      "settle_s": 0.0,
+      "rss_mb": {
+        "avg": 196.49,
+        "p95": 196.7,
+        "max": 196.7,
+        "end": 196.7
+      },
+      "private_dirty_mb": {
+        "avg": 49.08,
+        "max": 49.11,
+        "end": 49.11
+      },
+      "heap_mb": {
+        "end": 16.68
+      },
+      "anon_mb": {
+        "end": 21.32
+      },
+      "vram_mb": {
+        "avg": 35.0,
+        "max": 35.0,
+        "end": 35.0
+      },
+      "vram_source": "compute-apps",
+      "threads": {
+        "avg": 22.35,
+        "max": 23,
+        "end": 23
+      },
+      "fds_total": {
+        "max": 72,
+        "end": 70
+      },
+      "pipewire_memfd_count": {
+        "end": 0
+      },
+      "pipewire_memfd_mb": {
+        "end": 0.0
+      },
+      "nvidia_dev_fds": {
+        "end": 30
+      },
+      "cpu_pct": {
+        "avg": 0.07,
+        "max": 2.0
+      }
+    },
+    "logged_in_idle": {
+      "status": "completed",
+      "sample_count": 31,
+      "duration_s": 15.03,
+      "settle_s": 0.0,
+      "rss_mb": {
+        "avg": 227.62,
+        "p95": 227.74,
+        "max": 227.74,
+        "end": 227.56
+      },
+      "private_dirty_mb": {
+        "avg": 53.46,
+        "max": 53.61,
+        "end": 53.61
+      },
+      "heap_mb": {
+        "end": 17.68
+      },
+      "anon_mb": {
+        "end": 23.85
+      },
+      "vram_mb": {
+        "avg": 51.0,
+        "max": 51.0,
+        "end": 51.0
+      },
+      "vram_source": "compute-apps",
+      "threads": {
+        "avg": 22.39,
+        "max": 24,
+        "end": 24
+      },
+      "fds_total": {
+        "max": 96,
+        "end": 96
+      },
+      "pipewire_memfd_count": {
+        "end": 0
+      },
+      "pipewire_memfd_mb": {
+        "end": 0.0
+      },
+      "nvidia_dev_fds": {
+        "end": 30
+      },
+      "cpu_pct": {
+        "avg": 0.13,
+        "max": 2.0
+      }
+    },
+    "voice_call_encrypted": {
+      "status": "completed",
+      "sample_count": 31,
+      "duration_s": 15.03,
+      "settle_s": 0.0,
+      "rss_mb": {
+        "avg": 319.42,
+        "p95": 319.42,
+        "max": 319.42,
+        "end": 319.42
+      },
+      "private_dirty_mb": {
+        "avg": 78.52,
+        "max": 78.52,
+        "end": 78.52
+      },
+      "heap_mb": {
+        "end": 18.16
+      },
+      "anon_mb": {
+        "end": 44.14
+      },
+      "vram_mb": {
+        "avg": 51.0,
+        "max": 51.0,
+        "end": 51.0
+      },
+      "vram_source": "compute-apps",
+      "threads": {
+        "avg": 39.0,
+        "max": 39,
+        "end": 39
+      },
+      "fds_total": {
+        "max": 155,
+        "end": 155
+      },
+      "pipewire_memfd_count": {
+        "end": 12
+      },
+      "pipewire_memfd_mb": {
+        "end": 0.31
+      },
+      "nvidia_dev_fds": {
+        "end": 36
+      },
+      "cpu_pct": {
+        "avg": 1.4,
+        "max": 4.0
+      }
+    },
+    "post_voice_call": {
+      "status": "completed",
+      "sample_count": 31,
+      "duration_s": 15.03,
+      "settle_s": 10.0,
+      "rss_mb": {
+        "avg": 297.67,
+        "p95": 297.68,
+        "max": 297.68,
+        "end": 297.68
+      },
+      "private_dirty_mb": {
+        "avg": 58.29,
+        "max": 58.29,
+        "end": 58.29
+      },
+      "heap_mb": {
+        "end": 18.14
+      },
+      "anon_mb": {
+        "end": 24.12
+      },
+      "vram_mb": {
+        "avg": 51.0,
+        "max": 51.0,
+        "end": 51.0
+      },
+      "vram_source": "compute-apps",
+      "threads": {
+        "avg": 23.26,
+        "max": 25,
+        "end": 25
+      },
+      "fds_total": {
+        "max": 112,
+        "end": 112
+      },
+      "pipewire_memfd_count": {
+        "end": 0
+      },
+      "pipewire_memfd_mb": {
+        "end": 0.0
+      },
+      "nvidia_dev_fds": {
+        "end": 36
+      },
+      "cpu_pct": {
+        "avg": 0.0,
+        "max": 0.0
+      }
+    },
+    "local_share_1080p60": {
+      "status": "completed",
+      "sample_count": 31,
+      "duration_s": 15.03,
+      "settle_s": 0.0,
+      "rss_mb": {
+        "avg": 580.73,
+        "p95": 580.74,
+        "max": 580.74,
+        "end": 580.74
+      },
+      "private_dirty_mb": {
+        "avg": 164.58,
+        "max": 164.61,
+        "end": 164.61
+      },
+      "heap_mb": {
+        "end": 19.29
+      },
+      "anon_mb": {
+        "end": 113.95
+      },
+      "vram_mb": {
+        "avg": 235.87,
+        "max": 240.0,
+        "end": 240.0
+      },
+      "vram_source": "compute-apps",
+      "threads": {
+        "avg": 48.65,
+        "max": 50,
+        "end": 48
+      },
+      "fds_total": {
+        "max": 203,
+        "end": 203
+      },
+      "pipewire_memfd_count": {
+        "end": 17
+      },
+      "pipewire_memfd_mb": {
+        "end": 0.33
+      },
+      "nvidia_dev_fds": {
+        "end": 57
+      },
+      "cpu_pct": {
+        "avg": 3.07,
+        "max": 10.0
+      }
+    },
+    "post_local_share": {
+      "status": "completed",
+      "sample_count": 31,
+      "duration_s": 15.03,
+      "settle_s": 10.0,
+      "rss_mb": {
+        "avg": 514.48,
+        "p95": 514.48,
+        "max": 514.48,
+        "end": 514.48
+      },
+      "private_dirty_mb": {
+        "avg": 122.25,
+        "max": 122.25,
+        "end": 122.25
+      },
+      "heap_mb": {
+        "end": 19.13
+      },
+      "anon_mb": {
+        "end": 71.76
+      },
+      "vram_mb": {
+        "avg": 232.0,
+        "max": 232.0,
+        "end": 232.0
+      },
+      "vram_source": "compute-apps",
+      "threads": {
+        "avg": 46.52,
+        "max": 48,
+        "end": 46
+      },
+      "fds_total": {
+        "max": 184,
+        "end": 184
+      },
+      "pipewire_memfd_count": {
+        "end": 12
+      },
+      "pipewire_memfd_mb": {
+        "end": 0.31
+      },
+      "nvidia_dev_fds": {
+        "end": 57
+      },
+      "cpu_pct": {
+        "avg": 1.13,
+        "max": 4.0
+      }
+    },
+    "remote_share_1080p60": {
+      "status": "completed",
+      "sample_count": 31,
+      "duration_s": 15.04,
+      "settle_s": 0.0,
+      "rss_mb": {
+        "avg": 849.66,
+        "p95": 853.01,
+        "max": 853.01,
+        "end": 853.01
+      },
+      "private_dirty_mb": {
+        "avg": 200.32,
+        "max": 203.82,
+        "end": 203.82
+      },
+      "heap_mb": {
+        "end": 19.21
+      },
+      "anon_mb": {
+        "end": 152.0
+      },
+      "vram_mb": {
+        "avg": 396.13,
+        "max": 400.0,
+        "end": 400.0
+      },
+      "vram_source": "compute-apps",
+      "threads": {
+        "avg": 51.0,
+        "max": 51,
+        "end": 51
+      },
+      "fds_total": {
+        "max": 186,
+        "end": 186
+      },
+      "pipewire_memfd_count": {
+        "end": 12
+      },
+      "pipewire_memfd_mb": {
+        "end": 0.31
+      },
+      "nvidia_dev_fds": {
+        "end": 60
+      },
+      "cpu_pct": {
+        "avg": 24.6,
+        "max": 28.0
+      }
+    },
+    "post_remote_share": {
+      "status": "completed",
+      "sample_count": 31,
+      "duration_s": 15.03,
+      "settle_s": 10.0,
+      "rss_mb": {
+        "avg": 580.25,
+        "p95": 580.25,
+        "max": 580.25,
+        "end": 580.25
+      },
+      "private_dirty_mb": {
+        "avg": 187.81,
+        "max": 187.81,
+        "end": 187.81
+      },
+      "heap_mb": {
+        "end": 19.22
+      },
+      "anon_mb": {
+        "end": 136.36
+      },
+      "vram_mb": {
+        "avg": 272.0,
+        "max": 272.0,
+        "end": 272.0
+      },
+      "vram_source": "compute-apps",
+      "threads": {
+        "avg": 48.39,
+        "max": 50,
+        "end": 48
+      },
+      "fds_total": {
+        "max": 181,
+        "end": 181
+      },
+      "pipewire_memfd_count": {
+        "end": 12
+      },
+      "pipewire_memfd_mb": {
+        "end": 0.31
+      },
+      "nvidia_dev_fds": {
+        "end": 57
+      },
+      "cpu_pct": {
+        "avg": 1.13,
+        "max": 4.0
+      }
+    },
+    "post_full_disconnect": {
+      "status": "completed",
+      "sample_count": 31,
+      "duration_s": 15.03,
+      "settle_s": 10.0,
+      "rss_mb": {
+        "avg": 340.86,
+        "p95": 340.88,
+        "max": 340.88,
+        "end": 340.88
+      },
+      "private_dirty_mb": {
+        "avg": 95.38,
+        "max": 95.41,
+        "end": 95.41
+      },
+      "heap_mb": {
+        "end": 19.09
+      },
+      "anon_mb": {
+        "end": 60.06
+      },
+      "vram_mb": {
+        "avg": 95.0,
+        "max": 95.0,
+        "end": 95.0
+      },
+      "vram_source": "compute-apps",
+      "threads": {
+        "avg": 23.97,
+        "max": 26,
+        "end": 23
+      },
+      "fds_total": {
+        "max": 111,
+        "end": 111
+      },
+      "pipewire_memfd_count": {
+        "end": 0
+      },
+      "pipewire_memfd_mb": {
+        "end": 0.0
+      },
+      "nvidia_dev_fds": {
+        "end": 36
+      },
+      "cpu_pct": {
+        "avg": 0.07,
+        "max": 2.0
+      }
+    },
+    "app_shutdown": {
+      "status": "completed",
+      "trigger": "sigterm",
+      "already_exited": false,
+      "shutdown_ms": 70.6,
+      "exit_code": -15,
+      "budget_ms": 5000.0,
+      "hung": false,
+      "timed_out": false,
+      "forced_kill": false,
+      "budget_pass": true,
+      "sample_count": 0,
+      "duration_s": 0.071
+    }
+  },
+  "recovery_deltas": {
+    "post_voice_vs_idle_delta": {
+      "from_phase": "logged_in_idle",
+      "to_phase": "post_voice_call",
+      "rss_mb": 70.12,
+      "private_dirty_mb": 4.68,
+      "heap_mb": 0.46,
+      "anon_mb": 0.27,
+      "vram_mb": 0.0,
+      "threads": 1,
+      "fds_total": 16,
+      "pipewire_memfd_count": 0,
+      "pipewire_memfd_mb": 0.0,
+      "nvidia_dev_fds": 6
+    },
+    "post_local_share_vs_voice_delta": {
+      "from_phase": "voice_call_encrypted",
+      "to_phase": "post_local_share",
+      "rss_mb": 195.06,
+      "private_dirty_mb": 43.73,
+      "heap_mb": 0.97,
+      "anon_mb": 27.62,
+      "vram_mb": 181.0,
+      "threads": 7,
+      "fds_total": 29,
+      "pipewire_memfd_count": 0,
+      "pipewire_memfd_mb": 0.0,
+      "nvidia_dev_fds": 21
+    },
+    "post_remote_share_vs_voice_delta": {
+      "from_phase": "voice_call_encrypted",
+      "to_phase": "post_remote_share",
+      "rss_mb": 260.83,
+      "private_dirty_mb": 109.29,
+      "heap_mb": 1.06,
+      "anon_mb": 92.22,
+      "vram_mb": 221.0,
+      "threads": 9,
+      "fds_total": 26,
+      "pipewire_memfd_count": 0,
+      "pipewire_memfd_mb": 0.0,
+      "nvidia_dev_fds": 21
+    },
+    "post_full_disconnect_vs_idle_delta": {
+      "from_phase": "logged_in_idle",
+      "to_phase": "post_full_disconnect",
+      "rss_mb": 113.32,
+      "private_dirty_mb": 41.8,
+      "heap_mb": 1.41,
+      "anon_mb": 36.21,
+      "vram_mb": 44.0,
+      "threads": -1,
+      "fds_total": 15,
+      "pipewire_memfd_count": 0,
+      "pipewire_memfd_mb": 0.0,
+      "nvidia_dev_fds": 6
+    }
+  },
+  "shutdown_check": {
+    "shutdown_ms": 70.6,
+    "budget_ms": 5000.0,
+    "status": "PASS",
+    "hung": false,
+    "timed_out": false
+  }
+}
