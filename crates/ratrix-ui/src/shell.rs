@@ -10136,6 +10136,8 @@ pub fn run_app_with_updater(
                         };
                         if let Some(handle) = active_window {
                             let _ = handle.update(cx, |shell, window, cx| {
+                                shell.flush_main_room_draft();
+                                shell.cancel_main_room_draft();
                                 shell.clear_gpu_resources(Some(window), cx);
                             });
                         }

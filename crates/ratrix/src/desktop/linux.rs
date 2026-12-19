@@ -12,6 +12,9 @@ use crate::desktop::{
     media_host::DesktopMediaHost,
 };
 
+const TRAY_UPDATE_TIMEOUT: Duration = Duration::from_millis(1_500);
+const TRAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1_000);
+
 struct RatrixLinuxTray {
     evt_tx: flume::Sender<DesktopEvent>,
     tooltip: String,
@@ -103,7 +106,15 @@ pub fn start_linux_host(
         };
         match tokio::time::timeout(Duration::from_secs(2), probe_tray.spawn()).await {
             Ok(Ok(handle)) => {
-                let _ = handle.shutdown().await;
+                match tokio::time::timeout(TRAY_SHUTDOWN_TIMEOUT, handle.shutdown()).await {
+                    Ok(_) => {}
+                    Err(_) => {
+                        tracing::warn!(
+                            timeout_ms = TRAY_SHUTDOWN_TIMEOUT.as_millis() as u64,
+                            "Timed out shutting down probe Linux StatusNotifierItem tray"
+                        );
+                    }
+                }
                 true
             }
             Ok(Err(err)) => {
@@ -151,14 +162,25 @@ pub fn start_linux_host(
                     logged_in,
                 } => {
                     if let Some(ref h) = tray_handle {
-                        let _ = h
-                            .update(|t| {
+                        match tokio::time::timeout(
+                            TRAY_UPDATE_TIMEOUT,
+                            h.update(|t| {
                                 t.tooltip = tooltip;
                                 t.unread_count = unread_count;
                                 t.window_visible = window_visible;
                                 t.logged_in = logged_in;
-                            })
-                            .await;
+                            }),
+                        )
+                        .await
+                        {
+                            Ok(_) => {}
+                            Err(_) => {
+                                tracing::warn!(
+                                    timeout_ms = TRAY_UPDATE_TIMEOUT.as_millis() as u64,
+                                    "Timed out updating Linux StatusNotifierItem tray"
+                                );
+                            }
+                        }
                     }
                 }
                 DesktopCommand::SendNotification {
@@ -236,7 +258,15 @@ pub fn start_linux_host(
                 DesktopCommand::Shutdown => {
                     media_host.shutdown().await;
                     if let Some(ref h) = tray_handle {
-                        let _ = h.shutdown().await;
+                        match tokio::time::timeout(TRAY_SHUTDOWN_TIMEOUT, h.shutdown()).await {
+                            Ok(_) => {}
+                            Err(_) => {
+                                tracing::warn!(
+                                    timeout_ms = TRAY_SHUTDOWN_TIMEOUT.as_millis() as u64,
+                                    "Timed out shutting down Linux StatusNotifierItem tray"
+                                );
+                            }
+                        }
                     }
                     break;
                 }

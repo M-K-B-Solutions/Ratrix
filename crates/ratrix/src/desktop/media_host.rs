@@ -32,6 +32,7 @@ const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(250);
 const VOICE_NOTE_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const PAUSE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const TAIL_DRAIN_DURATION: Duration = Duration::from_millis(60);
+const VOICE_NOTE_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 static NEXT_STAGED_ATTACHMENT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -425,12 +426,38 @@ impl DesktopMediaHost {
             active.stop.store(true, Ordering::Release);
             let _ = tokio::time::timeout(Duration::from_millis(500), active.join).await;
         }
+        let mut voice_note_handles: Vec<tokio::task::JoinHandle<()>> =
+            std::mem::take(&mut self.draining_voice_notes);
         if let Some(active) = self.active_voice_note.take() {
             let _ = active.cmd_tx.send(VoiceNoteCommand::Cancel);
-            let _ = tokio::time::timeout(Duration::from_millis(2_500), active.join).await;
+            voice_note_handles.push(active.join);
         }
-        for handle in self.draining_voice_notes.drain(..) {
-            let _ = tokio::time::timeout(Duration::from_millis(2_500), handle).await;
+        if !voice_note_handles.is_empty() {
+            let abort_handles: Vec<tokio::task::AbortHandle> = voice_note_handles
+                .iter()
+                .map(tokio::task::JoinHandle::abort_handle)
+                .collect();
+            let mut join_set = tokio::task::JoinSet::new();
+            for handle in voice_note_handles {
+                join_set.spawn(async move {
+                    let _ = handle.await;
+                });
+            }
+            let drain_result = tokio::time::timeout(VOICE_NOTE_SHUTDOWN_TIMEOUT, async {
+                while join_set.join_next().await.is_some() {}
+            })
+            .await;
+            if drain_result.is_err() {
+                tracing::warn!(
+                    timeout_ms = VOICE_NOTE_SHUTDOWN_TIMEOUT.as_millis() as u64,
+                    remaining = join_set.len(),
+                    "Timed out draining voice note tasks during shutdown; aborting remaining tasks"
+                );
+                for abort in abort_handles {
+                    abort.abort();
+                }
+                join_set.abort_all();
+            }
         }
     }
 }
@@ -1173,5 +1200,29 @@ mod tests {
         host.handle_stop_ringtone();
         assert!(!host.is_ringtone_active());
         host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_slow_voice_notes_in_parallel_with_timeout() {
+        let (evt_tx, _evt_rx) = flume::bounded(4);
+        let mut host = DesktopMediaHost::new(evt_tx);
+        let mut abort_handles = Vec::new();
+        for _ in 0..3 {
+            let handle = tokio::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            });
+            abort_handles.push(handle.abort_handle());
+            host.draining_voice_notes.push(handle);
+        }
+
+        let started = std::time::Instant::now();
+        host.shutdown().await;
+        assert!(started.elapsed() < std::time::Duration::from_millis(2_500));
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        for abort in &abort_handles {
+            assert!(abort.is_finished());
+        }
     }
 }
