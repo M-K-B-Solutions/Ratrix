@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-19
+
+Screenshare and video performance, MatrixRTC E2EE crash-rejoin stability, bounded shutdown reliability, and UI/release hygiene fixes.
+
+### Performance
+- **Screenshare & Video:** Re-enabled `yuv` AVX2/SSE4.1 SIMD color conversion, moved `CudaContext` ownership to per-encoder/decoder instances, switched `NvDecoder` from hardcoded 4K surface pools to dynamic stream-sized pools with mid-stream upscale support, fixed the `NvDecoder` CUDA stream leak and `Release()` teardown, added OS heap reclaim on video stream detach, and added inbound remote video `decoder_implementation` logging across single-PC and dual-PC stats.
+
+### Changed
+- **UI & Release Hygiene:** Switched sidebar voice participant rows with active badges to a clean two-line layout so usernames stay readable, renamed the call stage `"Encoder"` button to `"Screenshare"`, enabled Linux VA-API in CI/release builds with post-build NVENC/VA-API symbol verification, and added the 10-phase local-stack performance baseline harness (`scripts/perf_baseline.py`).
+
+### Fixed
+- **MatrixRTC E2EE Stability:** Fixed crash-rejoin ghost memberships by cancelling stale MSC4140 delayed leaves and moving heartbeat startup after membership publish; fixed stuck `[E2EE: SYNCING]` after crash-rejoin via fresh-key delivery invalidation, bounded periodic local-key retries, disconnect E2EE status refresh, and scoping expected peer counts to live SFU participants.
+- **Shutdown Reliability:** Replaced lossy `try_send` shutdown with a non-dropping watch/bounded-send exit path under a shared 4s overall deadline and bounded runtime teardown; added explicit timeouts to Linux `ksni` tray updates/shutdown, `CoreActor` effect drain and private RAM wipe, and audio/soundboard/PTT stoppers on Linux and Windows; parallelized `LiveKitSession::disconnect` and `DesktopMediaHost` voice-note drain; and flushed pending room drafts on tray quit.
+
 ## [0.4.0] - 2026-12-19
 
 Native Windows support, a 12-piece memory and performance teardown across idle, voice, and screenshare paths, and profiling/audit budget gates for verified resource targets.
@@ -255,7 +269,8 @@ First public beta release of Ratrix — a pure-Rust, monochrome Matrix & MatrixR
 - **Packaging:** Arch Linux AUR (`ratrix-bin`) packaging is planned post-beta.
 - **Audit Status:** `v0.1.0-beta` has not undergone a formal third-party cryptographic audit (see [SECURITY.md](SECURITY.md)).
 
-[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.1...v0.3.2
