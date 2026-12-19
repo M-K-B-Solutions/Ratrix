@@ -33,6 +33,7 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+import local_test_stack  # noqa: E402
 import ratrix_live_audit as live_audit  # noqa: E402
 import ratrix_mem_probe as mem_probe  # noqa: E402
 
@@ -547,6 +548,9 @@ def collect_provenance(
     binary_path: Optional[Path],
     attach_mode: bool,
     extra_args: Sequence[str] = (),
+    *,
+    local_stack: bool = False,
+    peer_on_same_host: bool = False,
 ) -> Dict[str, Any]:
     git_commit = _run_git(["rev-parse", "--short=12", "HEAD"])
     git_status = _run_git(["status", "--porcelain"])
@@ -619,6 +623,8 @@ def collect_provenance(
         "gpu": gpu_name,
         "driver_version": driver_version,
         "session_type": session_type,
+        "local_stack": bool(local_stack),
+        "peer_on_same_host": bool(peer_on_same_host),
         "extra_args": list(extra_args),
     }
 
@@ -1159,6 +1165,8 @@ def format_report_markdown(
         f"- **CPU:** `{prov.get('cpu', 'N/A')}`",
         f"- **GPU / Driver:** `{prov.get('gpu') or 'N/A'}` / `{prov.get('driver_version') or 'N/A'}`",
         f"- **Session:** `{prov.get('session_type', 'unknown')}`",
+        f"- **Local Stack / Same-Host Peer:** `local_stack={bool(prov.get('local_stack', False))}`, "
+        f"`peer_on_same_host={bool(prov.get('peer_on_same_host', False))}`",
         "",
         "## Phase Summary",
         "",
@@ -1404,6 +1412,26 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     mode.add_argument("--self-test", action="store_true", help="run offline deterministic self-tests")
 
     parser.add_argument("--store-dir", help="set RATRIX_STORE_DIR when using --launch")
+    parser.add_argument(
+        "--local-stack",
+        action="store_true",
+        help="start local Matrix + LiveKit stack via local_test_stack.py and launch an on-demand peer client for Phase 7",
+    )
+    parser.add_argument(
+        "--peer-binary",
+        metavar="PATH",
+        help="binary for Phase 7 peer Ratrix instance (default: --launch binary; required with --attach --local-stack unless Phase 7 is skipped)",
+    )
+    parser.add_argument(
+        "--keep-store",
+        action="store_true",
+        help="keep auto-created temporary XDG/store directories after exit",
+    )
+    parser.add_argument(
+        "--keep-stack",
+        action="store_true",
+        help="leave local stack containers running after exit (note: in-process JWT focus server stops when this script exits)",
+    )
     parser.add_argument("--version", help="version label (default: git describe --tags --always --dirty)")
     parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR, help=f"baseline directory (default: {DEFAULT_OUTPUT_DIR})")
     parser.add_argument("--history-out", help="override HISTORY.md output path for --update-history")
@@ -1451,15 +1479,146 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         parser.error("extra arguments after '--' are only valid with --launch")
     if args.store_dir and not args.launch:
         parser.error("--store-dir is only valid with --launch")
+    if args.local_stack and not (args.launch or args.attach is not None):
+        parser.error("--local-stack requires --launch or --attach")
+    if args.peer_binary and not args.local_stack:
+        parser.error("--peer-binary requires --local-stack")
+    if args.keep_stack and not args.local_stack:
+        parser.error("--keep-stack requires --local-stack")
+    if args.keep_store and not (args.local_stack or args.launch):
+        parser.error("--keep-store requires --local-stack or --launch")
     return args
 
 
-def _launch_binary(binary: str, store_dir: Optional[str], extra_args: Sequence[str]) -> Tuple[subprocess.Popen[bytes], Path]:
+def _encrypted_room_display_name() -> str:
+    return str(local_test_stack.build_encrypted_test_room_payload([]).get("name", "Ratrix Local Encrypted"))
+
+
+def create_isolated_xdg_dir(prefix: str) -> Tuple[Path, Dict[str, str]]:
+    """Create a disposable XDG root and return (root_path, isolated_env) via local_test_stack."""
+    root = Path(tempfile.mkdtemp(prefix=prefix)).resolve()
+    env = local_test_stack.build_isolated_xdg_env(root)
+    for var in (
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "RATRIX_STORE_DIR",
+        "RATRIX_CACHE_DIR",
+    ):
+        Path(env[var]).mkdir(parents=True, exist_ok=True)
+    return root, env
+
+
+def build_local_test_stack() -> Any:
+    """Construct a LocalTestStack configured without Element Web (auto-detects kiri/docker/podman)."""
+    stack_args = local_test_stack.parse_args(["--mode", "auto", "--no-element-web"])
+    return local_test_stack.LocalTestStack(stack_args)
+
+
+def format_local_stack_banner(stack: Any, primary_store_dir: Optional[str] = None) -> str:
+    alice = stack.accounts["alice"]
+    bob = stack.accounts["bob"]
+    rooms = stack.rooms
+    room_name = _encrypted_room_display_name()
+    room_id = rooms["encrypted_room_id"]
+    room_alias = rooms.get("encrypted_room_alias") or "(none — join via room name or ID)"
+    width = 76
+
+    def row(text: str = "") -> str:
+        return f"| {text:<{width}} |"
+
+    sep = "+" + "=" * (width + 2) + "+"
+    mid = "+" + "-" * (width + 2) + "+"
+    lines = [
+        sep,
+        row("RATRIX LOCAL MATRIX + LIVEKIT STACK READY (PERFORMANCE BASELINE)"),
+        sep,
+        row(f"Homeserver URL : {stack.homeserver_url}"),
+        row(f"LiveKit SFU    : {stack.livekit_url} (JWT: {stack.jwt_service_url})"),
+        row(f"Runtime        : {getattr(stack, 'runtime', 'unknown')}"),
+        mid,
+        row("Account 1 (Primary Profiled Client — sign in at Phase 2)"),
+        row(f"  Username     : {alice['username']}"),
+        row(f"  Password     : {alice['password']}"),
+        row(f"  MXID         : {alice['user_id']}"),
+        row(f"  Store Dir    : {primary_store_dir or '(existing process)'}"),
+        mid,
+        row("Account 2 (Peer Screenshare Client — launched on demand in Phase 7)"),
+        row(f"  Username     : {bob['username']}"),
+        row(f"  Password     : {bob['password']}"),
+        row(f"  MXID         : {bob['user_id']}"),
+        mid,
+        row("Pre-created E2EE Room (both accounts joined & ready)"),
+        row(f"  Room Name    : {room_name}"),
+        row(f"  Room ID      : {room_id}"),
+        row(f"  Room Alias   : {room_alias}"),
+        sep,
+    ]
+    return "\n".join(lines)
+
+
+def format_peer_launch_banner(stack: Any, peer_pid: int, peer_store_dir: str) -> str:
+    bob = stack.accounts["bob"]
+    room_name = _encrypted_room_display_name()
+    room_id = stack.rooms["encrypted_room_id"]
+    lines = [
+        "\n  --- Phase 7 On-Demand Peer Client Launched ---",
+        f"  Peer PID       : {peer_pid}",
+        f"  Peer Store Dir : {peer_store_dir}",
+        f"  Homeserver URL : {stack.homeserver_url}",
+        f"  Account 2 User : {bob['username']} ({bob['user_id']})",
+        f"  Account 2 Pass : {bob['password']}",
+        f"  E2EE Room      : {room_name} ({room_id})",
+        "  Steps: sign in as Account 2 on the peer, join the E2EE call,",
+        "         start a default 1080p60 screenshare, watch it on the primary",
+        "         client, then press Enter below to sample ONLY the primary PID.",
+        "  ----------------------------------------------",
+    ]
+    return "\n".join(lines)
+
+
+def stop_process_gracefully(proc: Any, label: str = "process", timeout_s: float = 5.0) -> Tuple[bool, Optional[int]]:
+    """Terminate and reap a Popen-like process, escalating to SIGKILL after timeout_s."""
+    code = proc.poll()
+    if code is not None:
+        return False, code
+    forced = False
+    try:
+        proc.terminate()
+    except OSError:
+        return False, proc.poll()
+    try:
+        code = proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        forced = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            code = proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            code = proc.poll()
+    except OSError:
+        code = proc.poll()
+    if forced:
+        print(f"  [{label}] did not exit within {timeout_s:.1f}s; sent SIGKILL (exit_code={code})")
+    return forced, code
+
+
+def _launch_binary(
+    binary: str,
+    store_dir: Optional[str],
+    extra_args: Sequence[str],
+    *,
+    env_override: Optional[Dict[str, str]] = None,
+) -> Tuple[subprocess.Popen[bytes], Path]:
     resolved = shutil.which(binary)
     bin_path = Path(resolved).resolve() if resolved else Path(binary).resolve()
     if not bin_path.is_file():
         raise BaselineError(f"binary not found: {binary}")
-    env = dict(os.environ)
+    env = dict(env_override) if env_override is not None else dict(os.environ)
     if store_dir:
         Path(store_dir).mkdir(parents=True, exist_ok=True)
         env["RATRIX_STORE_DIR"] = str(Path(store_dir).resolve())
@@ -1477,76 +1636,227 @@ def _launch_binary(binary: str, store_dir: Optional[str], extra_args: Sequence[s
     return proc, bin_path
 
 
-def run_capture(args: argparse.Namespace) -> int:
+def run_capture(
+    args: argparse.Namespace,
+    *,
+    _stack_factory: Optional[Callable[[], Any]] = None,
+    _launch_fn: Optional[Callable[..., Tuple[Any, Path]]] = None,
+    _xdg_factory: Optional[Callable[[str], Tuple[Path, Dict[str, str]]]] = None,
+    _sample_phase_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    _shutdown_phase_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    _provenance_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> int:
     skipped = set(parse_skip_phases(args.skip_phases))
+    attach_mode = args.attach is not None
+    needs_peer = bool(args.local_stack and "remote_share_1080p60" not in skipped)
+    peer_binary_arg: Optional[str] = args.peer_binary or (args.launch if not attach_mode else None)
+    if needs_peer and not peer_binary_arg:
+        raise BaselineError(
+            "--peer-binary is required when combining --attach with --local-stack "
+            "unless remote_share_1080p60 is skipped"
+        )
+
     base_report = load_report(Path(args.compare)) if args.compare else None
     version = args.version or resolve_default_version()
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    proc: Optional[subprocess.Popen[bytes]] = None
-    binary_path: Optional[Path] = None
-    attach_mode = args.attach is not None
+    stack_factory = _stack_factory or build_local_test_stack
+    launch_fn = _launch_fn or _launch_binary
+    xdg_factory = _xdg_factory or create_isolated_xdg_dir
+    sample_phase_fn = _sample_phase_fn or capture_sampling_phase
+    shutdown_phase_fn = _shutdown_phase_fn or capture_shutdown_phase
+    provenance_fn = _provenance_fn or collect_provenance
 
-    if attach_mode:
-        pid = int(args.attach)
-        alive, _ = _pid_is_alive(pid, None)
-        if not alive:
-            raise BaselineError(f"pid {pid} is not running")
-        binary_path = _resolve_pid_binary(pid)
-    else:
-        proc, binary_path = _launch_binary(args.launch, args.store_dir, args.extra_args)
-        pid = proc.pid
-        print(f"Launched {binary_path} (pid={pid})")
-
-    has_nvidia_smi = shutil.which("nvidia-smi") is not None
-    provenance = collect_provenance(
-        version=version,
-        binary_path=binary_path,
-        attach_mode=attach_mode,
-        extra_args=args.extra_args,
+    stack: Optional[Any] = None
+    primary_proc: Optional[Any] = None
+    peer_proc: Optional[Any] = None
+    auto_temp_dirs: List[Path] = []
+    primary_store_dir: Optional[str] = (
+        str(Path(args.store_dir).resolve()) if args.store_dir else None
     )
+    binary_path: Optional[Path] = None
     phases_out: Dict[str, Any] = {}
     aborted = False
+    abort_exit_code = 130
+    sigterm_triggered = False
+    prev_sigterm = None
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        nonlocal sigterm_triggered
+        sigterm_triggered = True
+        raise KeyboardInterrupt
+
+    if hasattr(signal, "SIGTERM"):
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+        except ValueError:
+            prev_sigterm = None
 
     try:
+        if args.local_stack:
+            stack = stack_factory()
+            stack.start()
+
+        if attach_mode:
+            pid = int(args.attach)
+            alive, _ = _pid_is_alive(pid, None)
+            if not alive:
+                raise BaselineError(f"pid {pid} is not running")
+            binary_path = _resolve_pid_binary(pid)
+        else:
+            primary_env: Optional[Dict[str, str]] = None
+            if args.local_stack and not args.store_dir:
+                primary_xdg_root, primary_env = xdg_factory("ratrix-perf-primary-xdg-")
+                auto_temp_dirs.append(primary_xdg_root)
+                primary_store_dir = primary_env["RATRIX_STORE_DIR"]
+            primary_proc, binary_path = launch_fn(
+                args.launch,
+                args.store_dir,
+                args.extra_args,
+                env_override=primary_env,
+            )
+            pid = primary_proc.pid
+            print(f"Launched {binary_path} (pid={pid})")
+
+        if stack is not None:
+            print("\n" + format_local_stack_banner(stack, primary_store_dir=primary_store_dir))
+
+        has_nvidia_smi = shutil.which("nvidia-smi") is not None
+        provenance = provenance_fn(
+            version=version,
+            binary_path=binary_path,
+            attach_mode=attach_mode,
+            extra_args=args.extra_args,
+            local_stack=bool(args.local_stack),
+            peer_on_same_host=needs_peer,
+        )
+
         print(
             f"\nRatrix 10-phase baseline capture — version={version}, pid={pid}, "
             f"sample={args.sample_seconds}s @ {args.sample_interval}s, settle={args.settle_seconds}s"
         )
         if skipped:
             print(f"Skipping phases: {', '.join(p for p in PHASE_NAMES if p in skipped)}")
+
+        peer_closed_after_p7 = False
         for spec in PHASES:
             if spec.name in skipped:
                 phases_out[spec.name] = {"status": "skipped"}
                 continue
             if spec.is_shutdown:
-                phases_out[spec.name] = capture_shutdown_phase(spec, pid, proc)
-            else:
-                phases_out[spec.name] = capture_sampling_phase(
-                    spec=spec,
-                    pid=pid,
-                    proc=proc,
-                    sample_seconds=args.sample_seconds,
-                    sample_interval=args.sample_interval,
-                    settle_seconds=args.settle_seconds,
-                    has_nvidia_smi=has_nvidia_smi,
+                phases_out[spec.name] = shutdown_phase_fn(spec, pid, primary_proc)
+                continue
+
+            if spec.name == "remote_share_1080p60" and needs_peer:
+                peer_xdg_root, peer_env = xdg_factory("ratrix-perf-peer-xdg-")
+                auto_temp_dirs.append(peer_xdg_root)
+                peer_store_dir = peer_env["RATRIX_STORE_DIR"]
+                if primary_store_dir and Path(peer_store_dir).resolve() == Path(primary_store_dir).resolve():
+                    raise BaselineError("peer store dir collided with primary store dir")
+                assert peer_binary_arg is not None
+                peer_proc, _peer_bin_path = launch_fn(
+                    peer_binary_arg,
+                    None,
+                    (),
+                    env_override=peer_env,
                 )
+                if stack is not None:
+                    print(format_peer_launch_banner(stack, peer_proc.pid, peer_store_dir))
+                try:
+                    phases_out[spec.name] = sample_phase_fn(
+                        spec=spec,
+                        pid=pid,
+                        proc=primary_proc,
+                        sample_seconds=args.sample_seconds,
+                        sample_interval=args.sample_interval,
+                        settle_seconds=args.settle_seconds,
+                        has_nvidia_smi=has_nvidia_smi,
+                    )
+                finally:
+                    if peer_proc is not None:
+                        p_pid = peer_proc.pid
+                        forced, p_code = stop_process_gracefully(
+                            peer_proc, label="peer Ratrix", timeout_s=5.0
+                        )
+                        peer_proc = None
+                        peer_closed_after_p7 = True
+                        print(
+                            f"  [peer] Closed peer Ratrix (pid={p_pid}, exit_code={p_code}, "
+                            f"forced={forced}) before Phase 8 settle."
+                        )
+                continue
+
+            if spec.name == "post_remote_share" and peer_closed_after_p7:
+                print("\n  [peer] Peer client is already stopped; Phase 8 measures primary recovery only.")
+            phases_out[spec.name] = sample_phase_fn(
+                spec=spec,
+                pid=pid,
+                proc=primary_proc,
+                sample_seconds=args.sample_seconds,
+                sample_interval=args.sample_interval,
+                settle_seconds=args.settle_seconds,
+                has_nvidia_smi=has_nvidia_smi,
+            )
     except KeyboardInterrupt:
         aborted = True
-        print("\nInterrupted by user; aborting capture.", file=sys.stderr)
+        abort_exit_code = 143 if sigterm_triggered else 130
+        reason = "SIGTERM" if sigterm_triggered else "user interrupt"
+        print(f"\nAborted by {reason}; running cleanup.", file=sys.stderr)
+    except Exception:
+        aborted = True
+        raise
     finally:
-        if proc is not None and aborted:
-            alive, _ = _pid_is_alive(proc.pid, proc)
-            if alive:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=3.0)
-                except (OSError, subprocess.SubprocessError):
-                    pass
+        prev_sigint = None
+        try:
+            prev_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+            if hasattr(signal, "SIGTERM"):
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        except ValueError:
+            prev_sigint = None
+        try:
+            if peer_proc is not None:
+                stop_process_gracefully(peer_proc, label="peer Ratrix", timeout_s=5.0)
+                peer_proc = None
+            if primary_proc is not None and aborted:
+                alive, _ = _pid_is_alive(primary_proc.pid, primary_proc)
+                if alive:
+                    stop_process_gracefully(primary_proc, label="primary Ratrix", timeout_s=5.0)
+            if stack is not None:
+                if args.keep_stack:
+                    runtime = getattr(stack, "runtime", "docker")
+                    containers = list(getattr(stack, "started_containers", []) or [])
+                    manifest = (getattr(stack, "layout", {}) or {}).get("manifest_path")
+                    print(
+                        f"[local-stack] Keeping containers running (--keep-stack): {', '.join(containers) or 'none'}"
+                    )
+                    if manifest:
+                        print(f"[local-stack] Manifest: {manifest}")
+                    if containers:
+                        print(f"[local-stack] Manual cleanup: {runtime} rm -f {' '.join(containers)}")
+                    print(
+                        "[local-stack] Note: the in-process MatrixRTC JWT focus HTTP server stops when this script exits."
+                    )
+                else:
+                    stack.teardown()
+            if auto_temp_dirs:
+                if args.keep_store:
+                    for tmp_dir in auto_temp_dirs:
+                        print(f"[store] Keeping temp directory (--keep-store): {tmp_dir}")
+                else:
+                    for tmp_dir in auto_temp_dirs:
+                        shutil.rmtree(tmp_dir, ignore_errors=True)
+        finally:
+            try:
+                if prev_sigint is not None:
+                    signal.signal(signal.SIGINT, prev_sigint)
+                if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+            except ValueError:
+                pass
 
     if aborted:
-        return 130
+        return abort_exit_code
 
     report: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -1990,6 +2300,360 @@ def run_self_test() -> int:
         check("update-history: semver ordering", lambda: order_positions == sorted(order_positions), True)
         check("update-history: marks hung shutdown FAIL", lambda: "5200 ms (FAIL)" in history_text, True)
         check("update-history: writes parent HISTORY.md", lambda: history_path == tmp / "HISTORY.md", True)
+
+        # 9. --local-stack CLI parsing, banner, peer lifecycle, VRAM isolation, and cleanup.
+        check(
+            "cli: --local-stack flags parse cleanly",
+            lambda: (lambda a: (a.local_stack, a.peer_binary, a.keep_store, a.keep_stack))(
+                parse_args([
+                    "--launch", str(fake_bin),
+                    "--local-stack",
+                    "--peer-binary", str(fake_bin),
+                    "--keep-store",
+                    "--keep-stack",
+                ])
+            ),
+            (True, str(fake_bin), True, True),
+        )
+
+        def _expect_cli_error(argv: List[str]) -> bool:
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    parse_args(argv)
+            except SystemExit as exc:
+                return exc.code != 0
+            return False
+
+        check(
+            "cli: --local-stack requires --launch or --attach",
+            lambda: _expect_cli_error(["--diff", "a.json", "b.json", "--local-stack"]),
+            True,
+        )
+        check(
+            "cli: --peer-binary requires --local-stack",
+            lambda: _expect_cli_error(["--launch", str(fake_bin), "--peer-binary", str(fake_bin)]),
+            True,
+        )
+        check(
+            "cli: --keep-stack requires --local-stack",
+            lambda: _expect_cli_error(["--launch", str(fake_bin), "--keep-stack"]),
+            True,
+        )
+
+        # Two Ratrix PIDs in nvidia-smi output must never sum; strictly primary_pid.
+        primary_pid, peer_pid = 1111, 2222
+        two_proc_compute = f"{primary_pid}, 120\n{peer_pid}, 340\n"
+        two_proc_pmon = (
+            "# gpu   pid   type   sm  mem  enc  dec  jpg  ofa   fb  ccpm  command\n"
+            f"  0  {primary_pid}   G    -    -    -    -    -    -   95     0  ratrix\n"
+            f"  0  {peer_pid}   G    -    -    -    -    -    -  280     0  ratrix\n"
+        )
+        two_proc_query_pids = (
+            "GPU 00000000:01:00.0\n    Processes\n"
+            f"        Process ID                        : {primary_pid}\n"
+            "            Used GPU Memory               : 88 MiB\n"
+            f"        Process ID                        : {peer_pid}\n"
+            "            Used GPU Memory               : 260 MiB\n"
+        )
+
+        def _make_nv_runner(mapping: Dict[str, str]) -> Callable[[Sequence[str]], Optional[str]]:
+            def _run(nv_args: Sequence[str]) -> Optional[str]:
+                for needle, body in mapping.items():
+                    if any(needle in part for part in nv_args):
+                        return body
+                return None
+            return _run
+
+        check(
+            "vram isolation: compute-apps returns only primary_pid",
+            lambda: mem_probe.collect_gpu(
+                primary_pid, _make_nv_runner({"compute-apps": two_proc_compute})
+            )["process_vram_mib"],
+            120.0,
+        )
+        check(
+            "vram isolation: pmon returns only primary_pid",
+            lambda: mem_probe.collect_gpu(
+                primary_pid, _make_nv_runner({"compute-apps": "", "pmon": two_proc_pmon})
+            )["process_vram_mib"],
+            95.0,
+        )
+        check(
+            "vram isolation: query-pids returns only primary_pid",
+            lambda: mem_probe.collect_gpu(
+                primary_pid, _make_nv_runner({"compute-apps": "", "PIDS": two_proc_query_pids})
+            )["process_vram_mib"],
+            88.0,
+        )
+
+        class _FakeStack:
+            def __init__(self) -> None:
+                self.runtime = "docker"
+                self.homeserver_url = "http://127.0.0.1:8008"
+                self.livekit_url = "ws://127.0.0.1:7880"
+                self.jwt_service_url = "http://127.0.0.1:8088"
+                self.started_containers = ["ratrix-test-continuwuity-x", "ratrix-test-livekit-x"]
+                self.layout = {"manifest_path": tmp / "stack_manifest.json"}
+                self.accounts = {
+                    "alice": {"username": "alice", "password": "pw1", "user_id": "@alice:localhost"},
+                    "bob": {"username": "bob", "password": "pw2", "user_id": "@bob:localhost"},
+                }
+                self.rooms = {"encrypted_room_id": "!enc:localhost"}
+                self.started = False
+                self.torn_down = False
+
+            def start(self) -> None:
+                self.started = True
+
+            def teardown(self) -> None:
+                self.torn_down = True
+
+        class _FakeProc:
+            def __init__(self, pid: int, *, hang: bool = False) -> None:
+                self.pid = pid
+                self.hang = hang
+                self.terminated = False
+                self.killed = False
+                self.waited = False
+                self.returncode: Optional[int] = None
+
+            def poll(self) -> Optional[int]:
+                return self.returncode
+
+            def terminate(self) -> None:
+                self.terminated = True
+                if not self.hang:
+                    self.returncode = -15
+
+            def kill(self) -> None:
+                self.killed = True
+                self.returncode = -9
+
+            def wait(self, timeout: Optional[float] = None) -> int:
+                self.waited = True
+                if self.hang and not self.killed:
+                    raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout or 0)
+                return 0 if self.returncode is None else self.returncode
+
+        banner_stack = _FakeStack()
+        banner = format_local_stack_banner(banner_stack, primary_store_dir="/tmp/primary-store")
+        check(
+            "local-stack banner includes URL, both accounts, and E2EE room",
+            lambda: all(
+                tok in banner
+                for tok in (
+                    "http://127.0.0.1:8008",
+                    "alice",
+                    "pw1",
+                    "@alice:localhost",
+                    "bob",
+                    "pw2",
+                    "@bob:localhost",
+                    "Ratrix Local Encrypted",
+                    "!enc:localhost",
+                    "/tmp/primary-store",
+                )
+            ),
+            True,
+        )
+
+        # Full mocked --local-stack run verifying peer spawns ONLY for Phase 7 and exits before Phase 8.
+        def _run_mocked_local_stack(
+            *,
+            interrupt_in_p7: bool = False,
+            keep_stack: bool = False,
+            keep_store: bool = False,
+            attach_only: bool = False,
+            skip_p7: bool = False,
+        ) -> Dict[str, Any]:
+            st = _FakeStack()
+            events: List[str] = []
+            created_dirs: List[Path] = []
+            launched_procs: List[Tuple[str, _FakeProc, Optional[Dict[str, str]]]] = []
+            out_dir = tmp / f"ls-out-{interrupt_in_p7}-{keep_stack}-{keep_store}-{attach_only}-{skip_p7}"
+
+            def _make_xdg(prefix: str) -> Tuple[Path, Dict[str, str]]:
+                d = Path(tempfile.mkdtemp(prefix=prefix, dir=str(tmp))).resolve()
+                created_dirs.append(d)
+                env = local_test_stack.build_isolated_xdg_env(d)
+                Path(env["RATRIX_STORE_DIR"]).mkdir(parents=True, exist_ok=True)
+                return d, env
+
+            def _fake_launch(binary: str, store_dir: Optional[str], extra_args: Sequence[str], *, env_override: Optional[Dict[str, str]] = None) -> Tuple[_FakeProc, Path]:
+                idx = len(launched_procs)
+                proc = _FakeProc(1000 + idx)
+                role = "peer" if (attach_only or idx >= 1) else "primary"
+                events.append(f"launch:{role}")
+                launched_procs.append((role, proc, env_override))
+                return proc, Path(binary)
+
+            def _fake_sample(spec: PhaseSpec, pid: int, **kwargs: Any) -> Dict[str, Any]:
+                peer_alive = [p.poll() is None for r, p, _ in launched_procs if r == "peer"]
+                events.append(f"sample:{spec.name}:pid={pid}:peer_alive={peer_alive}")
+                if interrupt_in_p7 and spec.name == "remote_share_1080p60":
+                    raise KeyboardInterrupt
+                return _make_synthetic_phase()
+
+            def _fake_shutdown(spec: PhaseSpec, pid: int, proc: Any) -> Dict[str, Any]:
+                events.append(f"shutdown:{pid}")
+                if proc is not None:
+                    proc.returncode = 0
+                return {"status": "completed", "trigger": "sigterm", "shutdown_ms": 250.0, "exit_code": 0, "budget_ms": 5000.0, "hung": False, "timed_out": False}
+
+            def _fake_prov(**kw: Any) -> Dict[str, Any]:
+                return {
+                    "version": kw["version"],
+                    "git_commit": "deadbeef0000",
+                    "git_dirty": False,
+                    "timestamp_utc": "2026-12-19T12:00:00+00:00",
+                    "mode": "attach" if kw["attach_mode"] else "launch",
+                    "binary_path": str(fake_bin),
+                    "binary_sha256": "0" * 64,
+                    "binary_size_mb": 42.0,
+                    "nvenc_compiled": True,
+                    "vaapi_compiled": True,
+                    "os": "Test Linux",
+                    "kernel": "6.12.0",
+                    "cpu": "Test CPU",
+                    "gpu": "Test GPU",
+                    "driver_version": "570.00",
+                    "session_type": "wayland (KDE)",
+                    "local_stack": kw["local_stack"],
+                    "peer_on_same_host": kw["peer_on_same_host"],
+                    "extra_args": [],
+                }
+
+            argv = ["--output-dir", str(out_dir), "--version", "v0.4.0-ls", "--local-stack"]
+            if attach_only:
+                argv += ["--attach", str(os.getpid()), "--peer-binary", str(fake_bin)]
+            else:
+                argv += ["--launch", str(fake_bin)]
+            if keep_stack:
+                argv.append("--keep-stack")
+            if keep_store:
+                argv.append("--keep-store")
+            if skip_p7:
+                argv += ["--skip-phases", "remote_share_1080p60"]
+
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = run_capture(
+                    parse_args(argv),
+                    _stack_factory=lambda: st,
+                    _launch_fn=_fake_launch,
+                    _xdg_factory=_make_xdg,
+                    _sample_phase_fn=_fake_sample,
+                    _shutdown_phase_fn=_fake_shutdown,
+                    _provenance_fn=_fake_prov,
+                )
+            rep_path = out_dir / "v0.4.0-ls.json"
+            rep = load_report(rep_path) if rep_path.exists() else None
+            return {
+                "rc": rc,
+                "stack": st,
+                "events": events,
+                "created_dirs": created_dirs,
+                "launched": launched_procs,
+                "report": rep,
+            }
+
+        ls_ok = _run_mocked_local_stack()
+        peer_envs = [e for r, _p, e in ls_ok["launched"] if r == "peer"]
+        primary_envs = [e for r, _p, e in ls_ok["launched"] if r == "primary"]
+        check("local-stack run: exits 0", lambda: ls_ok["rc"], 0)
+        check(
+            "local-stack run: peer absent in P1-P6, alive in P7, closed before P8",
+            lambda: (
+                "sample:post_local_share:pid=1000:peer_alive=[]" in ls_ok["events"]
+                and "sample:remote_share_1080p60:pid=1000:peer_alive=[True]" in ls_ok["events"]
+                and "sample:post_remote_share:pid=1000:peer_alive=[False]" in ls_ok["events"]
+            ),
+            True,
+        )
+        check(
+            "local-stack run: primary and peer use distinct isolated RATRIX_STORE_DIR",
+            lambda: (
+                len(primary_envs) == 1
+                and len(peer_envs) == 1
+                and primary_envs[0]["RATRIX_STORE_DIR"] != peer_envs[0]["RATRIX_STORE_DIR"]
+            ),
+            True,
+        )
+        check(
+            "local-stack run: records local_stack and peer_on_same_host provenance",
+            lambda: (
+                ls_ok["report"]["provenance"]["local_stack"],
+                ls_ok["report"]["provenance"]["peer_on_same_host"],
+            ),
+            (True, True),
+        )
+        check(
+            "local-stack run: tears down stack and removes temp store dirs by default",
+            lambda: (
+                ls_ok["stack"].started
+                and ls_ok["stack"].torn_down
+                and all(not d.exists() for d in ls_ok["created_dirs"])
+            ),
+            True,
+        )
+
+        ls_abort = _run_mocked_local_stack(interrupt_in_p7=True)
+        check(
+            "local-stack interrupt: closes peer & primary, tears down stack, removes temp dirs",
+            lambda: (
+                ls_abort["rc"] == 130
+                and all(p.terminated and p.waited for _r, p, _e in ls_abort["launched"])
+                and ls_abort["stack"].torn_down
+                and all(not d.exists() for d in ls_abort["created_dirs"])
+            ),
+            True,
+        )
+
+        ls_keep = _run_mocked_local_stack(keep_stack=True, keep_store=True)
+        check(
+            "local-stack keep flags: keeps stack and temp store dirs",
+            lambda: (
+                ls_keep["rc"] == 0
+                and not ls_keep["stack"].torn_down
+                and all(d.exists() for d in ls_keep["created_dirs"])
+            ),
+            True,
+        )
+
+        def _expect_attach_peer_error() -> bool:
+            try:
+                run_capture(
+                    parse_args(["--attach", str(os.getpid()), "--local-stack"]),
+                    _stack_factory=lambda: _FakeStack(),
+                )
+            except BaselineError:
+                return True
+            return False
+
+        check(
+            "local-stack attach: requires --peer-binary unless Phase 7 is skipped",
+            _expect_attach_peer_error,
+            True,
+        )
+        ls_skip_p7 = _run_mocked_local_stack(attach_only=True, skip_p7=True)
+        check(
+            "local-stack attach with P7 skipped: never launches peer and peer_on_same_host=False",
+            lambda: (
+                ls_skip_p7["rc"] == 0
+                and len(ls_skip_p7["launched"]) == 0
+                and ls_skip_p7["report"]["provenance"]["peer_on_same_host"] is False
+            ),
+            True,
+        )
+
+        # Hung peer escalates terminate -> kill + wait.
+        hung_peer = _FakeProc(9999, hang=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            forced, code = stop_process_gracefully(hung_peer, label="peer", timeout_s=0.05)
+        check(
+            "stop_process_gracefully: escalates hung peer to SIGKILL and reaps",
+            lambda: (forced, code, hung_peer.terminated, hung_peer.killed, hung_peer.waited),
+            (True, -9, True, True, True),
+        )
 
     failed = [(name, detail) for name, ok, detail in results if not ok]
     for name, detail in failed:
