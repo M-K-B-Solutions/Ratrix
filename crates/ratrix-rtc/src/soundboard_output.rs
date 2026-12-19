@@ -202,10 +202,21 @@ impl SoundboardPlaybackHandle {
         self.stop_flag.store(true, Ordering::Release);
         self.cmd_tx.take();
         if let Some(join) = self.join.take() {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = join.join();
-            })
-            .await;
+            match tokio::time::timeout(
+                Duration::from_millis(1_000),
+                tokio::task::spawn_blocking(move || {
+                    let _ = join.join();
+                }),
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(_) => {
+                    tracing::warn!(
+                        "Timed out waiting for soundboard I/O thread to join after stop signal"
+                    );
+                }
+            }
         }
     }
 }

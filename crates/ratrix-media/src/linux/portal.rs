@@ -9,7 +9,7 @@ use std::{
     os::fd::OwnedFd,
     pin::Pin,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use ashpd::desktop::{
@@ -189,11 +189,19 @@ impl SessionController for PortalPttController {
     fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = Result<(), MediaError>> + Send + '_>> {
         Box::pin(async move {
             self.signal_stop();
-            if let Some(handle) = self.task_handle.take() {
-                let _ = handle.await;
-            }
-            if let Some(sess) = self.session.lock().await.take() {
-                let _ = sess.close().await;
+            let shutdown = async {
+                if let Some(handle) = self.task_handle.take() {
+                    let _ = handle.await;
+                }
+                if let Some(sess) = self.session.lock().await.take() {
+                    let _ = sess.close().await;
+                }
+            };
+            if tokio::time::timeout(Duration::from_millis(1_000), shutdown)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Timed out waiting for portal GlobalShortcuts session to shut down");
             }
             Ok(())
         })

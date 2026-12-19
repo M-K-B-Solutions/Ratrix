@@ -1422,28 +1422,43 @@ impl RtcTransportSession for LiveKitSession {
     fn disconnect(&mut self) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
         Box::pin(async move {
             tracing::info!(participant_id = %self.local_identity, "Disconnecting LiveKit room");
+            let deadline = tokio::time::Instant::now() + LIVEKIT_TEARDOWN_TIMEOUT;
+
+            let mut aborted: Vec<JoinHandle<()>> = Vec::new();
             if let Some(t) = self.event_task.take() {
                 t.abort();
-                let _ = tokio::time::timeout(LIVEKIT_TEARDOWN_TIMEOUT, t).await;
+                aborted.push(t);
             }
-            let drained: Vec<JoinHandle<()>> = {
+            {
                 let mut guard = self
                     .remote_stream_tasks
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                guard.drain().map(|(_, h)| h).collect()
-            };
-            for handle in drained {
-                handle.abort();
-                let _ = tokio::time::timeout(LIVEKIT_TEARDOWN_TIMEOUT, handle).await;
+                let tasks = std::mem::take(&mut *guard);
+                for (_, handle) in tasks {
+                    handle.abort();
+                    aborted.push(handle);
+                }
             }
-            let _ = self.unpublish_screenshare_audio().await;
-            let _ = self.unpublish_screenshare_video().await;
-            let _ = self.unpublish_microphone().await;
-            match tokio::time::timeout(LIVEKIT_TEARDOWN_TIMEOUT, self.room.close()).await {
+            if tokio::time::timeout_at(deadline, futures_util::future::join_all(aborted))
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    "Timed out waiting for LiveKit teardown tasks; all task handles were aborted"
+                );
+            }
+
+            let cleanup = async {
+                let _ = self.unpublish_screenshare_audio().await;
+                let _ = self.unpublish_screenshare_video().await;
+                let _ = self.unpublish_microphone().await;
+                self.room.close().await
+            };
+            match tokio::time::timeout_at(deadline, cleanup).await {
                 Ok(res) => res.map_err(|e| RtcError::Transport(format!("room close failed: {e}"))),
                 Err(_) => {
-                    tracing::warn!("Timed out waiting for LiveKit room.close()");
+                    tracing::warn!("Timed out waiting for LiveKit room close and track unpublish");
                     Ok(())
                 }
             }

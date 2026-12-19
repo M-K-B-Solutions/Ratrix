@@ -14,7 +14,7 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use windows::{
@@ -78,10 +78,21 @@ impl SessionController for RawInputPttController {
                 .ok()
                 .and_then(|mut guard| guard.take());
             if let Some(handle) = handle {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = handle.join();
-                })
-                .await;
+                match tokio::time::timeout(
+                    Duration::from_millis(1_000),
+                    tokio::task::spawn_blocking(move || {
+                        let _ = handle.join();
+                    }),
+                )
+                .await
+                {
+                    Ok(_) => {}
+                    Err(_) => {
+                        tracing::warn!(
+                            "Timed out waiting for Windows raw-input PTT thread to exit"
+                        );
+                    }
+                }
             }
             Ok(())
         })

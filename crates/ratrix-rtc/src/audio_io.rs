@@ -535,10 +535,21 @@ impl AudioDeviceStopper for ThreadAudioStopper {
         let handle = self.join.take();
         Box::pin(async move {
             if let Some(h) = handle {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = h.join();
-                })
-                .await;
+                match tokio::time::timeout(
+                    Duration::from_millis(1_000),
+                    tokio::task::spawn_blocking(move || {
+                        let _ = h.join();
+                    }),
+                )
+                .await
+                {
+                    Ok(_) => {}
+                    Err(_) => {
+                        tracing::warn!(
+                            "Timed out waiting for audio I/O thread to join after stop signal"
+                        );
+                    }
+                }
             }
         })
     }
