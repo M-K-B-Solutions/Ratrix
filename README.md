@@ -80,15 +80,15 @@ Rough ballpark measured on a Linux (Wayland + PipeWire + NVIDIA) test machine:
 
 Works on **Arch Linux / CachyOS** and other `x86_64` Linux distributions:
 
-1. Download `ratrix-v0.4.1-x86_64-linux.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
+1. Download `ratrix-v0.4.2-x86_64-linux.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
 2. Verify the archive checksum:
    ```bash
    sha256sum -c SHA256SUMS.txt
    ```
 3. Extract and install into `~/.local/bin/ratrix`, `~/.local/share/applications/dev.ratrix.Ratrix.desktop`, and `~/.local/share/icons/hicolor/`:
    ```bash
-   tar -xzf ratrix-v0.4.1-x86_64-linux.tar.gz
-   cd ratrix-v0.4.1-x86_64-linux
+   tar -xzf ratrix-v0.4.2-x86_64-linux.tar.gz
+   cd ratrix-v0.4.2-x86_64-linux
    ./assets/linux/install.sh
    ```
 4. To remove the user-local installation later:
@@ -98,12 +98,12 @@ Works on **Arch Linux / CachyOS** and other `x86_64` Linux distributions:
 
 ### AppImage (`x86_64`)
 
-1. Download `Ratrix-v0.4.1-x86_64.AppImage` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
+1. Download `Ratrix-v0.4.2-x86_64.AppImage` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
 2. Verify the checksum (optional), make it executable, and run it (uses your system's Vulkan/Mesa/NVIDIA, PipeWire, and ALSA libraries):
    ```bash
    sha256sum -c --ignore-missing SHA256SUMS.txt
-   chmod +x Ratrix-v0.4.1-x86_64.AppImage
-   ./Ratrix-v0.4.1-x86_64.AppImage
+   chmod +x Ratrix-v0.4.2-x86_64.AppImage
+   ./Ratrix-v0.4.2-x86_64.AppImage
    ```
 
 ### Ubuntu / Debian (`apt` + direct `.deb`)
@@ -122,7 +122,7 @@ EOF
 sudo apt update && sudo apt install ratrix
 ```
 
-Or download `ratrix_0.4.1_amd64.deb` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo apt install ./ratrix_0.4.1_amd64.deb`.
+Or download `ratrix_0.4.2_amd64.deb` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo apt install ./ratrix_0.4.2_amd64.deb`.
 
 ### Fedora (`dnf` + direct `.rpm`)
 
@@ -131,7 +131,7 @@ sudo dnf config-manager addrepo --from-repofile=https://m-k-b-solutions.github.i
 sudo dnf install ratrix
 ```
 
-Or download `ratrix-0.4.1-1.x86_64.rpm` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo dnf install ./ratrix-0.4.1-1.x86_64.rpm`.
+Or download `ratrix-0.4.2-1.x86_64.rpm` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo dnf install ./ratrix-0.4.2-1.x86_64.rpm`.
 
 ---
 

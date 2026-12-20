@@ -7,6 +7,7 @@
 compile_error!("Ratrix targets Linux and Windows desktop platforms only.");
 
 pub mod audio;
+pub mod audio_watch;
 pub mod channel;
 pub mod error;
 pub mod frame;
@@ -24,10 +25,15 @@ pub mod linux;
 pub mod windows;
 
 pub use audio::{
-    compute_audio_level, convert_interleaved_channels, downmix_to_stereo, mono_to_stereo,
-    pcm_i16_to_f32, pcm_le_f32_bytes_to_vec, pcm_s32_to_f32, resample_interleaved_linear,
-    stereo_to_mono, AudioChannels, AudioLevel, LinearResampler, RawAudioFrame,
-    CANONICAL_AUDIO_SAMPLE_RATE_HZ, SILENCE_DBFS,
+    apply_soft_limited_gain, compute_audio_level, convert_interleaved_channels, downmix_to_stereo,
+    mono_to_stereo, pcm_i16_to_f32, pcm_le_f32_bytes_to_vec, pcm_s32_to_f32,
+    resample_interleaved_linear, stereo_to_mono, AudioChannels, AudioLevel, LinearResampler,
+    RawAudioFrame, SmartStereoToMonoFolder, StereoFoldMode, CANONICAL_AUDIO_SAMPLE_RATE_HZ,
+    SILENCE_DBFS,
+};
+pub use audio_watch::{
+    AudioDeviceChangeEvent, AudioDeviceChangeKind, AudioDeviceEventDebouncer,
+    AudioDeviceWatcherHandle, AUDIO_DEVICE_DEBOUNCE_WINDOW, AUDIO_DEVICE_WATCH_CHANNEL_CAPACITY,
 };
 pub use channel::{
     frame_channel, try_frame_channel, ChannelClosed, FrameChannelMetrics, FrameReceiver,
@@ -84,13 +90,15 @@ pub use voice_note::{
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    reclaim_os_heap_memory, LinuxAppAudioCapture as PlatformAppAudioCapture,
-    LinuxGlobalPtt as PlatformGlobalPtt, LinuxHardwareProbe as PlatformHardwareProbe,
-    LinuxScreenCapture as PlatformScreenCapture,
+    configure_glibc_arena_limit, reclaim_os_heap_memory,
+    start_audio_device_watcher as start_platform_audio_device_watcher,
+    LinuxAppAudioCapture as PlatformAppAudioCapture, LinuxGlobalPtt as PlatformGlobalPtt,
+    LinuxHardwareProbe as PlatformHardwareProbe, LinuxScreenCapture as PlatformScreenCapture,
 };
 
 #[cfg(target_os = "windows")]
 pub use windows::{
+    start_audio_device_watcher as start_platform_audio_device_watcher,
     WindowsAppAudioCapture as PlatformAppAudioCapture, WindowsGlobalPtt as PlatformGlobalPtt,
     WindowsHardwareProbe as PlatformHardwareProbe, WindowsScreenCapture as PlatformScreenCapture,
 };
@@ -99,3 +107,10 @@ pub use windows::{
 #[cfg(target_os = "windows")]
 #[inline]
 pub fn reclaim_os_heap_memory() {}
+
+/// Zero-cost no-op on Windows (glibc `mallopt(M_ARENA_MAX, 2)` is Linux GNU-only).
+#[cfg(target_os = "windows")]
+#[inline]
+pub fn configure_glibc_arena_limit() -> bool {
+    false
+}

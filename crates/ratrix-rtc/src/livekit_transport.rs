@@ -946,13 +946,11 @@ impl RtcTransportSession for LiveKitSession {
                 .publish_track(LocalTrack::Audio(track.clone()), pub_opts)
                 .await
                 .map_err(|e| RtcError::Transport(format!("publish_microphone failed: {e}")))?;
-            {
-                let guard = self.e2ee_key_lock.lock().await;
-                self.sync_local_frame_cryptors_key_index(guard.0);
-            }
+            self.sync_local_sender_e2ee_key("microphone", &pub_handle.sid().to_string())
+                .await;
 
             let (tx, rx) = frame_channel::<RawAudioFrame>(DEFAULT_AUDIO_QUEUE_CAPACITY);
-            let pump = spawn_audio_frame_pump(rx, source, 1);
+            let pump = spawn_audio_frame_pump(rx, source, 1, "microphone");
 
             tracing::info!(
                 track_sid = %pub_handle.sid(),
@@ -1069,20 +1067,8 @@ impl RtcTransportSession for LiveKitSession {
                     )));
                 }
             };
-            {
-                let guard = self.e2ee_key_lock.lock().await;
-                if let Err(err) = self.reassert_local_key_index_locked(guard.0, &guard.1) {
-                    tracing::warn!(%err, key_index = guard.0, "Failed reasserting local E2EE key index after screenshare publish");
-                }
-                let updated = self.sync_local_frame_cryptors_key_index(guard.0);
-                tracing::debug!(
-                    track_sid = %pub_handle.sid(),
-                    key_index = guard.0,
-                    local_frame_cryptors_updated = updated,
-                    room_encrypted,
-                    "Synced local E2EE FrameCryptor key index for screenshare video track"
-                );
-            }
+            self.sync_local_sender_e2ee_key("screenshare_video", &pub_handle.sid().to_string())
+                .await;
 
             let resolution = cfg.resolution;
             let fps = cfg.fps.as_u32();
@@ -1296,12 +1282,10 @@ impl RtcTransportSession for LiveKitSession {
                 .map_err(|e| {
                     RtcError::Transport(format!("publish_screenshare_audio failed: {e}"))
                 })?;
-            {
-                let guard = self.e2ee_key_lock.lock().await;
-                self.sync_local_frame_cryptors_key_index(guard.0);
-            }
+            self.sync_local_sender_e2ee_key("screenshare_audio", &pub_handle.sid().to_string())
+                .await;
 
-            let pump = spawn_audio_frame_pump(spec.frames, source, 2);
+            let pump = spawn_audio_frame_pump(spec.frames, source, 2, "screenshare_audio");
             self.screen_audio_track = Some(track);
             self.screen_audio_pub_sid = Some(pub_handle.sid());
             self.screen_audio_pump = Some(pump);
@@ -1486,7 +1470,46 @@ where
     updated
 }
 
+fn reassert_then_sync_local_key<E, R, S>(mut reassert: R, mut sync_cryptors: S) -> Result<usize, E>
+where
+    R: FnMut() -> Result<(), E>,
+    S: FnMut() -> usize,
+{
+    reassert()?;
+    Ok(sync_cryptors())
+}
+
 impl LiveKitSession {
+    async fn sync_local_sender_e2ee_key(&self, track_kind: &'static str, track_sid: &str) {
+        let guard = self.e2ee_key_lock.lock().await;
+        let room_encrypted = self.is_e2ee_enabled();
+        match reassert_then_sync_local_key(
+            || self.reassert_local_key_index_locked(guard.0, &guard.1),
+            || self.sync_local_frame_cryptors_key_index(guard.0),
+        ) {
+            Ok(updated) => {
+                tracing::info!(
+                    track_kind,
+                    track_sid,
+                    key_index = guard.0,
+                    local_frame_cryptors_updated = updated,
+                    room_encrypted,
+                    "Reasserted local E2EE key index and synced FrameCryptor"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    track_kind,
+                    track_sid,
+                    key_index = guard.0,
+                    room_encrypted,
+                    "Failed reasserting local E2EE key index after track publish"
+                );
+            }
+        }
+    }
+
     fn reassert_local_key_index_locked(
         &self,
         local_idx: i32,
@@ -1535,12 +1558,14 @@ fn spawn_audio_frame_pump(
     rx: FrameReceiver<RawAudioFrame>,
     source: NativeAudioSource,
     target_channels: usize,
+    track_label: &'static str,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut pending_i16 =
             Vec::<i16>::with_capacity(AUDIO_CHUNK_FRAMES_10MS * target_channels * 2);
         let mut scratch_i16 = Vec::<i16>::with_capacity(AUDIO_CHUNK_FRAMES_10MS * target_channels);
         let chunk_samples = AUDIO_CHUNK_FRAMES_10MS * target_channels;
+        let mut logged_first = false;
 
         while let Some(frame) = rx.recv().await {
             let src_ch = frame.channels().count();
@@ -1571,6 +1596,19 @@ fn spawn_audio_frame_pump(
 
             while pending_i16.len() >= chunk_samples {
                 let chunk: Vec<i16> = pending_i16.drain(..chunk_samples).collect();
+                if !logged_first {
+                    let level = ratrix_media::compute_audio_level(f32_slice);
+                    tracing::info!(
+                        track_kind = track_label,
+                        sample_rate_hz = CANONICAL_AUDIO_SAMPLE_RATE_HZ,
+                        channels = target_channels,
+                        samples_per_channel = AUDIO_CHUNK_FRAMES_10MS,
+                        rms_dbfs = level.rms_dbfs,
+                        peak_dbfs = level.peak_dbfs,
+                        "First outbound LiveKit audio frame captured"
+                    );
+                    logged_first = true;
+                }
                 let audio_frame = AudioFrame {
                     data: chunk.into(),
                     sample_rate: CANONICAL_AUDIO_SAMPLE_RATE_HZ,
@@ -1703,9 +1741,12 @@ fn build_subscribed_track_event(
                 CANONICAL_AUDIO_SAMPLE_RATE_HZ as i32,
                 2,
             );
+            let log_pid = participant_id.clone();
+            let log_tid = track_id.clone();
             let handle = tokio::spawn(async move {
                 let mut ts_us = 0u64;
                 let mut resampler: Option<(u32, LinearResampler)> = None;
+                let mut logged_first = false;
                 while let Some(frame) = stream.next().await {
                     if let Some(raw) = normalize_remote_audio_frame(
                         &frame.data,
@@ -1715,6 +1756,22 @@ fn build_subscribed_track_event(
                         &mut resampler,
                         &mut ts_us,
                     ) {
+                        if !logged_first {
+                            let level = ratrix_media::compute_audio_level(raw.samples());
+                            tracing::info!(
+                                participant_id = %log_pid,
+                                track_id = %log_tid,
+                                role = ?role,
+                                source = ?source,
+                                src_sample_rate_hz = frame.sample_rate,
+                                src_channels = frame.num_channels,
+                                samples_per_channel = frame.samples_per_channel,
+                                rms_dbfs = level.rms_dbfs,
+                                peak_dbfs = level.peak_dbfs,
+                                "First inbound remote audio frame decoded"
+                            );
+                            logged_first = true;
+                        }
                         if tx.send_drop_oldest(raw).is_err() {
                             break;
                         }
@@ -2356,6 +2413,39 @@ mod tests {
 
     use super::*;
     use crate::encoder::{FrameRatePreset, ResolutionPreset, ScreenshareConfig};
+
+    #[test]
+    fn reassert_then_sync_local_key_enforces_ordering_and_short_circuits_on_error() {
+        use std::cell::RefCell;
+
+        let trace = RefCell::new(Vec::new());
+        let res: Result<usize, &str> = reassert_then_sync_local_key(
+            || {
+                trace.borrow_mut().push("reassert");
+                Ok(())
+            },
+            || {
+                trace.borrow_mut().push("sync");
+                2
+            },
+        );
+        assert_eq!(res, Ok(2));
+        assert_eq!(*trace.borrow(), vec!["reassert", "sync"]);
+
+        let trace_err = RefCell::new(Vec::new());
+        let err_res = reassert_then_sync_local_key(
+            || {
+                trace_err.borrow_mut().push("reassert_err");
+                Err("key rejected")
+            },
+            || {
+                trace_err.borrow_mut().push("sync");
+                1
+            },
+        );
+        assert_eq!(err_res, Err("key rejected"));
+        assert_eq!(*trace_err.borrow(), vec!["reassert_err"]);
+    }
 
     #[test]
     fn screenshare_publish_options_disables_simulcast() {

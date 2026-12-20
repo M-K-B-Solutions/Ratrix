@@ -1492,6 +1492,7 @@ impl AppAudioCaptureSource for LinuxAppAudioCapture {
         req: AppAudioCaptureRequest,
     ) -> Result<AudioCaptureSession, MediaError> {
         let (frame_tx, frame_rx) = crate::channel::try_frame_channel(req.queue_capacity)?;
+        let (ended_tx, ended_rx) = flume::bounded::<Option<String>>(1);
         let (ctrl_tx, ctrl_rx) = pw::channel::channel::<PwControl>();
         let ctrl_tx = Arc::new(ctrl_tx);
         let ctrl_tx_loop = Arc::clone(&ctrl_tx);
@@ -1511,6 +1512,7 @@ impl AppAudioCaptureSource for LinuxAppAudioCapture {
                     target_clone,
                     channels,
                     frame_tx,
+                    ended_tx,
                     ctrl_rx,
                     ctrl_tx_loop,
                     stop_flag_loop,
@@ -1560,11 +1562,10 @@ impl AppAudioCaptureSource for LinuxAppAudioCapture {
             portal_session_task: tokio::sync::Mutex::new(None),
         };
 
-        Ok(AudioCaptureSession::new(
-            frame_rx,
-            req.target,
-            Box::new(controller),
-        ))
+        Ok(
+            AudioCaptureSession::new(frame_rx, req.target, Box::new(controller))
+                .with_ended_receiver(ended_rx),
+        )
     }
 }
 
@@ -1659,6 +1660,8 @@ fn discover_pipewire_audio_targets() -> Result<Vec<AppAudioTargetDescriptor>, Me
     Ok(targets)
 }
 
+const PW_AUDIO_READY_TIMEOUT: Duration = Duration::from_millis(750);
+
 struct AudioStreamState {
     info: AudioInfoRaw,
     negotiated: bool,
@@ -1666,11 +1669,182 @@ struct AudioStreamState {
     last_rate: u32,
 }
 
+/// Tracks startup readiness (`ready_tx`) vs post-start unexpected termination (`ended_tx`).
+struct AudioLifecycleNotifier {
+    ready_tx: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    ended_tx: flume::Sender<Option<String>>,
+    ended_sent: bool,
+}
+
+impl AudioLifecycleNotifier {
+    fn new(
+        ready_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
+        ended_tx: flume::Sender<Option<String>>,
+    ) -> Self {
+        Self {
+            ready_tx: Some(ready_tx),
+            ended_tx,
+            ended_sent: false,
+        }
+    }
+
+    fn mark_ready_ok(&mut self) {
+        if let Some(tx) = self.ready_tx.take() {
+            let _ = tx.send(Ok(()));
+        }
+    }
+
+    fn report_error(&mut self, reason: String, intentional_stop: bool) {
+        if let Some(tx) = self.ready_tx.take() {
+            let _ = tx.send(Err(reason));
+            return;
+        }
+        if !intentional_stop && !self.ended_sent {
+            self.ended_sent = true;
+            let _ = self.ended_tx.try_send(Some(reason));
+        }
+    }
+
+    fn report_disconnected(&mut self, intentional_stop: bool) {
+        if let Some(tx) = self.ready_tx.take() {
+            let _ = tx.send(Err(
+                "PipeWire audio capture stream disconnected before becoming ready".to_owned(),
+            ));
+            return;
+        }
+        if !intentional_stop && !self.ended_sent {
+            self.ended_sent = true;
+            let _ = self.ended_tx.try_send(None);
+        }
+    }
+}
+
+/// Soft-limits an audio sample smoothly into `[-1.0, 1.0]` without hard wraparound or NaN leaks.
+#[inline]
+pub(crate) fn soft_limit_sample(sample: f32) -> f32 {
+    if !sample.is_finite() {
+        return 0.0;
+    }
+    const KNEE: f32 = 0.9;
+    let abs = sample.abs();
+    if abs <= KNEE {
+        sample
+    } else {
+        // Smooth asymptotic knee approaching ±1.0 for arbitrarily loud sums.
+        let excess = abs - KNEE;
+        let compressed = KNEE + (1.0 - KNEE) * (excess / (excess + (1.0 - KNEE)));
+        compressed.copysign(sample).clamp(-1.0, 1.0)
+    }
+}
+
+/// Returns `true` when a PipeWire `Stream/Output/Audio` node belongs to another app and should be
+/// mixed into Ratrix's echo-free `SystemLoopback` capture.
+///
+/// Excludes:
+/// - Ratrix itself (`pid == self_pid` or `ratrix` / `alsa_playback.ratrix` / `PipeWire ALSA [ratrix]`)
+/// - EasyEffects internal filter/loop nodes (`ee_soe_*`, `ee_sie_*`, `easyeffects_sink`/`source`)
+/// - Monitor/loopback nodes so we never double-capture app audio alongside a sink monitor.
+pub(crate) fn should_capture_system_audio_node(
+    media_class: Option<&str>,
+    self_pid: u32,
+    pid: Option<u32>,
+    node_name: Option<&str>,
+    app_name: Option<&str>,
+    binary_name: Option<&str>,
+) -> bool {
+    if media_class != Some("Stream/Output/Audio") {
+        return false;
+    }
+    if pid == Some(self_pid) {
+        return false;
+    }
+
+    let is_excluded_label = |raw: Option<&str>| -> bool {
+        let Some(s) = raw else {
+            return false;
+        };
+        let low = s.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return false;
+        }
+        // Self-playback exclusion regardless of sink topology (easyeffects_sink vs alsa_output.*).
+        if low == "ratrix"
+            || low.contains("alsa_playback.ratrix")
+            || low.contains("pipewire alsa [ratrix]")
+            || low.contains("ratrix-screenshare-audio")
+            || low.contains("ratrix-app-audio-capture")
+        {
+            return true;
+        }
+        // EasyEffects internal filter nodes and sink/source monitors cause double capture / loops.
+        low.starts_with("ee_soe_")
+            || low.starts_with("ee_sie_")
+            || low == "easyeffects_sink"
+            || low == "easyeffects_source"
+            || low.starts_with("easyeffects_sink.")
+            || low.starts_with("easyeffects_source.")
+    };
+
+    !(is_excluded_label(node_name) || is_excluded_label(app_name) || is_excluded_label(binary_name))
+}
+
+fn build_audio_stream_properties(
+    target: &AppAudioTarget,
+) -> (&'static str, pw::properties::PropertiesBox) {
+    // Never set `STREAM_CAPTURE_SINK = "true"` for per-app streams; link directly via `TARGET_OBJECT`.
+    let mut props = properties! {
+        *pw::keys::APP_NAME => "Ratrix",
+        *pw::keys::MEDIA_TYPE => "Audio",
+        *pw::keys::MEDIA_CATEGORY => "Capture",
+        *pw::keys::MEDIA_ROLE => "Screen",
+    };
+    let stream_name = match target {
+        AppAudioTarget::SystemLoopback => {
+            props.insert(*pw::keys::NODE_NAME, "ratrix-sys-app-capture");
+            "ratrix-sys-app-capture"
+        }
+        AppAudioTarget::Application { id, .. } => {
+            props.insert(*pw::keys::TARGET_OBJECT, id.as_str());
+            props.insert(*pw::keys::NODE_NAME, "ratrix-app-audio-capture");
+            "ratrix-app-audio-capture"
+        }
+    };
+    (stream_name, props)
+}
+
+fn build_audio_enum_format_pod(dst_channels: AudioChannels) -> Result<Vec<u8>, String> {
+    let mut audio_info = AudioInfoRaw::new();
+    audio_info.set_format(AudioFormat::F32LE);
+    audio_info.set_rate(CANONICAL_AUDIO_SAMPLE_RATE_HZ);
+    audio_info.set_channels(dst_channels.count() as u32);
+    let mut position = [0u32; spa_sys::SPA_AUDIO_MAX_CHANNELS as usize];
+    match dst_channels {
+        AudioChannels::Mono => {
+            position[0] = spa_sys::SPA_AUDIO_CHANNEL_MONO;
+        }
+        AudioChannels::Stereo => {
+            position[0] = spa_sys::SPA_AUDIO_CHANNEL_FL;
+            position[1] = spa_sys::SPA_AUDIO_CHANNEL_FR;
+        }
+    }
+    audio_info.set_position(position);
+
+    let obj = SpaObject {
+        type_: SpaTypes::ObjectParamFormat.as_raw(),
+        id: ParamType::EnumFormat.as_raw(),
+        properties: audio_info.into(),
+    };
+    PodSerializer::serialize(Cursor::new(Vec::new()), &SpaValue::Object(obj))
+        .map(|(cursor, _)| cursor.into_inner())
+        .map_err(|err| format!("Failed to serialize PipeWire audio format Pod: {err:?}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_audio_loop(
     target: AppAudioTarget,
     dst_channels: AudioChannels,
     frame_tx: FrameSender<RawAudioFrame>,
+    ended_tx: flume::Sender<Option<String>>,
     ctrl_rx: pw::channel::Receiver<PwControl>,
     ctrl_tx: Arc<pw::channel::Sender<PwControl>>,
     stop_flag: Arc<AtomicBool>,
@@ -1679,24 +1853,34 @@ fn run_audio_loop(
 ) {
     ensure_pipewire_init();
 
+    let lifecycle = Rc::new(RefCell::new(AudioLifecycleNotifier::new(
+        ready_tx, ended_tx,
+    )));
+
     let mainloop = match MainLoopRc::new(None) {
         Ok(m) => m,
         Err(err) => {
-            let _ = ready_tx.send(Err(format!("PipeWire audio MainLoop failed: {err}")));
+            lifecycle
+                .borrow_mut()
+                .report_error(format!("PipeWire audio MainLoop failed: {err}"), false);
             return;
         }
     };
     let context = match ContextRc::new(&mainloop, None) {
         Ok(c) => c,
         Err(err) => {
-            let _ = ready_tx.send(Err(format!("PipeWire audio Context failed: {err}")));
+            lifecycle
+                .borrow_mut()
+                .report_error(format!("PipeWire audio Context failed: {err}"), false);
             return;
         }
     };
     let core = match context.connect_rc(None) {
         Ok(c) => c,
         Err(err) => {
-            let _ = ready_tx.send(Err(format!("PipeWire audio connect failed: {err}")));
+            lifecycle
+                .borrow_mut()
+                .report_error(format!("PipeWire audio connect failed: {err}"), false);
             return;
         }
     };
@@ -1708,33 +1892,25 @@ fn run_audio_loop(
         }
     });
 
-    // Guard 2: set STREAM_CAPTURE_SINK = "true" ONLY for SystemLoopback.
-    // For AppAudioTarget::Application, link directly to the app's Stream/Output/Audio node via TARGET_OBJECT.
-    let mut props = properties! {
-        *pw::keys::MEDIA_TYPE => "Audio",
-        *pw::keys::MEDIA_CATEGORY => "Capture",
-        *pw::keys::MEDIA_ROLE => "Screen",
-    };
-    let stream_name = match &target {
-        AppAudioTarget::SystemLoopback => {
-            props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true");
-            props.insert(
-                *pw::keys::NODE_NAME,
-                crate::screenshare_audio::SCREENSHARE_AUDIO_NODE_NAME,
-            );
-            crate::screenshare_audio::SCREENSHARE_AUDIO_NODE_NAME
-        }
-        AppAudioTarget::Application { id, .. } => {
-            props.insert(*pw::keys::TARGET_OBJECT, id.as_str());
-            props.insert(*pw::keys::NODE_NAME, "ratrix-app-audio-capture");
-            "ratrix-app-audio-capture"
-        }
-    };
+    if matches!(target, AppAudioTarget::SystemLoopback) {
+        run_system_echo_free_audio_loop(
+            mainloop.clone(),
+            core.clone(),
+            dst_channels,
+            frame_tx,
+            lifecycle,
+            stop_flag,
+        );
+        return;
+    }
 
+    let (stream_name, props) = build_audio_stream_properties(&target);
     let stream = match StreamBox::new(&core, stream_name, props) {
         Ok(s) => s,
         Err(err) => {
-            let _ = ready_tx.send(Err(format!("PipeWire audio StreamBox failed: {err}")));
+            lifecycle
+                .borrow_mut()
+                .report_error(format!("PipeWire audio StreamBox failed: {err}"), false);
             return;
         }
     };
@@ -1747,24 +1923,51 @@ fn run_audio_loop(
     }));
     let mainloop_err = mainloop.clone();
     let ctrl_tx_proc = Arc::clone(&ctrl_tx);
+    let stop_flag_state = Arc::clone(&stop_flag);
     let stop_flag_proc = Arc::clone(&stop_flag);
     let stop_sent_proc = Arc::clone(&stop_sent);
+    let lifecycle_state = Rc::clone(&lifecycle);
+    let lifecycle_param = Rc::clone(&lifecycle);
 
     let _listener = match stream
         .add_local_listener_with_user_data(state)
         .state_changed(move |_, _, old, new| {
-            if let StreamState::Error(ref err) = new {
-                tracing::warn!(%err, "PipeWire audio stream entered Error state; quitting mainloop");
-                mainloop_err.quit();
-            } else if matches!(old, StreamState::Streaming | StreamState::Paused)
-                && matches!(new, StreamState::Unconnected)
-            {
-                tracing::info!(
-                    ?old,
-                    ?new,
-                    "PipeWire audio stream ended externally; quitting mainloop"
-                );
-                mainloop_err.quit();
+            tracing::debug!(
+                stream_name,
+                ?old,
+                ?new,
+                "PipeWire screenshare audio stream state changed"
+            );
+            match new {
+                StreamState::Paused | StreamState::Streaming => {
+                    lifecycle_state.borrow_mut().mark_ready_ok();
+                }
+                StreamState::Error(ref err) => {
+                    tracing::warn!(
+                        stream_name,
+                        %err,
+                        "PipeWire audio stream entered Error state; quitting mainloop"
+                    );
+                    lifecycle_state
+                        .borrow_mut()
+                        .report_error(err.clone(), stop_flag_state.load(Ordering::Acquire));
+                    mainloop_err.quit();
+                }
+                StreamState::Unconnected
+                    if matches!(old, StreamState::Streaming | StreamState::Paused) =>
+                {
+                    tracing::info!(
+                        stream_name,
+                        ?old,
+                        ?new,
+                        "PipeWire audio stream ended externally; quitting mainloop"
+                    );
+                    lifecycle_state
+                        .borrow_mut()
+                        .report_disconnected(stop_flag_state.load(Ordering::Acquire));
+                    mainloop_err.quit();
+                }
+                _ => {}
             }
         })
         .param_changed(move |_, user_data, id, param| {
@@ -1787,6 +1990,8 @@ fn run_audio_loop(
                 return;
             }
             let rate = state.info.rate().max(1);
+            let ch = state.info.channels();
+            let fmt = state.info.format();
             if rate != CANONICAL_AUDIO_SAMPLE_RATE_HZ && rate != state.last_rate {
                 state.resampler =
                     LinearResampler::new(dst_channels, rate, CANONICAL_AUDIO_SAMPLE_RATE_HZ).ok();
@@ -1795,7 +2000,17 @@ fn run_audio_loop(
                 state.resampler = None;
                 state.last_rate = rate;
             }
+            if !state.negotiated {
+                tracing::info!(
+                    stream_name,
+                    sample_rate_hz = rate,
+                    channels = ch,
+                    format = ?fmt,
+                    "PipeWire screenshare audio stream format negotiated"
+                );
+            }
             state.negotiated = true;
+            lifecycle_param.borrow_mut().mark_ready_ok();
         })
         .process(move |stream, user_data| {
             if stop_flag_proc.load(Ordering::Acquire) || frame_tx.is_closed() {
@@ -1864,32 +2079,25 @@ fn run_audio_loop(
     {
         Ok(l) => l,
         Err(err) => {
-            let _ = ready_tx.send(Err(format!(
-                "PipeWire audio listener registration failed: {err}"
-            )));
+            lifecycle.borrow_mut().report_error(
+                format!("PipeWire audio listener registration failed: {err}"),
+                false,
+            );
             return;
         }
     };
 
-    let mut audio_info = AudioInfoRaw::new();
-    audio_info.set_format(AudioFormat::F32LE);
-    audio_info.set_rate(CANONICAL_AUDIO_SAMPLE_RATE_HZ);
-    audio_info.set_channels(dst_channels.count() as u32);
-    let obj = SpaObject {
-        type_: SpaTypes::ObjectParamFormat.as_raw(),
-        id: ParamType::EnumFormat.as_raw(),
-        properties: audio_info.into(),
+    let bytes = match build_audio_enum_format_pod(dst_channels) {
+        Ok(b) => b,
+        Err(err) => {
+            lifecycle.borrow_mut().report_error(err, false);
+            return;
+        }
     };
-    let Ok((cursor, _)) = PodSerializer::serialize(Cursor::new(Vec::new()), &SpaValue::Object(obj))
-    else {
-        let _ = ready_tx.send(Err(
-            "Failed to serialize PipeWire audio format Pod".to_owned()
-        ));
-        return;
-    };
-    let bytes = cursor.into_inner();
     let Some(pod) = Pod::from_bytes(&bytes) else {
-        let _ = ready_tx.send(Err("Invalid PipeWire audio format Pod".to_owned()));
+        lifecycle
+            .borrow_mut()
+            .report_error("Invalid PipeWire audio format Pod".to_owned(), false);
         return;
     };
 
@@ -1900,16 +2108,29 @@ fn run_audio_loop(
         StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
         &mut params,
     ) {
-        let _ = ready_tx.send(Err(format!("PipeWire audio stream.connect failed: {err}")));
+        lifecycle.borrow_mut().report_error(
+            format!("PipeWire audio stream.connect failed: {err}"),
+            false,
+        );
         return;
     }
 
-    let _ = ready_tx.send(Ok(()));
+    // Do NOT false-fail if the sink monitor is currently silent or suspended: resolve `ready_tx`
+    // as `Ok(())` once `PW_AUDIO_READY_TIMEOUT` elapses without a `StreamState::Error`.
+    let lifecycle_timer = Rc::clone(&lifecycle);
+    let ready_timer = mainloop.loop_().add_timer(move |_| {
+        lifecycle_timer.borrow_mut().mark_ready_ok();
+    });
+    let _ = ready_timer.update_timer(Some(PW_AUDIO_READY_TIMEOUT), None);
+
     if !stop_flag.load(Ordering::Acquire) {
         mainloop.run();
     }
+    drop(ready_timer);
+    lifecycle.borrow_mut().mark_ready_ok();
     tracing::info!(
         stream_kind = "audio",
+        stream_name,
         "PipeWire mainloop exited and disconnecting"
     );
     let _ = stream.set_active(false);
@@ -1920,6 +2141,451 @@ fn run_audio_loop(
     drop(core);
     drop(context);
     drop(mainloop);
+}
+
+/// Owns a per-app PipeWire capture stream and its listener.
+///
+/// Field declaration order is critical: Rust drops fields top-to-bottom, so `_listener` MUST be
+/// declared before `stream` so `spa_hook_remove` executes strictly before `pw_stream_destroy`.
+struct ChildAppAudioStream {
+    _listener: pw::stream::StreamListener<Rc<RefCell<AudioStreamState>>>,
+    stream: pw::stream::StreamRc,
+    queue: Rc<RefCell<std::collections::VecDeque<f32>>>,
+}
+
+impl ChildAppAudioStream {
+    /// Cleanly tears down the listener first, then deactivates, disconnects, and destroys the
+    /// stream outside any `children` `RefCell` borrow or PipeWire callback frame.
+    fn shutdown(self) {
+        let ChildAppAudioStream {
+            _listener,
+            stream,
+            queue,
+        } = self;
+        drop(_listener);
+        let _ = stream.set_active(false);
+        let _ = stream.disconnect();
+        drop(stream);
+        drop(queue);
+    }
+}
+
+/// Re-entrancy-safe queue + drain helper for PipeWire child-stream removal.
+///
+/// PipeWire callbacks (`state_changed`, `global_remove`) never hold a `RefMut` borrow across
+/// `disconnect()` / `drop()` and never destroy a stream from inside its own callback frame.
+fn teardown_drained_children<T, F>(
+    children: &RefCell<std::collections::HashMap<u32, T>>,
+    mut shutdown_fn: F,
+) where
+    F: FnMut(T),
+{
+    let drained: Vec<T> = children
+        .borrow_mut()
+        .drain()
+        .map(|(_, child)| child)
+        .collect();
+    // `RefMut` is released BEFORE invoking any PipeWire disconnect/destroy callback.
+    for child in drained {
+        shutdown_fn(child);
+    }
+}
+
+fn teardown_pending_children<T, F>(
+    children: &RefCell<std::collections::HashMap<u32, T>>,
+    pending_removals: &RefCell<Vec<u32>>,
+    mut shutdown_fn: F,
+) where
+    F: FnMut(T),
+{
+    let ids: Vec<u32> = pending_removals.borrow_mut().drain(..).collect();
+    if ids.is_empty() {
+        return;
+    }
+    let removed: Vec<T> = {
+        let mut map = children.borrow_mut();
+        ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+    };
+    // `RefMut` is released BEFORE invoking any PipeWire disconnect/destroy callback.
+    for child in removed {
+        shutdown_fn(child);
+    }
+}
+
+const SYS_AUDIO_MIX_INTERVAL: Duration = Duration::from_millis(10);
+const SYS_AUDIO_CHUNK_FRAMES_48K: usize = CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize / 100; // 480 frames = 10 ms
+const SYS_AUDIO_MAX_QUEUE_FRAMES: usize = SYS_AUDIO_CHUNK_FRAMES_48K * 10; // 100 ms bounded cap per app
+
+/// Echo-free Linux `SystemLoopback` capture: observes PipeWire `Stream/Output/Audio` nodes via
+/// registry `global` / `global_remove`, skips Ratrix's own playback and EasyEffects internal filter
+/// nodes regardless of sink routing (`easyeffects_sink` vs `alsa_output.*`), attaches a lightweight
+/// per-app `TARGET_OBJECT` capture stream to each remaining app, and mixes them every 10 ms into
+/// canonical 48 kHz `f32` PCM with soft limiting.
+fn run_system_echo_free_audio_loop(
+    mainloop: MainLoopRc,
+    core: pw::core::CoreRc,
+    dst_channels: AudioChannels,
+    frame_tx: FrameSender<RawAudioFrame>,
+    lifecycle: Rc<RefCell<AudioLifecycleNotifier>>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let registry = match core.get_registry_rc() {
+        Ok(r) => r,
+        Err(err) => {
+            lifecycle.borrow_mut().report_error(
+                format!("PipeWire audio registry failed: {err}"),
+                stop_flag.load(Ordering::Acquire),
+            );
+            return;
+        }
+    };
+
+    let format_bytes = match build_audio_enum_format_pod(dst_channels) {
+        Ok(b) => b,
+        Err(err) => {
+            lifecycle.borrow_mut().report_error(err, false);
+            return;
+        }
+    };
+    let format_bytes = Rc::new(format_bytes);
+
+    let children: Rc<RefCell<std::collections::HashMap<u32, ChildAppAudioStream>>> =
+        Rc::new(RefCell::new(std::collections::HashMap::new()));
+    let pending_removals: Rc<RefCell<Vec<u32>>> = Rc::new(RefCell::new(Vec::new()));
+    let self_pid = std::process::id();
+    let ch_count = dst_channels.count();
+    let chunk_samples = SYS_AUDIO_CHUNK_FRAMES_48K * ch_count;
+    let max_queue_samples = SYS_AUDIO_MAX_QUEUE_FRAMES * ch_count;
+
+    // Resolve `ready_tx` promptly on first core.sync (or 750 ms fallback) without false-failing
+    // when no apps are currently playing audio.
+    let initial_sync_seq = core.sync(0).ok();
+    let lifecycle_sync = Rc::clone(&lifecycle);
+    let lifecycle_err = Rc::clone(&lifecycle);
+    let stop_flag_err = Arc::clone(&stop_flag);
+    let ml_core_err = mainloop.clone();
+    let _core_listener = core
+        .add_listener_local()
+        .done(move |id, seq| {
+            if Some(seq) == initial_sync_seq && id == pw::core::PW_ID_CORE {
+                lifecycle_sync.borrow_mut().mark_ready_ok();
+            }
+        })
+        .error(move |id, _seq, res, message| {
+            tracing::warn!(
+                object_id = id,
+                res,
+                message,
+                "PipeWire echo-free screenshare audio core error"
+            );
+            // Fatal server disconnect (`-EPIPE` = -32, `-ECONNRESET` = -104).
+            if id == pw::core::PW_ID_CORE && matches!(res, -32 | -104 | -5) {
+                lifecycle_err.borrow_mut().report_error(
+                    format!("PipeWire error {res}: {message}"),
+                    stop_flag_err.load(Ordering::Acquire),
+                );
+                ml_core_err.quit();
+            }
+        })
+        .register();
+
+    let children_add = Rc::clone(&children);
+    let pending_for_state = Rc::clone(&pending_removals);
+    let pending_for_remove = Rc::clone(&pending_removals);
+    let stop_flag_state = Arc::clone(&stop_flag);
+    let stop_flag_remove = Arc::clone(&stop_flag);
+    let core_for_child = core.clone();
+    let fmt_for_child = Rc::clone(&format_bytes);
+    let _reg_listener = registry
+        .add_listener_local()
+        .global(move |global| {
+            if global.type_ != ObjectType::Node {
+                return;
+            }
+            let Some(props) = global.props else {
+                return;
+            };
+            let media_class = props.get(*pw::keys::MEDIA_CLASS);
+            let pid = props
+                .get(*pw::keys::APP_PROCESS_ID)
+                .and_then(|s| s.parse::<u32>().ok());
+            let node_name = props.get(*pw::keys::NODE_NAME);
+            let app_name = props.get(*pw::keys::APP_NAME);
+            let binary_name = props.get(*pw::keys::APP_PROCESS_BINARY);
+            if !should_capture_system_audio_node(
+                media_class,
+                self_pid,
+                pid,
+                node_name,
+                app_name,
+                binary_name,
+            ) {
+                return;
+            }
+            if children_add.borrow().contains_key(&global.id) {
+                return;
+            }
+
+            let target_id = props
+                .get(*pw::keys::OBJECT_SERIAL)
+                .or(node_name)
+                .map(str::to_owned)
+                .unwrap_or_else(|| global.id.to_string());
+            let label = app_name.or(node_name).unwrap_or("app").to_owned();
+            let target = AppAudioTarget::Application {
+                id: target_id.clone(),
+                process_id: pid,
+                include_child_processes: true,
+            };
+            let (child_stream_name, child_props) = build_audio_stream_properties(&target);
+            let Ok(stream) =
+                pw::stream::StreamRc::new(core_for_child.clone(), child_stream_name, child_props)
+            else {
+                return;
+            };
+            let queue = Rc::new(RefCell::new(std::collections::VecDeque::with_capacity(
+                chunk_samples * 4,
+            )));
+            let child_state = Rc::new(RefCell::new(AudioStreamState {
+                info: AudioInfoRaw::new(),
+                negotiated: false,
+                resampler: None,
+                last_rate: 0,
+            }));
+            let queue_proc = Rc::clone(&queue);
+            let global_id = global.id;
+            let pending_err = Rc::clone(&pending_for_state);
+            let stop_flag_child = Arc::clone(&stop_flag_state);
+            let Ok(listener) = stream
+                .add_local_listener_with_user_data(child_state)
+                .state_changed(move |_, _, old, new| {
+                    if stop_flag_child.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match new {
+                        StreamState::Error(ref err) => {
+                            tracing::debug!(
+                                global_id,
+                                %err,
+                                "Per-app PipeWire capture stream errored; queuing removal"
+                            );
+                            if let Ok(mut pending) = pending_err.try_borrow_mut() {
+                                pending.push(global_id);
+                            }
+                        }
+                        StreamState::Unconnected
+                            if matches!(old, StreamState::Streaming | StreamState::Paused) =>
+                        {
+                            if let Ok(mut pending) = pending_err.try_borrow_mut() {
+                                pending.push(global_id);
+                            }
+                        }
+                        _ => {}
+                    }
+                })
+                .param_changed(move |_, user_data, id, param| {
+                    let Some(param) = param else {
+                        return;
+                    };
+                    if id != ParamType::Format.as_raw() {
+                        return;
+                    }
+                    let Ok((media_type, media_subtype)) = format_utils::parse_format(param) else {
+                        return;
+                    };
+                    if media_type != MediaType::Audio || media_subtype != MediaSubtype::Raw {
+                        return;
+                    }
+                    let mut st = user_data.borrow_mut();
+                    if st.info.parse(param).is_err() {
+                        return;
+                    }
+                    let rate = st.info.rate().max(1);
+                    if rate != CANONICAL_AUDIO_SAMPLE_RATE_HZ && rate != st.last_rate {
+                        st.resampler = LinearResampler::new(
+                            dst_channels,
+                            rate,
+                            CANONICAL_AUDIO_SAMPLE_RATE_HZ,
+                        )
+                        .ok();
+                        st.last_rate = rate;
+                    } else if rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ {
+                        st.resampler = None;
+                        st.last_rate = rate;
+                    }
+                    st.negotiated = true;
+                })
+                .process(move |stream, user_data| {
+                    let mut st = user_data.borrow_mut();
+                    if !st.negotiated {
+                        return;
+                    }
+                    let src_channels = st.info.channels() as usize;
+                    let src_rate = st.info.rate();
+                    if src_channels == 0 || src_rate == 0 {
+                        return;
+                    }
+                    let Some(mut buffer) = stream.dequeue_buffer() else {
+                        return;
+                    };
+                    let Some(data) = buffer.datas_mut().first_mut() else {
+                        return;
+                    };
+                    let offset = data.chunk().offset() as usize;
+                    let size = data.chunk().size() as usize;
+                    if size == 0 {
+                        return;
+                    }
+                    let Some(raw) = data.data() else {
+                        return;
+                    };
+                    let Some(end) = offset.checked_add(size) else {
+                        return;
+                    };
+                    let Some(bytes) = raw.get(offset..end) else {
+                        return;
+                    };
+                    let Ok(samples) = decode_pipewire_audio_bytes(st.info.format(), bytes) else {
+                        return;
+                    };
+                    let Ok(converted) =
+                        convert_interleaved_channels(&samples, src_channels, dst_channels)
+                    else {
+                        return;
+                    };
+                    let canonical = if src_rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ {
+                        converted
+                    } else if let Some(ref mut rs) = st.resampler {
+                        match rs.process(&converted) {
+                            Ok(r) => r,
+                            Err(_) => return,
+                        }
+                    } else {
+                        return;
+                    };
+                    if canonical.is_empty() {
+                        return;
+                    }
+                    let mut q = queue_proc.borrow_mut();
+                    q.extend(canonical);
+                    if q.len() > max_queue_samples {
+                        let excess = ((q.len() - max_queue_samples) / ch_count) * ch_count;
+                        q.drain(..excess);
+                    }
+                })
+                .register()
+            else {
+                return;
+            };
+
+            let Some(pod) = Pod::from_bytes(&fmt_for_child) else {
+                return;
+            };
+            let mut params = [pod];
+            if let Err(err) = stream.connect(
+                pw::spa::utils::Direction::Input,
+                None,
+                StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
+                &mut params,
+            ) {
+                tracing::debug!(
+                    global_id,
+                    %target_id,
+                    %err,
+                    "Failed connecting per-app PipeWire capture stream"
+                );
+                return;
+            }
+            tracing::info!(
+                global_id,
+                app = %label,
+                target_object = %target_id,
+                "Attached echo-free per-app PipeWire audio capture stream"
+            );
+            children_add.borrow_mut().insert(
+                global.id,
+                ChildAppAudioStream {
+                    _listener: listener,
+                    stream,
+                    queue,
+                },
+            );
+        })
+        .global_remove(move |id| {
+            if stop_flag_remove.load(Ordering::Acquire) {
+                return;
+            }
+            if let Ok(mut pending) = pending_for_remove.try_borrow_mut() {
+                pending.push(id);
+                tracing::debug!(
+                    global_id = id,
+                    "Queued exited app audio capture stream for removal"
+                );
+            }
+        })
+        .register();
+
+    let ml_mix = mainloop.clone();
+    let stop_flag_mix = Arc::clone(&stop_flag);
+    let children_mix = Rc::clone(&children);
+    let pending_mix = Rc::clone(&pending_removals);
+    let mix_buf = Rc::new(RefCell::new(vec![0.0_f32; chunk_samples]));
+    let mix_timer = mainloop.loop_().add_timer(move |_| {
+        if stop_flag_mix.load(Ordering::Acquire) || frame_tx.is_closed() {
+            ml_mix.quit();
+            return;
+        }
+        teardown_pending_children(&children_mix, &pending_mix, ChildAppAudioStream::shutdown);
+        let mut buf = mix_buf.borrow_mut();
+        buf.fill(0.0);
+        let mut any_samples = false;
+        for child in children_mix.borrow().values() {
+            let mut q = child.queue.borrow_mut();
+            let take = q.len().min(chunk_samples);
+            let aligned = (take / ch_count) * ch_count;
+            if aligned == 0 {
+                continue;
+            }
+            any_samples = true;
+            for (dst, src) in buf[..aligned].iter_mut().zip(q.drain(..aligned)) {
+                *dst += src;
+            }
+        }
+        if any_samples {
+            for s in buf.iter_mut() {
+                *s = soft_limit_sample(*s);
+            }
+        }
+        if let Ok(frame) = RawAudioFrame::new_48khz(dst_channels, buf.clone(), now_us()) {
+            let _ = frame_tx.send_drop_oldest(frame);
+        }
+    });
+    let _ = mix_timer.update_timer(Some(SYS_AUDIO_MIX_INTERVAL), Some(SYS_AUDIO_MIX_INTERVAL));
+
+    let lifecycle_timer = Rc::clone(&lifecycle);
+    let ready_timer = mainloop.loop_().add_timer(move |_| {
+        lifecycle_timer.borrow_mut().mark_ready_ok();
+    });
+    let _ = ready_timer.update_timer(Some(PW_AUDIO_READY_TIMEOUT), None);
+
+    tracing::info!("Started echo-free PipeWire per-app SystemLoopback audio capture");
+    if !stop_flag.load(Ordering::Acquire) {
+        mainloop.run();
+    }
+
+    stop_flag.store(true, Ordering::Release);
+    drop(ready_timer);
+    drop(mix_timer);
+    lifecycle.borrow_mut().mark_ready_ok();
+    drop(_reg_listener);
+    drop(_core_listener);
+    teardown_drained_children(&children, ChildAppAudioStream::shutdown);
+    drop(pending_removals);
+    drop(children);
+    drop(registry);
+    drop(core);
+    drop(mainloop);
+    tracing::info!("Stopped echo-free PipeWire per-app SystemLoopback audio capture");
 }
 
 #[inline]
@@ -2215,5 +2881,226 @@ mod tests {
         drop(drained);
         drop(pool);
         assert!(weak.upgrade().is_none(), "pool buffers must drop with pool");
+    }
+
+    #[test]
+    fn audio_stream_properties_and_enum_format_pod_include_app_name_and_channel_positions() {
+        let (sys_name, sys_props) = build_audio_stream_properties(&AppAudioTarget::SystemLoopback);
+        assert_eq!(sys_name, "ratrix-sys-app-capture");
+        assert_eq!(sys_props.get(*pw::keys::APP_NAME), Some("Ratrix"));
+        assert_eq!(sys_props.get(*pw::keys::MEDIA_ROLE), Some("Screen"));
+        assert_eq!(sys_props.get(*pw::keys::STREAM_CAPTURE_SINK), None);
+        assert_eq!(
+            sys_props.get(*pw::keys::NODE_NAME),
+            Some("ratrix-sys-app-capture")
+        );
+
+        let (app_name, app_props) = build_audio_stream_properties(&AppAudioTarget::Application {
+            id: "node-42".to_owned(),
+            process_id: Some(1234),
+            include_child_processes: true,
+        });
+        assert_eq!(app_name, "ratrix-app-audio-capture");
+        assert_eq!(app_props.get(*pw::keys::APP_NAME), Some("Ratrix"));
+        assert_eq!(app_props.get(*pw::keys::TARGET_OBJECT), Some("node-42"));
+        assert_eq!(app_props.get(*pw::keys::STREAM_CAPTURE_SINK), None);
+
+        let stereo_bytes =
+            build_audio_enum_format_pod(AudioChannels::Stereo).expect("stereo pod serializes");
+        let stereo_pod = Pod::from_bytes(&stereo_bytes).expect("valid stereo pod");
+        let mut parsed_stereo = AudioInfoRaw::new();
+        parsed_stereo.parse(stereo_pod).expect("parse stereo pod");
+        assert_eq!(parsed_stereo.format(), AudioFormat::F32LE);
+        assert_eq!(parsed_stereo.rate(), CANONICAL_AUDIO_SAMPLE_RATE_HZ);
+        assert_eq!(parsed_stereo.channels(), 2);
+        assert_eq!(parsed_stereo.position()[0], spa_sys::SPA_AUDIO_CHANNEL_FL);
+        assert_eq!(parsed_stereo.position()[1], spa_sys::SPA_AUDIO_CHANNEL_FR);
+
+        let mono_bytes =
+            build_audio_enum_format_pod(AudioChannels::Mono).expect("mono pod serializes");
+        let mono_pod = Pod::from_bytes(&mono_bytes).expect("valid mono pod");
+        let mut parsed_mono = AudioInfoRaw::new();
+        parsed_mono.parse(mono_pod).expect("parse mono pod");
+        assert_eq!(parsed_mono.channels(), 1);
+        assert_eq!(parsed_mono.position()[0], spa_sys::SPA_AUDIO_CHANNEL_MONO);
+    }
+
+    #[test]
+    fn audio_lifecycle_notifier_fails_startup_on_immediate_error_and_signals_late_exit() {
+        // 1. Immediate error during startup fails ready_tx without touching ended_tx.
+        let (ready_tx, mut ready_rx) = tokio::sync::oneshot::channel();
+        let (ended_tx, ended_rx) = flume::bounded(1);
+        let mut notifier = AudioLifecycleNotifier::new(ready_tx, ended_tx);
+        notifier.report_error("node link failed".to_owned(), false);
+        assert_eq!(
+            ready_rx.try_recv().unwrap(),
+            Err("node link failed".to_owned())
+        );
+        assert!(ended_rx.try_recv().is_err());
+
+        // 2. Late error after mark_ready_ok emits Some(reason) on ended_tx exactly once.
+        let (ready_tx2, mut ready_rx2) = tokio::sync::oneshot::channel();
+        let (ended_tx2, ended_rx2) = flume::bounded(1);
+        let mut notifier2 = AudioLifecycleNotifier::new(ready_tx2, ended_tx2);
+        notifier2.mark_ready_ok();
+        assert_eq!(ready_rx2.try_recv().unwrap(), Ok(()));
+        notifier2.report_error("stream died".to_owned(), false);
+        notifier2.report_error("duplicate error".to_owned(), false);
+        assert_eq!(ended_rx2.try_recv(), Ok(Some("stream died".to_owned())));
+        assert!(ended_rx2.try_recv().is_err());
+
+        // 3. Intentional stop suppresses ended_tx notification.
+        let (ready_tx3, mut ready_rx3) = tokio::sync::oneshot::channel();
+        let (ended_tx3, ended_rx3) = flume::bounded(1);
+        let mut notifier3 = AudioLifecycleNotifier::new(ready_tx3, ended_tx3);
+        notifier3.mark_ready_ok();
+        assert_eq!(ready_rx3.try_recv().unwrap(), Ok(()));
+        notifier3.report_disconnected(true);
+        assert!(ended_rx3.try_recv().is_err());
+    }
+
+    #[test]
+    fn system_audio_node_exclusion_filters_ratrix_and_easyeffects_keeps_apps() {
+        let self_pid = 4242u32;
+
+        // Excluded: wrong media class, Ratrix PID, Ratrix playback labels, EasyEffects internals.
+        assert!(!should_capture_system_audio_node(
+            Some("Audio/Sink"),
+            self_pid,
+            Some(100),
+            Some("alsa_output.pci"),
+            None,
+            None
+        ));
+        assert!(!should_capture_system_audio_node(
+            Some("Stream/Output/Audio"),
+            self_pid,
+            Some(self_pid),
+            Some("WEBRTC VoiceEngine"),
+            Some("WEBRTC VoiceEngine"),
+            Some("ratrix")
+        ));
+        assert!(!should_capture_system_audio_node(
+            Some("Stream/Output/Audio"),
+            self_pid,
+            None,
+            Some("alsa_playback.ratrix"),
+            Some("PipeWire ALSA [ratrix]"),
+            None
+        ));
+        assert!(!should_capture_system_audio_node(
+            Some("Stream/Output/Audio"),
+            self_pid,
+            None,
+            Some("PipeWire ALSA [ratrix]"),
+            None,
+            None
+        ));
+        assert!(!should_capture_system_audio_node(
+            Some("Stream/Output/Audio"),
+            self_pid,
+            Some(999),
+            Some("ee_soe_output_level"),
+            Some("EasyEffects"),
+            Some("easyeffects")
+        ));
+        assert!(!should_capture_system_audio_node(
+            Some("Stream/Output/Audio"),
+            self_pid,
+            Some(999),
+            Some("ee_sie_spectrum"),
+            Some("EasyEffects"),
+            Some("easyeffects")
+        ));
+        assert!(!should_capture_system_audio_node(
+            Some("Stream/Output/Audio"),
+            self_pid,
+            Some(999),
+            Some("easyeffects_sink"),
+            None,
+            None
+        ));
+
+        // Included: normal desktop apps.
+        assert!(should_capture_system_audio_node(
+            Some("Stream/Output/Audio"),
+            self_pid,
+            Some(1111),
+            Some("Firefox"),
+            Some("Firefox"),
+            Some("firefox")
+        ));
+        assert!(should_capture_system_audio_node(
+            Some("Stream/Output/Audio"),
+            self_pid,
+            Some(2222),
+            Some("haruna"),
+            Some("Haruna"),
+            Some("haruna")
+        ));
+        assert!(should_capture_system_audio_node(
+            Some("Stream/Output/Audio"),
+            self_pid,
+            Some(3333),
+            Some("mpv"),
+            Some("mpv"),
+            Some("mpv")
+        ));
+    }
+
+    #[test]
+    fn soft_limit_sample_clamps_peaks_and_sanitizes_nan() {
+        assert_eq!(soft_limit_sample(f32::NAN), 0.0);
+        assert_eq!(soft_limit_sample(f32::NEG_INFINITY), 0.0);
+        assert!((soft_limit_sample(0.5) - 0.5).abs() < 1e-6);
+        let limited = soft_limit_sample(3.5);
+        assert!(limited > 0.9 && limited <= 1.0);
+    }
+
+    #[test]
+    fn child_stream_teardown_releases_refcell_and_drops_listener_before_stream() {
+        // 1. Regression test for SIGABRT inside pw_proxy_destroy: shutting down a child stream
+        //    must NOT hold a RefMut borrow on `children` when PipeWire synchronously fires
+        //    `state_changed(Unconnected)` or touches `pending_removals`.
+        let children: Rc<RefCell<std::collections::HashMap<u32, u32>>> =
+            Rc::new(RefCell::new([(10, 10), (20, 20)].into_iter().collect()));
+        let pending: Rc<RefCell<Vec<u32>>> = Rc::new(RefCell::new(vec![10]));
+        let mut torn_down = Vec::new();
+
+        teardown_pending_children(&children, &pending, |id| {
+            // Re-entrant callback mutating `children` & `pending` must never panic with BorrowMutError.
+            assert!(children.try_borrow_mut().is_ok());
+            pending.borrow_mut().push(id);
+            torn_down.push(id);
+        });
+        assert_eq!(torn_down, vec![10]);
+        assert!(pending.borrow().contains(&10));
+
+        let mut drained = Vec::new();
+        teardown_drained_children(&children, |id| {
+            assert!(children.try_borrow_mut().is_ok());
+            drained.push(id);
+        });
+        assert_eq!(drained, vec![20]);
+        assert!(children.borrow().is_empty());
+
+        // 2. Verify ChildAppAudioStream drop ordering puts `_listener` strictly before `stream`.
+        let order = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        struct Probe(&'static str, Rc<RefCell<Vec<&'static str>>>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.1.borrow_mut().push(self.0);
+            }
+        }
+        struct OrderCheck {
+            _listener: Probe,
+            _stream: Probe,
+        }
+        let item = OrderCheck {
+            _listener: Probe("listener", Rc::clone(&order)),
+            _stream: Probe("stream", Rc::clone(&order)),
+        };
+        drop(item);
+        assert_eq!(*order.borrow(), vec!["listener", "stream"]);
     }
 }

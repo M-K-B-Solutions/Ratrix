@@ -424,6 +424,12 @@ impl ScreenshareAudioHandle {
         self.session.take_receiver()
     }
 
+    /// Takes ownership of the optional unexpected-end/error notification receiver.
+    #[inline]
+    pub fn take_ended_receiver(&mut self) -> Option<flume::Receiver<Option<String>>> {
+        self.session.take_ended_receiver()
+    }
+
     #[inline]
     pub fn target(&self) -> &AppAudioTarget {
         self.session.target()

@@ -5,6 +5,7 @@
 //! (`CmdRing` + deferred `RecycleRing` for off-RT `Arc<DecodedSoundClip>` deallocation).
 
 use std::{
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc,
@@ -355,6 +356,49 @@ impl Drop for AliveExitGuard {
     }
 }
 
+/// Handles resuming a paused soundboard stream before pushing a command.
+///
+/// If `resume()` returns `Err`, the command is pushed into `deferred` (bounded by `cap`) so it
+/// replays cleanly after stream reopen instead of being silently dropped.
+fn resume_or_defer_cmd<T, E>(
+    paused: &mut bool,
+    is_play: bool,
+    cmd: T,
+    deferred: &mut VecDeque<T>,
+    cap: usize,
+    mut resume: impl FnMut() -> Result<(), E>,
+) -> Result<Option<T>, E> {
+    if !is_play || !*paused {
+        return Ok(Some(cmd));
+    }
+    match resume() {
+        Ok(()) => {
+            *paused = false;
+            Ok(Some(cmd))
+        }
+        Err(err) => {
+            if deferred.len() >= cap {
+                deferred.pop_front();
+            }
+            deferred.push_back(cmd);
+            *paused = false;
+            Err(err)
+        }
+    }
+}
+
+fn drain_deferred_cmds(
+    deferred: &mut VecDeque<SoundboardRtCmd>,
+    cmd_prod: &mut rtrb::Producer<SoundboardRtCmd>,
+) {
+    while let Some(cmd) = deferred.pop_front() {
+        if let Err(rtrb::PushError::Full(rejected)) = cmd_prod.push(cmd) {
+            deferred.push_front(rejected);
+            break;
+        }
+    }
+}
+
 fn run_soundboard_io_thread(
     worker_rx: flume::Receiver<SoundboardWorkerCmd>,
     preferred_output: Option<String>,
@@ -387,6 +431,7 @@ fn run_soundboard_io_thread(
     let mut stream = Some(opened.stream);
     let mut cmd_prod = opened.cmd_prod;
     let mut recycle_cons = opened.recycle_cons;
+    let mut deferred_cmds: VecDeque<SoundboardRtCmd> = VecDeque::with_capacity(8);
     let mut idle = IdlePauseTracker::default();
     let mut paused = false;
 
@@ -414,6 +459,7 @@ fn run_soundboard_io_thread(
                     Ok(o) => {
                         tracing::warn!(
                             attempt,
+                            deferred_replayed = deferred_cmds.len(),
                             "Recovered soundboard output stream onto fallback device after stream error"
                         );
                         reopened = Some(o);
@@ -433,6 +479,7 @@ fn run_soundboard_io_thread(
                     stream = Some(o.stream);
                     cmd_prod = o.cmd_prod;
                     recycle_cons = o.recycle_cons;
+                    drain_deferred_cmds(&mut deferred_cmds, &mut cmd_prod);
                 }
                 None => {
                     tracing::warn!(
@@ -444,15 +491,26 @@ fn run_soundboard_io_thread(
         }
 
         // Pause the hardware stream once the engine has been silent for `IDLE_STREAM_PAUSE`.
-        // `pause()` is best-effort: backends that reject it simply keep running at the slower
-        // idle feeder cadence below.
+        // `pause()` is best-effort: backends that reject it keep running at the feeder cadence.
         let active = active_voices.load(Ordering::Relaxed);
         if idle.observe(active, Instant::now()) {
             if !paused {
-                if let Some(s) = stream.as_ref() {
-                    let _ = s.pause();
+                match stream.as_ref().map(StreamTrait::pause) {
+                    Some(Ok(())) => {
+                        paused = true;
+                    }
+                    Some(Err(err)) => {
+                        tracing::warn!(
+                            %err,
+                            "Failed pausing idle soundboard output stream; leaving running"
+                        );
+                        paused = false;
+                        idle.mark_resumed();
+                    }
+                    None => {
+                        paused = false;
+                    }
                 }
-                paused = true;
             }
         } else {
             paused = false;
@@ -461,6 +519,7 @@ fn run_soundboard_io_thread(
         // Guard #2: Always drain RecycleRing before waiting or pushing any new command so the
         // real-time callback never encounters a full recycle ring.
         drain_recycle_ring(&mut recycle_cons);
+        drain_deferred_cmds(&mut deferred_cmds, &mut cmd_prod);
 
         let wait = if paused {
             IDLE_POLL_INTERVAL
@@ -484,28 +543,34 @@ fn run_soundboard_io_thread(
         };
         if is_play && paused {
             idle.mark_resumed();
-            let resumed = match stream.as_ref() {
-                Some(s) => match s.play() {
-                    Ok(()) => true,
-                    Err(err) => {
-                        tracing::warn!(
-                            %err,
-                            "Failed resuming paused soundboard output stream; scheduling reopen"
-                        );
-                        stream_errored.store(true, Ordering::Release);
-                        false
-                    }
-                },
-                None => false,
-            };
-            paused = !resumed;
-            if !resumed {
+        }
+        let maybe_cmd = match resume_or_defer_cmd(
+            &mut paused,
+            is_play,
+            rt_cmd,
+            &mut deferred_cmds,
+            CMD_RING_CAPACITY,
+            || match stream.as_ref() {
+                Some(s) => s.play().map_err(|e| e.to_string()),
+                None => Err("soundboard stream missing".to_owned()),
+            },
+        ) {
+            Ok(cmd_opt) => cmd_opt,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    deferred = deferred_cmds.len(),
+                    "Failed resuming paused soundboard output stream; scheduling reopen and deferring trigger"
+                );
+                stream_errored.store(true, Ordering::Release);
                 continue;
             }
-        }
-        if let Err(rtrb::PushError::Full(rejected)) = cmd_prod.push(rt_cmd) {
-            tracing::debug!("Soundboard SPSC command ring full; dropping trigger");
-            drop(rejected);
+        };
+        if let Some(cmd_to_push) = maybe_cmd {
+            if let Err(rtrb::PushError::Full(rejected)) = cmd_prod.push(cmd_to_push) {
+                tracing::debug!("Soundboard SPSC command ring full; dropping trigger");
+                drop(rejected);
+            }
         }
     }
 
@@ -679,8 +744,37 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{IdlePauseTracker, IDLE_STREAM_PAUSE};
+    use super::{resume_or_defer_cmd, IdlePauseTracker, IDLE_STREAM_PAUSE};
+    use std::collections::VecDeque;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn resume_failure_defers_play_trigger_instead_of_dropping() {
+        let mut paused = true;
+        let mut deferred = VecDeque::new();
+        let err_res =
+            resume_or_defer_cmd(&mut paused, true, "play-clip-1", &mut deferred, 4, || {
+                Err("alsa resume failed")
+            });
+        assert_eq!(err_res, Err("alsa resume failed"));
+        assert!(!paused);
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(deferred.front().copied(), Some("play-clip-1"));
+
+        // Successful resume returns the command immediately without enqueueing into deferred.
+        paused = true;
+        let ok_res: Result<Option<&str>, &str> = resume_or_defer_cmd(
+            &mut paused,
+            true,
+            "play-clip-2",
+            &mut deferred,
+            4,
+            || Ok(()),
+        );
+        assert_eq!(ok_res, Ok(Some("play-clip-2")));
+        assert!(!paused);
+        assert_eq!(deferred.len(), 1);
+    }
 
     #[test]
     fn idle_pause_tracker_requires_continuous_silence_and_resets_on_activity() {

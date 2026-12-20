@@ -1,12 +1,14 @@
 //! Windows secondary media implementation: Windows Graphics Capture (`windows-capture`),
 //! WASAPI process/system loopback (`wasapi`), Win32 Raw Input global PTT, and DXGI/MFT/NVENC probe.
 
+pub mod audio_watch;
 pub mod probe;
 pub mod ptt;
 pub mod wasapi_capture;
 pub(crate) mod wasapi_voice_note;
 pub mod wgc;
 
+pub use audio_watch::start_audio_device_watcher;
 pub use probe::WindowsHardwareProbe;
 pub use ptt::WindowsGlobalPtt;
 pub use wasapi_capture::WindowsAppAudioCapture;

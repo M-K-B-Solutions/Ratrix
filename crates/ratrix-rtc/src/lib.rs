@@ -40,7 +40,10 @@ pub use actor::{
     ScreenshareCaptureStopper, UnavailableScreenshareProvider,
 };
 #[cfg(feature = "audio-io")]
-pub use audio_io::{enumerate_cpal_audio_devices, AudioDeviceSelection, CpalAudioDevice};
+pub use audio_io::{
+    enumerate_cpal_audio_devices, validate_mic_input_gain, AudioDeviceSelection, CpalAudioDevice,
+    DEFAULT_MIC_INPUT_GAIN, MIC_INPUT_GAIN_MAX, MIC_INPUT_GAIN_MIN,
+};
 pub use encoder::{
     compatible_backends_for_codec, default_bitrate_bps, reconcile_hardware_with_runtime_encoders,
     validate_screenshare_config, FrameRatePreset, ResolutionPreset, ResolvedScreensharePlan,

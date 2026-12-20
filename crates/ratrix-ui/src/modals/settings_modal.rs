@@ -1900,6 +1900,198 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
         }
     };
 
+    let ns_enabled = shell.rtc_state().noise_suppression_enabled;
+    let mic_gain = shell.rtc_state().mic_input_gain.clamp(0.5, 4.0);
+
+    let noise_suppression_row = div()
+        .id("settings-noise-suppression-toggle")
+        .cursor_pointer()
+        .px(px(spacing::SPACE_3))
+        .py(px(spacing::SPACE_2))
+        .bg(mono_rgb(palette::BG_BASE))
+        .border_1()
+        .border_color(mono_rgb(if ns_enabled {
+            palette::PURE_WHITE
+        } else {
+            palette::BORDER_SUBTLE
+        }))
+        .flex()
+        .items_center()
+        .justify_between()
+        .hover(|s| s.border_color(mono_rgb(palette::BORDER_BRIGHT)))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.dispatch_rtc(RtcViewCommand::SetNoiseSuppressionEnabled(!ns_enabled));
+            cx.notify();
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_1()
+                        .border_color(mono_rgb(if ns_enabled {
+                            palette::PURE_WHITE
+                        } else {
+                            palette::BORDER_STRONG
+                        }))
+                        .bg(mono_rgb(if ns_enabled {
+                            palette::PURE_WHITE
+                        } else {
+                            palette::BG_VOID
+                        }))
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(mono_rgb(palette::INVERT_FG))
+                        .when(ns_enabled, |box_el| box_el.child("x")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .font_family(typography::FONT_UI_SANS)
+                                .text_size(px(typography::TEXT_SM))
+                                .text_color(mono_rgb(if ns_enabled {
+                                    palette::PURE_WHITE
+                                } else {
+                                    palette::TEXT_SECONDARY
+                                }))
+                                .child("Noise Suppression (RNNoise)"),
+                        )
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child("Built-in pure-Rust nnnoiseless filter (live toggle)"),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .font_family(typography::FONT_TABULAR_MONO)
+                .text_size(px(typography::TEXT_2XS))
+                .font_weight(FontWeight::BOLD)
+                .text_color(mono_rgb(if ns_enabled {
+                    palette::PURE_WHITE
+                } else {
+                    palette::TEXT_MUTED
+                }))
+                .child(if ns_enabled { "[ON]" } else { "[OFF]" }),
+        );
+
+    let gain_steps: Vec<AnyElement> = (0usize..=14)
+        .map(|idx| {
+            let step_val = 0.5 + (idx as f32) * 0.25;
+            let active = mic_gain + 0.01 >= step_val;
+            div()
+                .id(("settings-mic-gain-step", idx))
+                .cursor_pointer()
+                .flex_1()
+                .h(px(14.0))
+                .bg(mono_rgb(if active {
+                    palette::PURE_WHITE
+                } else {
+                    palette::BG_BASE
+                }))
+                .border_1()
+                .border_color(mono_rgb(if active {
+                    palette::PURE_WHITE
+                } else {
+                    palette::BORDER_SUBTLE
+                }))
+                .hover(|s| s.border_color(mono_rgb(palette::BORDER_BRIGHT)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.dispatch_rtc(RtcViewCommand::SetMicInputGain(step_val));
+                    cx.notify();
+                }))
+                .into_any_element()
+        })
+        .collect();
+
+    let mic_gain_row = div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_2))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(mono_section_overline("Microphone Input Gain"))
+                .child(
+                    div()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_XS))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                        .child(format!("{:.0}% ({:.2}x)", mic_gain * 100.0, mic_gain)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_1))
+                .child(
+                    div()
+                        .id("settings-mic-gain-dec")
+                        .cursor_pointer()
+                        .px(px(spacing::SPACE_2))
+                        .py(px(spacing::SPACE_1))
+                        .bg(mono_rgb(palette::BG_BASE))
+                        .border_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_XS))
+                        .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                        .hover(|s| s.border_color(mono_rgb(palette::BORDER_BRIGHT)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let next = (((mic_gain - 0.25) * 4.0).round() / 4.0).clamp(0.5, 4.0);
+                            this.dispatch_rtc(RtcViewCommand::SetMicInputGain(next));
+                            cx.notify();
+                        }))
+                        .child("-"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .children(gain_steps),
+                )
+                .child(
+                    div()
+                        .id("settings-mic-gain-inc")
+                        .cursor_pointer()
+                        .px(px(spacing::SPACE_2))
+                        .py(px(spacing::SPACE_1))
+                        .bg(mono_rgb(palette::BG_BASE))
+                        .border_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_XS))
+                        .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                        .hover(|s| s.border_color(mono_rgb(palette::BORDER_BRIGHT)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let next = (((mic_gain + 0.25) * 4.0).round() / 4.0).clamp(0.5, 4.0);
+                            this.dispatch_rtc(RtcViewCommand::SetMicInputGain(next));
+                            cx.notify();
+                        }))
+                        .child("+"),
+                ),
+        );
+
     div()
         .flex()
         .flex_col()
@@ -1918,6 +2110,8 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                 )
                 .children(profile_cards),
         )
+        .child(noise_suppression_row)
+        .child(mic_gain_row)
         .child(
             div()
                 .flex()

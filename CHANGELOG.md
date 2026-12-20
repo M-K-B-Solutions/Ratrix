@@ -6,6 +6,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-20
+
+Major audio, screenshare echo-exclusion, noise-suppression, device-hotplug, E2EE stability, and memory-retention release.
+
+### Added
+- **Screenshare Audio Self-Echo Exclusion (Linux + Windows):**
+  - Replaced blind `STREAM_CAPTURE_SINK = "true"` on Linux with per-app PipeWire `Stream/Output/Audio` capture via registry `global`/`global_remove`, excluding Ratrix's own playback (`self_pid`, `ratrix`, `alsa_playback.ratrix`, `PipeWire ALSA [ratrix]`) and EasyEffects internal filter/loop nodes (`ee_soe_*`, `ee_sie_*`, `easyeffects_sink`/`source`) regardless of sink routing, mixed every 10 ms with bounded queues and soft limiting (`pipewire v0_3_44` / stock `0.3.48` compatible).
+  - Switched Windows `SystemLoopback` to `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` via `AudioClient::new_application_loopback_client(self_pid, false)` (skipping `get_mixformat()`/`is_format_supported()`), with graceful default-render fallback and a warning on builds `< 20348`.
+- **Automatic Audio Device / Default / Driver Change Detection & Toast:**
+  - Added cross-platform 400 ms debounced watchers (`ratrix-pw-devwatch` via PipeWire `default` metadata + registry with reconnect backoff on Linux; `ratrix-wasapi-devwatch` via `IMMNotificationClient` + `IAudioSessionEvents::OnSessionDisconnected` on Windows).
+  - Added interactive bottom-right `#audio-device-toast` inside `#floating-toast-stack` (12 s generation-guarded auto-dismiss): auto-switch `[Keep]`/`[Revert]` when following `System Default`, prompt `[Switch]`/`[Keep]` when a healthy pinned device's OS default changes, auto-fallback `[OK]`/`[Audio Settings]` when a pinned device disappears, and `[Switch back]`/`[Keep]` when it returns.
+- **Built-In Pure-Rust RNNoise (`nnnoiseless = "0.5.2"`, `default-features = false`):**
+  - Pre-allocated `Box<DenoiseState<'static>>` and boxed 480-sample scratch buffers outside the mic capture loop (zero per-frame heap allocation, NaN-safe soft clamping).
+  - Enabled by default with one-time `noise_suppression_default_on_migrated` migration in `rtc_prefs.json` (preserving explicit opt-outs afterwards) and a live monochrome toggle in `Settings -> Audio`.
+- **Smart Single-Sided Stereo Mic Fold & Input Gain:**
+  - Added `SmartStereoToMonoFolder` (EMA + hysteresis) to prevent `-6 dB` attenuation on L-only or R-only stereo USB mics without boosting balanced stereo.
+  - Added persisted `mic_input_gain` (`0.5..=4.0`, default `1.0`) with soft-limited gain pre-VAD and a monochrome stepped slider in `Settings -> Audio`.
+
+### Changed
+- **Linux Allocator Retention (`M_ARENA_MAX = 2`):** Capped glibc dynamic malloc arenas to `2` at startup via `ratrix_media::configure_glibc_arena_limit()` (invoked single-threaded before threads spawn; respects explicit `MALLOC_ARENA_MAX` overrides), benefiting direct binary launches, `.deb`/`.rpm`, and AppImage alike.
+- **Deafen Preserves Screenshare Audio:** Deafen now silences microphone/PTT, remote `AudioTrackRole::Voice`, and soundboard SFX while keeping incoming `ScreenShareAudio` audible (`pb.set_output_muted(true)` is no longer set on deafen) and keeping screenshare audio sliders enabled.
+- **Audio Diagnostics & Log Hygiene:** Added one-shot `INFO` logs for audio open/fallback (rate, channels, sample format), first outbound/inbound audio frames, and E2EE key-sync transitions; downgraded steady-state 5 s stage telemetry to `DEBUG`; split mixer telemetry into `participants`, `voice_tracks`, and `screenshare_tracks`.
+- **Release Workflow Hygiene (`.github/workflows/release.yml`):** Added `concurrency:` (`${{ github.workflow }}-${{ github.ref }}`, `cancel-in-progress: false`) and bumped `actions/checkout` (`v4 -> v5`), `actions/upload-artifact` (`v4 -> v6`), and `actions/download-artifact` (`v4 -> v7`) for Node.js 24 support.
+
+### Fixed
+- **Screenshare Audio Default ON & Failure Propagation:** Fixed `EncoderRackFormState::new` defaulting `include_system_audio` to `false` instead of `true`; set `application.name = "Ratrix"` and explicit `FL`/`FR` channel positions on PipeWire audio streams; added prompt startup error reporting and late-disconnect/error propagation (`ended_rx`) across PipeWire and WASAPI so `[AUDIO]` never stays falsely ON.
+- **E2EE Key-Index Reassert & Ping-Pong Storm:** Reasserted local key index before syncing `FrameCryptor` on both `publish_microphone` and `publish_screenshare_audio`; fixed the ~2×/sec `key_index=0` ping-pong storm by treating announcements as fresh only when key bytes actually change (preserving crash-rejoin refresh) and deduplicating `set_participant_key` calls via `remote_keys_applied` and unique target identities.
+- **Audio I/O Recovery & Re-Priming Safety:** Mic/playback threads now read live `AudioDeviceSelection` on reopen, escalate sustained xruns (12 in 3 s) or 1500 ms callback stalls to stream recovery, and guard `PlaybackRingReader::fill_output` against silent re-priming loops on large hardware periods (`>= 30 ms`).
+- **Soundboard Resume Drop & Error Visibility:** Deferred and replayed pending soundboard clip trigger commands when `s.play()` resume fails (with stream recovery and `warn!` logging), and surfaced fetch/decode failures via UI error toasts.
+- **Duplicate `screenshare_audio_stopped` Event:** Fixed short-circuit `||` leaving `local_screenshare_audio_published = true` during `stop_screenshare`, preventing a duplicate stop log on `leave_call`.
+- **Mic Gate Telemetry Alignment:** Fixed `spawn_mic_gate_pump` pairing instantaneous closed-gate `raw` silence with stale open-gate `post_gate` peaks by tracking aligned per-frame and per-window levels.
+
 ## [0.4.1] - 2026-12-20
 
 Screenshare and video performance, MatrixRTC E2EE crash-rejoin stability, bounded shutdown and exit-crash fixes, telemetry/test reliability improvements, and the verified `v0.4.1` performance baseline.

@@ -137,10 +137,11 @@ impl ParticipantVolumeOverride {
         }
     }
 
-    /// Computes effective linear gain for `role`, returning `0.0` when muted or locally deafened.
+    /// Computes effective linear gain for `role`, silencing `Voice` when locally deafened
+    /// while preserving `ScreenShareAudio`.
     #[inline]
     pub fn effective_gain(&self, role: AudioTrackRole, local_deafened: bool) -> f32 {
-        if local_deafened || self.is_muted(role) {
+        if (local_deafened && role == AudioTrackRole::Voice) || self.is_muted(role) {
             0.0
         } else {
             self.gain_for(role)
@@ -256,15 +257,13 @@ impl ParticipantAudioState {
         Ok(())
     }
 
-    /// Computes effective linear gain for `role`, returning `0.0` when muted or locally deafened.
+    /// Computes effective linear gain for `role`, silencing `Voice` when locally deafened
+    /// while preserving `ScreenShareAudio`.
     #[inline]
     pub fn effective_gain(&self, role: AudioTrackRole, local_deafened: bool) -> f32 {
-        if local_deafened {
-            return 0.0;
-        }
         match role {
             AudioTrackRole::Voice => {
-                if self.voice_muted {
+                if local_deafened || self.voice_muted {
                     0.0
                 } else {
                     self.voice_volume
@@ -338,6 +337,8 @@ impl AudioMixer {
 
     /// Sums all active inputs into `output_len` stereo `f32` samples, applying independent
     /// voice/stream gains and a branchless soft-knee peak limiter to prevent clipping at `2.0x`.
+    ///
+    /// When `local_deafened` is `true`, silences `Voice` while preserving `ScreenShareAudio`.
     pub fn mix_into<'a>(
         &mut self,
         output_len: usize,
@@ -346,9 +347,9 @@ impl AudioMixer {
     ) -> &[f32] {
         self.mix_gains_into(
             output_len,
-            local_deafened,
+            false,
             inputs.into_iter().map(|input| MixerGainInput {
-                gain: input.audio_state.effective_gain(input.role, false),
+                gain: input.audio_state.effective_gain(input.role, local_deafened),
                 samples: input.samples,
             }),
         )
@@ -496,11 +497,13 @@ mod tests {
             1.8
         );
 
-        // Local deafen silences both tracks independently of per-user toggles.
+        // Local deafen silences Voice while preserving ScreenShareAudio.
         assert_eq!(
             st.effective_gain(AudioTrackRole::ScreenShareAudio, true),
-            0.0
+            1.8
         );
+        st.voice_muted = false;
+        assert_eq!(st.effective_gain(AudioTrackRole::Voice, true), 0.0);
 
         assert!(matches!(
             ParticipantAudioState::validate_volume(-0.1),
@@ -553,13 +556,22 @@ mod tests {
         let deafened = mixer.mix_into(
             4,
             true,
-            [MixerInput {
-                role: AudioTrackRole::Voice,
-                audio_state: state,
-                samples: &voice_buf,
-            }],
+            [
+                MixerInput {
+                    role: AudioTrackRole::Voice,
+                    audio_state: state,
+                    samples: &voice_buf,
+                },
+                MixerInput {
+                    role: AudioTrackRole::ScreenShareAudio,
+                    audio_state: state,
+                    samples: &stream_buf,
+                },
+            ],
         );
-        assert_eq!(deafened, &[0.0, 0.0, 0.0, 0.0]);
+        // Voice is silenced (0.0); ScreenShareAudio (0.5 * 2.0 = 1.0) passes through soft limiter.
+        assert!(deafened[0] > LIMITER_THRESHOLD && deafened[0] < LIMITER_CEILING);
+        assert!(deafened[1] < -LIMITER_THRESHOLD && deafened[1] > -LIMITER_CEILING);
     }
 
     #[test]
@@ -621,11 +633,11 @@ mod tests {
         ov.set_muted(AudioTrackRole::Voice, false);
         assert_eq!(ov.effective_gain(AudioTrackRole::Voice, false), 1.65);
 
-        // Local deafen overrides both to 0.0.
+        // Local deafen silences Voice while preserving ScreenShareAudio.
         assert_eq!(ov.effective_gain(AudioTrackRole::Voice, true), 0.0);
         assert_eq!(
             ov.effective_gain(AudioTrackRole::ScreenShareAudio, true),
-            0.0
+            0.35
         );
     }
 
@@ -646,7 +658,7 @@ mod tests {
 
         slots.update(ov, true);
         assert_eq!(slots.load(AudioTrackRole::Voice), 0.0);
-        assert_eq!(slots.load(AudioTrackRole::ScreenShareAudio), 0.0);
+        assert_eq!(slots.load(AudioTrackRole::ScreenShareAudio), 0.4);
 
         assert_eq!(
             canonical_participant_volume_key("@bob:example.org:BDEV"),

@@ -15,35 +15,37 @@ use std::{
 
 use ratrix_core::{MatrixBackend, MatrixSdkBackend, RoomDraft, SplitMediaCache};
 use ratrix_media::{
-    decode_soundboard_audio, normalize_audio_devices, AppAudioCaptureSource, AppAudioTarget,
-    AppAudioTargetDescriptor, AudioChannels, AudioDeviceInfo, CaptureTargetDescriptor,
-    CaptureTargetKind, CursorMode, DecodedSoundClip, EncoderBackend, EncoderCapability,
-    FrameReceiver, GlobalPttBackend, GlobalPttSession, GpuClass, GpuInfo, GpuVendor,
-    HardwareCapabilities, MediaError, PixelFormat, PlatformAppAudioCapture, PlatformGlobalPtt,
-    PlatformScreenCapture, PttEvent, PttShortcutSpec, RawAudioFrame, RawVideoFrame,
-    ScreenCaptureRequest, ScreenCaptureSession, ScreenCaptureSource, ScreenCaptureTarget,
-    ScreenshareAudioCapturer, ScreenshareAudioConfig, ScreenshareAudioHandle, StaticHardwareProbe,
-    VideoCodec, DEFAULT_AUDIO_QUEUE_CAPACITY, DEFAULT_SOUNDBOARD_MASTER_VOLUME,
-    DEFAULT_VIDEO_QUEUE_CAPACITY,
+    decode_soundboard_audio, normalize_audio_devices, start_platform_audio_device_watcher,
+    AppAudioCaptureSource, AppAudioTarget, AppAudioTargetDescriptor, AudioChannels,
+    AudioDeviceChangeEvent, AudioDeviceChangeKind, AudioDeviceDirection, AudioDeviceInfo,
+    AudioDeviceWatcherHandle, CaptureTargetDescriptor, CaptureTargetKind, CursorMode,
+    DecodedSoundClip, EncoderBackend, EncoderCapability, FrameReceiver, GlobalPttBackend,
+    GlobalPttSession, GpuClass, GpuInfo, GpuVendor, HardwareCapabilities, MediaError, PixelFormat,
+    PlatformAppAudioCapture, PlatformGlobalPtt, PlatformScreenCapture, PttEvent, PttShortcutSpec,
+    RawAudioFrame, RawVideoFrame, ScreenCaptureRequest, ScreenCaptureSession, ScreenCaptureSource,
+    ScreenCaptureTarget, ScreenshareAudioCapturer, ScreenshareAudioConfig, ScreenshareAudioHandle,
+    StaticHardwareProbe, VideoCodec, DEFAULT_AUDIO_QUEUE_CAPACITY,
+    DEFAULT_SOUNDBOARD_MASTER_VOLUME, DEFAULT_VIDEO_QUEUE_CAPACITY,
 };
 use ratrix_rtc::{
     create_rtc_bridge, enumerate_cpal_audio_devices, probe_livekit_runtime_encoders,
     reconcile_hardware_with_runtime_encoders, run_rtc_actor, sender_audio_key,
-    validate_soundboard_volume, AudioDeviceSelection, AudioTrackRole, CallConnectionState,
-    CallE2eeStatus, CallTelemetry, CapturedScreenshareAudio, CpalAudioDevice, FrameRatePreset,
-    LiveKitTransport, LocalAudioDevice, MatrixSdkSignalling, NoopPttBackend, ParticipantState,
-    ReqwestJwtExchanger, ResolutionPreset, ResolvedScreensharePlan, RtcActorOptions, RtcCommand,
-    RtcError, RtcEvent, RtcState, RtcUiBridge, ScreenshareCaptureProvider,
-    ScreenshareCaptureStopper, ScreenshareConfig, SoundboardPlaybackHandle, VoiceGate,
-    VoiceInputMode, VoiceProfile,
+    validate_mic_input_gain, validate_soundboard_volume, AudioDeviceSelection, AudioTrackRole,
+    CallConnectionState, CallE2eeStatus, CallTelemetry, CapturedScreenshareAudio, CpalAudioDevice,
+    FrameRatePreset, LiveKitTransport, LocalAudioDevice, MatrixSdkSignalling, NoopPttBackend,
+    ParticipantState, ReqwestJwtExchanger, ResolutionPreset, ResolvedScreensharePlan,
+    RtcActorOptions, RtcCommand, RtcError, RtcEvent, RtcState, RtcUiBridge,
+    ScreenshareCaptureProvider, ScreenshareCaptureStopper, ScreenshareConfig,
+    SoundboardPlaybackHandle, VoiceGate, VoiceInputMode, VoiceProfile, DEFAULT_MIC_INPUT_GAIN,
 };
 use ratrix_ui::rtc_bridge::UiVideoBufferRecycler;
 use ratrix_ui::{
-    create_rtc_view_bridge, create_ui_video_slot, rtc_bridge::UiAudioStreamKind, RtcViewBridge,
-    RtcViewCommand, RtcViewEvent, RtcViewWorkerEndpoints, UiAppAudioTarget, UiAudioDeviceInfo,
-    UiCallConnectionState, UiCallE2eeStatus, UiCallTakeoverPrompt, UiCallTelemetry,
-    UiCaptureTarget, UiEncoderBackend, UiEncoderCapability, UiFrameRatePreset, UiGpuClass,
-    UiGpuInfo, UiGpuVendor, UiGraphicsPrefs, UiHardwareCapabilities, UiMicMeter,
+    create_rtc_view_bridge, create_ui_video_slot,
+    rtc_bridge::{UiAudioDeviceDirection, UiAudioDeviceNotice, UiAudioStreamKind},
+    RtcViewBridge, RtcViewCommand, RtcViewEvent, RtcViewWorkerEndpoints, UiAppAudioTarget,
+    UiAudioDeviceInfo, UiCallConnectionState, UiCallE2eeStatus, UiCallTakeoverPrompt,
+    UiCallTelemetry, UiCaptureTarget, UiEncoderBackend, UiEncoderCapability, UiFrameRatePreset,
+    UiGpuClass, UiGpuInfo, UiGpuVendor, UiGraphicsPrefs, UiHardwareCapabilities, UiMicMeter,
     UiParticipantAudio, UiParticipantState, UiPixelFormat, UiPttConfig, UiResolutionPreset,
     UiResolvedScreensharePlan, UiRtcState, UiScreenshareConfig, UiVideoCodec, UiVideoFrame,
     UiVideoFrameSender, UiVoiceInputMode, UiVoiceProfile,
@@ -342,15 +344,23 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
             ));
         };
 
-        let (audio_rx, audio_stopper, audio_warning) = if plan.config.include_system_audio {
+        let (audio_rx, audio_stopper, audio_ended, audio_warning) = if plan
+            .config
+            .include_system_audio
+        {
             match self.start_audio_capture_inner().await {
-                Ok((arx, handle)) => (
-                    Some(arx),
-                    Some(Box::new(PlatformScreenshareAudioStopper {
-                        audio_handle: Some(handle),
-                    }) as Box<dyn ScreenshareCaptureStopper>),
-                    None,
-                ),
+                Ok((arx, mut handle)) => {
+                    let ended_rx = handle.take_ended_receiver();
+                    (
+                        Some(arx),
+                        Some(Box::new(PlatformScreenshareAudioStopper {
+                            audio_handle: Some(handle),
+                        })
+                            as Box<dyn ScreenshareCaptureStopper>),
+                        ended_rx,
+                        None,
+                    )
+                }
                 Err(err) => {
                     tracing::warn!(
                         event = "screenshare_audio_unavailable",
@@ -360,6 +370,7 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
                     (
                         None,
                         None,
+                        None,
                         Some(format!(
                             "System audio capture unavailable ({err}); sharing video only"
                         )),
@@ -367,7 +378,7 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
                 }
             }
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
 
         Ok(ratrix_rtc::CapturedScreenshareStreams::new(
@@ -378,17 +389,22 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
             })),
         )
         .with_audio_stopper(audio_stopper)
+        .with_audio_ended(audio_ended)
         .with_audio_warning(audio_warning))
     }
 
     async fn start_audio_capture(&self) -> Result<CapturedScreenshareAudio, RtcError> {
         match self.start_audio_capture_inner().await {
-            Ok((frames, handle)) => Ok(CapturedScreenshareAudio {
-                frames,
-                stopper: Some(Box::new(PlatformScreenshareAudioStopper {
-                    audio_handle: Some(handle),
-                })),
-            }),
+            Ok((frames, mut handle)) => {
+                let ended = handle.take_ended_receiver();
+                Ok(CapturedScreenshareAudio {
+                    frames,
+                    stopper: Some(Box::new(PlatformScreenshareAudioStopper {
+                        audio_handle: Some(handle),
+                    })),
+                    ended,
+                })
+            }
             Err(err) => {
                 tracing::warn!(
                     event = "screenshare_audio_unavailable",
@@ -581,6 +597,8 @@ pub fn start_rtc_host(
         graphics_prefs: from_graphics_prefs(&prefs, active_startup_gpu_id.clone()),
         selected_audio_input: prefs.selected_audio_input.clone(),
         selected_audio_output: prefs.selected_audio_output.clone(),
+        noise_suppression_enabled: prefs.noise_suppression_enabled,
+        mic_input_gain: validate_mic_input_gain(prefs.mic_input_gain),
         soundboard_master_volume: validate_soundboard_volume(prefs.soundboard_master_volume)
             .unwrap_or(DEFAULT_SOUNDBOARD_MASTER_VOLUME),
         soundboard_muted_users: prefs.soundboard_muted_users.clone(),
@@ -633,6 +651,8 @@ async fn run_rtc_host_loop(
     let audio_selection = Arc::new(StdMutex::new(AudioDeviceSelection {
         input_device: prefs.selected_audio_input.clone(),
         output_device: prefs.selected_audio_output.clone(),
+        mic_input_gain: validate_mic_input_gain(prefs.mic_input_gain),
+        noise_suppression_enabled: prefs.noise_suppression_enabled,
     }));
 
     // Supplement PipeWire/WASAPI hardware-probe audio devices with live CPAL enumeration
@@ -723,6 +743,20 @@ async fn run_rtc_host_loop(
     let mut volume_prefs_flush_deadline: Option<tokio::time::Instant> = None;
     let mut draft_watch_closed = false;
     let mut tray_watch_closed = false;
+
+    let mut audio_device_watch_state = AudioDeviceWatchState::from_devices(
+        &hardware_caps.audio_inputs,
+        &hardware_caps.audio_outputs,
+    );
+    let mut audio_device_watcher: Option<AudioDeviceWatcherHandle> =
+        match start_platform_audio_device_watcher() {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                tracing::warn!(%err, "Audio device watcher unavailable; relying on manual refresh");
+                None
+            }
+        };
+    let audio_device_watch_rx = audio_device_watcher.as_ref().map(|w| w.receiver());
 
     // The first-run dual-GPU prompt lists encoders immediately, so reconcile up front for it.
     if ratrix_ui::rtc_bridge::should_show_dual_gpu_modal(
@@ -989,6 +1023,7 @@ async fn run_rtc_host_loop(
                         prefs.selected_audio_input = normalized.clone();
                         lock_unpoisoned(&audio_selection).input_device = normalized.clone();
                         ui_state.selected_audio_input = normalized.clone();
+                        audio_device_watch_state.note_explicit_selection(AudioDeviceDirection::Input);
                         if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
                             tracing::warn!(%err, "Failed persisting selected_audio_input");
                         }
@@ -1022,12 +1057,33 @@ async fn run_rtc_host_loop(
                         prefs.selected_audio_output = normalized.clone();
                         lock_unpoisoned(&audio_selection).output_device = normalized.clone();
                         ui_state.selected_audio_output = normalized.clone();
+                        audio_device_watch_state.note_explicit_selection(AudioDeviceDirection::Output);
                         if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
                             tracing::warn!(%err, "Failed persisting selected_audio_output");
                         }
                         rtc_bridge.send(RtcCommand::SetAudioOutputDevice(normalized.clone()));
                         if soundboard_slot.update_output_device(normalized).await {
                             spawn_soundboard_open(&mut soundboard_slot, &sb_open_tx);
+                        }
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::SetNoiseSuppressionEnabled(enabled) => {
+                        prefs.noise_suppression_enabled = enabled;
+                        prefs.noise_suppression_default_on_migrated = true;
+                        lock_unpoisoned(&audio_selection).noise_suppression_enabled = enabled;
+                        ui_state.noise_suppression_enabled = enabled;
+                        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                            tracing::warn!(%err, "Failed persisting noise_suppression_enabled");
+                        }
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                    }
+                    RtcViewCommand::SetMicInputGain(gain) => {
+                        let clamped = validate_mic_input_gain(gain);
+                        prefs.mic_input_gain = clamped;
+                        lock_unpoisoned(&audio_selection).mic_input_gain = clamped;
+                        ui_state.mic_input_gain = clamped;
+                        if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
+                            tracing::warn!(%err, "Failed persisting mic_input_gain");
                         }
                         let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
@@ -1050,10 +1106,16 @@ async fn run_rtc_host_loop(
                             let mut sel = lock_unpoisoned(&audio_selection);
                             sel.input_device = None;
                             sel.output_device = None;
+                            sel.mic_input_gain = DEFAULT_MIC_INPUT_GAIN;
+                            sel.noise_suppression_enabled = true;
                         }
                         lock_unpoisoned(&idle_voice_gate).set_mode(prefs.voice_input_mode);
                         ui_state.selected_audio_input = None;
                         ui_state.selected_audio_output = None;
+                        ui_state.mic_input_gain = DEFAULT_MIC_INPUT_GAIN;
+                        ui_state.noise_suppression_enabled = true;
+                        audio_device_watch_state.note_explicit_selection(AudioDeviceDirection::Input);
+                        audio_device_watch_state.note_explicit_selection(AudioDeviceDirection::Output);
                         ui_state.voice_profile = from_voice_profile(prefs.voice_profile);
                         ui_state.voice_input_mode = from_voice_input_mode(prefs.voice_input_mode);
                         ui_state.last_vad_threshold_dbfs = -42.0;
@@ -1321,6 +1383,9 @@ async fn run_rtc_host_loop(
                         }
                         soundboard_slot.reset().await;
                         soundboard_lru.clear();
+                        if let Some(mut watcher) = audio_device_watcher.take() {
+                            watcher.stop();
+                        }
                         stop_idle_mic_test(&mut idle_mic_stop_tx, &mut idle_mic_task, &endpoints.evt_tx).await;
                         stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
                         abort_all_video_forwarders(&mut video_forwarders);
@@ -1541,6 +1606,7 @@ async fn run_rtc_host_loop(
                             let cache = Arc::clone(&media_cache);
                             let backend = Arc::clone(&matrix_backend);
                             let decoded_tx = decoded_tx.clone();
+                            let sb_evt_tx = endpoints.evt_tx.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 let url_for_fetch = url.clone();
@@ -1582,6 +1648,10 @@ async fn run_rtc_host_loop(
                                                     %err,
                                                     "Failed decoding soundboard clip"
                                                 );
+                                                let _ = sb_evt_tx.try_send(RtcViewEvent::ErrorOccurred {
+                                                    scope: "soundboard_audio".to_owned(),
+                                                    message: format!("Soundboard clip ':{sc_log}:' failed to decode: {err}"),
+                                                });
                                             }
                                             Err(err) => {
                                                 tracing::warn!(
@@ -1589,11 +1659,19 @@ async fn run_rtc_host_loop(
                                                     %err,
                                                     "Soundboard decode task panicked"
                                                 );
+                                                let _ = sb_evt_tx.try_send(RtcViewEvent::ErrorOccurred {
+                                                    scope: "soundboard_audio".to_owned(),
+                                                    message: format!("Soundboard clip ':{sc_log}:' decode worker failed."),
+                                                });
                                             }
                                         }
                                     }
                                     Err(err) => {
                                         tracing::warn!(%url, %err, "Failed fetching public soundboard clip");
+                                        let _ = sb_evt_tx.try_send(RtcViewEvent::ErrorOccurred {
+                                            scope: "soundboard_audio".to_owned(),
+                                            message: format!("Failed fetching soundboard clip ':{shortcode}:': {err}"),
+                                        });
                                     }
                                 }
                             });
@@ -1674,6 +1752,55 @@ async fn run_rtc_host_loop(
                             let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                         }
                     }
+                }
+            }
+            watch_ev = recv_opt_flume(audio_device_watch_rx.as_ref()) => {
+                if let Some(ev) = watch_ev {
+                    refresh_audio_devices(
+                        &base_audio_inputs,
+                        &base_audio_outputs,
+                        &mut hardware_caps,
+                        &mut ui_state,
+                    )
+                    .await;
+                    let actions = audio_device_watch_state.evaluate(
+                        &ev,
+                        prefs.selected_audio_input.as_deref(),
+                        prefs.selected_audio_output.as_deref(),
+                        &hardware_caps.audio_inputs,
+                        &hardware_caps.audio_outputs,
+                    );
+                    for action in actions {
+                        match action.direction {
+                            AudioDeviceDirection::Input => {
+                                if let Some(rebind) = action.rebind_to {
+                                    let target = rebind.clone();
+                                    prefs.selected_audio_input = target.clone();
+                                    lock_unpoisoned(&audio_selection).input_device = target.clone();
+                                    ui_state.selected_audio_input = target.clone();
+                                    let _ = save_rtc_prefs(&store_dir, &prefs);
+                                    rtc_bridge.send(RtcCommand::SetAudioInputDevice(target));
+                                }
+                            }
+                            AudioDeviceDirection::Output => {
+                                if let Some(rebind) = action.rebind_to {
+                                    let target = rebind.clone();
+                                    prefs.selected_audio_output = target.clone();
+                                    lock_unpoisoned(&audio_selection).output_device = target.clone();
+                                    ui_state.selected_audio_output = target.clone();
+                                    let _ = save_rtc_prefs(&store_dir, &prefs);
+                                    rtc_bridge.send(RtcCommand::SetAudioOutputDevice(target.clone()));
+                                    if soundboard_slot.update_output_device(target).await {
+                                        spawn_soundboard_open(&mut soundboard_slot, &sb_open_tx);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(notice) = action.notice {
+                            let _ = endpoints.evt_tx.try_send(RtcViewEvent::AudioDeviceNotice(notice));
+                        }
+                    }
+                    let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                 }
             }
             meter_res = idle_meter_rx.recv_async() => {
@@ -1996,6 +2123,172 @@ async fn refresh_audio_devices(
     hardware_caps.audio_inputs = normalize_audio_devices(merged_inputs);
     hardware_caps.audio_outputs = normalize_audio_devices(merged_outputs);
     ui_state.hardware = from_hardware_caps(hardware_caps);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AudioDeviceWatchAction {
+    direction: AudioDeviceDirection,
+    /// `Some(target)` instructs the host to immediately rebind (`None` inside means follow OS
+    /// default; `Some(name)` pins `name`).
+    rebind_to: Option<Option<String>>,
+    notice: Option<UiAudioDeviceNotice>,
+}
+
+/// Pure policy state machine translating OS audio-device change events into rebind actions and
+/// bottom-right toast notices (`System Default` auto-switch, healthy pinned prompt, missing
+/// pinned fallback, and returned pinned prompt).
+#[derive(Debug, Clone, Default)]
+struct AudioDeviceWatchState {
+    last_default_input: Option<String>,
+    last_default_output: Option<String>,
+    missing_pinned_input: Option<String>,
+    missing_pinned_output: Option<String>,
+}
+
+impl AudioDeviceWatchState {
+    fn from_devices(inputs: &[AudioDeviceInfo], outputs: &[AudioDeviceInfo]) -> Self {
+        Self {
+            last_default_input: default_device_name(inputs),
+            last_default_output: default_device_name(outputs),
+            missing_pinned_input: None,
+            missing_pinned_output: None,
+        }
+    }
+
+    fn note_explicit_selection(&mut self, direction: AudioDeviceDirection) {
+        match direction {
+            AudioDeviceDirection::Input => self.missing_pinned_input = None,
+            AudioDeviceDirection::Output => self.missing_pinned_output = None,
+        }
+    }
+
+    fn evaluate(
+        &mut self,
+        event: &AudioDeviceChangeEvent,
+        selected_input: Option<&str>,
+        selected_output: Option<&str>,
+        inputs: &[AudioDeviceInfo],
+        outputs: &[AudioDeviceInfo],
+    ) -> Vec<AudioDeviceWatchAction> {
+        let mut actions = Vec::new();
+        let (direction, selected, devices, last_default_slot, missing_pinned_slot) =
+            match event.direction {
+                AudioDeviceDirection::Input => (
+                    AudioDeviceDirection::Input,
+                    selected_input,
+                    inputs,
+                    &mut self.last_default_input,
+                    &mut self.missing_pinned_input,
+                ),
+                AudioDeviceDirection::Output => (
+                    AudioDeviceDirection::Output,
+                    selected_output,
+                    outputs,
+                    &mut self.last_default_output,
+                    &mut self.missing_pinned_output,
+                ),
+            };
+        let ui_dir = match direction {
+            AudioDeviceDirection::Input => UiAudioDeviceDirection::Input,
+            AudioDeviceDirection::Output => UiAudioDeviceDirection::Output,
+        };
+
+        let new_default = default_device_name(devices)
+            .or_else(|| event.device_id.clone().filter(|s| !s.trim().is_empty()));
+        let default_changed = matches!(event.kind, AudioDeviceChangeKind::DefaultChanged)
+            || (new_default.is_some() && new_default != *last_default_slot);
+        let prev_default = last_default_slot.clone();
+        if let Some(ref d) = new_default {
+            *last_default_slot = Some(d.clone());
+        }
+
+        // Case 1: User previously had a pinned device that vanished and we fell back. Check if
+        // that device has returned so we can offer [Switch back] / [Keep].
+        if let Some(missing_name) = missing_pinned_slot.clone() {
+            if device_list_contains(devices, &missing_name) {
+                *missing_pinned_slot = None;
+                actions.push(AudioDeviceWatchAction {
+                    direction,
+                    rebind_to: None,
+                    notice: Some(UiAudioDeviceNotice::PinnedReturned {
+                        direction: ui_dir,
+                        device_name: missing_name,
+                    }),
+                });
+                return actions;
+            }
+        }
+
+        match selected {
+            // Case 2: Following System Default -> auto-switch immediately + [Keep] / [Revert].
+            None => {
+                if default_changed
+                    || matches!(event.kind, AudioDeviceChangeKind::DeviceDisconnected)
+                {
+                    if let Some(new_dev) = new_default {
+                        actions.push(AudioDeviceWatchAction {
+                            direction,
+                            rebind_to: Some(None),
+                            notice: Some(UiAudioDeviceNotice::AutoSwitched {
+                                direction: ui_dir,
+                                new_device: new_dev,
+                                previous_device: prev_default,
+                            }),
+                        });
+                    }
+                }
+            }
+            // Case 3: Specific device is pinned.
+            Some(pinned_name) => {
+                let pinned_present = device_list_contains(devices, pinned_name);
+                if !pinned_present {
+                    // Pinned device disappeared -> immediate fallback to live default + [OK] / [Audio Settings].
+                    *missing_pinned_slot = Some(pinned_name.to_owned());
+                    let fallback_label = new_default.unwrap_or_else(|| "System Default".to_owned());
+                    actions.push(AudioDeviceWatchAction {
+                        direction,
+                        rebind_to: Some(None),
+                        notice: Some(UiAudioDeviceNotice::Fallback {
+                            direction: ui_dir,
+                            fallback_device: fallback_label,
+                            missing_device: pinned_name.to_owned(),
+                        }),
+                    });
+                } else if default_changed {
+                    // Pinned device still healthy while OS default changed -> prompt [Switch] / [Keep].
+                    if let Some(new_dev) = new_default {
+                        if !new_dev.eq_ignore_ascii_case(pinned_name) {
+                            actions.push(AudioDeviceWatchAction {
+                                direction,
+                                rebind_to: None,
+                                notice: Some(UiAudioDeviceNotice::DefaultChangedPrompt {
+                                    direction: ui_dir,
+                                    new_device: new_dev,
+                                }),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        actions
+    }
+}
+
+fn default_device_name(devices: &[AudioDeviceInfo]) -> Option<String> {
+    devices
+        .iter()
+        .find(|d| d.is_default)
+        .or_else(|| devices.first())
+        .map(|d| d.name.clone())
+}
+
+fn device_list_contains(devices: &[AudioDeviceInfo], target: &str) -> bool {
+    let target_trim = target.trim();
+    devices
+        .iter()
+        .any(|d| d.name.trim().eq_ignore_ascii_case(target_trim))
 }
 
 async fn start_idle_mic_test(
@@ -2446,6 +2739,8 @@ fn merge_core_rtc_state(
     ui.graphics_prefs = from_graphics_prefs(prefs, active_startup_gpu_id.clone());
     ui.selected_audio_input = prefs.selected_audio_input.clone();
     ui.selected_audio_output = prefs.selected_audio_output.clone();
+    ui.noise_suppression_enabled = prefs.noise_suppression_enabled;
+    ui.mic_input_gain = validate_mic_input_gain(prefs.mic_input_gain);
     ui.soundboard_master_volume = core.soundboard_master_volume;
     ui.soundboard_muted_users = core.soundboard_muted_users.clone();
     ui.call_notice = core.call_notice.clone();
@@ -4122,5 +4417,118 @@ mod tests {
         let weak = Arc::downgrade(&pool.buffers);
         drop(pool);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn audio_device_watch_state_handles_default_pinned_fallback_and_return() {
+        let dev = |name: &str, is_default: bool, direction: AudioDeviceDirection| AudioDeviceInfo {
+            name: name.to_owned(),
+            direction,
+            is_default,
+        };
+        let initial_out = vec![
+            dev("Speakers", true, AudioDeviceDirection::Output),
+            dev("USB Headset", false, AudioDeviceDirection::Output),
+        ];
+        let mut state = AudioDeviceWatchState::from_devices(&[], &initial_out);
+
+        // 1. System Default auto-switches immediately and carries previous_device for [Revert].
+        let switched_out = vec![
+            dev("Speakers", false, AudioDeviceDirection::Output),
+            dev("USB Headset", true, AudioDeviceDirection::Output),
+        ];
+        let actions = state.evaluate(
+            &AudioDeviceChangeEvent {
+                direction: AudioDeviceDirection::Output,
+                kind: AudioDeviceChangeKind::DefaultChanged,
+                device_id: Some("USB Headset".to_owned()),
+            },
+            None,
+            None,
+            &[],
+            &switched_out,
+        );
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].rebind_to, Some(None));
+        assert_eq!(
+            actions[0].notice,
+            Some(UiAudioDeviceNotice::AutoSwitched {
+                direction: UiAudioDeviceDirection::Output,
+                new_device: "USB Headset".to_owned(),
+                previous_device: Some("Speakers".to_owned()),
+            })
+        );
+
+        // 2. Pinned healthy device prompts without rebinding when OS default changes.
+        let back_to_speakers = vec![
+            dev("Speakers", true, AudioDeviceDirection::Output),
+            dev("USB Headset", false, AudioDeviceDirection::Output),
+        ];
+        let actions = state.evaluate(
+            &AudioDeviceChangeEvent {
+                direction: AudioDeviceDirection::Output,
+                kind: AudioDeviceChangeKind::DefaultChanged,
+                device_id: Some("Speakers".to_owned()),
+            },
+            None,
+            Some("USB Headset"),
+            &[],
+            &back_to_speakers,
+        );
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].rebind_to, None);
+        assert_eq!(
+            actions[0].notice,
+            Some(UiAudioDeviceNotice::DefaultChangedPrompt {
+                direction: UiAudioDeviceDirection::Output,
+                new_device: "Speakers".to_owned(),
+            })
+        );
+
+        // 3. Pinned device removed -> immediate fallback to live default + [OK] / [Audio Settings].
+        let only_speakers = vec![dev("Speakers", true, AudioDeviceDirection::Output)];
+        let actions = state.evaluate(
+            &AudioDeviceChangeEvent {
+                direction: AudioDeviceDirection::Output,
+                kind: AudioDeviceChangeKind::DevicesChanged,
+                device_id: Some("USB Headset".to_owned()),
+            },
+            None,
+            Some("USB Headset"),
+            &[],
+            &only_speakers,
+        );
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].rebind_to, Some(None));
+        assert_eq!(
+            actions[0].notice,
+            Some(UiAudioDeviceNotice::Fallback {
+                direction: UiAudioDeviceDirection::Output,
+                fallback_device: "Speakers".to_owned(),
+                missing_device: "USB Headset".to_owned(),
+            })
+        );
+
+        // 4. Prior pinned device returns -> offers [Switch back] / [Keep].
+        let actions = state.evaluate(
+            &AudioDeviceChangeEvent {
+                direction: AudioDeviceDirection::Output,
+                kind: AudioDeviceChangeKind::DevicesChanged,
+                device_id: Some("USB Headset".to_owned()),
+            },
+            None,
+            None,
+            &[],
+            &back_to_speakers,
+        );
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].rebind_to, None);
+        assert_eq!(
+            actions[0].notice,
+            Some(UiAudioDeviceNotice::PinnedReturned {
+                direction: UiAudioDeviceDirection::Output,
+                device_name: "USB Headset".to_owned(),
+            })
+        );
     }
 }

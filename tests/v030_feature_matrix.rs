@@ -1248,6 +1248,7 @@ async fn slice3_screenshare_audio_normalizer_options_and_rtc_actor_teardown() {
             Ok(CapturedScreenshareAudio {
                 frames: arx,
                 stopper: Some(Box::new(StubStopper)),
+                ended: None,
             })
         }
     }

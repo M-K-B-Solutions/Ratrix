@@ -991,6 +991,8 @@ pub struct UiRtcState {
     pub graphics_prefs: UiGraphicsPrefs,
     pub selected_audio_input: Option<String>,
     pub selected_audio_output: Option<String>,
+    pub noise_suppression_enabled: bool,
+    pub mic_input_gain: f32,
     pub capture_targets: Vec<UiCaptureTarget>,
     pub audio_targets: Vec<UiAppAudioTarget>,
     pub soundboard_master_volume: f32,
@@ -1022,6 +1024,8 @@ impl Default for UiRtcState {
             graphics_prefs: UiGraphicsPrefs::default(),
             selected_audio_input: None,
             selected_audio_output: None,
+            noise_suppression_enabled: true,
+            mic_input_gain: 1.0,
             capture_targets: Vec::new(),
             audio_targets: Vec::new(),
             soundboard_master_volume: DEFAULT_UI_SOUNDBOARD_VOLUME,
@@ -1463,6 +1467,8 @@ pub enum RtcViewCommand {
     SetMicMeterStreaming(bool),
     SetAudioInputDevice(Option<String>),
     SetAudioOutputDevice(Option<String>),
+    SetNoiseSuppressionEnabled(bool),
+    SetMicInputGain(f32),
     RefreshAudioDevices,
     ResetAudioDefaults,
     RefreshCaptureTargets,
@@ -1555,6 +1561,58 @@ impl RtcViewCommand {
     }
 }
 
+/// Direction of a local host audio device change notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UiAudioDeviceDirection {
+    Input,
+    Output,
+}
+
+impl UiAudioDeviceDirection {
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Input => "Microphone",
+            Self::Output => "Output",
+        }
+    }
+
+    #[inline]
+    pub const fn lower_label(self) -> &'static str {
+        match self {
+            Self::Input => "microphone",
+            Self::Output => "output",
+        }
+    }
+}
+
+/// Interactive bottom-right audio device / default / driver change notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiAudioDeviceNotice {
+    /// Following `System Default`: already rebound immediately to `new_device`.
+    AutoSwitched {
+        direction: UiAudioDeviceDirection,
+        new_device: String,
+        previous_device: Option<String>,
+    },
+    /// Specific device is pinned and still healthy while the OS default changed.
+    DefaultChangedPrompt {
+        direction: UiAudioDeviceDirection,
+        new_device: String,
+    },
+    /// Pinned device disappeared or errored; already fell back to `fallback_device`.
+    Fallback {
+        direction: UiAudioDeviceDirection,
+        fallback_device: String,
+        missing_device: String,
+    },
+    /// Previously missing pinned device reappeared.
+    PinnedReturned {
+        direction: UiAudioDeviceDirection,
+        device_name: String,
+    },
+}
+
 /// Events emitted from `crates/ratrix/src/rtc_host.rs` back into GPUI's foreground coordinator.
 pub enum RtcViewEvent {
     StateChanged(Arc<UiRtcState>),
@@ -1583,6 +1641,7 @@ pub enum RtcViewEvent {
         room_id: String,
         message: String,
     },
+    AudioDeviceNotice(UiAudioDeviceNotice),
     ErrorOccurred {
         scope: String,
         message: String,

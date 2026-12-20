@@ -137,6 +137,153 @@ pub fn stereo_to_mono(stereo: &[f32]) -> Result<Vec<f32>, MediaValidationError> 
     Ok(out)
 }
 
+/// Stateful stereo→mono folder for USB audio interfaces and headsets that route a mono mic onto
+/// only Left or Right (leaving the other channel near digital silence).
+///
+/// Naive `0.5 * (L + R)` drops single-sided mics by **-6 dB**. This folder tracks smoothed RMS
+/// energy for both channels with hysteresis so:
+/// - Balanced stereo uses standard `0.5 * (L + R)` (zero boost, zero pumping).
+/// - Left-only (R near silence) folds at full `1.0 * L`.
+/// - Right-only (L near silence) folds at full `1.0 * R`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StereoFoldMode {
+    Balanced,
+    LeftOnly,
+    RightOnly,
+}
+
+#[derive(Debug, Clone)]
+pub struct SmartStereoToMonoFolder {
+    mode: StereoFoldMode,
+    left_rms_ema: f32,
+    right_rms_ema: f32,
+    dominant_frames: u32,
+}
+
+impl Default for SmartStereoToMonoFolder {
+    fn default() -> Self {
+        Self {
+            mode: StereoFoldMode::Balanced,
+            left_rms_ema: 0.0,
+            right_rms_ema: 0.0,
+            dominant_frames: 0,
+        }
+    }
+}
+
+impl SmartStereoToMonoFolder {
+    /// Minimum RMS (~ -54 dBFS) before an active channel is considered non-silent.
+    const ACTIVE_RMS_FLOOR: f32 = 0.002;
+    /// Silent channel must be at least 18 dB quieter than the active channel to latch single-sided.
+    const SILENT_RATIO_ENTER: f32 = 0.125;
+    /// Silent channel must rise above -12 dB of the active channel to exit single-sided mode.
+    const SILENT_RATIO_EXIT: f32 = 0.25;
+    /// Consecutive chunks required before switching mode (prevents transient pumping).
+    const HYSTERESIS_CHUNKS: u32 = 6;
+
+    #[inline]
+    pub fn mode(&self) -> StereoFoldMode {
+        self.mode
+    }
+
+    /// Folds an interleaved stereo buffer into `out` (zero allocation when `out` is pre-sized).
+    pub fn fold_into(&mut self, stereo: &[f32], out: &mut Vec<f32>) {
+        out.clear();
+        let frame_count = stereo.len() / 2;
+        if frame_count == 0 {
+            return;
+        }
+        out.reserve(frame_count);
+
+        let mut l_sq = 0.0_f32;
+        let mut r_sq = 0.0_f32;
+        for pair in stereo.as_chunks::<2>().0 {
+            let l = if pair[0].is_finite() { pair[0] } else { 0.0 };
+            let r = if pair[1].is_finite() { pair[1] } else { 0.0 };
+            l_sq += l * l;
+            r_sq += r * r;
+        }
+        let l_rms = (l_sq / frame_count as f32).sqrt();
+        let r_rms = (r_sq / frame_count as f32).sqrt();
+
+        // Fast attack / smooth decay EMA.
+        let alpha = 0.35_f32;
+        self.left_rms_ema = alpha * l_rms + (1.0 - alpha) * self.left_rms_ema;
+        self.right_rms_ema = alpha * r_rms + (1.0 - alpha) * self.right_rms_ema;
+
+        let desired = self.desired_mode();
+        if desired == self.mode {
+            self.dominant_frames = 0;
+        } else {
+            self.dominant_frames = self.dominant_frames.saturating_add(1);
+            if self.dominant_frames >= Self::HYSTERESIS_CHUNKS {
+                self.mode = desired;
+                self.dominant_frames = 0;
+            }
+        }
+
+        let (lg, rg) = match self.mode {
+            StereoFoldMode::Balanced => (0.5_f32, 0.5_f32),
+            StereoFoldMode::LeftOnly => (1.0_f32, 0.0_f32),
+            StereoFoldMode::RightOnly => (0.0_f32, 1.0_f32),
+        };
+        for pair in stereo.as_chunks::<2>().0 {
+            let l = if pair[0].is_finite() { pair[0] } else { 0.0 };
+            let r = if pair[1].is_finite() { pair[1] } else { 0.0 };
+            out.push((l * lg + r * rg).clamp(-1.0, 1.0));
+        }
+    }
+
+    fn desired_mode(&self) -> StereoFoldMode {
+        let l = self.left_rms_ema;
+        let r = self.right_rms_ema;
+        match self.mode {
+            StereoFoldMode::Balanced => {
+                if l >= Self::ACTIVE_RMS_FLOOR && r <= l * Self::SILENT_RATIO_ENTER {
+                    StereoFoldMode::LeftOnly
+                } else if r >= Self::ACTIVE_RMS_FLOOR && l <= r * Self::SILENT_RATIO_ENTER {
+                    StereoFoldMode::RightOnly
+                } else {
+                    StereoFoldMode::Balanced
+                }
+            }
+            StereoFoldMode::LeftOnly => {
+                if r > l * Self::SILENT_RATIO_EXIT && r >= Self::ACTIVE_RMS_FLOOR {
+                    StereoFoldMode::Balanced
+                } else {
+                    StereoFoldMode::LeftOnly
+                }
+            }
+            StereoFoldMode::RightOnly => {
+                if l > r * Self::SILENT_RATIO_EXIT && l >= Self::ACTIVE_RMS_FLOOR {
+                    StereoFoldMode::Balanced
+                } else {
+                    StereoFoldMode::RightOnly
+                }
+            }
+        }
+    }
+}
+
+/// Applies gain with NaN sanitization and smooth soft-limiting into `[-1.0, 1.0]`.
+#[inline]
+pub fn apply_soft_limited_gain(sample: f32, gain: f32) -> f32 {
+    if !sample.is_finite() || !gain.is_finite() {
+        return 0.0;
+    }
+    let scaled = sample * gain;
+    const KNEE: f32 = 0.85;
+    let abs = scaled.abs();
+    if abs <= KNEE {
+        scaled
+    } else {
+        let excess = abs - KNEE;
+        let headroom = 1.0 - KNEE;
+        let compressed = KNEE + headroom * (excess / (excess + headroom));
+        compressed.copysign(scaled).clamp(-1.0, 1.0)
+    }
+}
+
 /// Downmixes or upmixes interleaved PCM with `src_channels` into interleaved stereo `f32`.
 ///
 /// - 1 channel -> duplicated `[L, L]`
@@ -572,5 +719,48 @@ mod tests {
         assert!((full.rms - 1.0).abs() < 1e-6);
         assert!((full.peak - 1.0).abs() < 1e-6);
         assert!(full.rms_dbfs.abs() < 1e-4);
+    }
+
+    #[test]
+    fn smart_stereo_folder_avoids_single_sided_drop_and_preserves_balanced_stereo() {
+        let mut out = Vec::new();
+
+        // 1. Left-only mic (R silent) stays at full amplitude after hysteresis (no -6 dB drop).
+        let mut folder = SmartStereoToMonoFolder::default();
+        let left_only: Vec<f32> = (0..480).flat_map(|_| [0.4_f32, 0.0_f32]).collect();
+        for _ in 0..8 {
+            folder.fold_into(&left_only, &mut out);
+        }
+        assert_eq!(folder.mode(), StereoFoldMode::LeftOnly);
+        assert!((out[0] - 0.4).abs() < 1e-4);
+
+        // 2. Right-only mic (L silent) latches RightOnly without -6 dB drop.
+        let mut r_folder = SmartStereoToMonoFolder::default();
+        let right_only: Vec<f32> = (0..480).flat_map(|_| [0.0_f32, 0.35_f32]).collect();
+        for _ in 0..8 {
+            r_folder.fold_into(&right_only, &mut out);
+        }
+        assert_eq!(r_folder.mode(), StereoFoldMode::RightOnly);
+        assert!((out[0] - 0.35).abs() < 1e-4);
+
+        // 3. Balanced stereo stays in Balanced mode using 0.5 * (L + R) with zero boost.
+        let mut b_folder = SmartStereoToMonoFolder::default();
+        let balanced: Vec<f32> = (0..480).flat_map(|_| [0.3_f32, 0.3_f32]).collect();
+        for _ in 0..8 {
+            b_folder.fold_into(&balanced, &mut out);
+        }
+        assert_eq!(b_folder.mode(), StereoFoldMode::Balanced);
+        assert!((out[0] - 0.3).abs() < 1e-4);
+    }
+
+    #[test]
+    fn soft_limited_gain_clamps_peaks_and_sanitizes_non_finite() {
+        assert_eq!(apply_soft_limited_gain(f32::NAN, 1.0), 0.0);
+        assert_eq!(apply_soft_limited_gain(0.5, f32::INFINITY), 0.0);
+        assert!((apply_soft_limited_gain(0.2, 2.0) - 0.4).abs() < 1e-6);
+        let loud = apply_soft_limited_gain(0.95, 4.0);
+        assert!(loud > 0.85 && loud <= 1.0);
+        let neg_loud = apply_soft_limited_gain(-0.95, 4.0);
+        assert!((-1.0..-0.85).contains(&neg_loud));
     }
 }

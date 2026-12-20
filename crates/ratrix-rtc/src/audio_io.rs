@@ -17,7 +17,7 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cpal::{
@@ -25,10 +25,11 @@ use cpal::{
     FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
 };
 use ratrix_media::{
-    convert_interleaved_channels, frame_channel, is_virtual_or_pseudo_audio_device,
-    normalize_audio_devices, resolve_preferred_or_fallback_device, AudioChannels,
-    AudioDeviceDirection, AudioDeviceInfo, FrameReceiver, FrameSender, LinearResampler,
-    RawAudioFrame, RecvTimeoutError, CANONICAL_AUDIO_SAMPLE_RATE_HZ, DEFAULT_AUDIO_QUEUE_CAPACITY,
+    apply_soft_limited_gain, convert_interleaved_channels, frame_channel,
+    is_virtual_or_pseudo_audio_device, normalize_audio_devices,
+    resolve_preferred_or_fallback_device, AudioChannels, AudioDeviceDirection, AudioDeviceInfo,
+    FrameReceiver, FrameSender, LinearResampler, RawAudioFrame, RecvTimeoutError,
+    SmartStereoToMonoFolder, CANONICAL_AUDIO_SAMPLE_RATE_HZ, DEFAULT_AUDIO_QUEUE_CAPACITY,
 };
 
 use crate::{
@@ -57,6 +58,61 @@ pub(crate) fn stream_reopen_backoff_ms(attempt: usize) -> u64 {
 
 /// Log the 1st xrun on a stream, then every Nth, so a glitchy device cannot flood the log.
 const XRUN_LOG_INTERVAL: u64 = 100;
+/// Number of xruns inside [`SUSTAINED_XRUN_WINDOW`] that escalate to a stream reopen.
+const SUSTAINED_XRUN_THRESHOLD: usize = 12;
+/// Sliding window for detecting sustained/wedged ALSA-over-PipeWire xrun storms.
+const SUSTAINED_XRUN_WINDOW: Duration = Duration::from_secs(3);
+/// Periodic stage level & counter telemetry interval (never logs per-callback).
+const AUDIO_STAGE_TELEMETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// If a playback/input callback stops advancing for this long while frames are flowing, recover.
+const CALLBACK_STALL_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Pure sliding-window tracker that ignores isolated transient xruns but escalates to stream
+/// recovery when sustained xruns indicate a wedged or misrouted backend stream.
+#[derive(Debug, Clone)]
+pub(crate) struct SustainedXrunTracker {
+    window: Duration,
+    threshold: usize,
+    window_start: Option<Instant>,
+    count_in_window: usize,
+}
+
+impl Default for SustainedXrunTracker {
+    fn default() -> Self {
+        Self::new(SUSTAINED_XRUN_THRESHOLD, SUSTAINED_XRUN_WINDOW)
+    }
+}
+
+impl SustainedXrunTracker {
+    pub(crate) fn new(threshold: usize, window: Duration) -> Self {
+        Self {
+            window,
+            threshold: threshold.max(1),
+            window_start: None,
+            count_in_window: 0,
+        }
+    }
+
+    /// Records one xrun at `now` and returns `true` when the sustained threshold is reached.
+    pub(crate) fn record_xrun(&mut self, now: Instant) -> bool {
+        match self.window_start {
+            Some(start) if now.saturating_duration_since(start) <= self.window => {
+                self.count_in_window = self.count_in_window.saturating_add(1);
+            }
+            _ => {
+                self.window_start = Some(now);
+                self.count_in_window = 1;
+            }
+        }
+        if self.count_in_window >= self.threshold {
+            self.window_start = None;
+            self.count_in_window = 0;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 #[inline]
 fn is_transient_cpal_xrun(kind: cpal::ErrorKind) -> bool {
@@ -96,11 +152,168 @@ pub(crate) fn flag_stream_error_unless_xrun(
     true
 }
 
-/// Shared audio input/output device preference (`None` = `"System Default"`).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+/// Escalating policy for active call streams: tolerates isolated xruns, recovers on fatal errors
+/// OR sustained xrun storms (`>= SUSTAINED_XRUN_THRESHOLD` in `SUSTAINED_XRUN_WINDOW`).
+pub(crate) fn flag_stream_error_on_fatal_or_sustained_xrun(
+    kind: cpal::ErrorKind,
+    direction: &'static str,
+    xruns: &AtomicU64,
+    sustained: &Mutex<SustainedXrunTracker>,
+    stream_errored: &AtomicBool,
+    now: Instant,
+) -> bool {
+    if is_transient_cpal_xrun(kind) {
+        let count = xruns.fetch_add(1, Ordering::Relaxed) + 1;
+        let escalated = sustained
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .record_xrun(now);
+        if escalated {
+            tracing::warn!(
+                direction,
+                count,
+                threshold = SUSTAINED_XRUN_THRESHOLD,
+                window_secs = SUSTAINED_XRUN_WINDOW.as_secs(),
+                "Sustained cpal audio stream xruns detected; scheduling stream recovery"
+            );
+            stream_errored.store(true, Ordering::Release);
+            return true;
+        }
+        if should_log_xrun(count) {
+            tracing::debug!(
+                direction,
+                count,
+                "cpal audio stream xrun; stream left running"
+            );
+        }
+        return false;
+    }
+    stream_errored.store(true, Ordering::Release);
+    true
+}
+
+#[inline]
+fn read_selected_input(selection: &Mutex<AudioDeviceSelection>) -> Option<String> {
+    selection
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .input_device
+        .clone()
+}
+
+#[inline]
+fn read_selected_output(selection: &Mutex<AudioDeviceSelection>) -> Option<String> {
+    selection
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .output_device
+        .clone()
+}
+
+/// Default microphone input gain multiplier (unity).
+pub const DEFAULT_MIC_INPUT_GAIN: f32 = 1.0;
+/// Minimum user-selectable microphone input gain multiplier.
+pub const MIC_INPUT_GAIN_MIN: f32 = 0.5;
+/// Maximum user-selectable microphone input gain multiplier.
+pub const MIC_INPUT_GAIN_MAX: f32 = 4.0;
+/// RNNoise (`nnnoiseless`) operates on `i16`-scaled `f32` samples in `[-32767.0, 32767.0]`.
+const RNNOISE_SCALE: f32 = 32_767.0;
+
+/// Sanitizes and clamps a microphone input gain multiplier into `[0.5, 4.0]`.
+#[inline]
+pub fn validate_mic_input_gain(gain: f32) -> f32 {
+    if !gain.is_finite() {
+        return DEFAULT_MIC_INPUT_GAIN;
+    }
+    gain.clamp(MIC_INPUT_GAIN_MIN, MIC_INPUT_GAIN_MAX)
+}
+
+#[inline]
+fn read_mic_dsp_settings(selection: &Mutex<AudioDeviceSelection>) -> (f32, bool) {
+    let guard = selection.lock().unwrap_or_else(|p| p.into_inner());
+    (
+        validate_mic_input_gain(guard.mic_input_gain),
+        guard.noise_suppression_enabled,
+    )
+}
+
+/// Shared audio input/output device and live mic DSP preferences (`None` = `"System Default"`).
+#[derive(Debug, Clone, PartialEq)]
 pub struct AudioDeviceSelection {
     pub input_device: Option<String>,
     pub output_device: Option<String>,
+    /// Pre-gate microphone input gain multiplier (`0.5..=4.0`, default `1.0`).
+    pub mic_input_gain: f32,
+    /// Built-in pure-Rust RNNoise (`nnnoiseless`) toggle (default `true`, zero reopen).
+    pub noise_suppression_enabled: bool,
+}
+
+impl Default for AudioDeviceSelection {
+    fn default() -> Self {
+        Self {
+            input_device: None,
+            output_device: None,
+            mic_input_gain: DEFAULT_MIC_INPUT_GAIN,
+            noise_suppression_enabled: true,
+        }
+    }
+}
+
+/// Pre-allocated microphone DSP pipeline (smart stereo fold, soft-limited gain, and boxed
+/// `nnnoiseless::DenoiseState`) — zero per-frame heap allocation in the capture worker.
+pub(crate) struct MicDspProcessor {
+    stereo_folder: SmartStereoToMonoFolder,
+    mono_scratch: Vec<f32>,
+    denoiser: Box<nnnoiseless::DenoiseState<'static>>,
+    rnnoise_in: Box<[f32; nnnoiseless::DenoiseState::FRAME_SIZE]>,
+    rnnoise_out: Box<[f32; nnnoiseless::DenoiseState::FRAME_SIZE]>,
+}
+
+impl MicDspProcessor {
+    pub(crate) fn new() -> Self {
+        Self {
+            stereo_folder: SmartStereoToMonoFolder::default(),
+            mono_scratch: Vec::with_capacity(CAPTURE_CHUNK_FRAMES_48K * 4),
+            denoiser: nnnoiseless::DenoiseState::new(),
+            rnnoise_in: Box::new([0.0; nnnoiseless::DenoiseState::FRAME_SIZE]),
+            rnnoise_out: Box::new([0.0; nnnoiseless::DenoiseState::FRAME_SIZE]),
+        }
+    }
+
+    pub(crate) fn fold_stereo_to_mono<'a>(&'a mut self, stereo: &[f32]) -> &'a [f32] {
+        self.stereo_folder.fold_into(stereo, &mut self.mono_scratch);
+        self.mono_scratch.as_slice()
+    }
+
+    /// Applies clamped soft-limited input gain and (when enabled on 480-sample 48 kHz mono chunks)
+    /// runs `nnnoiseless` RNNoise in place with NaN sanitization and peak clamping.
+    pub(crate) fn process_chunk_in_place(
+        &mut self,
+        samples: &mut [f32],
+        gain: f32,
+        noise_suppression_enabled: bool,
+    ) {
+        let clamped_gain = validate_mic_input_gain(gain);
+        for s in samples.iter_mut() {
+            *s = apply_soft_limited_gain(*s, clamped_gain);
+        }
+
+        if noise_suppression_enabled && samples.len() == nnnoiseless::DenoiseState::FRAME_SIZE {
+            for (dst, &src) in self.rnnoise_in.iter_mut().zip(samples.iter()) {
+                *dst = if src.is_finite() {
+                    (src * RNNOISE_SCALE).clamp(-RNNOISE_SCALE, RNNOISE_SCALE)
+                } else {
+                    0.0
+                };
+            }
+            let _vad = self
+                .denoiser
+                .process_frame(&mut *self.rnnoise_out, &*self.rnnoise_in);
+            for (dst, &src) in samples.iter_mut().zip(self.rnnoise_out.iter()) {
+                *dst = apply_soft_limited_gain(src / RNNOISE_SCALE, 1.0);
+            }
+        }
+    }
 }
 
 /// Production [`LocalAudioDevice`] using `cpal` (ALSA/PipeWire on Linux, WASAPI on Windows).
@@ -113,22 +326,6 @@ impl CpalAudioDevice {
     /// Creates a [`CpalAudioDevice`] backed by a shared runtime-updatable [`AudioDeviceSelection`].
     pub fn with_selection(selection: Arc<Mutex<AudioDeviceSelection>>) -> Self {
         Self { selection }
-    }
-
-    fn selected_input_name(&self) -> Option<String> {
-        self.selection
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .input_device
-            .clone()
-    }
-
-    fn selected_output_name(&self) -> Option<String> {
-        self.selection
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .output_device
-            .clone()
     }
 
     /// Enumerates selectable host input (microphone) and output (speaker/headset) audio devices
@@ -427,20 +624,44 @@ pub(crate) struct PlaybackRingReader {
     consumer: rtrb::Consumer<f32>,
     channels: usize,
     pre_roll_samples: usize,
+    max_pre_roll_samples: usize,
     priming: bool,
+    underruns: Arc<AtomicU64>,
+    callback_count: Arc<AtomicU64>,
 }
 
 impl PlaybackRingReader {
+    #[cfg(test)]
     pub(crate) fn new(consumer: rtrb::Consumer<f32>, sample_rate: u32, channels: usize) -> Self {
+        Self::with_counters(
+            consumer,
+            sample_rate,
+            channels,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        )
+    }
+
+    pub(crate) fn with_counters(
+        consumer: rtrb::Consumer<f32>,
+        sample_rate: u32,
+        channels: usize,
+        underruns: Arc<AtomicU64>,
+        callback_count: Arc<AtomicU64>,
+    ) -> Self {
         let ch = channels.max(1);
         let cap = consumer.buffer().capacity();
         let target_pre_roll = aligned_ring_samples(sample_rate, ch, PLAYBACK_PRE_ROLL_MS);
         let max_pre_roll = ((cap / 2) / ch) * ch;
+        let max_pre_roll_samples = max_pre_roll.max(ch);
         Self {
             consumer,
             channels: ch,
-            pre_roll_samples: target_pre_roll.min(max_pre_roll.max(ch)),
+            pre_roll_samples: target_pre_roll.min(max_pre_roll_samples),
+            max_pre_roll_samples,
             priming: true,
+            underruns,
+            callback_count,
         }
     }
 
@@ -461,6 +682,7 @@ impl PlaybackRingReader {
     where
         T: SizedSample + FromSample<f32>,
     {
+        self.callback_count.fetch_add(1, Ordering::Relaxed);
         let ch = self.channels;
         let aligned_dst = (dst.len() / ch) * ch;
         if aligned_dst == 0 {
@@ -470,11 +692,13 @@ impl PlaybackRingReader {
 
         let avail = self.consumer.slots();
         if self.priming {
-            if avail
-                < self
-                    .pre_roll_samples
-                    .min(aligned_dst.max(self.pre_roll_samples))
-            {
+            // Guard large hardware periods (>= 30 ms): require at least one full callback period
+            // (capped to half the ring) so we don't immediately underrun and re-prime in a loop.
+            let required = self
+                .pre_roll_samples
+                .max(aligned_dst)
+                .min(self.max_pre_roll_samples);
+            if avail < required {
                 dst.fill(T::EQUILIBRIUM);
                 return 0;
             }
@@ -512,6 +736,7 @@ impl PlaybackRingReader {
             dst[written..].fill(T::EQUILIBRIUM);
         }
         if written < aligned_dst {
+            self.underruns.fetch_add(1, Ordering::Relaxed);
             // Re-prime cleanly after an underrun so playback recovers a smooth cushion instead of
             // repeatedly outputting half-filled periods.
             self.priming = true;
@@ -588,7 +813,7 @@ impl LocalAudioDevice for CpalAudioDevice {
         &self,
         target_channels: AudioChannels,
     ) -> Result<LocalMicSession, RtcError> {
-        let preferred_input = self.selected_input_name();
+        let selection = Arc::clone(&self.selection);
         let (tx, rx) = frame_channel::<RawAudioFrame>(DEFAULT_AUDIO_QUEUE_CAPACITY);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop_flag);
@@ -597,7 +822,7 @@ impl LocalAudioDevice for CpalAudioDevice {
         let join = thread::Builder::new()
             .name("ratrix-audio-io-mic".to_owned())
             .spawn(move || {
-                run_mic_thread(tx, target_channels, preferred_input, stop_worker, init_tx);
+                run_mic_thread(tx, target_channels, selection, stop_worker, init_tx);
             })
             .map_err(|e| RtcError::AudioDevice(format!("failed spawning mic audio thread: {e}")))?;
 
@@ -624,7 +849,7 @@ impl LocalAudioDevice for CpalAudioDevice {
     }
 
     async fn start_playback_output(&self) -> Result<LocalPlaybackSession, RtcError> {
-        let preferred_output = self.selected_output_name();
+        let selection = Arc::clone(&self.selection);
         let (tx, rx) = frame_channel::<RawAudioFrame>(DEFAULT_AUDIO_QUEUE_CAPACITY);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop_flag);
@@ -635,13 +860,7 @@ impl LocalAudioDevice for CpalAudioDevice {
         let join = thread::Builder::new()
             .name("ratrix-audio-io-out".to_owned())
             .spawn(move || {
-                run_playback_thread(
-                    rx,
-                    preferred_output,
-                    stop_worker,
-                    output_muted_worker,
-                    init_tx,
-                );
+                run_playback_thread(rx, selection, stop_worker, output_muted_worker, init_tx);
             })
             .map_err(|e| {
                 RtcError::AudioDevice(format!("failed spawning playback audio thread: {e}"))
@@ -676,6 +895,9 @@ struct OpenedInputStream {
     consumer: rtrb::Consumer<f32>,
     src_channels: usize,
     src_rate: u32,
+    sample_format: SampleFormat,
+    xruns: Arc<AtomicU64>,
+    callback_count: Arc<AtomicU64>,
 }
 
 struct OpenedOutputStream {
@@ -683,7 +905,11 @@ struct OpenedOutputStream {
     producer: rtrb::Producer<f32>,
     dst_channels: usize,
     dst_rate: u32,
+    sample_format: SampleFormat,
     max_queued_samples: usize,
+    underruns: Arc<AtomicU64>,
+    xruns: Arc<AtomicU64>,
+    callback_count: Arc<AtomicU64>,
 }
 
 fn sleep_interruptible(stop_flag: &AtomicBool, total_ms: u64) -> bool {
@@ -715,6 +941,8 @@ fn try_open_input_device(
 
     let cap = aligned_ring_samples(src_rate, src_channels, RING_CAPACITY_MS);
     let (producer, consumer) = rtrb::RingBuffer::<f32>::new(cap);
+    let xruns = Arc::new(AtomicU64::new(0));
+    let callback_count = Arc::new(AtomicU64::new(0));
 
     let stream = build_typed_input_stream(
         device,
@@ -725,6 +953,8 @@ fn try_open_input_device(
         Arc::clone(stream_errored),
         Arc::clone(mic_worker_parked),
         worker_thread.clone(),
+        Arc::clone(&xruns),
+        Arc::clone(&callback_count),
     )?;
     stream
         .play()
@@ -734,6 +964,9 @@ fn try_open_input_device(
         consumer,
         src_channels,
         src_rate,
+        sample_format,
+        xruns,
+        callback_count,
     })
 }
 
@@ -766,6 +999,7 @@ fn open_input_stream_with_fallback(
                     selected = %dev_name,
                     sample_rate_hz = opened.src_rate,
                     channels = opened.src_channels,
+                    sample_format = ?opened.sample_format,
                     fallback = false,
                     "Opened audio input stream"
                 );
@@ -794,6 +1028,7 @@ fn open_input_stream_with_fallback(
                 selected = %dev_name,
                 sample_rate_hz = opened.src_rate,
                 channels = opened.src_channels,
+                sample_format = ?opened.sample_format,
                 fallback = true,
                 "Opened fallback System Default audio input stream"
             );
@@ -814,6 +1049,7 @@ fn open_input_stream_with_fallback(
             selected = %dev_name,
             sample_rate_hz = opened.src_rate,
             channels = opened.src_channels,
+            sample_format = ?opened.sample_format,
             fallback = true,
             "Opened enumerated fallback audio input stream"
         );
@@ -840,7 +1076,16 @@ fn try_open_output_device(
     let max_queued_samples =
         aligned_ring_samples(dst_rate, dst_channels, PLAYBACK_MAX_QUEUED_MS).min(cap);
     let (producer, consumer) = rtrb::RingBuffer::<f32>::new(cap);
-    let reader = PlaybackRingReader::new(consumer, dst_rate, dst_channels);
+    let underruns = Arc::new(AtomicU64::new(0));
+    let xruns = Arc::new(AtomicU64::new(0));
+    let callback_count = Arc::new(AtomicU64::new(0));
+    let reader = PlaybackRingReader::with_counters(
+        consumer,
+        dst_rate,
+        dst_channels,
+        Arc::clone(&underruns),
+        Arc::clone(&callback_count),
+    );
 
     let stream = build_typed_output_stream(
         device,
@@ -849,6 +1094,7 @@ fn try_open_output_device(
         reader,
         Arc::clone(output_muted),
         Arc::clone(stream_errored),
+        Arc::clone(&xruns),
     )?;
     stream
         .play()
@@ -858,7 +1104,11 @@ fn try_open_output_device(
         producer,
         dst_channels,
         dst_rate,
+        sample_format,
         max_queued_samples,
+        underruns,
+        xruns,
+        callback_count,
     })
 }
 
@@ -877,6 +1127,7 @@ fn open_output_stream_with_fallback(
                     selected = %dev_name,
                     sample_rate_hz = opened.dst_rate,
                     channels = opened.dst_channels,
+                    sample_format = ?opened.sample_format,
                     fallback = false,
                     "Opened audio output stream"
                 );
@@ -900,6 +1151,7 @@ fn open_output_stream_with_fallback(
                 selected = %dev_name,
                 sample_rate_hz = opened.dst_rate,
                 channels = opened.dst_channels,
+                sample_format = ?opened.sample_format,
                 fallback = true,
                 "Opened fallback System Default audio output stream"
             );
@@ -915,6 +1167,7 @@ fn open_output_stream_with_fallback(
             selected = %dev_name,
             sample_rate_hz = opened.dst_rate,
             channels = opened.dst_channels,
+            sample_format = ?opened.sample_format,
             fallback = true,
             "Opened enumerated fallback audio output stream"
         );
@@ -927,7 +1180,7 @@ fn open_output_stream_with_fallback(
 fn run_mic_thread(
     tx: FrameSender<RawAudioFrame>,
     target_channels: AudioChannels,
-    preferred_input: Option<String>,
+    selection: Arc<Mutex<AudioDeviceSelection>>,
     stop_flag: Arc<AtomicBool>,
     init_tx: flume::Sender<Result<(), String>>,
 ) {
@@ -936,9 +1189,10 @@ fn run_mic_thread(
     let mic_worker_parked = Arc::new(AtomicBool::new(false));
     let worker_thread = thread::current();
 
+    let initial_input = read_selected_input(&selection);
     let opened = match open_input_stream_with_fallback(
         &host,
-        preferred_input.as_deref(),
+        initial_input.as_deref(),
         &stream_errored,
         &mic_worker_parked,
         &worker_thread,
@@ -955,6 +1209,12 @@ fn run_mic_thread(
     let mut consumer = opened.consumer;
     let mut src_channels = opened.src_channels;
     let mut src_rate = opened.src_rate;
+    let mut xruns = opened.xruns;
+    let mut callback_count = opened.callback_count;
+    let mut last_cb_seen = 0u64;
+    let mut last_cb_progress = Instant::now();
+    let mut last_telemetry = Instant::now();
+    let mut logged_first_frame = false;
     let mut resampler =
         LinearResampler::new(target_channels, src_rate, CANONICAL_AUDIO_SAMPLE_RATE_HZ).ok();
     let pop_samples = ((src_rate as usize / 100).max(64)) * src_channels;
@@ -962,9 +1222,24 @@ fn run_mic_thread(
     let mut accum_48k =
         Vec::<f32>::with_capacity(CAPTURE_CHUNK_FRAMES_48K * target_channels.count() * 2);
     let chunk_len = CAPTURE_CHUNK_FRAMES_48K * target_channels.count();
+    let mut mic_dsp = MicDspProcessor::new();
     let mut ts_us = 0u64;
 
     while !stop_flag.load(Ordering::Acquire) && !tx.is_closed() {
+        let cb_now = callback_count.load(Ordering::Relaxed);
+        if cb_now != last_cb_seen {
+            last_cb_seen = cb_now;
+            last_cb_progress = Instant::now();
+        } else if last_cb_progress.elapsed() >= CALLBACK_STALL_TIMEOUT {
+            tracing::warn!(
+                callbacks = cb_now,
+                stall_ms = last_cb_progress.elapsed().as_millis() as u64,
+                "Input audio callback stalled; scheduling stream reopen"
+            );
+            last_cb_progress = Instant::now();
+            stream_errored.store(true, Ordering::Release);
+        }
+
         if stream_errored.swap(false, Ordering::AcqRel) {
             drop(stream.take());
             accum_48k.clear();
@@ -975,9 +1250,10 @@ fn run_mic_thread(
                 if !sleep_interruptible(&stop_flag, delay_ms) || tx.is_closed() {
                     break;
                 }
+                let live_input = read_selected_input(&selection);
                 match open_input_stream_with_fallback(
                     &host,
-                    preferred_input.as_deref(),
+                    live_input.as_deref(),
                     &stream_errored,
                     &mic_worker_parked,
                     &worker_thread,
@@ -985,9 +1261,11 @@ fn run_mic_thread(
                     Ok(o) => {
                         tracing::warn!(
                             attempt,
+                            requested = ?live_input,
                             src_channels = o.src_channels,
                             src_rate = o.src_rate,
-                            "Recovered input audio stream onto fallback device after stream error"
+                            sample_format = ?o.sample_format,
+                            "Recovered input audio stream after stream error"
                         );
                         reopened = Some(o);
                         break;
@@ -1005,6 +1283,10 @@ fn run_mic_thread(
                 Some(o) => {
                     src_channels = o.src_channels;
                     src_rate = o.src_rate;
+                    xruns = o.xruns;
+                    callback_count = o.callback_count;
+                    last_cb_seen = 0;
+                    last_cb_progress = Instant::now();
                     resampler = LinearResampler::new(
                         target_channels,
                         src_rate,
@@ -1030,6 +1312,19 @@ fn run_mic_thread(
             if src_rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ && src_channels == target_channels.count()
             {
                 accum_48k.extend_from_slice(&raw_scratch[..popped]);
+            } else if src_channels == 2 && target_channels == AudioChannels::Mono {
+                // Smart single-sided stereo→mono fold avoids -6 dB drop on L-only or R-only mics.
+                let folded = mic_dsp.fold_stereo_to_mono(&raw_scratch[..popped]);
+                if src_rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ {
+                    accum_48k.extend_from_slice(folded);
+                } else if let Some(r) = resampler.as_mut() {
+                    match r.process(folded) {
+                        Ok(resampled) => accum_48k.extend_from_slice(&resampled),
+                        Err(_) => accum_48k.extend_from_slice(folded),
+                    }
+                } else {
+                    accum_48k.extend_from_slice(folded);
+                }
             } else if let Ok(ch_converted) =
                 convert_interleaved_channels(&raw_scratch[..popped], src_channels, target_channels)
             {
@@ -1044,7 +1339,36 @@ fn run_mic_thread(
             }
 
             while accum_48k.len() >= chunk_len {
-                let pkt: Vec<f32> = accum_48k.drain(..chunk_len).collect();
+                let mut pkt: Vec<f32> = accum_48k.drain(..chunk_len).collect();
+                let (mic_gain, ns_enabled) = read_mic_dsp_settings(&selection);
+                mic_dsp.process_chunk_in_place(&mut pkt, mic_gain, ns_enabled);
+                if !logged_first_frame || last_telemetry.elapsed() >= AUDIO_STAGE_TELEMETRY_INTERVAL
+                {
+                    let lvl = ratrix_media::compute_audio_level(&pkt);
+                    if !logged_first_frame {
+                        tracing::info!(
+                            sample_rate_hz = src_rate,
+                            channels = src_channels,
+                            mic_gain,
+                            noise_suppression_enabled = ns_enabled,
+                            rms_dbfs = lvl.rms_dbfs,
+                            peak_dbfs = lvl.peak_dbfs,
+                            "First raw microphone frame captured"
+                        );
+                        logged_first_frame = true;
+                    } else {
+                        tracing::debug!(
+                            rms_dbfs = lvl.rms_dbfs,
+                            peak_dbfs = lvl.peak_dbfs,
+                            mic_gain,
+                            noise_suppression_enabled = ns_enabled,
+                            xruns = xruns.load(Ordering::Relaxed),
+                            callbacks = callback_count.load(Ordering::Relaxed),
+                            "Audio mic stage telemetry"
+                        );
+                    }
+                    last_telemetry = Instant::now();
+                }
                 if let Ok(frame) = RawAudioFrame::new_48khz(target_channels, pkt, ts_us) {
                     ts_us = ts_us.saturating_add(frame.duration_us());
                     if tx.send_drop_oldest(frame).is_err() {
@@ -1070,7 +1394,7 @@ fn run_mic_thread(
 
 fn run_playback_thread(
     rx: FrameReceiver<RawAudioFrame>,
-    preferred_output: Option<String>,
+    selection: Arc<Mutex<AudioDeviceSelection>>,
     stop_flag: Arc<AtomicBool>,
     output_muted: Arc<AtomicBool>,
     init_tx: flume::Sender<Result<(), String>>,
@@ -1078,9 +1402,10 @@ fn run_playback_thread(
     let host = cpal::default_host();
     let stream_errored = Arc::new(AtomicBool::new(false));
 
+    let initial_output = read_selected_output(&selection);
     let opened = match open_output_stream_with_fallback(
         &host,
-        preferred_output.as_deref(),
+        initial_output.as_deref(),
         &output_muted,
         &stream_errored,
     ) {
@@ -1097,6 +1422,19 @@ fn run_playback_thread(
     let mut dst_channels_usize = opened.dst_channels;
     let mut dst_rate = opened.dst_rate;
     let mut max_queued_samples = opened.max_queued_samples;
+    let mut underruns = opened.underruns;
+    let mut xruns = opened.xruns;
+    let mut callback_count = opened.callback_count;
+    let mut last_cb_seen = 0u64;
+    let mut last_cb_progress = Instant::now();
+    let mut last_telemetry = Instant::now();
+    let mut last_playback_level = ratrix_media::AudioLevel {
+        rms: 0.0,
+        peak: 0.0,
+        rms_dbfs: ratrix_media::SILENCE_DBFS,
+        peak_dbfs: ratrix_media::SILENCE_DBFS,
+    };
+    let mut frames_received_in_window = 0u64;
     let mut dst_layout = if dst_channels_usize == 1 {
         AudioChannels::Mono
     } else {
@@ -1107,6 +1445,22 @@ fn run_playback_thread(
     let mut expand_scratch = Vec::<f32>::new();
 
     while !stop_flag.load(Ordering::Acquire) {
+        let cb_now = callback_count.load(Ordering::Relaxed);
+        if cb_now != last_cb_seen {
+            last_cb_seen = cb_now;
+            last_cb_progress = Instant::now();
+        } else if frames_received_in_window > 0
+            && last_cb_progress.elapsed() >= CALLBACK_STALL_TIMEOUT
+        {
+            tracing::warn!(
+                callbacks = cb_now,
+                stall_ms = last_cb_progress.elapsed().as_millis() as u64,
+                "Output audio callback stalled while frames queued; scheduling stream reopen"
+            );
+            last_cb_progress = Instant::now();
+            stream_errored.store(true, Ordering::Release);
+        }
+
         if stream_errored.swap(false, Ordering::AcqRel) {
             drop(stream.take());
 
@@ -1116,18 +1470,21 @@ fn run_playback_thread(
                 if !sleep_interruptible(&stop_flag, delay_ms) {
                     break;
                 }
+                let live_output = read_selected_output(&selection);
                 match open_output_stream_with_fallback(
                     &host,
-                    preferred_output.as_deref(),
+                    live_output.as_deref(),
                     &output_muted,
                     &stream_errored,
                 ) {
                     Ok(o) => {
                         tracing::warn!(
                             attempt,
+                            requested = ?live_output,
                             dst_channels = o.dst_channels,
                             dst_rate = o.dst_rate,
-                            "Recovered output audio stream onto fallback device after stream error"
+                            sample_format = ?o.sample_format,
+                            "Recovered output audio stream after stream error"
                         );
                         reopened = Some(o);
                         break;
@@ -1146,6 +1503,11 @@ fn run_playback_thread(
                     dst_channels_usize = o.dst_channels;
                     dst_rate = o.dst_rate;
                     max_queued_samples = o.max_queued_samples;
+                    underruns = o.underruns;
+                    xruns = o.xruns;
+                    callback_count = o.callback_count;
+                    last_cb_seen = 0;
+                    last_cb_progress = Instant::now();
                     dst_layout = if dst_channels_usize == 1 {
                         AudioChannels::Mono
                     } else {
@@ -1184,6 +1546,7 @@ fn run_playback_thread(
                         Err(ratrix_media::TryRecvError::Empty) => break,
                     },
                 };
+                frames_received_in_window = frames_received_in_window.saturating_add(1);
                 if output_muted.load(Ordering::Acquire) {
                     continue;
                 }
@@ -1204,6 +1567,11 @@ fn run_playback_thread(
                 } else {
                     layout_samples
                 };
+
+                let lvl = ratrix_media::compute_audio_level(&resampled);
+                if lvl.peak >= last_playback_level.peak {
+                    last_playback_level = lvl;
+                }
 
                 if dst_channels_usize == dst_layout.count() {
                     let _ = push_frame_aligned_samples(
@@ -1235,6 +1603,27 @@ fn run_playback_thread(
                 }
             }
         }
+
+        if last_telemetry.elapsed() >= AUDIO_STAGE_TELEMETRY_INTERVAL {
+            tracing::debug!(
+                rms_dbfs = last_playback_level.rms_dbfs,
+                peak_dbfs = last_playback_level.peak_dbfs,
+                output_muted = output_muted.load(Ordering::Acquire),
+                underruns = underruns.load(Ordering::Relaxed),
+                xruns = xruns.load(Ordering::Relaxed),
+                callbacks = callback_count.load(Ordering::Relaxed),
+                frames_rx = frames_received_in_window,
+                "Audio playback stage telemetry"
+            );
+            last_telemetry = Instant::now();
+            frames_received_in_window = 0;
+            last_playback_level = ratrix_media::AudioLevel {
+                rms: 0.0,
+                peak: 0.0,
+                rms_dbfs: ratrix_media::SILENCE_DBFS,
+                peak_dbfs: ratrix_media::SILENCE_DBFS,
+            };
+        }
     }
 
     drop(stream.take());
@@ -1250,6 +1639,8 @@ fn build_typed_input_stream(
     stream_errored: Arc<AtomicBool>,
     mic_worker_parked: Arc<AtomicBool>,
     worker_thread: thread::Thread,
+    xruns: Arc<AtomicU64>,
+    callback_count: Arc<AtomicU64>,
 ) -> Result<Stream, String> {
     match sample_format {
         SampleFormat::F32 => build_input_for::<f32>(
@@ -1260,6 +1651,8 @@ fn build_typed_input_stream(
             stream_errored,
             mic_worker_parked,
             worker_thread,
+            xruns,
+            callback_count,
         ),
         SampleFormat::I16 => build_input_for::<i16>(
             device,
@@ -1269,6 +1662,8 @@ fn build_typed_input_stream(
             stream_errored,
             mic_worker_parked,
             worker_thread,
+            xruns,
+            callback_count,
         ),
         SampleFormat::I32 => build_input_for::<i32>(
             device,
@@ -1278,6 +1673,8 @@ fn build_typed_input_stream(
             stream_errored,
             mic_worker_parked,
             worker_thread,
+            xruns,
+            callback_count,
         ),
         SampleFormat::U16 => build_input_for::<u16>(
             device,
@@ -1287,11 +1684,14 @@ fn build_typed_input_stream(
             stream_errored,
             mic_worker_parked,
             worker_thread,
+            xruns,
+            callback_count,
         ),
         other => Err(format!("unsupported cpal input sample format: {other:?}")),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_input_for<T>(
     device: &cpal::Device,
     config: StreamConfig,
@@ -1300,18 +1700,21 @@ fn build_input_for<T>(
     stream_errored: Arc<AtomicBool>,
     mic_worker_parked: Arc<AtomicBool>,
     worker_thread: thread::Thread,
+    xruns: Arc<AtomicU64>,
+    callback_count: Arc<AtomicU64>,
 ) -> Result<Stream, String>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
     let ch = src_channels.max(1);
-    let xruns = AtomicU64::new(0);
+    let sustained = Mutex::new(SustainedXrunTracker::default());
     device
         .build_input_stream(
             config,
             move |data: &[T], _info| {
                 // Guard 3: Zero heap allocation, zero mutexes (wait-free SPSC ring buffer).
+                callback_count.fetch_add(1, Ordering::Relaxed);
                 let aligned = (data.len() / ch) * ch;
                 let to_write = ((aligned.min(producer.slots())) / ch) * ch;
                 if to_write == 0 {
@@ -1331,10 +1734,17 @@ where
                 }
             },
             move |err| {
-                if flag_stream_error_unless_xrun(err.kind(), "input", &xruns, &stream_errored) {
+                if flag_stream_error_on_fatal_or_sustained_xrun(
+                    err.kind(),
+                    "input",
+                    &xruns,
+                    &sustained,
+                    &stream_errored,
+                    Instant::now(),
+                ) {
                     tracing::warn!(
                         ?err,
-                        "cpal input audio stream error; scheduling fallback reopen"
+                        "cpal input audio stream error; scheduling live-selection reopen"
                     );
                 }
             },
@@ -1350,19 +1760,20 @@ fn build_typed_output_stream(
     reader: PlaybackRingReader,
     output_muted: Arc<AtomicBool>,
     stream_errored: Arc<AtomicBool>,
+    xruns: Arc<AtomicU64>,
 ) -> Result<Stream, String> {
     match sample_format {
         SampleFormat::F32 => {
-            build_output_for::<f32>(device, config, reader, output_muted, stream_errored)
+            build_output_for::<f32>(device, config, reader, output_muted, stream_errored, xruns)
         }
         SampleFormat::I16 => {
-            build_output_for::<i16>(device, config, reader, output_muted, stream_errored)
+            build_output_for::<i16>(device, config, reader, output_muted, stream_errored, xruns)
         }
         SampleFormat::I32 => {
-            build_output_for::<i32>(device, config, reader, output_muted, stream_errored)
+            build_output_for::<i32>(device, config, reader, output_muted, stream_errored, xruns)
         }
         SampleFormat::U16 => {
-            build_output_for::<u16>(device, config, reader, output_muted, stream_errored)
+            build_output_for::<u16>(device, config, reader, output_muted, stream_errored, xruns)
         }
         other => Err(format!("unsupported cpal output sample format: {other:?}")),
     }
@@ -1374,11 +1785,12 @@ fn build_output_for<T>(
     mut reader: PlaybackRingReader,
     output_muted: Arc<AtomicBool>,
     stream_errored: Arc<AtomicBool>,
+    xruns: Arc<AtomicU64>,
 ) -> Result<Stream, String>
 where
     T: SizedSample + FromSample<f32>,
 {
-    let xruns = AtomicU64::new(0);
+    let sustained = Mutex::new(SustainedXrunTracker::default());
     device
         .build_output_stream(
             config,
@@ -1392,10 +1804,17 @@ where
                 let _ = reader.fill_output(data);
             },
             move |err| {
-                if flag_stream_error_unless_xrun(err.kind(), "output", &xruns, &stream_errored) {
+                if flag_stream_error_on_fatal_or_sustained_xrun(
+                    err.kind(),
+                    "output",
+                    &xruns,
+                    &sustained,
+                    &stream_errored,
+                    Instant::now(),
+                ) {
                     tracing::warn!(
                         ?err,
-                        "cpal output audio stream error; scheduling fallback reopen"
+                        "cpal output audio stream error; scheduling live-selection reopen"
                     );
                 }
             },
@@ -1599,5 +2018,155 @@ mod tests {
         assert_eq!(out_i16[3], 0);
         assert!(out_i16[4] > 16_000 && out_i16[4] < 16_500);
         assert!(out_i16[5] < -16_000 && out_i16[5] > -16_500);
+    }
+
+    #[test]
+    fn sustained_xrun_tracker_escalates_in_window_and_resets_after_quiet_gap() {
+        use super::{
+            flag_stream_error_on_fatal_or_sustained_xrun, read_selected_input,
+            read_selected_output, AudioDeviceSelection, SustainedXrunTracker,
+            SUSTAINED_XRUN_THRESHOLD,
+        };
+        use std::sync::Mutex;
+
+        let base = Instant::now();
+        let xruns = AtomicU64::new(0);
+        let stream_errored = AtomicBool::new(false);
+        let sustained = Mutex::new(SustainedXrunTracker::default());
+
+        // Fewer than threshold inside window stays calm.
+        for i in 0..(SUSTAINED_XRUN_THRESHOLD - 1) {
+            assert!(!flag_stream_error_on_fatal_or_sustained_xrun(
+                ErrorKind::Xrun,
+                "output",
+                &xruns,
+                &sustained,
+                &stream_errored,
+                base + Duration::from_millis(i as u64 * 100),
+            ));
+        }
+        assert!(!stream_errored.load(Ordering::Acquire));
+
+        // Reaching threshold inside window escalates to stream reopen.
+        assert!(flag_stream_error_on_fatal_or_sustained_xrun(
+            ErrorKind::Xrun,
+            "output",
+            &xruns,
+            &sustained,
+            &stream_errored,
+            base + Duration::from_millis(1_500),
+        ));
+        assert!(stream_errored.load(Ordering::Acquire));
+
+        // Quiet gap resets the sliding window.
+        stream_errored.store(false, Ordering::Release);
+        assert!(!flag_stream_error_on_fatal_or_sustained_xrun(
+            ErrorKind::Xrun,
+            "output",
+            &xruns,
+            &sustained,
+            &stream_errored,
+            base + Duration::from_secs(10),
+        ));
+        assert!(!stream_errored.load(Ordering::Acquire));
+
+        // Live AudioDeviceSelection reflects runtime updates immediately on reopen.
+        let sel = Mutex::new(AudioDeviceSelection::default());
+        assert_eq!(read_selected_input(&sel), None);
+        assert_eq!(read_selected_output(&sel), None);
+        {
+            let mut g = sel.lock().unwrap();
+            g.input_device = Some("USB Mic".to_owned());
+            g.output_device = Some("Headset".to_owned());
+        }
+        assert_eq!(read_selected_input(&sel).as_deref(), Some("USB Mic"));
+        assert_eq!(read_selected_output(&sel).as_deref(), Some("Headset"));
+    }
+
+    #[test]
+    fn playback_ring_reader_primes_full_large_period_without_underrun_loop() {
+        let sample_rate = 48_000u32;
+        let channels = 2usize;
+        let cap = aligned_ring_samples(sample_rate, channels, RING_CAPACITY_MS);
+        let max_q = aligned_ring_samples(sample_rate, channels, PLAYBACK_MAX_QUEUED_MS);
+        let (mut prod, cons) = rtrb::RingBuffer::<f32>::new(cap);
+        let mut reader = PlaybackRingReader::new(cons, sample_rate, channels);
+
+        // Large 42.6 ms period (2048 frames = 4096 samples) > 30 ms pre-roll (2880 samples).
+        let large_period = vec![0.0_f32; 2048 * channels];
+        // Push only 32 ms (3072 samples) — enough for old 30 ms pre-roll, NOT enough for full period.
+        assert_eq!(
+            push_frame_aligned_samples(&mut prod, &vec![0.25_f32; 3072], channels, max_q),
+            3072
+        );
+        let mut out = large_period.clone();
+        assert_eq!(
+            reader.fill_output(&mut out),
+            0,
+            "must stay priming until full period ready"
+        );
+        assert!(reader.priming);
+
+        // Push another 15 ms (1440 samples) -> 4512 >= 4096 -> serves full clean period with zero underrun.
+        assert_eq!(
+            push_frame_aligned_samples(&mut prod, &vec![0.25_f32; 1440], channels, max_q),
+            1440
+        );
+        assert_eq!(reader.fill_output(&mut out), 4096);
+        assert!(!reader.priming);
+        assert_eq!(reader.underruns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn mic_input_gain_validation_clamps_and_sanitizes() {
+        use super::{validate_mic_input_gain, MIC_INPUT_GAIN_MAX, MIC_INPUT_GAIN_MIN};
+        assert_eq!(validate_mic_input_gain(f32::NAN), 1.0);
+        assert_eq!(validate_mic_input_gain(f32::INFINITY), 1.0);
+        assert_eq!(validate_mic_input_gain(0.05), MIC_INPUT_GAIN_MIN);
+        assert_eq!(validate_mic_input_gain(10.0), MIC_INPUT_GAIN_MAX);
+        assert_eq!(validate_mic_input_gain(2.5), 2.5);
+    }
+
+    #[test]
+    fn nnnoiseless_480_frame_denoiser_handles_silence_noise_peaks_and_bypass() {
+        let mut dsp = super::MicDspProcessor::new();
+        let n = nnnoiseless::DenoiseState::FRAME_SIZE;
+        assert_eq!(n, 480);
+
+        // 1. Silence stays near silence with zero NaNs.
+        let mut silence = vec![0.0_f32; n];
+        dsp.process_chunk_in_place(&mut silence, 1.0, true);
+        assert!(silence.iter().all(|s| s.is_finite() && s.abs() < 1e-3));
+
+        // 2. Synthetic steady white noise is attenuated by RNNoise once warmed up.
+        let mut state = 0x1234_5678u32;
+        let mut next_noise = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state as f32 / u32::MAX as f32) * 2.0 - 1.0) * 0.25
+        };
+        let mut raw_rms_last = 0.0_f32;
+        let mut out_rms_last = 0.0_f32;
+        for _ in 0..20 {
+            let mut buf: Vec<f32> = (0..n).map(|_| next_noise()).collect();
+            raw_rms_last = ratrix_media::compute_audio_level(&buf).rms;
+            dsp.process_chunk_in_place(&mut buf, 1.0, true);
+            assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            out_rms_last = ratrix_media::compute_audio_level(&buf).rms;
+        }
+        assert!(
+            out_rms_last < raw_rms_last,
+            "expected RNNoise to attenuate steady noise: raw={raw_rms_last} out={out_rms_last}"
+        );
+
+        // 3. Peak/NaN inputs remain finite and safely clamped.
+        let mut spikes = vec![2.5_f32; n];
+        spikes[0] = f32::NAN;
+        dsp.process_chunk_in_place(&mut spikes, 4.0, true);
+        assert!(spikes.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+
+        // 4. Bypass (ns_enabled = false) passes gained audio through untouched by RNNoise.
+        let mut bypass = vec![0.2_f32; n];
+        dsp.process_chunk_in_place(&mut bypass, 1.5, false);
+        assert!(bypass.iter().all(|&s| (s - 0.3).abs() < 1e-5));
     }
 }

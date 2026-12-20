@@ -254,7 +254,7 @@ pub fn render_participant_stream_control_row(
 ) -> AnyElement {
     let gain = participant.stream_gain(stream);
     let locally_muted = participant.is_stream_locally_muted(stream);
-    let slider_disabled = deafened;
+    let slider_disabled = deafened && stream == UiAudioStreamKind::Voice;
     let fill_frac = gain_to_slider_ratio(gain);
     let filled_count = ((fill_frac * PARTICIPANT_MIXER_SEGMENTS as f32).round() as usize)
         .min(PARTICIPANT_MIXER_SEGMENTS);
@@ -407,7 +407,7 @@ pub fn render_participant_stream_control_row(
                                 .font_family(typography::FONT_TABULAR_MONO)
                                 .text_size(px(typography::TEXT_XS))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(mono_rgb(if deafened {
+                                .text_color(mono_rgb(if slider_disabled {
                                     palette::TEXT_MUTED
                                 } else {
                                     palette::PURE_WHITE
@@ -555,7 +555,7 @@ pub fn render_participant_volume_mixer_popover(
             "pop-mix",
             participant,
             UiAudioStreamKind::ScreenshareAudio,
-            rtc.deafened,
+            false,
             shell.rtc_bridge(),
         )
     });

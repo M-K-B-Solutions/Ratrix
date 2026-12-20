@@ -1212,6 +1212,14 @@ impl ParticipantKeyRing {
         }
     }
 
+    /// Returns `true` when every stored remote key for `(user_id, device_id)` has already been
+    /// installed into the active LiveKit `KeyProvider`.
+    pub fn remote_keys_applied(&self, user_id: &str, device_id: &str) -> bool {
+        self.remote_keys
+            .get(&(user_id.to_owned(), device_id.to_owned()))
+            .is_some_and(|list| !list.is_empty() && list.iter().all(|k| k.applied_to_sfu))
+    }
+
     #[inline]
     pub fn peers_with_installed_keys(&self) -> usize {
         self.known_peers

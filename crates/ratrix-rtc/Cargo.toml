@@ -13,7 +13,7 @@ workspace = true
 default = ["livekit-transport", "matrix-signalling", "audio-io"]
 livekit-transport = ["dep:livekit", "dep:futures-util", "dep:rustls"]
 matrix-signalling = ["dep:matrix-sdk", "dep:reqwest", "dep:futures-util", "dep:rustls", "ratrix-core/sdk"]
-audio-io = ["dep:cpal", "dep:rtrb"]
+audio-io = ["dep:cpal", "dep:nnnoiseless", "dep:rtrb"]
 
 [dependencies]
 base64.workspace = true
@@ -23,6 +23,7 @@ futures-util = { workspace = true, optional = true }
 getrandom.workspace = true
 livekit = { workspace = true, optional = true }
 matrix-sdk = { workspace = true, optional = true }
+nnnoiseless = { workspace = true, optional = true }
 ratrix-core.workspace = true
 ratrix-media.workspace = true
 reqwest = { workspace = true, optional = true }

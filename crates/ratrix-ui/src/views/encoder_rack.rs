@@ -102,6 +102,22 @@ pub struct EncoderRackFormState {
     pub validation_error: Option<String>,
 }
 
+/// Builds the default pre-share [`UiScreenshareConfig`] draft for the Encoder Rack.
+///
+/// Matches [`UiScreenshareConfig::default()`] by enabling system audio capture by default.
+pub fn default_screenshare_draft(
+    default_encoder: Option<UiEncoderBackend>,
+    default_codec: Option<UiVideoCodec>,
+) -> UiScreenshareConfig {
+    UiScreenshareConfig {
+        codec: default_codec.unwrap_or(UiVideoCodec::H264),
+        preferred_backend: default_encoder,
+        simulcast: false,
+        include_system_audio: true,
+        ..Default::default()
+    }
+}
+
 impl EncoderRackFormState {
     pub fn new(
         default_encoder: Option<UiEncoderBackend>,
@@ -109,13 +125,7 @@ impl EncoderRackFormState {
         hardware: &UiHardwareCapabilities,
         cx: &mut Context<RatrixShell>,
     ) -> Self {
-        let mut draft = UiScreenshareConfig {
-            codec: default_codec.unwrap_or(UiVideoCodec::H264),
-            preferred_backend: default_encoder,
-            simulcast: false,
-            include_system_audio: false,
-            ..Default::default()
-        };
+        let mut draft = default_screenshare_draft(default_encoder, default_codec);
         coerce_draft_for_hardware(&mut draft, hardware);
 
         let initial_kbps = (draft.max_bitrate_bps / 1_000).to_string();
@@ -950,7 +960,7 @@ fn render_mixer_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                     &format!("rack-mix-{}", p.participant_id),
                     p,
                     UiAudioStreamKind::ScreenshareAudio,
-                    rtc.deafened,
+                    false,
                     shell.rtc_bridge(),
                 )
             });
@@ -1247,6 +1257,24 @@ mod tests {
             .expect("hw av1 encoder present");
         assert!(active.is_hardware);
         assert_eq!(active.backend, UiEncoderBackend::Nvenc);
+    }
+
+    #[test]
+    fn default_screenshare_draft_enables_system_audio() {
+        let draft = default_screenshare_draft(None, None);
+        assert!(draft.include_system_audio);
+        assert!(!draft.simulcast);
+        assert_eq!(draft.codec, UiVideoCodec::H264);
+        assert_eq!(
+            pre_share_system_audio_label(draft.include_system_audio),
+            "[SYSTEM AUDIO: ON]"
+        );
+
+        let custom =
+            default_screenshare_draft(Some(UiEncoderBackend::Software), Some(UiVideoCodec::Vp8));
+        assert!(custom.include_system_audio);
+        assert_eq!(custom.preferred_backend, Some(UiEncoderBackend::Software));
+        assert_eq!(custom.codec, UiVideoCodec::Vp8);
     }
 
     #[test]

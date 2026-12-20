@@ -148,12 +148,21 @@ where
 }
 
 fn main() {
+    // Cap glibc dynamic malloc arenas before any threads spawn (respects explicit MALLOC_ARENA_MAX).
+    #[cfg(target_os = "linux")]
+    let _arena_capped = ratrix_media::configure_glibc_arena_limit();
+
     if let CliAction::PrintVersion(version_line) = resolve_cli_action(std::env::args()) {
         println!("{version_line}");
         return;
     }
 
     let session_log_paths = ratrix::logging::init_tracing();
+    #[cfg(target_os = "linux")]
+    tracing::debug!(
+        arena_cap_applied = _arena_capped,
+        "Configured Linux glibc malloc arena limit"
+    );
 
     // P01 T1-2: on proprietary-NVIDIA-only Linux systems, pin glvnd to the NVIDIA EGL
     // vendor before any thread exists, so GPUI's wgpu GL backend never maps Mesa EGL/libLLVM.

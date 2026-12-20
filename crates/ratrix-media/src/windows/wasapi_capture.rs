@@ -128,6 +128,7 @@ impl AppAudioCaptureSource for WindowsAppAudioCapture {
         req: AppAudioCaptureRequest,
     ) -> Result<AudioCaptureSession, MediaError> {
         let (frame_tx, frame_rx) = try_frame_channel(req.queue_capacity)?;
+        let (ended_tx, ended_rx) = flume::bounded(1);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_thread = Arc::clone(&stop_flag);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
@@ -142,6 +143,7 @@ impl AppAudioCaptureSource for WindowsAppAudioCapture {
                     target_clone,
                     dst_channels,
                     frame_tx,
+                    ended_tx,
                     stop_flag_thread,
                     ready_tx,
                 );
@@ -182,7 +184,8 @@ impl AppAudioCaptureSource for WindowsAppAudioCapture {
                 stop_flag,
                 join_handle: Mutex::new(Some(join_handle)),
             }),
-        ))
+        )
+        .with_ended_receiver(ended_rx))
     }
 }
 
@@ -232,6 +235,7 @@ fn run_wasapi_loop(
     target: AppAudioTarget,
     dst_channels: AudioChannels,
     frame_tx: FrameSender<RawAudioFrame>,
+    ended_tx: flume::Sender<Option<String>>,
     stop_flag: Arc<AtomicBool>,
     ready_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
 ) {
@@ -285,57 +289,104 @@ fn run_wasapi_loop(
             return;
         }
         AppAudioTarget::SystemLoopback => {
-            let enumerator = match DeviceEnumerator::new() {
-                Ok(e) => e,
-                Err(err) => {
-                    let _ = ready_tx.send(Err(format!("WASAPI DeviceEnumerator failed: {err}")));
-                    return;
-                }
-            };
-            let device = match enumerator.get_default_device(Direction::Render) {
-                Ok(d) => d,
-                Err(err) => {
-                    let _ = ready_tx.send(Err(format!(
-                        "WASAPI default render endpoint unavailable: {err}"
-                    )));
-                    return;
-                }
-            };
-            let mut client = match device.get_iaudioclient() {
-                Ok(c) => c,
-                Err(err) => {
-                    let _ = ready_tx.send(Err(format!("WASAPI get_iaudioclient failed: {err}")));
-                    return;
-                }
-            };
-            let mix_format = match client.get_mixformat() {
-                Ok(f) => f,
-                Err(err) => {
-                    let _ = ready_tx.send(Err(format!("WASAPI get_mixformat failed: {err}")));
-                    return;
-                }
-            };
-            let src_rate = mix_format.get_samplespersec();
-            let src_channels = mix_format.get_nchannels() as usize;
+            // Prefer `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` (`include_process_tree=false`)
+            // so Ratrix's own playback never echoes back during screenshare. Do NOT call
+            // `get_mixformat()` / `is_format_supported()` on process loopback clients.
+            let self_pid = std::process::id();
             let desired = WaveFormat::new(
                 32,
                 32,
                 SampleType::Float,
-                src_rate as usize,
-                src_channels,
+                CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize,
+                dst_channels.count(),
                 None,
             );
             let mode = StreamMode::EventsShared {
                 autoconvert: true,
                 buffer_duration_hns: 200_000,
             };
-            if let Err(err) = client.initialize_client(&desired, Direction::Capture, mode, None) {
-                let _ = ready_tx.send(Err(format!(
-                    "WASAPI system loopback initialize_client failed: {err}"
-                )));
-                return;
+            let excluded_setup = AudioClient::new_application_loopback_client(self_pid, false)
+                .and_then(|mut client| {
+                    client
+                        .initialize_client(&desired, Direction::Capture, mode, None)
+                        .map(|()| (client, CANONICAL_AUDIO_SAMPLE_RATE_HZ, dst_channels.count()))
+                });
+
+            match excluded_setup {
+                Ok(pair) => {
+                    tracing::info!(
+                        self_pid,
+                        "WASAPI echo-free SystemLoopback initialized (PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE)"
+                    );
+                    pair
+                }
+                Err(exclude_err) => {
+                    tracing::warn!(
+                        %exclude_err,
+                        self_pid,
+                        "WASAPI self-process-tree exclusion unavailable (requires Windows 10 build 20348+); falling back to default render loopback"
+                    );
+                    let enumerator = match DeviceEnumerator::new() {
+                        Ok(e) => e,
+                        Err(err) => {
+                            let _ = ready_tx
+                                .send(Err(format!("WASAPI DeviceEnumerator failed: {err}")));
+                            return;
+                        }
+                    };
+                    let device = match enumerator.get_default_device(Direction::Render) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(format!(
+                                "WASAPI default render endpoint unavailable: {err}"
+                            )));
+                            return;
+                        }
+                    };
+                    let mut client = match device.get_iaudioclient() {
+                        Ok(c) => c,
+                        Err(err) => {
+                            let _ = ready_tx
+                                .send(Err(format!("WASAPI get_iaudioclient failed: {err}")));
+                            return;
+                        }
+                    };
+                    let mix_format = match client.get_mixformat() {
+                        Ok(f) => f,
+                        Err(err) => {
+                            let _ =
+                                ready_tx.send(Err(format!("WASAPI get_mixformat failed: {err}")));
+                            return;
+                        }
+                    };
+                    let src_rate = mix_format.get_samplespersec();
+                    let src_channels = mix_format.get_nchannels() as usize;
+                    let fallback_desired = WaveFormat::new(
+                        32,
+                        32,
+                        SampleType::Float,
+                        src_rate as usize,
+                        src_channels,
+                        None,
+                    );
+                    let fallback_mode = StreamMode::EventsShared {
+                        autoconvert: true,
+                        buffer_duration_hns: 200_000,
+                    };
+                    if let Err(err) = client.initialize_client(
+                        &fallback_desired,
+                        Direction::Capture,
+                        fallback_mode,
+                        None,
+                    ) {
+                        let _ = ready_tx.send(Err(format!(
+                            "WASAPI system loopback initialize_client failed: {err}"
+                        )));
+                        return;
+                    }
+                    (client, src_rate, src_channels)
+                }
             }
-            (client, src_rate, src_channels)
         }
     };
 
@@ -368,6 +419,7 @@ fn run_wasapi_loop(
     let _ = ready_tx.send(Ok(()));
 
     let mut deque: VecDeque<u8> = VecDeque::with_capacity(16_384);
+    let mut consecutive_errors = 0u32;
     while !stop_flag.load(Ordering::Acquire) && !frame_tx.is_closed() {
         let _ = event_handle.wait_for_event(50);
         if stop_flag.load(Ordering::Acquire) || frame_tx.is_closed() {
@@ -375,12 +427,18 @@ fn run_wasapi_loop(
         }
 
         deque.clear();
-        if capture_client
-            .read_from_device_to_deque(&mut deque)
-            .is_err()
-        {
+        if let Err(err) = capture_client.read_from_device_to_deque(&mut deque) {
+            consecutive_errors = consecutive_errors.saturating_add(1);
+            if consecutive_errors >= 20 {
+                tracing::warn!(%err, "WASAPI loopback capture failed repeatedly; ending session");
+                if !stop_flag.load(Ordering::Acquire) {
+                    let _ = ended_tx.try_send(Some(format!("WASAPI loopback error: {err}")));
+                }
+                break;
+            }
             continue;
         }
+        consecutive_errors = 0;
         if deque.is_empty() {
             continue;
         }

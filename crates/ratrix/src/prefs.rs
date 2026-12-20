@@ -44,6 +44,14 @@ fn default_minimize_to_tray_on_close() -> bool {
     true
 }
 
+fn default_noise_suppression_enabled() -> bool {
+    true
+}
+
+fn default_mic_input_gain() -> f32 {
+    ratrix_rtc::DEFAULT_MIC_INPUT_GAIN
+}
+
 /// Persisted per-user Voice & ScreenshareAudio gain and local-mute state.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PersistedParticipantVolume {
@@ -146,6 +154,12 @@ pub struct PersistedRtcPrefs {
     pub minimize_to_tray_on_close: bool,
     #[serde(default)]
     pub minimize_to_tray_default_on_migrated: bool,
+    #[serde(default = "default_noise_suppression_enabled")]
+    pub noise_suppression_enabled: bool,
+    #[serde(default)]
+    pub noise_suppression_default_on_migrated: bool,
+    #[serde(default = "default_mic_input_gain")]
+    pub mic_input_gain: f32,
 }
 
 impl Default for PersistedRtcPrefs {
@@ -169,6 +183,9 @@ impl Default for PersistedRtcPrefs {
             auto_check_updates: true,
             minimize_to_tray_on_close: true,
             minimize_to_tray_default_on_migrated: true,
+            noise_suppression_enabled: true,
+            noise_suppression_default_on_migrated: true,
+            mic_input_gain: ratrix_rtc::DEFAULT_MIC_INPUT_GAIN,
         }
     }
 }
@@ -306,15 +323,35 @@ impl PersistedRtcPrefs {
         true
     }
 
-    /// Resets audio input/output devices, voice profile/mode, PTT shortcut, and soundboard master
-    /// volume back to defaults while preserving GPU/encoder prefs, `room_drafts`, and per-user
-    /// mixer overrides/mutes.
+    /// One-time v0.4.2 migration: enables built-in pure-Rust RNNoise (`nnnoiseless`) by default
+    /// for installs whose `rtc_prefs.json` predates `noise_suppression_default_on_migrated`,
+    /// preserving explicit opt-outs afterwards.
+    pub fn migrate_noise_suppression_default(&mut self) -> bool {
+        if self.noise_suppression_default_on_migrated {
+            return false;
+        }
+        self.noise_suppression_enabled = true;
+        self.noise_suppression_default_on_migrated = true;
+        true
+    }
+
+    /// Clamps persisted `mic_input_gain` into `[0.5, 4.0]` (non-finite -> `1.0`).
+    pub fn sanitize_mic_input_gain(&mut self) {
+        self.mic_input_gain = ratrix_rtc::validate_mic_input_gain(self.mic_input_gain);
+    }
+
+    /// Resets audio input/output devices, voice profile/mode, PTT shortcut, noise suppression,
+    /// mic input gain, and soundboard master volume back to defaults while preserving GPU/encoder
+    /// prefs, `room_drafts`, and per-user mixer overrides/mutes.
     pub fn reset_audio_defaults(&mut self) {
         self.voice_profile = VoiceProfile::default();
         self.voice_input_mode = VoiceInputMode::default();
         self.ptt_preferred_trigger = None;
         self.selected_audio_input = None;
         self.selected_audio_output = None;
+        self.noise_suppression_enabled = true;
+        self.noise_suppression_default_on_migrated = true;
+        self.mic_input_gain = ratrix_rtc::DEFAULT_MIC_INPUT_GAIN;
         self.soundboard_master_volume = DEFAULT_SOUNDBOARD_MASTER_VOLUME;
     }
 }
@@ -335,9 +372,12 @@ pub fn load_rtc_prefs(store_dir: &Path) -> PersistedRtcPrefs {
         Ok(mut prefs) => {
             prefs.sanitize_participant_volumes();
             prefs.sanitize_room_drafts();
-            if prefs.migrate_minimize_to_tray_default() {
+            prefs.sanitize_mic_input_gain();
+            let migrated_tray = prefs.migrate_minimize_to_tray_default();
+            let migrated_ns = prefs.migrate_noise_suppression_default();
+            if migrated_tray || migrated_ns {
                 if let Err(err) = save_rtc_prefs(store_dir, &prefs) {
-                    tracing::warn!(%err, path = %path.display(), "Failed persisting minimize_to_tray default migration");
+                    tracing::warn!(%err, path = %path.display(), "Failed persisting default migration");
                 }
             }
             prefs
@@ -643,6 +683,9 @@ mod tests {
             auto_check_updates: false,
             minimize_to_tray_on_close: false,
             minimize_to_tray_default_on_migrated: true,
+            noise_suppression_enabled: false,
+            noise_suppression_default_on_migrated: true,
+            mic_input_gain: 1.5,
         };
 
         save_rtc_prefs(dir.path(), &saved).expect("save prefs");
@@ -1007,6 +1050,9 @@ mod tests {
             auto_check_updates: true,
             minimize_to_tray_on_close: true,
             minimize_to_tray_default_on_migrated: true,
+            noise_suppression_enabled: true,
+            noise_suppression_default_on_migrated: true,
+            mic_input_gain: ratrix_rtc::DEFAULT_MIC_INPUT_GAIN,
         };
 
         prefs.reset_audio_defaults();
@@ -1031,5 +1077,47 @@ mod tests {
         );
         assert_eq!(prefs.participant_volumes.len(), 1);
         assert_eq!(prefs.room_drafts.len(), 1);
+    }
+
+    #[test]
+    fn noise_suppression_default_on_migration_and_mic_input_gain_clamping() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Fresh default enables RNNoise and sets unity mic gain.
+        let fresh = PersistedRtcPrefs::default();
+        assert!(fresh.noise_suppression_enabled);
+        assert!(fresh.noise_suppression_default_on_migrated);
+        assert_eq!(fresh.mic_input_gain, ratrix_rtc::DEFAULT_MIC_INPUT_GAIN);
+
+        // 2. Legacy prefs lacking migration flag migrate once to true and clamp mic_input_gain.
+        let legacy_json = serde_json::json!({
+            "noise_suppression_enabled": false,
+            "mic_input_gain": 99.0
+        });
+        fs::write(
+            rtc_prefs_path(dir.path()),
+            serde_json::to_vec(&legacy_json).unwrap(),
+        )
+        .unwrap();
+        let migrated = load_rtc_prefs(dir.path());
+        assert!(migrated.noise_suppression_enabled);
+        assert!(migrated.noise_suppression_default_on_migrated);
+        assert_eq!(migrated.mic_input_gain, ratrix_rtc::MIC_INPUT_GAIN_MAX);
+
+        // 3. Explicit opt-out after migration is preserved across reloads.
+        let opt_out_json = serde_json::json!({
+            "noise_suppression_enabled": false,
+            "noise_suppression_default_on_migrated": true,
+            "mic_input_gain": 0.1
+        });
+        fs::write(
+            rtc_prefs_path(dir.path()),
+            serde_json::to_vec(&opt_out_json).unwrap(),
+        )
+        .unwrap();
+        let opt_out = load_rtc_prefs(dir.path());
+        assert!(!opt_out.noise_suppression_enabled);
+        assert!(opt_out.noise_suppression_default_on_migrated);
+        assert_eq!(opt_out.mic_input_gain, ratrix_rtc::MIC_INPUT_GAIN_MIN);
     }
 }

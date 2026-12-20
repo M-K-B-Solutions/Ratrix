@@ -709,6 +709,173 @@ pub const fn compute_loading_toast_bottom_offset(
     }
 }
 
+/// Auto-dismiss deadline for interactive bottom-right audio device change toasts.
+pub const AUDIO_DEVICE_TOAST_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Semantic actions surfaced by [`UiAudioDeviceNotice`] toast buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioDeviceToastAction {
+    Primary,
+    Secondary,
+}
+
+/// Pure UI state for the interactive bottom-right audio device change toast.
+///
+/// Tracks a monotonic generation counter so stale 12 s auto-dismiss timers never clear a newer
+/// notification or re-fire after an explicit button click.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudioDeviceToastState {
+    pub notice: Option<crate::rtc_bridge::UiAudioDeviceNotice>,
+    pub generation: u64,
+}
+
+impl AudioDeviceToastState {
+    pub fn show(&mut self, notice: crate::rtc_bridge::UiAudioDeviceNotice) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.notice = Some(notice);
+        self.generation
+    }
+
+    pub fn dismiss(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.notice = None;
+    }
+
+    pub fn expire_if_generation(&mut self, generation: u64) -> bool {
+        if self.generation == generation && self.notice.is_some() {
+            self.notice = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeviceToastCopy {
+    pub message: String,
+    pub primary_label: &'static str,
+    pub secondary_label: &'static str,
+}
+
+/// Formats the message and button labels for each [`UiAudioDeviceNotice`] variant.
+pub fn audio_device_toast_copy(
+    notice: &crate::rtc_bridge::UiAudioDeviceNotice,
+) -> AudioDeviceToastCopy {
+    use crate::rtc_bridge::UiAudioDeviceNotice;
+    match notice {
+        UiAudioDeviceNotice::AutoSwitched {
+            direction,
+            new_device,
+            ..
+        } => AudioDeviceToastCopy {
+            message: format!("{} switched to {new_device}", direction.label()),
+            primary_label: "Keep",
+            secondary_label: "Revert",
+        },
+        UiAudioDeviceNotice::DefaultChangedPrompt {
+            direction,
+            new_device,
+        } => AudioDeviceToastCopy {
+            message: format!(
+                "Default {} changed to {new_device}",
+                direction.lower_label()
+            ),
+            primary_label: "Switch",
+            secondary_label: "Keep",
+        },
+        UiAudioDeviceNotice::Fallback {
+            direction,
+            fallback_device,
+            missing_device,
+        } => AudioDeviceToastCopy {
+            message: format!(
+                "{} '{missing_device}' unavailable; using {fallback_device}",
+                direction.label()
+            ),
+            primary_label: "OK",
+            secondary_label: "Audio Settings",
+        },
+        UiAudioDeviceNotice::PinnedReturned {
+            direction,
+            device_name,
+        } => AudioDeviceToastCopy {
+            message: format!("{} '{device_name}' is available again", direction.label()),
+            primary_label: "Switch back",
+            secondary_label: "Keep",
+        },
+    }
+}
+
+/// Outcome of clicking a button on the bottom-right audio device toast.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AudioDeviceToastEffect {
+    DismissOnly,
+    Dispatch(RtcViewCommand),
+    OpenAudioSettings,
+}
+
+/// Pure reducer mapping a toast button click into its side effect without mutating GPUI state.
+pub fn resolve_audio_device_toast_effect(
+    notice: &crate::rtc_bridge::UiAudioDeviceNotice,
+    action: AudioDeviceToastAction,
+) -> AudioDeviceToastEffect {
+    use crate::rtc_bridge::{UiAudioDeviceDirection, UiAudioDeviceNotice};
+    let set_cmd = |direction: UiAudioDeviceDirection, target: Option<String>| match direction {
+        UiAudioDeviceDirection::Input => RtcViewCommand::SetAudioInputDevice(target),
+        UiAudioDeviceDirection::Output => RtcViewCommand::SetAudioOutputDevice(target),
+    };
+    match (notice, action) {
+        (UiAudioDeviceNotice::AutoSwitched { .. }, AudioDeviceToastAction::Primary) => {
+            AudioDeviceToastEffect::DismissOnly
+        }
+        (
+            UiAudioDeviceNotice::AutoSwitched {
+                direction,
+                previous_device,
+                ..
+            },
+            AudioDeviceToastAction::Secondary,
+        ) => {
+            if let Some(prev) = previous_device
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                AudioDeviceToastEffect::Dispatch(set_cmd(*direction, Some(prev.to_owned())))
+            } else {
+                AudioDeviceToastEffect::DismissOnly
+            }
+        }
+        (
+            UiAudioDeviceNotice::DefaultChangedPrompt {
+                direction,
+                new_device,
+            },
+            AudioDeviceToastAction::Primary,
+        ) => AudioDeviceToastEffect::Dispatch(set_cmd(*direction, Some(new_device.clone()))),
+        (UiAudioDeviceNotice::DefaultChangedPrompt { .. }, AudioDeviceToastAction::Secondary) => {
+            AudioDeviceToastEffect::DismissOnly
+        }
+        (UiAudioDeviceNotice::Fallback { .. }, AudioDeviceToastAction::Primary) => {
+            AudioDeviceToastEffect::DismissOnly
+        }
+        (UiAudioDeviceNotice::Fallback { .. }, AudioDeviceToastAction::Secondary) => {
+            AudioDeviceToastEffect::OpenAudioSettings
+        }
+        (
+            UiAudioDeviceNotice::PinnedReturned {
+                direction,
+                device_name,
+            },
+            AudioDeviceToastAction::Primary,
+        ) => AudioDeviceToastEffect::Dispatch(set_cmd(*direction, Some(device_name.clone()))),
+        (UiAudioDeviceNotice::PinnedReturned { .. }, AudioDeviceToastAction::Secondary) => {
+            AudioDeviceToastEffect::DismissOnly
+        }
+    }
+}
+
 /// Pure UI state for the dismissible floating error toast.
 ///
 /// Hides a dismissed error immediately on `×`, keeps it hidden while `state.last_error` still
@@ -1130,6 +1297,7 @@ pub struct RatrixShell {
     prev_thread_fps: Vec<TimelineRowFingerprint>,
     last_seen_verification_flow_id: Option<String>,
     error_toast: ErrorToastState,
+    audio_device_toast: AudioDeviceToastState,
     update_status: UpdateUiStatus,
     update_bridge: Option<UpdateUiBridge>,
     update_banner_dismissed_version: Option<String>,
@@ -2098,6 +2266,7 @@ impl RatrixShell {
             prev_thread_fps: initial_thread_fps,
             last_seen_verification_flow_id,
             error_toast: ErrorToastState::default(),
+            audio_device_toast: AudioDeviceToastState::default(),
             update_status: UpdateUiStatus::default(),
             update_bridge: None,
             update_banner_dismissed_version: None,
@@ -2404,6 +2573,49 @@ impl RatrixShell {
 
     pub fn dismiss_call_notice(&mut self, cx: &mut Context<Self>) {
         self.dispatch_rtc(RtcViewCommand::DismissCallNotice);
+        cx.notify();
+    }
+
+    pub fn handle_audio_device_notice(
+        &mut self,
+        notice: crate::rtc_bridge::UiAudioDeviceNotice,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.audio_device_toast.show(notice);
+        cx.notify();
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            bg.timer(AUDIO_DEVICE_TOAST_TIMEOUT).await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.audio_device_toast.expire_if_generation(generation) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn handle_audio_device_toast_action(
+        &mut self,
+        action: AudioDeviceToastAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(notice) = self.audio_device_toast.notice.clone() else {
+            return;
+        };
+        let effect = resolve_audio_device_toast_effect(&notice, action);
+        self.audio_device_toast.dismiss();
+        match effect {
+            AudioDeviceToastEffect::DismissOnly => {}
+            AudioDeviceToastEffect::Dispatch(cmd) => {
+                self.dispatch_rtc(cmd);
+            }
+            AudioDeviceToastEffect::OpenAudioSettings => {
+                self.open_settings_tab(SettingsTab::Audio, window, cx);
+                return;
+            }
+        }
         cx.notify();
     }
 
@@ -8094,6 +8306,9 @@ impl Render for RatrixShell {
         let call_notice = is_logged_in
             .then(|| self.rtc_state.call_notice.clone())
             .flatten();
+        let audio_device_toast = is_logged_in
+            .then(|| self.audio_device_toast.notice.clone())
+            .flatten();
         let takeover_prompt_overlay = if is_logged_in {
             self.rtc_state
                 .pending_takeover_prompt
@@ -8744,6 +8959,7 @@ impl Render for RatrixShell {
             // Floating bottom-right monochrome toast stack (call/update/error toast above loading toast)
             .when(
                 call_notice.is_some()
+                    || audio_device_toast.is_some()
                     || error_toast.is_some()
                     || loading_toast.is_some()
                     || update_toast.is_some(),
@@ -8758,6 +8974,152 @@ impl Render for RatrixShell {
                         .flex_col()
                         .items_end()
                         .gap(px(spacing::SPACE_2))
+                        .when_some(audio_device_toast, |stack, notice| {
+                            let copy = audio_device_toast_copy(&notice);
+                            stack.child(
+                                div()
+                                    .id("audio-device-toast")
+                                    .max_w(px(360.0))
+                                    .px(px(spacing::SPACE_3))
+                                    .py(px(spacing::SPACE_2))
+                                    .bg(mono_rgb(palette::BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(spacing::SPACE_2))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_start()
+                                            .justify_between()
+                                            .gap(px(spacing::SPACE_2))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(spacing::SPACE_2))
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(spacing::SPACE_1))
+                                                            .bg(mono_rgb(palette::PURE_WHITE))
+                                                            .text_color(mono_rgb(palette::INVERT_FG))
+                                                            .font_family(typography::FONT_TABULAR_MONO)
+                                                            .text_size(px(typography::TEXT_2XS))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .child("[AUDIO]"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .flex_1()
+                                                            .font_family(typography::FONT_TABULAR_MONO)
+                                                            .text_size(px(typography::TEXT_XS))
+                                                            .line_height(px(typography::LINE_HEIGHT_COMPACT))
+                                                            .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                                            .child(SharedString::from(copy.message)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("audio-device-toast-dismiss-btn")
+                                                    .cursor_pointer()
+                                                    .flex_shrink_0()
+                                                    .w(px(18.0))
+                                                    .h(px(18.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                                    .hover(|s| {
+                                                        s.bg(mono_rgb(palette::BG_HOVER))
+                                                            .text_color(mono_rgb(palette::PURE_WHITE))
+                                                    })
+                                                    .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.audio_device_toast.dismiss();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .font_family(typography::FONT_TABULAR_MONO)
+                                                            .text_size(px(typography::TEXT_XS))
+                                                            .line_height(px(typography::TEXT_XS))
+                                                            .child("×"),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap(px(spacing::SPACE_2))
+                                            .child(
+                                                div()
+                                                    .id("audio-device-toast-secondary-btn")
+                                                    .cursor_pointer()
+                                                    .px(px(spacing::SPACE_2))
+                                                    .py(px(spacing::SPACE_1))
+                                                    .bg(mono_rgb(palette::BG_BASE))
+                                                    .border_1()
+                                                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                                    .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_2XS))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .hover(|s| {
+                                                        s.bg(mono_rgb(palette::BG_HOVER))
+                                                            .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                                                    })
+                                                    .active(|s| s.bg(mono_rgb(palette::BG_VOID)))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.handle_audio_device_toast_action(
+                                                            AudioDeviceToastAction::Secondary,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(copy.secondary_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("audio-device-toast-primary-btn")
+                                                    .cursor_pointer()
+                                                    .px(px(spacing::SPACE_2))
+                                                    .py(px(spacing::SPACE_1))
+                                                    .bg(mono_rgb(palette::PURE_WHITE))
+                                                    .border_1()
+                                                    .border_color(mono_rgb(palette::PURE_WHITE))
+                                                    .text_color(mono_rgb(palette::INVERT_FG))
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_2XS))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .hover(|s| {
+                                                        s.bg(mono_rgb(palette::TEXT_PRIMARY))
+                                                    })
+                                                    .active(|s| s.bg(mono_rgb(palette::TEXT_SECONDARY)))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.handle_audio_device_toast_action(
+                                                            AudioDeviceToastAction::Primary,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(copy.primary_label),
+                                            ),
+                                    ),
+                            )
+                        })
                         .when_some(call_notice, |stack, notice_msg| {
                             stack.child(
                                 div()
@@ -10046,6 +10408,18 @@ pub fn run_app_with_updater(
                                         });
                                     shell.rtc_state = Arc::new(updated);
                                     cx.notify();
+                                });
+                            }
+                        });
+                    }
+                    RtcViewEvent::AudioDeviceNotice(notice) => {
+                        cx.update(|cx| {
+                            let active_window = cx
+                                .try_global::<ForegroundCoordinator>()
+                                .and_then(|c| c.active_window);
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, _window, cx| {
+                                    shell.handle_audio_device_notice(notice, cx);
                                 });
                             }
                         });
@@ -11462,5 +11836,106 @@ mod tests {
                 additional_pending: 0,
             })
         );
+    }
+
+    #[test]
+    fn audio_device_toast_state_covers_all_variants_actions_and_generation_timeout() {
+        use super::{
+            audio_device_toast_copy, resolve_audio_device_toast_effect, AudioDeviceToastAction,
+            AudioDeviceToastEffect, AudioDeviceToastState, AUDIO_DEVICE_TOAST_TIMEOUT,
+        };
+        use crate::rtc_bridge::{RtcViewCommand, UiAudioDeviceDirection, UiAudioDeviceNotice};
+        use std::time::Duration;
+
+        let mut toast = AudioDeviceToastState::default();
+        assert_eq!(AUDIO_DEVICE_TOAST_TIMEOUT, Duration::from_secs(12));
+
+        // 1. AutoSwitched: [Keep] dismisses, [Revert] pins prior device.
+        let auto = UiAudioDeviceNotice::AutoSwitched {
+            direction: UiAudioDeviceDirection::Output,
+            new_device: "USB Headset".to_owned(),
+            previous_device: Some("Speakers".to_owned()),
+        };
+        let gen1 = toast.show(auto.clone());
+        let copy = audio_device_toast_copy(&auto);
+        assert_eq!(copy.primary_label, "Keep");
+        assert_eq!(copy.secondary_label, "Revert");
+        assert_eq!(
+            resolve_audio_device_toast_effect(&auto, AudioDeviceToastAction::Primary),
+            AudioDeviceToastEffect::DismissOnly
+        );
+        match resolve_audio_device_toast_effect(&auto, AudioDeviceToastAction::Secondary) {
+            AudioDeviceToastEffect::Dispatch(RtcViewCommand::SetAudioOutputDevice(Some(name))) => {
+                assert_eq!(name, "Speakers");
+            }
+            other => panic!("unexpected revert effect: {other:?}"),
+        }
+
+        // 2. DefaultChangedPrompt: [Switch] binds new default, [Keep] dismisses.
+        let prompt = UiAudioDeviceNotice::DefaultChangedPrompt {
+            direction: UiAudioDeviceDirection::Input,
+            new_device: "Blue Yeti".to_owned(),
+        };
+        let gen2 = toast.show(prompt.clone());
+        // Stale timer for gen1 must not dismiss gen2.
+        assert!(!toast.expire_if_generation(gen1));
+        assert!(toast.notice.is_some());
+        let copy = audio_device_toast_copy(&prompt);
+        assert_eq!(copy.primary_label, "Switch");
+        assert_eq!(copy.secondary_label, "Keep");
+        match resolve_audio_device_toast_effect(&prompt, AudioDeviceToastAction::Primary) {
+            AudioDeviceToastEffect::Dispatch(RtcViewCommand::SetAudioInputDevice(Some(name))) => {
+                assert_eq!(name, "Blue Yeti");
+            }
+            other => panic!("unexpected switch effect: {other:?}"),
+        }
+        assert_eq!(
+            resolve_audio_device_toast_effect(&prompt, AudioDeviceToastAction::Secondary),
+            AudioDeviceToastEffect::DismissOnly
+        );
+        assert!(toast.expire_if_generation(gen2));
+        assert!(toast.notice.is_none());
+
+        // 3. Fallback: [OK] dismisses, [Audio Settings] opens Settings -> Audio.
+        let fallback = UiAudioDeviceNotice::Fallback {
+            direction: UiAudioDeviceDirection::Output,
+            fallback_device: "Speakers".to_owned(),
+            missing_device: "DAC".to_owned(),
+        };
+        let copy = audio_device_toast_copy(&fallback);
+        assert_eq!(copy.primary_label, "OK");
+        assert_eq!(copy.secondary_label, "Audio Settings");
+        assert_eq!(
+            resolve_audio_device_toast_effect(&fallback, AudioDeviceToastAction::Primary),
+            AudioDeviceToastEffect::DismissOnly
+        );
+        assert_eq!(
+            resolve_audio_device_toast_effect(&fallback, AudioDeviceToastAction::Secondary),
+            AudioDeviceToastEffect::OpenAudioSettings
+        );
+
+        // 4. PinnedReturned: [Switch back] re-pins device, [Keep] dismisses.
+        let returned = UiAudioDeviceNotice::PinnedReturned {
+            direction: UiAudioDeviceDirection::Output,
+            device_name: "DAC".to_owned(),
+        };
+        let copy = audio_device_toast_copy(&returned);
+        assert_eq!(copy.primary_label, "Switch back");
+        assert_eq!(copy.secondary_label, "Keep");
+        match resolve_audio_device_toast_effect(&returned, AudioDeviceToastAction::Primary) {
+            AudioDeviceToastEffect::Dispatch(RtcViewCommand::SetAudioOutputDevice(Some(name))) => {
+                assert_eq!(name, "DAC");
+            }
+            other => panic!("unexpected switch-back effect: {other:?}"),
+        }
+        assert_eq!(
+            resolve_audio_device_toast_effect(&returned, AudioDeviceToastAction::Secondary),
+            AudioDeviceToastEffect::DismissOnly
+        );
+
+        // Placement across Layouts A/B/C uses compute_loading_toast_bottom_offset.
+        assert!(compute_loading_toast_bottom_offset(true, false, LayoutMode::LayoutA, false) > 0.0);
+        assert!(compute_loading_toast_bottom_offset(true, false, LayoutMode::LayoutB, false) > 0.0);
+        assert!(compute_loading_toast_bottom_offset(true, false, LayoutMode::LayoutC, false) > 0.0);
     }
 }

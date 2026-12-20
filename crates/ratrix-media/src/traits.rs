@@ -242,6 +242,7 @@ impl Default for AppAudioCaptureRequest {
 /// Active application/system audio capture session producing `48 kHz` [`RawAudioFrame`] packets.
 pub struct AudioCaptureSession {
     receiver: Option<FrameReceiver<RawAudioFrame>>,
+    ended_rx: Option<flume::Receiver<Option<String>>>,
     target: AppAudioTarget,
     controller: Option<Box<dyn SessionController>>,
 }
@@ -254,9 +255,15 @@ impl AudioCaptureSession {
     ) -> Self {
         Self {
             receiver: Some(receiver),
+            ended_rx: None,
             target,
             controller: Some(controller),
         }
+    }
+
+    pub(crate) fn with_ended_receiver(mut self, ended_rx: flume::Receiver<Option<String>>) -> Self {
+        self.ended_rx = Some(ended_rx);
+        self
     }
 
     #[inline]
@@ -268,6 +275,14 @@ impl AudioCaptureSession {
     #[inline]
     pub fn take_receiver(&mut self) -> Option<FrameReceiver<RawAudioFrame>> {
         self.receiver.take()
+    }
+
+    /// Takes ownership of the optional unexpected-end/error notification receiver.
+    ///
+    /// Receives `Some(reason)` on backend error or `None` on unexpected disconnect/EOF.
+    #[inline]
+    pub fn take_ended_receiver(&mut self) -> Option<flume::Receiver<Option<String>>> {
+        self.ended_rx.take()
     }
 
     #[inline]

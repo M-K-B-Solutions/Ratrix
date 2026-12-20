@@ -16,7 +16,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 description = "Pure-Rust, monochrome Matrix & MatrixRTC desktop client built with GPUI."
 repository = "https://github.com/M-K-B-Solutions/Ratrix"
@@ -68,6 +68,7 @@ matrix-sdk-store-encryption = { version = "0.20", default-features = false }
 mime = "0.3"
 mime_guess = "2"
 nanomp3 = "0.2"
+nnnoiseless = { version = "0.5.2", default-features = false }
 ogg = "0.8"
 opus-decoder = "0.1"
 dirs = "5"
