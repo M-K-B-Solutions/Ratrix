@@ -23,7 +23,9 @@ env:
 jobs:
   build-linux:
     name: Build Linux (x86_64)
-    runs-on: ubuntu-latest
+    # Build on Ubuntu 22.04 LTS (glibc 2.35) so AppImage, tarball, and .deb binaries
+    # remain compatible with older LTS distributions instead of requiring Ubuntu 24.04's glibc 2.39.
+    runs-on: ubuntu-22.04
     permissions:
       contents: read
     outputs:
@@ -68,7 +70,7 @@ jobs:
             file
 
       # webrtc-sys compiles against the hermetic libc++ shipped with LiveKit's libwebrtc,
-      # which requires clang >= 21. Ubuntu 24.04's default clang is 18.
+      # which requires clang >= 21 (newer than distro defaults on Ubuntu 22.04/24.04).
       - name: Install clang 21 for webrtc-sys
         run: |
           set -euo pipefail
@@ -131,17 +133,33 @@ jobs:
         run: |
           set -euo pipefail
           APPDIR="Ratrix.AppDir"
-          OUT_APPIMAGE="dist/ratrix-${VERSION}-x86_64.AppImage"
+          OUT_APPIMAGE="dist/Ratrix-${VERSION}-x86_64.AppImage"
           APPIMAGETOOL="${RUNNER_TEMP}/appimagetool-x86_64.AppImage"
 
           rm -rf "${APPDIR}" "${OUT_APPIMAGE}"
           mkdir -p \
             dist \
             "${APPDIR}/usr/bin" \
+            "${APPDIR}/usr/lib" \
             "${APPDIR}/usr/share/applications" \
             "${APPDIR}/usr/share/icons/hicolor/scalable/apps"
 
           install -m 0755 target/release/ratrix "${APPDIR}/usr/bin/ratrix"
+
+          # Bundle XKB keymap/X11 shared libraries that minimal AppImage hosts may omit,
+          # while leaving glibc, C++ runtime, Vulkan/Mesa/NVIDIA, PipeWire, DBus, and ALSA
+          # to the host so GPU drivers and audio/IPC ABIs continue to work.
+          for soname in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
+            libpath="$(ldd target/release/ratrix | awk -v name="${soname}" '$1 == name && $2 == "=>" && $3 != "not" { print $3; exit }')"
+            if [[ -z "${libpath}" || ! -f "${libpath}" ]]; then
+              echo "ERROR: Required shared library ${soname} not resolved by ldd" >&2
+              ldd target/release/ratrix >&2
+              exit 1
+            fi
+            cp -L "${libpath}" "${APPDIR}/usr/lib/${soname}"
+            chmod 0644 "${APPDIR}/usr/lib/${soname}"
+          done
+
           install -m 0644 assets/linux/dev.ratrix.Ratrix.desktop "${APPDIR}/dev.ratrix.Ratrix.desktop"
           install -m 0644 assets/linux/dev.ratrix.Ratrix.desktop "${APPDIR}/usr/share/applications/dev.ratrix.Ratrix.desktop"
           install -m 0644 assets/icons/ratrix-256.png "${APPDIR}/ratrix.png"
@@ -156,6 +174,7 @@ jobs:
           #!/bin/sh
           set -eu
           APPDIR="${APPDIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}"
+          export LD_LIBRARY_PATH="${APPDIR}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
           exec "$APPDIR/usr/bin/ratrix" "$@"
           EOF
           chmod +x "${APPDIR}/AppRun"
@@ -171,11 +190,37 @@ jobs:
       - name: Smoke-test packaged AppImage
         run: |
           set -euo pipefail
-          APPIMAGE="dist/ratrix-${VERSION}-x86_64.AppImage"
+          APPIMAGE="dist/Ratrix-${VERSION}-x86_64.AppImage"
           test -x "${APPIMAGE}"
           OUT="$(APPIMAGE_EXTRACT_AND_RUN=1 "${APPIMAGE}" --version)"
           echo "${OUT}"
           printf '%s\n' "${OUT}" | grep -q 'ratrix'
+
+          # Extract and verify bundled shared libraries, missing deps, and glibc symbol ceiling.
+          CHECK_DIR="$(mktemp -d)"
+          (
+            cd "${CHECK_DIR}"
+            "${GITHUB_WORKSPACE}/${APPIMAGE}" --appimage-extract >/dev/null
+            test -f squashfs-root/usr/lib/libxkbcommon-x11.so.0
+            test -f squashfs-root/usr/lib/libxkbcommon.so.0
+            test -f squashfs-root/usr/lib/libxcb-xkb.so.1
+            LDD_OUT="$(LD_LIBRARY_PATH="${CHECK_DIR}/squashfs-root/usr/lib" ldd squashfs-root/usr/bin/ratrix)"
+            echo "${LDD_OUT}"
+            if printf '%s\n' "${LDD_OUT}" | grep -q 'not found'; then
+              echo "ERROR: Extracted AppImage has unresolved shared libraries" >&2
+              exit 1
+            fi
+            MAX_GLIBC="$(objdump -T squashfs-root/usr/bin/ratrix | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
+            echo "AppImage max GLIBC symbol: ${MAX_GLIBC}"
+            if [[ -n "${MAX_GLIBC}" ]]; then
+              VER_NUM="${MAX_GLIBC#GLIBC_}"
+              if [[ "$(printf '%s\n2.35\n' "${VER_NUM}" | sort -V | tail -n 1)" != "2.35" ]]; then
+                echo "ERROR: AppImage requires ${MAX_GLIBC} (> GLIBC_2.35)" >&2
+                exit 1
+              fi
+            fi
+          )
+          rm -rf "${CHECK_DIR}"
 
       - name: Smoke-test packaged installer and uninstaller
         run: |
@@ -230,7 +275,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ratrix-linux-appimage
-          path: dist/ratrix-${{ steps.version.outputs.version }}-x86_64.AppImage
+          path: dist/Ratrix-${{ steps.version.outputs.version }}-x86_64.AppImage
           if-no-files-found: error
 
   build-rpm:
@@ -421,7 +466,7 @@ jobs:
         run: |
           set -euo pipefail
           export LC_ALL=C
-          printf '%s\n' ratrix-*.tar.gz ratrix-*-x86_64.AppImage ratrix_*_amd64.deb ratrix-*.x86_64.rpm ratrix-*-x86_64-pc-windows-msvc.zip \
+          printf '%s\n' ratrix-*.tar.gz Ratrix-*-x86_64.AppImage ratrix_*_amd64.deb ratrix-*.x86_64.rpm ratrix-*-x86_64-pc-windows-msvc.zip \
             | sort \
             | xargs -d '\n' sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -442,7 +487,7 @@ jobs:
           name: ${{ steps.bundle.outputs.name }}
           path: |
             dist/ratrix-*.tar.gz
-            dist/ratrix-*-x86_64.AppImage
+            dist/Ratrix-*-x86_64.AppImage
             dist/ratrix_*_amd64.deb
             dist/ratrix-*.x86_64.rpm
             dist/ratrix-*-x86_64-pc-windows-msvc.zip
@@ -470,7 +515,7 @@ jobs:
         with:
           files: |
             dist/ratrix-*.tar.gz
-            dist/ratrix-*-x86_64.AppImage
+            dist/Ratrix-*-x86_64.AppImage
             dist/ratrix_*_amd64.deb
             dist/ratrix-*.x86_64.rpm
             dist/ratrix-*-x86_64-pc-windows-msvc.zip

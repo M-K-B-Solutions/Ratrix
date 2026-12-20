@@ -226,7 +226,7 @@ impl SystemSettings {
 impl Default for SystemSettings {
     fn default() -> Self {
         Self {
-            minimize_to_tray_on_close: false,
+            minimize_to_tray_on_close: true,
             desktop_notifications: true,
         }
     }

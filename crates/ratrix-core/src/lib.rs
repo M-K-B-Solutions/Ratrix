@@ -20,8 +20,8 @@ pub mod state;
 
 pub use actor::{
     create_bridge, run_core_actor, run_core_actor_with_cache,
-    run_core_actor_with_cache_and_draft_sink, CoreWorkerEndpoints, UiBridge,
-    BACKEND_EVENT_CAPACITY, BOUNDED_CHANNEL_CAPACITY,
+    run_core_actor_with_cache_and_draft_sink, run_core_actor_with_sinks, CoreWorkerEndpoints,
+    UiBridge, BACKEND_EVENT_CAPACITY, BOUNDED_CHANNEL_CAPACITY,
 };
 #[cfg(feature = "sdk")]
 pub use backend::MatrixSdkBackend;

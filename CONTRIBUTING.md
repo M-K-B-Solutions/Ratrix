@@ -2,10 +2,10 @@
 
 Thank you for your interest in contributing to Ratrix! Please read the workspace invariants and verification steps below before opening a pull request.
 
-## Scope Notice (`v0.4.0`)
+## Scope Notice (`v0.4.1`)
 
-- **Linux (Wayland/X11 + PipeWire)** is the primary target for `v0.4.0`.
-- **Windows (WGC + WASAPI)** is supported natively in `v0.4.0`, built and verified on MSVC in CI and release workflows. For Linux-host pre-flight checks against `x86_64-pc-windows-msvc`, use `scripts/check-windows.sh [--clippy]` (`cargo-xwin`).
+- **Linux (Wayland/X11 + PipeWire)** is the primary target for `v0.4.1`.
+- **Windows (WGC + WASAPI)** is supported natively in `v0.4.1`, built and verified on MSVC in CI and release workflows. For Linux-host pre-flight checks against `x86_64-pc-windows-msvc`, use `scripts/check-windows.sh [--clippy]` (`cargo-xwin`).
 
 ---
 

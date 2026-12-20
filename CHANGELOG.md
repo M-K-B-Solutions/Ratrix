@@ -6,19 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [0.4.1] - 2026-12-19
+## [0.4.1] - 2026-12-20
 
-Screenshare and video performance, MatrixRTC E2EE crash-rejoin stability, bounded shutdown reliability, and UI/release hygiene fixes.
+Screenshare and video performance, MatrixRTC E2EE crash-rejoin stability, bounded shutdown and exit-crash fixes, telemetry/test reliability improvements, and the verified `v0.4.1` performance baseline.
 
 ### Performance
 - **Screenshare & Video:** Re-enabled `yuv` AVX2/SSE4.1 SIMD color conversion, moved `CudaContext` ownership to per-encoder/decoder instances, switched `NvDecoder` from hardcoded 4K surface pools to dynamic stream-sized pools with mid-stream upscale support, fixed the `NvDecoder` CUDA stream leak and `Release()` teardown, added OS heap reclaim on video stream detach, and added inbound remote video `decoder_implementation` logging across single-PC and dual-PC stats.
+- **Verified `v0.4.1` baseline (`docs/perf/baselines/v0.4.1.{json,md}`, `docs/perf/HISTORY.md`, compared to `v0.4.0`):**
+  - Logged-out idle: `196.1 MB` RSS avg (`-0.4 MB`), `48.3 MB` `Private_Dirty`, `0.00%` CPU avg, `35 MB` VRAM, `23` threads.
+  - Logged-in idle: `227.8 MB` RSS avg (`+0.2 MB`), `52.7 MB` `Private_Dirty` (`-1.0 MB`), `0.00%` CPU avg (`-0.13%`), `51 MB` VRAM, `22` threads (`-2`).
+  - Voice-only encrypted call: `304.3 MB` RSS avg (`-15.1 MB` / `-4.7%`), `77.0 MB` `Private_Dirty` (`-1.5 MB`), `51 MB` VRAM, `39` threads.
+  - Remote 1080p60 screenshare: `606.5 MB` peak RSS (`-246.5 MB` / `-28.9%` vs `853.0 MB`), `595.9 MB` avg RSS (`-253.8 MB` / `-29.9%`), `308 MB` peak VRAM (`-92.0 MB` / `-23.0%`).
+  - Post-full-disconnect recovery vs idle: `+95.4 MB` RSS (`-17.9 MB` vs `+113.3 MB`), `+12.0 MB` VRAM (`-32.0 MB` vs `+44.0 MB`), `0` PipeWire `memfd` delta.
+  - Shutdown: `40.5 ms` (`-30.1 ms` / `-42.6%` vs `70.6 ms`, budget `5000 ms`, `PASS`; measured via `trigger=sigterm`).
+  - **Caveat on workload-driven deltas:** The automated comparator flags `10` regressions and `4` warnings — notably higher active CPU during local (`15.47%` vs `3.07%`) and remote (`73.94%` vs `24.60%`) 1080p60 screenshare, higher `Private_Dirty`/`anon` in `local_share_1080p60` (`+19.1 MB`/`+18.4 MB`) and `post_full_disconnect` (`+20.9 MB`/`+20.9 MB`), higher `remote_share_1080p60` heap (`33.0 MB` vs `19.2 MB`, `WARN`), and `+4` threads during remote share (`55` vs `51`; `+3` vs idle after disconnect).
 
 ### Changed
 - **UI & Release Hygiene:** Switched sidebar voice participant rows with active badges to a clean two-line layout so usernames stay readable, renamed the call stage `"Encoder"` button to `"Screenshare"`, enabled Linux VA-API in CI/release builds with post-build NVENC/VA-API symbol verification, and added the 10-phase local-stack performance baseline harness (`scripts/perf_baseline.py`).
+- **Minimize to Tray Default:** Enabled **Minimize to System Tray on Close** by default with a one-time upgrade migration (`minimize_to_tray_default_on_migrated`) and `rtc_prefs.json` persistence so existing installs default to tray-on-close while preserving any later manual opt-out in Settings.
+- **Updater Terminal Layout:** Reorganized the Linux and Windows interactive update terminals with a clean monochrome header (`RATRIX UPDATER`, version transition, package format), numbered step stages, `NO_COLOR`/ASCII-safe output, and clear exit-status footers while keeping all command, confirmation, and checksum safety behavior identical.
 
 ### Fixed
 - **MatrixRTC E2EE Stability:** Fixed crash-rejoin ghost memberships by cancelling stale MSC4140 delayed leaves and moving heartbeat startup after membership publish; fixed stuck `[E2EE: SYNCING]` after crash-rejoin via fresh-key delivery invalidation, bounded periodic local-key retries, disconnect E2EE status refresh, and scoping expected peer counts to live SFU participants.
 - **Shutdown Reliability:** Replaced lossy `try_send` shutdown with a non-dropping watch/bounded-send exit path under a shared 4s overall deadline and bounded runtime teardown; added explicit timeouts to Linux `ksni` tray updates/shutdown, `CoreActor` effect drain and private RAM wipe, and audio/soundboard/PTT stoppers on Linux and Windows; parallelized `LiveKitSession::disconnect` and `DesktopMediaHost` voice-note drain; and flushed pending room drafts on tray quit.
+- **Exit Segfault (`vendor/gpui_renderer_wgpu`):** Added `ReclaimController` using `Condvar` + deterministic `JoinHandle::join()` for `wgpu-atlas-reclaim` and `wgpu-atlas-recycle-sweep` on `WgpuAtlas::drop` and `handle_device_lost`, preventing a `SIGSEGV` in `libnvidia-glcore.so` during exit-time library teardown (with unit tests in `tests/gpui_vendor_patches.rs` and documentation in `vendor/gpui_renderer_wgpu/RATRIX_PATCH.md`).
+- **Shutdown Panic (`crates/ratrix/src/main.rs`):** Switched shutdown deadlines from `tokio::time::Instant` to `std::time::Instant` and wrapped timeouts inside `bg_runtime.block_on(...)` to fix a panic-on-exit (`there is no reactor running`); downgraded expected `Disconnected` shutdown-channel logs to `debug!`.
+- **Telemetry Accuracy (`crates/ratrix-rtc/src/livekit_transport.rs`):** Fixed single-PC packet-loss counter blending in `apply_inbound_rtp` by tracking `has_outbound_packets` across outbound and remote-inbound RTP stats before adding inbound counters.
+- **Test Reliability (`crates/ratrix-core/src/actor.rs`):** Deflaked `actor_drives_mock_backend_over_bounded_flume_channels` by skipping trailing `CoreEvent::StateChanged` snapshots inside a bounded timeout loop.
 
 ## [0.4.0] - 2026-12-19
 

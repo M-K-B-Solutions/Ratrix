@@ -170,11 +170,25 @@ pub async fn run_core_actor_with_cache<B: MatrixBackend>(
 /// Runs the background core actor loop with an explicit [`SplitMediaCache`] and an optional
 /// `watch::Sender` notified whenever `state.room_drafts` changes for debounced persistence.
 pub async fn run_core_actor_with_cache_and_draft_sink<B: MatrixBackend>(
+    state: AppState,
+    backend: Arc<B>,
+    media_cache: Arc<SplitMediaCache>,
+    endpoints: CoreWorkerEndpoints,
+    draft_sink: Option<watch::Sender<BTreeMap<String, RoomDraft>>>,
+) {
+    run_core_actor_with_sinks(state, backend, media_cache, endpoints, draft_sink, None).await;
+}
+
+/// Runs the background core actor loop with an explicit [`SplitMediaCache`] and optional
+/// `watch::Sender`s notified whenever `state.room_drafts` or
+/// `state.system.minimize_to_tray_on_close` changes for persistence.
+pub async fn run_core_actor_with_sinks<B: MatrixBackend>(
     mut state: AppState,
     backend: Arc<B>,
     media_cache: Arc<SplitMediaCache>,
     endpoints: CoreWorkerEndpoints,
     draft_sink: Option<watch::Sender<BTreeMap<String, RoomDraft>>>,
+    minimize_to_tray_sink: Option<watch::Sender<bool>>,
 ) {
     let CoreWorkerEndpoints {
         cmd_rx,
@@ -195,6 +209,7 @@ pub async fn run_core_actor_with_cache_and_draft_sink<B: MatrixBackend>(
     )));
     let mut pack_coord = PackCoordinator::default();
     let mut last_synced_drafts = state.room_drafts.clone();
+    let mut last_synced_minimize_to_tray = state.system.minimize_to_tray_on_close;
 
     tracing::info!(
         layout = state.layout.code(),
@@ -281,6 +296,12 @@ pub async fn run_core_actor_with_cache_and_draft_sink<B: MatrixBackend>(
                 if let Some(ref sink) = draft_sink {
                     let _ = sink.send_replace(last_synced_drafts.clone());
                 }
+            }
+        }
+        if state.system.minimize_to_tray_on_close != last_synced_minimize_to_tray {
+            last_synced_minimize_to_tray = state.system.minimize_to_tray_on_close;
+            if let Some(ref sink) = minimize_to_tray_sink {
+                let _ = sink.send_replace(last_synced_minimize_to_tray);
             }
         }
 

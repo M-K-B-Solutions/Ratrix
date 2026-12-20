@@ -30,8 +30,8 @@ mod updater;
 use std::{sync::Arc, time::Duration};
 
 use ratrix_core::{
-    create_bridge, run_core_actor_with_cache_and_draft_sink, AppState, CoreCommand,
-    MatrixSdkBackend, SplitMediaCache,
+    create_bridge, run_core_actor_with_sinks, AppState, CoreCommand, MatrixSdkBackend,
+    SplitMediaCache,
 };
 use ratrix_media::{HardwareProbe, PlatformHardwareProbe};
 use ratrix_ui::{DesktopCommand, RtcViewCommand, ShellLaunchOptions};
@@ -227,21 +227,25 @@ fn main() {
     );
 
     let initial_drafts = rtc_prefs.room_drafts.clone();
+    let initial_minimize_to_tray = rtc_prefs.minimize_to_tray_on_close;
     let mut initial_state = AppState::empty_logged_out();
     initial_state.cache = media_cache.settings();
     initial_state.cache_stats = media_cache.stats();
     initial_state.room_drafts = initial_drafts.clone();
+    initial_state.system.minimize_to_tray_on_close = initial_minimize_to_tray;
 
     let (ui_bridge, worker_endpoints) = create_bridge();
     let matrix_backend = Arc::new(MatrixSdkBackend::new());
     let (draft_watch_tx, draft_watch_rx) = tokio::sync::watch::channel(initial_drafts.clone());
+    let (tray_watch_tx, tray_watch_rx) = tokio::sync::watch::channel(initial_minimize_to_tray);
 
-    let actor_handle = bg_runtime.spawn(run_core_actor_with_cache_and_draft_sink(
+    let actor_handle = bg_runtime.spawn(run_core_actor_with_sinks(
         initial_state.clone(),
         Arc::clone(&matrix_backend),
         Arc::clone(&media_cache),
         worker_endpoints,
         Some(draft_watch_tx),
+        Some(tray_watch_tx),
     ));
     if !initial_drafts.is_empty() {
         ui_bridge.send(CoreCommand::HydrateRoomDrafts {
@@ -259,6 +263,7 @@ fn main() {
         Arc::clone(&matrix_backend),
         media_cache,
         draft_watch_rx,
+        tray_watch_rx,
     );
 
     if let Some(restore_cmd) = bootstrap.startup_restore {
@@ -384,5 +389,30 @@ mod tests {
             resolve_cli_action(["ratrix", "--", "--version"]),
             CliAction::RunGui
         );
+    }
+
+    #[test]
+    fn send_shutdown_bounded_handles_ok_timeout_and_disconnected_without_tokio_reactor() {
+        // Must execute synchronously without any ambient Tokio runtime (regression guard for
+        // the v0.4.1 panic-on-exit when shutdown deadlines used tokio::time::Instant).
+        let start = std::time::Instant::now();
+        let deadline = start + SHUTDOWN_PRE_CORE_BUDGET;
+        assert!(deadline.saturating_duration_since(start) <= SHUTDOWN_PRE_CORE_BUDGET);
+
+        // 1. Open channel delivers immediately.
+        let (tx, rx) = flume::bounded(1);
+        send_shutdown_bounded(&tx, 42_u8, "test-ok");
+        assert_eq!(rx.recv_timeout(Duration::from_millis(50)), Ok(42_u8));
+
+        // 2. Full channel times out cleanly without blocking indefinitely.
+        tx.send(1_u8).expect("fill bounded channel");
+        let send_start = std::time::Instant::now();
+        send_shutdown_bounded(&tx, 2_u8, "test-timeout");
+        assert!(send_start.elapsed() < Duration::from_secs(2));
+        assert_eq!(rx.recv_timeout(Duration::from_millis(50)), Ok(1_u8));
+
+        // 3. Disconnected channel returns immediately without panicking.
+        drop(rx);
+        send_shutdown_bounded(&tx, 3_u8, "test-disconnected");
     }
 }

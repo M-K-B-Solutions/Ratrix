@@ -10,8 +10,8 @@ use std::{
 use gpui::{
     actions, div, prelude::*, px, size, App, AsyncApp, Bounds, ClipboardItem, Context, Entity,
     FocusHandle, Focusable, FontWeight, Global, KeyBinding, ListAlignment, ListState, MouseButton,
-    MouseMoveEvent, PathPromptOptions, SharedString, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
+    MouseMoveEvent, PathPromptOptions, QuitMode, SharedString, Subscription, TitlebarOptions,
+    Window, WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
 };
 use ratrix_core::{
     format_typing_summary, mxid_localpart, sniff_audio_mime,
@@ -30,8 +30,9 @@ use crate::{
         PendingRoomDraft, StagedAttachmentQueue, VoiceNoteRecorderUiState,
     },
     desktop_bridge::{
-        should_emit_desktop_notification, should_keep_alive_on_window_close, DesktopBridge,
-        DesktopCommand, DesktopEvent, ForegroundTrayInit, RingtoneKind, StagedAttachment,
+        resolve_window_close_action, should_emit_desktop_notification,
+        should_keep_alive_on_window_close, DesktopBridge, DesktopCommand, DesktopEvent,
+        ForegroundTrayInit, RingtoneKind, StagedAttachment, WindowCloseAction,
     },
     foreground_tray::{ForegroundTraySlot, TrayUpdate},
     layouts::{
@@ -9364,10 +9365,20 @@ fn open_or_focus_main_window(cx: &mut App) {
             let Some(coord) = cx.try_global::<ForegroundCoordinator>() else {
                 return true;
             };
-            if !coord.quitting
-                && coord.latest_state.system.minimize_to_tray_on_close
-                && !coord.desktop_bridge.tray_available
-            {
+            let minimize_to_tray = coord.latest_state.system.minimize_to_tray_on_close;
+            let tray_available = coord.desktop_bridge.tray_available;
+            let quitting = coord.quitting;
+            let windows_remaining = cx.windows().len();
+            let action = resolve_window_close_action(minimize_to_tray, tray_available, quitting);
+            tracing::info!(
+                minimize_to_tray,
+                tray_available,
+                quitting,
+                windows_remaining,
+                action = action.as_str(),
+                "Main window close requested"
+            );
+            if action == WindowCloseAction::Minimize {
                 // Avoid stranding an unrecoverable ghost process when no tray daemon exists.
                 window.minimize_window();
                 return false;
@@ -9526,7 +9537,11 @@ pub fn run_app_with_updater(
     initial_update_status: Option<UpdateUiStatus>,
     update_bridge: Option<UpdateUiBridge>,
 ) {
-    gpui_platform::application().run(move |cx: &mut App| {
+    // Explicit quit mode prevents GPUI from auto-calling `cx.quit()` when the last window closes
+    // while hiding to the system tray (GPUI's default is `LastWindowClosed` on Linux and Windows).
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx: &mut App| {
         #[cfg(target_os = "linux")]
         cx.set_text_rendering_mode(app_text_rendering_mode());
         cx.bind_keys([
@@ -10384,26 +10399,49 @@ pub fn run_app_with_updater(
         .detach();
 
         cx.on_window_closed(|cx, _window_id| {
-            if cx.windows().is_empty() {
-                let (keep_alive, ui_bridge, rtc_bridge, desktop_bridge) = {
+            let windows_remaining = cx.windows().len();
+            if windows_remaining == 0 {
+                let (
+                    minimize_to_tray,
+                    tray_available,
+                    quitting,
+                    keep_alive,
+                    ui_bridge,
+                    rtc_bridge,
+                    desktop_bridge,
+                ) = {
                     let coord = cx.global_mut::<ForegroundCoordinator>();
                     coord.active_window = None;
+                    let minimize_to_tray = coord.latest_state.system.minimize_to_tray_on_close;
+                    let tray_available = coord.desktop_bridge.tray_available;
+                    let quitting = coord.quitting;
                     let keep_alive = should_keep_alive_on_window_close(
-                        coord.latest_state.system.minimize_to_tray_on_close,
-                        coord.desktop_bridge.tray_available,
-                        coord.quitting,
+                        minimize_to_tray,
+                        tray_available,
+                        quitting,
                     );
                     if keep_alive {
                         let update = build_tray_update(&coord.latest_state, false);
                         coord.tray.publish(update, &coord.desktop_bridge);
                     }
                     (
+                        minimize_to_tray,
+                        tray_available,
+                        quitting,
                         keep_alive,
                         coord.ui_bridge.clone(),
                         coord.rtc_bridge.clone(),
                         coord.desktop_bridge.clone(),
                     )
                 };
+                tracing::info!(
+                    minimize_to_tray,
+                    tray_available,
+                    quitting,
+                    windows_remaining,
+                    action = if keep_alive { "hide_to_tray" } else { "quit" },
+                    "Last window closed"
+                );
 
                 if keep_alive {
                     ui_bridge.send(CoreCommand::WipePrivateRamCache);

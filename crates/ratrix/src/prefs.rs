@@ -40,6 +40,10 @@ fn default_auto_check_updates() -> bool {
     true
 }
 
+fn default_minimize_to_tray_on_close() -> bool {
+    true
+}
+
 /// Persisted per-user Voice & ScreenshareAudio gain and local-mute state.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PersistedParticipantVolume {
@@ -138,6 +142,10 @@ pub struct PersistedRtcPrefs {
     pub room_drafts: BTreeMap<String, RoomDraft>,
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
+    #[serde(default = "default_minimize_to_tray_on_close")]
+    pub minimize_to_tray_on_close: bool,
+    #[serde(default)]
+    pub minimize_to_tray_default_on_migrated: bool,
 }
 
 impl Default for PersistedRtcPrefs {
@@ -159,6 +167,8 @@ impl Default for PersistedRtcPrefs {
             participant_volumes: BTreeMap::new(),
             room_drafts: BTreeMap::new(),
             auto_check_updates: true,
+            minimize_to_tray_on_close: true,
+            minimize_to_tray_default_on_migrated: true,
         }
     }
 }
@@ -284,6 +294,18 @@ impl PersistedRtcPrefs {
         true
     }
 
+    /// One-time v0.4.1 migration: enables Minimize to Tray by default for installs whose
+    /// `rtc_prefs.json` predates `minimize_to_tray_default_on_migrated`, without fighting
+    /// users who explicitly disable it again afterwards.
+    pub fn migrate_minimize_to_tray_default(&mut self) -> bool {
+        if self.minimize_to_tray_default_on_migrated {
+            return false;
+        }
+        self.minimize_to_tray_on_close = true;
+        self.minimize_to_tray_default_on_migrated = true;
+        true
+    }
+
     /// Resets audio input/output devices, voice profile/mode, PTT shortcut, and soundboard master
     /// volume back to defaults while preserving GPU/encoder prefs, `room_drafts`, and per-user
     /// mixer overrides/mutes.
@@ -313,6 +335,11 @@ pub fn load_rtc_prefs(store_dir: &Path) -> PersistedRtcPrefs {
         Ok(mut prefs) => {
             prefs.sanitize_participant_volumes();
             prefs.sanitize_room_drafts();
+            if prefs.migrate_minimize_to_tray_default() {
+                if let Err(err) = save_rtc_prefs(store_dir, &prefs) {
+                    tracing::warn!(%err, path = %path.display(), "Failed persisting minimize_to_tray default migration");
+                }
+            }
             prefs
         }
         Err(err) => {
@@ -614,6 +641,8 @@ mod tests {
                 },
             )]),
             auto_check_updates: false,
+            minimize_to_tray_on_close: false,
+            minimize_to_tray_default_on_migrated: true,
         };
 
         save_rtc_prefs(dir.path(), &saved).expect("save prefs");
@@ -623,6 +652,47 @@ mod tests {
         // Corrupt JSON degrades safely to default.
         fs::write(rtc_prefs_path(dir.path()), b"{not valid json").expect("write corrupt");
         assert_eq!(load_rtc_prefs(dir.path()), PersistedRtcPrefs::default());
+    }
+
+    #[test]
+    fn minimize_to_tray_default_and_one_time_upgrade_migration() {
+        // 1. Fresh default prefs has minimize-to-tray enabled and migration marked complete.
+        let fresh = PersistedRtcPrefs::default();
+        assert!(fresh.minimize_to_tray_on_close);
+        assert!(fresh.minimize_to_tray_default_on_migrated);
+
+        // 2. Legacy prefs with minimize_to_tray_on_close=false (and no migration marker)
+        //    overrides to true, marks migration done, and persists cleanly.
+        let legacy_dir = TempDir::new().expect("tempdir");
+        let legacy_json = r#"{
+            "gpu_prompt_completed": true,
+            "minimize_to_tray_on_close": false
+        }"#;
+        fs::write(rtc_prefs_path(legacy_dir.path()), legacy_json).expect("write legacy");
+        let migrated = load_rtc_prefs(legacy_dir.path());
+        assert!(migrated.gpu_prompt_completed);
+        assert!(migrated.minimize_to_tray_on_close);
+        assert!(migrated.minimize_to_tray_default_on_migrated);
+
+        let disk_after_migration: serde_json::Value =
+            serde_json::from_slice(&fs::read(rtc_prefs_path(legacy_dir.path())).expect("read"))
+                .expect("parse json");
+        assert_eq!(disk_after_migration["minimize_to_tray_on_close"], true);
+        assert_eq!(
+            disk_after_migration["minimize_to_tray_default_on_migrated"],
+            true
+        );
+
+        // 3. Already-migrated prefs with minimize_to_tray_on_close=false preserves user choice.
+        let opt_out_dir = TempDir::new().expect("tempdir");
+        let opt_out_json = r#"{
+            "minimize_to_tray_on_close": false,
+            "minimize_to_tray_default_on_migrated": true
+        }"#;
+        fs::write(rtc_prefs_path(opt_out_dir.path()), opt_out_json).expect("write opt-out");
+        let opt_out = load_rtc_prefs(opt_out_dir.path());
+        assert!(!opt_out.minimize_to_tray_on_close);
+        assert!(opt_out.minimize_to_tray_default_on_migrated);
     }
 
     #[test]
@@ -935,6 +1005,8 @@ mod tests {
                 },
             )]),
             auto_check_updates: true,
+            minimize_to_tray_on_close: true,
+            minimize_to_tray_default_on_migrated: true,
         };
 
         prefs.reset_audio_defaults();

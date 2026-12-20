@@ -6627,7 +6627,7 @@ mod tests {
         assert_eq!(state.layout, LayoutMode::LayoutA);
         assert_eq!(state.e2ee, E2eeBannerState::Offline);
         assert_eq!(state.e2ee.tag(), "[E2EE: OFFLINE]");
-        assert!(!state.system.minimize_to_tray_on_close);
+        assert!(state.system.minimize_to_tray_on_close);
         assert!(state.system.desktop_notifications);
         assert!(state.right_chat_drawer_open);
     }
@@ -6647,6 +6647,13 @@ mod tests {
                 .state_changed
         );
         assert_eq!(state.layout, LayoutMode::LayoutB);
+
+        assert!(
+            state
+                .reduce_command(CoreCommand::SetMinimizeToTray(false))
+                .state_changed
+        );
+        assert!(!state.system.minimize_to_tray_on_close);
 
         assert!(
             state

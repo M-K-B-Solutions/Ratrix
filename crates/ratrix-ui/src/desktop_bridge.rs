@@ -367,6 +367,44 @@ pub fn detect_staged_attachment_metadata(
     (guessed, None, is_image)
 }
 
+/// Action taken when the user clicks the main window close button (`X`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCloseAction {
+    /// Destroy the window and keep the process alive in the system tray.
+    HideToTray,
+    /// Minimize to the taskbar when tray-on-close is enabled but no tray daemon exists.
+    Minimize,
+    /// Destroy the window and quit the process cleanly.
+    Quit,
+}
+
+impl WindowCloseAction {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HideToTray => "hide_to_tray",
+            Self::Minimize => "minimize",
+            Self::Quit => "quit",
+        }
+    }
+}
+
+/// Pure policy resolving what the main window close button (`X`) should do.
+#[inline]
+pub const fn resolve_window_close_action(
+    minimize_to_tray_on_close: bool,
+    tray_available: bool,
+    quitting: bool,
+) -> WindowCloseAction {
+    if quitting || !minimize_to_tray_on_close {
+        WindowCloseAction::Quit
+    } else if tray_available {
+        WindowCloseAction::HideToTray
+    } else {
+        WindowCloseAction::Minimize
+    }
+}
+
 /// Pure policy deciding whether closing the last GPUI window keeps the app alive in the tray.
 #[inline]
 pub fn should_keep_alive_on_window_close(
@@ -396,7 +434,10 @@ pub fn should_emit_desktop_notification(
 
 #[cfg(test)]
 mod tests {
-    use super::{should_emit_desktop_notification, should_keep_alive_on_window_close};
+    use super::{
+        resolve_window_close_action, should_emit_desktop_notification,
+        should_keep_alive_on_window_close, WindowCloseAction,
+    };
 
     #[test]
     fn window_close_policy_never_strands_process_without_tray() {
@@ -404,6 +445,26 @@ mod tests {
         assert!(!should_keep_alive_on_window_close(true, false, false));
         assert!(!should_keep_alive_on_window_close(true, true, true));
         assert!(should_keep_alive_on_window_close(true, true, false));
+
+        assert_eq!(
+            resolve_window_close_action(true, true, false),
+            WindowCloseAction::HideToTray
+        );
+        assert_eq!(
+            resolve_window_close_action(true, false, false),
+            WindowCloseAction::Minimize
+        );
+        assert_eq!(
+            resolve_window_close_action(false, true, false),
+            WindowCloseAction::Quit
+        );
+        assert_eq!(
+            resolve_window_close_action(true, true, true),
+            WindowCloseAction::Quit
+        );
+        assert_eq!(WindowCloseAction::HideToTray.as_str(), "hide_to_tray");
+        assert_eq!(WindowCloseAction::Minimize.as_str(), "minimize");
+        assert_eq!(WindowCloseAction::Quit.as_str(), "quit");
     }
 
     #[test]

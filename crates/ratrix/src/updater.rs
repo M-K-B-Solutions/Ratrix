@@ -555,20 +555,54 @@ fn parse_http_status(headers_raw: &str) -> Option<u16> {
 
 /// Builds the interactive shell script displayed in the user's terminal emulator.
 /// Never auto-executes the update command; requires pressing `Enter` (or `Ctrl+C` to cancel).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 pub fn build_interactive_update_shell_script(cmd: &str) -> String {
+    build_interactive_update_shell_script_with_meta(cmd, env!("CARGO_PKG_VERSION"), None, "Release")
+}
+
+/// Builds a monochrome, step-organized interactive update shell script with release metadata.
+/// Respects `NO_COLOR` and non-TTY stdout safely, and keeps `read -r` strictly before `eval`.
+#[cfg(any(target_os = "linux", test))]
+pub fn build_interactive_update_shell_script_with_meta(
+    cmd: &str,
+    current_version: &str,
+    target_version: Option<&str>,
+    package_format: &str,
+) -> String {
     let quoted_cmd = shell_quote_str(cmd);
+    let version_line = match target_version.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(target) => format!("{current_version} -> {target}"),
+        None => format!("{current_version} -> latest"),
+    };
+    let quoted_ver = shell_quote_str(&version_line);
+    let quoted_fmt = shell_quote_str(package_format);
     format!(
         "RATRIX_CMD={quoted_cmd}\n\
-         printf '\\nRatrix Update\\n'\n\
-         printf 'The following command has been copied to your clipboard and is ready to run:\\n\\n'\n\
-         printf '  %s\\n\\n' \"$RATRIX_CMD\"\n\
-         printf 'Press [Enter] to run it now, or [Ctrl+C] to cancel: '\n\
+         RATRIX_VER={quoted_ver}\n\
+         RATRIX_FMT={quoted_fmt}\n\
+         if [ -z \"${{NO_COLOR:-}}\" ] && [ -t 1 ]; then _b='\\033[1m'; _d='\\033[2m'; _r='\\033[0m'; else _b=''; _d=''; _r=''; fi\n\
+         printf '\\n%b+----------------------------------------------------------+%b\\n' \"$_d\" \"$_r\"\n\
+         printf '%b|%b  %bRATRIX UPDATER%b\\n' \"$_d\" \"$_r\" \"$_b\" \"$_r\"\n\
+         printf '%b|%b  Version : %s\\n' \"$_d\" \"$_r\" \"$RATRIX_VER\"\n\
+         printf '%b|%b  Format  : %s\\n' \"$_d\" \"$_r\" \"$RATRIX_FMT\"\n\
+         printf '%b+----------------------------------------------------------+%b\\n\\n' \"$_d\" \"$_r\"\n\
+         printf '%b[1/4] Preparing%b\\n' \"$_b\" \"$_r\"\n\
+         printf '  The following command has been copied to your clipboard:\\n\\n'\n\
+         printf '    %s\\n\\n' \"$RATRIX_CMD\"\n\
+         printf '  Press [Enter] to run it now, or [Ctrl+C] to cancel: '\n\
          IFS= read -r _ratrix_confirm\n\
-         printf '\\nRunning update...\\n\\n'\n\
+         printf '\\n%b[2/4] Downloading / Verifying%b\\n' \"$_b\" \"$_r\"\n\
+         printf '  Executing update command...\\n\\n'\n\
+         printf '%b[3/4] Installing%b\\n' \"$_b\" \"$_r\"\n\
          eval \"$RATRIX_CMD\"\n\
          _ratrix_rc=$?\n\
-         printf '\\nFinished (exit %s). Press [Enter] to close...' \"$_ratrix_rc\"\n\
+         printf '\\n%b[4/4] Done%b\\n' \"$_b\" \"$_r\"\n\
+         if [ \"$_ratrix_rc\" -eq 0 ]; then\n\
+           printf '  %b[OK]%b Update finished (exit 0).\\n' \"$_b\" \"$_r\"\n\
+         else\n\
+           printf '  %b[ERR]%b Update failed (exit %s). Review the output above.\\n' \"$_b\" \"$_r\" \"$_ratrix_rc\"\n\
+         fi\n\
+         printf '\\n  Press [Enter] to close...' \n\
          IFS= read -r _ratrix_close\n\
          exit \"$_ratrix_rc\""
     )
@@ -631,8 +665,18 @@ fn find_executable_in_path(name: &str) -> Option<PathBuf> {
 /// Launches the user's preferred terminal emulator with an interactive confirmation prompt.
 /// Returns `true` if a terminal emulator was spawned, or `false` if none was found.
 #[cfg(target_os = "linux")]
-pub fn launch_terminal_with_confirmation(cmd: &str) -> bool {
-    let shell_script = build_interactive_update_shell_script(cmd);
+pub fn launch_terminal_with_confirmation(
+    cmd: &str,
+    current_version: &str,
+    target_version: Option<&str>,
+    package_format: &str,
+) -> bool {
+    let shell_script = build_interactive_update_shell_script_with_meta(
+        cmd,
+        current_version,
+        target_version,
+        package_format,
+    );
     let mut candidates: Vec<String> = Vec::new();
     if let Ok(term_env) = env::var("TERMINAL") {
         let trimmed = term_env.trim();
@@ -682,17 +726,47 @@ struct WindowsTerminalLaunch {
     envs: Vec<(&'static str, String)>,
 }
 
+/// Strips any `cmd.exe` metacharacters from display metadata embedded in the Windows prompt line.
+#[cfg(any(target_os = "windows", test))]
+fn sanitize_windows_meta(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || " .-_>/()".contains(*ch))
+        .collect()
+}
+
 /// Builds the `cmd.exe` invocation for the Windows confirmation prompt.
 ///
 /// `cmd` never appears on the command line, which two `cmd.exe` instances parse: text there
 /// containing `&&`, `|`, `>` etc. would run before the `pause`. It travels in an environment
 /// variable instead. `!VAR!` (delayed expansion) is substituted after operators are parsed, so
 /// `echo` prints it literally, and after the `pause` a child `cmd.exe /C` parses and runs it.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 fn windows_terminal_launch(cmd: &str) -> WindowsTerminalLaunch {
+    windows_terminal_launch_with_meta(cmd, None, None, None)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_terminal_launch_with_meta(
+    cmd: &str,
+    current_version: Option<&str>,
+    target_version: Option<&str>,
+    package_format: Option<&str>,
+) -> WindowsTerminalLaunch {
     let var = WINDOWS_UPDATE_CMD_ENV;
+    let ver_line = match (
+        current_version.map(sanitize_windows_meta),
+        target_version.map(sanitize_windows_meta),
+    ) {
+        (Some(cur), Some(tgt)) if !cur.is_empty() && !tgt.is_empty() => format!("{cur} - {tgt}"),
+        (Some(cur), _) if !cur.is_empty() => format!("{cur} - latest"),
+        _ => "latest".to_owned(),
+    };
+    let fmt_line = package_format
+        .map(sanitize_windows_meta)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Release".to_owned());
     let prompt_cmd = format!(
-        "echo Ratrix Update & echo. & echo Command copied to clipboard: & echo   !{var}! & echo. & pause & cmd.exe /C !{var}!"
+        "echo ============================================================ & echo   RATRIX UPDATER & echo   Version : {ver_line} & echo   Format  : {fmt_line} & echo ============================================================ & echo. & echo [1/3] Preparing & echo   Command copied to clipboard: & echo   !{var}! & echo. & pause & echo. & echo [2/3] Running update... & cmd.exe /C !{var}! & echo. & echo [3/3] Done (exit !ERRORLEVEL!)."
     );
     WindowsTerminalLaunch {
         args: [
@@ -711,8 +785,18 @@ fn windows_terminal_launch(cmd: &str) -> WindowsTerminalLaunch {
 }
 
 #[cfg(target_os = "windows")]
-pub fn launch_terminal_with_confirmation(cmd: &str) -> bool {
-    let launch = windows_terminal_launch(cmd);
+pub fn launch_terminal_with_confirmation(
+    cmd: &str,
+    current_version: &str,
+    target_version: Option<&str>,
+    package_format: &str,
+) -> bool {
+    let launch = windows_terminal_launch_with_meta(
+        cmd,
+        Some(current_version),
+        target_version,
+        Some(package_format),
+    );
     background_command("cmd.exe")
         .args(&launch.args)
         .envs(launch.envs)
@@ -739,9 +823,16 @@ fn open_url_in_browser(url: &str) -> bool {
         .is_ok()
 }
 
-fn launch_update(action: &UpdateLaunch) -> bool {
+fn launch_update(
+    action: &UpdateLaunch,
+    current_version: &str,
+    target_version: Option<&str>,
+    package_format: &str,
+) -> bool {
     match action {
-        UpdateLaunch::Terminal(cmd) => launch_terminal_with_confirmation(cmd),
+        UpdateLaunch::Terminal(cmd) => {
+            launch_terminal_with_confirmation(cmd, current_version, target_version, package_format)
+        }
         UpdateLaunch::OpenUrl(url) => open_url_in_browser(url),
     }
 }
@@ -843,9 +934,14 @@ pub fn start_updater_host(
                         }
                         UpdateUiCommand::LaunchTerminalUpdate => {
                             let action = launch_action.clone();
-                            let launched = tokio::task::spawn_blocking(move || launch_update(&action))
-                                .await
-                                .unwrap_or(false);
+                            let cur_ver = actor_status.current_version.clone();
+                            let tgt_ver = actor_status.available_version.clone();
+                            let pkg_fmt = actor_status.install_method_label.clone();
+                            let launched = tokio::task::spawn_blocking(move || {
+                                launch_update(&action, &cur_ver, tgt_ver.as_deref(), &pkg_fmt)
+                            })
+                            .await
+                            .unwrap_or(false);
                             let _ = evt_tx
                                 .send_async(UpdateUiEvent::TerminalLaunchResult {
                                     launched,
@@ -1297,5 +1393,61 @@ mod tests {
             status.release_url.as_deref(),
             Some("https://github.com/M-K-B-Solutions/Ratrix/releases/tag/v0.3.3")
         );
+    }
+
+    #[test]
+    fn update_terminal_scripts_render_header_stages_and_preserve_safety() {
+        let cmd = InstallMethod::StandaloneBinary.update_command_for(TargetOs::Linux);
+        let sh = build_interactive_update_shell_script_with_meta(
+            &cmd,
+            "v0.4.1",
+            Some("v0.4.2"),
+            "Standalone Binary",
+        );
+        for required in [
+            "RATRIX UPDATER",
+            "v0.4.1 -> v0.4.2",
+            "Standalone Binary",
+            "NO_COLOR",
+            "[1/4] Preparing",
+            "[2/4] Downloading / Verifying",
+            "[3/4] Installing",
+            "[4/4] Done",
+            "Press [Enter] to run it now, or [Ctrl+C] to cancel",
+            "[OK]",
+            "[ERR]",
+            "install.sh | bash",
+        ] {
+            assert!(sh.contains(required), "missing `{required}` in:\n{sh}");
+        }
+        let read_pos = sh.find("read -r").expect("must prompt before eval");
+        let eval_pos = sh.find("eval \"$RATRIX_CMD\"").expect("must eval command");
+        assert!(read_pos < eval_pos);
+
+        let win = windows_terminal_launch_with_meta(
+            "git pull && cargo build --release --locked",
+            Some("0.4.1"),
+            Some("v0.4.2"),
+            Some("Git Source"),
+        );
+        let win_line = win.args.join(" ");
+        for required in [
+            "RATRIX UPDATER",
+            "0.4.1 - v0.4.2",
+            "Git Source",
+            "[1/3] Preparing",
+            "!RATRIX_UPDATE_CMD!",
+            "[2/3] Running update...",
+            "[3/3] Done",
+            "ERRORLEVEL",
+        ] {
+            assert!(
+                win_line.contains(required),
+                "missing `{required}` in:\n{win_line}"
+            );
+        }
+        assert!(win_line.is_ascii(), "Windows prompt must stay ASCII-safe");
+        let clean = sanitize_windows_meta("v0.4.2 & calc | %PATH% ^ \"bad\"");
+        assert!(!clean.contains('&') && !clean.contains('|') && !clean.contains('%'));
     }
 }

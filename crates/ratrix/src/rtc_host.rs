@@ -544,6 +544,7 @@ pub fn start_rtc_host(
     matrix_backend: Arc<MatrixSdkBackend>,
     media_cache: Arc<SplitMediaCache>,
     draft_watch_rx: tokio::sync::watch::Receiver<BTreeMap<String, RoomDraft>>,
+    tray_watch_rx: tokio::sync::watch::Receiver<bool>,
 ) -> (RtcViewBridge, UiRtcState, JoinHandle<()>) {
     // P01 T1-1: the libwebrtc runtime encoder probe (CUDA/NVENC/VA-API) is deferred to the first
     // call/screenshare/encoder-settings use; startup only logs the OS hardware probe result.
@@ -606,6 +607,7 @@ pub fn start_rtc_host(
         matrix_backend,
         media_cache,
         draft_watch_rx,
+        tray_watch_rx,
     ));
 
     (view_bridge, initial_ui_state, handle)
@@ -623,6 +625,7 @@ async fn run_rtc_host_loop(
     matrix_backend: Arc<MatrixSdkBackend>,
     media_cache: Arc<SplitMediaCache>,
     mut draft_watch_rx: tokio::sync::watch::Receiver<BTreeMap<String, RoomDraft>>,
+    mut tray_watch_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let (rtc_bridge, rtc_endpoints) = create_rtc_bridge();
     let selection = Arc::new(StdMutex::new(CaptureSelectionState::default()));
@@ -719,6 +722,7 @@ async fn run_rtc_host_loop(
     let mut volume_prefs_dirty = false;
     let mut volume_prefs_flush_deadline: Option<tokio::time::Instant> = None;
     let mut draft_watch_closed = false;
+    let mut tray_watch_closed = false;
 
     // The first-run dual-GPU prompt lists encoders immediately, so reconcile up front for it.
     if ratrix_ui::rtc_bridge::should_show_dual_gpu_modal(
@@ -750,6 +754,14 @@ async fn run_rtc_host_loop(
                     if let Ok(true) = draft_watch_rx.has_changed() {
                         let latest = draft_watch_rx.borrow_and_update().clone();
                         if prefs.replace_room_drafts(latest) {
+                            volume_prefs_dirty = true;
+                        }
+                    }
+                    if let Ok(true) = tray_watch_rx.has_changed() {
+                        let latest = *tray_watch_rx.borrow_and_update();
+                        if prefs.minimize_to_tray_on_close != latest {
+                            prefs.minimize_to_tray_on_close = latest;
+                            prefs.minimize_to_tray_default_on_migrated = true;
                             volume_prefs_dirty = true;
                         }
                     }
@@ -1296,6 +1308,14 @@ async fn run_rtc_host_loop(
                                 volume_prefs_dirty = true;
                             }
                         }
+                        if let Ok(true) = tray_watch_rx.has_changed() {
+                            let latest = *tray_watch_rx.borrow_and_update();
+                            if prefs.minimize_to_tray_on_close != latest {
+                                prefs.minimize_to_tray_on_close = latest;
+                                prefs.minimize_to_tray_default_on_migrated = true;
+                                volume_prefs_dirty = true;
+                            }
+                        }
                         if volume_prefs_dirty {
                             flush_volume_prefs_blocking(&store_dir, &prefs).await;
                         }
@@ -1682,6 +1702,25 @@ async fn run_rtc_host_loop(
                     }
                     Err(_) => {
                         draft_watch_closed = true;
+                    }
+                }
+            }
+            changed_res = tray_watch_rx.changed(), if !tray_watch_closed => {
+                match changed_res {
+                    Ok(()) => {
+                        let latest = *tray_watch_rx.borrow_and_update();
+                        if prefs.minimize_to_tray_on_close != latest {
+                            prefs.minimize_to_tray_on_close = latest;
+                            prefs.minimize_to_tray_default_on_migrated = true;
+                            volume_prefs_dirty = true;
+                            volume_prefs_flush_deadline = Some(
+                                tokio::time::Instant::now()
+                                    + std::time::Duration::from_millis(VOLUME_PREFS_DEBOUNCE_MS),
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        tray_watch_closed = true;
                     }
                 }
             }

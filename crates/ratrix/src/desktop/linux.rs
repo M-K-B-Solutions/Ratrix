@@ -106,6 +106,7 @@ pub fn start_linux_host(
         };
         match tokio::time::timeout(Duration::from_secs(2), probe_tray.spawn()).await {
             Ok(Ok(handle)) => {
+                tracing::info!("Linux StatusNotifierItem tray probe succeeded");
                 match tokio::time::timeout(TRAY_SHUTDOWN_TIMEOUT, handle.shutdown()).await {
                     Ok(_) => {}
                     Err(_) => {
@@ -140,12 +141,18 @@ pub fn start_linux_host(
                 logged_in: false,
             };
             match tokio::time::timeout(Duration::from_secs(2), tray.spawn()).await {
-                Ok(Ok(h)) => Some(h),
+                Ok(Ok(h)) => {
+                    tracing::info!("Linux StatusNotifierItem tray icon registered");
+                    Some(h)
+                }
                 Ok(Err(err)) => {
                     tracing::warn!(?err, "Failed to register Linux SNI tray icon");
                     None
                 }
-                Err(_) => None,
+                Err(_) => {
+                    tracing::warn!("Timed out registering Linux SNI tray icon");
+                    None
+                }
             }
         } else {
             None

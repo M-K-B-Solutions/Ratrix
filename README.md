@@ -98,12 +98,12 @@ Works on **Arch Linux / CachyOS** and other `x86_64` Linux distributions:
 
 ### AppImage (`x86_64`)
 
-1. Download `ratrix-v0.4.1-x86_64.AppImage` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
+1. Download `Ratrix-v0.4.1-x86_64.AppImage` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
 2. Verify the checksum (optional), make it executable, and run it (uses your system's Vulkan/Mesa/NVIDIA, PipeWire, and ALSA libraries):
    ```bash
    sha256sum -c --ignore-missing SHA256SUMS.txt
-   chmod +x ratrix-v0.4.1-x86_64.AppImage
-   ./ratrix-v0.4.1-x86_64.AppImage
+   chmod +x Ratrix-v0.4.1-x86_64.AppImage
+   ./Ratrix-v0.4.1-x86_64.AppImage
    ```
 
 ### Ubuntu / Debian (`apt` + direct `.deb`)
