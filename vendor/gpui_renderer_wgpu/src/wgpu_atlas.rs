@@ -13,6 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(not(target_family = "wasm"))]
+use crate::atlas_reclaim::{ReclaimController, ReclaimStep, ScheduleOutcome, SweepOutcome};
 use crate::WgpuContext;
 
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
@@ -70,14 +72,6 @@ fn etagere_point_to_device(point: etagere::Point) -> Point<DevicePixels> {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-#[derive(Default)]
-struct ReclaimPollState {
-    running: bool,
-    pending: Option<Arc<AtomicBool>>,
-    stopped: bool,
-}
-
 pub struct WgpuAtlas {
     state: Arc<Mutex<AtlasState<WgpuAtlasTextures>>>,
     glyphs_invalidated: AtlasInvalidationFlag,
@@ -86,11 +80,24 @@ pub struct WgpuAtlas {
 #[cfg(not(target_family = "wasm"))]
 impl Drop for WgpuAtlas {
     fn drop(&mut self) {
-        let recycled = {
+        let (recycled, reclaim) = {
             let mut lock = self.state.lock();
-            lock.backend.reclaim_poll.lock().stopped = true;
-            std::mem::take(&mut lock.backend.recycled_dedicated)
+            // RATRIX PATCH (v0.4.1): signal stop under the atlas mutex (matching global lock
+            // order), then join background threads outside all locks before dropping textures
+            // or the device/queue so no worker races with driver teardown at exit.
+            lock.backend.reclaim.request_stop();
+            (
+                std::mem::take(&mut lock.backend.recycled_dedicated),
+                Arc::clone(&lock.backend.reclaim),
+            )
         };
+        let report = reclaim.stop_and_join();
+        if report.panicked > 0 {
+            log::warn!(
+                "wgpu atlas worker thread panicked during shutdown ({} panicked)",
+                report.panicked
+            );
+        }
         drop(recycled);
     }
 }
@@ -115,9 +122,7 @@ struct WgpuAtlasTextures {
     #[cfg(not(target_family = "wasm"))]
     recycled_hits: u64,
     #[cfg(not(target_family = "wasm"))]
-    recycle_sweep_running: bool,
-    #[cfg(not(target_family = "wasm"))]
-    reclaim_poll: Arc<Mutex<ReclaimPollState>>,
+    reclaim: Arc<ReclaimController>,
 }
 
 pub struct WgpuTextureInfo {
@@ -148,9 +153,7 @@ impl WgpuAtlas {
             #[cfg(not(target_family = "wasm"))]
             recycled_hits: 0,
             #[cfg(not(target_family = "wasm"))]
-            recycle_sweep_running: false,
-            #[cfg(not(target_family = "wasm"))]
-            reclaim_poll: Arc::new(Mutex::new(ReclaimPollState::default())),
+            reclaim: Arc::new(ReclaimController::new()),
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         WgpuAtlas {
@@ -189,23 +192,26 @@ impl WgpuAtlas {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn schedule_reclaim_poll(&self) {
-        let (device, queue, reclaim_poll) = {
+        let (device, queue, reclaim) = {
             let lock = self.state.lock();
             (
                 Arc::clone(&lock.backend.device),
                 Arc::clone(&lock.backend.queue),
-                Arc::clone(&lock.backend.reclaim_poll),
+                Arc::clone(&lock.backend.reclaim),
             )
         };
-        Self::schedule_reclaim_poll_with(device, queue, reclaim_poll);
+        Self::schedule_reclaim_poll_with(device, queue, reclaim);
     }
 
     #[cfg(not(target_family = "wasm"))]
     fn schedule_reclaim_poll_with(
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
-        reclaim_poll: Arc<Mutex<ReclaimPollState>>,
+        reclaim: Arc<ReclaimController>,
     ) {
+        if reclaim.is_stopped() {
+            return;
+        }
         let done = Arc::new(AtomicBool::new(false));
         queue.on_submitted_work_done({
             let done = Arc::clone(&done);
@@ -214,79 +220,53 @@ impl WgpuAtlas {
             }
         });
 
-        let mut state = reclaim_poll.lock();
-        if state.stopped {
-            return;
-        }
-        state.pending = Some(done);
-        if state.running {
-            return;
-        }
-        state.running = true;
-        drop(state);
-
-        if let Err(error) = std::thread::Builder::new()
-            .name("wgpu-atlas-reclaim".to_owned())
-            .spawn({
-                let reclaim_poll = Arc::clone(&reclaim_poll);
-                move || {
-                    loop {
-                        let mut target_done = {
-                            let mut state = reclaim_poll.lock();
-                            if state.stopped {
-                                state.running = false;
-                                break;
-                            }
-                            let Some(done) = state.pending.take() else {
-                                state.running = false;
-                                break;
-                            };
-                            done
-                        };
-                        let mut delay_ms = 16u64;
-                        loop {
+        let worker_reclaim = Arc::clone(&reclaim);
+        match reclaim.schedule_reclaim("wgpu-atlas-reclaim", done, move || {
+            let _exit_guard = worker_reclaim.reclaim_exit_guard();
+            loop {
+                let Some(mut target_done) = worker_reclaim.take_next_pending() else {
+                    return;
+                };
+                let mut delay_ms = 16u64;
+                loop {
+                    if target_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !worker_reclaim.wait_timeout(Duration::from_millis(delay_ms)) {
+                        return;
+                    }
+                    match device.poll(wgpu::PollType::Poll) {
+                        Ok(wgpu::PollStatus::QueueEmpty) => break,
+                        Ok(_) => {
                             if target_done.load(Ordering::Acquire) {
                                 break;
                             }
-                            std::thread::sleep(Duration::from_millis(delay_ms));
-                            {
-                                let mut state = reclaim_poll.lock();
-                                if state.stopped {
-                                    state.running = false;
-                                    return;
+                            match worker_reclaim.next_step_after_poll() {
+                                ReclaimStep::Stop => return,
+                                ReclaimStep::NewTarget(newer_done) => {
+                                    target_done = newer_done;
+                                    delay_ms = 16;
                                 }
-                            }
-                            match device.poll(wgpu::PollType::Poll) {
-                                Ok(wgpu::PollStatus::QueueEmpty) => break,
-                                Ok(_) => {
-                                    if target_done.load(Ordering::Acquire) {
-                                        break;
-                                    }
-                                    let mut state = reclaim_poll.lock();
-                                    if state.stopped {
-                                        state.running = false;
-                                        return;
-                                    }
-                                    if let Some(newer_done) = state.pending.take() {
-                                        target_done = newer_done;
-                                        delay_ms = 16;
-                                    } else {
-                                        delay_ms = (delay_ms * 2).min(250);
-                                    }
-                                }
-                                Err(error) => {
-                                    log::debug!("wgpu atlas reclaim poll stopped: {error}");
-                                    reclaim_poll.lock().running = false;
-                                    return;
+                                ReclaimStep::Continue => {
+                                    delay_ms = (delay_ms * 2).min(250);
                                 }
                             }
                         }
+                        Err(error) => {
+                            log::debug!("wgpu atlas reclaim poll stopped: {error}");
+                            return;
+                        }
                     }
                 }
-            })
-        {
-            log::warn!("failed to spawn wgpu atlas reclaim thread: {error}");
-            reclaim_poll.lock().running = false;
+            }
+        }) {
+            Ok(ScheduleOutcome::NoSpawn) => {}
+            Ok(ScheduleOutcome::Spawned { finished }) => {
+                ReclaimController::join_finished(finished);
+            }
+            Err(error) => {
+                log::warn!("failed to spawn wgpu atlas reclaim thread: {error}");
+            }
         }
     }
 
@@ -304,66 +284,72 @@ impl WgpuAtlas {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn spawn_recycle_sweep(&self) {
+    fn spawn_recycle_sweep(&self, generation_reclaim: Arc<ReclaimController>) {
         let weak_state = Arc::downgrade(&self.state);
-        let generation_poll = Arc::clone(&self.state.lock().backend.reclaim_poll);
-        if let Err(error) = std::thread::Builder::new()
-            .name("wgpu-atlas-recycle-sweep".to_owned())
-            .spawn(move || {
-                loop {
-                    let Some(state) = weak_state.upgrade() else {
+        let worker_reclaim = Arc::clone(&generation_reclaim);
+        match generation_reclaim.spawn_sweep("wgpu-atlas-recycle-sweep", move || {
+            let _exit_guard = worker_reclaim.sweep_exit_guard();
+            loop {
+                let Some(state) = weak_state.upgrade() else {
+                    return;
+                };
+                let (expired, reclaim_targets, next_sleep) = {
+                    let mut lock = state.lock();
+                    if !Arc::ptr_eq(&lock.backend.reclaim, &worker_reclaim) {
                         return;
-                    };
-                    let (expired, reclaim_targets, next_sleep) = {
-                        let mut lock = state.lock();
-                        if !Arc::ptr_eq(&lock.backend.reclaim_poll, &generation_poll) {
-                            return;
-                        }
-                        if lock.backend.reclaim_poll.lock().stopped {
-                            lock.backend.recycle_sweep_running = false;
-                            return;
-                        }
-                        let now = Instant::now();
-                        let expired = lock.backend.drain_expired_recycled_dedicated(now);
-                        let reclaim_targets = (!expired.is_empty()).then(|| {
-                            (
-                                Arc::clone(&lock.backend.device),
-                                Arc::clone(&lock.backend.queue),
-                                Arc::clone(&lock.backend.reclaim_poll),
-                            )
-                        });
-                        let next_sleep = lock.backend.recycled_dedicated.first().map(|entry| {
-                            RECYCLED_DEDICATED_TTL
-                                .saturating_sub(now.duration_since(entry.recycled_at))
-                        });
-                        if next_sleep.is_none() {
-                            lock.backend.recycle_sweep_running = false;
-                        }
-                        (expired, reclaim_targets, next_sleep)
-                    };
-                    // Drop recycled `wgpu::Texture`s outside the atlas mutex.
-                    drop(expired);
-                    drop(state);
+                    }
+                    if worker_reclaim.is_stopped() {
+                        return;
+                    }
+                    let now = Instant::now();
+                    let expired = lock.backend.drain_expired_recycled_dedicated(now);
+                    let reclaim_targets = (!expired.is_empty()).then(|| {
+                        (
+                            Arc::clone(&lock.backend.device),
+                            Arc::clone(&lock.backend.queue),
+                            Arc::clone(&lock.backend.reclaim),
+                        )
+                    });
+                    let next_sleep = lock.backend.recycled_dedicated.first().map(|entry| {
+                        RECYCLED_DEDICATED_TTL
+                            .saturating_sub(now.duration_since(entry.recycled_at))
+                    });
+                    if next_sleep.is_none() {
+                        worker_reclaim.clear_sweep_running();
+                    }
+                    (expired, reclaim_targets, next_sleep)
+                };
+                // Drop recycled `wgpu::Texture`s outside the atlas mutex.
+                drop(expired);
+                drop(state);
 
-                    if let Some((device, queue, reclaim_poll)) = reclaim_targets {
-                        match device.poll(wgpu::PollType::Poll) {
-                            Ok(wgpu::PollStatus::QueueEmpty) => {}
-                            Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
-                            Err(error) => {
-                                log::debug!("wgpu atlas recycle sweep poll skipped: {error}")
-                            }
+                if let Some((device, queue, reclaim)) = reclaim_targets
+                    && !reclaim.is_stopped()
+                {
+                    match device.poll(wgpu::PollType::Poll) {
+                        Ok(wgpu::PollStatus::QueueEmpty) => {}
+                        Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim),
+                        Err(error) => {
+                            log::debug!("wgpu atlas recycle sweep poll skipped: {error}")
                         }
                     }
-
-                    let Some(dur) = next_sleep else {
-                        return;
-                    };
-                    std::thread::sleep(dur.max(Duration::from_millis(1)));
                 }
-            })
-        {
-            log::warn!("failed to spawn wgpu atlas recycle sweep thread: {error}");
-            self.state.lock().backend.recycle_sweep_running = false;
+
+                let Some(dur) = next_sleep else {
+                    return;
+                };
+                if !worker_reclaim.wait_timeout(dur.max(Duration::from_millis(1))) {
+                    return;
+                }
+            }
+        }) {
+            Ok(SweepOutcome::NoSpawn) => {}
+            Ok(SweepOutcome::Spawned { finished }) => {
+                ReclaimController::join_finished(finished);
+            }
+            Err(error) => {
+                log::warn!("failed to spawn wgpu atlas recycle sweep thread: {error}");
+            }
         }
     }
 
@@ -402,25 +388,48 @@ impl WgpuAtlas {
     /// The atlas will lazily recreate textures as needed on subsequent frames.
     pub fn handle_device_lost(&self, context: &WgpuContext) {
         #[cfg(not(target_family = "wasm"))]
-        let recycled = {
+        let (recycled, old_reclaim, old_device, old_queue) = {
             let mut lock = self.state.lock();
             let mut recycled = Vec::new();
+            let mut old_reclaim = None;
+            let mut old_device = None;
+            let mut old_queue = None;
             lock.clear(|textures| {
                 recycled = std::mem::take(&mut textures.recycled_dedicated);
-                textures.device = context.device.clone();
-                textures.queue = context.queue.clone();
+                old_device = Some(std::mem::replace(
+                    &mut textures.device,
+                    context.device.clone(),
+                ));
+                old_queue = Some(std::mem::replace(
+                    &mut textures.queue,
+                    context.queue.clone(),
+                ));
                 textures.color_texture_format = context.color_texture_format();
                 textures.storage = WgpuAtlasStorage::default();
                 textures.pending_uploads.clear();
                 textures.dropped_textures = false;
-                textures.reclaim_poll.lock().stopped = true;
-                textures.reclaim_poll = Arc::new(Mutex::new(ReclaimPollState::default()));
-                textures.recycle_sweep_running = false;
+                let replaced =
+                    std::mem::replace(&mut textures.reclaim, Arc::new(ReclaimController::new()));
+                replaced.request_stop();
+                old_reclaim = Some(replaced);
             });
-            recycled
+            (recycled, old_reclaim, old_device, old_queue)
         };
         #[cfg(not(target_family = "wasm"))]
-        drop(recycled);
+        {
+            if let Some(old_reclaim) = old_reclaim {
+                let report = old_reclaim.stop_and_join();
+                if report.panicked > 0 {
+                    log::warn!(
+                        "wgpu atlas worker thread panicked during device-lost reset ({} panicked)",
+                        report.panicked
+                    );
+                }
+            }
+            drop(recycled);
+            drop(old_queue);
+            drop(old_device);
+        }
         #[cfg(target_family = "wasm")]
         self.state.lock().clear(|textures| {
             textures.device = context.device.clone();
@@ -444,7 +453,7 @@ impl PlatformAtlas for WgpuAtlas {
 
     fn remove(&self, key: &AtlasKey) {
         #[cfg(not(target_family = "wasm"))]
-        let (reclaim_targets, start_sweep) = {
+        let (reclaim_targets, sweep_reclaim) = {
             let mut lock = self.state.lock();
             let dropped_before = lock.backend.dropped_texture_count;
             lock.remove(key);
@@ -453,40 +462,33 @@ impl PlatformAtlas for WgpuAtlas {
                     (
                         Arc::clone(&lock.backend.device),
                         Arc::clone(&lock.backend.queue),
-                        Arc::clone(&lock.backend.reclaim_poll),
+                        Arc::clone(&lock.backend.reclaim),
                     )
                 });
-            let start_sweep = if !lock.backend.recycled_dedicated.is_empty()
-                && !lock.backend.recycle_sweep_running
-                && !lock.backend.reclaim_poll.lock().stopped
-            {
-                lock.backend.recycle_sweep_running = true;
-                true
-            } else {
-                false
-            };
-            (reclaim_targets, start_sweep)
+            let sweep_reclaim = (!lock.backend.recycled_dedicated.is_empty())
+                .then(|| Arc::clone(&lock.backend.reclaim));
+            (reclaim_targets, sweep_reclaim)
         };
         #[cfg(target_family = "wasm")]
         self.state.lock().remove(key);
         #[cfg(not(target_family = "wasm"))]
         {
-            if let Some((device, queue, reclaim_poll)) = reclaim_targets {
+            if let Some((device, queue, reclaim)) = reclaim_targets {
                 match device.poll(wgpu::PollType::Poll) {
                     Ok(wgpu::PollStatus::QueueEmpty) => {}
-                    Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
+                    Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim),
                     Err(error) => log::debug!("wgpu atlas remove poll skipped: {error}"),
                 }
             }
-            if start_sweep {
-                self.spawn_recycle_sweep();
+            if let Some(sweep_reclaim) = sweep_reclaim {
+                self.spawn_recycle_sweep(sweep_reclaim);
             }
         }
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
         #[cfg(not(target_family = "wasm"))]
-        let (reclaim_targets, start_sweep) = {
+        let (reclaim_targets, sweep_reclaim) = {
             let mut lock = self.state.lock();
             let dropped_before = lock.backend.dropped_texture_count;
             lock.remove_where(predicate);
@@ -495,33 +497,26 @@ impl PlatformAtlas for WgpuAtlas {
                     (
                         Arc::clone(&lock.backend.device),
                         Arc::clone(&lock.backend.queue),
-                        Arc::clone(&lock.backend.reclaim_poll),
+                        Arc::clone(&lock.backend.reclaim),
                     )
                 });
-            let start_sweep = if !lock.backend.recycled_dedicated.is_empty()
-                && !lock.backend.recycle_sweep_running
-                && !lock.backend.reclaim_poll.lock().stopped
-            {
-                lock.backend.recycle_sweep_running = true;
-                true
-            } else {
-                false
-            };
-            (reclaim_targets, start_sweep)
+            let sweep_reclaim = (!lock.backend.recycled_dedicated.is_empty())
+                .then(|| Arc::clone(&lock.backend.reclaim));
+            (reclaim_targets, sweep_reclaim)
         };
         #[cfg(target_family = "wasm")]
         self.state.lock().remove_where(predicate);
         #[cfg(not(target_family = "wasm"))]
         {
-            if let Some((device, queue, reclaim_poll)) = reclaim_targets {
+            if let Some((device, queue, reclaim)) = reclaim_targets {
                 match device.poll(wgpu::PollType::Poll) {
                     Ok(wgpu::PollStatus::QueueEmpty) => {}
-                    Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim_poll),
+                    Ok(_) => Self::schedule_reclaim_poll_with(device, queue, reclaim),
                     Err(error) => log::debug!("wgpu atlas remove_where poll skipped: {error}"),
                 }
             }
-            if start_sweep {
-                self.spawn_recycle_sweep();
+            if let Some(sweep_reclaim) = sweep_reclaim {
+                self.spawn_recycle_sweep(sweep_reclaim);
             }
         }
     }

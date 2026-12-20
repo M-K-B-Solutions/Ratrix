@@ -1,3 +1,6 @@
+// RATRIX PATCH (v0.4.1): deterministic stop + join for wgpu atlas background threads.
+#[cfg(not(target_family = "wasm"))]
+mod atlas_reclaim;
 // RATRIX PATCH (P02 D-2): Vulkan-first backend selection.
 #[cfg(not(target_family = "wasm"))]
 mod backend_policy;

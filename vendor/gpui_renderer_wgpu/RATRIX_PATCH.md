@@ -36,7 +36,8 @@ Files:
 - `src/gpui_renderer_wgpu.rs` (modified)
 - `src/wgpu_context.rs` (modified)
 - `src/wgpu_renderer.rs` (modified)
-- `src/wgpu_atlas.rs` (modified, P10 — see below)
+- `src/wgpu_atlas.rs` (modified, P10 + v0.4.1 — see below)
+- `src/atlas_reclaim.rs` (new, v0.4.1, Ratrix-authored, dependency-free; its unit tests run via `tests/gpui_vendor_patches.rs`)
 
 ## P10 — Direct Dedicated Upload & Idle-Expiring Video Texture Pool (`src/wgpu_atlas.rs`)
 
@@ -58,6 +59,24 @@ Files:
   - Non-video dedicated textures (`700×700`, `1400×300`) retain immediate drop behavior.
   - Unit tests added in `src/wgpu_atlas.rs` covering pool reuse + new generation, cap=2 FIFO eviction,
     and TTL sweep / `clear()` reclamation.
+
+## v0.4.1 — Deterministic Stop & Join for Atlas Worker Threads (`src/atlas_reclaim.rs`, `src/wgpu_atlas.rs`)
+
+- Upstream `WgpuAtlas::schedule_reclaim_poll_with` spawned a detached `wgpu-atlas-reclaim` thread
+  (truncated to `wgpu-atlas-recl` on Linux) and `WgpuAtlas::drop` only set `stopped = true` without
+  waking its sleep or joining it. Ratrix's P10 `wgpu-atlas-recycle-sweep` thread was also detached.
+- On exit, a sleeping or in-flight `device.poll(wgpu::PollType::Poll)` could race with `_dl_fini`
+  unmapping `libnvidia-glcore.so` and segfault inside the driver.
+- `ReclaimController` (dependency-free, `std`-only) owns both workers' `JoinHandle<()>`s (plus any
+  retired handles awaiting reap) and replaces uninterruptible `std::thread::sleep` with an
+  interruptible `Condvar::wait_timeout`.
+- Spawning checks `stopped` under the controller mutex so `request_stop()` / `stop_and_join()` cannot
+  miss a racing spawn. `WgpuAtlas::drop` and `WgpuAtlas::handle_device_lost` signal stop under the
+  atlas mutex (preserving the global `state -> reclaim` lock order), then join sweep + reclaim +
+  retired threads outside all locks before dropping recycled textures or old device/queue handles.
+- `schedule_reclaim_poll_with` also skips `queue.on_submitted_work_done` once stopped, and
+  `spawn_recycle_sweep` skips `device.poll(Poll)` once stopped.
+- Unit tests in `src/atlas_reclaim.rs` run via `tests/gpui_vendor_patches.rs` in `cargo test --workspace`.
 
 ## Tests
 

@@ -12,3 +12,6 @@ mod worker_pool;
 
 #[path = "../vendor/gpui_renderer_wgpu/src/backend_policy.rs"]
 mod backend_policy;
+
+#[path = "../vendor/gpui_renderer_wgpu/src/atlas_reclaim.rs"]
+mod atlas_reclaim;
