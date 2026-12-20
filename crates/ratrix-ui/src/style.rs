@@ -91,6 +91,160 @@ pub fn classify_call_quality(rtt_ms: Option<u32>, packet_loss_pct: f32) -> CallQ
     }
 }
 
+/// Compact top-right connection warning pill kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionHealthPillKind {
+    LowBandwidth,
+    PoorConnection,
+}
+
+impl ConnectionHealthPillKind {
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LowBandwidth => "LOW BANDWIDTH",
+            Self::PoorConnection => "POOR CONNECTION",
+        }
+    }
+}
+
+/// Pure hysteresis state machine for the compact top-right connection health pill.
+///
+/// - Enters after 2 consecutive degraded 1 Hz ticks (`POOR CONNECTION` takes priority over `LOW BANDWIDTH`).
+/// - Exits only after 4 consecutive healthy 1 Hz ticks so brief blips never flicker.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionHealthPillState {
+    active: Option<ConnectionHealthPillKind>,
+    pending_kind: Option<ConnectionHealthPillKind>,
+    bad_streak: u8,
+    healthy_streak: u8,
+}
+
+impl ConnectionHealthPillState {
+    pub const ENTER_CONSECUTIVE_BAD_TICKS: u8 = 2;
+    pub const EXIT_CONSECUTIVE_HEALTHY_TICKS: u8 = 4;
+
+    #[inline]
+    pub const fn active(&self) -> Option<ConnectionHealthPillKind> {
+        self.active
+    }
+
+    /// Resets the pill state (call left / disconnected / idle).
+    #[inline]
+    pub fn reset(&mut self) -> bool {
+        let changed = self.active.is_some();
+        *self = Self::default();
+        changed
+    }
+
+    /// Advances the hysteresis state by one 1 Hz telemetry sample.
+    /// Returns `true` if the visibly displayed pill changed.
+    pub fn update(
+        &mut self,
+        rtt_ms: Option<u32>,
+        packet_loss_pct: f32,
+        freeze_count_delta: u32,
+        bandwidth_limited: bool,
+    ) -> bool {
+        let loss = if packet_loss_pct.is_finite() && packet_loss_pct >= 0.0 {
+            packet_loss_pct
+        } else {
+            0.0
+        };
+        let is_poor = loss > 3.0 || rtt_ms.is_some_and(|ms| ms > 220) || freeze_count_delta > 0;
+        let bad_kind = if is_poor {
+            Some(ConnectionHealthPillKind::PoorConnection)
+        } else if bandwidth_limited {
+            Some(ConnectionHealthPillKind::LowBandwidth)
+        } else {
+            None
+        };
+        let is_healthy = rtt_ms.is_none_or(|ms| ms < 160)
+            && loss < 1.5
+            && freeze_count_delta == 0
+            && !bandwidth_limited;
+
+        let prev = self.active;
+        if let Some(kind) = bad_kind {
+            self.healthy_streak = 0;
+            if self.active == Some(kind) {
+                self.bad_streak = Self::ENTER_CONSECUTIVE_BAD_TICKS;
+                self.pending_kind = Some(kind);
+            } else {
+                // Count consecutive bad ticks across escalating conditions so PoorConnection
+                // promotes cleanly without resetting streak unnecessarily.
+                if self.active == Some(ConnectionHealthPillKind::LowBandwidth)
+                    && kind == ConnectionHealthPillKind::PoorConnection
+                {
+                    if self.pending_kind == Some(kind) {
+                        self.bad_streak = self.bad_streak.saturating_add(1);
+                    } else {
+                        self.pending_kind = Some(kind);
+                        self.bad_streak = 1;
+                    }
+                    if self.bad_streak >= Self::ENTER_CONSECUTIVE_BAD_TICKS {
+                        self.active = Some(kind);
+                    }
+                } else {
+                    self.pending_kind = Some(kind);
+                    self.bad_streak = self.bad_streak.saturating_add(1);
+                    if self.bad_streak >= Self::ENTER_CONSECUTIVE_BAD_TICKS {
+                        self.active = Some(kind);
+                    }
+                }
+            }
+        } else if is_healthy {
+            self.bad_streak = 0;
+            self.pending_kind = None;
+            if self.active.is_some() {
+                self.healthy_streak = self.healthy_streak.saturating_add(1);
+                if self.healthy_streak >= Self::EXIT_CONSECUTIVE_HEALTHY_TICKS {
+                    self.active = None;
+                    self.healthy_streak = 0;
+                }
+            }
+        } else {
+            // Deadband between enter and exit thresholds: hold current state, reset streaks.
+            self.bad_streak = 0;
+            self.pending_kind = None;
+            self.healthy_streak = 0;
+        }
+        prev != self.active
+    }
+}
+
+/// Renders a compact, sharp (`0px` radius) connection warning pill using only `ratrix-theme`
+/// semantic accent tokens (`DANGER_*` for `POOR CONNECTION`, `WARN_*` for `LOW BANDWIDTH`).
+pub fn render_connection_health_pill(
+    id: impl Into<SharedString>,
+    kind: ConnectionHealthPillKind,
+) -> Stateful<Div> {
+    let (bg, border, fg) = match kind {
+        ConnectionHealthPillKind::PoorConnection => (
+            semantic::DANGER_BG,
+            semantic::DANGER_BORDER,
+            semantic::DANGER_FG,
+        ),
+        ConnectionHealthPillKind::LowBandwidth => {
+            (semantic::WARN_BG, semantic::WARN_BORDER, semantic::WARN_FG)
+        }
+    };
+    div()
+        .id(id.into())
+        .flex_shrink_0()
+        .px(px(spacing::SPACE_2))
+        .py(px(spacing::SPACE_MICRO))
+        .bg(semantic_rgb(bg))
+        .border_1()
+        .border_color(semantic_rgb(border))
+        .font_family(typography::FONT_TABULAR_MONO)
+        .text_size(px(typography::TEXT_2XS))
+        .line_height(px(typography::TEXT_XS))
+        .font_weight(FontWeight::BOLD)
+        .text_color(semantic_rgb(fg))
+        .child(kind.label())
+}
+
 /// Maps [`UiCallConnectionState`] to a restrained semantic hue (`Ok`, `Warn`, `Danger`), or `None` when idle.
 #[inline]
 pub const fn call_connection_semantic_hue(state: &UiCallConnectionState) -> Option<SemanticHue> {
@@ -933,5 +1087,57 @@ mod tests {
             call_connection_semantic_hue(&UiCallConnectionState::Failed("err".to_owned())),
             Some(SemanticHue::Danger)
         );
+    }
+
+    #[test]
+    fn connection_health_pill_hysteresis_enter_exit_and_priority() {
+        use super::{ConnectionHealthPillKind, ConnectionHealthPillState};
+
+        let mut pill = ConnectionHealthPillState::default();
+        assert_eq!(pill.active(), None);
+
+        // Single bad tick does not flicker the pill on.
+        assert!(!pill.update(Some(250), 0.0, 0, false));
+        assert_eq!(pill.active(), None);
+
+        // Healthy tick resets bad streak.
+        assert!(!pill.update(Some(40), 0.0, 0, false));
+        assert!(!pill.update(Some(250), 0.0, 0, false));
+        assert_eq!(pill.active(), None);
+
+        // 2nd consecutive bad tick activates POOR CONNECTION.
+        assert!(pill.update(Some(250), 0.0, 0, false));
+        assert_eq!(
+            pill.active(),
+            Some(ConnectionHealthPillKind::PoorConnection)
+        );
+
+        // Healthy exit requires 4 consecutive healthy ticks.
+        assert!(!pill.update(Some(50), 0.0, 0, false));
+        assert!(!pill.update(Some(50), 0.0, 0, false));
+        assert!(!pill.update(Some(50), 0.0, 0, false));
+        assert_eq!(
+            pill.active(),
+            Some(ConnectionHealthPillKind::PoorConnection)
+        );
+        assert!(pill.update(Some(50), 0.0, 0, false));
+        assert_eq!(pill.active(), None);
+
+        // LOW BANDWIDTH activates after 2 bandwidth-limited ticks.
+        assert!(!pill.update(Some(40), 0.0, 0, true));
+        assert!(pill.update(Some(40), 0.0, 0, true));
+        assert_eq!(pill.active(), Some(ConnectionHealthPillKind::LowBandwidth));
+
+        // POOR CONNECTION takes priority over LOW BANDWIDTH after 2 poor ticks.
+        assert!(!pill.update(Some(40), 4.0, 1, true));
+        assert!(pill.update(Some(40), 4.0, 1, true));
+        assert_eq!(
+            pill.active(),
+            Some(ConnectionHealthPillKind::PoorConnection)
+        );
+
+        // Reset clears immediately.
+        assert!(pill.reset());
+        assert_eq!(pill.active(), None);
     }
 }

@@ -20,8 +20,8 @@ use livekit::{
     },
     id::{ParticipantIdentity, TrackSid},
     options::{
-        AudioEncoding, DegradationPreference, TrackPublishOptions, VideoCodec as LkVideoCodec,
-        VideoEncoderBackend, VideoEncoding,
+        AudioEncoding, DegradationPreference, FecProtection, TrackPublishOptions,
+        VideoCodec as LkVideoCodec, VideoEncoderBackend, VideoEncoding,
     },
     prelude::{
         LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteTrack, Room, RoomEvent,
@@ -32,7 +32,7 @@ use livekit::{
         audio_source::{native::NativeAudioSource, AudioSourceOptions, RtcAudioSource},
         audio_stream::native::NativeAudioStream,
         native::yuv_helper,
-        stats::RtcStats,
+        stats::{QualityLimitationReason, RtcStats},
         video_frame::{BoxVideoBuffer, I420Buffer, VideoBuffer, VideoFrame, VideoRotation},
         video_source::{
             native::NativeVideoSource, RtcVideoSource, VideoResolution as WebRtcVideoResolution,
@@ -142,8 +142,11 @@ pub fn probe_livekit_runtime_encoders() -> Vec<EncoderBackend> {
 
 /// Builds LiveKit [`TrackPublishOptions`] for screenshare video publishing.
 ///
-/// Screenshare tracks always force single-layer encoding (`simulcast: false`) so `libwebrtc`
-/// never spins up duplicate parallel CPU `OpenH264` encoders.
+/// Uses single-layer encoding (`simulcast: false`) with [`DegradationPreference::MaintainFramerate`]
+/// and [`FecProtection::adaptive`] across all codecs/backends so `libwebrtc` GCC pushes
+/// aggressively to `max_bitrate_bps`, keeps FPS smooth (never dropping toward slideshow fps),
+/// scales resolution down only under real congestion, and avoids the `libwebrtc` FlexFEC/simulcast
+/// conflict and duplicate parallel CPU encoders.
 pub fn build_screenshare_video_publish_options(
     plan: &ResolvedScreensharePlan,
 ) -> TrackPublishOptions {
@@ -157,7 +160,8 @@ pub fn build_screenshare_video_publish_options(
             max_framerate: cfg.fps.as_f64(),
         }),
         video_encoder: map_encoder_backend(plan.selected_encoder.backend),
-        degradation_preference: Some(DegradationPreference::MaintainResolution),
+        fec: FecProtection::adaptive(),
+        degradation_preference: Some(DegradationPreference::MaintainFramerate),
         ..Default::default()
     }
 }
@@ -491,8 +495,18 @@ impl RtcTransport for LiveKitTransport {
         }
 
         let actual_identity = room.local_participant().identity().to_string();
+        let identity_mismatch = actual_identity != req_local_identity;
+        if identity_mismatch {
+            tracing::warn!(
+                req_local_identity = %req_local_identity,
+                actual_identity = %actual_identity,
+                e2ee_enabled = enable_e2ee,
+                local_key_index,
+                "LiveKit JWT participant identity differed from requested local SFU identity"
+            );
+        }
         if let Some(ref kp) = key_provider {
-            if actual_identity != req_local_identity {
+            if identity_mismatch {
                 // Re-install our local E2EE key under the server-confirmed participant identity too.
                 if !kp.set_key(
                     &ParticipantIdentity(actual_identity.clone()),
@@ -506,11 +520,15 @@ impl RtcTransport for LiveKitTransport {
                 }
             }
         }
+        let latest_key_index = key_provider.as_ref().map(KeyProvider::get_latest_key_index);
         let e2ee_key_lock = TokioMutex::new((i32::from(local_key_index), local_key));
         tracing::info!(
             participant_id = %actual_identity,
+            req_local_identity = %req_local_identity,
+            identity_mismatch,
             e2ee_enabled = enable_e2ee,
             e2ee_kdf = if enable_e2ee { "HKDF" } else { "None" },
+            ?latest_key_index,
             "LiveKit room connected"
         );
 
@@ -1084,6 +1102,7 @@ impl RtcTransportSession for LiveKitSession {
                 );
                 let mut last_frame: Option<VideoFrame<I420Buffer>> = None;
                 let mut last_dims: Option<(u32, u32, u32, u32)> = None;
+                let mut bgra_downscale_scratch: Vec<u8> = Vec::new();
 
                 loop {
                     let next_timer = keepalive.next_deadline();
@@ -1104,7 +1123,11 @@ impl RtcTransportSession for LiveKitSession {
                             let src_w = latest.width();
                             let src_h = latest.height();
                             let src_fmt = latest.format().as_str();
-                            let i420_opt = convert_raw_frame_to_i420(&latest, resolution);
+                            let i420_opt = convert_raw_frame_to_i420_with_scratch(
+                                &latest,
+                                resolution,
+                                &mut bgra_downscale_scratch,
+                            );
                             drop(latest);
                             if let Some(i420) = i420_opt {
                                 let out_w = i420.width();
@@ -1403,6 +1426,33 @@ impl RtcTransportSession for LiveKitSession {
         })
     }
 
+    fn send_ephemeral_data(
+        &self,
+        topic: String,
+        payload: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+        if self.is_e2ee_enabled() {
+            return self.send_encrypted_data(topic, payload);
+        }
+        Box::pin(async move {
+            let res = tokio::time::timeout(
+                DATA_PUBLISH_TIMEOUT,
+                self.room.local_participant().publish_data(DataPacket {
+                    payload,
+                    topic: Some(topic),
+                    reliable: true,
+                    destination_identities: Vec::new(),
+                }),
+            )
+            .await;
+            match res {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(RtcError::Transport(format!("publish_data failed: {e}"))),
+                Err(_) => Err(RtcError::Transport("publish_data timed out".to_owned())),
+            }
+        })
+    }
+
     fn disconnect(&mut self) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
         Box::pin(async move {
             tracing::info!(participant_id = %self.local_identity, "Disconnecting LiveKit room");
@@ -1488,10 +1538,16 @@ impl LiveKitSession {
             || self.sync_local_frame_cryptors_key_index(guard.0),
         ) {
             Ok(updated) => {
+                let latest_key_index = self
+                    .key_provider
+                    .as_ref()
+                    .map(KeyProvider::get_latest_key_index);
                 tracing::info!(
                     track_kind,
                     track_sid,
+                    local_identity = %self.local_identity,
                     key_index = guard.0,
+                    ?latest_key_index,
                     local_frame_cryptors_updated = updated,
                     room_encrypted,
                     "Reasserted local E2EE key index and synced FrameCryptor"
@@ -1518,7 +1574,8 @@ impl LiveKitSession {
         let Some(ref key_provider) = self.key_provider else {
             return Ok(());
         };
-        if key_provider.get_latest_key_index() != local_idx {
+        let prev_latest_key_index = key_provider.get_latest_key_index();
+        if prev_latest_key_index != local_idx {
             let ok = key_provider.set_key(
                 &ParticipantIdentity(self.local_identity.clone()),
                 local_idx,
@@ -1528,12 +1585,19 @@ impl LiveKitSession {
                 tracing::error!(
                     local_identity = %self.local_identity,
                     local_idx,
+                    prev_latest_key_index,
                     "Failed to reassert local E2EE key index on LiveKit KeyProvider"
                 );
                 return Err(RtcError::E2ee(format!(
                     "KeyProvider failed to reassert local key index {local_idx}"
                 )));
             }
+            tracing::debug!(
+                local_identity = %self.local_identity,
+                prev_latest_key_index,
+                local_idx,
+                "Reasserted KeyProvider latest_key_index back to local sender index"
+            );
         }
         Ok(())
     }
@@ -1886,9 +1950,25 @@ async fn forward_subscribed_track_async(
     let _ = evt_tx.send_async(ev).await;
 }
 
+#[cfg(test)]
 fn convert_raw_frame_to_i420(
     raw: &RawVideoFrame,
     preset: crate::encoder::ResolutionPreset,
+) -> Option<I420Buffer> {
+    let mut scratch = Vec::new();
+    convert_raw_frame_to_i420_with_scratch(raw, preset, &mut scratch)
+}
+
+/// Converts a captured [`RawVideoFrame`] into an `I420Buffer` sized to `preset`.
+///
+/// For BGRA frames larger than the target resolution, downscales into `bgra_scratch` *before*
+/// calling `argb_to_i420` so 1440p/4K captures do not run CPU color conversion on discarded pixels.
+/// A fresh `I420Buffer` is allocated at the target dimensions because
+/// `NativeVideoSource::capture_frame` passes the C++ `scoped_refptr` to `libwebrtc` asynchronously.
+fn convert_raw_frame_to_i420_with_scratch(
+    raw: &RawVideoFrame,
+    preset: crate::encoder::ResolutionPreset,
+    bgra_scratch: &mut Vec<u8>,
 ) -> Option<I420Buffer> {
     let src_w = raw.width();
     let src_h = raw.height();
@@ -1897,19 +1977,46 @@ fn convert_raw_frame_to_i420(
     if even_w < 2 || even_h < 2 {
         return None;
     }
+    let (target_w, target_h) = preset.compute_output_dimensions(even_w, even_h);
 
-    let mut i420 = I420Buffer::new(even_w, even_h);
-    let (dst_sy, dst_su, dst_sv) = i420.strides();
-    let (dst_y, dst_u, dst_v) = i420.data_mut();
+    if raw.format() == PixelFormat::Bgra {
+        let src = raw.plane(0)?;
+        let src_stride = raw.stride(0);
+        let min_bytes = (src_stride as usize).checked_mul(even_h as usize)?;
+        if src_stride < even_w.checked_mul(4)? || src.len() < min_bytes {
+            return None;
+        }
+        let mut i420 = I420Buffer::new(target_w, target_h);
+        let (dst_sy, dst_su, dst_sv) = i420.strides();
+        let (dst_y, dst_u, dst_v) = i420.data_mut();
 
-    match raw.format() {
-        PixelFormat::Bgra => {
-            let src = raw.plane(0)?;
-            let src_stride = raw.stride(0);
-            let min_bytes = (src_stride as usize).checked_mul(even_h as usize)?;
-            if src_stride < even_w.checked_mul(4)? || src.len() < min_bytes {
-                return None;
-            }
+        if target_w < even_w || target_h < even_h {
+            let dst_stride = target_w.checked_mul(4)?;
+            let needed = (dst_stride as usize).checked_mul(target_h as usize)?;
+            bgra_scratch.clear();
+            bgra_scratch.resize(needed, 0);
+            downsample_bgra_bilinear(
+                src,
+                src_stride as usize,
+                even_w as usize,
+                even_h as usize,
+                bgra_scratch,
+                target_w as usize,
+                target_h as usize,
+            );
+            yuv_helper::argb_to_i420(
+                bgra_scratch,
+                dst_stride,
+                dst_y,
+                dst_sy,
+                dst_u,
+                dst_su,
+                dst_v,
+                dst_sv,
+                target_w as i32,
+                target_h as i32,
+            );
+        } else {
             yuv_helper::argb_to_i420(
                 src,
                 src_stride,
@@ -1923,6 +2030,15 @@ fn convert_raw_frame_to_i420(
                 even_h as i32,
             );
         }
+        return Some(i420);
+    }
+
+    let mut i420 = I420Buffer::new(even_w, even_h);
+    let (dst_sy, dst_su, dst_sv) = i420.strides();
+    let (dst_y, dst_u, dst_v) = i420.data_mut();
+
+    match raw.format() {
+        PixelFormat::Bgra => unreachable!("handled above"),
         PixelFormat::Nv12 => {
             let src_y = raw.plane(0)?;
             let src_uv = raw.plane(1)?;
@@ -1981,11 +2097,62 @@ fn convert_raw_frame_to_i420(
         }
     }
 
-    let (target_w, target_h) = preset.compute_output_dimensions(even_w, even_h);
     if target_w != even_w || target_h != even_h {
         Some(i420.scale(target_w as i32, target_h as i32))
     } else {
         Some(i420)
+    }
+}
+
+fn downsample_bgra_bilinear(
+    src: &[u8],
+    src_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+) {
+    let min_src_row = src_w * 4;
+    let dst_row_bytes = dst_w * 4;
+    let x_den = dst_w.saturating_sub(1).max(1) as u64;
+    let x_num_max = src_w.saturating_sub(1) as u64;
+    let y_den = dst_h.saturating_sub(1).max(1) as u64;
+    let y_num_max = src_h.saturating_sub(1) as u64;
+
+    let mut x_coords = Vec::with_capacity(dst_w);
+    for dx in 0..dst_w {
+        let sx_fp = ((dx as u64) * x_num_max * 65536) / x_den;
+        let x0 = ((sx_fp >> 16) as usize).min(src_w - 1);
+        let x1 = (x0 + 1).min(src_w - 1);
+        let fx = ((sx_fp & 0xFFFF) >> 8) as u32;
+        x_coords.push((x0 * 4, x1 * 4, fx));
+    }
+
+    for dy in 0..dst_h {
+        let sy_fp = ((dy as u64) * y_num_max * 65536) / y_den;
+        let y0 = ((sy_fp >> 16) as usize).min(src_h - 1);
+        let y1 = (y0 + 1).min(src_h - 1);
+        let fy = ((sy_fp & 0xFFFF) >> 8) as u32;
+        let inv_fy = 256 - fy;
+
+        let row0 = &src[y0 * src_stride..y0 * src_stride + min_src_row];
+        let row1 = &src[y1 * src_stride..y1 * src_stride + min_src_row];
+        let out_row = &mut dst[dy * dst_row_bytes..(dy + 1) * dst_row_bytes];
+
+        for (dx, &(x0_off, x1_off, fx)) in x_coords.iter().enumerate() {
+            let inv_fx = 256 - fx;
+            let dst_off = dx * 4;
+            for c in 0..4 {
+                let p00 = u32::from(row0[x0_off + c]);
+                let p01 = u32::from(row0[x1_off + c]);
+                let p10 = u32::from(row1[x0_off + c]);
+                let p11 = u32::from(row1[x1_off + c]);
+                let top = p00 * inv_fx + p01 * fx;
+                let bot = p10 * inv_fx + p11 * fx;
+                out_row[dst_off + c] = ((top * inv_fy + bot * fy + 32_768) >> 16) as u8;
+            }
+        }
     }
 }
 
@@ -2201,6 +2368,9 @@ fn extract_raw_stats(
                     if let Some(&vc) = codecs_by_id.get(o.stream.codec_id.as_str()) {
                         out.active_video_codec = Some(vc);
                     }
+                    if o.outbound.quality_limitation_reason == QualityLimitationReason::Bandwidth {
+                        out.bandwidth_limited = true;
+                    }
                 } else if o.stream.kind == "audio" {
                     has_outbound_packets = true;
                     out.audio_bytes_total = out.audio_bytes_total.saturating_add(o.sent.bytes_sent);
@@ -2276,6 +2446,14 @@ fn apply_inbound_rtp(
     add_packet_counters: bool,
 ) {
     if i.stream.kind == "video" {
+        out.freeze_count_total = out
+            .freeze_count_total
+            .saturating_add(i.inbound.freeze_count);
+        if i.inbound.total_freeze_duration.is_finite() && i.inbound.total_freeze_duration > 0.0 {
+            out.total_freeze_duration_ms_total = out
+                .total_freeze_duration_ms_total
+                .saturating_add((i.inbound.total_freeze_duration * 1000.0).round() as u64);
+        }
         if out.video_bytes_total == 0 {
             out.video_bytes_total = out
                 .video_bytes_total
@@ -2468,9 +2646,25 @@ mod tests {
         assert_eq!(opts.source, TrackSource::Screenshare);
         assert_eq!(opts.video_codec, LkVideoCodec::H264);
         assert_eq!(opts.video_encoder, VideoEncoderBackend::Software);
+        assert_eq!(
+            opts.degradation_preference,
+            Some(DegradationPreference::MaintainFramerate)
+        );
+        assert_eq!(opts.fec, FecProtection::adaptive());
         let enc = opts.video_encoding.expect("video encoding present");
         assert_eq!(enc.max_bitrate, 6_500_000);
         assert!((enc.max_framerate - 60.0).abs() < f64::EPSILON);
+
+        // Hardware encoder backend also uses MaintainFramerate + single-layer + adaptive FlexFEC.
+        let mut hw_plan = plan;
+        hw_plan.selected_encoder.backend = EncoderBackend::Nvenc;
+        let hw_opts = build_screenshare_video_publish_options(&hw_plan);
+        assert!(!hw_opts.simulcast);
+        assert_eq!(
+            hw_opts.degradation_preference,
+            Some(DegradationPreference::MaintainFramerate)
+        );
+        assert_eq!(hw_opts.fec, FecProtection::adaptive());
     }
 
     #[test]
@@ -3399,5 +3593,303 @@ mod tests {
         let weak = Arc::downgrade(&pool.buffers);
         drop(pool);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn bgra_downscale_before_i420_reuses_scratch_buffer() {
+        let src_w = 2560u32;
+        let src_h = 1440u32;
+        let stride = src_w * 4;
+        let data = vec![128u8; (stride as usize) * (src_h as usize)];
+        let raw = RawVideoFrame::new(PixelFormat::Bgra, src_w, src_h, [stride, 0, 0], data, 1_000)
+            .unwrap();
+        let mut scratch = Vec::new();
+        let out1 =
+            convert_raw_frame_to_i420_with_scratch(&raw, ResolutionPreset::P1080, &mut scratch)
+                .expect("downscaled i420");
+        assert_eq!((out1.width(), out1.height()), (1920, 1080));
+        let cap1 = scratch.capacity();
+        let ptr1 = scratch.as_ptr();
+        assert!(cap1 >= 1920 * 1080 * 4);
+
+        let out2 =
+            convert_raw_frame_to_i420_with_scratch(&raw, ResolutionPreset::P1080, &mut scratch)
+                .expect("downscaled i420 second frame");
+        assert_eq!((out2.width(), out2.height()), (1920, 1080));
+        assert_eq!(scratch.as_ptr(), ptr1);
+        assert_eq!(scratch.capacity(), cap1);
+    }
+
+    #[test]
+    fn extract_raw_stats_captures_freeze_counters_and_bandwidth_limitation() {
+        use livekit::webrtc::stats::{InboundRtpStats, OutboundRtpStats};
+        let mut outbound = OutboundRtpStats::default();
+        outbound.stream.kind = "video".to_owned();
+        outbound.outbound.active = true;
+        outbound.outbound.quality_limitation_reason = QualityLimitationReason::Bandwidth;
+        outbound.sent.bytes_sent = 100_000;
+
+        let mut inbound = InboundRtpStats::default();
+        inbound.stream.kind = "video".to_owned();
+        inbound.inbound.freeze_count = 4;
+        inbound.inbound.total_freeze_duration = 1.25;
+
+        let stats = extract_raw_stats(
+            5_000,
+            &[RtcStats::OutboundRtp(outbound)],
+            &[RtcStats::InboundRtp(inbound)],
+            true,
+        );
+        assert!(stats.bandwidth_limited);
+        assert_eq!(stats.freeze_count_total, 4);
+        assert_eq!(stats.total_freeze_duration_ms_total, 1_250);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable LiveKit SFU (RATRIX_TEST_LK_URL / TOKEN_A / TOKEN_B)"]
+    async fn live_e2ee_two_peer_rejoin_and_mismatched_key_index_repro() {
+        let url = std::env::var("RATRIX_TEST_LK_URL").expect("RATRIX_TEST_LK_URL");
+        let token_a = std::env::var("RATRIX_TEST_LK_TOKEN_A").expect("RATRIX_TEST_LK_TOKEN_A");
+        let token_b = std::env::var("RATRIX_TEST_LK_TOKEN_B").expect("RATRIX_TEST_LK_TOKEN_B");
+        let id_a = "@alice:localhost:DEV_A";
+        let id_b = "@bob:localhost:DEV_B";
+
+        let key_a0 = vec![0xA0_u8; 32];
+        let key_a0_rejoin = vec![0xA9_u8; 32];
+        let key_b0 = vec![0xB0_u8; 32];
+        let key_b1 = vec![0xB1_u8; 32];
+        let key_b2 = vec![0xB2_u8; 32];
+        let key_b3 = vec![0xB3_u8; 32];
+
+        let transport = LiveKitTransport;
+
+        let (mut sess_a, rx_a) = transport
+            .connect(ConnectRequest {
+                sfu_url: url.clone(),
+                jwt: token_a.clone(),
+                local_sfu_identity: id_a.to_owned(),
+                enable_e2ee: true,
+                local_key_index: 0,
+                local_key: key_a0.clone(),
+            })
+            .await
+            .expect("peer A connect");
+
+        let (mut sess_b, rx_b) = transport
+            .connect(ConnectRequest {
+                sfu_url: url.clone(),
+                jwt: token_b,
+                local_sfu_identity: id_b.to_owned(),
+                enable_e2ee: true,
+                local_key_index: 0,
+                local_key: key_b0.clone(),
+            })
+            .await
+            .expect("peer B connect");
+
+        // Peer B ratchets to key_index = 3 (matching live @abumeshal / @tabi3i at [2]/[3]).
+        sess_b
+            .ratchet_local_key(1, &key_b1)
+            .await
+            .expect("B ratchet 1");
+        sess_b
+            .ratchet_local_key(2, &key_b2)
+            .await
+            .expect("B ratchet 2");
+        sess_b
+            .ratchet_local_key(3, &key_b3)
+            .await
+            .expect("B ratchet 3");
+
+        // Publish mic on both peers.
+        let tx_a = sess_a
+            .publish_microphone(VoiceProfile::default())
+            .await
+            .expect("A publish mic");
+        let tx_b = sess_b
+            .publish_microphone(VoiceProfile::default())
+            .await
+            .expect("B publish mic");
+
+        // Install remote keys right after publish (matches exact 18:24:52.305780Z -> .305911Z order).
+        sess_a
+            .set_participant_key(id_b, 2, &key_b2)
+            .await
+            .expect("A set B key 2");
+        sess_a
+            .set_participant_key(id_b, 3, &key_b3)
+            .await
+            .expect("A set B key 3");
+        sess_b
+            .set_participant_key(id_a, 0, &key_a0)
+            .await
+            .expect("B set A key 0");
+
+        let send_tone = |tx: FrameSender<RawAudioFrame>, freq_hz: f32, amp: f32| {
+            tokio::spawn(async move {
+                let mut sample_idx = 0usize;
+                for _ in 0..250 {
+                    let mut samples = Vec::with_capacity(480);
+                    for _ in 0..480 {
+                        let t = (sample_idx as f32) / 48_000.0;
+                        samples.push((t * std::f32::consts::TAU * freq_hz).sin() * amp);
+                        sample_idx += 1;
+                    }
+                    let frame = RawAudioFrame::new_48khz(
+                        AudioChannels::Mono,
+                        samples,
+                        (sample_idx as u64) * 1_000_000 / 48_000,
+                    )
+                    .unwrap();
+                    if tx.send_drop_oldest(frame).is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+
+        let tone_a = send_tone(tx_a, 440.0, 0.25);
+        let tone_b = send_tone(tx_b, 660.0, 0.25);
+
+        async fn sample_inbound_audio(
+            rx: &flume::Receiver<TransportEvent>,
+            existing_audio: &mut Option<FrameReceiver<RawAudioFrame>>,
+            label: &str,
+            wait_ms: u64,
+        ) -> (f32, f32, Vec<String>) {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+            let mut max_rms = -120.0_f32;
+            let mut max_peak = -120.0_f32;
+            let mut e2ee_events = Vec::new();
+            let mut non_silent_frames = 0usize;
+            let mut total_frames = 0usize;
+
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(ev) = rx.try_recv() {
+                    match ev {
+                        TransportEvent::RemoteAudioTrackSubscribed {
+                            frames,
+                            participant_id,
+                            ..
+                        } => {
+                            eprintln!("[{label}] subscribed audio from {participant_id}");
+                            *existing_audio = Some(frames);
+                        }
+                        TransportEvent::E2eeTrackStateChanged {
+                            participant_id,
+                            encrypted_ok,
+                            state_label,
+                            ..
+                        } => {
+                            let line =
+                                format!("{participant_id}: ok={encrypted_ok} state={state_label}");
+                            eprintln!("[{label}] E2EE {line}");
+                            e2ee_events.push(line);
+                        }
+                        TransportEvent::ParticipantDisconnected { participant_id } => {
+                            eprintln!("[{label}] disconnected {participant_id}");
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(ref audio_rx) = existing_audio {
+                    while let Ok(frame) = audio_rx.try_recv() {
+                        total_frames += 1;
+                        let lvl = ratrix_media::compute_audio_level(frame.samples());
+                        if lvl.rms_dbfs > max_rms {
+                            max_rms = lvl.rms_dbfs;
+                        }
+                        if lvl.peak_dbfs > max_peak {
+                            max_peak = lvl.peak_dbfs;
+                        }
+                        if lvl.peak_dbfs > -60.0 {
+                            non_silent_frames += 1;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            eprintln!(
+                "[{label}] frames={total_frames} non_silent={non_silent_frames} max_rms_dbfs={max_rms:.2} max_peak_dbfs={max_peak:.2}"
+            );
+            (max_rms, max_peak, e2ee_events)
+        }
+
+        let mut b_from_a = None;
+        let mut a_from_b = None;
+        let (b_rms_1, b_peak_1, _) =
+            sample_inbound_audio(&rx_b, &mut b_from_a, "Phase1-B<-A(idx0)", 2_000).await;
+        let (a_rms_1, a_peak_1, _) =
+            sample_inbound_audio(&rx_a, &mut a_from_b, "Phase1-A<-B(idx3)", 1_000).await;
+        let _ = tone_a.await;
+        let _ = tone_b.await;
+
+        assert!(
+            b_peak_1 > -40.0,
+            "Phase 1: Peer B should hear Peer A (idx=0 while B at idx=3), got rms={b_rms_1} peak={b_peak_1}"
+        );
+        assert!(
+            a_peak_1 > -40.0,
+            "Phase 1: Peer A should hear Peer B (idx=3 while A at idx=0), got rms={a_rms_1} peak={a_peak_1}"
+        );
+
+        // Phase 2: Disconnect Peer A and rejoin with brand-new key_index=0 bytes while B stays in room.
+        sess_a.disconnect().await.expect("A disconnect");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        b_from_a = None;
+
+        let (mut sess_a2, rx_a2) = transport
+            .connect(ConnectRequest {
+                sfu_url: url,
+                jwt: token_a,
+                local_sfu_identity: id_a.to_owned(),
+                enable_e2ee: true,
+                local_key_index: 0,
+                local_key: key_a0_rejoin.clone(),
+            })
+            .await
+            .expect("peer A2 reconnect");
+        let tx_a2 = sess_a2
+            .publish_microphone(VoiceProfile::default())
+            .await
+            .expect("A2 publish mic");
+        // Immediately install remote key B (idx=1) right after publish (exact 18:24:52.305911Z order).
+        sess_a2
+            .set_participant_key(id_b, 1, &key_b1)
+            .await
+            .expect("A2 set B key 1");
+        sess_a2
+            .set_participant_key(id_b, 3, &key_b3)
+            .await
+            .expect("A2 set B key 3");
+
+        // Wait briefly so B subscribes while still holding stale key_a0, then update B's slot 0!
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let tone_a2 = send_tone(tx_a2, 440.0, 0.25);
+        let _ = sample_inbound_audio(&rx_b, &mut b_from_a, "Phase2-pre-key-B<-A2", 600).await;
+
+        sess_b
+            .set_participant_key(id_a, 0, &key_a0_rejoin)
+            .await
+            .expect("B overwrite A key 0 with rejoin bytes");
+        let (b_rms_2, b_peak_2, _) = sample_inbound_audio(
+            &rx_b,
+            &mut b_from_a,
+            "Phase2-post-key-B<-A2(new_idx0)",
+            2_000,
+        )
+        .await;
+        let mut a2_from_b = None;
+        let _ = sample_inbound_audio(&rx_a2, &mut a2_from_b, "Phase2-A2<-B", 400).await;
+        let _ = tone_a2.await;
+
+        sess_a2.disconnect().await.ok();
+        sess_b.disconnect().await.ok();
+
+        assert!(
+            b_peak_2 > -40.0,
+            "Phase 2: Peer B should decrypt Peer A2 after overwriting key_index=0 with new bytes, got rms={b_rms_2} peak={b_peak_2}"
+        );
     }
 }

@@ -40,6 +40,8 @@ fn telemetry_differs(
             || shown.rtt_ms != next.rtt_ms
             || classify_call_quality(shown.rtt_ms, shown.packet_loss_pct)
                 != classify_call_quality(next.rtt_ms, next.packet_loss_pct)
+            || shown.freeze_count_delta != next.freeze_count_delta
+            || shown.bandwidth_limited != next.bandwidth_limited
             || shown.e2ee_status != next.e2ee_status
     };
     // The details popover colors loss at `> 0` and `> 2`, independently of the printed digits.

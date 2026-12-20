@@ -736,6 +736,7 @@ async fn run_rtc_host_loop(
     let (decoded_tx, mut decoded_rx) = mpsc::channel::<DecodedPlayJob>(16);
     let mut idle_mic_stop_tx: Option<oneshot::Sender<()>> = None;
     let mut idle_mic_task: Option<JoinHandle<()>> = None;
+    let idle_mic_loopback_enabled = Arc::new(AtomicBool::new(false));
     let (idle_meter_tx, idle_meter_rx) = flume::bounded::<UiMicMeter>(16);
     let idle_voice_gate = Arc::new(StdMutex::new(VoiceGate::new(prefs.voice_input_mode)));
     let mut last_call_mic_meter = UiMicMeter::default();
@@ -823,6 +824,8 @@ async fn run_rtc_host_loop(
                 match cmd {
                     RtcViewCommand::ProbeRuntimeEncoders => {}
                     RtcViewCommand::JoinCall { room_id } => {
+                        idle_mic_loopback_enabled.store(false, Ordering::Release);
+                        ui_state.mic_test_loopback = false;
                         stop_idle_mic_test(&mut idle_mic_stop_tx, &mut idle_mic_task, &endpoints.evt_tx).await;
                         if !ui_state.connection.is_active() {
                             soundboard_slot.reset().await;
@@ -848,6 +851,8 @@ async fn run_rtc_host_loop(
                         let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
                     RtcViewCommand::ForceJoinCall { room_id } => {
+                        idle_mic_loopback_enabled.store(false, Ordering::Release);
+                        ui_state.mic_test_loopback = false;
                         stop_idle_mic_test(&mut idle_mic_stop_tx, &mut idle_mic_task, &endpoints.evt_tx).await;
                         if !ui_state.connection.is_active() {
                             soundboard_slot.reset().await;
@@ -981,10 +986,21 @@ async fn run_rtc_host_loop(
                         rtc_bridge.send(RtcCommand::SetPttPressed(pressed));
                     }
                     RtcViewCommand::SetIdleMicTest(enable) => {
-                        if enable && !ui_state.connection.is_active() && idle_mic_task.is_none() {
+                        if ui_state.connection.is_active() {
+                            if !enable {
+                                idle_mic_loopback_enabled.store(false, Ordering::Release);
+                                ui_state.mic_test_loopback = false;
+                            }
+                            rtc_bridge.send(RtcCommand::SetMicTestingState {
+                                active: enable,
+                                loopback: enable && ui_state.mic_test_loopback,
+                            });
+                            let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                        } else if enable && idle_mic_task.is_none() {
                             match start_idle_mic_test(
                                 Arc::clone(&audio_selection),
                                 Arc::clone(&idle_voice_gate),
+                                Arc::clone(&idle_mic_loopback_enabled),
                                 idle_meter_tx.clone(),
                                 endpoints.evt_tx.clone(),
                             ).await {
@@ -1006,11 +1022,25 @@ async fn run_rtc_host_loop(
                                 }
                             }
                         } else if !enable {
+                            idle_mic_loopback_enabled.store(false, Ordering::Release);
+                            ui_state.mic_test_loopback = false;
                             stop_idle_mic_test(&mut idle_mic_stop_tx, &mut idle_mic_task, &endpoints.evt_tx).await;
                             if !ui_state.connection.is_active() {
                                 stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
                             }
+                            let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                         }
+                    }
+                    RtcViewCommand::SetMicTestLoopback(enabled) => {
+                        ui_state.mic_test_loopback = enabled;
+                        idle_mic_loopback_enabled.store(enabled, Ordering::Release);
+                        if ui_state.connection.is_active() && ui_state.local_testing_mic {
+                            rtc_bridge.send(RtcCommand::SetMicTestingState {
+                                active: true,
+                                loopback: enabled,
+                            });
+                        }
+                        let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
                     RtcViewCommand::SetMicMeterStreaming(enabled) => {
                         mic_meter_detail_active.store(enabled, Ordering::Release);
@@ -1033,6 +1063,7 @@ async fn run_rtc_host_loop(
                             match start_idle_mic_test(
                                 Arc::clone(&audio_selection),
                                 Arc::clone(&idle_voice_gate),
+                                Arc::clone(&idle_mic_loopback_enabled),
                                 idle_meter_tx.clone(),
                                 endpoints.evt_tx.clone(),
                             ).await {
@@ -1134,6 +1165,7 @@ async fn run_rtc_host_loop(
                             match start_idle_mic_test(
                                 Arc::clone(&audio_selection),
                                 Arc::clone(&idle_voice_gate),
+                                Arc::clone(&idle_mic_loopback_enabled),
                                 idle_meter_tx.clone(),
                                 endpoints.evt_tx.clone(),
                             ).await {
@@ -1432,6 +1464,9 @@ async fn run_rtc_host_loop(
                         }
 
                         if was_active && !ui_state.connection.is_active() {
+                            idle_mic_loopback_enabled.store(false, Ordering::Release);
+                            ui_state.mic_test_loopback = false;
+                            ui_state.local_testing_mic = false;
                             soundboard_lru.clear();
                             abort_all_video_forwarders(&mut video_forwarders);
                             abort_local_preview_forwarder(
@@ -1540,7 +1575,10 @@ async fn run_rtc_host_loop(
                                     Err(_) => raw,
                                 };
                                 if let Some(ui_frame) =
-                                    convert_local_preview_frame_with_pool(latest, Some(&preview_pool))
+                                    convert_local_preview_frame_shared_with_pool(
+                                        &latest,
+                                        Some(&preview_pool),
+                                    )
                                 {
                                     if fwd_tx.send_latest(ui_frame).is_err() {
                                         break;
@@ -2294,9 +2332,11 @@ fn device_list_contains(devices: &[AudioDeviceInfo], target: &str) -> bool {
 async fn start_idle_mic_test(
     audio_selection: Arc<StdMutex<AudioDeviceSelection>>,
     voice_gate: Arc<StdMutex<VoiceGate>>,
+    loopback_enabled: Arc<AtomicBool>,
     meter_tx: flume::Sender<UiMicMeter>,
     evt_tx: flume::Sender<RtcViewEvent>,
 ) -> Result<(oneshot::Sender<()>, JoinHandle<()>), String> {
+    let playback_selection = Arc::clone(&audio_selection);
     let mut mic_sess = CpalAudioDevice::with_selection(audio_selection)
         .start_mic_capture(AudioChannels::Mono)
         .await
@@ -2308,6 +2348,7 @@ async fn start_idle_mic_test(
 
     let task = tokio::spawn(async move {
         let mut last_emit_ms = 0u64;
+        let mut loopback_sess: Option<ratrix_rtc::LocalPlaybackSession> = None;
         loop {
             tokio::select! {
                 biased;
@@ -2322,12 +2363,39 @@ async fn start_idle_mic_test(
                         break;
                     };
                     let ts_ms = now_ms();
+                    let want_loopback = loopback_enabled.load(Ordering::Acquire);
+                    if want_loopback && loopback_sess.is_none() {
+                        match CpalAudioDevice::with_selection(Arc::clone(&playback_selection))
+                            .start_playback_output()
+                            .await
+                        {
+                            Ok(pb) => {
+                                pb.set_output_muted(false);
+                                loopback_sess = Some(pb);
+                            }
+                            Err(err) => {
+                                loopback_enabled.store(false, Ordering::Release);
+                                let _ = evt_tx.try_send(RtcViewEvent::ErrorOccurred {
+                                    scope: "mic_test".to_owned(),
+                                    message: format!("Failed opening mic test playback: {err}"),
+                                });
+                            }
+                        }
+                    } else if !want_loopback {
+                        if let Some(mut pb) = loopback_sess.take() {
+                            pb.stop().await;
+                        }
+                    }
+
                     let decision = lock_unpoisoned(&voice_gate).evaluate(
                         frame.samples(),
                         ts_ms,
                         false,
                         false,
                     );
+                    if let Some(ref pb) = loopback_sess {
+                        let _ = pb.frames.send_drop_oldest(frame);
+                    }
                     if ts_ms.saturating_sub(last_emit_ms) >= IDLE_MIC_METER_THROTTLE_MS {
                         last_emit_ms = ts_ms;
                         let _ = meter_tx.try_send(UiMicMeter {
@@ -2339,6 +2407,9 @@ async fn start_idle_mic_test(
                     }
                 }
             }
+        }
+        if let Some(mut pb) = loopback_sess.take() {
+            pb.stop().await;
         }
         mic_sess.stop().await;
     });
@@ -2729,6 +2800,7 @@ fn merge_core_rtc_state(
         .as_ref()
         .map(from_resolved_screenshare_plan);
     ui.local_screenshare_audio_active = core.local_screenshare_audio_active;
+    ui.local_testing_mic = core.local_testing_mic;
     ui.participants = core
         .participants
         .iter()
@@ -3016,6 +3088,9 @@ pub fn from_call_telemetry(t: &CallTelemetry) -> UiCallTelemetry {
             },
         },
         sample_timestamp_ms: t.sample_timestamp_ms,
+        freeze_count_delta: t.freeze_count_delta,
+        total_freeze_duration_ms_delta: t.total_freeze_duration_ms_delta,
+        bandwidth_limited: t.bandwidth_limited,
     }
 }
 
@@ -3037,6 +3112,7 @@ pub fn from_participant_state(p: &ParticipantState) -> UiParticipantState {
         has_screenshare_video: p.has_screenshare_video,
         has_screenshare_audio: p.has_screenshare_audio,
         e2ee_key_installed: p.e2ee_key_installed,
+        testing_mic: p.testing_mic,
     }
 }
 
@@ -3232,6 +3308,18 @@ pub fn convert_local_preview_frame(raw: RawVideoFrame) -> Option<UiVideoFrame> {
     convert_local_preview_frame_with_pool(raw, None)
 }
 
+/// Shared-frame variant used by the zero-copy `Arc<RawVideoFrame>` preview tee.
+/// Downscales directly from `&RawVideoFrame` with zero clone for large frames.
+pub(crate) fn convert_local_preview_frame_shared_with_pool(
+    raw: &RawVideoFrame,
+    pool: Option<&LocalPreviewBufferPool>,
+) -> Option<UiVideoFrame> {
+    if raw.width() <= LOCAL_PREVIEW_MAX_WIDTH && raw.height() <= LOCAL_PREVIEW_MAX_HEIGHT {
+        return convert_local_preview_frame_with_pool(raw.clone(), pool);
+    }
+    convert_local_preview_frame_ref_with_pool(raw, pool)
+}
+
 /// Pooled variant of [`convert_local_preview_frame`] that reuses downscaled output allocations
 /// from `pool` when provided.
 pub(crate) fn convert_local_preview_frame_with_pool(
@@ -3246,6 +3334,19 @@ pub(crate) fn convert_local_preview_frame_with_pool(
 
     if src_w <= LOCAL_PREVIEW_MAX_WIDTH && src_h <= LOCAL_PREVIEW_MAX_HEIGHT {
         return convert_raw_video_frame(raw);
+    }
+
+    convert_local_preview_frame_ref_with_pool(&raw, pool)
+}
+
+fn convert_local_preview_frame_ref_with_pool(
+    raw: &RawVideoFrame,
+    pool: Option<&LocalPreviewBufferPool>,
+) -> Option<UiVideoFrame> {
+    let src_w = raw.width();
+    let src_h = raw.height();
+    if src_w == 0 || src_h == 0 {
+        return None;
     }
 
     let fmt = raw.format();
@@ -3735,6 +3836,7 @@ mod tests {
                 peers_verified: 2,
             },
             sample_timestamp_ms: 42,
+            ..CallTelemetry::default()
         };
         let ui_tel = from_call_telemetry(&telemetry);
         assert_eq!(ui_tel.video_codec, Some(UiVideoCodec::Vp9));
@@ -3762,6 +3864,7 @@ mod tests {
             has_screenshare_video: true,
             has_screenshare_audio: true,
             e2ee_key_installed: true,
+            testing_mic: false,
         };
         let ui_part = from_participant_state(&part);
         assert_eq!(ui_part.audio.voice_volume, 1.4);
@@ -4161,6 +4264,7 @@ mod tests {
                 has_screenshare_audio: true,
                 e2ee_key_installed: true,
                 soundboard_muted: false,
+                testing_mic: false,
             },
         );
 

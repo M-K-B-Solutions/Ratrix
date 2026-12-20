@@ -277,6 +277,7 @@ pub struct CallParticipantBadge {
     pub has_screenshare_audio: bool,
     pub screenshare_audio_locally_muted: bool,
     pub screenshare_audio_badge: Option<String>,
+    pub testing_mic: bool,
 }
 
 pub fn collect_call_participants(
@@ -313,7 +314,7 @@ pub fn collect_call_participants(
         initials: derive_monogram_initials(&local_name),
         display_name: local_name,
         is_local: true,
-        is_speaking: local_speaking && !rtc.mic_muted,
+        is_speaking: local_speaking && !rtc.mic_muted && !rtc.local_testing_mic,
         is_muted: rtc.mic_muted || rtc.deafened,
         mic_muted_remotely: rtc.mic_muted,
         voice_locally_muted: false,
@@ -322,6 +323,7 @@ pub fn collect_call_participants(
         has_screenshare_audio: should_show_local_screenshare_audio_badge(rtc),
         screenshare_audio_locally_muted: false,
         screenshare_audio_badge: None,
+        testing_mic: rtc.local_testing_mic,
     });
 
     for p in rtc.participants.values() {
@@ -351,7 +353,7 @@ pub fn collect_call_participants(
             initials: derive_monogram_initials(&name),
             display_name: name,
             is_local: false,
-            is_speaking: p.is_speaking,
+            is_speaking: p.is_speaking && !p.testing_mic,
             is_muted: p.mic_muted_remotely || p.audio.voice_muted,
             mic_muted_remotely: p.mic_muted_remotely,
             voice_locally_muted: p.voice_locally_muted(),
@@ -367,6 +369,7 @@ pub fn collect_call_participants(
                 p.screenshare_audio_gain(),
                 p.screenshare_audio_locally_muted(),
             ),
+            testing_mic: p.testing_mic,
         });
     }
 
@@ -481,6 +484,21 @@ pub fn render_compact_audio_call_bar(
                         .text_color(mono_rgb(text_color))
                         .child(SharedString::from(p.display_name)),
                 )
+                .when(p.testing_mic, |chip| {
+                    chip.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(3.0))
+                            .bg(mono_rgb(palette::BG_BASE))
+                            .border_1()
+                            .border_color(mono_rgb(palette::BORDER_STRONG))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                            .child("TESTING MIC"),
+                    )
+                })
                 .when(show_remote_muted, |chip| {
                     chip.child(
                         div()
@@ -2138,6 +2156,7 @@ mod tests {
                 has_screenshare_video: false,
                 has_screenshare_audio: false,
                 e2ee_key_installed: true,
+                testing_mic: false,
             },
         );
         rtc.participants.insert(
@@ -2153,6 +2172,7 @@ mod tests {
                 has_screenshare_video: true,
                 has_screenshare_audio: false,
                 e2ee_key_installed: true,
+                testing_mic: false,
             },
         );
 
@@ -2174,6 +2194,18 @@ mod tests {
         assert!(list[1].is_speaking);
         assert!(list[1].is_sharing_screen);
         assert!(!list[1].has_screenshare_audio);
+        assert!(!list[0].testing_mic);
+        assert!(!list[1].testing_mic);
+
+        // testing_mic surfaces badge and suppresses speaking indicator for both local and remote.
+        rtc.local_testing_mic = true;
+        rtc.participants.get_mut("p-bob").unwrap().testing_mic = true;
+        let testing_list =
+            collect_call_participants("!voice:hs", &rtc, Some("@alice:hs"), "Alice", true);
+        assert!(testing_list[0].testing_mic);
+        assert!(!testing_list[0].is_speaking);
+        assert!(testing_list[1].testing_mic);
+        assert!(!testing_list[1].is_speaking);
     }
 
     #[test]
@@ -2274,6 +2306,7 @@ mod tests {
             has_screenshare_video: false,
             has_screenshare_audio: true,
             e2ee_key_installed: true,
+            testing_mic: false,
         };
         // Remote audio without active screenshare video must NOT show badge.
         assert!(!should_show_remote_screenshare_audio_badge(&bob));

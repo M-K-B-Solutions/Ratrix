@@ -48,7 +48,10 @@ use crate::{
         ScreenshareVideoPublishSpec, SfuJwtExchanger, SignallingEvent, SignallingSubscription,
         TransportEvent,
     },
-    voice::{VoiceGate, VoiceInputMode, VoiceProfile},
+    voice::{
+        encode_mic_test_signal, parse_mic_test_signal, VoiceGate, VoiceInputMode, VoiceProfile,
+        MIC_TEST_DATA_TOPIC,
+    },
 };
 
 const DELAYED_LEAVE_TIMEOUT_MS: u64 = 8_000;
@@ -376,6 +379,9 @@ struct ActiveCallRuntime {
     mixer_task: Option<JoinHandle<()>>,
     mixer_cmd_tx: flume::Sender<MixerTrackCmd>,
     mic_session: Option<LocalMicSession>,
+    mic_loopback_session: Option<LocalPlaybackSession>,
+    mic_loopback_tx_slot: Arc<StdMutex<Option<FrameSender<RawAudioFrame>>>>,
+    last_published_testing_mic: bool,
     playback_session: Option<LocalPlaybackSession>,
     playback_tx_slot: Arc<StdMutex<Option<FrameSender<RawAudioFrame>>>>,
     screenshare_stopper: Option<Box<dyn ScreenshareCaptureStopper>>,
@@ -422,6 +428,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
     let mut state = RtcState::new(hardware);
     let voice_gate = Arc::new(StdMutex::new(VoiceGate::new(state.voice_input_mode)));
     let mute_deafen = Arc::new(StdMutex::new((state.mic_muted, state.deafened)));
+    let mic_testing_active = Arc::new(AtomicBool::new(false));
     let mic_meter_detail_active = Arc::new(AtomicBool::new(false));
     let shared_mixer = Arc::new(SharedMixerGains::default());
     let mut telemetry_agg = TelemetryAggregator::new();
@@ -464,6 +471,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                         for effect in outcome.effects {
                             match effect {
                                 RtcEffect::ShutdownActor => {
+                                    mic_testing_active.store(false, Ordering::Release);
                                     teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg).await;
                                     telemetry_tick = None;
                                     soundboard_limiter.clear();
@@ -476,6 +484,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                     voice_input_mode,
                                     force_takeover,
                                 } => {
+                                    mic_testing_active.store(false, Ordering::Release);
                                     if active.is_some() {
                                         tracing::warn!(
                                             new_room_id = %room_id,
@@ -511,6 +520,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                         &mut soundboard_limiter,
                                         override_mic_rx.take(),
                                         &mic_meter_detail_active,
+                                        &mic_testing_active,
                                     ).await {
                                         Err(err) => {
                                             tracing::error!(room_id = %room_id, error = %err, "LiveKit call join failed");
@@ -653,6 +663,8 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                                         endpoints.evt_tx.clone(),
                                                         audio_device.reports_device_loss(),
                                                         Arc::clone(&mic_meter_detail_active),
+                                                        Arc::clone(&mic_testing_active),
+                                                        Arc::clone(&rt.mic_loopback_tx_slot),
                                                     ));
                                                 } else {
                                                     new_mic.stop().await;
@@ -680,6 +692,17 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                 RtcEffect::RebindAudioOutputDevice { device } => {
                                     audio_device.set_output_device(device);
                                     if let Some(rt) = active.as_mut() {
+                                        if rt.mic_loopback_session.is_some() {
+                                            *lock_unpoisoned(&rt.mic_loopback_tx_slot) = None;
+                                            if let Some(mut lb) = rt.mic_loopback_session.take() {
+                                                lb.stop().await;
+                                            }
+                                            if let Ok(new_lb) = audio_device.start_playback_output().await {
+                                                new_lb.set_output_muted(false);
+                                                *lock_unpoisoned(&rt.mic_loopback_tx_slot) = Some(new_lb.frames.clone());
+                                                rt.mic_loopback_session = Some(new_lb);
+                                            }
+                                        }
                                         *lock_unpoisoned(&rt.playback_tx_slot) = None;
                                         if let Some(mut pb) = rt.playback_session.take() {
                                             pb.stop().await;
@@ -827,6 +850,57 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                 }
                                 RtcEffect::SetLocalScreensharePreviewEnabled(enabled) => {
                                     local_preview_enabled.store(enabled, Ordering::Release);
+                                }
+                                RtcEffect::ApplyMicTestingState { active: test_active, loopback } => {
+                                    mic_testing_active.store(test_active, Ordering::Release);
+                                    if let Some(rt) = active.as_mut() {
+                                        if test_active && loopback {
+                                            if rt.mic_loopback_session.is_none() {
+                                                match audio_device.start_playback_output().await {
+                                                    Ok(lb) => {
+                                                        // Keep loopback audibly unmuted even if call deafen is on;
+                                                        // runs inside Ratrix's own process so SystemLoopback excludes it.
+                                                        lb.set_output_muted(false);
+                                                        *lock_unpoisoned(&rt.mic_loopback_tx_slot) = Some(lb.frames.clone());
+                                                        rt.mic_loopback_session = Some(lb);
+                                                    }
+                                                    Err(err) => {
+                                                        let _ = endpoints
+                                                            .evt_tx
+                                                            .send_async(RtcEvent::ErrorOccurred {
+                                                                scope: "mic_test".to_owned(),
+                                                                message: format!("Failed opening mic test playback: {err}"),
+                                                            })
+                                                            .await;
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            *lock_unpoisoned(&rt.mic_loopback_tx_slot) = None;
+                                            if let Some(mut lb) = rt.mic_loopback_session.take() {
+                                                lb.stop().await;
+                                            }
+                                        }
+                                        if rt.last_published_testing_mic != test_active {
+                                            rt.last_published_testing_mic = test_active;
+                                            if let Some(session) = rt.session.as_ref() {
+                                                let payload = encode_mic_test_signal(test_active);
+                                                if let Err(err) = session
+                                                    .send_ephemeral_data(
+                                                        MIC_TEST_DATA_TOPIC.to_owned(),
+                                                        payload,
+                                                    )
+                                                    .await
+                                                {
+                                                    tracing::debug!(
+                                                        %err,
+                                                        testing_mic = test_active,
+                                                        "Non-fatal failure publishing ephemeral testing_mic state"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 RtcEffect::SyncPlaybackMixerState => {
                                     sync_mixer_gains(&state, &shared_mixer);
@@ -1042,6 +1116,9 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                 raw.decoder_implementation = None;
                                 raw.inbound_video_resolution = None;
                                 raw.inbound_video_codec = None;
+                                raw.freeze_count_total = 0;
+                                raw.total_freeze_duration_ms_total = 0;
+                                raw.bandwidth_limited = false;
                             }
                             let e2ee_status = compute_e2ee_status(rt, session.as_ref(), &state);
                             let backend = state.active_screenshare.as_ref().map(|s| s.selected_encoder.backend);
@@ -1183,6 +1260,7 @@ async fn start_call<S, J, T, A>(
     soundboard_limiter: &mut SoundboardRateLimiter,
     override_mic_rx: Option<FrameReceiver<RawAudioFrame>>,
     mic_meter_detail_active: &Arc<AtomicBool>,
+    mic_testing_active: &Arc<AtomicBool>,
 ) -> Result<StartCallOutcome, RtcError>
 where
     S: MatrixRtcSignalling,
@@ -1413,6 +1491,7 @@ where
             let _ = session_ref.set_microphone_muted(true).await;
         }
         let mic_sfu_tx_slot = Arc::new(StdMutex::new(Some(mic_sfu_tx)));
+        let mic_loopback_tx_slot = Arc::new(StdMutex::new(None));
 
         let mic_pump_task = spawn_mic_gate_pump(
             mic_rx,
@@ -1422,6 +1501,8 @@ where
             evt_tx.clone(),
             report_mic_device_loss,
             Arc::clone(mic_meter_detail_active),
+            Arc::clone(mic_testing_active),
+            Arc::clone(&mic_loopback_tx_slot),
         );
 
         Ok(ActiveCallRuntime {
@@ -1444,6 +1525,9 @@ where
             mixer_task: cleanup_mixer.take(),
             mixer_cmd_tx,
             mic_session: cleanup_mic.take(),
+            mic_loopback_session: None,
+            mic_loopback_tx_slot,
+            last_published_testing_mic: false,
             playback_session: cleanup_playback.take(),
             playback_tx_slot,
             screenshare_stopper: None,
@@ -1924,11 +2008,16 @@ async fn handle_signalling_event<S: MatrixRtcSignalling>(
 
             rt.pending_unconfirmed_keys
                 .remove(&(sender_user_id.clone(), payload.device_id.clone()));
+            let had_existing_remote_keys = rt
+                .key_ring
+                .peer_has_remote_keys(&sender_user_id, &payload.device_id);
             let fresh_announcement =
                 install_validated_remote_call_keys(rt, state, &sender_user_id, &payload).await;
-            if fresh_announcement {
+            if fresh_announcement && had_existing_remote_keys {
                 // The peer may have crashed and rejoined with a fresh in-memory KeyProvider while
-                // reusing the same Matrix device_id. Force a re-send of our current local key.
+                // reusing the same Matrix device_id. Force a re-send of our current local key
+                // only when we already held keys for this peer (avoiding a 1-hop resend when our
+                // fresh ParticipantKeyRing records a peer's first-ever key right after joining).
                 rt.key_ring
                     .invalidate_peer_delivery(&sender_user_id, &payload.device_id);
             }
@@ -2068,8 +2157,10 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
             let (user_id, device_id) = resolve_peer_ids(&participant_id, &rt.members);
             if rt.room_encrypted && !user_id.is_empty() && !device_id.is_empty() {
                 // If this device reconnects to the SFU with a fresh in-memory KeyProvider while
-                // reusing the same Matrix device_id, it must receive our active local key again.
+                // reusing the same Matrix device_id, it must receive our active local key again
+                // and we must re-install its remote keys into our KeyProvider cleanly.
                 rt.key_ring.invalidate_peer_delivery(&user_id, &device_id);
+                rt.key_ring.reset_remote_keys_applied(&user_id, &device_id);
             }
             let _ = rt
                 .mixer_cmd_tx
@@ -2254,6 +2345,20 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
             reliable,
             was_encrypted,
         } => {
+            if topic.as_deref() == Some(MIC_TEST_DATA_TOPIC) {
+                let call_is_encrypted = rt.session.as_ref().is_none_or(|s| s.is_e2ee_enabled());
+                if let (Some(pid), Some(testing_mic)) = (
+                    participant_id,
+                    parse_mic_test_signal(call_is_encrypted, was_encrypted, &payload),
+                ) {
+                    let out = state.reduce_internal_event(RtcInternalEvent::RemoteMicTestState {
+                        participant_id: pid,
+                        testing_mic,
+                    });
+                    return out.state_changed;
+                }
+                return false;
+            }
             if topic.as_deref() != Some(SOUNDBOARD_DATA_TOPIC) {
                 return false;
             }
@@ -2573,13 +2678,13 @@ fn should_forward_preview_frame(
 /// (only when `preview_enabled` is `true`, capped at <= 15 FPS) a 1-slot drop-oldest local
 /// preview receiver.
 ///
-/// Moves frames straight into `encode_tx` with zero clones and zero throttling regardless of
-/// preview state. Emits `(gen)` on `ended_tx` if `src` closes cleanly (e.g., external
-/// compositor/portal stop).
+/// Moves `Arc`-wrapped frames into `encode_tx` and (when preview is enabled & unthrottled) shares
+/// the same allocation with `preview_tx` via `Arc::clone` — zero full-frame `Vec<u8>` clones.
+/// Emits `(gen)` on `ended_tx` if `src` closes cleanly (e.g., external compositor/portal stop).
 fn spawn_screenshare_preview_tee(
     src: FrameReceiver<RawVideoFrame>,
-    encode_tx: FrameSender<RawVideoFrame>,
-    preview_tx: FrameSender<RawVideoFrame>,
+    encode_tx: FrameSender<Arc<RawVideoFrame>>,
+    preview_tx: FrameSender<Arc<RawVideoFrame>>,
     preview_enabled: Arc<AtomicBool>,
     ended_tx: Option<(flume::Sender<u64>, u64)>,
 ) -> JoinHandle<()> {
@@ -2587,19 +2692,20 @@ fn spawn_screenshare_preview_tee(
         let mut src_closed_unexpectedly = true;
         let mut last_preview_forwarded: Option<tokio::time::Instant> = None;
         while let Some(frame) = src.recv().await {
+            let shared = Arc::new(frame);
             if preview_enabled.load(Ordering::Acquire) {
                 if should_forward_preview_frame(
                     &mut last_preview_forwarded,
                     tokio::time::Instant::now(),
                     LOCAL_PREVIEW_MIN_INTERVAL,
                 ) {
-                    let _ = preview_tx.send_drop_oldest(frame.clone());
+                    let _ = preview_tx.send_drop_oldest(Arc::clone(&shared));
                 }
             } else {
                 // Reset immediately so re-enabling preview displays the very next frame.
                 last_preview_forwarded = None;
             }
-            if encode_tx.send_drop_oldest(frame).is_err() {
+            if encode_tx.send_drop_oldest(shared).is_err() {
                 src_closed_unexpectedly = false;
                 break;
             }
@@ -2653,14 +2759,15 @@ async fn start_or_restart_screenshare<S: MatrixRtcSignalling, C: ScreenshareCapt
 
     let mut effective_plan = plan.clone();
     let mut audio_active = false;
-    let mut encode_tx_ready: Option<FrameSender<RawVideoFrame>> = None;
+    let mut encode_tx_ready: Option<FrameSender<Arc<RawVideoFrame>>> = None;
 
     let res: Result<(), RtcError> = async {
         let Some(session) = rt.session.as_mut() else {
             return Err(RtcError::NotConnected);
         };
 
-        let (encode_tx, encode_rx) = frame_channel::<RawVideoFrame>(DEFAULT_VIDEO_QUEUE_CAPACITY);
+        let (encode_tx, encode_rx) =
+            frame_channel::<Arc<RawVideoFrame>>(DEFAULT_VIDEO_QUEUE_CAPACITY);
         match session
             .publish_screenshare_video(ScreenshareVideoPublishSpec {
                 plan: effective_plan.clone(),
@@ -2686,7 +2793,7 @@ async fn start_or_restart_screenshare<S: MatrixRtcSignalling, C: ScreenshareCapt
                     );
                     let _ = session.unpublish_screenshare_video().await;
                     let (sw_encode_tx, sw_encode_rx) =
-                        frame_channel::<RawVideoFrame>(DEFAULT_VIDEO_QUEUE_CAPACITY);
+                        frame_channel::<Arc<RawVideoFrame>>(DEFAULT_VIDEO_QUEUE_CAPACITY);
                     session
                         .publish_screenshare_video(ScreenshareVideoPublishSpec {
                             plan: sw_plan.clone(),
@@ -2745,7 +2852,7 @@ async fn start_or_restart_screenshare<S: MatrixRtcSignalling, C: ScreenshareCapt
                 "screenshare video encode channel missing after publish".to_owned(),
             ));
         };
-        let (preview_tx, preview_rx) = frame_channel::<RawVideoFrame>(1);
+        let (preview_tx, preview_rx) = frame_channel::<Arc<RawVideoFrame>>(1);
         rt.screenshare_tee_task = Some(spawn_screenshare_preview_tee(
             streams.video,
             encode_tx,
@@ -3004,6 +3111,23 @@ async fn teardown_active_call<S: MatrixRtcSignalling>(
         let _ = tokio::time::timeout(TASK_JOIN_TIMEOUT, t).await;
     }
     stop_screenshare_streams(&mut rt, evt_tx, telemetry_agg, false, "leave_call").await;
+    *lock_unpoisoned(&rt.mic_loopback_tx_slot) = None;
+    if let Some(mut lb) = rt.mic_loopback_session.take() {
+        lb.stop().await;
+    }
+    if rt.last_published_testing_mic {
+        rt.last_published_testing_mic = false;
+        if let Some(session) = rt.session.as_ref() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                session.send_ephemeral_data(
+                    MIC_TEST_DATA_TOPIC.to_owned(),
+                    encode_mic_test_signal(false),
+                ),
+            )
+            .await;
+        }
+    }
     if let Some(mut mic) = rt.mic_session.take() {
         mic.stop().await;
     }
@@ -3138,6 +3262,7 @@ impl MicGateStageTelemetry {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_mic_gate_pump(
     mic_rx: FrameReceiver<RawAudioFrame>,
     sfu_tx_slot: Arc<StdMutex<Option<FrameSender<RawAudioFrame>>>>,
@@ -3146,6 +3271,8 @@ fn spawn_mic_gate_pump(
     evt_tx: flume::Sender<RtcEvent>,
     report_device_loss: bool,
     mic_meter_detail_active: Arc<AtomicBool>,
+    mic_testing_active: Arc<AtomicBool>,
+    mic_loopback_tx_slot: Arc<StdMutex<Option<FrameSender<RawAudioFrame>>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut meter_gate = MicMeterEmitGate::default();
@@ -3153,12 +3280,13 @@ fn spawn_mic_gate_pump(
         let mut stage_tel = MicGateStageTelemetry::default();
         while let Some(frame) = mic_rx.recv().await {
             let ts_ms = now_ms();
+            let testing_mic = mic_testing_active.load(Ordering::Acquire);
             let (muted, deafened) = *lock_unpoisoned(&mute_deafen);
             let decision =
                 lock_unpoisoned(&voice_gate).evaluate(frame.samples(), ts_ms, muted, deafened);
-            stage_tel.record(decision.level, decision.transmit);
+            stage_tel.record(decision.level, decision.transmit && !testing_mic);
 
-            let detail_active = mic_meter_detail_active.load(Ordering::Acquire);
+            let detail_active = mic_meter_detail_active.load(Ordering::Acquire) || testing_mic;
             if meter_gate.should_emit(ts_ms, decision.transmit, detail_active) {
                 let _ = evt_tx.try_send(RtcEvent::MicLevelUpdated {
                     level: decision.level,
@@ -3166,7 +3294,13 @@ fn spawn_mic_gate_pump(
                 });
             }
 
-            let out_frame = if decision.transmit {
+            if testing_mic {
+                if let Some(lb_tx) = lock_unpoisoned(&mic_loopback_tx_slot).clone() {
+                    let _ = lb_tx.send_drop_oldest(frame.clone());
+                }
+            }
+
+            let out_frame = if decision.transmit && !testing_mic {
                 frame
             } else {
                 let silence = vec![0.0_f32; frame.samples().len()];
@@ -5115,8 +5249,8 @@ mod tests {
         use ratrix_media::PixelFormat;
 
         let (src_tx, src_rx) = frame_channel::<RawVideoFrame>(8);
-        let (enc_tx, enc_rx) = frame_channel::<RawVideoFrame>(8);
-        let (prev_tx, prev_rx) = frame_channel::<RawVideoFrame>(1);
+        let (enc_tx, enc_rx) = frame_channel::<Arc<RawVideoFrame>>(8);
+        let (prev_tx, prev_rx) = frame_channel::<Arc<RawVideoFrame>>(1);
         let (ended_tx, ended_rx) = flume::bounded::<u64>(2);
         let preview_enabled = Arc::new(AtomicBool::new(false));
 
@@ -5132,7 +5266,7 @@ mod tests {
             RawVideoFrame::new(PixelFormat::Bgra, 2, 2, [8, 0, 0], vec![255u8; 16], ts_us).unwrap()
         };
 
-        // Preview disabled -> 3 frames delivered to encoder, ZERO cloned/forwarded to preview.
+        // Preview disabled -> 3 frames delivered to encoder, ZERO forwarded to preview.
         src_tx.send_drop_oldest(dummy_frame(1_000)).unwrap();
         src_tx.send_drop_oldest(dummy_frame(2_000)).unwrap();
         src_tx.send_drop_oldest(dummy_frame(3_000)).unwrap();
@@ -5145,7 +5279,7 @@ mod tests {
         }
         assert!(prev_rx.try_recv().is_err());
 
-        // Flip preview_enabled to true -> next frame goes to both encoder and preview.
+        // Flip preview_enabled to true -> next frame shares the same Arc across encoder & preview (zero clone).
         preview_enabled.store(true, Ordering::Release);
         src_tx.send_drop_oldest(dummy_frame(4_000)).unwrap();
         let enc_f = tokio::time::timeout(Duration::from_secs(1), enc_rx.recv())
@@ -5158,6 +5292,10 @@ mod tests {
             .unwrap();
         assert_eq!(enc_f.timestamp_us(), 4_000);
         assert_eq!(prev_f.timestamp_us(), 4_000);
+        assert!(
+            Arc::ptr_eq(&enc_f, &prev_f),
+            "preview tee must share the same Arc<RawVideoFrame> without cloning frame bytes"
+        );
 
         // Drop source sender unexpectedly -> notifies external-end channel with generation 42.
         drop(src_tx);
@@ -5209,8 +5347,8 @@ mod tests {
         use ratrix_media::PixelFormat;
 
         let (src_tx, src_rx) = frame_channel::<RawVideoFrame>(16);
-        let (enc_tx, enc_rx) = frame_channel::<RawVideoFrame>(16);
-        let (prev_tx, prev_rx) = frame_channel::<RawVideoFrame>(1);
+        let (enc_tx, enc_rx) = frame_channel::<Arc<RawVideoFrame>>(16);
+        let (prev_tx, prev_rx) = frame_channel::<Arc<RawVideoFrame>>(1);
         let preview_enabled = Arc::new(AtomicBool::new(true));
 
         let handle = spawn_screenshare_preview_tee(
@@ -6105,7 +6243,7 @@ mod tests {
 
         struct ReleaseSession {
             counters: Arc<ReleaseCounters>,
-            video_rx: Option<FrameReceiver<RawVideoFrame>>,
+            video_rx: Option<FrameReceiver<Arc<RawVideoFrame>>>,
             audio_rx: Option<FrameReceiver<RawAudioFrame>>,
         }
         impl RtcTransportSession for ReleaseSession {
@@ -9720,6 +9858,9 @@ mod tests {
             mixer_task: None,
             mixer_cmd_tx,
             mic_session: None,
+            mic_loopback_session: None,
+            mic_loopback_tx_slot: Arc::new(StdMutex::new(None)),
+            last_published_testing_mic: false,
             playback_session: None,
             playback_tx_slot: Arc::new(StdMutex::new(None)),
             screenshare_stopper: None,
@@ -10325,5 +10466,227 @@ mod tests {
             .await
         );
         assert_eq!(install_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn mic_gate_pump_suppresses_outbound_audio_and_feeds_loopback_while_testing_mic() {
+        let (mic_tx, mic_rx) = frame_channel::<RawAudioFrame>(4);
+        let (sfu_tx, sfu_rx) = frame_channel::<RawAudioFrame>(4);
+        let (lb_tx, lb_rx) = frame_channel::<RawAudioFrame>(4);
+        let (evt_tx, _evt_rx) = flume::bounded::<RtcEvent>(8);
+        let sfu_slot = Arc::new(StdMutex::new(Some(sfu_tx)));
+        let lb_slot = Arc::new(StdMutex::new(Some(lb_tx)));
+        let voice_gate = Arc::new(StdMutex::new(VoiceGate::new(VoiceInputMode::OpenMic)));
+        let mute_deafen = Arc::new(StdMutex::new((false, false)));
+        let detail = Arc::new(AtomicBool::new(false));
+        let testing = Arc::new(AtomicBool::new(true));
+
+        let pump = spawn_mic_gate_pump(
+            mic_rx,
+            sfu_slot,
+            voice_gate,
+            mute_deafen,
+            evt_tx,
+            false,
+            detail,
+            Arc::clone(&testing),
+            Arc::clone(&lb_slot),
+        );
+
+        let loud =
+            RawAudioFrame::new_48khz(AudioChannels::Mono, vec![0.4_f32; 480], 1_000).unwrap();
+        mic_tx.send_drop_oldest(loud.clone()).unwrap();
+
+        let sfu_frame = tokio::time::timeout(Duration::from_secs(1), sfu_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let lb_frame = tokio::time::timeout(Duration::from_secs(1), lb_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            sfu_frame.samples().iter().all(|&s| s == 0.0),
+            "outbound call mic audio must be silenced while testing_mic is active"
+        );
+        assert!(
+            lb_frame.samples().iter().all(|&s| (s - 0.4).abs() < 1e-6),
+            "local loopback must receive live processed mic audio while testing_mic is active"
+        );
+
+        // Turn off testing_mic and clear loopback slot -> outbound voice resumes normally.
+        testing.store(false, Ordering::Release);
+        *lock_unpoisoned(&lb_slot) = None;
+        mic_tx.send_drop_oldest(loud).unwrap();
+        let live_sfu = tokio::time::timeout(Duration::from_secs(1), sfu_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(live_sfu.samples().iter().all(|&s| (s - 0.4).abs() < 1e-6));
+
+        drop(mic_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(1), pump).await;
+    }
+
+    #[tokio::test]
+    async fn participant_disconnected_resets_applied_and_reinstalls_rejoin_key_zero() {
+        let sig = Arc::new(MockSignalling {
+            user_id: "@alice:localhost:8008".to_owned(),
+            device_id: "ADEV".to_owned(),
+            ..Default::default()
+        });
+        let mut state = RtcState::new(HardwareCapabilities::default());
+        let mut rt = test_active_call_runtime();
+        let mock_sess = test_mock_session();
+        let installed_keys = Arc::clone(&mock_sess.installed_keys);
+        rt.session = Some(Box::new(mock_sess));
+
+        let bob = ("@bob:localhost:8008".to_owned(), "BDEV".to_owned());
+        rt.members.push(test_call_member(&bob.0, &bob.1));
+        rt.key_ring
+            .reconcile_peers(std::slice::from_ref(&bob))
+            .unwrap();
+        state.reduce_internal_event(RtcInternalEvent::RemoteParticipantConnected {
+            participant_id: "@bob:localhost:8008:BDEV".to_owned(),
+            user_id: bob.0.clone(),
+            device_id: bob.1.clone(),
+            display_name: Some("Bob".to_owned()),
+        });
+
+        let (evt_tx, _evt_rx) = flume::bounded(16);
+        let shared_mixer = Arc::new(SharedMixerGains::default());
+        let mut limiter = SoundboardRateLimiter::default();
+        let mut active = Some(rt);
+
+        // Initial delivery of our local key to Bob.
+        let room_id = active.as_ref().unwrap().room_id.clone();
+        send_pending_local_keys(&room_id, &mut active.as_mut().unwrap().key_ring, &sig).await;
+        assert_eq!(sig.sent_keys.lock().unwrap().len(), 1);
+        sig.sent_keys.lock().unwrap().clear();
+
+        // First-ever remote key from Bob (index 0) installs into KeyProvider, but does NOT
+        // trigger a redundant resend of our just-delivered local key.
+        let bob_key_initial = EncryptionKeysPayload {
+            room_id: Some("!r:localhost:8008".to_owned()),
+            call_id: ROOM_CALL_ID.to_owned(),
+            device_id: bob.1.clone(),
+            sent_ts: Some(1_000),
+            keys: vec![crate::EncodedMediaKey {
+                index: 0,
+                key: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    [0x21_u8; 32],
+                ),
+            }],
+        };
+        handle_signalling_event(
+            SignallingEvent::EncryptedCallKeysReceived {
+                sender_user_id: bob.0.clone(),
+                payload: bob_key_initial,
+            },
+            &mut state,
+            &mut active,
+            &sig,
+            &evt_tx,
+        )
+        .await;
+        assert!(active
+            .as_ref()
+            .unwrap()
+            .key_ring
+            .remote_keys_applied(&bob.0, &bob.1));
+        assert!(
+            sig.sent_keys.lock().unwrap().is_empty(),
+            "first-ever remote key must not cause a 1-hop resend of our already-delivered key"
+        );
+        assert_eq!(installed_keys.lock().unwrap().len(), 1);
+
+        // Bob disconnects from LiveKit without a MembersSnapshot removal.
+        handle_transport_event(
+            TransportEvent::ParticipantDisconnected {
+                participant_id: "@bob:localhost:8008:BDEV".to_owned(),
+            },
+            &mut state,
+            &mut active,
+            &sig,
+            &shared_mixer,
+            &mut limiter,
+            &evt_tx,
+        )
+        .await;
+        assert!(
+            !active
+                .as_ref()
+                .unwrap()
+                .key_ring
+                .remote_keys_applied(&bob.0, &bob.1),
+            "ParticipantDisconnected must clear applied_to_sfu so reconnect reinstalls cleanly"
+        );
+
+        // Bob rejoins the SFU with brand-new bytes at key_index = 0.
+        state.reduce_internal_event(RtcInternalEvent::RemoteParticipantConnected {
+            participant_id: "@bob:localhost:8008:BDEV".to_owned(),
+            user_id: bob.0.clone(),
+            device_id: bob.1.clone(),
+            display_name: Some("Bob".to_owned()),
+        });
+        installed_keys.lock().unwrap().clear();
+        let bob_key_rejoin = EncryptionKeysPayload {
+            room_id: Some("!r:localhost:8008".to_owned()),
+            call_id: ROOM_CALL_ID.to_owned(),
+            device_id: bob.1.clone(),
+            sent_ts: Some(2_000),
+            keys: vec![crate::EncodedMediaKey {
+                index: 0,
+                key: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    [0x99_u8; 32],
+                ),
+            }],
+        };
+        handle_signalling_event(
+            SignallingEvent::EncryptedCallKeysReceived {
+                sender_user_id: bob.0.clone(),
+                payload: bob_key_rejoin,
+            },
+            &mut state,
+            &mut active,
+            &sig,
+            &evt_tx,
+        )
+        .await;
+        assert!(active
+            .as_ref()
+            .unwrap()
+            .key_ring
+            .remote_keys_applied(&bob.0, &bob.1));
+        assert_eq!(
+            *installed_keys.lock().unwrap(),
+            vec![("@bob:localhost:8008:BDEV".to_owned(), 0)]
+        );
+        assert_eq!(
+            sig.sent_keys.lock().unwrap().len(),
+            1,
+            "rejoin with changed key bytes at index 0 must resend our active local key"
+        );
+    }
+
+    #[test]
+    fn mic_gate_stage_telemetry_stays_silent_when_testing_mic_suppresses_transmit() {
+        let mut tel = MicGateStageTelemetry::default();
+        let scream = ratrix_media::AudioLevel {
+            rms: 0.4,
+            peak: 0.84,
+            rms_dbfs: -8.0,
+            peak_dbfs: -1.5,
+        };
+        let decision_transmit = true;
+        let testing_mic = true;
+        tel.record(scream, decision_transmit && !testing_mic);
+        assert!(!tel.last_gate_open);
+        assert_eq!(tel.last_raw_peak_dbfs, -1.5);
+        assert_eq!(tel.last_post_gate_rms_dbfs, ratrix_media::SILENCE_DBFS);
+        assert_eq!(tel.last_post_gate_peak_dbfs, ratrix_media::SILENCE_DBFS);
+        assert_eq!(tel.window_post_gate_peak_dbfs, ratrix_media::SILENCE_DBFS);
     }
 }

@@ -110,7 +110,9 @@ pub use traits::{
     SignallingSubscription, TransportEvent,
 };
 pub use voice::{
-    VoiceGate, VoiceGateDecision, VoiceInputMode, VoiceProfile, VoiceProfileParams,
-    BALANCED_DEFAULT_BITRATE_BPS, DEFAULT_PTT_RELEASE_DELAY_MS, DEFAULT_VAD_HOLDOVER_MS,
-    DEFAULT_VAD_THRESHOLD_DBFS, STUDIO_PURE_DEFAULT_BITRATE_BPS, STUDIO_PURE_MIN_BITRATE_BPS,
+    encode_mic_test_signal, parse_mic_test_signal, MicTestSignal, VoiceGate, VoiceGateDecision,
+    VoiceInputMode, VoiceProfile, VoiceProfileParams, BALANCED_DEFAULT_BITRATE_BPS,
+    DEFAULT_PTT_RELEASE_DELAY_MS, DEFAULT_VAD_HOLDOVER_MS, DEFAULT_VAD_THRESHOLD_DBFS,
+    MAX_MIC_TEST_PAYLOAD_BYTES, MIC_TEST_DATA_TOPIC, STUDIO_PURE_DEFAULT_BITRATE_BPS,
+    STUDIO_PURE_MIN_BITRATE_BPS,
 };

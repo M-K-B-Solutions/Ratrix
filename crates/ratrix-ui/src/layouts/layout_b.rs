@@ -24,8 +24,9 @@ use crate::{
             should_show_customize_space_button,
         },
         shared::{
-            clamp_layout_b_drawer_width, format_live_call_badge, format_room_label,
-            render_bottom_user_bar, render_pending_invites_section, render_room_chat_pane,
+            clamp_layout_b_drawer_width, count_direct_pending_invites, dedupe_dm_rooms_by_peer,
+            format_live_call_badge, format_room_label, render_bottom_user_bar,
+            render_pending_invites_section, render_room_chat_pane,
             render_sidebar_quick_switcher_trigger, render_sidebar_section, CallUiVisibility,
             RESIZE_SPLITTER_THICKNESS_PX,
         },
@@ -86,12 +87,18 @@ pub fn render_layout_b(
     let dm_modal_open = shell.is_dm_modal_open();
     let room_modal_open = shell.is_room_modal_open();
 
+    let direct_invite_count = count_direct_pending_invites(&state.pending_invites);
     let render_compact_space = |space: &ratrix_core::SpaceItem| -> AnyElement {
         let is_active = space.id == active_space_id;
         let space_id = space.id.clone();
+        let label = if space.is_synthetic_dm_bucket && direct_invite_count > 0 {
+            format!("{} [{direct_invite_count}]", space.code)
+        } else {
+            space.code.clone()
+        };
         mono_toggle_button(
             SharedString::from(format!("layout-b-space-{}", space.id)),
-            space.code.clone(),
+            label,
             is_active,
         )
         .on_click(cx.listener(move |this, _, _, _| {
@@ -130,14 +137,18 @@ pub fn render_layout_b(
         .iter()
         .map(|inv| inv.room_id.as_str())
         .collect();
-    let active_space_rooms = ordered_rooms_for_space(
-        &active_space_id,
-        state.active_space(),
-        &state.rooms,
-        is_dm_view,
+    let active_space_rooms = dedupe_dm_rooms_by_peer(
+        ordered_rooms_for_space(
+            &active_space_id,
+            state.active_space(),
+            &state.rooms,
+            is_dm_view,
+        )
+        .into_iter()
+        .filter(|r| !(r.is_invited && pending_invite_ids.contains(r.id.as_str()))),
+        &state.dm_peer_statuses,
     )
-    .into_iter()
-    .filter(|r| !(r.is_invited && pending_invite_ids.contains(r.id.as_str())));
+    .into_iter();
 
     let unjoined_previews = state.unjoined_rooms_for_space(&active_space_id);
     let section_specs = partition_sidebar_sections_with_unjoined(

@@ -18,9 +18,10 @@ use ratrix_theme::{palette, spacing, typography};
 use crate::{
     composer_state::should_show_room_draft_badge,
     layouts::shared::{
-        format_live_call_badge, format_room_label, render_bottom_user_bar,
-        render_pending_invites_section, render_room_chat_pane,
-        render_sidebar_quick_switcher_trigger, render_sidebar_section, CallUiVisibility,
+        count_direct_pending_invites, dedupe_dm_rooms_by_peer, format_live_call_badge,
+        format_room_label, render_bottom_user_bar, render_pending_invites_section,
+        render_room_chat_pane, render_sidebar_quick_switcher_trigger, render_sidebar_section,
+        CallUiVisibility,
     },
     shell::RatrixShell,
     style::{mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb, mono_toggle_button},
@@ -44,6 +45,7 @@ pub fn render_layout_a(
     let active_space_id_for_menu = active_space_id.clone();
 
     let has_pending_invites = !state.pending_invites.is_empty();
+    let direct_invite_count = count_direct_pending_invites(&state.pending_invites);
     let dm_modal_open = shell.is_dm_modal_open();
     let create_space_modal_open = shell.is_create_space_modal_open();
     let space_header_active = shell.is_space_header_actions_menu_open(&active_space_id)
@@ -116,21 +118,44 @@ pub fn render_layout_a(
                     .font_weight(FontWeight::BOLD)
                     .child(code),
             )
-            .when(has_attention, |tile| {
-                tile.child(
-                    div()
-                        .absolute()
-                        .top(px(spacing::SPACE_MICRO))
-                        .right(px(spacing::SPACE_MICRO))
-                        .w(px(5.0))
-                        .h(px(5.0))
-                        .bg(mono_rgb(if is_active {
-                            palette::INVERT_FG
-                        } else {
-                            palette::PURE_WHITE
-                        })),
-                )
-            })
+            .when(
+                space.is_synthetic_dm_bucket && direct_invite_count > 0,
+                |tile| {
+                    tile.child(
+                        div()
+                            .id("layout-a-dm-invite-badge")
+                            .absolute()
+                            .top(px(-4.0))
+                            .right(px(-4.0))
+                            .px(px(3.0))
+                            .bg(mono_rgb(palette::PURE_WHITE))
+                            .text_color(mono_rgb(palette::INVERT_FG))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .line_height(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child(SharedString::from(direct_invite_count.to_string())),
+                    )
+                },
+            )
+            .when(
+                has_attention && !(space.is_synthetic_dm_bucket && direct_invite_count > 0),
+                |tile| {
+                    tile.child(
+                        div()
+                            .absolute()
+                            .top(px(spacing::SPACE_MICRO))
+                            .right(px(spacing::SPACE_MICRO))
+                            .w(px(5.0))
+                            .h(px(5.0))
+                            .bg(mono_rgb(if is_active {
+                                palette::INVERT_FG
+                            } else {
+                                palette::PURE_WHITE
+                            })),
+                    )
+                },
+            )
             .into_any_element()
     };
 
@@ -173,14 +198,18 @@ pub fn render_layout_a(
         .iter()
         .map(|inv| inv.room_id.as_str())
         .collect();
-    let active_space_rooms = ordered_rooms_for_space(
-        &active_space_id,
-        state.active_space(),
-        &state.rooms,
-        is_dm_view,
+    let active_space_rooms = dedupe_dm_rooms_by_peer(
+        ordered_rooms_for_space(
+            &active_space_id,
+            state.active_space(),
+            &state.rooms,
+            is_dm_view,
+        )
+        .into_iter()
+        .filter(|r| !(r.is_invited && pending_invite_ids.contains(r.id.as_str()))),
+        &state.dm_peer_statuses,
     )
-    .into_iter()
-    .filter(|r| !(r.is_invited && pending_invite_ids.contains(r.id.as_str())));
+    .into_iter();
 
     let unjoined_previews = state.unjoined_rooms_for_space(&active_space_id);
     let section_specs = partition_sidebar_sections_with_unjoined(

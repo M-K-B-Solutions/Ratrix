@@ -223,7 +223,7 @@ pub fn render_settings_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>)
                 cx.listener(move |this, _, window, cx| {
                     if this.settings_tab == SettingsTab::Audio
                         && tab != SettingsTab::Audio
-                        && this.mic_meter().testing_idle_mic
+                        && (this.mic_meter().testing_idle_mic || this.rtc_state().local_testing_mic)
                     {
                         this.dispatch_rtc(RtcViewCommand::SetIdleMicTest(false));
                     }
@@ -1657,18 +1657,49 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                                 }),
                         ),
                 )
-                .when(!is_in_call, |row| {
-                    let testing = meter.testing_idle_mic;
-                    row.child(
-                        mono_toggle_button(
-                            "settings-audio-test-mic",
-                            if testing { "Stop Mic Test" } else { "Test Mic" },
-                            testing,
+                .child({
+                    let testing = if is_in_call {
+                        rtc.local_testing_mic
+                    } else {
+                        meter.testing_idle_mic
+                    };
+                    let loopback = rtc.mic_test_loopback;
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_1))
+                        .child(
+                            mono_toggle_button(
+                                "settings-audio-mic-loopback",
+                                if loopback {
+                                    "Hear Yourself: ON"
+                                } else {
+                                    "Hear Yourself: OFF"
+                                },
+                                loopback,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, _| {
+                                    let next = !loopback;
+                                    this.dispatch_rtc(RtcViewCommand::SetMicTestLoopback(next));
+                                    if next && !testing {
+                                        this.dispatch_rtc(RtcViewCommand::SetIdleMicTest(true));
+                                    }
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.dispatch_rtc(RtcViewCommand::SetIdleMicTest(!testing));
-                        })),
-                    )
+                        .child(
+                            mono_toggle_button(
+                                "settings-audio-test-mic",
+                                if testing { "Stop Mic Test" } else { "Test Mic" },
+                                testing,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, _| {
+                                    this.dispatch_rtc(RtcViewCommand::SetIdleMicTest(!testing));
+                                },
+                            )),
+                        )
                 }),
         )
         .child(

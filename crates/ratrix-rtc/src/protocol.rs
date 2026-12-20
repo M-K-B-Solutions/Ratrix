@@ -90,6 +90,13 @@ pub enum RtcCommand {
     /// Enables continuous 20 Hz `MicLevelUpdated` emission while Audio Settings or a mic test
     /// is visible; when false, only first-frame and gate-open edge updates are emitted.
     SetMicMeterStreaming(bool),
+    /// Toggles private in-call microphone testing (suppresses outbound voice transmission,
+    /// publishes ephemeral `testing_mic` state to call peers, and optionally opens local
+    /// echo-excluded loopback playback).
+    SetMicTestingState {
+        active: bool,
+        loopback: bool,
+    },
     SetParticipantVoiceVolume {
         participant_id: String,
         volume: f32,
@@ -149,9 +156,9 @@ pub enum RtcEvent {
         participant_id: String,
         track_id: String,
     },
-    /// Attaches the local screenshare preview receiver (zero extra encodes; cloning gated in `RtcActor`).
+    /// Attaches the local screenshare preview receiver (zero extra encodes; `Arc`-shared with encoder pump).
     LocalScreensharePreviewAttached {
-        frames: FrameReceiver<RawVideoFrame>,
+        frames: FrameReceiver<Arc<RawVideoFrame>>,
     },
     LocalScreensharePreviewDetached,
     SoundboardPlayReceived {
@@ -280,6 +287,10 @@ pub enum RtcEffect {
         enabled: bool,
     },
     SetLocalScreensharePreviewEnabled(bool),
+    ApplyMicTestingState {
+        active: bool,
+        loopback: bool,
+    },
     SyncPlaybackMixerState,
     PublishSoundboardPlay {
         payload: SoundboardPlayPayload,
@@ -321,6 +332,10 @@ pub enum RtcInternalEvent {
     RemoteScreenshareAudioState {
         participant_id: String,
         active: bool,
+    },
+    RemoteMicTestState {
+        participant_id: String,
+        testing_mic: bool,
     },
     LocalScreenshareAudioState {
         active: bool,

@@ -1630,6 +1630,7 @@ fn slice4_per_user_per_stream_volume_mixer_and_prefs_persistence() {
         has_screenshare_video: false,
         has_screenshare_audio: false,
         e2ee_key_installed: true,
+        testing_mic: false,
     };
     let remote = UiParticipantState {
         participant_id: "@alice:hs:DEV2".to_owned(),
@@ -1648,6 +1649,7 @@ fn slice4_per_user_per_stream_volume_mixer_and_prefs_persistence() {
         has_screenshare_video: false,
         has_screenshare_audio: true,
         e2ee_key_installed: true,
+        testing_mic: false,
     };
     rtc_ui
         .participants

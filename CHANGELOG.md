@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-20
+
+Duplicate DM prevention and invite gating, sender-side anti-ear-rape microphone limiting, local mic-test loopback with peer-visible `TESTING MIC` badge, Windows screenshare mouse-lag mitigation, smooth-FPS adaptive screenshare, compact bad-connection health pill, and E2EE reconnect/diagnostic hardening.
+
+### Added
+- **Settings -> Audio Mic-Test Playback (`Hear Yourself`) & Peer `TESTING MIC` Badge:**
+  - Added an opt-in local microphone loopback toggle (`Hear Yourself`, default `OFF`) available both idle and in-call, routed through `MicDspProcessor` (`mic_input_gain`, RNNoise, and `-1.5 dBFS` `MicSafetyLimiter`) under Ratrix's own playback process/node so Linux PipeWire and Windows WASAPI screenshare echo exclusion stay intact.
+  - Published ephemeral in-call `testing_mic` state over the `m.ratrix.mic_test` LiveKit data topic (rejecting unencrypted packets in encrypted calls), silencing outbound call audio while testing, suppressing the speaking ring, displaying a compact monochrome `TESTING MIC` badge locally and for peers, and cleaning up automatically on stop, tab switch, modal close, call leave, or disconnect.
+- **Sender-Side Anti-Ear-Rape `MicSafetyLimiter`:**
+  - Added a zero-alloc safety peak limiter (`-1.5 dBFS` / `0.8414` linear hard ceiling, `0.5 ms` attack with instant sample-1 clamp, smooth `f64`-envelope `~100 ms` release, NaN/Inf sanitization, unity gain for normal speech) applied strictly at the end of `MicDspProcessor::process_chunk_in_place` so sudden yells, bumps, or `4.0×` input gain cannot hurt listeners' ears while leaving listener-side per-participant volume boosts above `100%` untouched.
+- **Compact Bad-Connection Status Pill:**
+  - Extracted inbound video `freeze_count_delta` / `total_freeze_duration_ms_delta` and outbound `QualityLimitationReason::Bandwidth` (`bandwidth_limited`), driving a pure hysteresis state machine (`POOR CONNECTION` / `LOW BANDWIDTH`, 2-tick enter / 4-tick exit) rendered left of `[E2EE]` in the shared top bar across Layouts A/B/C and as a non-interactive top-right overlay in fullscreen stage mode.
+- **Live Two-Peer E2EE Repro Test:**
+  - Added an `#[ignore]` live SFU test (`live_e2ee_two_peer_rejoin_and_mismatched_key_index_repro`) verifying mismatched key indices (`0` vs `3`) and disconnect/rejoin with fresh `key_index=0` bytes against a real LiveKit SFU.
+
+### Changed
+- **Smooth-FPS Adaptive Screenshare:** Switched `build_screenshare_video_publish_options` from `DegradationPreference::MaintainResolution` to `DegradationPreference::MaintainFramerate` and enabled `FecProtection::adaptive()` across all codecs and hardware/software backends while keeping `simulcast: false`, `dynacast: true`, and `adaptive_stream: true` so framerate stays smooth instead of dropping toward slideshow fps under congestion.
+
+### Fixed
+- **Duplicate DMs & Pending DM Invitation Gate:**
+  - Reused existing joined or invited 2-member DM rooms in `start_direct_message` instead of creating duplicates, and repaired missing `m.direct` account-data entries on `accept_invite`.
+  - Added `dedupe_dm_rooms_by_peer` across Layouts A/B so each peer MXID renders at most once (preferring joined > invited > peer-joined > peer-invited/left > higher unread count > deterministic tie-break), added a DM-invite count badge on the DM space rail icon, switched the invited-room composer bar to `AcceptInvite` / `DeclineInvite`, and blocked `CoreCommand::SendMessage` (with a waiting status hint in the composer) for both incoming `is_invited` and outgoing `DmPeerStatus::Invited` DM rooms.
+- **Windows Screenshare Mouse-Lag Mitigation:**
+  - Added `WgcBufferPool` recycled BGRA buffers in `crates/ratrix-media/src/windows/wgc.rs` to eliminate per-frame full-BGRA heap churn, switched the preview tee to zero-clone `Arc<RawVideoFrame>` sharing, and downscaled oversized BGRA frames into a reused scratch buffer before `argb_to_i420`.
+- **E2EE Reconnect & Diagnostic Hardening:**
+  - Added `ParticipantKeyRing::reset_remote_keys_applied` on `TransportEvent::ParticipantDisconnected` so reconnects cleanly reinstall remote keys even without a `MembersSnapshot` removal.
+  - Stopped the redundant 1-hop `key_indices=[0]` resend when a fresh `ParticipantKeyRing` records a peer's first-ever key right after sending ours (preserving crash-rejoin invalidation when an existing peer's bytes change).
+  - Added `warn!` logging on JWT `actual_identity != req_local_identity` mismatches and included `latest_key_index` across room connect, publish reassert, and remote-key restore logs.
+
 ## [0.4.2] - 2026-12-20
 
 Major audio, screenshare echo-exclusion, noise-suppression, device-hotplug, E2EE stability, and memory-retention release.

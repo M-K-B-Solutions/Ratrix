@@ -2344,6 +2344,37 @@ impl AppState {
                 reply_to_event_id,
                 thread_root_event_id,
             } => {
+                if let Some(room) = self.rooms.iter().find(|r| r.id == room_id) {
+                    if room.is_invited {
+                        let reason = "Accept this invitation before sending messages.".to_owned();
+                        self.last_error = Some(reason.clone());
+                        return ReduceOutcome {
+                            state_changed: true,
+                            effects: Vec::new(),
+                            edge_events: vec![CoreEvent::ErrorOccurred {
+                                scope: "send_message".to_owned(),
+                                message: reason,
+                            }],
+                        };
+                    }
+                    if room.is_direct
+                        && self.dm_peer_status(&room_id) == Some(DmPeerStatus::Invited)
+                    {
+                        let peer_label = room.dm_peer_mxid.as_deref().unwrap_or(room.name.as_str());
+                        let reason = format!(
+                            "Waiting for {peer_label} to accept your DM invite before sending."
+                        );
+                        self.last_error = Some(reason.clone());
+                        return ReduceOutcome {
+                            state_changed: true,
+                            effects: Vec::new(),
+                            edge_events: vec![CoreEvent::ErrorOccurred {
+                                scope: "send_message".to_owned(),
+                                message: reason,
+                            }],
+                        };
+                    }
+                }
                 let sender = self.auth.user_id().unwrap_or("@local:pending").to_owned();
                 let sender_display_name = self.known_display_name_for_sender(&room_id, &sender);
                 let is_encrypted = self
@@ -13229,5 +13260,66 @@ mod tests {
             .items
             .iter()
             .any(|i| i.event_id == "local-failed"));
+    }
+
+    #[test]
+    fn send_message_blocked_for_invited_room_and_unaccepted_outgoing_dm() {
+        let mut state = AppState::default();
+        let mut statuses = BTreeMap::new();
+        statuses.insert("!dm-out:matrix.org".to_owned(), DmPeerStatus::Invited);
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: vec![
+                RoomItem {
+                    id: "!inv:matrix.org".to_owned(),
+                    space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                    name: "Alice".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: true,
+                    dm_peer_mxid: Some("@alice:matrix.org".to_owned()),
+                    is_encrypted: true,
+                    is_invited: true,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+                RoomItem {
+                    id: "!dm-out:matrix.org".to_owned(),
+                    space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                    name: "Bob".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: true,
+                    dm_peer_mxid: Some("@bob:matrix.org".to_owned()),
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+            ],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: statuses,
+        });
+
+        let inv_out = state.reduce_command(CoreCommand::SendMessage {
+            room_id: "!inv:matrix.org".to_owned(),
+            client_txn_id: "txn-1".to_owned(),
+            body: "hello".to_owned(),
+            reply_to_event_id: None,
+            thread_root_event_id: None,
+        });
+        assert!(inv_out.effects.is_empty());
+        assert!(state.last_error.as_deref().unwrap().contains("Accept"));
+
+        let dm_out = state.reduce_command(CoreCommand::SendMessage {
+            room_id: "!dm-out:matrix.org".to_owned(),
+            client_txn_id: "txn-2".to_owned(),
+            body: "hello".to_owned(),
+            reply_to_event_id: None,
+            thread_root_event_id: None,
+        });
+        assert!(dm_out.effects.is_empty());
+        assert!(state.last_error.as_deref().unwrap().contains("accept"));
     }
 }

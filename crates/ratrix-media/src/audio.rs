@@ -265,6 +265,118 @@ impl SmartStereoToMonoFolder {
     }
 }
 
+/// Hard peak safety ceiling for sender microphone limiting (`-1.5 dBFS` linear ≈ `0.8414`).
+pub const MIC_SAFETY_LIMITER_CEILING: f32 = 0.8414;
+
+/// Default attack time constant (milliseconds) for [`MicSafetyLimiter`].
+const MIC_SAFETY_LIMITER_ATTACK_MS: f32 = 0.5;
+/// Default release time constant (milliseconds) for [`MicSafetyLimiter`].
+const MIC_SAFETY_LIMITER_RELEASE_MS: f32 = 100.0;
+
+/// Zero-allocation fast-attack / smooth-release safety peak limiter for sender microphone audio.
+///
+/// Leaves normal speech below `ceiling` completely untouched (`gain == 1.0`), while clamping
+/// sudden screams, mic bumps, or `4.0×` input gain spikes strictly within `[-ceiling, ceiling]`
+/// from the very first sample and smoothly recovering afterward.
+#[derive(Debug, Clone, Copy)]
+pub struct MicSafetyLimiter {
+    ceiling: f32,
+    attack_coeff: f64,
+    release_coeff: f64,
+    gain: f64,
+}
+
+impl Default for MicSafetyLimiter {
+    fn default() -> Self {
+        Self::new(
+            CANONICAL_AUDIO_SAMPLE_RATE_HZ as f32,
+            MIC_SAFETY_LIMITER_CEILING,
+            MIC_SAFETY_LIMITER_ATTACK_MS,
+            MIC_SAFETY_LIMITER_RELEASE_MS,
+        )
+    }
+}
+
+impl MicSafetyLimiter {
+    /// Creates a limiter configured for `sample_rate_hz`, linear `ceiling`, `attack_ms`, and `release_ms`.
+    pub fn new(sample_rate_hz: f32, ceiling: f32, attack_ms: f32, release_ms: f32) -> Self {
+        let sr = if sample_rate_hz.is_finite() && sample_rate_hz > 0.0 {
+            f64::from(sample_rate_hz)
+        } else {
+            f64::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ)
+        };
+        let ceil = if ceiling.is_finite() && ceiling > 0.0 {
+            ceiling.clamp(0.05, 1.0)
+        } else {
+            MIC_SAFETY_LIMITER_CEILING
+        };
+        let coeff = |ms: f32| -> f64 {
+            if !ms.is_finite() || ms <= 0.0 {
+                0.0
+            } else {
+                (-1.0 / (sr * f64::from(ms) * 0.001)).exp()
+            }
+        };
+        Self {
+            ceiling: ceil,
+            attack_coeff: coeff(attack_ms),
+            release_coeff: coeff(release_ms),
+            gain: 1.0,
+        }
+    }
+
+    /// Current linear gain multiplier applied by the limiter (`(0.0, 1.0]`).
+    #[inline]
+    pub fn current_gain(&self) -> f32 {
+        self.gain as f32
+    }
+
+    /// Configured linear ceiling.
+    #[inline]
+    pub fn ceiling(&self) -> f32 {
+        self.ceiling
+    }
+
+    /// Resets the limiter envelope back to unity gain (`1.0`).
+    #[inline]
+    pub fn reset(&mut self) {
+        self.gain = 1.0;
+    }
+
+    /// Processes a single PCM sample in zero allocations with NaN/Inf sanitization.
+    #[inline]
+    pub fn process_sample(&mut self, sample: f32) -> f32 {
+        if !sample.is_finite() {
+            return 0.0;
+        }
+        let abs = sample.abs();
+        let target_gain = if abs > self.ceiling {
+            f64::from(self.ceiling) / f64::from(abs)
+        } else {
+            1.0
+        };
+        if target_gain < self.gain {
+            // Fast attack + instantaneous sample-1 ceiling clamp so spikes never overshoot.
+            let smoothed = self.gain + (1.0 - self.attack_coeff) * (target_gain - self.gain);
+            self.gain = smoothed.min(target_gain);
+        } else {
+            self.gain += (1.0 - self.release_coeff) * (target_gain - self.gain);
+            if target_gain == 1.0 && 1.0 - self.gain < 1e-6 {
+                self.gain = 1.0;
+            }
+        }
+        (sample * self.gain as f32).clamp(-self.ceiling, self.ceiling)
+    }
+
+    /// Limits a slice of PCM samples in place with zero heap allocations.
+    #[inline]
+    pub fn process_in_place(&mut self, samples: &mut [f32]) {
+        for s in samples.iter_mut() {
+            *s = self.process_sample(*s);
+        }
+    }
+}
+
 /// Applies gain with NaN sanitization and smooth soft-limiting into `[-1.0, 1.0]`.
 #[inline]
 pub fn apply_soft_limited_gain(sample: f32, gain: f32) -> f32 {
@@ -762,5 +874,48 @@ mod tests {
         assert!(loud > 0.85 && loud <= 1.0);
         let neg_loud = apply_soft_limited_gain(-0.95, 4.0);
         assert!((-1.0..-0.85).contains(&neg_loud));
+    }
+
+    #[test]
+    fn mic_safety_limiter_protects_ears_and_leaves_normal_speech_untouched() {
+        let mut limiter = MicSafetyLimiter::default();
+        assert!((limiter.ceiling() - MIC_SAFETY_LIMITER_CEILING).abs() < 1e-6);
+
+        // 1. Normal speech below -1.5 dBFS passes through untouched at unity gain.
+        let mut speech = [0.0_f32, 0.15, -0.32, 0.55, -0.7, 0.8];
+        let expected = speech;
+        limiter.process_in_place(&mut speech);
+        assert_eq!(speech, expected);
+        assert_eq!(limiter.current_gain(), 1.0);
+
+        // 2. Sudden scream/bump at 4.0x gain is capped strictly <= ceiling from sample 1.
+        let mut yell = [3.8_f32; 480];
+        yell[0] = -3.9;
+        limiter.process_in_place(&mut yell);
+        for &s in &yell {
+            assert!(
+                s.is_finite() && s.abs() <= MIC_SAFETY_LIMITER_CEILING,
+                "sample {s} exceeded safety ceiling {}",
+                MIC_SAFETY_LIMITER_CEILING
+            );
+        }
+        assert!(limiter.current_gain() < 0.25);
+
+        // 3. Smooth release recovers toward unity gain without abrupt snap.
+        let gain_after_yell = limiter.current_gain();
+        let mut tail = vec![0.0_f32; 480]; // 10 ms at 48 kHz
+        limiter.process_in_place(&mut tail);
+        assert!(limiter.current_gain() > gain_after_yell);
+        assert!(limiter.current_gain() < 1.0);
+
+        // 4. Long quiet period fully recovers to unity gain.
+        let mut silence = vec![0.0_f32; 48_000 * 2];
+        limiter.process_in_place(&mut silence);
+        assert!((limiter.current_gain() - 1.0).abs() < 1e-4);
+
+        // 5. NaN / Inf sanitized cleanly to 0.0.
+        assert_eq!(limiter.process_sample(f32::NAN), 0.0);
+        assert_eq!(limiter.process_sample(f32::INFINITY), 0.0);
+        assert_eq!(limiter.process_sample(f32::NEG_INFINITY), 0.0);
     }
 }

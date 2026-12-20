@@ -653,6 +653,7 @@ fn build_demo_rtc_state(scene: ShowcaseScene) -> UiRtcState {
                 has_screenshare_video: false,
                 has_screenshare_audio: false,
                 e2ee_key_installed: true,
+                testing_mic: false,
             },
         );
         participants.insert(
@@ -668,6 +669,7 @@ fn build_demo_rtc_state(scene: ShowcaseScene) -> UiRtcState {
                 has_screenshare_video: true,
                 has_screenshare_audio: true,
                 e2ee_key_installed: true,
+                testing_mic: false,
             },
         );
         participants.insert(
@@ -683,6 +685,7 @@ fn build_demo_rtc_state(scene: ShowcaseScene) -> UiRtcState {
                 has_screenshare_video: false,
                 has_screenshare_audio: false,
                 e2ee_key_installed: true,
+                testing_mic: false,
             },
         );
 
@@ -724,6 +727,7 @@ fn build_demo_rtc_state(scene: ShowcaseScene) -> UiRtcState {
                 peers_verified: 3,
             },
             sample_timestamp_ms: now_unix_ms(),
+            ..UiCallTelemetry::default()
         };
     }
 

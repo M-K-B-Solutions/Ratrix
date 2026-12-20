@@ -27,13 +27,56 @@ use windows_capture::{
 use crate::{
     channel::{try_frame_channel, FrameSender},
     error::MediaError,
-    frame::{PixelFormat, RawVideoFrame},
+    frame::{FrameBufferRecycler, PixelFormat, RawVideoFrame},
     traits::{
         CaptureTargetDescriptor, CaptureTargetKind, CursorMode, ScreenCaptureMetadata,
         ScreenCaptureRequest, ScreenCaptureSession, ScreenCaptureSource, ScreenCaptureTarget,
         SessionController,
     },
 };
+
+/// Maximum number of full-frame BGRA buffers retained in [`WgcBufferPool`].
+const WGC_BUFFER_POOL_MAX_BUFFERS: usize = 4;
+
+/// Recycled `Vec<u8>` buffer pool avoiding per-frame full-BGRA heap alloc/free churn on WGC.
+#[derive(Clone, Default)]
+struct WgcBufferPool {
+    buffers: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl WgcBufferPool {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn take(&self, required_len: usize) -> (Vec<u8>, FrameBufferRecycler) {
+        let mut buf = self
+            .buffers
+            .lock()
+            .ok()
+            .and_then(|mut g| g.pop())
+            .unwrap_or_default();
+        if buf.capacity() < required_len {
+            buf.reserve(required_len.saturating_sub(buf.capacity()));
+        }
+        buf.clear();
+        let pool = Arc::clone(&self.buffers);
+        let recycler = FrameBufferRecycler::new(move |mut returned| {
+            returned.clear();
+            if let Ok(mut guard) = pool.lock() {
+                if guard.len() < WGC_BUFFER_POOL_MAX_BUFFERS {
+                    guard.push(returned);
+                }
+            }
+        });
+        (buf, recycler)
+    }
+
+    #[cfg(test)]
+    fn pooled_count(&self) -> usize {
+        self.buffers.lock().map(|g| g.len()).unwrap_or(0)
+    }
+}
 
 /// Windows Graphics Capture screen/window video source.
 #[derive(Debug, Default, Clone, Copy)]
@@ -49,6 +92,7 @@ struct WgcFlags {
 struct WgcHandler {
     frame_tx: FrameSender<RawVideoFrame>,
     stop_flag: Arc<AtomicBool>,
+    buffer_pool: WgcBufferPool,
 }
 
 impl GraphicsCaptureApiHandler for WgcHandler {
@@ -59,6 +103,7 @@ impl GraphicsCaptureApiHandler for WgcHandler {
         Ok(Self {
             frame_tx: ctx.flags.frame_tx,
             stop_flag: ctx.flags.stop_flag,
+            buffer_pool: WgcBufferPool::new(),
         })
     }
 
@@ -77,15 +122,18 @@ impl GraphicsCaptureApiHandler for WgcHandler {
         let width = buffer.width();
         let height = buffer.height();
         let stride = buffer.row_pitch();
-        let raw_bytes = buffer.as_raw_buffer().to_vec();
+        let src_bytes = buffer.as_raw_buffer();
+        let (mut raw_bytes, recycler) = self.buffer_pool.take(src_bytes.len());
+        raw_bytes.extend_from_slice(src_bytes);
 
-        if let Ok(raw_frame) = RawVideoFrame::new(
+        if let Ok(raw_frame) = RawVideoFrame::new_with_recycler(
             PixelFormat::Bgra,
             width,
             height,
             [stride, 0, 0],
             raw_bytes,
             now_us(),
+            Some(recycler),
         ) {
             let _ = self.frame_tx.send_drop_oldest(raw_frame);
         }
@@ -383,4 +431,67 @@ fn now_us() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wgc_buffer_pool_reuses_and_caps_returned_buffers() {
+        let pool = WgcBufferPool::new();
+        let (mut b1, r1) = pool.take(16);
+        b1.extend_from_slice(&[7u8; 16]);
+        let ptr1 = b1.as_ptr();
+        let frame1 = RawVideoFrame::new_with_recycler(
+            PixelFormat::Bgra,
+            2,
+            2,
+            [8, 0, 0],
+            b1,
+            1_000,
+            Some(r1),
+        )
+        .unwrap();
+        assert_eq!(pool.pooled_count(), 0);
+        drop(frame1);
+        assert_eq!(pool.pooled_count(), 1);
+
+        let (mut b2, r2) = pool.take(16);
+        b2.extend_from_slice(&[9u8; 16]);
+        assert_eq!(b2.as_ptr(), ptr1);
+        let frame2 = RawVideoFrame::new_with_recycler(
+            PixelFormat::Bgra,
+            2,
+            2,
+            [8, 0, 0],
+            b2,
+            2_000,
+            Some(r2),
+        )
+        .unwrap();
+        drop(frame2);
+        assert_eq!(pool.pooled_count(), 1);
+
+        // Pool caps at WGC_BUFFER_POOL_MAX_BUFFERS.
+        let mut live = Vec::new();
+        for i in 0..(WGC_BUFFER_POOL_MAX_BUFFERS + 2) {
+            let (mut b, r) = pool.take(16);
+            b.extend_from_slice(&[1u8; 16]);
+            live.push(
+                RawVideoFrame::new_with_recycler(
+                    PixelFormat::Bgra,
+                    2,
+                    2,
+                    [8, 0, 0],
+                    b,
+                    i as u64,
+                    Some(r),
+                )
+                .unwrap(),
+            );
+        }
+        drop(live);
+        assert_eq!(pool.pooled_count(), WGC_BUFFER_POOL_MAX_BUFFERS);
+    }
 }

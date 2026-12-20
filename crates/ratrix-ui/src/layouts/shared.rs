@@ -1,6 +1,9 @@
 //! Shared monochrome room header, virtualized unboxed message feed, and interactive composer.
 
-use std::time::Instant;
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Instant,
+};
 
 use gpui::{
     div, img, list, prelude::*, px, AnyElement, ClickEvent, Context, CursorStyle, ExternalPaths,
@@ -16,7 +19,7 @@ use ratrix_theme::{borders, palette, semantic, spacing, typography};
 use crate::{
     composer_state::{
         format_attachment_size, format_image_dimensions, format_voice_note_timer,
-        ActiveVoiceNoteRecording, VOICE_NOTE_MAX_DURATION_MS,
+        is_composer_send_blocked, ActiveVoiceNoteRecording, VOICE_NOTE_MAX_DURATION_MS,
     },
     desktop_bridge::StagedAttachment,
     inline_content::render_markdown_message,
@@ -401,6 +404,58 @@ pub fn format_dm_peer_status_notice(
         Some(DmPeerStatus::Left) => Some(format!("{peer_label} has left this direct message.")),
         Some(DmPeerStatus::Joined) | None => None,
     }
+}
+
+/// Counts pending direct-message invitations (`invite.is_direct`).
+#[inline]
+pub fn count_direct_pending_invites(pending_invites: &[PendingInvite]) -> usize {
+    pending_invites.iter().filter(|inv| inv.is_direct).count()
+}
+
+/// Deduplicates 1:1 DM rooms sharing the same `dm_peer_mxid`, preserving non-DM rooms in order.
+///
+/// Preference order per peer MXID:
+/// 1. Joined (`!is_invited`) over invited (`is_invited`).
+/// 2. Peer membership: `Joined` > `Invited` > unknown (`None`) > `Left`.
+/// 3. Higher `unread_count`.
+/// 4. Deterministic `room.id` descending (so newer/higher-ID duplicates stay stable across renders).
+pub fn dedupe_dm_rooms_by_peer<'a>(
+    rooms: impl IntoIterator<Item = &'a RoomItem>,
+    dm_peer_statuses: &BTreeMap<String, DmPeerStatus>,
+) -> Vec<&'a RoomItem> {
+    let rank = |room: &'a RoomItem| -> (u8, u8, u32, &'a str) {
+        let joined_rank = u8::from(!room.is_invited);
+        let peer_rank = match dm_peer_statuses.get(&room.id).copied() {
+            Some(DmPeerStatus::Joined) => 3,
+            Some(DmPeerStatus::Invited) => 2,
+            None => 1,
+            Some(DmPeerStatus::Left) => 0,
+        };
+        (joined_rank, peer_rank, room.unread_count, room.id.as_str())
+    };
+
+    let mut out: Vec<&'a RoomItem> = Vec::new();
+    let mut best_index_by_peer: HashMap<&'a str, usize> = HashMap::new();
+
+    for room in rooms {
+        if room.is_direct {
+            if let Some(peer) = room.dm_peer_mxid.as_deref() {
+                let peer_key = peer.trim();
+                if !peer_key.is_empty() {
+                    if let Some(&idx) = best_index_by_peer.get(peer_key) {
+                        if rank(room) > rank(out[idx]) {
+                            out[idx] = room;
+                        }
+                        continue;
+                    }
+                    best_index_by_peer.insert(peer_key, out.len());
+                }
+            }
+        }
+        out.push(room);
+    }
+
+    out
 }
 
 /// Returns `true` when the `PENDING INVITES` section/strip should be displayed.
@@ -1007,6 +1062,7 @@ pub fn render_room_chat_pane(
     } else {
         format_dm_peer_status_notice(is_direct, dm_peer_label, dm_peer_status)
     };
+    let composer_send_blocked = is_composer_send_blocked(is_invited, is_direct, dm_peer_status);
 
     let dm_avatar_url = if is_direct {
         dm_peer_target_mxid
@@ -1883,7 +1939,9 @@ pub fn render_room_chat_pane(
         })
         // Cohesive bottom multiline composer shell (or Join bar for invited rooms; omitted when no room selected)
         .when(!active_room_id.is_empty(), |pane| {
-            pane.when_some(dm_peer_notice, |pane, notice| {
+            pane.when_some(
+                (!composer_send_blocked).then_some(dm_peer_notice).flatten(),
+                |pane, notice| {
                 pane.child(
                     div()
                         .w_full()
@@ -1953,7 +2011,7 @@ pub fn render_room_chat_pane(
                                     .child(
                                         mono_cta_button("composer-join-room-btn", "Accept", true)
                                             .on_click(cx.listener(move |this, _, _, _| {
-                                                this.dispatch(CoreCommand::JoinRoom {
+                                                this.dispatch(CoreCommand::AcceptInvite {
                                                     room_id: room_id_for_join.clone(),
                                                 });
                                             })),
@@ -1961,12 +2019,29 @@ pub fn render_room_chat_pane(
                                     .child(
                                         mono_ghost_button("composer-decline-room-btn", "Decline")
                                             .on_click(cx.listener(move |this, _, _, _| {
-                                                this.dispatch(CoreCommand::LeaveRoom {
+                                                this.dispatch(CoreCommand::DeclineInvite {
                                                     room_id: room_id_for_decline.clone(),
                                                 });
                                             })),
                                     ),
                             )
+                            .into_any_element()
+                    } else if composer_send_blocked {
+                        let blocked_hint = format!(
+                            "Waiting for {dm_peer_label} to accept your DM invite before sending."
+                        );
+                        div()
+                            .id("composer-dm-invite-blocked-hint")
+                            .w_full()
+                            .px(px(spacing::SPACE_2))
+                            .py(px(spacing::SPACE_1))
+                            .bg(mono_rgb(palette::BG_ELEVATED))
+                            .border_1()
+                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child(SharedString::from(blocked_hint))
                             .into_any_element()
                     } else {
                         let shell_border = if composer_focused {
@@ -5982,5 +6057,81 @@ mod tests {
             super::resolve_sender_avatar_url(&state, "!welcome:matrix.org", "@me:matrix.org"),
             Some("mxc://matrix.org/my_avatar")
         );
+    }
+
+    #[test]
+    fn dedupe_dm_rooms_by_peer_prefers_joined_active_and_preserves_non_dms() {
+        use ratrix_core::{DmPeerStatus, PendingInvite, RoomItem, RoomKind, SYNTHETIC_DM_SPACE_ID};
+        use std::collections::BTreeMap;
+
+        let make_dm = |id: &str, peer: &str, is_invited: bool, unread_count: u32| RoomItem {
+            id: id.to_owned(),
+            space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+            name: peer.to_owned(),
+            topic: String::new(),
+            kind: RoomKind::Text,
+            is_direct: true,
+            dm_peer_mxid: Some(peer.to_owned()),
+            is_encrypted: true,
+            is_invited,
+            unread_count,
+            active_participants: 0,
+        };
+
+        let dm_invited = make_dm("!dm-a:m", "@neo31:m", true, 5);
+        let dm_peer_left = make_dm("!dm-b:m", "@neo31:m", false, 2);
+        let dm_peer_joined = make_dm("!dm-c:m", "@neo31:m", false, 1);
+        let dm_other = make_dm("!dm-d:m", "@alice:m", false, 0);
+        let normal = sample_room("general", RoomKind::Text, false);
+
+        let mut statuses = BTreeMap::new();
+        statuses.insert("!dm-b:m".to_owned(), DmPeerStatus::Left);
+        statuses.insert("!dm-c:m".to_owned(), DmPeerStatus::Joined);
+
+        let deduped = super::dedupe_dm_rooms_by_peer(
+            [
+                &dm_invited,
+                &normal,
+                &dm_peer_left,
+                &dm_peer_joined,
+                &dm_other,
+            ],
+            &statuses,
+        );
+        let ids: Vec<&str> = deduped.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["!dm-c:m", normal.id.as_str(), "!dm-d:m"]);
+
+        let invites = vec![
+            PendingInvite {
+                room_id: "!1:m".to_owned(),
+                name: "neo31".to_owned(),
+                inviter: Some("@neo31:m".to_owned()),
+                inviter_display_name: None,
+                is_direct: true,
+                is_space: false,
+            },
+            PendingInvite {
+                room_id: "!2:m".to_owned(),
+                name: "group".to_owned(),
+                inviter: None,
+                inviter_display_name: None,
+                is_direct: false,
+                is_space: false,
+            },
+        ];
+        assert_eq!(super::count_direct_pending_invites(&invites), 1);
+        assert!(crate::composer_state::is_composer_send_blocked(
+            true, false, None
+        ));
+        assert!(crate::composer_state::is_composer_send_blocked(
+            false,
+            true,
+            Some(DmPeerStatus::Invited)
+        ));
+        assert!(!crate::composer_state::is_composer_send_blocked(
+            false,
+            true,
+            Some(DmPeerStatus::Joined)
+        ));
     }
 }

@@ -215,7 +215,7 @@ impl Drop for ConnectRequest {
 /// Parameters for publishing a local screenshare video stream.
 pub struct ScreenshareVideoPublishSpec {
     pub plan: ResolvedScreensharePlan,
-    pub frames: FrameReceiver<RawVideoFrame>,
+    pub frames: FrameReceiver<Arc<RawVideoFrame>>,
 }
 
 /// Parameters for publishing a local `SCREEN_SHARE_AUDIO` stream.
@@ -471,6 +471,18 @@ pub trait RtcTransportSession: Send + Sync {
         topic: String,
         payload: Vec<u8>,
     ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>>;
+
+    /// Sends ephemeral reliable in-call signaling data (`m.ratrix.mic_test`, etc.).
+    ///
+    /// Encrypted calls strictly delegate to [`Self::send_encrypted_data`]; unencrypted calls
+    /// may send plaintext reliable data packets on the transport.
+    fn send_ephemeral_data(
+        &self,
+        topic: String,
+        payload: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+        self.send_encrypted_data(topic, payload)
+    }
 
     fn disconnect(&mut self) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>>;
 }

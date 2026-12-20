@@ -28,8 +28,8 @@ pub use audio::{
     apply_soft_limited_gain, compute_audio_level, convert_interleaved_channels, downmix_to_stereo,
     mono_to_stereo, pcm_i16_to_f32, pcm_le_f32_bytes_to_vec, pcm_s32_to_f32,
     resample_interleaved_linear, stereo_to_mono, AudioChannels, AudioLevel, LinearResampler,
-    RawAudioFrame, SmartStereoToMonoFolder, StereoFoldMode, CANONICAL_AUDIO_SAMPLE_RATE_HZ,
-    SILENCE_DBFS,
+    MicSafetyLimiter, RawAudioFrame, SmartStereoToMonoFolder, StereoFoldMode,
+    CANONICAL_AUDIO_SAMPLE_RATE_HZ, MIC_SAFETY_LIMITER_CEILING, SILENCE_DBFS,
 };
 pub use audio_watch::{
     AudioDeviceChangeEvent, AudioDeviceChangeKind, AudioDeviceEventDebouncer,

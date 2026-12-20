@@ -49,6 +49,20 @@ pub fn format_voice_note_timer(elapsed_ms: u64, max_ms: u64) -> String {
     )
 }
 
+use ratrix_core::DmPeerStatus;
+
+/// Returns `true` when sending messages in a room is blocked by an unaccepted DM/room invitation:
+/// either an incoming invite not yet accepted by us (`is_invited`), or an outgoing 1:1 DM awaiting
+/// the peer's acceptance (`is_direct && dm_peer_status == Some(DmPeerStatus::Invited)`).
+#[inline]
+pub const fn is_composer_send_blocked(
+    is_invited: bool,
+    is_direct: bool,
+    dm_peer_status: Option<DmPeerStatus>,
+) -> bool {
+    is_invited || (is_direct && matches!(dm_peer_status, Some(DmPeerStatus::Invited)))
+}
+
 /// Returns `true` when an inactive, joined room has a non-empty persisted draft.
 #[inline]
 pub fn should_show_room_draft_badge(

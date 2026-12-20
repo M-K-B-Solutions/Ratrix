@@ -708,13 +708,14 @@ pub struct SidebarParticipantStatusBadges {
     pub voice_override: bool,
     pub live: bool,
     pub audio: bool,
+    pub testing_mic: bool,
 }
 
 impl SidebarParticipantStatusBadges {
     /// Returns `true` when any status/mixer badge should be rendered.
     #[inline]
     pub fn has_any(self) -> bool {
-        self.muted || self.voice_override || self.live || self.audio
+        self.muted || self.voice_override || self.live || self.audio || self.testing_mic
     }
 
     /// Returns `true` when the row needs a second line for badges instead of a single clean line.
@@ -737,6 +738,7 @@ pub fn sidebar_participant_status_badges(
         voice_override: !badge.is_local && badge.voice_override_badge.is_some(),
         live: badge.is_sharing_screen,
         audio: badge.is_sharing_screen && badge.has_screenshare_audio,
+        testing_mic: badge.testing_mic,
     }
 }
 
@@ -867,6 +869,21 @@ pub fn render_sidebar_voice_participant_row(
                     .flex_wrap()
                     .items_center()
                     .gap(px(spacing::SPACE_1))
+                    .when(status_badges.testing_mic, |badges| {
+                        badges.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(3.0))
+                                .bg(mono_rgb(palette::BG_BASE))
+                                .border_1()
+                                .border_color(mono_rgb(palette::BORDER_STRONG))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                .child("TESTING MIC"),
+                        )
+                    })
                     .when(status_badges.muted, |badges| {
                         badges.child(
                             div()
@@ -967,6 +984,7 @@ mod tests {
             has_screenshare_video: has_screenshare_audio,
             has_screenshare_audio,
             e2ee_key_installed: true,
+            testing_mic: false,
         }
     }
 
@@ -1163,6 +1181,7 @@ mod tests {
             has_screenshare_audio: false,
             screenshare_audio_locally_muted: false,
             screenshare_audio_badge: None,
+            testing_mic: false,
         };
 
         // Clean participant: no badges -> single line.
@@ -1214,5 +1233,14 @@ mod tests {
         let mut audio_without_share = base;
         audio_without_share.has_screenshare_audio = true;
         assert!(!sidebar_participant_status_badges(&audio_without_share).audio);
+
+        // TESTING MIC badge triggers second line for both local and remote peers.
+        let testing = CallParticipantBadge {
+            testing_mic: true,
+            ..audio_without_share
+        };
+        let badges = sidebar_participant_status_badges(&testing);
+        assert!(badges.testing_mic);
+        assert!(badges.needs_second_line());
     }
 }

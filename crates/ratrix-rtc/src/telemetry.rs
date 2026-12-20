@@ -54,6 +54,15 @@ pub struct CallTelemetry {
     pub encoder_implementation: Option<String>,
     pub e2ee_status: CallE2eeStatus,
     pub sample_timestamp_ms: u64,
+    /// Video freeze count observed during the latest 1 Hz telemetry window.
+    #[serde(default)]
+    pub freeze_count_delta: u32,
+    /// Cumulative video freeze duration (ms) observed during the latest 1 Hz telemetry window.
+    #[serde(default)]
+    pub total_freeze_duration_ms_delta: u32,
+    /// True when the active outbound video sender reports `quality_limitation_reason == Bandwidth`.
+    #[serde(default)]
+    pub bandwidth_limited: bool,
 }
 
 impl Default for CallTelemetry {
@@ -71,6 +80,9 @@ impl Default for CallTelemetry {
             encoder_implementation: None,
             e2ee_status: CallE2eeStatus::Unencrypted,
             sample_timestamp_ms: 0,
+            freeze_count_delta: 0,
+            total_freeze_duration_ms_delta: 0,
+            bandwidth_limited: false,
         }
     }
 }
@@ -158,6 +170,12 @@ pub struct RawTransportStats {
     pub inbound_video_resolution: Option<(u32, u32)>,
     /// Codec of the first active remote video `inbound-rtp` stream, when reported.
     pub inbound_video_codec: Option<VideoCodec>,
+    /// Cumulative remote video freeze count from `inbound-rtp` stats.
+    pub freeze_count_total: u32,
+    /// Cumulative remote video freeze duration (ms) from `inbound-rtp` stats.
+    pub total_freeze_duration_ms_total: u64,
+    /// True when any active outbound video sender reports `QualityLimitationReason::Bandwidth`.
+    pub bandwidth_limited: bool,
 }
 
 /// Computes delta rates (`kbps`, `fps`, `packet_loss_pct`) between consecutive 1 Hz stats polls.
@@ -188,6 +206,9 @@ impl TelemetryAggregator {
             prev.decoder_implementation = None;
             prev.inbound_video_resolution = None;
             prev.inbound_video_codec = None;
+            prev.freeze_count_total = 0;
+            prev.total_freeze_duration_ms_total = 0;
+            prev.bandwidth_limited = false;
         }
     }
 
@@ -197,46 +218,75 @@ impl TelemetryAggregator {
         active_backend: Option<EncoderBackend>,
         e2ee_status: CallE2eeStatus,
     ) -> CallTelemetry {
-        let (video_bitrate_kbps, audio_bitrate_kbps, fps, packet_loss_pct) =
-            if let Some(prev) = &self.prev {
-                let dt_ms = sample.timestamp_ms.saturating_sub(prev.timestamp_ms);
-                if dt_ms > 0 {
-                    let v_bytes = sample
-                        .video_bytes_total
-                        .saturating_sub(prev.video_bytes_total);
-                    let a_bytes = sample
-                        .audio_bytes_total
-                        .saturating_sub(prev.audio_bytes_total);
-                    let v_kbps = ((v_bytes as f64 * 8.0) / dt_ms as f64).round() as u32;
-                    let a_kbps = ((a_bytes as f64 * 8.0) / dt_ms as f64).round() as u32;
+        let (
+            video_bitrate_kbps,
+            audio_bitrate_kbps,
+            fps,
+            packet_loss_pct,
+            freeze_count_delta,
+            total_freeze_duration_ms_delta,
+        ) = if let Some(prev) = &self.prev {
+            let dt_ms = sample.timestamp_ms.saturating_sub(prev.timestamp_ms);
+            let freezes = sample
+                .freeze_count_total
+                .saturating_sub(prev.freeze_count_total);
+            let freeze_ms = u32::try_from(
+                sample
+                    .total_freeze_duration_ms_total
+                    .saturating_sub(prev.total_freeze_duration_ms_total),
+            )
+            .unwrap_or(u32::MAX);
+            if dt_ms > 0 {
+                let v_bytes = sample
+                    .video_bytes_total
+                    .saturating_sub(prev.video_bytes_total);
+                let a_bytes = sample
+                    .audio_bytes_total
+                    .saturating_sub(prev.audio_bytes_total);
+                let v_kbps = ((v_bytes as f64 * 8.0) / dt_ms as f64).round() as u32;
+                let a_kbps = ((a_bytes as f64 * 8.0) / dt_ms as f64).round() as u32;
 
-                    let delta_frames = sample
-                        .video_frames_total
-                        .saturating_sub(prev.video_frames_total);
-                    let measured_fps = sample
-                        .reported_fps
-                        .unwrap_or_else(|| (delta_frames as f64 * 1000.0 / dt_ms as f64) as f32);
+                let delta_frames = sample
+                    .video_frames_total
+                    .saturating_sub(prev.video_frames_total);
+                let measured_fps = sample
+                    .reported_fps
+                    .unwrap_or_else(|| (delta_frames as f64 * 1000.0 / dt_ms as f64) as f32);
 
-                    let delta_pkts = sample
-                        .packets_received_or_sent_total
-                        .saturating_sub(prev.packets_received_or_sent_total);
-                    let delta_lost = sample
-                        .packets_lost_total
-                        .saturating_sub(prev.packets_lost_total);
-                    let total_window = delta_pkts.saturating_add(delta_lost);
-                    let loss_pct = if total_window > 0 {
-                        (delta_lost as f64 * 100.0 / total_window as f64) as f32
-                    } else {
-                        0.0
-                    };
-
-                    (v_kbps, a_kbps, measured_fps.max(0.0), loss_pct)
+                let delta_pkts = sample
+                    .packets_received_or_sent_total
+                    .saturating_sub(prev.packets_received_or_sent_total);
+                let delta_lost = sample
+                    .packets_lost_total
+                    .saturating_sub(prev.packets_lost_total);
+                let total_window = delta_pkts.saturating_add(delta_lost);
+                let loss_pct = if total_window > 0 {
+                    (delta_lost as f64 * 100.0 / total_window as f64) as f32
                 } else {
-                    (0, 0, sample.reported_fps.unwrap_or(0.0), 0.0)
-                }
+                    0.0
+                };
+
+                (
+                    v_kbps,
+                    a_kbps,
+                    measured_fps.max(0.0),
+                    loss_pct,
+                    freezes,
+                    freeze_ms,
+                )
             } else {
-                (0, 0, sample.reported_fps.unwrap_or(0.0), 0.0)
-            };
+                (
+                    0,
+                    0,
+                    sample.reported_fps.unwrap_or(0.0),
+                    0.0,
+                    freezes,
+                    freeze_ms,
+                )
+            }
+        } else {
+            (0, 0, sample.reported_fps.unwrap_or(0.0), 0.0, 0, 0)
+        };
 
         let out = CallTelemetry {
             video_codec: sample.active_video_codec,
@@ -251,6 +301,9 @@ impl TelemetryAggregator {
             encoder_implementation: sample.encoder_implementation.clone(),
             e2ee_status,
             sample_timestamp_ms: sample.timestamp_ms,
+            freeze_count_delta,
+            total_freeze_duration_ms_delta,
+            bandwidth_limited: sample.bandwidth_limited,
         };
 
         self.prev = Some(sample);
@@ -404,5 +457,41 @@ mod tests {
         assert_eq!(after_stop.resolution, None);
         assert_eq!(after_stop.video_bitrate_kbps, 0);
         assert_eq!(after_stop.audio_bitrate_kbps, 96);
+        assert_eq!(after_stop.freeze_count_delta, 0);
+        assert_eq!(after_stop.total_freeze_duration_ms_delta, 0);
+        assert!(!after_stop.bandwidth_limited);
+    }
+
+    #[test]
+    fn telemetry_aggregator_tracks_freeze_deltas_and_bandwidth_limitation() {
+        let mut agg = TelemetryAggregator::new();
+        let s0 = agg.update(
+            RawTransportStats {
+                timestamp_ms: 1_000,
+                freeze_count_total: 1,
+                total_freeze_duration_ms_total: 250,
+                bandwidth_limited: false,
+                ..Default::default()
+            },
+            Some(EncoderBackend::Nvenc),
+            CallE2eeStatus::Unencrypted,
+        );
+        assert_eq!(s0.freeze_count_delta, 0);
+        assert!(!s0.bandwidth_limited);
+
+        let s1 = agg.update(
+            RawTransportStats {
+                timestamp_ms: 2_000,
+                freeze_count_total: 3,
+                total_freeze_duration_ms_total: 900,
+                bandwidth_limited: true,
+                ..Default::default()
+            },
+            Some(EncoderBackend::Nvenc),
+            CallE2eeStatus::Unencrypted,
+        );
+        assert_eq!(s1.freeze_count_delta, 2);
+        assert_eq!(s1.total_freeze_duration_ms_delta, 650);
+        assert!(s1.bandwidth_limited);
     }
 }

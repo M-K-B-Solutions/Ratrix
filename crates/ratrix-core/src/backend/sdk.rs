@@ -65,6 +65,7 @@ use matrix_sdk::{
         },
         events::{
             call::member::{CallMemberEventContent, MembershipData},
+            direct::DirectEventContent,
             fully_read::FullyReadEventContent,
             ignored_user_list::IgnoredUserListEventContent,
             key::verification::{
@@ -103,9 +104,9 @@ use matrix_sdk::{
         },
         room::RoomType,
         serde::Raw,
-        EventId, MxcUri, OwnedDeviceId, OwnedEventId, OwnedRoomAliasId, OwnedRoomId,
-        OwnedServerName, OwnedUserId, RoomAliasId, RoomId, RoomOrAliasId, ServerName,
-        SpaceChildOrder, TransactionId, UInt, UserId,
+        DirectUserIdentifier, EventId, MxcUri, OwnedDeviceId, OwnedDirectUserIdentifier,
+        OwnedEventId, OwnedRoomAliasId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId,
+        RoomId, RoomOrAliasId, ServerName, SpaceChildOrder, TransactionId, UInt, UserId,
     },
     sliding_sync::{
         SlidingSyncList, SlidingSyncMode, Version as SlidingSyncVersion,
@@ -3446,12 +3447,34 @@ impl MatrixBackend for MatrixSdkBackend {
                 BackendError::InvalidInput(format!("invalid user_id `{normalized}`: {e}"))
             })?;
 
-            // Reuse an already-joined 1:1 DM room so we never create duplicate DMs or jump into a left room.
-            if let Some(existing) = client
-                .get_dm_rooms(&parsed_uid)
-                .find(|room| room.state() == RoomState::Joined && room.direct_targets().len() == 1)
-            {
+            // 1. Reuse an already-joined 1:1 DM room (matching `m.direct` or 2-member direct room).
+            if let Some(existing) = find_existing_joined_dm_room(&client, &parsed_uid).await {
                 let room_id = existing.room_id().to_string();
+                ensure_direct_account_data(&client, &parsed_uid, existing.room_id()).await;
+                emit_topology_snapshot(&client, &maps, &evt_tx).await;
+                return Ok(room_id);
+            }
+
+            // 2. If there is a pending incoming DM invite from this peer, accept & reuse it
+            //    instead of creating a duplicate DM room.
+            if let Some(invited) = find_existing_invited_dm_room(&client, &parsed_uid).await {
+                if let Err(err) = client
+                    .encryption()
+                    .request_user_identity(&parsed_uid)
+                    .await
+                {
+                    tracing::debug!(
+                        ?err,
+                        inviter = %parsed_uid,
+                        "Non-fatal error pre-fetching inviter device keys before accepting DM invite"
+                    );
+                }
+                invited
+                    .join()
+                    .await
+                    .map_err(|e| BackendError::Protocol(e.to_string()))?;
+                ensure_direct_account_data(&client, &parsed_uid, invited.room_id()).await;
+                let room_id = invited.room_id().to_string();
                 emit_topology_snapshot(&client, &maps, &evt_tx).await;
                 return Ok(room_id);
             }
@@ -3460,6 +3483,7 @@ impl MatrixBackend for MatrixSdkBackend {
                 .create_dm(&parsed_uid)
                 .await
                 .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            ensure_direct_account_data(&client, &parsed_uid, created_room.room_id()).await;
             let room_id = created_room.room_id().to_string();
             emit_topology_snapshot(&client, &maps, &evt_tx).await;
             Ok(room_id)
@@ -3477,9 +3501,12 @@ impl MatrixBackend for MatrixSdkBackend {
                 .get_room(&parsed)
                 .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
 
+            let mut dm_inviter_uid: Option<OwnedUserId> = None;
+            let was_direct_invite = room.is_direct().await.unwrap_or(false);
             if room.state() == RoomState::Invited {
                 if let Ok(details) = room.invite_details().await {
                     if let Some(inviter) = details.inviter {
+                        dm_inviter_uid = Some(inviter.user_id().to_owned());
                         if let Err(err) = client
                             .encryption()
                             .request_user_identity(inviter.user_id())
@@ -3498,6 +3525,11 @@ impl MatrixBackend for MatrixSdkBackend {
             room.join()
                 .await
                 .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            if was_direct_invite {
+                if let Some(peer_uid) = dm_inviter_uid {
+                    ensure_direct_account_data(&client, &peer_uid, room.room_id()).await;
+                }
+            }
             let joined_id = room.room_id().to_string();
             emit_topology_snapshot(&client, &maps, &evt_tx).await;
             Ok(joined_id)
@@ -7598,6 +7630,84 @@ async fn collect_local_space_unjoined_previews(
     let mut previews: Vec<SpaceChildPreview> = by_room_id.into_values().collect();
     previews.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.room_id.cmp(&b.room_id)));
     previews
+}
+
+async fn find_existing_joined_dm_room(client: &Client, target_uid: &UserId) -> Option<Room> {
+    let direct_id = <&DirectUserIdentifier>::from(target_uid);
+    // Pass 1: exact single-target `m.direct` match.
+    if let Some(room) = client.joined_rooms().into_iter().find(|room| {
+        let targets = room.direct_targets();
+        targets.len() == 1 && targets.contains(direct_id)
+    }) {
+        return Some(room);
+    }
+    // Pass 2: 2-member direct room whose `m.direct` entry may not have synced/written yet.
+    for room in client.joined_rooms() {
+        if !room.is_direct().await.unwrap_or(false) {
+            continue;
+        }
+        let total = room
+            .joined_members_count()
+            .saturating_add(room.invited_members_count());
+        if total != 2 {
+            continue;
+        }
+        if let Ok(Some(member)) = room.get_member_no_sync(target_uid).await {
+            if matches!(
+                member.membership(),
+                MembershipState::Join | MembershipState::Invite
+            ) {
+                return Some(room);
+            }
+        }
+    }
+    None
+}
+
+async fn find_existing_invited_dm_room(client: &Client, target_uid: &UserId) -> Option<Room> {
+    let direct_id = <&DirectUserIdentifier>::from(target_uid);
+    for room in client.invited_rooms() {
+        if room.is_space() {
+            continue;
+        }
+        let is_direct = room.is_direct().await.unwrap_or(false);
+        let targets_match = room.direct_targets().contains(direct_id);
+        let inviter_matches = room
+            .invite_details()
+            .await
+            .ok()
+            .and_then(|d| d.inviter)
+            .is_some_and(|inv| inv.user_id() == target_uid);
+        if targets_match || (is_direct && inviter_matches) {
+            return Some(room);
+        }
+    }
+    None
+}
+
+async fn ensure_direct_account_data(client: &Client, peer_uid: &UserId, room_id: &RoomId) {
+    let direct_key: OwnedDirectUserIdentifier = peer_uid.to_owned().into();
+    let mut content = client
+        .account()
+        .account_data::<DirectEventContent>()
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| raw.deserialize().ok())
+        .unwrap_or_default();
+    let entry = content.0.entry(direct_key).or_default();
+    if entry.iter().any(|existing| existing == room_id) {
+        return;
+    }
+    entry.push(room_id.to_owned());
+    if let Err(err) = client.account().set_account_data(content).await {
+        tracing::warn!(
+            ?err,
+            peer = %peer_uid,
+            %room_id,
+            "Non-fatal error updating m.direct account data"
+        );
+    }
 }
 
 async fn resolve_dm_peer_status(room: &Room, peer_mxid: &str) -> DmPeerStatus {

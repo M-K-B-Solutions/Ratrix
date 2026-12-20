@@ -222,6 +222,42 @@ impl VoiceGate {
     }
 }
 
+/// Ephemeral LiveKit data-channel topic carrying in-call microphone test state (`testing_mic`).
+pub const MIC_TEST_DATA_TOPIC: &str = "m.ratrix.mic_test";
+/// Maximum accepted byte length for an incoming `m.ratrix.mic_test` payload.
+pub const MAX_MIC_TEST_PAYLOAD_BYTES: usize = 64;
+
+/// Compact ephemeral payload broadcast while a participant tests their microphone in-call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MicTestSignal {
+    pub testing_mic: bool,
+}
+
+/// Serializes a [`MicTestSignal`] for `MIC_TEST_DATA_TOPIC`.
+pub fn encode_mic_test_signal(testing_mic: bool) -> Vec<u8> {
+    serde_json::to_vec(&MicTestSignal { testing_mic }).unwrap_or_default()
+}
+
+/// Parses and validates an incoming `MIC_TEST_DATA_TOPIC` packet.
+///
+/// In encrypted calls, unencrypted packets are rejected so spoofed plaintext cannot toggle
+/// a peer's `TESTING MIC` badge.
+pub fn parse_mic_test_signal(
+    call_is_encrypted: bool,
+    was_encrypted: bool,
+    payload: &[u8],
+) -> Option<bool> {
+    if call_is_encrypted && !was_encrypted {
+        return None;
+    }
+    if payload.is_empty() || payload.len() > MAX_MIC_TEST_PAYLOAD_BYTES {
+        return None;
+    }
+    serde_json::from_slice::<MicTestSignal>(payload)
+        .ok()
+        .map(|s| s.testing_mic)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,5 +364,23 @@ mod tests {
             .validate(),
             Err(RtcValidationError::InvalidVadThreshold(_))
         ));
+    }
+
+    #[test]
+    fn mic_test_signal_roundtrips_and_enforces_encryption_in_e2ee_calls() {
+        let on = encode_mic_test_signal(true);
+        let off = encode_mic_test_signal(false);
+        assert_eq!(parse_mic_test_signal(true, true, &on), Some(true));
+        assert_eq!(parse_mic_test_signal(true, true, &off), Some(false));
+        assert_eq!(parse_mic_test_signal(false, false, &on), Some(true));
+        // Encrypted calls must reject plaintext spoofed testing_mic packets.
+        assert_eq!(parse_mic_test_signal(true, false, &on), None);
+        // Oversized or malformed payloads rejected safely.
+        assert_eq!(parse_mic_test_signal(false, false, b""), None);
+        assert_eq!(
+            parse_mic_test_signal(false, false, &[b'x'; MAX_MIC_TEST_PAYLOAD_BYTES + 1]),
+            None
+        );
+        assert_eq!(parse_mic_test_signal(false, false, b"{bad"), None);
     }
 }

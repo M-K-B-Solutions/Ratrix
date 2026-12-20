@@ -1212,6 +1212,20 @@ impl ParticipantKeyRing {
         }
     }
 
+    /// Marks all cached remote keys for `(user_id, device_id)` as needing re-installation into
+    /// the LiveKit `KeyProvider` (for example after `ParticipantDisconnected` before a peer
+    /// rejoins the SFU with the same Matrix `device_id`).
+    pub fn reset_remote_keys_applied(&mut self, user_id: &str, device_id: &str) {
+        if let Some(list) = self
+            .remote_keys
+            .get_mut(&(user_id.to_owned(), device_id.to_owned()))
+        {
+            for k in list {
+                k.applied_to_sfu = false;
+            }
+        }
+    }
+
     /// Returns `true` when every stored remote key for `(user_id, device_id)` has already been
     /// installed into the active LiveKit `KeyProvider`.
     pub fn remote_keys_applied(&self, user_id: &str, device_id: &str) -> bool {

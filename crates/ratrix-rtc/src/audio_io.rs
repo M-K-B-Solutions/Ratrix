@@ -28,7 +28,7 @@ use ratrix_media::{
     apply_soft_limited_gain, convert_interleaved_channels, frame_channel,
     is_virtual_or_pseudo_audio_device, normalize_audio_devices,
     resolve_preferred_or_fallback_device, AudioChannels, AudioDeviceDirection, AudioDeviceInfo,
-    FrameReceiver, FrameSender, LinearResampler, RawAudioFrame, RecvTimeoutError,
+    FrameReceiver, FrameSender, LinearResampler, MicSafetyLimiter, RawAudioFrame, RecvTimeoutError,
     SmartStereoToMonoFolder, CANONICAL_AUDIO_SAMPLE_RATE_HZ, DEFAULT_AUDIO_QUEUE_CAPACITY,
 };
 
@@ -267,6 +267,7 @@ pub(crate) struct MicDspProcessor {
     denoiser: Box<nnnoiseless::DenoiseState<'static>>,
     rnnoise_in: Box<[f32; nnnoiseless::DenoiseState::FRAME_SIZE]>,
     rnnoise_out: Box<[f32; nnnoiseless::DenoiseState::FRAME_SIZE]>,
+    safety_limiter: MicSafetyLimiter,
 }
 
 impl MicDspProcessor {
@@ -277,6 +278,7 @@ impl MicDspProcessor {
             denoiser: nnnoiseless::DenoiseState::new(),
             rnnoise_in: Box::new([0.0; nnnoiseless::DenoiseState::FRAME_SIZE]),
             rnnoise_out: Box::new([0.0; nnnoiseless::DenoiseState::FRAME_SIZE]),
+            safety_limiter: MicSafetyLimiter::default(),
         }
     }
 
@@ -286,7 +288,7 @@ impl MicDspProcessor {
     }
 
     /// Applies clamped soft-limited input gain and (when enabled on 480-sample 48 kHz mono chunks)
-    /// runs `nnnoiseless` RNNoise in place with NaN sanitization and peak clamping.
+    /// runs `nnnoiseless` RNNoise in place with NaN sanitization and final `-1.5 dBFS` safety limiting.
     pub(crate) fn process_chunk_in_place(
         &mut self,
         samples: &mut [f32],
@@ -313,6 +315,8 @@ impl MicDspProcessor {
                 *dst = apply_soft_limited_gain(src / RNNOISE_SCALE, 1.0);
             }
         }
+
+        self.safety_limiter.process_in_place(samples);
     }
 }
 
@@ -2158,13 +2162,23 @@ mod tests {
             "expected RNNoise to attenuate steady noise: raw={raw_rms_last} out={out_rms_last}"
         );
 
-        // 3. Peak/NaN inputs remain finite and safely clamped.
+        // 3. Peak/NaN inputs remain finite and safely capped at the -1.5 dBFS ear-safety ceiling.
         let mut spikes = vec![2.5_f32; n];
         spikes[0] = f32::NAN;
         dsp.process_chunk_in_place(&mut spikes, 4.0, true);
-        assert!(spikes.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        assert!(spikes
+            .iter()
+            .all(|s| s.is_finite() && s.abs() <= ratrix_media::MIC_SAFETY_LIMITER_CEILING));
 
-        // 4. Bypass (ns_enabled = false) passes gained audio through untouched by RNNoise.
+        // 3b. RNNoise-off path also enforces the -1.5 dBFS hard ceiling at 4.0x gain.
+        let mut bypass_scream = vec![0.95_f32; n];
+        dsp.process_chunk_in_place(&mut bypass_scream, 4.0, false);
+        assert!(bypass_scream
+            .iter()
+            .all(|s| s.is_finite() && s.abs() <= ratrix_media::MIC_SAFETY_LIMITER_CEILING));
+
+        // 4. Bypass (ns_enabled = false) passes normal speech untouched below ceiling.
+        dsp.safety_limiter.reset();
         let mut bypass = vec![0.2_f32; n];
         dsp.process_chunk_in_place(&mut bypass, 1.5, false);
         assert!(bypass.iter().all(|&s| (s - 0.3).abs() < 1e-5));

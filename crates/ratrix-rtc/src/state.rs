@@ -73,6 +73,7 @@ pub struct ParticipantState {
     pub has_screenshare_audio: bool,
     pub e2ee_key_installed: bool,
     pub soundboard_muted: bool,
+    pub testing_mic: bool,
 }
 
 impl ParticipantState {
@@ -102,6 +103,7 @@ pub struct RtcState {
     pub ptt_pressed: bool,
     pub active_screenshare: Option<ResolvedScreensharePlan>,
     pub local_screenshare_audio_active: bool,
+    pub local_testing_mic: bool,
     pub participants: BTreeMap<String, ParticipantState>,
     pub participant_volume_overrides: BTreeMap<String, ParticipantVolumeOverride>,
     pub soundboard_master_volume: f32,
@@ -128,6 +130,7 @@ impl RtcState {
             ptt_pressed: false,
             active_screenshare: None,
             local_screenshare_audio_active: false,
+            local_testing_mic: false,
             participants: BTreeMap::new(),
             participant_volume_overrides: BTreeMap::new(),
             soundboard_master_volume: DEFAULT_SOUNDBOARD_MASTER_VOLUME,
@@ -404,6 +407,19 @@ impl RtcState {
                 )
             }
             RtcCommand::SetMicMeterStreaming(_) => RtcReduceOutcome::noop(),
+            RtcCommand::SetMicTestingState { active, loopback } => {
+                let effective_active = active && self.connection.is_active();
+                let effective_loopback = effective_active && loopback;
+                let changed = self.local_testing_mic != effective_active;
+                self.local_testing_mic = effective_active;
+                RtcReduceOutcome::with_effect(
+                    changed,
+                    RtcEffect::ApplyMicTestingState {
+                        active: effective_active,
+                        loopback: effective_loopback,
+                    },
+                )
+            }
             RtcCommand::SetParticipantVoiceVolume {
                 participant_id,
                 volume,
@@ -599,6 +615,7 @@ impl RtcState {
                         has_screenshare_audio: false,
                         e2ee_key_installed: false,
                         soundboard_muted,
+                        testing_mic: false,
                     });
                 entry.apply_volume_override(ov);
                 RtcReduceOutcome::with_effect(true, RtcEffect::SyncPlaybackMixerState)
@@ -609,6 +626,18 @@ impl RtcState {
                 } else {
                     RtcReduceOutcome::noop()
                 }
+            }
+            RtcInternalEvent::RemoteMicTestState {
+                participant_id,
+                testing_mic,
+            } => {
+                if let Some(p) = self.participants.get_mut(&participant_id) {
+                    if p.testing_mic != testing_mic {
+                        p.testing_mic = testing_mic;
+                        return RtcReduceOutcome::changed();
+                    }
+                }
+                RtcReduceOutcome::noop()
             }
             RtcInternalEvent::RemoteScreenshareVideoState {
                 participant_id,
@@ -797,6 +826,7 @@ impl RtcState {
         self.participants.clear();
         self.active_screenshare = None;
         self.local_screenshare_audio_active = false;
+        self.local_testing_mic = false;
         self.call_notice = None;
         self.pending_takeover_prompt = None;
         self.last_error = None;
@@ -1044,6 +1074,7 @@ impl RtcState {
         self.ptt_pressed = false;
         self.active_screenshare = None;
         self.local_screenshare_audio_active = false;
+        self.local_testing_mic = false;
         self.participants.clear();
         self.telemetry = CallTelemetry::default();
     }
@@ -1589,5 +1620,81 @@ mod tests {
         assert!(!state
             .participant_volume_overrides
             .contains_key("@bob:localhost:8008"));
+    }
+
+    #[test]
+    fn mic_testing_state_propagates_and_clears_on_stop_and_leave() {
+        let mut state = RtcState::new(HardwareCapabilities::default());
+        assert!(!state.local_testing_mic);
+
+        // Idle call ignores active=true for in-call state while still emitting safe reset effect.
+        let idle = state.reduce_command(RtcCommand::SetMicTestingState {
+            active: true,
+            loopback: true,
+        });
+        assert!(!state.local_testing_mic);
+        assert_eq!(
+            idle.effects,
+            vec![RtcEffect::ApplyMicTestingState {
+                active: false,
+                loopback: false,
+            }]
+        );
+
+        // Connect and connect a remote peer.
+        state.connection = CallConnectionState::Connected;
+        state.reduce_internal_event(RtcInternalEvent::RemoteParticipantConnected {
+            participant_id: "@bob:hs:BDEV".to_owned(),
+            user_id: "@bob:hs".to_owned(),
+            device_id: "BDEV".to_owned(),
+            display_name: Some("Bob".to_owned()),
+        });
+
+        let on = state.reduce_command(RtcCommand::SetMicTestingState {
+            active: true,
+            loopback: true,
+        });
+        assert!(on.state_changed);
+        assert!(state.local_testing_mic);
+        assert_eq!(
+            on.effects,
+            vec![RtcEffect::ApplyMicTestingState {
+                active: true,
+                loopback: true,
+            }]
+        );
+
+        // Remote testing_mic update toggles badge on Bob.
+        let rem_on = state.reduce_internal_event(RtcInternalEvent::RemoteMicTestState {
+            participant_id: "@bob:hs:BDEV".to_owned(),
+            testing_mic: true,
+        });
+        assert!(rem_on.state_changed);
+        assert!(state.participants["@bob:hs:BDEV"].testing_mic);
+
+        // Stop clears local_testing_mic and loopback.
+        let off = state.reduce_command(RtcCommand::SetMicTestingState {
+            active: false,
+            loopback: false,
+        });
+        assert!(off.state_changed);
+        assert!(!state.local_testing_mic);
+        assert_eq!(
+            off.effects,
+            vec![RtcEffect::ApplyMicTestingState {
+                active: false,
+                loopback: false,
+            }]
+        );
+
+        // Leaving call resets local_testing_mic even if still active.
+        state.reduce_command(RtcCommand::SetMicTestingState {
+            active: true,
+            loopback: true,
+        });
+        assert!(state.local_testing_mic);
+        state.reduce_command(RtcCommand::LeaveCall);
+        assert!(!state.local_testing_mic);
+        assert!(state.participants.is_empty());
     }
 }

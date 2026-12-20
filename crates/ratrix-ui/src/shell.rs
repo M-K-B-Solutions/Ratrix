@@ -98,7 +98,8 @@ use crate::{
     },
     style::{
         modal_scrim_bg, mono_cta_button, mono_e2ee_clickable_badge, mono_ghost_button, mono_rgb,
-        mono_toggle_button, semantic_danger_button, semantic_rgb, tactile_hard_shadow,
+        mono_toggle_button, render_connection_health_pill, semantic_danger_button, semantic_rgb,
+        tactile_hard_shadow,
     },
     timeline_state::{
         compute_row_date_dividers, compute_row_groupings_with_dividers,
@@ -1190,6 +1191,7 @@ pub struct RatrixShell {
     mic_meter: UiMicMeter,
     mic_meter_streaming: bool,
     telemetry_slot: TelemetrySlot,
+    connection_health_pill: crate::style::ConnectionHealthPillState,
     tray_available: bool,
     active_modal: Option<ActiveModal>,
     pub user_profile_target: Option<UserProfileTarget>,
@@ -2156,6 +2158,7 @@ impl RatrixShell {
             mic_meter: initial_mic_meter,
             mic_meter_streaming: false,
             telemetry_slot: TelemetrySlot::default(),
+            connection_health_pill: crate::style::ConnectionHealthPillState::default(),
             tray_available,
             active_modal: initial_modal,
             user_profile_target: None,
@@ -2332,6 +2335,7 @@ impl RatrixShell {
     /// Whether the 20 Hz mic-meter stream should be requested from the RTC host.
     fn mic_meter_detail_desired(&self) -> bool {
         self.mic_meter.testing_idle_mic
+            || self.rtc_state.local_testing_mic
             || (self.active_modal == Some(ActiveModal::Settings)
                 && self.settings_tab == SettingsTab::Audio)
     }
@@ -2391,7 +2395,7 @@ impl RatrixShell {
     /// and halts any idle microphone test cleanly on close-to-tray, logout, or app exit.
     pub fn clear_gpu_resources(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
         self.flush_main_room_draft();
-        if self.mic_meter.testing_idle_mic {
+        if self.mic_meter.testing_idle_mic || self.rtc_state.local_testing_mic {
             self.rtc_bridge.send(RtcViewCommand::SetIdleMicTest(false));
             self.mic_meter.testing_idle_mic = false;
         }
@@ -4102,6 +4106,9 @@ impl RatrixShell {
         }
         self.rtc_state = next_rtc;
         self.telemetry_slot.clear();
+        if !is_active {
+            self.connection_health_pill.reset();
+        }
         reconcile_participant_mixer_popover(
             &mut self.participant_mixer_popover,
             &self.rtc_state,
@@ -4264,6 +4271,13 @@ impl RatrixShell {
         telemetry: crate::rtc_bridge::UiCallTelemetry,
         cx: &mut Context<Self>,
     ) {
+        let pill_changed = self.rtc_state.connection.is_active()
+            && self.connection_health_pill.update(
+                telemetry.rtt_ms,
+                telemetry.packet_loss_pct,
+                telemetry.freeze_count_delta,
+                telemetry.bandwidth_limited,
+            );
         let surface = TelemetrySurface::resolve(
             self.rtc_state.connection.is_active()
                 || self.call_stage_override == CallStageOverride::Expanded
@@ -4273,6 +4287,7 @@ impl RatrixShell {
         if self
             .telemetry_slot
             .offer(&mut self.rtc_state, telemetry, surface)
+            || pill_changed
         {
             cx.notify();
         }
@@ -6079,7 +6094,7 @@ impl RatrixShell {
     fn cleanup_modal_on_close(&mut self, cx: &mut Context<Self>) {
         match self.active_modal {
             Some(ActiveModal::Settings) => {
-                if self.mic_meter.testing_idle_mic {
+                if self.mic_meter.testing_idle_mic || self.rtc_state.local_testing_mic {
                     self.dispatch_rtc(RtcViewCommand::SetIdleMicTest(false));
                 }
                 self.clear_sensitive_recovery_inputs(cx);
@@ -8262,6 +8277,12 @@ impl Render for RatrixShell {
             SyncLifecycle::Syncing => ("● Live", semantic_rgb(semantic::OK_FG)),
             SyncLifecycle::Reconnecting => ("Reconnecting", semantic_rgb(semantic::WARN_FG)),
         };
+        let connection_health_pill = self
+            .rtc_state
+            .connection
+            .is_active()
+            .then(|| self.connection_health_pill.active())
+            .flatten();
         let e2ee_state = self.state.e2ee;
         let settings_open = self.is_settings_open();
         let quick_jump_open = self.is_quick_jump_open();
@@ -8506,6 +8527,12 @@ impl Render for RatrixShell {
                                 .flex()
                                 .items_center()
                                 .gap(px(spacing::SPACE_2))
+                                .when_some(connection_health_pill, |row, pill_kind| {
+                                    row.child(render_connection_health_pill(
+                                        "top-bar-connection-health-pill",
+                                        pill_kind,
+                                    ))
+                                })
                                 .child(
                                     mono_e2ee_clickable_badge(
                                         "top-bar-e2ee-badge",
@@ -8956,6 +8983,23 @@ impl Render for RatrixShell {
             })
             // Login view OR active switchable layout container
             .child(body_element)
+            // Non-interactive top-right connection health pill when the top status bar is hidden in fullscreen stage mode
+            .when_some(
+                in_stage_fullscreen.then_some(connection_health_pill).flatten(),
+                |shell_div, pill_kind| {
+                    shell_div.child(
+                        div()
+                            .id("fullscreen-connection-health-pill-anchor")
+                            .absolute()
+                            .top(px(spacing::SPACE_3))
+                            .right(px(spacing::SPACE_3))
+                            .child(render_connection_health_pill(
+                                "fullscreen-connection-health-pill",
+                                pill_kind,
+                            )),
+                    )
+                },
+            )
             // Floating bottom-right monochrome toast stack (call/update/error toast above loading toast)
             .when(
                 call_notice.is_some()

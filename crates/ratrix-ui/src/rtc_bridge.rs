@@ -766,6 +766,9 @@ pub struct UiCallTelemetry {
     pub encoder_implementation: Option<String>,
     pub e2ee_status: UiCallE2eeStatus,
     pub sample_timestamp_ms: u64,
+    pub freeze_count_delta: u32,
+    pub total_freeze_duration_ms_delta: u32,
+    pub bandwidth_limited: bool,
 }
 
 impl Default for UiCallTelemetry {
@@ -783,6 +786,9 @@ impl Default for UiCallTelemetry {
             encoder_implementation: None,
             e2ee_status: UiCallE2eeStatus::Unencrypted,
             sample_timestamp_ms: 0,
+            freeze_count_delta: 0,
+            total_freeze_duration_ms_delta: 0,
+            bandwidth_limited: false,
         }
     }
 }
@@ -910,6 +916,7 @@ pub struct UiParticipantState {
     pub has_screenshare_video: bool,
     pub has_screenshare_audio: bool,
     pub e2ee_key_installed: bool,
+    pub testing_mic: bool,
 }
 
 impl UiParticipantState {
@@ -985,6 +992,8 @@ pub struct UiRtcState {
     pub ptt_config: UiPttConfig,
     pub active_screenshare: Option<UiResolvedScreensharePlan>,
     pub local_screenshare_audio_active: bool,
+    pub local_testing_mic: bool,
+    pub mic_test_loopback: bool,
     pub participants: BTreeMap<String, UiParticipantState>,
     pub telemetry: UiCallTelemetry,
     pub hardware: UiHardwareCapabilities,
@@ -1018,6 +1027,8 @@ impl Default for UiRtcState {
             ptt_config: UiPttConfig::default(),
             active_screenshare: None,
             local_screenshare_audio_active: false,
+            local_testing_mic: false,
+            mic_test_loopback: false,
             participants: BTreeMap::new(),
             telemetry: UiCallTelemetry::default(),
             hardware: UiHardwareCapabilities::default(),
@@ -1465,6 +1476,8 @@ pub enum RtcViewCommand {
     SetPttPressed(bool),
     SetIdleMicTest(bool),
     SetMicMeterStreaming(bool),
+    /// Toggles local "Hear Yourself" echo-excluded playback during Settings mic testing (default OFF).
+    SetMicTestLoopback(bool),
     SetAudioInputDevice(Option<String>),
     SetAudioOutputDevice(Option<String>),
     SetNoiseSuppressionEnabled(bool),
@@ -2027,6 +2040,7 @@ mod tests {
                 peers_verified: 1,
             },
             sample_timestamp_ms: 1000,
+            ..UiCallTelemetry::default()
         };
         assert_eq!(
             t.format_hud_line(),
@@ -2202,6 +2216,7 @@ mod tests {
             has_screenshare_video: true,
             has_screenshare_audio: true,
             e2ee_key_installed: true,
+            testing_mic: false,
         };
         assert_eq!(participant.voice_gain(), 1.4);
         assert!(participant.voice_locally_muted());
