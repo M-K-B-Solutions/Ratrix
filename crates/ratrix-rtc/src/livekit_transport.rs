@@ -2114,6 +2114,7 @@ fn extract_raw_stats(
         }
     }
 
+    let mut has_outbound_packets = false;
     for stat in publisher_stats {
         match stat {
             RtcStats::OutboundRtp(o) => {
@@ -2121,6 +2122,7 @@ fn extract_raw_stats(
                     if !local_video_active || !o.outbound.active {
                         continue;
                     }
+                    has_outbound_packets = true;
                     out.video_bytes_total = out.video_bytes_total.saturating_add(o.sent.bytes_sent);
                     out.video_frames_total = out
                         .video_frames_total
@@ -2143,6 +2145,7 @@ fn extract_raw_stats(
                         out.active_video_codec = Some(vc);
                     }
                 } else if o.stream.kind == "audio" {
+                    has_outbound_packets = true;
                     out.audio_bytes_total = out.audio_bytes_total.saturating_add(o.sent.bytes_sent);
                     out.packets_received_or_sent_total = out
                         .packets_received_or_sent_total
@@ -2150,6 +2153,7 @@ fn extract_raw_stats(
                 }
             }
             RtcStats::RemoteInboundRtp(ri) => {
+                has_outbound_packets = true;
                 if ri.remote_inbound.round_trip_time > 0.0 && out.rtt_ms.is_none() {
                     out.rtt_ms = Some((ri.remote_inbound.round_trip_time * 1000.0).round() as u32);
                 }
@@ -2182,7 +2186,7 @@ fn extract_raw_stats(
     for stat in subscriber_stats {
         match stat {
             RtcStats::InboundRtp(i) if subscriber_has_inbound => {
-                apply_inbound_rtp(&mut out, i, &codecs_by_id);
+                apply_inbound_rtp(&mut out, i, &codecs_by_id, true);
             }
             RtcStats::CandidatePair(cp)
                 if out.rtt_ms.is_none()
@@ -2197,9 +2201,10 @@ fn extract_raw_stats(
     }
 
     if !subscriber_has_inbound {
+        let add_packet_counters = !has_outbound_packets;
         for stat in publisher_stats {
             if let RtcStats::InboundRtp(i) = stat {
-                apply_inbound_rtp(&mut out, i, &codecs_by_id);
+                apply_inbound_rtp(&mut out, i, &codecs_by_id, add_packet_counters);
             }
         }
     }
@@ -2211,6 +2216,7 @@ fn apply_inbound_rtp(
     out: &mut RawTransportStats,
     i: &livekit::webrtc::stats::InboundRtpStats,
     codecs_by_id: &HashMap<&str, VideoCodec>,
+    add_packet_counters: bool,
 ) {
     if i.stream.kind == "video" {
         if out.video_bytes_total == 0 {
@@ -2254,13 +2260,15 @@ fn apply_inbound_rtp(
             .audio_bytes_total
             .saturating_add(i.inbound.bytes_received);
     }
-    out.packets_received_or_sent_total = out
-        .packets_received_or_sent_total
-        .saturating_add(i.received.packets_received);
-    if i.received.packets_lost > 0 {
-        out.packets_lost_total = out
-            .packets_lost_total
-            .saturating_add(i.received.packets_lost as u64);
+    if add_packet_counters {
+        out.packets_received_or_sent_total = out
+            .packets_received_or_sent_total
+            .saturating_add(i.received.packets_received);
+        if i.received.packets_lost > 0 {
+            out.packets_lost_total = out
+                .packets_lost_total
+                .saturating_add(i.received.packets_lost as u64);
+        }
     }
 }
 
@@ -2486,6 +2494,81 @@ mod tests {
         assert_eq!(dual_pc.packets_received_or_sent_total, 400);
         assert_eq!(dual_pc.packets_lost_total, 3);
         assert_eq!(dual_pc.decoder_implementation.as_deref(), Some("NVDEC"));
+    }
+
+    #[test]
+    fn extract_raw_stats_single_pc_does_not_blend_inbound_packet_counters_onto_outbound() {
+        use livekit::webrtc::stats::{InboundRtpStats, OutboundRtpStats, RemoteInboundRtpStats};
+
+        let codec_stat = RtcStats::Codec(CodecStats {
+            rtc: dictionaries::RtcStats {
+                id: "codec-h264".to_owned(),
+                ..Default::default()
+            },
+            codec: dictionaries::CodecStats {
+                mime_type: "video/H264".to_owned(),
+                ..Default::default()
+            },
+        });
+        let outbound_video = RtcStats::OutboundRtp(OutboundRtpStats {
+            stream: dictionaries::RtpStreamStats {
+                kind: "video".to_owned(),
+                codec_id: "codec-h264".to_owned(),
+                ..Default::default()
+            },
+            sent: dictionaries::SentRtpStreamStats {
+                packets_sent: 1_000,
+                bytes_sent: 500_000,
+            },
+            outbound: dictionaries::OutboundRtpStreamStats {
+                active: true,
+                frames_sent: 60,
+                frame_width: 1920,
+                frame_height: 1080,
+                frames_per_second: 60.0,
+                encoder_implementation: "NVIDIA H264 Encoder".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let remote_inbound = RtcStats::RemoteInboundRtp(RemoteInboundRtpStats {
+            received: dictionaries::ReceivedRtpStreamStats {
+                packets_lost: 2,
+                ..Default::default()
+            },
+            remote_inbound: dictionaries::RemoteInboundRtpStreamStats {
+                round_trip_time: 0.02,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let inbound_audio = RtcStats::InboundRtp(InboundRtpStats {
+            stream: dictionaries::RtpStreamStats {
+                kind: "audio".to_owned(),
+                ..Default::default()
+            },
+            received: dictionaries::ReceivedRtpStreamStats {
+                packets_received: 500,
+                packets_lost: 25,
+                ..Default::default()
+            },
+            inbound: dictionaries::InboundRtpStreamStats {
+                bytes_received: 40_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let stats = extract_raw_stats(
+            1_000,
+            &[codec_stat, outbound_video, remote_inbound, inbound_audio],
+            &[],
+            true,
+        );
+        assert_eq!(stats.packets_received_or_sent_total, 1_000);
+        assert_eq!(stats.packets_lost_total, 2);
+        assert_eq!(stats.active_resolution, Some((1920, 1080)));
+        assert_eq!(stats.active_video_codec, Some(VideoCodec::H264));
     }
 
     #[test]

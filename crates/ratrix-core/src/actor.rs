@@ -4341,11 +4341,21 @@ mod tests {
             .await
             .expect("send DownloadAttachment");
 
-        let dl_evt = ui_bridge
-            .evt_rx
-            .recv_async()
-            .await
-            .expect("receive AttachmentDownloaded");
+        let dl_evt = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match ui_bridge
+                    .evt_rx
+                    .recv_async()
+                    .await
+                    .expect("receive AttachmentDownloaded")
+                {
+                    CoreEvent::StateChanged(_) => continue,
+                    other => break other,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for AttachmentDownloaded");
         assert!(matches!(
             dl_evt,
             CoreEvent::AttachmentDownloaded { ref data, .. } if data.as_ref() == b"decrypted-mock-payload"

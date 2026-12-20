@@ -74,7 +74,7 @@ fn send_shutdown_bounded<T>(tx: &flume::Sender<T>, cmd: T, subsystem: &str) {
             );
         }
         Err(flume::SendTimeoutError::Disconnected(_)) => {
-            tracing::warn!(
+            tracing::debug!(
                 subsystem,
                 "Shutdown channel disconnected; continuing bounded teardown"
             );
@@ -309,18 +309,19 @@ fn main() {
     // Never let a slow background update check (curl) block process exit.
     updater_handle.abort();
 
-    let shutdown_start = tokio::time::Instant::now();
+    let shutdown_start = std::time::Instant::now();
     let pre_core_deadline = shutdown_start + SHUTDOWN_PRE_CORE_BUDGET;
     let overall_deadline = shutdown_start + SHUTDOWN_TOTAL_BUDGET;
 
     let rtc_abort = rtc_handle.abort_handle();
     let desktop_abort = desktop_handle.abort_handle();
     let updater_abort = updater_handle.abort_handle();
+    let pre_core_remaining = pre_core_deadline.saturating_duration_since(std::time::Instant::now());
     let (rtc_res, desktop_res, updater_res) = bg_runtime.block_on(async {
         tokio::join!(
-            tokio::time::timeout_at(pre_core_deadline, rtc_handle),
-            tokio::time::timeout_at(pre_core_deadline, desktop_handle),
-            tokio::time::timeout_at(pre_core_deadline, updater_handle),
+            tokio::time::timeout(pre_core_remaining, rtc_handle),
+            tokio::time::timeout(pre_core_remaining, desktop_handle),
+            tokio::time::timeout(pre_core_remaining, updater_handle),
         )
     });
     finish_shutdown_handle("ratrix-rtc", rtc_res, rtc_abort);
@@ -332,7 +333,9 @@ fn main() {
     send_shutdown_bounded(&core_cmd_tx, CoreCommand::Shutdown, "ratrix-core");
     drop(core_cmd_tx);
     let actor_abort = actor_handle.abort_handle();
-    let actor_res = bg_runtime.block_on(tokio::time::timeout_at(overall_deadline, actor_handle));
+    let core_remaining = overall_deadline.saturating_duration_since(std::time::Instant::now());
+    let actor_res =
+        bg_runtime.block_on(async { tokio::time::timeout(core_remaining, actor_handle).await });
     finish_shutdown_handle("ratrix-core", actor_res, actor_abort);
 
     // Drop remaining backend handles, then shut down Tokio with a bounded grace period so any
