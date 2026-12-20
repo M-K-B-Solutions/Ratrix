@@ -65,9 +65,49 @@ jobs:
             libfontconfig1-dev \
             pkg-config \
             libclang-dev \
+            meson \
+            ninja-build \
             binutils \
             dpkg \
             file
+
+      # Ubuntu 22.04 ships PipeWire 0.3.48 headers, which lack the inline SPA helpers
+      # (spa_meta_region_is_valid, spa_meta_first) and updated spa_video_info_raw fields
+      # (uint32_t flags, uint64_t modifier) required by libspa-0.10.1.
+      # Build pinned PipeWire 1.0.5 (matching Ubuntu 24.04 CI) into a runner-local prefix
+      # for dev headers only, and point libpipewire-0.3.pc at stock Ubuntu 22.04's libdir
+      # so glibc stays <= 2.35 and missing runtime symbols fail immediately at link time.
+      - name: Install PipeWire 1.0.5 dev headers (link stock Jammy libpipewire)
+        run: |
+          set -euo pipefail
+          PW_VERSION="1.0.5"
+          PW_SRC="${RUNNER_TEMP}/pipewire-src"
+          PW_BUILD="${RUNNER_TEMP}/pipewire-build"
+          PW_PREFIX="${RUNNER_TEMP}/pipewire-dev"
+          rm -rf "${PW_SRC}" "${PW_BUILD}" "${PW_PREFIX}"
+
+          git clone --depth 1 --branch "${PW_VERSION}" https://github.com/PipeWire/pipewire.git "${PW_SRC}"
+          meson setup "${PW_BUILD}" "${PW_SRC}" \
+            --prefix="${PW_PREFIX}" \
+            --libdir=lib \
+            --buildtype=release \
+            --auto-features=disabled \
+            -Dsession-managers='[]'
+          meson compile -C "${PW_BUILD}"
+          meson install -C "${PW_BUILD}"
+
+          # Remove built 1.0.5 shared objects and link against stock Ubuntu 22.04 libpipewire-0.3.so.
+          rm -f "${PW_PREFIX}/lib"/libpipewire-0.3.so*
+          PW_PC="${PW_PREFIX}/lib/pkgconfig/libpipewire-0.3.pc"
+          test -f "${PW_PC}"
+          test -f "${PW_PREFIX}/lib/pkgconfig/libspa-0.2.pc"
+          sed -i 's|^libdir=.*|libdir=/usr/lib/x86_64-linux-gnu|' "${PW_PC}"
+          grep -qx 'libdir=/usr/lib/x86_64-linux-gnu' "${PW_PC}"
+          test -f "${PW_PREFIX}/include/spa-0.2/spa/buffer/meta.h"
+          test -f "${PW_PREFIX}/include/pipewire-0.3/pipewire/version.h"
+          PKG_CONFIG_PATH="${PW_PREFIX}/lib/pkgconfig" pkg-config --modversion libpipewire-0.3 libspa-0.2
+          PKG_CONFIG_PATH="${PW_PREFIX}/lib/pkgconfig" pkg-config --cflags --libs libpipewire-0.3 libspa-0.2
+          echo "PKG_CONFIG_PATH=${PW_PREFIX}/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}" >> "${GITHUB_ENV}"
 
       # webrtc-sys compiles against the hermetic libc++ shipped with LiveKit's libwebrtc,
       # which requires clang >= 21 (newer than distro defaults on Ubuntu 22.04/24.04).
@@ -210,6 +250,17 @@ jobs:
               echo "ERROR: Extracted AppImage has unresolved shared libraries" >&2
               exit 1
             fi
+            SYS_PW="/usr/lib/x86_64-linux-gnu/libpipewire-0.3.so.0"
+            test -f "${SYS_PW}"
+            MISSING_PW="$(comm -23 \
+              <(nm -D -u squashfs-root/usr/bin/ratrix | awk '/ pw_/ { print $NF }' | sort -u) \
+              <(nm -D --defined-only "${SYS_PW}" | awk '/ pw_/ { print $NF }' | sort -u))"
+            if [[ -n "${MISSING_PW}" ]]; then
+              echo "ERROR: AppImage requires PipeWire symbols absent from stock Ubuntu 22.04 ${SYS_PW}:" >&2
+              echo "${MISSING_PW}" >&2
+              exit 1
+            fi
+            echo "Verified all imported pw_* symbols exist in stock Ubuntu 22.04 ${SYS_PW}"
             MAX_GLIBC="$(objdump -T squashfs-root/usr/bin/ratrix | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)"
             echo "AppImage max GLIBC symbol: ${MAX_GLIBC}"
             if [[ -n "${MAX_GLIBC}" ]]; then
