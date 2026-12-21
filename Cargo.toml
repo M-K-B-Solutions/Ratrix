@@ -16,7 +16,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.4.3"
+version = "0.4.4"
 edition = "2021"
 description = "Pure-Rust, monochrome Matrix & MatrixRTC desktop client built with GPUI."
 repository = "https://github.com/M-K-B-Solutions/Ratrix"
@@ -110,7 +110,7 @@ gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
 gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = true
@@ -128,4 +128,34 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.chacha20poly1305]
+opt-level = 3
+
+# Keep hot media, crypto, RTC, and UI crates at opt-level = 3 under the size-tuned release profile
+# so frame conversion, RNNoise, PBKDF2/AEAD, and GPUI rendering retain full throughput while cold
+# dependencies optimize for smaller binary size and lower file-backed PSS.
+[profile.release.package.nnnoiseless]
+opt-level = 3
+
+[profile.release.package.yuv]
+opt-level = 3
+
+[profile.release.package.pbkdf2]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.hmac]
+opt-level = 3
+
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+
+[profile.release.package.ratrix-media]
+opt-level = 3
+
+[profile.release.package.ratrix-rtc]
+opt-level = 3
+
+[profile.release.package.ratrix-ui]
 opt-level = 3

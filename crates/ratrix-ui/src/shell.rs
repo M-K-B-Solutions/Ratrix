@@ -8353,6 +8353,7 @@ impl Render for RatrixShell {
             div()
                 .id("stage-fullscreen-theater")
                 .flex_1()
+                .min_w_0()
                 .min_h_0()
                 .w_full()
                 .flex()

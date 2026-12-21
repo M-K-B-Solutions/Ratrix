@@ -157,6 +157,19 @@ pub const fn should_show_remote_screenshare_audio_badge(participant: &UiParticip
     participant.has_screenshare_video && participant.has_screenshare_audio
 }
 
+/// Returns `true` when the Call Stage header should render remote stream metadata/controls
+/// (`STREAM: ...`, `[AUDIO]`, `[VOL]`). When remote video is displayed with the interactive
+/// canvas overlay present, those controls live exclusively on the canvas overlay to prevent
+/// duplication across normal, narrow, and fullscreen views.
+#[inline]
+pub const fn should_show_header_remote_stream_controls(
+    has_video: bool,
+    is_local_preview: bool,
+    has_canvas_overlay: bool,
+) -> bool {
+    !has_video || is_local_preview || !has_canvas_overlay
+}
+
 /// Returns `true` when the Call Stage header should display `[AUDIO]` for the focused stream.
 pub fn should_show_stage_header_audio_badge(
     rtc: &UiRtcState,
@@ -754,6 +767,11 @@ pub fn render_call_stage(
     let focused_remote_mixer_open = focused_remote_id
         .as_deref()
         .is_some_and(|pid| shell.is_participant_volume_mixer_open_for(pid));
+    let show_header_remote_controls = should_show_header_remote_stream_controls(
+        has_video,
+        is_local_preview,
+        focused_remote_participant.is_some(),
+    );
     let audio_warning_msg = shell
         .screenshare_audio_warning
         .active_message()
@@ -848,11 +866,15 @@ pub fn render_call_stage(
                                 .absolute()
                                 .top(px(spacing::SPACE_2))
                                 .left(px(spacing::SPACE_2))
+                                .right(px(spacing::SPACE_2))
+                                .overflow_hidden()
                                 .flex()
                                 .items_center()
                                 .gap(px(spacing::SPACE_1))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .px(px(spacing::SPACE_2))
                                         .py(px(2.0))
                                         .bg(mono_rgb(palette::BG_ELEVATED))
@@ -894,6 +916,7 @@ pub fn render_call_stage(
                                         "[VOL]",
                                         focused_remote_mixer_open,
                                     )
+                                    .flex_shrink_0()
                                     .px(px(4.0))
                                     .py(px(1.0))
                                     .on_mouse_down(
@@ -1279,6 +1302,9 @@ pub fn render_call_stage(
         // 1. Compact single-line Call Stage header
         .child(
             div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .h(px(spacing::ROOM_HEADER_HEIGHT))
                 .flex_shrink_0()
                 .px(px(spacing::SPACE_3))
@@ -1296,6 +1322,7 @@ pub fn render_call_stage(
                         .gap(px(spacing::SPACE_2))
                         .min_w_0()
                         .flex_1()
+                        .overflow_hidden()
                         .child(
                             div()
                                 .min_w_0()
@@ -1321,18 +1348,25 @@ pub fn render_call_stage(
                                     .child(SharedString::from(compact_summary)),
                             )
                         })
-                        .when_some(focused_remote_label.clone(), |row, remote_name| {
-                            row.child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_XS))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(mono_rgb(palette::TEXT_PRIMARY))
-                                    .child(SharedString::from(format!("STREAM: {remote_name}"))),
-                            )
-                        })
+                        .when_some(
+                            show_header_remote_controls
+                                .then_some(focused_remote_label.clone())
+                                .flatten(),
+                            |row, remote_name| {
+                                row.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                        .child(SharedString::from(format!(
+                                            "STREAM: {remote_name}"
+                                        ))),
+                                )
+                            },
+                        )
                         .when(is_active, |row| {
                             row.child(
                                 mono_call_e2ee_badge(rtc.telemetry.e2ee_status.clone())
@@ -1347,7 +1381,7 @@ pub fn render_call_stage(
                                 false,
                             ))
                         })
-                        .when(header_audio_badge, |row| {
+                        .when(show_header_remote_controls && header_audio_badge, |row| {
                             if let (Some(pid), Some((label, muted))) = (
                                 focused_remote_id.clone(),
                                 focused_remote_audio_badge.clone(),
@@ -1376,29 +1410,35 @@ pub fn render_call_stage(
                                 row.child(mono_screenshare_audio_badge())
                             }
                         })
-                        .when_some(focused_remote_id.clone(), |row, pid| {
-                            row.child(
-                                mono_toggle_button(
-                                    "stage-hdr-remote-vol-btn",
-                                    "[VOL]",
-                                    focused_remote_mixer_open,
+                        .when_some(
+                            show_header_remote_controls
+                                .then_some(focused_remote_id.clone())
+                                .flatten(),
+                            |row, pid| {
+                                row.child(
+                                    mono_toggle_button(
+                                        "stage-hdr-remote-vol-btn",
+                                        "[VOL]",
+                                        focused_remote_mixer_open,
+                                    )
+                                    .flex_shrink_0()
+                                    .px(px(4.0))
+                                    .py(px(1.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_participant_volume_mixer(
+                                                pid.clone(),
+                                                f32::from(ev.position.x),
+                                                f32::from(ev.position.y),
+                                                cx,
+                                            );
+                                        }),
+                                    ),
                                 )
-                                .px(px(4.0))
-                                .py(px(1.0))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_participant_volume_mixer(
-                                            pid.clone(),
-                                            f32::from(ev.position.x),
-                                            f32::from(ev.position.y),
-                                            cx,
-                                        );
-                                    }),
-                                ),
-                            )
-                        }),
+                            },
+                        ),
                 )
                 .child(
                     div()
@@ -1519,25 +1559,29 @@ pub fn render_call_stage(
                     .child(
                         div()
                             .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .pl(px(spacing::SPACE_3 - 2.0))
                             .pr(px(spacing::SPACE_3))
                             .py(px(spacing::SPACE_2))
                             .border_l_2()
                             .border_color(semantic_rgb(semantic::WARN_FG))
                             .flex()
-                            .items_center()
+                            .items_start()
                             .justify_between()
                             .gap(px(spacing::SPACE_2))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .overflow_hidden()
                                     .flex()
-                                    .items_center()
+                                    .items_start()
                                     .gap(px(spacing::SPACE_2))
                                     .child(
                                         div()
                                             .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .font_family(typography::FONT_TABULAR_MONO)
                                             .text_size(px(typography::TEXT_XS))
                                             .font_weight(FontWeight::BOLD)
@@ -1548,7 +1592,7 @@ pub fn render_call_stage(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .truncate()
+                                            .whitespace_normal()
                                             .font_family(typography::FONT_TABULAR_MONO)
                                             .text_size(px(typography::TEXT_XS))
                                             .text_color(mono_rgb(palette::TEXT_PRIMARY))
@@ -1577,25 +1621,29 @@ pub fn render_call_stage(
                     .child(
                         div()
                             .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .pl(px(spacing::SPACE_3 - 2.0))
                             .pr(px(spacing::SPACE_3))
                             .py(px(spacing::SPACE_2))
                             .border_l_2()
                             .border_color(semantic_rgb(semantic::DANGER_FG))
                             .flex()
-                            .items_center()
+                            .items_start()
                             .justify_between()
                             .gap(px(spacing::SPACE_2))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .overflow_hidden()
                                     .flex()
-                                    .items_center()
+                                    .items_start()
                                     .gap(px(spacing::SPACE_1))
                                     .child(
                                         div()
                                             .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .font_family(typography::FONT_TABULAR_MONO)
                                             .text_size(px(typography::TEXT_XS))
                                             .font_weight(FontWeight::BOLD)
@@ -1606,7 +1654,7 @@ pub fn render_call_stage(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .truncate()
+                                            .whitespace_normal()
                                             .font_family(typography::FONT_TABULAR_MONO)
                                             .text_size(px(typography::TEXT_XS))
                                             .text_color(mono_rgb(palette::TEXT_PRIMARY))
@@ -2355,6 +2403,27 @@ mod tests {
                 .unwrap()
                 .has_screenshare_audio
         );
+    }
+
+    #[test]
+    fn header_remote_stream_controls_deduplicate_when_canvas_overlay_is_present() {
+        use super::should_show_header_remote_stream_controls;
+
+        // Remote video with canvas overlay rendered (normal, narrow, fullscreen) -> hide header duplicates.
+        assert!(!should_show_header_remote_stream_controls(
+            true, false, true
+        ));
+        // Remote video without canvas overlay (e.g. same-user second device) -> keep header fallback.
+        assert!(should_show_header_remote_stream_controls(
+            true, false, false
+        ));
+        // Local preview -> keep header controls.
+        assert!(should_show_header_remote_stream_controls(true, true, false));
+        assert!(should_show_header_remote_stream_controls(true, true, true));
+        // No active video -> keep header controls.
+        assert!(should_show_header_remote_stream_controls(
+            false, false, false
+        ));
     }
 
     #[test]

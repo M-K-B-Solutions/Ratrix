@@ -339,6 +339,7 @@ pub fn render_layout_a(
         .flex()
         .flex_row()
         .flex_1()
+        .min_w_0()
         .min_h_0()
         .w_full()
         // Pane 1: Narrow Space Rail (non-scrolling outer shell with dedicated inner scrollable Space list)

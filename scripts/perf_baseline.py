@@ -97,6 +97,26 @@ POST_SHARE_CPU_PHASES = frozenset({
     "post_remote_share",
 })
 
+SMAPS_ROLLUP_FIELD_MAP: Tuple[Tuple[str, str], ...] = (
+    ("Private_Dirty", "private_dirty_mb"),
+    ("Private_Clean", "private_clean_mb"),
+    ("Shared_Clean", "shared_clean_mb"),
+    ("Pss", "pss_mb"),
+    ("Pss_File", "pss_file_mb"),
+    ("FilePmdMapped", "file_pmd_mapped_mb"),
+    ("AnonHugePages", "anon_huge_pages_mb"),
+)
+SMAPS_ROLLUP_KEY_BY_PROC_NAME: Dict[str, str] = dict(SMAPS_ROLLUP_FIELD_MAP)
+SMAPS_ROLLUP_EXTRA_KEYS: Tuple[str, ...] = (
+    "private_clean_mb",
+    "shared_clean_mb",
+    "pss_mb",
+    "pss_file_mb",
+    "file_pmd_mapped_mb",
+    "anon_huge_pages_mb",
+)
+_SMAPS_ROLLUP_LINE_RE = re.compile(r"^\s*([A-Za-z_]+):\s+(\d+)\s+kB\b")
+
 
 @dataclasses.dataclass(frozen=True)
 class PhaseSpec:
@@ -288,6 +308,30 @@ def extract_fd_metrics(fd_snap: Dict[str, Any]) -> Dict[str, int]:
     }
 
 
+def parse_smaps_rollup_metrics(text: str) -> Dict[str, Optional[float]]:
+    """Parse key /proc/<pid>/smaps_rollup counters into MiB, returning None for absent keys."""
+    out: Dict[str, Optional[float]] = {metric: None for _, metric in SMAPS_ROLLUP_FIELD_MAP}
+    for line in text.splitlines():
+        match = _SMAPS_ROLLUP_LINE_RE.match(line)
+        if not match:
+            continue
+        metric_key = SMAPS_ROLLUP_KEY_BY_PROC_NAME.get(match.group(1))
+        if metric_key is not None:
+            out[metric_key] = round(int(match.group(2)) / 1024.0, 2)
+    return out
+
+
+def read_proc_smaps_rollup_metrics(pid: int) -> Dict[str, Optional[float]]:
+    """Read /proc/<pid>/smaps_rollup once per tick into MiB metrics."""
+    try:
+        text = Path(f"/proc/{pid}/smaps_rollup").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return {metric: None for _, metric in SMAPS_ROLLUP_FIELD_MAP}
+    return parse_smaps_rollup_metrics(text)
+
+
 def compute_smaps_phase_metrics(maps: Sequence[Dict[str, Any]]) -> Dict[str, float]:
     """Derive heap, anon, and PipeWire memfd RSS MiB from ratrix_mem_probe.parse_smaps()."""
     buckets, _top = mem_probe.summarize_mappings(maps)
@@ -360,6 +404,12 @@ def summarize_phase_samples(
     rss_vals = [s.get("rss_mb") for s in samples]
     rss_known = [float(v) for v in rss_vals if v is not None]
     pd_vals = [s.get("private_dirty_mb") for s in samples]
+    pc_vals = [s.get("private_clean_mb") for s in samples]
+    sc_vals = [s.get("shared_clean_mb") for s in samples]
+    pss_vals = [s.get("pss_mb") for s in samples]
+    pss_file_vals = [s.get("pss_file_mb") for s in samples]
+    file_pmd_vals = [s.get("file_pmd_mapped_mb") for s in samples]
+    anon_huge_vals = [s.get("anon_huge_pages_mb") for s in samples]
     vram_vals = [s.get("vram_mb") for s in samples]
     thread_vals = [s.get("threads") for s in samples]
     fd_vals = [s.get("fds_total") for s in samples]
@@ -388,6 +438,16 @@ def summarize_phase_samples(
             "max": _round_opt(_max_opt(pd_vals)),
             "end": _round_opt(_last_known(pd_vals)),
         },
+        "private_clean_mb": {"end": _round_opt(_last_known(pc_vals))},
+        "shared_clean_mb": {"end": _round_opt(_last_known(sc_vals))},
+        "pss_mb": {
+            "avg": _mean_opt(pss_vals),
+            "max": _round_opt(_max_opt(pss_vals)),
+            "end": _round_opt(_last_known(pss_vals)),
+        },
+        "pss_file_mb": {"end": _round_opt(_last_known(pss_file_vals))},
+        "file_pmd_mapped_mb": {"end": _round_opt(_last_known(file_pmd_vals))},
+        "anon_huge_pages_mb": {"end": _round_opt(_last_known(anon_huge_vals))},
         "heap_mb": {"end": _round_opt(end_smaps.get("heap_mb"))},
         "anon_mb": {"end": _round_opt(end_smaps.get("anon_mb"))},
         "vram_mb": {
@@ -441,6 +501,16 @@ def compute_recovery_deltas(phases: Dict[str, Any]) -> Dict[str, Optional[Dict[s
             "to_phase": to_name,
             "rss_mb": _sub_opt(_nested_end(src, "rss_mb"), _nested_end(dst, "rss_mb")),
             "private_dirty_mb": _sub_opt(_nested_end(src, "private_dirty_mb"), _nested_end(dst, "private_dirty_mb")),
+            "private_clean_mb": _sub_opt(_nested_end(src, "private_clean_mb"), _nested_end(dst, "private_clean_mb")),
+            "shared_clean_mb": _sub_opt(_nested_end(src, "shared_clean_mb"), _nested_end(dst, "shared_clean_mb")),
+            "pss_mb": _sub_opt(_nested_end(src, "pss_mb"), _nested_end(dst, "pss_mb")),
+            "pss_file_mb": _sub_opt(_nested_end(src, "pss_file_mb"), _nested_end(dst, "pss_file_mb")),
+            "file_pmd_mapped_mb": _sub_opt(
+                _nested_end(src, "file_pmd_mapped_mb"), _nested_end(dst, "file_pmd_mapped_mb")
+            ),
+            "anon_huge_pages_mb": _sub_opt(
+                _nested_end(src, "anon_huge_pages_mb"), _nested_end(dst, "anon_huge_pages_mb")
+            ),
             "heap_mb": _sub_opt(_nested_end(src, "heap_mb"), _nested_end(dst, "heap_mb")),
             "anon_mb": _sub_opt(_nested_end(src, "anon_mb"), _nested_end(dst, "anon_mb")),
             "vram_mb": _sub_opt(_nested_end(src, "vram_mb"), _nested_end(dst, "vram_mb")),
@@ -665,7 +735,7 @@ def sample_tick(
     has_nvidia_smi: bool,
 ) -> Tuple[Dict[str, Any], Tuple[int, float], int]:
     rss_mb = live_audit.read_proc_rss_mb(pid)
-    _pss_mb, private_dirty_mb = live_audit.read_proc_smaps_rollup_mb(pid)
+    rollup = read_proc_smaps_rollup_metrics(pid)
     threads = live_audit.read_proc_threads(pid)
     fds_total = live_audit.read_proc_fds(pid)
     try:
@@ -678,7 +748,13 @@ def sample_tick(
     vram_mb, vram_source = _sample_gpu_vram(pid, has_nvidia_smi)
     sample = {
         "rss_mb": rss_mb,
-        "private_dirty_mb": private_dirty_mb,
+        "private_dirty_mb": rollup["private_dirty_mb"],
+        "private_clean_mb": rollup["private_clean_mb"],
+        "shared_clean_mb": rollup["shared_clean_mb"],
+        "pss_mb": rollup["pss_mb"],
+        "pss_file_mb": rollup["pss_file_mb"],
+        "file_pmd_mapped_mb": rollup["file_pmd_mapped_mb"],
+        "anon_huge_pages_mb": rollup["anon_huge_pages_mb"],
         "vram_mb": vram_mb,
         "vram_source": vram_source,
         "threads": threads,
@@ -903,6 +979,16 @@ def _nested_get(phase: Optional[Dict[str, Any]], metric: str, stat: str) -> Opti
     return obj.get(stat)
 
 
+def _sum_opt(a: Optional[float], b: Optional[float], digits: int = 2) -> Optional[float]:
+    if a is None or b is None:
+        return None
+    return round(float(a) + float(b), digits)
+
+
+def _phase_heap_plus_anon_mb(phase: Optional[Dict[str, Any]]) -> Optional[float]:
+    return _sum_opt(_nested_get(phase, "heap_mb", "end"), _nested_get(phase, "anon_mb", "end"))
+
+
 def _cpu_thresholds_for_phase(phase_name: str, th: Dict[str, Any]) -> Tuple[float, float]:
     if phase_name in IDLE_CPU_PHASES:
         return float(th["cpu_idle_reg_pp"]), float(th["cpu_idle_warn_pp"])
@@ -1041,6 +1127,29 @@ def compare_reports(
             st = "N/A" if (bv is None or cv is None) else classifier(float(bv), float(cv))
             add_row(spec.name, f"{metric_key}.{stat}", unit, bv, cv, st)
 
+        # Informational smaps_rollup & diagnostic rows (never trigger WARN/REGRESSION).
+        for info_key in SMAPS_ROLLUP_EXTRA_KEYS:
+            bv = _nested_get(bp, info_key, "end")
+            cv = _nested_get(cp, info_key, "end")
+            add_row(
+                spec.name,
+                f"{info_key}.end",
+                "MB",
+                bv,
+                cv,
+                "N/A" if (bv is None or cv is None) else "INFO",
+            )
+        b_hpa = _phase_heap_plus_anon_mb(bp)
+        c_hpa = _phase_heap_plus_anon_mb(cp)
+        add_row(
+            spec.name,
+            "heap_plus_anon_mb",
+            "MB",
+            b_hpa,
+            c_hpa,
+            "N/A" if (b_hpa is None or c_hpa is None) else "INFO",
+        )
+
     base_deltas = base.get("recovery_deltas") or {}
     cur_deltas = current.get("recovery_deltas") or {}
     delta_specs: List[Tuple[str, str, str, str]] = [
@@ -1068,6 +1177,28 @@ def compare_reports(
             else:
                 st = _classify_threshold(float(cv) - float(bv), float(th[reg_k]), float(th[warn_k]))
             add_row(f"delta:{delta_name}", key, unit, bv, cv, st)
+
+        for info_key in SMAPS_ROLLUP_EXTRA_KEYS:
+            bv = bd.get(info_key)
+            cv = cd.get(info_key)
+            add_row(
+                f"delta:{delta_name}",
+                info_key,
+                "MB",
+                bv,
+                cv,
+                "N/A" if (bv is None or cv is None) else "INFO",
+            )
+        b_hpa = _sum_opt(bd.get("heap_mb"), bd.get("anon_mb"))
+        c_hpa = _sum_opt(cd.get("heap_mb"), cd.get("anon_mb"))
+        add_row(
+            f"delta:{delta_name}",
+            "heap_plus_anon_mb",
+            "MB",
+            b_hpa,
+            c_hpa,
+            "N/A" if (b_hpa is None or c_hpa is None) else "INFO",
+        )
 
     regressions = [r for r in rows if r["status"] == "REGRESSION"]
     warnings = [r for r in rows if r["status"] == "WARN"]
@@ -1134,7 +1265,9 @@ def format_comparison_markdown(diff: Dict[str, Any]) -> str:
         f"VRAM `> +{th['vram_abs_reg_mb']:.0f} MB`, "
         f"Threads `> +{th['threads_reg']}`, "
         f"Idle CPU `> +{th['cpu_idle_reg_pp']:.1f}%`, "
-        f"Shutdown `> {th['shutdown_budget_ms']:.0f} ms`.",
+        f"Shutdown `> {th['shutdown_budget_ms']:.0f} ms`. "
+        "`INFO` rows (`smaps_rollup` breakdown & `heap_plus_anon_mb`) are informational only "
+        "and show `N/A` when absent in older baselines.",
     ])
     return "\n".join(lines) + "\n"
 
@@ -1241,6 +1374,38 @@ def format_report_markdown(
             f"| {si(d.get('threads'))} "
             f"| {si(d.get('fds_total'))} "
             f"| {si(d.get('pipewire_memfd_count'))}/{sd(d.get('pipewire_memfd_mb'))} |"
+        )
+
+    lines.extend([
+        "",
+        "## `smaps_rollup` & Diagnostic Breakdown (Informational)",
+        "",
+        "| # | Phase | PSS avg/max/end (MB) | PrivClean (MB) | SharedClean (MB) | PssFile (MB) | FilePmdMapped (MB) | AnonHugePages (MB) | heap_plus_anon_mb (MB) |",
+        "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    for spec in PHASES:
+        p = phases.get(spec.name)
+        if spec.is_shutdown:
+            continue
+        if not p or p.get("status") != "completed":
+            lines.append(f"| {spec.index} | `{spec.name}` | skipped | - | - | - | - | - | - |")
+            continue
+
+        def rn(v: Optional[float]) -> str:
+            return "N/A" if v is None else f"{v:.2f}"
+
+        pss = p.get("pss_mb") if isinstance(p.get("pss_mb"), dict) else {}
+        pc_end = _nested_get(p, "private_clean_mb", "end")
+        sc_end = _nested_get(p, "shared_clean_mb", "end")
+        pf_end = _nested_get(p, "pss_file_mb", "end")
+        fpm_end = _nested_get(p, "file_pmd_mapped_mb", "end")
+        ahp_end = _nested_get(p, "anon_huge_pages_mb", "end")
+        hpa = _phase_heap_plus_anon_mb(p)
+        lines.append(
+            f"| {spec.index} | `{spec.name}` "
+            f"| {rn(pss.get('avg'))}/{rn(pss.get('max'))}/{rn(pss.get('end'))} "
+            f"| {rn(pc_end)} | {rn(sc_end)} | {rn(pf_end)} "
+            f"| {rn(fpm_end)} | {rn(ahp_end)} | {rn(hpa)} |"
         )
 
     lines.extend([
@@ -1944,6 +2109,12 @@ def _make_synthetic_phase(
         "settle_s": 0.0,
         "rss_mb": {"avg": rss_avg, "p95": r_max, "max": r_max, "end": r_end},
         "private_dirty_mb": {"avg": pd_end, "max": pd_end + 1.0, "end": pd_end},
+        "private_clean_mb": {"end": 12.0},
+        "shared_clean_mb": {"end": 48.0},
+        "pss_mb": {"avg": rss_avg * 0.65, "max": rss_avg * 0.65 + 2.0, "end": rss_avg * 0.65},
+        "pss_file_mb": {"end": 30.0},
+        "file_pmd_mapped_mb": {"end": 8.0},
+        "anon_huge_pages_mb": {"end": 2.0},
         "heap_mb": {"end": heap_end},
         "anon_mb": {"end": anon_end},
         "vram_mb": vram_dict,
@@ -2096,11 +2267,95 @@ def run_self_test() -> int:
         {"heap_mb": 20.0, "anon_mb": 10.0, "pipewire_memfd_mb": 8.0},
     )
 
-    # 2. Sample summarization (including no-GPU null VRAM).
+    rollup_full_fixture = (
+        "55be71156000-7ffed66c6000 ---p 00000000 00:00 0 [rollup]\n"
+        "Rss:              102400 kB\n"
+        "Pss:               61440 kB\n"
+        "Pss_File:          20480 kB\n"
+        "Shared_Clean:      32768 kB\n"
+        "Private_Clean:      8192 kB\n"
+        "Private_Dirty:     40960 kB\n"
+        "AnonHugePages:      2048 kB\n"
+        "FilePmdMapped:      6144 kB\n"
+    )
+    check(
+        "smaps_rollup: parses all 7 fields into MiB",
+        lambda: parse_smaps_rollup_metrics(rollup_full_fixture),
+        {
+            "private_dirty_mb": 40.0,
+            "private_clean_mb": 8.0,
+            "shared_clean_mb": 32.0,
+            "pss_mb": 60.0,
+            "pss_file_mb": 20.0,
+            "file_pmd_mapped_mb": 6.0,
+            "anon_huge_pages_mb": 2.0,
+        },
+    )
+    rollup_partial_fixture = (
+        "Pss:               12288 kB\n"
+        "Private_Dirty:      4096 kB\n"
+        "Shared_Clean:       6144 kB\n"
+    )
+    check(
+        "smaps_rollup: absent older-kernel keys return None",
+        lambda: parse_smaps_rollup_metrics(rollup_partial_fixture),
+        {
+            "private_dirty_mb": 4.0,
+            "private_clean_mb": None,
+            "shared_clean_mb": 6.0,
+            "pss_mb": 12.0,
+            "pss_file_mb": None,
+            "file_pmd_mapped_mb": None,
+            "anon_huge_pages_mb": None,
+        },
+    )
+    check(
+        "smaps_rollup: missing pid returns all None without error",
+        lambda: read_proc_smaps_rollup_metrics(999999999),
+        {
+            "private_dirty_mb": None,
+            "private_clean_mb": None,
+            "shared_clean_mb": None,
+            "pss_mb": None,
+            "pss_file_mb": None,
+            "file_pmd_mapped_mb": None,
+            "anon_huge_pages_mb": None,
+        },
+    )
+
+    # 2. Sample summarization (including no-GPU null VRAM and smaps_rollup stats).
     sample_summary = summarize_phase_samples(
         samples=[
-            {"rss_mb": 100.0, "private_dirty_mb": 50.0, "vram_mb": None, "vram_source": None, "threads": 10, "fds_total": 40, "cpu_pct": None},
-            {"rss_mb": 200.0, "private_dirty_mb": 60.0, "vram_mb": None, "vram_source": None, "threads": 12, "fds_total": 45, "cpu_pct": 1.0},
+            {
+                "rss_mb": 100.0,
+                "private_dirty_mb": 50.0,
+                "private_clean_mb": 4.0,
+                "shared_clean_mb": 20.0,
+                "pss_mb": 70.0,
+                "pss_file_mb": 10.0,
+                "file_pmd_mapped_mb": None,
+                "anon_huge_pages_mb": 2.0,
+                "vram_mb": None,
+                "vram_source": None,
+                "threads": 10,
+                "fds_total": 40,
+                "cpu_pct": None,
+            },
+            {
+                "rss_mb": 200.0,
+                "private_dirty_mb": 60.0,
+                "private_clean_mb": 6.0,
+                "shared_clean_mb": 24.0,
+                "pss_mb": 90.0,
+                "pss_file_mb": 14.0,
+                "file_pmd_mapped_mb": None,
+                "anon_huge_pages_mb": 4.0,
+                "vram_mb": None,
+                "vram_source": None,
+                "threads": 12,
+                "fds_total": 45,
+                "cpu_pct": 1.0,
+            },
         ],
         end_smaps={"heap_mb": 15.0, "anon_mb": 25.0, "pipewire_memfd_mb": 2.0},
         end_fds={"fds_total": 44, "pipewire_memfd_count": 1, "nvidia_dev_fds": 0},
@@ -2108,6 +2363,18 @@ def run_self_test() -> int:
         settle_s=10.0,
     )
     check("summary: rss stats", lambda: sample_summary["rss_mb"], {"avg": 150.0, "p95": 200.0, "max": 200.0, "end": 200.0})
+    check("summary: pss stats", lambda: sample_summary["pss_mb"], {"avg": 80.0, "max": 90.0, "end": 90.0})
+    check(
+        "summary: smaps_rollup extra end stats preserve None",
+        lambda: {k: sample_summary[k] for k in SMAPS_ROLLUP_EXTRA_KEYS if k != "pss_mb"},
+        {
+            "private_clean_mb": {"end": 6.0},
+            "shared_clean_mb": {"end": 24.0},
+            "pss_file_mb": {"end": 14.0},
+            "file_pmd_mapped_mb": {"end": None},
+            "anon_huge_pages_mb": {"end": 4.0},
+        },
+    )
     check("summary: no GPU VRAM is null", lambda: sample_summary["vram_mb"], {"avg": None, "max": None, "end": None})
     check("summary: fds max includes live sample max", lambda: sample_summary["fds_total"], {"max": 45, "end": 44})
     check("summary: single cpu_pct ignores None", lambda: sample_summary["cpu_pct"], {"avg": 1.0, "max": 1.0})
@@ -2196,10 +2463,61 @@ def run_self_test() -> int:
         "N/A",
     )
 
+    # 5b. Backward-compatible comparison against a v0.4.2-shaped baseline lacking smaps_rollup keys.
+    v042_fixture = json.loads(serialize_report(_make_synthetic_report("v0.4.2")))
+    for p_obj in v042_fixture["phases"].values():
+        if isinstance(p_obj, dict):
+            for extra_key in SMAPS_ROLLUP_EXTRA_KEYS:
+                p_obj.pop(extra_key, None)
+    for d_obj in v042_fixture["recovery_deltas"].values():
+        if isinstance(d_obj, dict):
+            for extra_key in SMAPS_ROLLUP_EXTRA_KEYS:
+                d_obj.pop(extra_key, None)
+    cur_with_rollup = _make_synthetic_report("v0.4.4-dev")
+    diff_compat = compare_reports(v042_fixture, cur_with_rollup)
+    compat_md = format_comparison_markdown(diff_compat)
+    check("compat diff vs v0.4.2: overall stays PASS", lambda: diff_compat["overall"], "PASS")
+    check(
+        "compat diff vs v0.4.2: all new smaps_rollup rows are N/A",
+        lambda: all(
+            r["status"] == "N/A" and r["base"] is None
+            for r in diff_compat["rows"]
+            if r["metric"].split(".")[0] in SMAPS_ROLLUP_EXTRA_KEYS
+        ),
+        True,
+    )
+    check(
+        "compat diff vs v0.4.2: heap_plus_anon_mb row is INFO with 65.0 MB",
+        lambda: next(
+            (r["base"], r["current"], r["status"])
+            for r in diff_compat["rows"]
+            if r["section"] == "logged_in_idle" and r["metric"] == "heap_plus_anon_mb"
+        ),
+        (65.0, 65.0, "INFO"),
+    )
+    check(
+        "compat diff markdown surfaces smaps_rollup and heap_plus_anon_mb",
+        lambda: all(
+            token in compat_md
+            for token in (
+                "`pss_mb.end`",
+                "`private_clean_mb.end`",
+                "`shared_clean_mb.end`",
+                "`pss_file_mb.end`",
+                "`file_pmd_mapped_mb.end`",
+                "`anon_huge_pages_mb.end`",
+                "`heap_plus_anon_mb`",
+                "| INFO |",
+                "| N/A |",
+            )
+        ),
+        True,
+    )
+
     # 6. Markdown rendering.
     md = format_report_markdown(base, diff_reg)
     check(
-        "markdown report contains provenance, phases, deltas, shutdown, comparison",
+        "markdown report contains provenance, phases, deltas, rollup breakdown, shutdown, comparison",
         lambda: all(
             token in md
             for token in (
@@ -2207,6 +2525,8 @@ def run_self_test() -> int:
                 "## Provenance & Environment",
                 "`logged_in_idle`",
                 "`post_full_disconnect_vs_idle_delta`",
+                "## `smaps_rollup` & Diagnostic Breakdown (Informational)",
+                "heap_plus_anon_mb",
                 "## Shutdown Check",
                 "## Comparison: v0.4.0 -> v0.4.1-reg",
                 "REGRESSION",

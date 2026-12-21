@@ -954,7 +954,8 @@ pub fn mono_call_e2ee_badge(status: UiCallE2eeStatus) -> Div {
         .font_family(typography::FONT_TABULAR_MONO)
         .text_size(px(typography::TEXT_XS))
         .font_weight(FontWeight::BOLD)
-        .text_color(fg);
+        .text_color(fg)
+        .whitespace_nowrap();
 
     let bordered = if heavy_border {
         base.border_2()

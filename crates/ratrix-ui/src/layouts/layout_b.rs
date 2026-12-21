@@ -488,6 +488,7 @@ pub fn render_layout_b(
         .flex()
         .flex_row()
         .flex_1()
+        .min_w_0()
         .min_h_0()
         .w_full()
         // Left compact room rail

@@ -1239,6 +1239,7 @@ pub fn render_room_chat_pane(
     let expanded_stage_el = match stage_presentation {
         CallStagePresentation::ExpandedVideoStage => {
             let collapse_btn = mono_ghost_button("stage-collapse-btn", "Collapse")
+                .flex_shrink_0()
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.set_call_stage_expanded(false, window, cx);
                 }))
@@ -1891,6 +1892,7 @@ pub fn render_room_chat_pane(
                 div()
                     .id("stage-chat-split-container")
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .w_full()
                     .flex()

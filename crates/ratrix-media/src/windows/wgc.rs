@@ -15,11 +15,11 @@ use std::{
 use windows_capture::{
     capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
     frame::Frame,
-    graphics_capture_api::InternalCaptureControl,
+    graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl},
     monitor::Monitor,
     settings::{
         ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-        MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+        GraphicsCaptureItemType, MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
     },
     window::Window,
 };
@@ -293,22 +293,115 @@ fn enumerate_wgc_targets() -> Result<Vec<CaptureTargetDescriptor>, MediaError> {
     Ok(out)
 }
 
+/// Runtime-probed Windows Graphics Capture optional session toggle capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WgcCapabilities {
+    cursor: bool,
+    border: bool,
+    min_interval: bool,
+}
+
+impl WgcCapabilities {
+    fn probe() -> Self {
+        Self {
+            cursor: GraphicsCaptureApi::is_cursor_settings_supported().unwrap_or(false),
+            border: GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false),
+            min_interval: GraphicsCaptureApi::is_minimum_update_interval_supported()
+                .unwrap_or(false),
+        }
+    }
+}
+
+/// Resolves WGC optional settings toggles cleanly against runtime OS build capabilities.
+fn resolve_wgc_settings_toggles(
+    cursor_mode: CursorMode,
+    target_fps: u32,
+    caps: WgcCapabilities,
+) -> (
+    CursorCaptureSettings,
+    DrawBorderSettings,
+    MinimumUpdateIntervalSettings,
+) {
+    let cursor = if caps.cursor {
+        match cursor_mode {
+            CursorMode::Hidden => CursorCaptureSettings::WithoutCursor,
+            CursorMode::Embedded | CursorMode::Metadata => CursorCaptureSettings::WithCursor,
+        }
+    } else {
+        CursorCaptureSettings::Default
+    };
+    let border = if caps.border {
+        DrawBorderSettings::WithoutBorder
+    } else {
+        DrawBorderSettings::Default
+    };
+    let min_interval = if target_fps > 0 && caps.min_interval {
+        MinimumUpdateIntervalSettings::Custom(Duration::from_nanos(
+            1_000_000_000 / u64::from(target_fps.clamp(1, 240)),
+        ))
+    } else {
+        MinimumUpdateIntervalSettings::Default
+    };
+    (cursor, border, min_interval)
+}
+
+fn wgc_fallback_toggle_names(target_fps: u32, caps: WgcCapabilities) -> Vec<&'static str> {
+    let mut fallbacks = Vec::with_capacity(3);
+    if !caps.cursor {
+        fallbacks.push("cursor");
+    }
+    if !caps.border {
+        fallbacks.push("border");
+    }
+    if target_fps > 0 && !caps.min_interval {
+        fallbacks.push("min_interval");
+    }
+    fallbacks
+}
+
+/// Shared `Settings` builder used across all WGC capture branches (`WindowId`, `MonitorId`,
+/// `PortalPicker`) so capability-guarded toggles can never diverge.
+fn start_wgc_settings<T>(
+    item: T,
+    cursor: CursorCaptureSettings,
+    border: DrawBorderSettings,
+    min_interval: MinimumUpdateIntervalSettings,
+    flags: WgcFlags,
+) -> Settings<WgcFlags, T>
+where
+    T: TryInto<GraphicsCaptureItemType>,
+{
+    Settings::new(
+        item,
+        cursor,
+        border,
+        SecondaryWindowSettings::Default,
+        min_interval,
+        DirtyRegionSettings::Default,
+        ColorFormat::Bgra8,
+        flags,
+    )
+}
+
 fn start_wgc_on_item(
     req: ScreenCaptureRequest,
     frame_tx: FrameSender<RawVideoFrame>,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<(WgcCaptureControl, ScreenCaptureMetadata), MediaError> {
-    let cursor = match req.cursor_mode {
-        CursorMode::Hidden => CursorCaptureSettings::WithoutCursor,
-        CursorMode::Embedded | CursorMode::Metadata => CursorCaptureSettings::WithCursor,
-    };
-    let min_interval = if req.target_fps > 0 {
-        MinimumUpdateIntervalSettings::Custom(Duration::from_nanos(
-            1_000_000_000 / u64::from(req.target_fps.clamp(1, 240)),
-        ))
-    } else {
-        MinimumUpdateIntervalSettings::Default
-    };
+    let caps = WgcCapabilities::probe();
+    let (cursor, border, min_interval) =
+        resolve_wgc_settings_toggles(req.cursor_mode, req.target_fps, caps);
+    let fallbacks = wgc_fallback_toggle_names(req.target_fps, caps);
+    if !fallbacks.is_empty() {
+        tracing::warn!(
+            cursor = caps.cursor,
+            border = caps.border,
+            min_interval = caps.min_interval,
+            target_fps = req.target_fps,
+            fallback_toggles = %fallbacks.join(", "),
+            "WGC optional settings unsupported on this Windows build; falling back to ::Default"
+        );
+    }
     let flags = WgcFlags {
         frame_tx,
         stop_flag,
@@ -329,16 +422,7 @@ fn start_wgc_on_item(
 
             let width = found.width().ok().and_then(|v| u32::try_from(v).ok());
             let height = found.height().ok().and_then(|v| u32::try_from(v).ok());
-            let settings = Settings::new(
-                found,
-                cursor,
-                DrawBorderSettings::WithoutBorder,
-                SecondaryWindowSettings::Default,
-                min_interval,
-                DirtyRegionSettings::Default,
-                ColorFormat::Bgra8,
-                flags,
-            );
+            let settings = start_wgc_settings(found, cursor, border, min_interval, flags);
             let control = WgcHandler::start_free_threaded(settings)
                 .map_err(|err| MediaError::Backend(format!("WGC window start failed: {err}")))?;
             Ok((
@@ -371,16 +455,7 @@ fn start_wgc_on_item(
 
             let width = found.width().ok();
             let height = found.height().ok();
-            let settings = Settings::new(
-                found,
-                cursor,
-                DrawBorderSettings::WithoutBorder,
-                SecondaryWindowSettings::Default,
-                min_interval,
-                DirtyRegionSettings::Default,
-                ColorFormat::Bgra8,
-                flags,
-            );
+            let settings = start_wgc_settings(found, cursor, border, min_interval, flags);
             let control = WgcHandler::start_free_threaded(settings)
                 .map_err(|err| MediaError::Backend(format!("WGC monitor start failed: {err}")))?;
             Ok((
@@ -399,16 +474,7 @@ fn start_wgc_on_item(
             })?;
             let width = primary.width().ok();
             let height = primary.height().ok();
-            let settings = Settings::new(
-                primary,
-                cursor,
-                DrawBorderSettings::WithoutBorder,
-                SecondaryWindowSettings::Default,
-                min_interval,
-                DirtyRegionSettings::Default,
-                ColorFormat::Bgra8,
-                flags,
-            );
+            let settings = start_wgc_settings(primary, cursor, border, min_interval, flags);
             let control = WgcHandler::start_free_threaded(settings).map_err(|err| {
                 MediaError::Backend(format!("WGC primary monitor start failed: {err}"))
             })?;
@@ -493,5 +559,118 @@ mod tests {
         }
         drop(live);
         assert_eq!(pool.pooled_count(), WGC_BUFFER_POOL_MAX_BUFFERS);
+    }
+
+    #[test]
+    fn resolve_wgc_settings_toggles_handles_windows_build_matrix() {
+        // Win 10 pre-2004: no optional session toggles supported.
+        let pre_2004 = WgcCapabilities {
+            cursor: false,
+            border: false,
+            min_interval: false,
+        };
+        assert_eq!(
+            resolve_wgc_settings_toggles(CursorMode::Hidden, 60, pre_2004),
+            (
+                CursorCaptureSettings::Default,
+                DrawBorderSettings::Default,
+                MinimumUpdateIntervalSettings::Default,
+            )
+        );
+        assert_eq!(
+            resolve_wgc_settings_toggles(CursorMode::Embedded, 0, pre_2004),
+            (
+                CursorCaptureSettings::Default,
+                DrawBorderSettings::Default,
+                MinimumUpdateIntervalSettings::Default,
+            )
+        );
+        assert_eq!(
+            wgc_fallback_toggle_names(60, pre_2004),
+            vec!["cursor", "border", "min_interval"]
+        );
+        assert_eq!(
+            wgc_fallback_toggle_names(0, pre_2004),
+            vec!["cursor", "border"]
+        );
+
+        // Win 10 22H2 (19045): cursor supported, border and min_interval unsupported.
+        let win10_22h2 = WgcCapabilities {
+            cursor: true,
+            border: false,
+            min_interval: false,
+        };
+        assert_eq!(
+            resolve_wgc_settings_toggles(CursorMode::Hidden, 60, win10_22h2),
+            (
+                CursorCaptureSettings::WithoutCursor,
+                DrawBorderSettings::Default,
+                MinimumUpdateIntervalSettings::Default,
+            )
+        );
+        assert_eq!(
+            resolve_wgc_settings_toggles(CursorMode::Metadata, 30, win10_22h2),
+            (
+                CursorCaptureSettings::WithCursor,
+                DrawBorderSettings::Default,
+                MinimumUpdateIntervalSettings::Default,
+            )
+        );
+        assert_eq!(
+            wgc_fallback_toggle_names(60, win10_22h2),
+            vec!["border", "min_interval"]
+        );
+
+        // Win 11 23H2: cursor and border supported, min_interval unsupported.
+        let win11_23h2 = WgcCapabilities {
+            cursor: true,
+            border: true,
+            min_interval: false,
+        };
+        assert_eq!(
+            resolve_wgc_settings_toggles(CursorMode::Embedded, 60, win11_23h2),
+            (
+                CursorCaptureSettings::WithCursor,
+                DrawBorderSettings::WithoutBorder,
+                MinimumUpdateIntervalSettings::Default,
+            )
+        );
+        assert_eq!(
+            wgc_fallback_toggle_names(60, win11_23h2),
+            vec!["min_interval"]
+        );
+        assert!(wgc_fallback_toggle_names(0, win11_23h2).is_empty());
+
+        // Win 11 24H2+: all optional toggles supported; target_fps == 0 stays Default.
+        let win11_24h2 = WgcCapabilities {
+            cursor: true,
+            border: true,
+            min_interval: true,
+        };
+        assert_eq!(
+            resolve_wgc_settings_toggles(CursorMode::Hidden, 60, win11_24h2),
+            (
+                CursorCaptureSettings::WithoutCursor,
+                DrawBorderSettings::WithoutBorder,
+                MinimumUpdateIntervalSettings::Custom(Duration::from_nanos(1_000_000_000 / 60)),
+            )
+        );
+        assert_eq!(
+            resolve_wgc_settings_toggles(CursorMode::Embedded, 0, win11_24h2),
+            (
+                CursorCaptureSettings::WithCursor,
+                DrawBorderSettings::WithoutBorder,
+                MinimumUpdateIntervalSettings::Default,
+            )
+        );
+        assert_eq!(
+            resolve_wgc_settings_toggles(CursorMode::Embedded, 999, win11_24h2),
+            (
+                CursorCaptureSettings::WithCursor,
+                DrawBorderSettings::WithoutBorder,
+                MinimumUpdateIntervalSettings::Custom(Duration::from_nanos(1_000_000_000 / 240)),
+            )
+        );
+        assert!(wgc_fallback_toggle_names(60, win11_24h2).is_empty());
     }
 }

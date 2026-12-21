@@ -187,6 +187,7 @@ pub fn render_layout_c(
         .flex()
         .flex_col()
         .flex_1()
+        .min_w_0()
         .min_h_0()
         .w_full()
         .bg(mono_rgb(palette::BG_BASE))

@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-21
+
+Windows 10 WGC screenshare capability guards, call-stage UI clipping and header deduplication fixes, size-tuned release profile with hot-crate `opt-level = 3` overrides, and expanded `/proc/<pid>/smaps_rollup` perf telemetry.
+
+### Changed
+- **Release size & file-backed memory optimization:** Enabled `[profile.release]` `opt-level = "s"` with `opt-level = 3` overrides on hot media/crypto/RTC/UI crates (`nnnoiseless`, `yuv`, `pbkdf2`, `sha2`, `hmac`, `chacha20poly1305`, `ratrix-media`, `ratrix-rtc`, `ratrix-ui`), shrinking the Linux release binary from `122M` to `89M` (~27%) and reducing `pss_file_mb` by ~`16–30 MB` across active/idle/post-disconnect phases compared to `opt-level = 3` (inherited automatically by GitHub Actions release builds).
+- **Perf telemetry (`scripts/perf_baseline.py`):** Added backward-compatible `/proc/<pid>/smaps_rollup` metrics (`private_clean_mb`, `shared_clean_mb`, `pss_mb`, `pss_file_mb`, `file_pmd_mapped_mb`, `anon_huge_pages_mb`) and informational `heap_plus_anon_mb` rows.
+
+### Fixed
+- **Windows 10 WGC screenshare crash fix:** Added safe `GraphicsCaptureApi::is_*_supported()` capability guards in `crates/ratrix-media/src/windows/wgc.rs` for `DrawBorderSettings`, `CursorCaptureSettings`, and `MinimumUpdateIntervalSettings` (fixing `BorderConfigUnsupported` on Windows 10 22H2 / build `19045` and preventing secondary `MinimumUpdateIntervalUnsupported` failures), falling back cleanly to `::Default` with a single startup warning log across `WindowId`, `MonitorId`, and `PortalPicker`.
+- **Call-stage UI clipping & header dedup:** Deduplicated `STREAM · @user [AUDIO] [VOL]` between the Call Stage header and video canvas overlay when the overlay is visible (with safe fallback when `focused_remote_participant` is `None` and narrow-width canvas truncation); fixed right-edge clipping of `Collapse` and `Dismiss`; added wrapping to `[RTC ERROR]` / `[AUDIO CAPTURE UNAVAILABLE]` banners; added `.min_w_0()` across Layout A/B/C and fullscreen theater containers and `.whitespace_nowrap()` on `mono_call_e2ee_badge`.
+
 ## [0.4.3] - 2026-12-20
 
 Duplicate DM prevention and invite gating, sender-side anti-ear-rape microphone limiting, local mic-test loopback with peer-visible `TESTING MIC` badge, Windows screenshare mouse-lag mitigation, smooth-FPS adaptive screenshare, compact bad-connection health pill, and E2EE reconnect/diagnostic hardening.
