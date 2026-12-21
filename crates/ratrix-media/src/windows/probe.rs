@@ -13,13 +13,23 @@ use windows::{
             CreateDXGIFactory1, IDXGIFactory1, IDXGIFactory6, DXGI_ADAPTER_FLAG_SOFTWARE,
             DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
         },
-        Media::MediaFoundation::{
-            IMFActivate, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_AV1,
-            MFVideoFormat_H264, MFVideoFormat_VP90, MFSTARTUP_NOSOCKET, MFT_CATEGORY_VIDEO_ENCODER,
-            MFT_ENUM_FLAG_HARDWARE, MFT_REGISTER_TYPE_INFO, MF_VERSION,
+        Media::{
+            Audio::{
+                eCapture, eCommunications, eConsole, eRender, EDataFlow, IMMDeviceEnumerator,
+                MMDeviceEnumerator,
+            },
+            MediaFoundation::{
+                IMFActivate, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx,
+                MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_VP90, MFSTARTUP_NOSOCKET,
+                MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_REGISTER_TYPE_INFO,
+                MF_VERSION,
+            },
         },
         System::{
-            Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED},
+            Com::{
+                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+                COINIT_MULTITHREADED,
+            },
             LibraryLoader::{GetProcAddress, LoadLibraryW},
         },
     },
@@ -62,6 +72,57 @@ impl HardwareProbe for WindowsHardwareProbe {
     }
 }
 
+/// Resolves the friendly name of the Windows default `eCommunications` audio endpoint for
+/// `direction`, falling back gracefully to `eConsole` when `eCommunications` is unavailable.
+#[allow(unsafe_code)]
+pub fn get_default_communications_endpoint_name(direction: AudioDeviceDirection) -> Option<String> {
+    let wasapi_dir = match direction {
+        AudioDeviceDirection::Input => wasapi::Direction::Capture,
+        AudioDeviceDirection::Output => wasapi::Direction::Render,
+    };
+    let flow = match direction {
+        AudioDeviceDirection::Input => eCapture,
+        AudioDeviceDirection::Output => eRender,
+    };
+    let _ = wasapi::initialize_mta();
+    let default_id = unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        default_endpoint_id_preferring_communications(&enumerator, flow)
+    }?;
+    let enumerator = wasapi::DeviceEnumerator::new().ok()?;
+    let collection = enumerator.get_device_collection(wasapi_dir).ok()?;
+    let count = collection.get_nbr_devices().unwrap_or(0);
+    for idx in 0..count {
+        let Ok(dev) = collection.get_device_at_index(idx) else {
+            continue;
+        };
+        if dev.get_id().ok().as_deref() == Some(default_id.as_str()) {
+            return dev.get_friendlyname().ok();
+        }
+    }
+    None
+}
+
+#[allow(unsafe_code)]
+fn default_endpoint_id_preferring_communications(
+    enumerator: &IMMDeviceEnumerator,
+    flow: EDataFlow,
+) -> Option<String> {
+    // SAFETY: Queries the active default communications endpoint via standard MMDevice COM API,
+    // falling back to `eConsole` on error (e.g. `E_NOTFOUND`), and frees the returned PWSTR.
+    unsafe {
+        let device = enumerator
+            .GetDefaultAudioEndpoint(flow, eCommunications)
+            .or_else(|_| enumerator.GetDefaultAudioEndpoint(flow, eConsole))
+            .ok()?;
+        let raw_id = device.GetId().ok()?;
+        let id = raw_id.to_string().ok();
+        CoTaskMemFree(Some(raw_id.0.cast()));
+        id
+    }
+}
+
 fn probe_wasapi_audio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>) {
     let _ = wasapi::initialize_mta();
     let Ok(enumerator) = wasapi::DeviceEnumerator::new() else {
@@ -81,15 +142,27 @@ fn probe_wasapi_audio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>) 
     (inputs, outputs)
 }
 
+#[allow(unsafe_code)]
 fn enumerate_wasapi_direction(
     enumerator: &wasapi::DeviceEnumerator,
     wasapi_dir: wasapi::Direction,
     direction: AudioDeviceDirection,
 ) -> Vec<AudioDeviceInfo> {
-    let default_id = enumerator
-        .get_default_device(wasapi_dir)
-        .ok()
-        .and_then(|d| d.get_id().ok());
+    let flow = match direction {
+        AudioDeviceDirection::Input => eCapture,
+        AudioDeviceDirection::Output => eRender,
+    };
+    let default_id = unsafe {
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            .ok()
+            .and_then(|mm| default_endpoint_id_preferring_communications(&mm, flow))
+    }
+    .or_else(|| {
+        enumerator
+            .get_default_device(wasapi_dir)
+            .ok()
+            .and_then(|d| d.get_id().ok())
+    });
     let Ok(collection) = enumerator.get_device_collection(wasapi_dir) else {
         return Vec::new();
     };
@@ -102,14 +175,18 @@ fn enumerate_wasapi_direction(
         let Ok(name) = dev.get_friendlyname() else {
             continue;
         };
+        let node_id = dev.get_id().ok();
         let is_default = default_id
             .as_deref()
-            .zip(dev.get_id().ok().as_deref())
+            .zip(node_id.as_deref())
             .is_some_and(|(a, b)| a == b);
+        let is_virtual = crate::hardware::is_virtual_audio_device_hint(&name, node_id.as_deref());
         out.push(AudioDeviceInfo {
             name,
             direction,
             is_default,
+            node_name: node_id,
+            is_virtual,
         });
     }
     normalize_audio_devices(out)

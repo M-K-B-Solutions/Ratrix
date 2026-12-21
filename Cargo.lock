@@ -7149,7 +7149,7 @@ checksum = "f2d43a8c8c74056248124068fde0df374d1ddf9039e747d190f01c36faeaab08"
 
 [[package]]
 name = "ratrix"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "dirs 5.0.1",
  "embed-resource",
@@ -7176,7 +7176,7 @@ dependencies = [
 
 [[package]]
 name = "ratrix-core"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "flume",
  "futures-util",
@@ -7196,7 +7196,7 @@ dependencies = [
 
 [[package]]
 name = "ratrix-integration-tests"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "flume",
  "ratrix",
@@ -7210,7 +7210,7 @@ dependencies = [
 
 [[package]]
 name = "ratrix-media"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "ash",
  "ashpd 0.14.3",
@@ -7232,11 +7232,12 @@ dependencies = [
  "windows 0.62.2",
  "windows-capture 2.0.1",
  "windows-core 0.62.2",
+ "x11rb",
 ]
 
 [[package]]
 name = "ratrix-rtc"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "base64 0.22.1",
  "cpal",
@@ -7261,11 +7262,11 @@ dependencies = [
 
 [[package]]
 name = "ratrix-theme"
-version = "0.4.4"
+version = "0.4.5"
 
 [[package]]
 name = "ratrix-ui"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "flume",
  "gpui",
@@ -7274,6 +7275,7 @@ dependencies = [
  "mime_guess",
  "ratrix-core",
  "ratrix-theme",
+ "raw-window-handle",
  "tracing",
  "unicode-segmentation",
  "yuv",

@@ -10,11 +10,15 @@ RATRIX_STORE_DIR, and RATRIX_CACHE_DIR — never touching ~/.config/ratrix,
 Modes:
   --mode auto         Boot stack, provision accounts/rooms, run live API + headless
                       Ratrix audit checks unattended, then tear down everything.
-  --mode interactive  Boot stack (including local Element Web by default), provision
-                      accounts/rooms (unencrypted + encrypted), print login credentials
-                      and manual test checklist, launch ratrix_live_audit.py in
-                      interactive mode against the isolated XDG sandbox, then tear down
-                      everything on exit (including SIGINT/SIGTERM).
+  --mode interactive  Boot stack, provision accounts/rooms (unencrypted + encrypted),
+                      print login credentials and room IDs, and launch 1 Ratrix GUI
+                      client (or 2 isolated GUI clients with --dual-client / --clients 2,
+                      where Element Web defaults off unless --with-element-web is set).
+                      No auto-kill timeout, Enter prompts, or sampling; tears down all
+                      child PIDs and containers cleanly on exit/SIGINT/SIGTERM.
+  --mode audit        Boot stack (including local Element Web by default) and run
+                      ratrix_live_audit.py in interactive mode against the isolated
+                      XDG sandbox, then tear down everything on exit.
   --self-test         Offline deterministic unit tests (zero containers required).
 """
 
@@ -415,6 +419,13 @@ def preserve_run_logs(
     diag_log = layout.get("diagnostic_log_path")
     _copy_if_exists(diag_log, "ratrix-session.log")
     _copy_if_exists(layout.get("ratrix_stdout_log_path"), "ratrix-stdout.log")
+    run_dir = layout.get("run_dir")
+    if run_dir is not None:
+        _copy_if_exists(run_dir / "ratrix-bob-stdout.log", "ratrix-bob-stdout.log")
+        _copy_if_exists(
+            run_dir / "xdg-bob" / "state" / "ratrix" / "logs" / "ratrix-session.log",
+            "ratrix-bob-session.log",
+        )
 
     audit_dir = layout.get("audit_dir")
     if audit_dir is not None and audit_dir.is_dir():
@@ -1635,11 +1646,22 @@ def wait_for_tcp_port(
     return False, last_err
 
 
+def effective_client_count(args: argparse.Namespace) -> int:
+    if getattr(args, "dual_client", False):
+        return 2
+    clients = int(getattr(args, "clients", 1) or 1)
+    if clients not in (1, 2):
+        raise ValueError(f"unsupported client count: {clients}")
+    return clients
+
+
 def should_start_element_web(args: argparse.Namespace) -> bool:
     if getattr(args, "no_element_web", False):
         return False
     if getattr(args, "with_element_web", False):
         return True
+    if getattr(args, "dual_client", False):
+        return False
     return getattr(args, "mode", "auto") in ("interactive", "audit") or getattr(
         args, "audit", False
     )
@@ -2665,100 +2687,272 @@ def ratrix_ab_overrides_for(stack: "LocalTestStack") -> RatrixAbOverrides:
     return getattr(stack.args, "ratrix_ab", None) or RatrixAbOverrides()
 
 
+def _ensure_isolated_xdg_dirs(xdg_root: Path) -> None:
+    for d in (
+        xdg_root / "config",
+        xdg_root / "data" / "ratrix" / "session",
+        xdg_root / "cache" / "ratrix" / "public_media",
+        xdg_root / "state" / "ratrix" / "logs",
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def build_interactive_client_specs(
+    args: argparse.Namespace,
+    layout: Dict[str, Path],
+    ab: RatrixAbOverrides,
+    base_env: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Build isolated launch specs for 1 (@alice) or 2 (@alice + @bob) Ratrix GUI clients."""
+    clients = effective_client_count(args)
+    alice_bin = Path(args.bin)
+    alice_xdg = layout["xdg_root"]
+    _ensure_isolated_xdg_dirs(alice_xdg)
+    alice_env = apply_ratrix_env_overlay(build_isolated_xdg_env(alice_xdg, base_env=base_env), ab)
+    specs: List[Dict[str, Any]] = [
+        {
+            "label": "alice",
+            "bin_path": alice_bin,
+            "cmd": wrap_ratrix_command([str(alice_bin)], ab),
+            "xdg_root": alice_xdg,
+            "store_dir": Path(alice_env["RATRIX_STORE_DIR"]),
+            "stdout_log_path": layout["ratrix_stdout_log_path"],
+            "env": alice_env,
+        }
+    ]
+    if clients == 2:
+        bob_bin_raw = getattr(args, "peer_bin", None) or args.bin
+        bob_bin = Path(bob_bin_raw)
+        bob_xdg = layout["run_dir"] / "xdg-bob"
+        _ensure_isolated_xdg_dirs(bob_xdg)
+        bob_env = apply_ratrix_env_overlay(build_isolated_xdg_env(bob_xdg, base_env=base_env), ab)
+        if Path(bob_env["RATRIX_STORE_DIR"]).resolve() == Path(alice_env["RATRIX_STORE_DIR"]).resolve():
+            raise ValueError(
+                f"refusing dual-client launch: @bob store dir collides with @alice ({bob_env['RATRIX_STORE_DIR']})"
+            )
+        specs.append(
+            {
+                "label": "bob",
+                "bin_path": bob_bin,
+                "cmd": wrap_ratrix_command([str(bob_bin)], ab),
+                "xdg_root": bob_xdg,
+                "store_dir": Path(bob_env["RATRIX_STORE_DIR"]),
+                "stdout_log_path": layout["run_dir"] / "ratrix-bob-stdout.log",
+                "env": bob_env,
+            }
+        )
+    return specs
+
+
+def terminate_child_processes(
+    children: Sequence[Tuple[str, Any]],
+    *,
+    sigint_timeout_s: float = 8.0,
+    sigterm_timeout_s: float = 3.0,
+) -> Dict[str, Optional[int]]:
+    """Gracefully terminate child processes: SIGINT -> wait -> SIGTERM -> wait -> SIGKILL."""
+    exit_codes: Dict[str, Optional[int]] = {}
+    steps: Tuple[Tuple[str, float], ...] = (
+        ("sigint", sigint_timeout_s),
+        ("sigterm", sigterm_timeout_s),
+        ("sigkill", 2.0),
+    )
+    active = [(label, proc) for label, proc in children if proc.poll() is None]
+    for label, proc in children:
+        if proc.poll() is not None:
+            exit_codes[label] = proc.returncode
+    for stage, timeout_s in steps:
+        if not active:
+            break
+        for label, proc in active:
+            if proc.poll() is not None:
+                continue
+            try:
+                if stage == "sigint":
+                    proc.send_signal(signal.SIGINT)
+                elif stage == "sigterm":
+                    proc.terminate()
+                else:
+                    proc.kill()
+            except (ProcessLookupError, OSError):
+                continue
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        still_active: List[Tuple[str, Any]] = []
+        for label, proc in active:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                rc = proc.wait(timeout=remaining)
+                exit_codes[label] = int(rc) if rc is not None else None
+            except subprocess.TimeoutExpired:
+                still_active.append((label, proc))
+            except (ProcessLookupError, OSError):
+                exit_codes[label] = proc.poll()
+        active = still_active
+    for label, proc in active:
+        exit_codes[label] = proc.poll()
+    return exit_codes
+
+
 def print_interactive_banner(stack: LocalTestStack) -> None:
     alice = stack.accounts["alice"]
     bob = stack.accounts["bob"]
     rooms = stack.rooms
-    element_url = stack.element_web_url or "(disabled via --no-element-web)"
+    clients = effective_client_count(stack.args)
+    element_url = stack.element_web_url or "(disabled)"
     print("\n" + "=" * 78)
-    print("  RATRIX DISPOSABLE LOCAL TEST STACK — INTERACTIVE 2-CLIENT AUDIT")
+    if clients == 2:
+        print("  RATRIX DISPOSABLE LOCAL TEST STACK — MANUAL DUAL-CLIENT QA")
+    else:
+        print("  RATRIX DISPOSABLE LOCAL TEST STACK — INTERACTIVE 2-CLIENT AUDIT")
     print("=" * 78)
-    print(f"  Element Web URL (Browser) : {element_url}")
-    print(f"    Browser Login (@bob)    : username={bob['username']}  user_id={bob['user_id']}")
-    print(f"    Browser Password        : {bob['password']}")
-    print("-" * 78)
+    if stack.element_web_url:
+        print(f"  Element Web URL (Browser) : {element_url}")
+    elif clients == 1:
+        print("  Element Web URL (Browser) : (disabled via --no-element-web)")
     print(f"  Ratrix Homeserver URL     : {stack.homeserver_url}")
-    print(f"    Ratrix Login (@alice)   : username={alice['username']}  user_id={alice['user_id']}")
-    print(f"    Ratrix Password         : {alice['password']}")
+    print(f"    Client 1 (@alice)       : username={alice['username']}  user_id={alice['user_id']}")
+    print(f"    Password (@alice)       : {alice['password']}")
+    if clients == 2:
+        print(f"    Client 2 (@bob)         : username={bob['username']}  user_id={bob['user_id']}")
+        print(f"    Password (@bob)         : {bob['password']}")
+        print(f"    Isolated XDG (@bob)     : {stack.layout['run_dir'] / 'xdg-bob'}")
+    else:
+        print(f"    Browser Login (@bob)    : username={bob['username']}  user_id={bob['user_id']}")
+        print(f"    Browser Password        : {bob['password']}")
     print("-" * 78)
     print(f"  LiveKit SFU               : {stack.livekit_url}  (JWT focus: {stack.jwt_service_url})")
-    print(f"  Isolated XDG Root         : {stack.layout['xdg_root']}")
+    print(f"  Isolated XDG (@alice)     : {stack.layout['xdg_root']}")
     print(f"  Ratrix A/B Overrides      : {ratrix_ab_overrides_for(stack).describe()}")
     print(f"  Ratrix Diagnostic Log     : {stack.layout['diagnostic_log_path']}")
     print("-" * 78)
     print("  Dual MatrixRTC Test Rooms (both @alice and @bob joined):")
-    print(f"    Unencrypted Room        : Ratrix Local Unencrypted  ({rooms['unencrypted_room_id']})")
     print(f"    Encrypted Room (Megolm) : Ratrix Local Encrypted    ({rooms['encrypted_room_id']})")
+    print(f"    Unencrypted Room        : Ratrix Local Unencrypted  ({rooms['unencrypted_room_id']})")
     print("  Additional Fixtures:")
     print(f"    Space                   : v030-audit-space          ({rooms['space_id']})")
     print(f"    Text Channel            : #general                  ({rooms['general_room_id']})")
     print(f"    Voice Channel           : lobby                     ({rooms['voice_room_id']})")
     print(f"    Direct Msg              : @bob:localhost            ({rooms['dm_room_id']})")
     print("-" * 78)
-    print("  Two-Client MatrixRTC QA Checklist:")
-    print(f"    1. Open {element_url} in your browser and sign in as bob ({bob['user_id']}).")
-    print(f"    2. Sign in on Ratrix with Homeserver {stack.homeserver_url} as alice ({alice['user_id']}).")
-    print("    3. Test chat + voice/video call in 'Ratrix Local Unencrypted' first.")
-    print("    4. Test E2EE verification + chat + voice/video call in 'Ratrix Local Encrypted'.")
-    print(f"    5. Inspect live structured logs at {stack.layout['diagnostic_log_path']}.")
+    if clients == 2:
+        print("  Manual Dual-Client QA:")
+        print(f"    1. Sign in Client 1 with Homeserver {stack.homeserver_url} as alice ({alice['user_id']}).")
+        print(f"    2. Sign in Client 2 with Homeserver {stack.homeserver_url} as bob ({bob['user_id']}).")
+        print("    3. Close both windows or press Ctrl+C anytime (no auto-timeout).")
+    else:
+        print("  Two-Client MatrixRTC QA Checklist:")
+        print(f"    1. Open {element_url} in your browser and sign in as bob ({bob['user_id']}).")
+        print(f"    2. Sign in on Ratrix with Homeserver {stack.homeserver_url} as alice ({alice['user_id']}).")
+        print("    3. Test chat + voice/video call in 'Ratrix Local Unencrypted' first.")
+        print("    4. Test E2EE verification + chat + voice/video call in 'Ratrix Local Encrypted'.")
+        print(f"    5. Inspect live structured logs at {stack.layout['diagnostic_log_path']}.")
     print("=" * 78 + "\n", flush=True)
 
 
 def run_interactive_mode(stack: LocalTestStack) -> int:
     print_interactive_banner(stack)
-    bin_path = Path(stack.args.bin)
-    if not bin_path.exists():
-        print(
-            f"[stack] FAIL: Ratrix binary not found at {bin_path}. "
-            "Build with `cargo build --release -p ratrix --locked` or pass --binary.",
-            file=sys.stderr,
-        )
+    ab = ratrix_ab_overrides_for(stack)
+    try:
+        specs = build_interactive_client_specs(stack.args, stack.layout, ab)
+    except ValueError as exc:
+        print(f"[stack] FAIL: {exc}", file=sys.stderr, flush=True)
         return 1
 
-    warn_if_binary_stale(bin_path)
-    ab = ratrix_ab_overrides_for(stack)
-    iso_env = apply_ratrix_env_overlay(build_isolated_xdg_env(stack.layout["xdg_root"]), ab)
-    stdout_log_path = stack.layout["ratrix_stdout_log_path"]
-    print(
-        "[stack] Launching Ratrix directly in manual QA mode (close Ratrix or press Ctrl+C to stop)...",
-        flush=True,
-    )
-    print(f"[stack] Teeing stdout/stderr to {stdout_log_path}", flush=True)
+    for spec in specs:
+        if not spec["bin_path"].exists():
+            print(
+                f"[stack] FAIL: Ratrix binary for @{spec['label']} not found at {spec['bin_path']}. "
+                "Build with `cargo build --release -p ratrix --locked` or pass --binary / --peer-binary.",
+                file=sys.stderr,
+            )
+            return 1
+        warn_if_binary_stale(spec["bin_path"])
 
-    prev_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
-    proc = subprocess.Popen(
-        wrap_ratrix_command([str(bin_path)], ab),
-        env=iso_env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    try:
-        with stdout_log_path.open("w", encoding="utf-8", errors="replace") as log_fh:
+    use_prefix = len(specs) > 1
+    if use_prefix:
+        print(
+            "[stack] Launching 2 isolated Ratrix GUI clients (@alice + @bob) "
+            "(close both or press Ctrl+C to stop)...",
+            flush=True,
+        )
+    else:
+        print(
+            "[stack] Launching Ratrix directly in manual QA mode "
+            "(close Ratrix or press Ctrl+C to stop)...",
+            flush=True,
+        )
+
+    stop_signal: List[int] = []
+
+    def _on_stop_signal(signum: int, _frame: Any) -> None:
+        if not stop_signal:
+            stop_signal.append(signum)
+
+    prev_sigint = signal.signal(signal.SIGINT, _on_stop_signal)
+    prev_sigterm = signal.signal(signal.SIGTERM, _on_stop_signal)
+    children: List[Tuple[str, subprocess.Popen[str]]] = []
+    pump_threads: List[threading.Thread] = []
+    stdout_lock = threading.Lock()
+
+    def _pump_output(label: str, proc: subprocess.Popen[str], log_path: Path) -> None:
+        prefix = f"[{label}] " if use_prefix else ""
+        with log_path.open("w", encoding="utf-8", errors="replace") as log_fh:
             assert proc.stdout is not None
             for line in proc.stdout:
-                sys.stdout.write(line)
-                sys.stdout.flush()
                 log_fh.write(line)
                 log_fh.flush()
-        return int(proc.wait())
-    except KeyboardInterrupt:
-        print("\n[stack] Ctrl+C received; stopping Ratrix...", flush=True)
-        if proc.poll() is None:
-            proc.send_signal(signal.SIGINT)
-            try:
-                proc.wait(timeout=8.0)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-        return 0
+                with stdout_lock:
+                    sys.stdout.write(f"{prefix}{line}")
+                    sys.stdout.flush()
+
+    try:
+        for spec in specs:
+            label = spec["label"]
+            log_path = spec["stdout_log_path"]
+            print(f"[stack] Teeing @{label} stdout/stderr to {log_path}", flush=True)
+            proc = subprocess.Popen(
+                spec["cmd"],
+                env=spec["env"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            children.append((label, proc))
+            t = threading.Thread(
+                target=_pump_output,
+                args=(label, proc, log_path),
+                name=f"ratrix-log-{label}",
+                daemon=True,
+            )
+            t.start()
+            pump_threads.append(t)
+
+        while True:
+            if stop_signal:
+                sig = stop_signal[0]
+                sig_name = "Ctrl+C" if sig == signal.SIGINT else f"signal {sig}"
+                print(
+                    f"\n[stack] {sig_name} received; stopping {len(children)} Ratrix client(s)...",
+                    flush=True,
+                )
+                terminate_child_processes(children)
+                return 0 if sig == signal.SIGINT else 128 + sig
+            if all(proc.poll() is not None for _, proc in children):
+                break
+            time.sleep(0.1)
+
+        if len(children) == 1:
+            return int(children[0][1].wait())
+        codes = [int(proc.wait()) for _, proc in children]
+        return next((c for c in codes if c != 0), 0)
     finally:
+        if any(proc.poll() is None for _, proc in children):
+            terminate_child_processes(children)
+        for t in pump_threads:
+            t.join(timeout=1.0)
         signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def run_audit_mode(stack: LocalTestStack) -> int:
@@ -3522,6 +3716,19 @@ def run_self_test() -> int:
         save_test_layout["ratrix_stdout_log_path"].write_text(
             "INFO ratrix: stdout log line\n", encoding="utf-8"
         )
+        bob_session_log = (
+            save_test_layout["run_dir"]
+            / "xdg-bob"
+            / "state"
+            / "ratrix"
+            / "logs"
+            / "ratrix-session.log"
+        )
+        bob_session_log.parent.mkdir(parents=True, exist_ok=True)
+        bob_session_log.write_text("INFO ratrix: bob session log\n", encoding="utf-8")
+        (save_test_layout["run_dir"] / "ratrix-bob-stdout.log").write_text(
+            "INFO ratrix: bob stdout log\n", encoding="utf-8"
+        )
         manifest_obj = build_stack_manifest(
             runtime="docker",
             run_dir=save_test_layout["run_dir"],
@@ -3546,10 +3753,14 @@ def run_self_test() -> int:
             == "INFO ratrix: session log line\n"
             and (custom_save_dir / "ratrix-stdout.log").read_text(encoding="utf-8")
             == "INFO ratrix: stdout log line\n"
+            and (custom_save_dir / "ratrix-bob-stdout.log").read_text(encoding="utf-8")
+            == "INFO ratrix: bob stdout log\n"
+            and (custom_save_dir / "ratrix-bob-session.log").read_text(encoding="utf-8")
+            == "INFO ratrix: bob session log\n"
             and "alice-secret-pw" not in saved_manifest_txt
             and "reg-secret-token" not in saved_manifest_txt
             and "<redacted-ephemeral>" in saved_manifest_txt
-            and len(saved) == 3
+            and len(saved) == 5
         )
         check(
             "log_preservation_custom_save_dir_and_redaction",
@@ -3697,6 +3908,105 @@ def run_self_test() -> int:
     else:
         check("ratrix_ab_thp_off_wrapper_disables_thp_in_child", True, "skipped: no THP_enabled in /proc")
 
+    # 32. Dual-client mode flags, Element Web default, isolated store dirs, peer binary + A/B overlay
+    dual_args = parse_args(["--mode", "interactive", "--dual-client"])
+    dual_with_ew_args = parse_args(["--mode", "interactive", "--dual-client", "--with-element-web"])
+    clients2_args = parse_args(["--mode", "interactive", "--clients", "2", "--peer-binary", "/tmp/fake-bob"])
+    check(
+        "dual_client_element_web_defaults_and_override",
+        effective_client_count(dual_args) == 2
+        and not should_start_element_web(dual_args)
+        and should_start_element_web(dual_with_ew_args)
+        and effective_client_count(clients2_args) == 2,
+        "dual-client disables Element Web unless --with-element-web is explicit",
+    )
+
+    dual_layout = create_isolated_run_layout(prefix="ratrix-selftest-dual-")
+    try:
+        dual_ab = build_ratrix_ab_overrides(
+            ["TEST_AB_FLAG=1"],
+            None,
+            False,
+            path_exists=lambda _p: True,
+        )
+        specs = build_interactive_client_specs(clients2_args, dual_layout, dual_ab)
+        alice_spec, bob_spec = specs[0], specs[1]
+        collision_rejected = False
+        with mock.patch(
+            f"{__name__}.build_isolated_xdg_env",
+            return_value={
+                "RATRIX_STORE_DIR": str(alice_spec["store_dir"]),
+                "XDG_CONFIG_HOME": str(alice_spec["xdg_root"] / "config"),
+            },
+        ):
+            try:
+                build_interactive_client_specs(clients2_args, dual_layout, RatrixAbOverrides())
+            except ValueError:
+                collision_rejected = True
+        check(
+            "dual_client_isolated_stores_peer_binary_and_ab_overlay",
+            len(specs) == 2
+            and alice_spec["store_dir"].resolve() != bob_spec["store_dir"].resolve()
+            and bob_spec["bin_path"] == Path("/tmp/fake-bob")
+            and alice_spec["env"].get("TEST_AB_FLAG") == "1"
+            and bob_spec["env"].get("TEST_AB_FLAG") == "1"
+            and alice_spec["cmd"] == [str(Path(clients2_args.bin))]
+            and bob_spec["cmd"] == ["/tmp/fake-bob"]
+            and collision_rejected,
+            f"alice={alice_spec['store_dir']} bob={bob_spec['store_dir']} collision_rejected={collision_rejected}",
+        )
+    finally:
+        shutil.rmtree(dual_layout["run_dir"], ignore_errors=True)
+
+    # 33. Graceful child-process termination ordering: SIGINT -> SIGTERM -> SIGKILL
+    class _FakeProc:
+        def __init__(self, stop_on: str, rc: int = 0) -> None:
+            self.stop_on = stop_on
+            self.rc = rc
+            self.alive = True
+            self.events: List[str] = []
+
+        def poll(self) -> Optional[int]:
+            return None if self.alive else self.rc
+
+        def send_signal(self, sig: int) -> None:
+            if sig == signal.SIGINT:
+                self.events.append("sigint")
+                if self.stop_on == "sigint":
+                    self.alive = False
+
+        def terminate(self) -> None:
+            self.events.append("sigterm")
+            if self.stop_on == "sigterm":
+                self.alive = False
+
+        def kill(self) -> None:
+            self.events.append("sigkill")
+            if self.stop_on == "sigkill":
+                self.alive = False
+
+        def wait(self, timeout: Optional[float] = None) -> int:
+            if self.alive:
+                raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout or 0.0)
+            return self.rc
+
+    p_int = _FakeProc("sigint", 0)
+    p_term = _FakeProc("sigterm", 143)
+    p_kill = _FakeProc("sigkill", -9)
+    codes = terminate_child_processes(
+        [("int", p_int), ("term", p_term), ("kill", p_kill)],
+        sigint_timeout_s=0.0,
+        sigterm_timeout_s=0.0,
+    )
+    check(
+        "interactive_child_termination_escalation_order",
+        p_int.events == ["sigint"]
+        and p_term.events == ["sigint", "sigterm"]
+        and p_kill.events == ["sigint", "sigterm", "sigkill"]
+        and codes == {"int": 0, "term": 143, "kill": -9},
+        f"events={{int:{p_int.events}, term:{p_term.events}, kill:{p_kill.events}}} codes={codes}",
+    )
+
     passed = sum(1 for _, ok, _ in results if ok)
     total = len(results)
     print(f"[local_test_stack --self-test] {passed}/{total} checks passed")
@@ -3728,6 +4038,26 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         choices=list(SUPPORTED_RUNTIMES),
         default=None,
         help="Container runtime override (default: auto-detect preferring kiri, then docker, then podman)",
+    )
+    p.add_argument(
+        "--clients",
+        type=int,
+        choices=[1, 2],
+        default=1,
+        help="Number of isolated Ratrix GUI clients to launch in --mode interactive (default: 1)",
+    )
+    p.add_argument(
+        "--dual-client",
+        action="store_true",
+        help="Convenience flag for manual 2-client QA (--clients 2; disables Element Web unless --with-element-web is set)",
+    )
+    p.add_argument(
+        "--peer-binary",
+        "--peer-bin",
+        dest="peer_bin",
+        default=None,
+        metavar="PATH",
+        help="Optional Ratrix binary path for Client 2 (@bob) when launching 2 clients (default: --binary)",
     )
     p.add_argument(
         "--binary",

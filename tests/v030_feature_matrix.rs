@@ -1628,7 +1628,11 @@ fn slice4_per_user_per_stream_volume_mixer_and_prefs_persistence() {
         is_speaking: false,
         mic_muted_remotely: false,
         has_screenshare_video: false,
+        screenshare_video_track_ids: Vec::new(),
+        screenshare_video_subscribed: false,
         has_screenshare_audio: false,
+        screenshare_audio_track_ids: Vec::new(),
+        screenshare_audio_subscribed: false,
         e2ee_key_installed: true,
         testing_mic: false,
     };
@@ -1647,7 +1651,11 @@ fn slice4_per_user_per_stream_volume_mixer_and_prefs_persistence() {
         is_speaking: false,
         mic_muted_remotely: false,
         has_screenshare_video: false,
+        screenshare_video_track_ids: Vec::new(),
+        screenshare_video_subscribed: false,
         has_screenshare_audio: true,
+        screenshare_audio_track_ids: vec!["TR_SAUD".to_owned()],
+        screenshare_audio_subscribed: true,
         e2ee_key_installed: true,
         testing_mic: false,
     };

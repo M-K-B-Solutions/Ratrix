@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""10-phase interactive performance baseline & release-comparison harness for Ratrix.
+"""11-phase interactive performance baseline & release-comparison harness for Ratrix.
 
 Uses Python 3 standard library only and reuses the existing /proc, FD/memfd, smaps,
 and nvidia-smi sampling primitives from scripts/ratrix_live_audit.py and
@@ -19,6 +19,7 @@ import math
 import os
 import platform
 import re
+import select
 import shutil
 import signal
 import statistics
@@ -28,6 +29,13 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+try:
+    import termios
+    import tty
+except ImportError:  # pragma: no cover - non-POSIX platforms (Windows)
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
@@ -43,6 +51,41 @@ DEFAULT_OUTPUT_DIR = "docs/perf/baselines"
 DEFAULT_SAMPLE_SECONDS = 15.0
 DEFAULT_SAMPLE_INTERVAL = 0.5
 DEFAULT_SETTLE_SECONDS = 10.0
+PERF_STATE_FILE_ENV = "RATRIX_PERF_STATE_FILE"
+AUTO_STARTUP_GRACE_SECS = 10.0
+AUTO_POLL_INTERVAL_SECS = 0.1
+AUTO_DEBOUNCE_SECS: Dict[str, float] = {
+    "logged_out_idle": 1.5,
+    "logged_in_idle": 3.0,
+    "voice_call_encrypted": 2.0,
+    "post_voice_call": 0.0,
+    "local_share_1080p60": 2.0,
+    "post_local_share": 0.0,
+    "remote_share_1080p60": 2.0,
+    "remote_share_stopped_watching": 0.0,
+    "post_remote_share": 0.0,
+    "post_full_disconnect": 0.0,
+    "app_shutdown": 0.0,
+}
+AUTO_PHASE_HINTS: Dict[str, str] = {
+    "logged_out_idle": "stay on login screen",
+    "logged_in_idle": "login + sync",
+    "voice_call_encrypted": "join E2EE voice",
+    "post_voice_call": "leave voice call",
+    "local_share_1080p60": "start 1080p60 share",
+    "post_local_share": "stop local share",
+    "remote_share_1080p60": "watch peer share",
+    "remote_share_stopped_watching": "Stop Watching",
+    "post_remote_share": "peer stop/disconnect",
+    "post_full_disconnect": "leave call",
+    "app_shutdown": "quit UI or Enter/q",
+}
+_JUMPABLE_TARGET_PHASES = frozenset({
+    "logged_in_idle",
+    "voice_call_encrypted",
+    "local_share_1080p60",
+    "remote_share_1080p60",
+})
 DEFAULT_SHUTDOWN_BUDGET_MS = 5000.0
 DEFAULT_SHUTDOWN_HARD_TIMEOUT_MS = 15000.0
 
@@ -94,6 +137,7 @@ IDLE_CPU_PHASES = frozenset({
 })
 POST_SHARE_CPU_PHASES = frozenset({
     "post_local_share",
+    "remote_share_stopped_watching",
     "post_remote_share",
 })
 
@@ -175,20 +219,27 @@ PHASES: Tuple[PhaseSpec, ...] = (
     ),
     PhaseSpec(
         8,
-        "post_remote_share",
-        "Post-remote-share recovery",
-        "Stop watching (or have the peer stop) the remote share while staying in the call, then press Enter immediately.",
+        "remote_share_stopped_watching",
+        "Remote share stopped watching",
+        "Click Stop Watching on @alice while @bob keeps sharing 1080p60, then press Enter immediately.",
         settle_before_sample=True,
     ),
     PhaseSpec(
         9,
+        "post_remote_share",
+        "Post-remote-share recovery",
+        "Stop the peer screenshare (peer closes automatically under --local-stack), then press Enter immediately.",
+        settle_before_sample=True,
+    ),
+    PhaseSpec(
+        10,
         "post_full_disconnect",
         "Post-full-disconnect recovery",
         "Disconnect from the call completely back to the main window, then press Enter immediately.",
         settle_before_sample=True,
     ),
     PhaseSpec(
-        10,
+        11,
         "app_shutdown",
         "App shutdown",
         "Press Enter to send SIGTERM and measure exit time, or type 'manual' + Enter to quit from the UI.",
@@ -202,6 +253,7 @@ PHASE_NAMES: Tuple[str, ...] = tuple(p.name for p in PHASES)
 RECOVERY_DELTA_SPECS: Tuple[Tuple[str, str, str], ...] = (
     ("post_voice_vs_idle_delta", "logged_in_idle", "post_voice_call"),
     ("post_local_share_vs_voice_delta", "voice_call_encrypted", "post_local_share"),
+    ("stopped_watching_vs_voice_delta", "voice_call_encrypted", "remote_share_stopped_watching"),
     ("post_remote_share_vs_voice_delta", "voice_call_encrypted", "post_remote_share"),
     ("post_full_disconnect_vs_idle_delta", "logged_in_idle", "post_full_disconnect"),
 )
@@ -278,7 +330,7 @@ def parse_skip_phases(raw: Optional[str]) -> List[str]:
             f"Valid phases: {', '.join(PHASE_NAMES)}"
         )
     if len(skipped) >= len(PHASE_NAMES):
-        raise BaselineError("cannot skip all 10 phases")
+        raise BaselineError(f"cannot skip all {len(PHASES)} phases")
     return skipped
 
 
@@ -774,18 +826,66 @@ def collect_phase_end_deep_metrics(pid: int) -> Tuple[Dict[str, float], Dict[str
     return end_smaps, end_fds
 
 
+def _format_status_line(text: str, columns: Optional[int] = None) -> str:
+    """Single-line status clamped to `columns - 1` (minimum 20) so TTY `\\r` never wraps."""
+    cols = shutil.get_terminal_size((80, 24)).columns if columns is None else int(columns)
+    limit = max(20, cols - 1)
+    clean = " ".join(text.replace("\r", " ").replace("\n", " ").split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: limit - 1] + "…"
+
+
+class _StatusLinePrinter:
+    """Draws overwriting single-line status on TTYs and deduplicated lines on non-TTYs."""
+
+    def __init__(
+        self,
+        stream: Optional[Any] = None,
+        *,
+        is_tty: Optional[bool] = None,
+        columns: Optional[int] = None,
+    ) -> None:
+        self._stream = stream if stream is not None else sys.stdout
+        self._is_tty = bool(self._stream.isatty()) if is_tty is None else bool(is_tty)
+        self._columns = columns
+        self._last_non_tty: Optional[str] = None
+
+    def update(self, text: str) -> None:
+        line = _format_status_line(text, self._columns)
+        if self._is_tty:
+            self._stream.write(f"\r\033[2K{line}")
+            self._stream.flush()
+        elif line != self._last_non_tty:
+            self._stream.write(f"{line}\n")
+            self._stream.flush()
+            self._last_non_tty = line
+
+    def finish(self, text: Optional[str] = None) -> None:
+        if self._is_tty:
+            if text is None:
+                self._stream.write("\r\033[2K")
+            else:
+                self._stream.write(f"\r\033[2K{_format_status_line(text, self._columns)}\n")
+            self._stream.flush()
+        elif text is not None:
+            line = _format_status_line(text, self._columns)
+            self._stream.write(f"{line}\n")
+            self._stream.flush()
+            self._last_non_tty = line
+
+
 def _countdown(seconds: float, label: str) -> None:
     if seconds <= 0:
         return
+    printer = _StatusLinePrinter()
     remaining = seconds
     while remaining > 0:
         step = min(1.0, remaining)
-        sys.stdout.write(f"\r  {label}: {remaining:4.1f}s remaining... ")
-        sys.stdout.flush()
+        printer.update(f"  {label}: {remaining:4.1f}s remaining...")
         time.sleep(step)
         remaining -= step
-    sys.stdout.write(f"\r  {label}: done.{' ' * 24}\n")
-    sys.stdout.flush()
+    printer.finish(f"  {label}: done.")
 
 
 def capture_sampling_phase(
@@ -796,10 +896,12 @@ def capture_sampling_phase(
     sample_interval: float,
     settle_seconds: float,
     has_nvidia_smi: bool,
+    wait_for_ready: bool = True,
 ) -> Dict[str, Any]:
-    print(f"\n[{spec.index}/10] {spec.name} — {spec.title}")
-    print(f"  Action: {spec.instruction}")
-    input("  Press [Enter] when ready > ")
+    print(f"\n[{spec.index}/{len(PHASES)}] {spec.name} — {spec.title}")
+    if wait_for_ready:
+        print(f"  Action: {spec.instruction}")
+        input("  Press [Enter] when ready > ")
 
     alive, code = _pid_is_alive(pid, proc)
     if not alive:
@@ -819,9 +921,11 @@ def capture_sampling_phase(
     t0 = time.monotonic()
     deadline = t0 + sample_seconds
     tick = 0
+    status_printer = _StatusLinePrinter()
     while True:
         alive, code = _pid_is_alive(pid, proc)
         if not alive:
+            status_printer.finish()
             raise BaselineError(f"pid {pid} exited during phase '{spec.name}' (exit_code={code})")
         sample, cpu_prev, starttime = sample_tick(pid, cpu_prev, starttime, hz, has_nvidia_smi)
         samples.append(sample)
@@ -829,12 +933,11 @@ def capture_sampling_phase(
         rss_str = f"{sample['rss_mb']:.1f}MB" if sample["rss_mb"] is not None else "N/A"
         cpu_str = f"{sample['cpu_pct']:.1f}%" if sample["cpu_pct"] is not None else "--"
         vram_str = f"{sample['vram_mb']:.0f}MB" if sample["vram_mb"] is not None else "N/A"
-        sys.stdout.write(
-            f"\r  Sampling: {min(elapsed, sample_seconds):4.1f}/{sample_seconds:.1f}s "
-            f"(n={len(samples):2d})  RSS={rss_str}  CPU={cpu_str}  VRAM={vram_str}  "
-            f"THR={sample['threads'] or '?'}  FD={sample['fds_total'] or '?'}   "
+        status_printer.update(
+            f"Sample {min(elapsed, sample_seconds):4.1f}/{sample_seconds:.1f}s "
+            f"n={len(samples)} RSS={rss_str} CPU={cpu_str} VRAM={vram_str} "
+            f"THR={sample['threads'] or '?'} FD={sample['fds_total'] or '?'}"
         )
-        sys.stdout.flush()
         tick += 1
         now = time.monotonic()
         if now >= deadline:
@@ -844,8 +947,7 @@ def capture_sampling_phase(
         if sleep_for > 0:
             time.sleep(sleep_for)
     duration_s = time.monotonic() - t0
-    sys.stdout.write("\n")
-    sys.stdout.flush()
+    status_printer.finish(f"Sampled {len(samples)} ticks in {duration_s:.1f}s")
 
     end_smaps, end_fds = collect_phase_end_deep_metrics(pid)
     result = summarize_phase_samples(
@@ -865,6 +967,436 @@ def capture_sampling_phase(
     return result
 
 
+class PerfStateTailer:
+    """Incremental JSONL reader for RATRIX_PERF_STATE_FILE scoped to one primary PID."""
+
+    def __init__(self, path: Path, primary_pid: int) -> None:
+        self.path = Path(path)
+        self.primary_pid = int(primary_pid)
+        self.offset = 0
+        self.partial = ""
+        self.latest_state: Optional[Dict[str, Any]] = None
+        self.valid_event_count = 0
+
+    def poll(self) -> List[Dict[str, Any]]:
+        try:
+            st = self.path.stat()
+        except OSError:
+            return []
+        if st.st_size < self.offset:
+            self.offset = 0
+            self.partial = ""
+        if st.st_size == self.offset:
+            return []
+        try:
+            with self.path.open("rb") as fh:
+                fh.seek(self.offset)
+                chunk = fh.read()
+        except OSError:
+            return []
+        if not chunk:
+            return []
+        self.offset += len(chunk)
+        text = self.partial + chunk.decode("utf-8", errors="replace")
+        if text.endswith("\n"):
+            raw_lines = text.split("\n")[:-1]
+            self.partial = ""
+        else:
+            split_lines = text.split("\n")
+            raw_lines = split_lines[:-1]
+            self.partial = split_lines[-1]
+
+        events: List[Dict[str, Any]] = []
+        for line in raw_lines:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                ev = json.loads(stripped)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("pid") != self.primary_pid:
+                continue
+            self.latest_state = ev
+            self.valid_event_count += 1
+            events.append(ev)
+        return events
+
+
+def phase_matches_state(
+    phase_name: str,
+    state: Dict[str, Any],
+    completed: set[str],
+) -> bool:
+    auth = state.get("auth")
+    sync = state.get("sync")
+    call = state.get("call")
+    encrypted = bool(state.get("active_room_encrypted"))
+    local_share = bool(state.get("local_share_active"))
+    remote_attached = int(state.get("remote_video_attached_count") or 0)
+    if phase_name == "logged_out_idle":
+        return auth == "logged_out"
+    if phase_name == "logged_in_idle":
+        return auth == "logged_in" and sync == "syncing" and call == "idle"
+    if phase_name == "voice_call_encrypted":
+        return call == "connected" and encrypted and not local_share and remote_attached == 0
+    if phase_name == "post_voice_call":
+        return "voice_call_encrypted" in completed and call == "idle"
+    if phase_name == "local_share_1080p60":
+        return call == "connected" and local_share
+    if phase_name == "post_local_share":
+        return "local_share_1080p60" in completed and call == "connected" and not local_share
+    if phase_name == "remote_share_1080p60":
+        return call == "connected" and remote_attached > 0
+    if phase_name == "remote_share_stopped_watching":
+        rem_pub = int(state.get("remote_video_published_count") or 0)
+        rem_sub = int(state.get("remote_video_subscribed_count") or 0)
+        rem_aud_sub = int(state.get("remote_audio_subscribed_count") or 0)
+        return (
+            "remote_share_1080p60" in completed
+            and call == "connected"
+            and rem_pub > 0
+            and rem_sub == 0
+            and remote_attached == 0
+            and rem_aud_sub == 0
+        )
+    if phase_name == "post_remote_share":
+        if "remote_share_stopped_watching" in completed:
+            rem_pub = int(state.get("remote_video_published_count") or 0)
+            return call == "connected" and rem_pub == 0 and remote_attached == 0
+        return "remote_share_1080p60" in completed and call == "connected" and remote_attached == 0
+    if phase_name == "post_full_disconnect":
+        return (
+            (
+                "post_remote_share" in completed
+                or "remote_share_stopped_watching" in completed
+                or "remote_share_1080p60" in completed
+            )
+            and auth == "logged_in"
+            and call == "idle"
+        )
+    if phase_name == "app_shutdown":
+        return bool(state.get("shutting_down"))
+    return False
+
+
+def _detect_jumped_future_phase(
+    spec_index: int,
+    state: Dict[str, Any],
+    completed: set[str],
+    skipped: set[str],
+) -> Optional[str]:
+    for cand in PHASES:
+        if cand.index <= spec_index or cand.name in skipped or cand.name not in _JUMPABLE_TARGET_PHASES:
+            continue
+        if phase_matches_state(cand.name, state, completed):
+            return cand.name
+    return None
+
+
+def _format_perf_state_brief(state: Optional[Dict[str, Any]]) -> str:
+    if not state:
+        return "none"
+    share = "on" if state.get("local_share_active") else "off"
+    if state.get("local_share_active"):
+        res = state.get("local_share_res") or "?"
+        fps = state.get("local_share_fps")
+        share = f"{res}@{fps}" if fps is not None else f"{res}"
+    rem_att = int(state.get("remote_video_attached_count") or 0)
+    return (
+        f"auth={state.get('auth', '?')} sync={state.get('sync', '?')} "
+        f"call={state.get('call', '?')} share={share} rem={rem_att}"
+    )
+
+
+class _TerminalCbreakGuard:
+    """Enables cbreak stdin only on a real TTY and always restores termios attributes."""
+
+    def __init__(self) -> None:
+        self._fd: Optional[int] = None
+        self._saved_attrs: Any = None
+
+    def __enter__(self) -> "_TerminalCbreakGuard":
+        if termios is None or tty is None:
+            return self
+        try:
+            if not sys.stdin.isatty():
+                return self
+            fd = sys.stdin.fileno()
+            saved = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+            self._fd = fd
+            self._saved_attrs = saved
+        except (OSError, ValueError, termios.error):
+            self._fd = None
+            self._saved_attrs = None
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        if self._fd is not None and self._saved_attrs is not None and termios is not None:
+            try:
+                termios.tcsetattr(self._fd, termios.TCSADRAIN, self._saved_attrs)
+            except (OSError, termios.error):
+                pass
+        self._fd = None
+        self._saved_attrs = None
+
+    def poll_key(self, timeout_s: float = 0.0) -> Optional[str]:
+        if self._fd is None:
+            return None
+        try:
+            ready, _, _ = select.select([self._fd], [], [], max(0.0, timeout_s))
+            if not ready:
+                return None
+            data = os.read(self._fd, 1)
+            if not data:
+                return None
+            return data.decode("utf-8", errors="ignore")
+        except (OSError, ValueError):
+            return None
+
+
+def wait_for_phase_auto(
+    spec: PhaseSpec,
+    tailer: PerfStateTailer,
+    pid: int,
+    proc: Optional[Any],
+    completed: set[str],
+    skipped: set[str],
+    *,
+    startup_grace_s: float = AUTO_STARTUP_GRACE_SECS,
+    poll_interval_s: float = AUTO_POLL_INTERVAL_SECS,
+    debounce_s: Optional[float] = None,
+    allow_startup_fallback: bool = False,
+    _clock_fn: Callable[[], float] = time.monotonic,
+    _sleep_fn: Callable[[float], None] = time.sleep,
+    _is_alive_fn: Callable[[int, Optional[Any]], Tuple[bool, Optional[int]]] = _pid_is_alive,
+    _key_poll_fn: Optional[Callable[[float], Optional[str]]] = None,
+    _emit_status: bool = True,
+) -> Tuple[str, Optional[int]]:
+    """Wait until `spec` matches stably, or return skip/manual/fallback_manual/exited/jumped."""
+    req_debounce = AUTO_DEBOUNCE_SECS.get(spec.name, 0.0) if debounce_s is None else debounce_s
+    t0 = _clock_fn()
+    stable_since: Optional[float] = None
+    jump_candidate: Optional[str] = None
+    jump_since: Optional[float] = None
+    hint = AUTO_PHASE_HINTS.get(spec.name, spec.instruction)
+
+    status_printer = _StatusLinePrinter() if _emit_status else None
+
+    def _finish_line(msg: str) -> None:
+        if status_printer is not None:
+            status_printer.finish(msg)
+
+    guard = _TerminalCbreakGuard() if _key_poll_fn is None else contextlib.nullcontext()
+    with guard as term:
+        poll_key = _key_poll_fn or (term.poll_key if isinstance(term, _TerminalCbreakGuard) else (lambda _t: None))
+        while True:
+            tailer.poll()
+            alive, code = _is_alive_fn(pid, proc)
+            if not alive:
+                _finish_line(
+                    f"[{spec.index}/{len(PHASES)}] {spec.name}: exited (code={code}, "
+                    f"{_format_perf_state_brief(tailer.latest_state)})"
+                )
+                return "exited", code
+
+            now = _clock_fn()
+            elapsed = max(0.0, now - t0)
+            if allow_startup_fallback and tailer.valid_event_count == 0 and elapsed >= startup_grace_s:
+                _finish_line(
+                    f"[auto] No state telemetry within {startup_grace_s:.0f}s; falling back to --manual."
+                )
+                return "fallback_manual", None
+
+            state = tailer.latest_state
+            matched = state is not None and phase_matches_state(spec.name, state, completed)
+            if matched:
+                jump_candidate = None
+                jump_since = None
+                if stable_since is None:
+                    stable_since = now
+                stable_for = max(0.0, now - stable_since)
+                if stable_for >= req_debounce:
+                    _finish_line(
+                        f"[{spec.index}/{len(PHASES)}] {spec.name}: detected "
+                        f"({_format_perf_state_brief(state)})"
+                    )
+                    if spec.name == "local_share_1080p60" and state is not None:
+                        res = state.get("local_share_res")
+                        fps = state.get("local_share_fps")
+                        if res != "1080p" or fps != 60:
+                            print(
+                                f"  [auto] WARN: local share active at {res}@{fps}, "
+                                "expected 1080p@60."
+                            )
+                    return "ready", None
+            else:
+                stable_since = None
+                stable_for = 0.0
+                jumped = (
+                    _detect_jumped_future_phase(spec.index, state, completed, skipped)
+                    if state is not None
+                    else None
+                )
+                if jumped is not None:
+                    if jump_candidate != jumped:
+                        jump_candidate = jumped
+                        jump_since = now
+                    elif jump_since is not None and (now - jump_since) >= max(1.0, req_debounce):
+                        _finish_line(
+                            f"[auto] activity for '{jumped}', skipping '{spec.name}'"
+                        )
+                        return "jumped", None
+                else:
+                    jump_candidate = None
+                    jump_since = None
+
+            if status_printer is not None:
+                debounce_part = f" | {stable_for:.1f}/{req_debounce:.1f}s" if req_debounce > 0 else ""
+                status_printer.update(
+                    f"[{spec.index}/{len(PHASES)}] {spec.name} | "
+                    f"{_format_perf_state_brief(state)} | wait: {hint}"
+                    f"{debounce_part} | [s]kip [m]anual"
+                )
+
+            ch = poll_key(0.0)
+            if ch is not None:
+                key = ch.lower()
+                if key == "s":
+                    _finish_line(f"[{spec.index}/{len(PHASES)}] {spec.name}: skipped by user")
+                    return "skip", None
+                if key == "m":
+                    _finish_line("[auto] Switched to --manual mode by user request.")
+                    return "manual", None
+            _sleep_fn(poll_interval_s)
+
+
+def capture_shutdown_phase_auto(
+    spec: PhaseSpec,
+    tailer: PerfStateTailer,
+    pid: int,
+    proc: Optional[Any],
+    *,
+    budget_ms: float = DEFAULT_SHUTDOWN_BUDGET_MS,
+    hard_timeout_ms: float = DEFAULT_SHUTDOWN_HARD_TIMEOUT_MS,
+    poll_interval_s: float = AUTO_POLL_INTERVAL_SECS,
+    _clock_fn: Callable[[], float] = time.monotonic,
+    _sleep_fn: Callable[[float], None] = time.sleep,
+    _is_alive_fn: Callable[[int, Optional[Any]], Tuple[bool, Optional[int]]] = _pid_is_alive,
+    _key_poll_fn: Optional[Callable[[float], Optional[str]]] = None,
+    _emit_status: bool = True,
+) -> Dict[str, Any]:
+    print(f"\n[{spec.index}/{len(PHASES)}] {spec.name} — {spec.title}")
+    print("  Waiting for UI quit (shutting_down/exit), or press Enter/'q' for SIGTERM ('m' for manual).")
+    trigger = "manual"
+    t_wait = _clock_fn()
+    t0: Optional[float] = None
+    status_printer = _StatusLinePrinter() if _emit_status else None
+    guard = _TerminalCbreakGuard() if _key_poll_fn is None else contextlib.nullcontext()
+    with guard as term:
+        poll_key = _key_poll_fn or (term.poll_key if isinstance(term, _TerminalCbreakGuard) else (lambda _t: None))
+        while True:
+            tailer.poll()
+            alive, exit_code = _is_alive_fn(pid, proc)
+            if not alive:
+                if status_printer is not None:
+                    status_printer.finish()
+                if t0 is None:
+                    return {
+                        "status": "completed",
+                        "trigger": "manual",
+                        "already_exited": True,
+                        "shutdown_ms": None,
+                        "exit_code": exit_code,
+                        "budget_ms": round(float(budget_ms), 2),
+                        "hung": False,
+                        "timed_out": False,
+                        "forced_kill": False,
+                        "budget_pass": None,
+                        "sample_count": 0,
+                        "duration_s": 0.0,
+                    }
+                break
+            state = tailer.latest_state
+            if state is not None and state.get("shutting_down"):
+                trigger = "manual"
+                t0 = _clock_fn()
+                if status_printer is not None:
+                    status_printer.finish("Detected shutting_down=true; timing exit...")
+                break
+            ch = poll_key(0.0)
+            if ch is not None:
+                if ch in ("\n", "\r") or ch.lower() == "q":
+                    trigger = "sigterm"
+                    t0 = _clock_fn()
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    if status_printer is not None:
+                        status_printer.finish("Sent SIGTERM; timing exit...")
+                    break
+                if ch.lower() == "m":
+                    if status_printer is not None:
+                        status_printer.finish()
+                    return capture_shutdown_phase(spec, pid, proc, budget_ms=budget_ms, hard_timeout_ms=hard_timeout_ms)
+            if status_printer is not None:
+                elapsed = max(0.0, _clock_fn() - t_wait)
+                status_printer.update(
+                    f"[{spec.index}/{len(PHASES)}] app_shutdown | {_format_perf_state_brief(state)} "
+                    f"| {elapsed:.0f}s | [Enter/q] TERM [m]anual"
+                )
+            _sleep_fn(poll_interval_s)
+
+    assert t0 is not None
+    wait_limit_ms = max(float(hard_timeout_ms), float(budget_ms) * 3.0)
+    if trigger == "manual":
+        wait_limit_ms = max(wait_limit_ms, 30000.0)
+    timed_out = False
+    forced_kill = False
+    while True:
+        alive, exit_code = _is_alive_fn(pid, proc)
+        elapsed_ms = (_clock_fn() - t0) * 1000.0
+        if not alive:
+            break
+        if elapsed_ms >= wait_limit_ms:
+            timed_out = True
+            if proc is not None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                    forced_kill = True
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            break
+        _sleep_fn(0.01)
+
+    shutdown_ms = round(elapsed_ms, 2)
+    hung = timed_out or shutdown_ms > float(budget_ms)
+    status_word = "FAIL (HANG)" if hung else "PASS"
+    print(
+        f"  Shutdown [{status_word}]: {shutdown_ms:.1f} ms "
+        f"(budget <= {budget_ms:.0f} ms, trigger={trigger}, exit_code={exit_code})"
+    )
+    return {
+        "status": "completed",
+        "trigger": trigger,
+        "already_exited": False,
+        "shutdown_ms": shutdown_ms,
+        "exit_code": exit_code,
+        "budget_ms": round(float(budget_ms), 2),
+        "hung": hung,
+        "timed_out": timed_out,
+        "forced_kill": forced_kill,
+        "budget_pass": not hung,
+        "sample_count": 0,
+        "duration_s": round(shutdown_ms / 1000.0, 3),
+    }
+
+
 def capture_shutdown_phase(
     spec: PhaseSpec,
     pid: int,
@@ -872,7 +1404,7 @@ def capture_shutdown_phase(
     budget_ms: float = DEFAULT_SHUTDOWN_BUDGET_MS,
     hard_timeout_ms: float = DEFAULT_SHUTDOWN_HARD_TIMEOUT_MS,
 ) -> Dict[str, Any]:
-    print(f"\n[{spec.index}/10] {spec.name} — {spec.title}")
+    print(f"\n[{spec.index}/{len(PHASES)}] {spec.name} — {spec.title}")
     print(f"  Action: {spec.instruction}")
     choice = input("  Press [Enter] for SIGTERM, or type 'manual' then [Enter] > ").strip().lower()
     trigger = "manual" if choice == "manual" else "sigterm"
@@ -1014,12 +1546,13 @@ def compare_reports(
         base_val: Optional[float],
         cur_val: Optional[float],
         status: str,
-    ) -> None:
+        note: Optional[str] = None,
+    ) -> Dict[str, Any]:
         delta = _sub_opt(base_val, cur_val) if (base_val is not None and cur_val is not None) else None
         pct = None
         if base_val is not None and cur_val is not None and base_val > 0:
             pct = round(((float(cur_val) - float(base_val)) / float(base_val)) * 100.0, 1)
-        rows.append({
+        row: Dict[str, Any] = {
             "section": section,
             "metric": metric,
             "unit": unit,
@@ -1028,12 +1561,68 @@ def compare_reports(
             "delta": delta,
             "delta_pct": pct,
             "status": status,
-        })
+        }
+        if note:
+            row["note"] = note
+        rows.append(row)
+        return row
+
+    def _maybe_downgrade_file_cache_rss(
+        section_rows: List[Dict[str, Any]],
+        b_pss: Optional[float],
+        c_pss: Optional[float],
+        b_pss_file: Optional[float],
+        c_pss_file: Optional[float],
+    ) -> None:
+        # Preserve strict RSS regression behavior whenever either report lacks smaps_rollup
+        # PSS / Pss_File fields (e.g., legacy v0.4.2.json baselines).
+        if b_pss is None or c_pss is None or b_pss_file is None or c_pss_file is None:
+            return
+        non_rss_regressed = any(
+            r["status"] == "REGRESSION" and not r["metric"].startswith("rss_mb")
+            for r in section_rows
+        )
+        if non_rss_regressed:
+            return
+        pss_delta = float(c_pss) - float(b_pss)
+        pss_pct = ((pss_delta / float(b_pss)) * 100.0) if float(b_pss) > 0 else 0.0
+        pss_reg = pss_delta > float(th["rss_abs_reg_mb"]) and (
+            float(b_pss) <= 0 or pss_pct > float(th["rss_pct_reg"])
+        )
+        if pss_reg:
+            return
+        pss_file_delta = float(c_pss_file) - float(b_pss_file)
+        if pss_file_delta <= 0:
+            return
+        for r in section_rows:
+            if r["status"] != "REGRESSION" or not r["metric"].startswith("rss_mb"):
+                continue
+            if r["delta"] is None:
+                continue
+            excess_rss = max(0.0, float(r["delta"]) - float(th["rss_abs_reg_mb"]))
+            if pss_file_delta >= excess_rss:
+                r["status"] = "WARN"
+                r["note"] = "file-cache-only"
 
     for spec in PHASES:
         bp = base_phases.get(spec.name)
         cp = cur_phases.get(spec.name)
         if not bp or not cp or bp.get("status") != "completed" or cp.get("status") != "completed":
+            if (
+                spec.name == "remote_share_stopped_watching"
+                and cp
+                and cp.get("status") == "completed"
+                and (not bp or bp.get("status") != "completed")
+            ):
+                add_row(
+                    spec.name,
+                    "rss_mb.end",
+                    "MB",
+                    None,
+                    _nested_get(cp, "rss_mb", "end"),
+                    "N/A",
+                    note="missing-in-base",
+                )
             continue
         if spec.is_shutdown:
             b_ms = bp.get("shutdown_ms")
@@ -1121,11 +1710,19 @@ def compare_reports(
                 lambda b, c, r=cpu_reg, w=cpu_warn: _classify_threshold(c - b, r, w),
             ),
         ]
+        phase_rows: List[Dict[str, Any]] = []
         for metric_key, stat, unit, classifier in phase_metrics:
             bv = _nested_get(bp, metric_key, stat)
             cv = _nested_get(cp, metric_key, stat)
             st = "N/A" if (bv is None or cv is None) else classifier(float(bv), float(cv))
-            add_row(spec.name, f"{metric_key}.{stat}", unit, bv, cv, st)
+            phase_rows.append(add_row(spec.name, f"{metric_key}.{stat}", unit, bv, cv, st))
+        _maybe_downgrade_file_cache_rss(
+            phase_rows,
+            _nested_get(bp, "pss_mb", "end"),
+            _nested_get(cp, "pss_mb", "end"),
+            _nested_get(bp, "pss_file_mb", "end"),
+            _nested_get(cp, "pss_file_mb", "end"),
+        )
 
         # Informational smaps_rollup & diagnostic rows (never trigger WARN/REGRESSION).
         for info_key in SMAPS_ROLLUP_EXTRA_KEYS:
@@ -1169,6 +1766,7 @@ def compare_reports(
         cd = cur_deltas.get(delta_name)
         if not isinstance(bd, dict) or not isinstance(cd, dict):
             continue
+        delta_rows: List[Dict[str, Any]] = []
         for key, unit, reg_k, warn_k in delta_specs:
             bv = bd.get(key)
             cv = cd.get(key)
@@ -1176,7 +1774,14 @@ def compare_reports(
                 st = "N/A"
             else:
                 st = _classify_threshold(float(cv) - float(bv), float(th[reg_k]), float(th[warn_k]))
-            add_row(f"delta:{delta_name}", key, unit, bv, cv, st)
+            delta_rows.append(add_row(f"delta:{delta_name}", key, unit, bv, cv, st))
+        _maybe_downgrade_file_cache_rss(
+            delta_rows,
+            bd.get("pss_mb"),
+            cd.get("pss_mb"),
+            bd.get("pss_file_mb"),
+            cd.get("pss_file_mb"),
+        )
 
         for info_key in SMAPS_ROLLUP_EXTRA_KEYS:
             bv = bd.get(info_key)
@@ -1249,12 +1854,13 @@ def format_comparison_markdown(diff: Dict[str, Any]) -> str:
         "| --- | --- | ---: | ---: | ---: | --- |",
     ]
     for r in diff["rows"]:
+        status_text = f"{r['status']} ({r['note']})" if r.get("note") else r["status"]
         lines.append(
             f"| `{r['section']}` | `{r['metric']}` "
             f"| {_fmt_metric_val(r['base'], r['unit'])} "
             f"| {_fmt_metric_val(r['current'], r['unit'])} "
             f"| {_fmt_delta_val(r['delta'], r['delta_pct'], r['unit'])} "
-            f"| {r['status']} |"
+            f"| {status_text} |"
         )
     th = diff["thresholds"]
     lines.extend([
@@ -1578,6 +2184,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
     parser.add_argument("--store-dir", help="set RATRIX_STORE_DIR when using --launch")
     parser.add_argument(
+        "--manual",
+        action="store_true",
+        help="force legacy Enter-prompt workflow instead of RATRIX_PERF_STATE_FILE auto-detection",
+    )
+    parser.add_argument(
+        "--state-file",
+        metavar="PATH",
+        help="override RATRIX_PERF_STATE_FILE path (enables auto-detection with --attach)",
+    )
+    parser.add_argument(
         "--local-stack",
         action="store_true",
         help="start local Matrix + LiveKit stack via local_test_stack.py and launch an on-demand peer client for Phase 7",
@@ -1644,6 +2260,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         parser.error("extra arguments after '--' are only valid with --launch")
     if args.store_dir and not args.launch:
         parser.error("--store-dir is only valid with --launch")
+    if args.state_file and not (args.launch or args.attach is not None):
+        parser.error("--state-file is only valid with --launch or --attach")
     if args.local_stack and not (args.launch or args.attach is not None):
         parser.error("--local-stack requires --launch or --attach")
     if args.peer_binary and not args.local_stack:
@@ -1737,7 +2355,8 @@ def format_peer_launch_banner(stack: Any, peer_pid: int, peer_store_dir: str) ->
         f"  E2EE Room      : {room_name} ({room_id})",
         "  Steps: sign in as Account 2 on the peer, join the E2EE call,",
         "         start a default 1080p60 screenshare, watch it on the primary",
-        "         client, then press Enter below to sample ONLY the primary PID.",
+        "         client. Peer stays running for Phase 8 (Stop Watching) and",
+        "         closes automatically before Phase 9 (post_remote_share).",
         "  ----------------------------------------------",
     ]
     return "\n".join(lines)
@@ -1863,6 +2482,20 @@ def run_capture(
             stack = stack_factory()
             stack.start()
 
+        state_file_path: Optional[Path] = None
+        use_auto = not bool(getattr(args, "manual", False))
+        if use_auto:
+            if getattr(args, "state_file", None):
+                state_file_path = Path(args.state_file).resolve()
+                state_file_path.parent.mkdir(parents=True, exist_ok=True)
+            elif not attach_mode:
+                state_tmp_dir = Path(tempfile.mkdtemp(prefix="ratrix-perf-state-")).resolve()
+                auto_temp_dirs.append(state_tmp_dir)
+                state_file_path = state_tmp_dir / "state.jsonl"
+            else:
+                print("[auto] --attach used without --state-file; falling back to --manual.")
+                use_auto = False
+
         if attach_mode:
             pid = int(args.attach)
             alive, _ = _pid_is_alive(pid, None)
@@ -1875,6 +2508,10 @@ def run_capture(
                 primary_xdg_root, primary_env = xdg_factory("ratrix-perf-primary-xdg-")
                 auto_temp_dirs.append(primary_xdg_root)
                 primary_store_dir = primary_env["RATRIX_STORE_DIR"]
+            if state_file_path is not None:
+                if primary_env is None:
+                    primary_env = dict(os.environ)
+                primary_env[PERF_STATE_FILE_ENV] = str(state_file_path)
             primary_proc, binary_path = launch_fn(
                 args.launch,
                 args.store_dir,
@@ -1883,6 +2520,12 @@ def run_capture(
             )
             pid = primary_proc.pid
             print(f"Launched {binary_path} (pid={pid})")
+
+        tailer: Optional[PerfStateTailer] = (
+            PerfStateTailer(state_file_path, pid) if (use_auto and state_file_path is not None) else None
+        )
+        auto_active = tailer is not None
+        auto_first_wait = True
 
         if stack is not None:
             print("\n" + format_local_stack_banner(stack, primary_store_dir=primary_store_dir))
@@ -1898,24 +2541,53 @@ def run_capture(
         )
 
         print(
-            f"\nRatrix 10-phase baseline capture — version={version}, pid={pid}, "
+            f"\nRatrix {len(PHASES)}-phase baseline capture — version={version}, pid={pid}, "
+            f"mode={'auto' if auto_active else 'manual'}, "
             f"sample={args.sample_seconds}s @ {args.sample_interval}s, settle={args.settle_seconds}s"
         )
         if skipped:
             print(f"Skipping phases: {', '.join(p for p in PHASE_NAMES if p in skipped)}")
 
-        peer_closed_after_p7 = False
+        def _close_peer_before_post_remote(reason: str) -> None:
+            nonlocal peer_proc, peer_closed_before_post_remote
+            if peer_proc is not None:
+                p_pid = peer_proc.pid
+                forced, p_code = stop_process_gracefully(
+                    peer_proc, label="peer Ratrix", timeout_s=5.0
+                )
+                peer_proc = None
+                peer_closed_before_post_remote = True
+                print(
+                    f"  [peer] Closed peer Ratrix (pid={p_pid}, exit_code={p_code}, "
+                    f"forced={forced}) {reason}."
+                )
+
+        peer_closed_before_post_remote = False
+        completed_phases: set[str] = set()
         for spec in PHASES:
             if spec.name in skipped:
+                if spec.name == "remote_share_stopped_watching":
+                    _close_peer_before_post_remote("before post_remote_share settle")
                 phases_out[spec.name] = {"status": "skipped"}
                 continue
             if spec.is_shutdown:
-                phases_out[spec.name] = shutdown_phase_fn(spec, pid, primary_proc)
+                _close_peer_before_post_remote("before app_shutdown")
+                if auto_active and tailer is not None and shutdown_phase_fn is capture_shutdown_phase:
+                    phases_out[spec.name] = capture_shutdown_phase_auto(spec, tailer, pid, primary_proc)
+                else:
+                    phases_out[spec.name] = shutdown_phase_fn(spec, pid, primary_proc)
                 continue
 
-            if spec.name == "remote_share_1080p60" and needs_peer:
+            if spec.name == "logged_in_idle" and stack is not None:
+                alice = stack.accounts["alice"]
+                print(
+                    f"  [creds] @alice: {alice['user_id']} | pw={alice['password']} | hs={stack.homeserver_url}"
+                )
+
+            if spec.name == "remote_share_1080p60" and needs_peer and peer_proc is None:
                 peer_xdg_root, peer_env = xdg_factory("ratrix-perf-peer-xdg-")
                 auto_temp_dirs.append(peer_xdg_root)
+                peer_env.pop(PERF_STATE_FILE_ENV, None)
                 peer_store_dir = peer_env["RATRIX_STORE_DIR"]
                 if primary_store_dir and Path(peer_store_dir).resolve() == Path(primary_store_dir).resolve():
                     raise BaselineError("peer store dir collided with primary store dir")
@@ -1928,41 +2600,68 @@ def run_capture(
                 )
                 if stack is not None:
                     print(format_peer_launch_banner(stack, peer_proc.pid, peer_store_dir))
-                try:
-                    phases_out[spec.name] = sample_phase_fn(
-                        spec=spec,
-                        pid=pid,
-                        proc=primary_proc,
-                        sample_seconds=args.sample_seconds,
-                        sample_interval=args.sample_interval,
-                        settle_seconds=args.settle_seconds,
-                        has_nvidia_smi=has_nvidia_smi,
+                    bob = stack.accounts["bob"]
+                    print(
+                        f"  [creds] @bob: {bob['user_id']} | pw={bob['password']} "
+                        f"| room={stack.rooms['encrypted_room_id']}"
                     )
-                finally:
-                    if peer_proc is not None:
-                        p_pid = peer_proc.pid
-                        forced, p_code = stop_process_gracefully(
-                            peer_proc, label="peer Ratrix", timeout_s=5.0
-                        )
-                        peer_proc = None
-                        peer_closed_after_p7 = True
-                        print(
-                            f"  [peer] Closed peer Ratrix (pid={p_pid}, exit_code={p_code}, "
-                            f"forced={forced}) before Phase 8 settle."
-                        )
-                continue
 
-            if spec.name == "post_remote_share" and peer_closed_after_p7:
-                print("\n  [peer] Peer client is already stopped; Phase 8 measures primary recovery only.")
-            phases_out[spec.name] = sample_phase_fn(
-                spec=spec,
-                pid=pid,
-                proc=primary_proc,
-                sample_seconds=args.sample_seconds,
-                sample_interval=args.sample_interval,
-                settle_seconds=args.settle_seconds,
-                has_nvidia_smi=has_nvidia_smi,
-            )
+            if spec.name == "post_remote_share":
+                _close_peer_before_post_remote("before post_remote_share settle")
+                if peer_closed_before_post_remote:
+                    print("\n  [peer] Peer client is already stopped; post_remote_share measures primary recovery only.")
+
+            wait_for_ready = True
+            if auto_active and tailer is not None:
+                outcome, exit_code = wait_for_phase_auto(
+                    spec,
+                    tailer,
+                    pid,
+                    primary_proc,
+                    completed_phases,
+                    skipped,
+                    allow_startup_fallback=auto_first_wait,
+                )
+                auto_first_wait = False
+                if outcome == "exited":
+                    phases_out[spec.name] = {
+                        "status": "failed",
+                        "reason": "process_exited",
+                        "exit_code": exit_code,
+                        "last_perf_state": tailer.latest_state,
+                    }
+                    raise BaselineError(
+                        f"pid {pid} exited before phase '{spec.name}' "
+                        f"(exit_code={exit_code}, last_state={_format_perf_state_brief(tailer.latest_state)})"
+                    )
+                if outcome in ("skip", "jumped"):
+                    phases_out[spec.name] = {
+                        "status": "skipped",
+                        "skip_reason": "auto_jumped" if outcome == "jumped" else "user_skip",
+                    }
+                    if spec.name == "remote_share_stopped_watching":
+                        _close_peer_before_post_remote("before post_remote_share settle")
+                    continue
+                if outcome in ("manual", "fallback_manual"):
+                    auto_active = False
+                    wait_for_ready = True
+                else:
+                    wait_for_ready = False
+            sample_kwargs: Dict[str, Any] = {
+                "spec": spec,
+                "pid": pid,
+                "proc": primary_proc,
+                "sample_seconds": args.sample_seconds,
+                "sample_interval": args.sample_interval,
+                "settle_seconds": args.settle_seconds,
+                "has_nvidia_smi": has_nvidia_smi,
+            }
+            if sample_phase_fn is capture_sampling_phase:
+                sample_kwargs["wait_for_ready"] = wait_for_ready
+            phases_out[spec.name] = sample_phase_fn(**sample_kwargs)
+            completed_phases.add(spec.name)
+            if spec.name == "remote_share_stopped_watching":
+                _close_peer_before_post_remote("after remote_share_stopped_watching")
     except KeyboardInterrupt:
         aborted = True
         abort_exit_code = 143 if sigterm_triggered else 130
@@ -2881,10 +3580,11 @@ def run_self_test() -> int:
         primary_envs = [e for r, _p, e in ls_ok["launched"] if r == "primary"]
         check("local-stack run: exits 0", lambda: ls_ok["rc"], 0)
         check(
-            "local-stack run: peer absent in P1-P6, alive in P7, closed before P8",
+            "local-stack run: peer absent in P1-P6, alive in P7+P8, closed before post_remote_share",
             lambda: (
                 "sample:post_local_share:pid=1000:peer_alive=[]" in ls_ok["events"]
                 and "sample:remote_share_1080p60:pid=1000:peer_alive=[True]" in ls_ok["events"]
+                and "sample:remote_share_stopped_watching:pid=1000:peer_alive=[True]" in ls_ok["events"]
                 and "sample:post_remote_share:pid=1000:peer_alive=[False]" in ls_ok["events"]
             ),
             True,
@@ -2973,6 +3673,303 @@ def run_self_test() -> int:
             "stop_process_gracefully: escalates hung peer to SIGKILL and reaps",
             lambda: (forced, code, hung_peer.terminated, hung_peer.killed, hung_peer.waited),
             (True, -9, True, True, True),
+        )
+
+        # Auto-detection JSONL tailer: foreign PID ignored, malformed/partial lines tolerated.
+        auto_dir = Path(td) / "auto-state"
+        auto_dir.mkdir(parents=True, exist_ok=True)
+        state_file = auto_dir / "state.jsonl"
+        tailer = PerfStateTailer(state_file, primary_pid=101)
+        def _ev(pid_val: int, **kw: Any) -> str:
+            base_ev = {
+                "schema_v": 1,
+                "ts_ms": 1,
+                "pid": pid_val,
+                "auth": "logged_out",
+                "sync": "offline",
+                "call": "idle",
+                "active_room_encrypted": False,
+                "local_share_active": False,
+                "local_share_res": None,
+                "local_share_fps": None,
+                "remote_video_published_count": 0,
+                "remote_video_subscribed_count": 0,
+                "remote_video_attached_count": 0,
+                "fullscreen": False,
+                "popout_active": False,
+                "shutting_down": False,
+            }
+            base_ev.update(kw)
+            return json.dumps(base_ev) + "\n"
+
+        state_file.write_text(
+            "{malformed\n" + _ev(202, auth="logged_in") + _ev(101, auth="logged_out")[:-2],
+            encoding="utf-8",
+        )
+        check("auto tailer: ignores malformed, foreign pid, and partial trailing line", lambda: (tailer.poll(), tailer.valid_event_count), ([], 0))
+        with state_file.open("a", encoding="utf-8") as fh:
+            fh.write("}\n")
+        polled = tailer.poll()
+        check(
+            "auto tailer: completes previously partial line for primary pid",
+            lambda: (len(polled), tailer.valid_event_count, tailer.latest_state.get("auth") if tailer.latest_state else None),
+            (1, 1, "logged_out"),
+        )
+
+        # Terminal width clamping + non-TTY dedupe.
+        long_msg = "X" * 160
+        check(
+            "status line: clamps strictly to cols - 1 across 80/100/120 cols",
+            lambda: all(
+                len(_format_status_line(long_msg, cols)) <= cols - 1
+                and _format_status_line(long_msg, cols).endswith("…")
+                for cols in (80, 100, 120)
+            ),
+            True,
+        )
+        non_tty_buf = io.StringIO()
+        non_tty_printer = _StatusLinePrinter(non_tty_buf, is_tty=False, columns=80)
+        non_tty_printer.update("phase 1 waiting")
+        non_tty_printer.update("phase 1 waiting")
+        non_tty_printer.update("phase 1 still waiting")
+        non_tty_printer.finish("phase 1 done")
+        check(
+            "status line: non-TTY deduplicates repeated identical lines",
+            lambda: non_tty_buf.getvalue().splitlines(),
+            ["phase 1 waiting", "phase 1 still waiting", "phase 1 done"],
+        )
+
+        # Deterministic 11-phase auto replay: stopped_watching requires BOTH video & audio unsubscribed
+        # while remote_video_published_count > 0.
+        def _replay_phase_matches() -> bool:
+            completed: set[str] = set()
+            seq = [
+                ("logged_out_idle", {"auth": "logged_out"}),
+                ("logged_in_idle", {"auth": "logged_in", "sync": "syncing", "call": "idle"}),
+                ("voice_call_encrypted", {"auth": "logged_in", "sync": "syncing", "call": "connected", "active_room_encrypted": True}),
+                ("post_voice_call", {"auth": "logged_in", "sync": "syncing", "call": "idle"}),
+                ("local_share_1080p60", {"auth": "logged_in", "sync": "syncing", "call": "connected", "active_room_encrypted": True, "local_share_active": True, "local_share_res": "1080p", "local_share_fps": 60}),
+                ("post_local_share", {"auth": "logged_in", "sync": "syncing", "call": "connected", "active_room_encrypted": True, "local_share_active": False}),
+                ("remote_share_1080p60", {"auth": "logged_in", "sync": "syncing", "call": "connected", "active_room_encrypted": True, "remote_video_published_count": 1, "remote_video_subscribed_count": 1, "remote_video_attached_count": 1, "remote_audio_published_count": 1, "remote_audio_subscribed_count": 1}),
+                ("remote_share_stopped_watching", {"auth": "logged_in", "sync": "syncing", "call": "connected", "active_room_encrypted": True, "remote_video_published_count": 1, "remote_video_subscribed_count": 0, "remote_video_attached_count": 0, "remote_audio_published_count": 1, "remote_audio_subscribed_count": 0}),
+                ("post_remote_share", {"auth": "logged_in", "sync": "syncing", "call": "connected", "active_room_encrypted": True, "remote_video_published_count": 0, "remote_video_subscribed_count": 0, "remote_video_attached_count": 0, "remote_audio_published_count": 0, "remote_audio_subscribed_count": 0}),
+                ("post_full_disconnect", {"auth": "logged_in", "sync": "syncing", "call": "idle"}),
+                ("app_shutdown", {"auth": "logged_in", "sync": "syncing", "call": "idle", "shutting_down": True}),
+            ]
+            for name, st in seq:
+                if not phase_matches_state(name, st, completed):
+                    return False
+                if name == "remote_share_stopped_watching":
+                    audio_still_sub = dict(st, remote_audio_subscribed_count=1)
+                    if phase_matches_state(name, audio_still_sub, completed):
+                        return False
+                completed.add(name)
+            return True
+
+        check(
+            "auto 11-phase predicates: stopped_watching requires video+audio unsub while still published",
+            _replay_phase_matches,
+            True,
+        )
+
+        # Flicker resets debounce timer.
+        flicker_file = auto_dir / "flicker.jsonl"
+        flicker_tailer = PerfStateTailer(flicker_file, primary_pid=303)
+        flicker_clock = [0.0]
+        flicker_steps = [
+            (0.0, _ev(303, auth="logged_out")),
+            (1.0, _ev(303, auth="discovering")),
+            (1.5, _ev(303, auth="logged_out")),
+            (2.5, None),
+            (3.1, None),
+        ]
+        flicker_idx = [0]
+
+        def _flicker_sleep(dt_s: float) -> None:
+            flicker_clock[0] += dt_s
+            while flicker_idx[0] < len(flicker_steps) and flicker_clock[0] >= flicker_steps[flicker_idx[0]][0]:
+                payload = flicker_steps[flicker_idx[0]][1]
+                if payload:
+                    with flicker_file.open("a", encoding="utf-8") as fh:
+                        fh.write(payload)
+                flicker_idx[0] += 1
+
+        _flicker_sleep(0.0)
+        flicker_res = wait_for_phase_auto(
+            PHASE_BY_NAME["logged_out_idle"],
+            flicker_tailer,
+            303,
+            None,
+            set(),
+            set(),
+            debounce_s=1.5,
+            poll_interval_s=0.5,
+            _clock_fn=lambda: flicker_clock[0],
+            _sleep_fn=_flicker_sleep,
+            _is_alive_fn=lambda _p, _pr: (True, None),
+            _key_poll_fn=lambda _t: None,
+            _emit_status=False,
+        )
+        check(
+            "auto debounce: flicker resets timer until state stays stable 1.5s",
+            lambda: (flicker_res[0], flicker_clock[0] >= 3.0),
+            ("ready", True),
+        )
+
+        # Fallback when no state file arrives inside startup grace window.
+        missing_tailer = PerfStateTailer(auto_dir / "missing.jsonl", primary_pid=404)
+        fb_clock = [0.0]
+        fb_res = wait_for_phase_auto(
+            PHASE_BY_NAME["logged_out_idle"],
+            missing_tailer,
+            404,
+            None,
+            set(),
+            set(),
+            startup_grace_s=2.0,
+            poll_interval_s=0.5,
+            allow_startup_fallback=True,
+            _clock_fn=lambda: fb_clock[0],
+            _sleep_fn=lambda dt_s: fb_clock.__setitem__(0, fb_clock[0] + dt_s),
+            _is_alive_fn=lambda _p, _pr: (True, None),
+            _key_poll_fn=lambda _t: None,
+            _emit_status=False,
+        )
+        check(
+            "auto fallback: missing telemetry falls back to manual after grace window",
+            lambda: fb_res,
+            ("fallback_manual", None),
+        )
+
+        # Early process exit/crash surfaces exited cleanly with last observed state.
+        crash_file = auto_dir / "crash.jsonl"
+        crash_file.write_text(_ev(505, auth="logged_in", sync="connecting"), encoding="utf-8")
+        crash_tailer = PerfStateTailer(crash_file, primary_pid=505)
+        crash_res = wait_for_phase_auto(
+            PHASE_BY_NAME["logged_in_idle"],
+            crash_tailer,
+            505,
+            None,
+            set(),
+            set(),
+            poll_interval_s=0.1,
+            _is_alive_fn=lambda _p, _pr: (False, 139),
+            _key_poll_fn=lambda _t: None,
+            _emit_status=False,
+        )
+        check(
+            "auto crash: early exit reports exited code and retains last state",
+            lambda: (crash_res, crash_tailer.latest_state.get("sync") if crash_tailer.latest_state else None),
+            (("exited", 139), "connecting"),
+        )
+
+        # Peer env strips RATRIX_PERF_STATE_FILE even when caller sets it.
+        prev_outer_env = os.environ.get(PERF_STATE_FILE_ENV)
+        os.environ[PERF_STATE_FILE_ENV] = "/tmp/outer-state.jsonl"
+        try:
+            peer_envs_seen: List[Dict[str, str]] = []
+
+            def _capture_env_launch(binary: str, store_dir: Optional[str], extra_args: Sequence[str], *, env_override: Optional[Dict[str, str]] = None) -> Tuple[Any, Path]:
+                peer_envs_seen.append(dict(env_override or {}))
+                return _FakeProc(8000 + len(peer_envs_seen)), Path("/bin/true")
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                run_capture(
+                    parse_args([
+                        "--launch", "/bin/true",
+                        "--local-stack",
+                        "--manual",
+                        "--output-dir", str(Path(td) / "peer-strip-out"),
+                        "--skip-phases",
+                        "logged_out_idle,logged_in_idle,voice_call_encrypted,post_voice_call,local_share_1080p60,post_local_share,post_remote_share,post_full_disconnect,app_shutdown",
+                    ]),
+                    _stack_factory=lambda: _FakeStack(),
+                    _launch_fn=_capture_env_launch,
+                    _xdg_factory=lambda pref: (Path(tempfile.mkdtemp(prefix=pref, dir=td)), {"RATRIX_STORE_DIR": str(Path(td) / f"{pref}store")}),
+                    _sample_phase_fn=lambda **_kw: _make_synthetic_phase(),
+                    _shutdown_phase_fn=lambda *_a, **_kw: {"status": "skipped"},
+                    _provenance_fn=lambda **kw: {
+                        "version": "test",
+                        "binary_path": str(kw.get("binary_path")),
+                        "attach_mode": kw.get("attach_mode"),
+                        "local_stack": kw.get("local_stack"),
+                        "peer_on_same_host": kw.get("peer_on_same_host"),
+                    },
+                )
+            check(
+                "peer env: strips RATRIX_PERF_STATE_FILE from Phase 7 @bob peer",
+                lambda: len(peer_envs_seen) == 2 and PERF_STATE_FILE_ENV not in peer_envs_seen[1],
+                True,
+            )
+        finally:
+            if prev_outer_env is None:
+                os.environ.pop(PERF_STATE_FILE_ENV, None)
+            else:
+                os.environ[PERF_STATE_FILE_ENV] = prev_outer_env
+
+        # Clean file-cache RSS downgrade vs legacy v0.4.2 vs true dirty/PSS leak.
+        cmp_base = _make_synthetic_report("base", idle_rss=200.0)
+        cmp_base["phases"]["logged_in_idle"]["pss_mb"] = {"avg": 130.0, "max": 132.0, "end": 130.0}
+        cmp_base["phases"]["logged_in_idle"]["pss_file_mb"] = {"end": 30.0}
+
+        cmp_file_cache = _make_synthetic_report("file-cache", idle_rss=240.0)
+        cmp_file_cache["phases"]["logged_in_idle"]["pss_mb"] = {"avg": 140.0, "max": 142.0, "end": 140.0}
+        cmp_file_cache["phases"]["logged_in_idle"]["pss_file_mb"] = {"end": 65.0}
+        fc_diff = compare_reports(cmp_base, cmp_file_cache)
+        fc_row = next(r for r in fc_diff["rows"] if r["section"] == "logged_in_idle" and r["metric"] == "rss_mb.end")
+        check(
+            "compare: clean file-cache-only RSS jump downgrades to WARN (file-cache-only)",
+            lambda: (fc_row["status"], fc_row.get("note"), fc_diff["overall"]),
+            ("WARN", "file-cache-only", "WARN"),
+        )
+
+        # Legacy v0.4.2-shaped base without smaps_rollup extra keys keeps strict REGRESSION.
+        cmp_legacy = _make_synthetic_report("v0.4.2", idle_rss=200.0)
+        del cmp_legacy["phases"]["logged_in_idle"]["pss_mb"]
+        del cmp_legacy["phases"]["logged_in_idle"]["pss_file_mb"]
+        leg_diff = compare_reports(cmp_legacy, cmp_file_cache)
+        leg_row = next(r for r in leg_diff["rows"] if r["section"] == "logged_in_idle" and r["metric"] == "rss_mb.end")
+        check(
+            "compare: legacy v0.4.2-shaped report keeps strict RSS REGRESSION",
+            lambda: (leg_row["status"], leg_diff["overall"]),
+            ("REGRESSION", "REGRESSION"),
+        )
+
+        # Real private_dirty_mb leak stays REGRESSION even if pss_file_mb grew.
+        cmp_dirty = _make_synthetic_report("dirty-leak", idle_rss=240.0)
+        cmp_dirty["phases"]["logged_in_idle"]["private_dirty_mb"] = {"avg": 90.0, "max": 91.0, "end": 90.0}
+        cmp_dirty["phases"]["logged_in_idle"]["pss_mb"] = {"avg": 140.0, "max": 142.0, "end": 140.0}
+        cmp_dirty["phases"]["logged_in_idle"]["pss_file_mb"] = {"end": 70.0}
+        dirty_diff = compare_reports(cmp_base, cmp_dirty)
+        dirty_row = next(r for r in dirty_diff["rows"] if r["section"] == "logged_in_idle" and r["metric"] == "rss_mb.end")
+        check(
+            "compare: real private_dirty_mb leak keeps RSS REGRESSION",
+            lambda: (dirty_row["status"], dirty_diff["overall"]),
+            ("REGRESSION", "REGRESSION"),
+        )
+
+        # Real pss_mb jump exceeding both abs and pct thresholds stays REGRESSION.
+        cmp_pss = _make_synthetic_report("pss-leak", idle_rss=240.0)
+        cmp_pss["phases"]["logged_in_idle"]["pss_mb"] = {"avg": 165.0, "max": 166.0, "end": 165.0}
+        cmp_pss["phases"]["logged_in_idle"]["pss_file_mb"] = {"end": 70.0}
+        pss_diff = compare_reports(cmp_base, cmp_pss)
+        pss_row = next(r for r in pss_diff["rows"] if r["section"] == "logged_in_idle" and r["metric"] == "rss_mb.end")
+        check(
+            "compare: real pss_mb jump keeps RSS REGRESSION",
+            lambda: (pss_row["status"], pss_diff["overall"]),
+            ("REGRESSION", "REGRESSION"),
+        )
+
+        # Missing remote_share_stopped_watching in v0.4.2-shaped base renders N/A cleanly (no regression).
+        cmp_with_sw = _make_synthetic_report("v0.4.5", idle_rss=200.0)
+        cmp_with_sw["phases"]["remote_share_stopped_watching"] = _make_synthetic_phase(rss_avg=205.0)
+        cmp_without_sw = _make_synthetic_report("v0.4.2", idle_rss=200.0)
+        sw_diff = compare_reports(cmp_without_sw, cmp_with_sw)
+        sw_rows = [r for r in sw_diff["rows"] if r["section"] == "remote_share_stopped_watching"]
+        check(
+            "compare: missing remote_share_stopped_watching in legacy base is N/A without regression",
+            lambda: (len(sw_rows) == 1, sw_rows[0]["status"], sw_rows[0].get("note"), sw_diff["overall"]),
+            (True, "N/A", "missing-in-base", "PASS"),
         )
 
     failed = [(name, detail) for name, ok, detail in results if not ok]

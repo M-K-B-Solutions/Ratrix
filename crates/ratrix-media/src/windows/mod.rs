@@ -7,9 +7,11 @@ pub mod ptt;
 pub mod wasapi_capture;
 pub(crate) mod wasapi_voice_note;
 pub mod wgc;
+pub mod window_ops;
 
 pub use audio_watch::start_audio_device_watcher;
-pub use probe::WindowsHardwareProbe;
+pub use probe::{get_default_communications_endpoint_name, WindowsHardwareProbe};
 pub use ptt::WindowsGlobalPtt;
 pub use wasapi_capture::WindowsAppAudioCapture;
 pub use wgc::WindowsScreenCapture;
+pub use window_ops::set_win32_window_always_on_top;

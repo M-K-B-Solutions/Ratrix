@@ -19,8 +19,9 @@ use crate::{
     desktop_bridge::DesktopCommand,
     rtc_bridge::{
         dbfs_to_meter_fraction, filter_visible_audio_devices, format_ui_gpu_display_name,
-        RtcViewCommand, UiAudioDeviceInfo, UiEncoderBackend, UiPttConfig, UiRtcState,
-        UiVoiceInputMode, UiVoiceProfile,
+        should_warn_double_noise_suppression, should_warn_dummy_output, RtcViewCommand,
+        UiAudioDeviceInfo, UiEncoderBackend, UiPttConfig, UiRtcState, UiVoiceInputMode,
+        UiVoiceProfile,
     },
     shell::{RatrixShell, UpdateUiCommand},
     style::{
@@ -945,6 +946,101 @@ fn render_graphics_encoding_tab(shell: &RatrixShell, cx: &mut Context<RatrixShel
         ));
     }
 
+    let auto_watch = shell.rtc_state().auto_watch_screenshares;
+    let auto_watch_row = div()
+        .id("settings-auto-watch-screenshares-toggle")
+        .cursor_pointer()
+        .px(px(spacing::SPACE_3))
+        .py(px(spacing::SPACE_2))
+        .bg(mono_rgb(palette::BG_BASE))
+        .border_1()
+        .border_color(mono_rgb(if auto_watch {
+            palette::PURE_WHITE
+        } else {
+            palette::BORDER_SUBTLE
+        }))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(spacing::SPACE_3))
+        .hover(|s| s.border_color(mono_rgb(palette::BORDER_BRIGHT)))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.dispatch_rtc(RtcViewCommand::SetAutoWatchScreenshares(!auto_watch));
+            cx.notify();
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_1()
+                        .border_color(mono_rgb(if auto_watch {
+                            palette::PURE_WHITE
+                        } else {
+                            palette::BORDER_STRONG
+                        }))
+                        .bg(mono_rgb(if auto_watch {
+                            palette::PURE_WHITE
+                        } else {
+                            palette::BG_VOID
+                        }))
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(mono_rgb(palette::INVERT_FG))
+                        .when(auto_watch, |box_el| box_el.child("x")),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .font_family(typography::FONT_UI_SANS)
+                                .text_size(px(typography::TEXT_SM))
+                                .text_color(mono_rgb(if auto_watch {
+                                    palette::PURE_WHITE
+                                } else {
+                                    palette::TEXT_SECONDARY
+                                }))
+                                .child("Auto-watch incoming screenshares"),
+                        )
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child("When off, incoming video and stream audio stay unsubscribed until you click Watch Stream."),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .font_family(typography::FONT_TABULAR_MONO)
+                .text_size(px(typography::TEXT_2XS))
+                .font_weight(FontWeight::BOLD)
+                .text_color(mono_rgb(if auto_watch {
+                    palette::PURE_WHITE
+                } else {
+                    palette::TEXT_MUTED
+                }))
+                .child(if auto_watch { "[ON]" } else { "[OFF]" }),
+        );
+
     div()
         .flex()
         .flex_col()
@@ -979,6 +1075,17 @@ fn render_graphics_encoding_tab(shell: &RatrixShell, cx: &mut Context<RatrixShel
                     "Default Screenshare Encoder (Host Probed)",
                 )))
                 .children(encoder_cards),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .pb(px(spacing::SPACE_2))
+                        .child(mono_section_overline("Incoming Screenshares")),
+                )
+                .child(auto_watch_row),
         )
         .into_any_element()
 }
@@ -1193,26 +1300,33 @@ fn render_default_encoder_card(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_audio_device_selector(
     section_title: &'static str,
     id_prefix: &'static str,
     devices: &[&UiAudioDeviceInfo],
+    default_target: Option<&UiAudioDeviceInfo>,
     selected_name: Option<&str>,
     is_input: bool,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let default_selected = selected_name.is_none();
-    let default_target_name = devices
-        .iter()
-        .find(|d| d.is_default)
-        .map(|d| d.name.as_str());
+    let default_title = match default_target {
+        Some(dev) => format!("System Default ({})", dev.name),
+        None => "System Default".to_owned(),
+    };
+    let default_subtitle = match default_target {
+        Some(dev) if dev.is_virtual => Some("Follows OS default · VIRTUAL".to_owned()),
+        _ => Some("Follows OS default".to_owned()),
+    };
 
     let mut rows: Vec<AnyElement> = vec![render_audio_device_row(
         format!("{id_prefix}-default"),
-        "System Default".to_owned(),
-        default_target_name.map(|n| format!("Follows OS default ({n})")),
+        default_title,
+        default_subtitle,
         default_selected,
         false,
+        None,
         None,
         is_input,
         cx,
@@ -1235,6 +1349,7 @@ fn render_audio_device_selector(
             subtitle,
             is_selected,
             dev.is_default,
+            Some(dev.is_virtual),
             Some(dev.name.clone()),
             is_input,
             cx,
@@ -1248,6 +1363,7 @@ fn render_audio_device_selector(
             Some("Saved device unavailable — falls back to System Default".to_owned()),
             true,
             false,
+            None,
             Some(saved.to_owned()),
             is_input,
             cx,
@@ -1284,6 +1400,7 @@ fn render_audio_device_row(
     subtitle: Option<String>,
     is_selected: bool,
     is_os_default: bool,
+    is_virtual: Option<bool>,
     device_value: Option<String>,
     is_input: bool,
     cx: &mut Context<RatrixShell>,
@@ -1354,9 +1471,26 @@ fn render_audio_device_row(
                         .flex_shrink_0()
                         .items_center()
                         .gap(px(spacing::SPACE_1))
+                        .when_some(is_virtual, |row, virt| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(spacing::SPACE_1))
+                                    .bg(mono_rgb(palette::BG_BASE))
+                                    .border_1()
+                                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .child(if virt { "[VIRTUAL]" } else { "[HARDWARE]" }),
+                            )
+                        })
                         .when(is_os_default && !is_selected, |row| {
                             row.child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .px(px(spacing::SPACE_1))
                                     .bg(mono_rgb(palette::BG_BASE))
                                     .text_color(mono_rgb(palette::TEXT_MUTED))
@@ -1367,6 +1501,8 @@ fn render_audio_device_row(
                         })
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .px(px(spacing::SPACE_2))
                                 .py(px(spacing::SPACE_MICRO))
                                 .bg(mono_rgb(if is_selected {
@@ -1426,10 +1562,13 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
             .len()
             .saturating_sub(visible_outputs.len());
 
+    let default_input_target = rtc.hardware.audio_inputs.iter().find(|d| d.is_default);
+    let default_output_target = rtc.hardware.audio_outputs.iter().find(|d| d.is_default);
     let input_selector = render_audio_device_selector(
         "Input Device (Microphone)",
         "settings-audio-in",
         &visible_inputs,
+        default_input_target,
         rtc.selected_audio_input.as_deref(),
         true,
         cx,
@@ -1438,9 +1577,19 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
         "Output Device (Speakers / Headset)",
         "settings-audio-out",
         &visible_outputs,
+        default_output_target,
         rtc.selected_audio_output.as_deref(),
         false,
         cx,
+    );
+    let dummy_output_warning = should_warn_dummy_output(
+        &rtc.hardware.audio_outputs,
+        rtc.selected_audio_output.as_deref(),
+    );
+    let double_ns_mic = should_warn_double_noise_suppression(
+        &rtc.hardware.audio_inputs,
+        rtc.selected_audio_input.as_deref(),
+        rtc.noise_suppression_enabled,
     );
 
     let raw_alsa_label = if hidden_alsa_count > 0 {
@@ -1949,6 +2098,7 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
         .flex()
         .items_center()
         .justify_between()
+        .gap(px(spacing::SPACE_3))
         .hover(|s| s.border_color(mono_rgb(palette::BORDER_BRIGHT)))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.dispatch_rtc(RtcViewCommand::SetNoiseSuppressionEnabled(!ns_enabled));
@@ -1956,11 +2106,14 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
         }))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap(px(spacing::SPACE_2))
                 .child(
                     div()
+                        .flex_shrink_0()
                         .w(px(14.0))
                         .h(px(14.0))
                         .flex()
@@ -1985,6 +2138,8 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .child(
@@ -2009,6 +2164,8 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
         )
         .child(
             div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .font_family(typography::FONT_TABULAR_MONO)
                 .text_size(px(typography::TEXT_2XS))
                 .font_weight(FontWeight::BOLD)
@@ -2128,7 +2285,53 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
         .flex_col()
         .gap(px(spacing::SPACE_4))
         .child(input_selector)
+        .when_some(rtc.mic_unavailable_warning.clone(), |col, msg| {
+            col.child(
+                div()
+                    .px(px(spacing::SPACE_3))
+                    .py(px(spacing::SPACE_2))
+                    .bg(semantic_rgb(semantic::WARN_BG))
+                    .border_1()
+                    .border_color(semantic_rgb(semantic::WARN_BORDER))
+                    .flex()
+                    .items_center()
+                    .gap(px(spacing::SPACE_2))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(semantic_rgb(semantic::WARN_FG))
+                            .child("[NO MIC]"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                            .child(SharedString::from(msg)),
+                    ),
+            )
+        })
         .child(output_selector)
+        .when(dummy_output_warning, |col| {
+            col.child(
+                div()
+                    .px(px(spacing::SPACE_3))
+                    .py(px(spacing::SPACE_2))
+                    .bg(semantic_rgb(semantic::WARN_BG))
+                    .border_1()
+                    .border_color(semantic_rgb(semantic::WARN_BORDER))
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_2XS))
+                    .text_color(semantic_rgb(semantic::WARN_FG))
+                    .child("Dummy Output / null sink detected — check PipeWire or audio driver."),
+            )
+        })
         .child(raw_alsa_toggle)
         .child(
             div()
@@ -2142,6 +2345,41 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                 .children(profile_cards),
         )
         .child(noise_suppression_row)
+        .when_some(double_ns_mic, |col, mic_name| {
+            col.child(
+                div()
+                    .px(px(spacing::SPACE_3))
+                    .py(px(spacing::SPACE_2))
+                    .bg(semantic_rgb(semantic::WARN_BG))
+                    .border_1()
+                    .border_color(semantic_rgb(semantic::WARN_BORDER))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(spacing::SPACE_3))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(semantic_rgb(semantic::WARN_FG))
+                            .child(format!(
+                                "Virtual mic detected ({mic_name}) — built-in RNNoise may double-process voice."
+                            )),
+                    )
+                    .child(
+                        mono_ghost_button("settings-audio-disable-double-ns", "TURN OFF")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.dispatch_rtc(RtcViewCommand::SetNoiseSuppressionEnabled(
+                                    false,
+                                ));
+                            })),
+                    ),
+            )
+        })
         .child(mic_gain_row)
         .child(
             div()
@@ -2197,9 +2435,11 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(spacing::SPACE_2))
+                .gap(px(spacing::SPACE_3))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .font_family(typography::FONT_UI_SANS)
                         .text_size(px(typography::TEXT_SM))
                         .text_color(mono_rgb(palette::TEXT_SECONDARY))
@@ -2210,6 +2450,8 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                         "settings-audio-reset-defaults",
                         "[RESET AUDIO DEFAULTS]",
                     )
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .on_click(cx.listener(|this, _, _, cx| {
                         let default_trigger = UiPttConfig::default().preferred_trigger;
                         this.ptt_shortcut_input
@@ -2994,9 +3236,11 @@ fn render_privacy_cache_section(
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(spacing::SPACE_2))
+                        .gap(px(spacing::SPACE_3))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .font_family(typography::FONT_TABULAR_MONO)
                                 .text_size(px(typography::TEXT_SM))
                                 .font_weight(FontWeight::BOLD)
@@ -3009,6 +3253,8 @@ fn render_privacy_cache_section(
                                 toggle_label,
                                 ram_only_effective,
                             )
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .when(!forced_ram_only, |btn| {
                                 btn.on_click(cx.listener(move |this, _, _, _| {
                                     this.dispatch(CoreCommand::SetPrivateCacheMode(next_mode));
@@ -3038,8 +3284,11 @@ fn render_privacy_cache_section(
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap(px(spacing::SPACE_3))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .font_family(typography::FONT_TABULAR_MONO)
                                 .text_size(px(typography::TEXT_XS))
                                 .text_color(mono_rgb(palette::TEXT_MUTED))
@@ -3047,6 +3296,8 @@ fn render_privacy_cache_section(
                         )
                         .child(
                             mono_ghost_button("settings-wipe-private-cache", "Wipe Private Cache")
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.wipe_private_cache(window, cx);
                                 })),

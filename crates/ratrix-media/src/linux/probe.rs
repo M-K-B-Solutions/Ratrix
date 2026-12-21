@@ -7,7 +7,7 @@
 //! driver API versions do not reflect GPU silicon capabilities (Turing/Ampere lack AV1 NVENC).
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
     ffi::{c_int, c_uint, c_void},
     fs::{self, File},
@@ -19,15 +19,18 @@ use std::{
 
 use ash::vk;
 use pipewire as pw;
+use pw::metadata::{Metadata, MetadataListener};
 
 use crate::{
     hardware::{
         encoder_tradeoff_description, format_gpu_display_name, format_nvenc_display_name,
-        normalize_audio_devices, software_fallback_encoder, AudioDeviceDirection, AudioDeviceInfo,
-        EncoderBackend, EncoderCapability, GpuClass, GpuInfo, GpuVendor, HardwareCapabilities,
-        VideoCodec,
+        is_monitor_audio_device, is_virtual_audio_device_hint, normalize_audio_devices,
+        software_fallback_encoder, AudioDeviceDirection, AudioDeviceInfo, EncoderBackend,
+        EncoderCapability, GpuClass, GpuInfo, GpuVendor, HardwareCapabilities, VideoCodec,
     },
-    linux::pipewire_capture::ensure_pipewire_init,
+    linux::{
+        audio_watch::parse_pipewire_default_metadata_name, pipewire_capture::ensure_pipewire_init,
+    },
     traits::HardwareProbe,
 };
 
@@ -69,10 +72,79 @@ impl HardwareProbe for LinuxHardwareProbe {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ProbedPipewireNode {
+    direction: AudioDeviceDirection,
+    display_name: String,
+    node_name: String,
+}
+
+#[derive(Debug, Default)]
+struct ProbedPipewireDefaults {
+    effective_source: Option<String>,
+    effective_sink: Option<String>,
+    configured_source: Option<String>,
+    configured_sink: Option<String>,
+}
+
+fn finalize_probed_pipewire_devices(
+    nodes: Vec<ProbedPipewireNode>,
+    defaults: &ProbedPipewireDefaults,
+) -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>) {
+    if defaults.configured_source.is_some()
+        && defaults.configured_source != defaults.effective_source
+    {
+        tracing::debug!(
+            effective = ?defaults.effective_source,
+            configured = ?defaults.configured_source,
+            "PipeWire default.audio.source differs from default.configured.audio.source"
+        );
+    }
+    if defaults.configured_sink.is_some() && defaults.configured_sink != defaults.effective_sink {
+        tracing::debug!(
+            effective = ?defaults.effective_sink,
+            configured = ?defaults.configured_sink,
+            "PipeWire default.audio.sink differs from default.configured.audio.sink"
+        );
+    }
+
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    for node in nodes {
+        if node.direction == AudioDeviceDirection::Input
+            && is_monitor_audio_device(&node.display_name, Some(&node.node_name))
+        {
+            continue;
+        }
+        let default_node = match node.direction {
+            AudioDeviceDirection::Input => defaults.effective_source.as_deref(),
+            AudioDeviceDirection::Output => defaults.effective_sink.as_deref(),
+        };
+        let is_default = default_node.is_some_and(|def| def.eq_ignore_ascii_case(&node.node_name));
+        let is_virtual = is_virtual_audio_device_hint(&node.display_name, Some(&node.node_name));
+        let info = AudioDeviceInfo {
+            name: node.display_name,
+            direction: node.direction,
+            is_default,
+            node_name: Some(node.node_name),
+            is_virtual,
+        };
+        match node.direction {
+            AudioDeviceDirection::Input => inputs.push(info),
+            AudioDeviceDirection::Output => outputs.push(info),
+        }
+    }
+    (
+        normalize_audio_devices(inputs),
+        normalize_audio_devices(outputs),
+    )
+}
+
 /// Probes available PipeWire `Audio/Source` (microphones) and `Audio/Sink` (speakers/headsets)
-/// endpoints via a short bounded registry roundtrip. Degrades cleanly to empty lists if PipeWire
-/// is unavailable (e.g. headless CI).
-fn probe_pipewire_audio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>) {
+/// endpoints along with live `default.audio.source` / `default.audio.sink` metadata via a short
+/// bounded registry roundtrip. Suspended nodes remain selectable; degrades cleanly to empty lists
+/// if PipeWire is unavailable (e.g. headless CI).
+pub fn probe_pipewire_audio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>) {
     ensure_pipewire_init();
 
     let Ok(mainloop) = pw::main_loop::MainLoopRc::new(None) else {
@@ -84,19 +156,23 @@ fn probe_pipewire_audio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>
     let Ok(core) = context.connect_rc(None) else {
         return (Vec::new(), Vec::new());
     };
-    let Ok(registry) = core.get_registry() else {
+    let Ok(registry) = core.get_registry_rc() else {
         return (Vec::new(), Vec::new());
     };
 
-    let inputs: Rc<RefCell<Vec<AudioDeviceInfo>>> = Rc::new(RefCell::new(Vec::new()));
-    let outputs: Rc<RefCell<Vec<AudioDeviceInfo>>> = Rc::new(RefCell::new(Vec::new()));
+    let nodes: Rc<RefCell<Vec<ProbedPipewireNode>>> = Rc::new(RefCell::new(Vec::new()));
+    let defaults: Rc<RefCell<ProbedPipewireDefaults>> =
+        Rc::new(RefCell::new(ProbedPipewireDefaults::default()));
+    let metadata_proxies: Rc<RefCell<Vec<(Metadata, MetadataListener)>>> =
+        Rc::new(RefCell::new(Vec::new()));
 
-    let pending = core.sync(0).ok();
+    let pending = Rc::new(Cell::new(None));
+    let pending_done = Rc::clone(&pending);
     let ml_done = mainloop.clone();
     let _core_listener = core
         .add_listener_local()
         .done(move |id, seq| {
-            if Some(seq) == pending && id == pw::core::PW_ID_CORE {
+            if Some(seq) == pending_done.get() && id == pw::core::PW_ID_CORE {
                 ml_done.quit();
             }
         })
@@ -106,49 +182,95 @@ fn probe_pipewire_audio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>
     let timer = mainloop.loop_().add_timer(move |_| ml_timeout.quit());
     let _ = timer.update_timer(Some(Duration::from_millis(250)), None);
 
-    let inputs_reg = Rc::clone(&inputs);
-    let outputs_reg = Rc::clone(&outputs);
+    let nodes_reg = Rc::clone(&nodes);
+    let defaults_reg = Rc::clone(&defaults);
+    let registry_bind = registry.clone();
+    let core_sync = core.clone();
+    let pending_bind = Rc::clone(&pending);
+    let metadata_proxies_reg = Rc::clone(&metadata_proxies);
     let _reg_listener = registry
         .add_listener_local()
-        .global(move |global| {
-            if global.type_ != pw::types::ObjectType::Node {
-                return;
+        .global(move |global| match global.type_ {
+            pw::types::ObjectType::Metadata => {
+                let Some(props) = global.props.as_ref() else {
+                    return;
+                };
+                if props.get("metadata.name") != Some("default") {
+                    return;
+                }
+                let Ok(metadata) = registry_bind.bind::<Metadata, _>(global) else {
+                    return;
+                };
+                let defaults_meta = Rc::clone(&defaults_reg);
+                let listener = metadata
+                    .add_listener_local()
+                    .property(move |_subject, key, _type_, value| {
+                        let Some(node_name) = value.and_then(parse_pipewire_default_metadata_name)
+                        else {
+                            return 0;
+                        };
+                        let mut defs = defaults_meta.borrow_mut();
+                        match key {
+                            Some("default.audio.source") => defs.effective_source = Some(node_name),
+                            Some("default.audio.sink") => defs.effective_sink = Some(node_name),
+                            Some("default.configured.audio.source") => {
+                                defs.configured_source = Some(node_name)
+                            }
+                            Some("default.configured.audio.sink") => {
+                                defs.configured_sink = Some(node_name)
+                            }
+                            _ => {}
+                        }
+                        0
+                    })
+                    .register();
+                metadata_proxies_reg.borrow_mut().push((metadata, listener));
+                if let Ok(seq) = core_sync.sync(0) {
+                    pending_bind.set(Some(seq));
+                }
             }
-            let Some(props) = global.props.as_ref() else {
-                return;
-            };
-            let media_class = props.get("media.class").unwrap_or("");
-            let direction = match media_class {
-                "Audio/Source" | "Audio/Source/Virtual" => AudioDeviceDirection::Input,
-                "Audio/Sink" => AudioDeviceDirection::Output,
-                _ => return,
-            };
-            let raw_name = props
-                .get("node.description")
-                .or_else(|| props.get("node.nick"))
-                .or_else(|| props.get("node.name"))
-                .unwrap_or("")
-                .trim();
-            if raw_name.is_empty() {
-                return;
+            pw::types::ObjectType::Node => {
+                let Some(props) = global.props.as_ref() else {
+                    return;
+                };
+                let media_class = props.get("media.class").unwrap_or("");
+                let direction = match media_class {
+                    "Audio/Source" | "Audio/Source/Virtual" => AudioDeviceDirection::Input,
+                    "Audio/Sink" => AudioDeviceDirection::Output,
+                    _ => return,
+                };
+                // Keep Suspended PipeWire nodes selectable; WirePlumber resumes them on connect.
+                let node_name = props.get("node.name").unwrap_or("").trim();
+                let raw_name = props
+                    .get("node.description")
+                    .or_else(|| props.get("node.nick"))
+                    .or(Some(node_name))
+                    .unwrap_or("")
+                    .trim();
+                if raw_name.is_empty() {
+                    return;
+                }
+                let stable_node_name = if node_name.is_empty() {
+                    raw_name
+                } else {
+                    node_name
+                };
+                nodes_reg.borrow_mut().push(ProbedPipewireNode {
+                    direction,
+                    display_name: raw_name.to_owned(),
+                    node_name: stable_node_name.to_owned(),
+                });
             }
-            let entry = AudioDeviceInfo {
-                name: raw_name.to_owned(),
-                direction,
-                is_default: false,
-            };
-            match direction {
-                AudioDeviceDirection::Input => inputs_reg.borrow_mut().push(entry),
-                AudioDeviceDirection::Output => outputs_reg.borrow_mut().push(entry),
-            }
+            _ => {}
         })
         .register();
 
+    pending.set(core.sync(0).ok());
     mainloop.run();
 
-    let in_list = normalize_audio_devices(inputs.borrow().clone());
-    let out_list = normalize_audio_devices(outputs.borrow().clone());
-    (in_list, out_list)
+    let collected_nodes = nodes.borrow().clone();
+    let collected_defaults = defaults.borrow();
+    finalize_probed_pipewire_devices(collected_nodes, &collected_defaults)
 }
 
 #[derive(Debug, Clone)]
@@ -668,5 +790,77 @@ mod tests {
             device_local_vram_bytes(&mem_props),
             (4 * 1024 + 256) * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn finalize_probed_pipewire_devices_uses_effective_default_and_metadata() {
+        let nodes = vec![
+            ProbedPipewireNode {
+                direction: AudioDeviceDirection::Input,
+                display_name: "EasyEffects Source".to_owned(),
+                node_name: "easyeffects_source".to_owned(),
+            },
+            // Suspended hardware node remains selectable even when not the active default.
+            ProbedPipewireNode {
+                direction: AudioDeviceDirection::Input,
+                display_name: "USB Studio Mic (Suspended)".to_owned(),
+                node_name: "alsa_input.usb-studio-mic".to_owned(),
+            },
+            ProbedPipewireNode {
+                direction: AudioDeviceDirection::Input,
+                display_name: "Monitor of Built-in Audio".to_owned(),
+                node_name: "alsa_output.pci.analog-stereo.monitor".to_owned(),
+            },
+            ProbedPipewireNode {
+                direction: AudioDeviceDirection::Output,
+                display_name: "Dummy Output".to_owned(),
+                node_name: "auto_null".to_owned(),
+            },
+            ProbedPipewireNode {
+                direction: AudioDeviceDirection::Output,
+                display_name: "Headphones".to_owned(),
+                node_name: "alsa_output.headphones".to_owned(),
+            },
+        ];
+        let defaults = ProbedPipewireDefaults {
+            effective_source: Some("easyeffects_source".to_owned()),
+            configured_source: Some("alsa_input.usb-studio-mic".to_owned()),
+            effective_sink: Some("alsa_output.headphones".to_owned()),
+            configured_sink: Some("auto_null".to_owned()),
+        };
+
+        let (inputs, outputs) = finalize_probed_pipewire_devices(nodes, &defaults);
+
+        assert_eq!(inputs.len(), 2, "monitor pseudo-source must be filtered");
+        let ee = inputs
+            .iter()
+            .find(|d| d.node_name.as_deref() == Some("easyeffects_source"))
+            .expect("EasyEffects Source should be kept");
+        assert!(ee.is_default, "effective default.audio.source must win");
+        assert!(ee.is_virtual, "EasyEffects Source must be flagged virtual");
+
+        let usb = inputs
+            .iter()
+            .find(|d| d.node_name.as_deref() == Some("alsa_input.usb-studio-mic"))
+            .expect("Suspended node should remain selectable");
+        assert!(
+            !usb.is_default,
+            "default.configured.audio.source must NOT override effective default"
+        );
+        assert!(!usb.is_virtual);
+
+        let dummy = outputs
+            .iter()
+            .find(|d| d.node_name.as_deref() == Some("auto_null"))
+            .expect("Dummy Output stays in outputs for warning UI");
+        assert!(dummy.is_virtual);
+        assert!(!dummy.is_default);
+
+        let hp = outputs
+            .iter()
+            .find(|d| d.node_name.as_deref() == Some("alsa_output.headphones"))
+            .expect("Headphones should be present");
+        assert!(hp.is_default, "effective default.audio.sink must win");
+        assert!(!hp.is_virtual);
     }
 }

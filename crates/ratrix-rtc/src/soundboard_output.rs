@@ -408,6 +408,196 @@ fn run_soundboard_io_thread(
     alive: Arc<AtomicBool>,
     init_tx: flume::Sender<Result<(), String>>,
 ) {
+    #[cfg(target_os = "linux")]
+    {
+        if run_soundboard_io_thread_pipewire(
+            &worker_rx,
+            preferred_output.clone(),
+            Arc::clone(&volume_bits),
+            Arc::clone(&deafened),
+            Arc::clone(&stop_flag),
+            Arc::clone(&alive),
+            &init_tx,
+        ) {
+            return;
+        }
+    }
+    run_soundboard_io_thread_cpal(
+        worker_rx,
+        preferred_output,
+        volume_bits,
+        deafened,
+        stop_flag,
+        alive,
+        init_tx,
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn run_soundboard_io_thread_pipewire(
+    worker_rx: &flume::Receiver<SoundboardWorkerCmd>,
+    preferred_output: Option<String>,
+    volume_bits: Arc<AtomicU32>,
+    deafened: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+    init_tx: &flume::Sender<Result<(), String>>,
+) -> bool {
+    let (mut cmd_prod, mut cmd_cons) = rtrb::RingBuffer::<SoundboardRtCmd>::new(CMD_RING_CAPACITY);
+    let (mut recycle_prod, mut recycle_cons) =
+        rtrb::RingBuffer::<Arc<DecodedSoundClip>>::new(RECYCLE_RING_CAPACITY);
+    let active_voices = Arc::new(AtomicUsize::new(0));
+    let active_voices_cb = Arc::clone(&active_voices);
+    let volume_cb = Arc::clone(&volume_bits);
+    let deaf_cb = Arc::clone(&deafened);
+    let mut engine = SoundboardMixerEngine::new();
+
+    let resolver: ratrix_media::linux::PwTargetResolver = Arc::new(move |_attempt| {
+        let req = preferred_output
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("System Default"))?;
+        let (_, outputs) = ratrix_media::linux::probe::probe_pipewire_audio_devices();
+        match ratrix_media::linux::resolve_pw_target_node_name(&outputs, Some(req)) {
+            ratrix_media::linux::PwTargetResolution::SystemDefault => None,
+            ratrix_media::linux::PwTargetResolution::Pinned(node_name) => Some(node_name),
+            ratrix_media::linux::PwTargetResolution::Missing(missing) => {
+                tracing::warn!(
+                    requested = %missing,
+                    "Pinned PipeWire soundboard output unavailable; falling back in memory to System Default"
+                );
+                None
+            }
+        }
+    });
+
+    let fill_pcm = Box::new(move |dst: &mut [f32]| {
+        // ZERO locks, ZERO heap allocations, ZERO deallocations on the audio thread.
+        while let Ok(cmd) = cmd_cons.pop() {
+            match cmd {
+                SoundboardRtCmd::Trigger { clip, sender_key } => {
+                    if let Some(evicted) = engine.trigger_voice(clip, sender_key) {
+                        let _ = recycle_prod.push(evicted);
+                    }
+                }
+                SoundboardRtCmd::MuteSender(sender_key) => {
+                    engine.mute_sender(sender_key, |clip| {
+                        let _ = recycle_prod.push(clip);
+                    });
+                }
+                SoundboardRtCmd::StopAll => {
+                    engine.stop_all(|clip| {
+                        let _ = recycle_prod.push(clip);
+                    });
+                }
+            }
+        }
+        let master_vol = f32::from_bits(volume_cb.load(Ordering::Relaxed));
+        let is_deaf = deaf_cb.load(Ordering::Relaxed);
+        engine.render_stereo_48k(dst, master_vol, is_deaf, |done| {
+            let _ = recycle_prod.push(done);
+        });
+        active_voices_cb.store(engine.active_voice_count(), Ordering::Relaxed);
+    });
+
+    let mut pw_handle = match ratrix_media::linux::start_pipewire_audio_output(
+        ratrix_media::linux::PwAudioRole::SoundboardOutput,
+        ratrix_media::AudioChannels::Stereo,
+        resolver,
+        fill_pcm,
+    ) {
+        Ok(h) => h,
+        Err(ratrix_media::linux::PwAudioOpenError::DaemonUnavailable(err)) => {
+            tracing::warn!(
+                %err,
+                "PipeWire daemon unavailable; falling back to cpal ALSA for soundboard output"
+            );
+            return false;
+        }
+        Err(ratrix_media::linux::PwAudioOpenError::DeviceError(err)) => {
+            let _ = init_tx.send(Err(err));
+            return true;
+        }
+    };
+
+    let _alive_guard = AliveExitGuard(alive);
+    let _ = init_tx.send(Ok(()));
+
+    let mut deferred_cmds: VecDeque<SoundboardRtCmd> = VecDeque::with_capacity(8);
+    let mut idle = IdlePauseTracker::default();
+    let mut paused = false;
+
+    while !stop_flag.load(Ordering::Acquire) && pw_handle.is_alive() {
+        let active = active_voices.load(Ordering::Relaxed);
+        if idle.observe(active, Instant::now()) {
+            if !paused && pw_handle.set_active(false).is_ok() {
+                paused = true;
+            }
+        } else {
+            paused = false;
+        }
+
+        drain_recycle_ring(&mut recycle_cons);
+        drain_deferred_cmds(&mut deferred_cmds, &mut cmd_prod);
+
+        let wait = if paused {
+            IDLE_POLL_INTERVAL
+        } else {
+            FEEDER_POLL_INTERVAL
+        };
+        let cmd = match worker_rx.recv_timeout(wait) {
+            Ok(cmd) => cmd,
+            Err(flume::RecvTimeoutError::Timeout) => continue,
+            Err(flume::RecvTimeoutError::Disconnected) => break,
+        };
+
+        drain_recycle_ring(&mut recycle_cons);
+        let is_play = matches!(cmd, SoundboardWorkerCmd::Play { .. });
+        let rt_cmd = match cmd {
+            SoundboardWorkerCmd::Play { clip, sender_key } => {
+                SoundboardRtCmd::Trigger { clip, sender_key }
+            }
+            SoundboardWorkerCmd::MuteSender(sender_key) => SoundboardRtCmd::MuteSender(sender_key),
+            SoundboardWorkerCmd::StopAll => SoundboardRtCmd::StopAll,
+        };
+        if is_play && paused {
+            idle.mark_resumed();
+        }
+        match resume_or_defer_cmd(
+            &mut paused,
+            is_play,
+            rt_cmd,
+            &mut deferred_cmds,
+            CMD_RING_CAPACITY,
+            || pw_handle.set_active(true),
+        ) {
+            Ok(Some(cmd_to_push)) => {
+                if let Err(rtrb::PushError::Full(rejected)) = cmd_prod.push(cmd_to_push) {
+                    tracing::debug!("Soundboard SPSC command ring full; dropping trigger");
+                    drop(rejected);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(%err, "Failed resuming PipeWire soundboard output stream");
+            }
+        }
+    }
+
+    pw_handle.stop_blocking();
+    drain_recycle_ring(&mut recycle_cons);
+    true
+}
+
+fn run_soundboard_io_thread_cpal(
+    worker_rx: flume::Receiver<SoundboardWorkerCmd>,
+    preferred_output: Option<String>,
+    volume_bits: Arc<AtomicU32>,
+    deafened: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+    init_tx: flume::Sender<Result<(), String>>,
+) {
     let _alive_guard = AliveExitGuard(alive);
     let host = cpal::default_host();
     let stream_errored = Arc::new(AtomicBool::new(false));

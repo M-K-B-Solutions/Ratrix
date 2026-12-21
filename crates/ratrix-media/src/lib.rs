@@ -46,7 +46,7 @@ pub use frame::{
 };
 pub use hardware::{
     encoder_tradeoff_description, format_gpu_display_name, format_nvenc_display_name,
-    is_virtual_or_pseudo_audio_device, normalize_audio_devices,
+    is_dummy_or_null_sink, is_virtual_or_pseudo_audio_device, normalize_audio_devices,
     resolve_preferred_or_fallback_device, software_fallback_encoder, ui_gpu_tradeoff_description,
     AudioDeviceDirection, AudioDeviceInfo, EncoderBackend, EncoderCapability, GpuClass, GpuInfo,
     GpuVendor, HardwareCapabilities, ResolvedAudioDevice, VideoCodec,
@@ -90,7 +90,7 @@ pub use voice_note::{
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    configure_glibc_arena_limit, reclaim_os_heap_memory,
+    configure_glibc_arena_limit, reclaim_os_heap_memory, set_x11_window_always_on_top,
     start_audio_device_watcher as start_platform_audio_device_watcher,
     LinuxAppAudioCapture as PlatformAppAudioCapture, LinuxGlobalPtt as PlatformGlobalPtt,
     LinuxHardwareProbe as PlatformHardwareProbe, LinuxScreenCapture as PlatformScreenCapture,
@@ -98,6 +98,7 @@ pub use linux::{
 
 #[cfg(target_os = "windows")]
 pub use windows::{
+    set_win32_window_always_on_top,
     start_audio_device_watcher as start_platform_audio_device_watcher,
     WindowsAppAudioCapture as PlatformAppAudioCapture, WindowsGlobalPtt as PlatformGlobalPtt,
     WindowsHardwareProbe as PlatformHardwareProbe, WindowsScreenCapture as PlatformScreenCapture,

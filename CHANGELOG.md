@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-21
+
+Native Linux PipeWire voice/playback routing and smart audio device management, per-app screenshare audio voice-duplication fix, fullscreen auto-hide chrome, full `Stop Watching` / `auto_watch_screenshares` selective subscriptions, standalone pop-out screenshare window with cross-OS `Keep Always on Top`, and dual-client/auto-detecting QA perf tooling.
+
+### Added
+- **Native PipeWire voice/playback & smart audio device routing:**
+  - Added safe native PipeWire backend on Linux (`ratrix-voice-mic`, `ratrix-voice-out`, `ratrix-soundboard-out`; `cpal` ALSA fallback only when the daemon is unavailable) following live `default.audio.source` / `default.audio.sink` (verified routing straight to `easyeffects_source` via `pw-link -l`) with `MEDIA_ROLE = Communication` / `Notification`, strict `target.object` pinning (`node.dont-fallback` / `node.dont-reconnect`), and `14.75s` bounded restart recovery. Reduced voice/screenshare thread and FD counts vs. `cpal` ALSA (`-5` threads, `-4` to `-8` FDs in `v0.4.5-rc3`).
+  - Resolved real `is_default`, `node_name`, and `is_virtual` PipeWire metadata (keeping `Suspended` nodes selectable), filtered `.monitor` / `auto_null` / `Dummy Output`, and added Windows WASAPI `eCommunications` role tracking with `eConsole` fallback.
+- **Smart audio UX & resilience:** Added resolved `System Default (<device>)` labels, crisp monochrome `[VIRTUAL]` / `[HARDWARE]` badges, dummy-output warning, non-destructive double-NS hint with `[TURN OFF]`, listen-only call join (`[NO MIC]`) on mic capture failure, and `classify_audio_device_error`.
+- **Fullscreen auto-hide chrome:** Full-bleed canvas with floating top header, multi-stream strip, bottom control bar, and `STREAM` overlay auto-hiding after `2.75s` of mouse idle (hover, modal, popover, context menu, HUD, and no-video pin rules; error/warning banners and connection-health pill remain visible; fullscreen mouse-cursor auto-hide deferred because `gpui-0.3.0` keeps cursor hiding private).
+- **Full `Stop Watching` / `Watch Stream` & `auto_watch_screenshares`:**
+  - Unsubscribes both `Screenshare` video and `ScreenshareAudio` per `(participant_id, track_sid)` while keeping voice microphone untouched (`v0.4.5-rc2` Phase 8 while sharer remained active: `-68.31 MB` avg RSS, `-43.08 MB` `Private_Dirty`, `-68 MB` peak VRAM, `-3` NV FDs, `27.53% -> 3.40%` avg CPU).
+  - Added persisted `auto_watch_screenshares` preference (default `true`) switching LiveKit to selective subscription (`auto_subscribe = false`) so low-end PCs skip initial screenshare decryption/decoding until clicking `[WATCH STREAM]`.
+- **Pop-out screenshare window, context menus & `Keep Always on Top`:** Standalone `WindowKind::Normal` pop-out (`app_id: dev.ratrix.Ratrix.Popout`) with single-owner `VideoViewport` handoff, docked main-stage placeholder, matching main-stage and pop-out right-click menus (`ScreenshareAudio` controls, `Pop Out` / `Dock Back`, fullscreen toggle, `Keep Always on Top` OFF by default, `Stop Watching`), live topmost via Win32 `SetWindowPos` and X11 EWMH `_NET_WM_STATE_ABOVE` (reusing locked `x11rb = "=0.13.2"`), Wayland compositor-rule hint, and full teardown across close/disconnect/quit paths.
+- **QA & perf tooling:** Added `scripts/local_test_stack.py --dual-client` (`--clients 2`, `--peer-binary`, isolated XDG stores, `SIGINT -> SIGTERM -> SIGKILL` teardown, `@bob` log preservation) and `scripts/perf_baseline.py` 11-phase auto-detection via opt-in `RATRIX_PERF_STATE_FILE` JSONL sink, terminal-width-clamped status lines, `remote_share_stopped_watching` phase, and backward-compatible `WARN (file-cache-only)` `--compare` logic.
+
+### Changed
+- **Honest `Balanced Call` profile copy:** Updated the `Balanced` voice-profile description to accurately reflect what runs today (`48 kHz Opus (48 kbps) with DTX/RED`, pairing with the RNNoise toggle); live WebRTC AEC3 is queued for `v0.4.6`.
+
+### Fixed
+- **Per-app screenshare audio voice-duplication fix (Linux):** Added `node.dont-fallback = "true"`, `node.dont-reconnect = "true"`, Ratrix own-node exclusions (`ratrix-voice-*`, `ratrix-soundboard-out`, `ratrix-voice-note-mic`, etc., without dropping unrelated apps' `WEBRTC VoiceEngine`), and bounded `AppAudioIdentity` re-acquisition on recreated app streams so paused/restarted apps stop falling back to the default mic/sink. Clarified the Windows `< 10 build 20348` `SystemLoopback` fallback warning.
+- **Smart audio state & UI fixes:** Fixed temporary unplug fallback (Case 3) overwriting saved `rtc_prefs.json` device pins; suppressed spurious startup microphone-change notifications; fixed `[RESET AUDIO DEFAULTS]` button clipping in `Settings -> Audio`.
+- **UI & attach fixes:** Fixed duplicate `vp.attach_stream` race and stale `active_video_stream` focus gap; removed duplicate legacy right-click listener on `stage-video-canvas`; added one-shot `auto_watch_screenshares` and video attach/detach diagnostic logs.
+
+### Known Issues (Queued for `v0.4.6`)
+- Real WebRTC AEC3 (`libwebrtc::native::apm::AudioProcessingModule` with mixed `Voice` / `ScreenShareAudio` / soundboard reverse reference and `Balanced` default) to eliminate acoustic speaker and 3.5 mm crosstalk echo.
+- Investigate rare `v0.4.5-rc3` in-call NVDEC VRAM/NV FD retention (`349 MB` / `60` NV FDs in Phases 8–9, released cleanly to `63 MB` / `36` NV FDs on disconnect).
+- Fullscreen mouse-cursor auto-hide (pending public cursor-hiding API in GPUI).
+
 ## [0.4.4] - 2026-12-21
 
 Windows 10 WGC screenshare capability guards, call-stage UI clipping and header deduplication fixes, size-tuned release profile with hot-crate `opt-level = 3` overrides, and expanded `/proc/<pid>/smaps_rollup` perf telemetry.

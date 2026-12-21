@@ -5,7 +5,10 @@ use std::{
     collections::{BTreeSet, HashMap},
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -25,7 +28,7 @@ use livekit::{
     },
     prelude::{
         LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteTrack, Room, RoomEvent,
-        RoomOptions, TrackSource,
+        RoomOptions, TrackKind, TrackSource,
     },
     webrtc::{
         audio_frame::AudioFrame,
@@ -427,7 +430,7 @@ pub(crate) fn build_livekit_room_options(
     key_provider: Option<KeyProvider>,
 ) -> RoomOptions {
     let mut options = RoomOptions::default();
-    options.auto_subscribe = true;
+    options.auto_subscribe = false;
     options.adaptive_stream = true;
     options.dynacast = true;
     options.encryption = if enable_e2ee {
@@ -543,6 +546,34 @@ impl RtcTransport for LiveKitTransport {
                 display_name: non_empty(participant.name()),
             });
             for (sid, pub_entry) in participant.track_publications() {
+                if pub_entry.kind() == TrackKind::Audio
+                    && pub_entry.source() == TrackSource::Microphone
+                {
+                    pub_entry.set_subscribed(true);
+                } else if pub_entry.kind() == TrackKind::Video
+                    && pub_entry.source() == TrackSource::Screenshare
+                {
+                    let _ = evt_tx.try_send(TransportEvent::RemoteVideoTrackPublished {
+                        participant_id: pid.to_string(),
+                        track_id: sid.to_string(),
+                    });
+                } else if pub_entry.kind() == TrackKind::Audio
+                    && pub_entry.source() == TrackSource::ScreenshareAudio
+                {
+                    let _ = evt_tx.try_send(TransportEvent::RemoteAudioTrackPublished {
+                        participant_id: pid.to_string(),
+                        track_id: sid.to_string(),
+                        role: AudioTrackRole::ScreenShareAudio,
+                    });
+                } else {
+                    tracing::debug!(
+                        participant_id = %pid,
+                        track_id = %sid,
+                        kind = ?pub_entry.kind(),
+                        source = ?pub_entry.source(),
+                        "Skipping unsupported remote track source at join time"
+                    );
+                }
                 if let Some(track) = pub_entry.track() {
                     forward_subscribed_track(
                         pid.to_string(),
@@ -584,6 +615,102 @@ impl RtcTransport for LiveKitTransport {
                                 participant_id: pid,
                             })
                             .await;
+                    }
+                    RoomEvent::TrackPublished {
+                        publication,
+                        participant,
+                    } => {
+                        if publication.kind() == TrackKind::Audio
+                            && publication.source() == TrackSource::Microphone
+                        {
+                            publication.set_subscribed(true);
+                        } else if publication.kind() == TrackKind::Video
+                            && publication.source() == TrackSource::Screenshare
+                        {
+                            let pid = participant.identity().to_string();
+                            let tid = publication.sid().to_string();
+                            tracing::info!(
+                                participant_id = %pid,
+                                track_id = %tid,
+                                source = ?publication.source(),
+                                "LiveKit remote screenshare video published"
+                            );
+                            let _ = evt_tx
+                                .send_async(TransportEvent::RemoteVideoTrackPublished {
+                                    participant_id: pid,
+                                    track_id: tid,
+                                })
+                                .await;
+                        } else if publication.kind() == TrackKind::Audio
+                            && publication.source() == TrackSource::ScreenshareAudio
+                        {
+                            let pid = participant.identity().to_string();
+                            let tid = publication.sid().to_string();
+                            tracing::info!(
+                                participant_id = %pid,
+                                track_id = %tid,
+                                source = ?publication.source(),
+                                "LiveKit remote screenshare audio published"
+                            );
+                            let _ = evt_tx
+                                .send_async(TransportEvent::RemoteAudioTrackPublished {
+                                    participant_id: pid,
+                                    track_id: tid,
+                                    role: AudioTrackRole::ScreenShareAudio,
+                                })
+                                .await;
+                        } else {
+                            tracing::debug!(
+                                participant_id = %participant.identity(),
+                                track_id = %publication.sid(),
+                                kind = ?publication.kind(),
+                                source = ?publication.source(),
+                                "Skipping unsupported remote track source"
+                            );
+                        }
+                    }
+                    RoomEvent::TrackUnpublished {
+                        publication,
+                        participant,
+                    } => {
+                        if publication.kind() == TrackKind::Video
+                            && publication.source() == TrackSource::Screenshare
+                        {
+                            let pid = participant.identity().to_string();
+                            let tid = publication.sid().to_string();
+                            tracing::info!(
+                                participant_id = %pid,
+                                track_id = %tid,
+                                source = ?publication.source(),
+                                "LiveKit remote screenshare video unpublished"
+                            );
+                            abort_remote_stream_task(&remote_stream_tasks_ev, &pid, &tid);
+                            let _ = evt_tx
+                                .send_async(TransportEvent::RemoteVideoTrackUnpublished {
+                                    participant_id: pid,
+                                    track_id: tid,
+                                })
+                                .await;
+                        } else if publication.kind() == TrackKind::Audio
+                            && publication.source() == TrackSource::ScreenshareAudio
+                        {
+                            let pid = participant.identity().to_string();
+                            let tid = publication.sid().to_string();
+                            tracing::info!(
+                                participant_id = %pid,
+                                track_id = %tid,
+                                source = ?publication.source(),
+                                "LiveKit remote screenshare audio unpublished"
+                            );
+                            abort_remote_stream_task(&remote_stream_tasks_ev, &pid, &tid);
+                            let _ = evt_tx
+                                .send_async(TransportEvent::RemoteAudioTrackUnpublished {
+                                    participant_id: pid,
+                                    track_id: tid,
+                                    role: AudioTrackRole::ScreenShareAudio,
+                                })
+                                .await;
+                        }
                     }
                     RoomEvent::TrackSubscribed {
                         track,
@@ -783,6 +910,7 @@ impl RtcTransport for LiveKitTransport {
             screen_audio_pump: None,
             remote_stream_tasks,
             event_task: Some(event_task),
+            inbound_video_stats_enabled: AtomicBool::new(false),
             last_logged_decoder_implementation: StdMutex::new(None),
         };
 
@@ -810,6 +938,8 @@ struct LiveKitSession {
     screen_audio_pump: Option<JoinHandle<()>>,
     remote_stream_tasks: RemoteStreamTaskMap,
     event_task: Option<JoinHandle<()>>,
+    /// Skips inbound video `InboundRtp` extraction while no remote video track is subscribed.
+    inbound_video_stats_enabled: AtomicBool,
     /// Last `decoder_implementation` logged for inbound remote video stats; used to emit a
     /// single `tracing::info!` when it first appears or changes.
     last_logged_decoder_implementation: StdMutex<Option<String>>,
@@ -1366,6 +1496,11 @@ impl RtcTransportSession for LiveKitSession {
         })
     }
 
+    fn set_inbound_video_stats_enabled(&self, enabled: bool) {
+        self.inbound_video_stats_enabled
+            .store(enabled, Ordering::Release);
+    }
+
     fn collect_stats(
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<RawTransportStats, RtcError>> + Send + '_>> {
@@ -1381,11 +1516,13 @@ impl RtcTransportSession for LiveKitSession {
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
 
-            let raw = extract_raw_stats(
+            let include_inbound_video = self.inbound_video_stats_enabled.load(Ordering::Acquire);
+            let raw = extract_raw_stats_inner(
                 now_ms,
                 &stats.publisher_stats,
                 &stats.subscriber_stats,
                 self.screen_video_pub_sid.is_some(),
+                include_inbound_video,
             );
             log_decoder_implementation_change(&self.last_logged_decoder_implementation, &raw);
 
@@ -1450,6 +1587,46 @@ impl RtcTransportSession for LiveKitSession {
                 Ok(Err(e)) => Err(RtcError::Transport(format!("publish_data failed: {e}"))),
                 Err(_) => Err(RtcError::Transport("publish_data timed out".to_owned())),
             }
+        })
+    }
+
+    fn set_remote_track_subscribed<'a>(
+        &'a self,
+        participant_id: &'a str,
+        track_id: &'a str,
+        subscribed: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
+        Box::pin(async move {
+            let pid = ParticipantIdentity(participant_id.to_owned());
+            let sid = TrackSid::try_from(track_id.to_owned()).map_err(|err| {
+                RtcError::Transport(format!("Invalid remote track SID `{track_id}`: {err:?}"))
+            })?;
+            let Some(participant) = self.room.remote_participants().get(&pid).cloned() else {
+                tracing::debug!(
+                    participant_id,
+                    track_id,
+                    subscribed,
+                    "Ignoring set_remote_track_subscribed for absent participant"
+                );
+                return Ok(());
+            };
+            let Some(publication) = participant.get_track_publication(&sid) else {
+                tracing::debug!(
+                    participant_id,
+                    track_id,
+                    subscribed,
+                    "Ignoring set_remote_track_subscribed for absent publication"
+                );
+                return Ok(());
+            };
+            tracing::info!(
+                participant_id,
+                track_id,
+                subscribed,
+                "Updating remote screenshare track subscription"
+            );
+            publication.set_subscribed(subscribed);
+            Ok(())
         })
     }
 
@@ -2318,11 +2495,28 @@ fn convert_livekit_video_to_raw_with_pool(
     pack_i420_planes_to_raw_video_frame_with_buffer(w, h, y, sy, u, su, v, sv, ts_us, buf, recycler)
 }
 
+#[cfg(test)]
 fn extract_raw_stats(
     timestamp_ms: u64,
     publisher_stats: &[RtcStats],
     subscriber_stats: &[RtcStats],
     local_video_active: bool,
+) -> RawTransportStats {
+    extract_raw_stats_inner(
+        timestamp_ms,
+        publisher_stats,
+        subscriber_stats,
+        local_video_active,
+        true,
+    )
+}
+
+fn extract_raw_stats_inner(
+    timestamp_ms: u64,
+    publisher_stats: &[RtcStats],
+    subscriber_stats: &[RtcStats],
+    local_video_active: bool,
+    include_inbound_video: bool,
 ) -> RawTransportStats {
     let mut out = RawTransportStats {
         timestamp_ms,
@@ -2413,7 +2607,7 @@ fn extract_raw_stats(
     for stat in subscriber_stats {
         match stat {
             RtcStats::InboundRtp(i) if subscriber_has_inbound => {
-                apply_inbound_rtp(&mut out, i, &codecs_by_id, true);
+                apply_inbound_rtp(&mut out, i, &codecs_by_id, true, include_inbound_video);
             }
             RtcStats::CandidatePair(cp)
                 if out.rtt_ms.is_none()
@@ -2431,7 +2625,13 @@ fn extract_raw_stats(
         let add_packet_counters = !has_outbound_packets;
         for stat in publisher_stats {
             if let RtcStats::InboundRtp(i) = stat {
-                apply_inbound_rtp(&mut out, i, &codecs_by_id, add_packet_counters);
+                apply_inbound_rtp(
+                    &mut out,
+                    i,
+                    &codecs_by_id,
+                    add_packet_counters,
+                    include_inbound_video,
+                );
             }
         }
     }
@@ -2444,8 +2644,12 @@ fn apply_inbound_rtp(
     i: &livekit::webrtc::stats::InboundRtpStats,
     codecs_by_id: &HashMap<&str, VideoCodec>,
     add_packet_counters: bool,
+    include_inbound_video: bool,
 ) {
     if i.stream.kind == "video" {
+        if !include_inbound_video {
+            return;
+        }
         out.freeze_count_total = out
             .freeze_count_total
             .saturating_add(i.inbound.freeze_count);
@@ -3177,12 +3381,14 @@ mod tests {
         });
 
         let encrypted_opts = build_livekit_room_options(true, Some(kp.clone()));
+        assert!(!encrypted_opts.auto_subscribe);
         let e2ee = encrypted_opts
             .encryption
             .expect("encrypted room must enable LiveKit E2EE");
         assert_eq!(e2ee.encryption_type, EncryptionType::Gcm);
 
         let unencrypted_opts = build_livekit_room_options(false, Some(kp));
+        assert!(!unencrypted_opts.auto_subscribe);
         assert!(
             unencrypted_opts.encryption.is_none(),
             "unencrypted room must disable LiveKit FrameCryptor for Element Web interop"
@@ -3643,6 +3849,42 @@ mod tests {
         assert!(stats.bandwidth_limited);
         assert_eq!(stats.freeze_count_total, 4);
         assert_eq!(stats.total_freeze_duration_ms_total, 1_250);
+    }
+
+    #[test]
+    fn extract_raw_stats_skips_inbound_video_when_disabled() {
+        use livekit::webrtc::stats::{dictionaries, InboundRtpStats};
+
+        let mut video_in = InboundRtpStats::default();
+        video_in.stream.kind = "video".to_owned();
+        video_in.inbound.bytes_received = 50_000;
+        video_in.inbound.frames_decoded = 120;
+        video_in.inbound.freeze_count = 3;
+        video_in.inbound.frame_width = 1920;
+        video_in.inbound.frame_height = 1080;
+
+        let mut audio_in = InboundRtpStats::default();
+        audio_in.stream.kind = "audio".to_owned();
+        audio_in.inbound = dictionaries::InboundRtpStreamStats {
+            bytes_received: 1_500,
+            ..audio_in.inbound
+        };
+
+        let stats = extract_raw_stats_inner(
+            2_000,
+            &[],
+            &[
+                RtcStats::InboundRtp(video_in),
+                RtcStats::InboundRtp(audio_in),
+            ],
+            false,
+            false,
+        );
+        assert_eq!(stats.video_bytes_total, 0);
+        assert_eq!(stats.video_frames_total, 0);
+        assert_eq!(stats.freeze_count_total, 0);
+        assert_eq!(stats.inbound_video_resolution, None);
+        assert_eq!(stats.audio_bytes_total, 1_500);
     }
 
     #[tokio::test]

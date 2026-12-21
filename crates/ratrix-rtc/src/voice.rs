@@ -5,6 +5,66 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::RtcValidationError;
 
+/// Maps raw OS/backend audio device error strings into concise, actionable user-facing messages.
+pub fn classify_audio_device_error(raw: &str, is_input: bool) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return if is_input {
+            "No microphone detected (joined listen-only)".to_owned()
+        } else {
+            "No output device detected".to_owned()
+        };
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains("ebusy")
+        || low.contains("device or resource busy")
+        || low.contains("audclnt_e_device_in_use")
+        || low.contains("devicebusy")
+        || low.contains("device is busy")
+    {
+        return "Audio device is in use by another app".to_owned();
+    }
+    if low.contains("eacces")
+        || low.contains("e_accessdenied")
+        || low.contains("access is denied")
+        || low.contains("permission denied")
+        || low.contains("permissiondenied")
+    {
+        return if is_input {
+            "Microphone access blocked by OS privacy settings".to_owned()
+        } else {
+            "Audio access blocked by OS privacy settings".to_owned()
+        };
+    }
+    if low.contains("no pipewire")
+        || low.contains("connection refused")
+        || low.contains("host is down")
+        || low.contains("server shut down")
+        || low.contains("server shutdown")
+        || low.contains("broken pipe")
+        || low.contains("epipe")
+        || low.contains("econnreset")
+        || low.contains("hostunavailable")
+    {
+        return "Audio server unavailable or restarting — retrying".to_owned();
+    }
+    if low.contains("e_notfound")
+        || low.contains("no input device")
+        || low.contains("no default input")
+        || low.contains("no output device")
+        || low.contains("no default output")
+        || low.contains("devicenotavailable")
+        || low.contains("not found")
+    {
+        return if is_input {
+            "No microphone detected (joined listen-only)".to_owned()
+        } else {
+            "No output device detected".to_owned()
+        };
+    }
+    trimmed.to_owned()
+}
+
 /// Minimum recommended StudioPure Opus bitrate (`64 kbps`).
 pub const STUDIO_PURE_MIN_BITRATE_BPS: u64 = 64_000;
 
@@ -382,5 +442,49 @@ mod tests {
             None
         );
         assert_eq!(parse_mic_test_signal(false, false, b"{bad"), None);
+    }
+
+    #[test]
+    fn classify_audio_device_error_maps_known_errors_and_preserves_unknown() {
+        assert_eq!(
+            classify_audio_device_error("EBUSY: Device or resource busy", true),
+            "Audio device is in use by another app"
+        );
+        assert_eq!(
+            classify_audio_device_error("AUDCLNT_E_DEVICE_IN_USE", false),
+            "Audio device is in use by another app"
+        );
+        assert_eq!(
+            classify_audio_device_error("E_ACCESSDENIED: Access is denied", true),
+            "Microphone access blocked by OS privacy settings"
+        );
+        assert_eq!(
+            classify_audio_device_error("Permission denied (os error 13)", false),
+            "Audio access blocked by OS privacy settings"
+        );
+        assert_eq!(
+            classify_audio_device_error("no pipewire daemon connection: connection refused", true),
+            "Audio server unavailable or restarting — retrying"
+        );
+        assert_eq!(
+            classify_audio_device_error("PipeWire server shut down (-32): Broken pipe", false),
+            "Audio server unavailable or restarting — retrying"
+        );
+        assert_eq!(
+            classify_audio_device_error("no default input audio device available", true),
+            "No microphone detected (joined listen-only)"
+        );
+        assert_eq!(
+            classify_audio_device_error("E_NOTFOUND", false),
+            "No output device detected"
+        );
+        assert_eq!(
+            classify_audio_device_error("unexpected backend fault", true),
+            "unexpected backend fault"
+        );
+        assert_eq!(
+            classify_audio_device_error("   ", true),
+            "No microphone detected (joined listen-only)"
+        );
     }
 }

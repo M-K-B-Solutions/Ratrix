@@ -27,14 +27,22 @@ mod rtc_host;
 mod session_store;
 mod updater;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    fs::{File, OpenOptions},
+    io::Write as _,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use ratrix_core::{
     create_bridge, run_core_actor_with_sinks, AppState, CoreCommand, MatrixSdkBackend,
     SplitMediaCache,
 };
 use ratrix_media::{HardwareProbe, PlatformHardwareProbe};
-use ratrix_ui::{DesktopCommand, RtcViewCommand, ShellLaunchOptions};
+use ratrix_ui::{
+    DesktopCommand, NativePopoutHandle, PerfStateSinkFn, RtcViewCommand, ShellLaunchOptions,
+};
 
 use ratrix_theme as _;
 
@@ -145,6 +153,60 @@ where
     worker
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+const PERF_STATE_FILE_ENV: &str = "RATRIX_PERF_STATE_FILE";
+
+struct PerfStateFileState {
+    file: Option<File>,
+    warned: bool,
+}
+
+fn build_perf_state_sink_from_env() -> Option<PerfStateSinkFn> {
+    let raw = std::env::var_os(PERF_STATE_FILE_ENV)?;
+    if raw.is_empty() {
+        return None;
+    }
+    build_perf_state_sink_for_path(PathBuf::from(raw))
+}
+
+fn build_perf_state_sink_for_path(path: PathBuf) -> Option<PerfStateSinkFn> {
+    let file = match OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                %err,
+                "Failed to open {PERF_STATE_FILE_ENV}; disabling perf state telemetry"
+            );
+            return None;
+        }
+    };
+    let state = Mutex::new(PerfStateFileState {
+        file: Some(file),
+        warned: false,
+    });
+    Some(Arc::new(move |snapshot| {
+        let mut guard = match state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(file) = guard.file.as_mut() else {
+            return;
+        };
+        let line = snapshot.to_jsonl_line();
+        if let Err(err) = file.write_all(line.as_bytes()).and_then(|()| file.flush()) {
+            if !guard.warned {
+                tracing::warn!(
+                    path = %path.display(),
+                    %err,
+                    "Failed writing {PERF_STATE_FILE_ENV}; disabling further telemetry writes"
+                );
+                guard.warned = true;
+            }
+            guard.file = None;
+        }
+    }))
 }
 
 fn main() {
@@ -297,6 +359,25 @@ fn main() {
         foreground_tray_init,
         ShellLaunchOptions {
             diagnostic_log_path: session_log_paths.map(|p| p.session_log_file),
+            window_always_on_top_fn: Some(Arc::new(|handle, enabled| match handle {
+                #[cfg(target_os = "linux")]
+                NativePopoutHandle::X11 { window_id } => {
+                    ratrix_media::set_x11_window_always_on_top(window_id, enabled)
+                }
+                #[cfg(target_os = "windows")]
+                NativePopoutHandle::Win32 { hwnd } => {
+                    ratrix_media::set_win32_window_always_on_top(hwnd, enabled)
+                }
+                #[cfg(not(target_os = "linux"))]
+                NativePopoutHandle::X11 { .. } => {
+                    Err("X11 always-on-top is unavailable on this OS".to_owned())
+                }
+                #[cfg(not(target_os = "windows"))]
+                NativePopoutHandle::Win32 { .. } => {
+                    Err("Win32 always-on-top is unavailable on this OS".to_owned())
+                }
+            })),
+            perf_state_sink: build_perf_state_sink_from_env(),
             ..Default::default()
         },
         Some(initial_update_status),
@@ -423,5 +504,63 @@ mod tests {
         // 3. Disconnected channel returns immediately without panicking.
         drop(rx);
         send_shutdown_bounded(&tx, 3_u8, "test-disconnected");
+    }
+
+    #[test]
+    fn perf_state_sink_appends_valid_jsonl_and_ignores_unwritable_path() {
+        use ratrix_ui::{PerfStateSnapshot, PERF_STATE_SCHEMA_V};
+
+        let unique = format!(
+            "ratrix-perf-state-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file_path = dir.join("state.jsonl");
+
+        let sink = build_perf_state_sink_for_path(file_path.clone()).expect("open writable sink");
+        let first = PerfStateSnapshot {
+            schema_v: PERF_STATE_SCHEMA_V,
+            ts_ms: 1000,
+            pid: 99,
+            auth: "logged_out",
+            sync: "offline",
+            call: "idle",
+            active_room_encrypted: false,
+            local_share_active: false,
+            local_share_res: None,
+            local_share_fps: None,
+            remote_video_published_count: 0,
+            remote_video_subscribed_count: 0,
+            remote_video_attached_count: 0,
+            remote_audio_published_count: 0,
+            remote_audio_subscribed_count: 0,
+            fullscreen: false,
+            popout_active: false,
+            shutting_down: false,
+        };
+        let mut second = first.clone();
+        second.ts_ms = 2000;
+        second.auth = "logged_in";
+        second.sync = "syncing";
+
+        sink(&first);
+        sink(&second);
+
+        let contents = std::fs::read_to_string(&file_path).expect("read state jsonl");
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("\"auth\":\"logged_out\""));
+        assert!(lines[1].contains("\"auth\":\"logged_in\""));
+        assert!(lines[1].contains("\"sync\":\"syncing\""));
+
+        // Passing a directory path fails cleanly without panicking.
+        assert!(build_perf_state_sink_for_path(dir.clone()).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,11 +12,13 @@ pub mod components;
 pub mod composer_state;
 pub mod desktop_bridge;
 pub mod foreground_tray;
+pub mod fullscreen_chrome;
 pub mod inline_content;
 pub mod layouts;
 pub mod media_assets;
 pub mod mention_autocomplete;
 pub mod modals;
+pub mod perf_state;
 pub mod quick_jump;
 mod repaint_gate;
 pub mod rtc_bridge;
@@ -36,6 +38,7 @@ pub use foreground_tray::{
     ForegroundTray, ForegroundTraySlot, TrayPublishOutcome, TrayUpdate, TrayVisual, TrayVisualDelta,
 };
 pub use modals::settings_modal::SettingsTab;
+pub use perf_state::{PerfStateSinkFn, PerfStateSnapshot, PERF_STATE_SCHEMA_V};
 pub use rtc_bridge::{
     create_rtc_view_bridge, create_ui_video_slot, RtcViewBridge, RtcViewCommand, RtcViewEvent,
     RtcViewWorkerEndpoints, UiAppAudioTarget, UiAudioDeviceInfo, UiCallConnectionState,
@@ -48,3 +51,4 @@ pub use rtc_bridge::{
 };
 pub use shell::{run_app, run_app_with_options, RatrixShell, ShellLaunchOptions};
 pub use views::login_view::SessionBootstrapInfo;
+pub use views::stream_popout::{NativePopoutHandle, WindowAlwaysOnTopFn, POPOUT_WINDOW_APP_ID};

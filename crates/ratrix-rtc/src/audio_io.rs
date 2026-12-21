@@ -48,6 +48,82 @@ const STREAM_REOPEN_BASE_DELAY_MS: u64 = 150;
 const STREAM_REOPEN_MAX_DELAY_MS: u64 = 1_500;
 const STREAM_REOPEN_POLL_MS: u64 = 25;
 
+static NATIVE_PW_AUDIO_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` when Linux native PipeWire voice/playback routing is active (and `false`
+/// on Windows or when Linux fell back to `cpal` ALSA).
+#[inline]
+pub fn is_native_pipewire_audio_active() -> bool {
+    NATIVE_PW_AUDIO_ACTIVE.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "linux")]
+fn build_pw_target_resolver(
+    selection: Arc<Mutex<AudioDeviceSelection>>,
+    direction: AudioDeviceDirection,
+) -> ratrix_media::linux::PwTargetResolver {
+    Arc::new(move |_attempt| {
+        let requested = match direction {
+            AudioDeviceDirection::Input => read_selected_input(&selection),
+            AudioDeviceDirection::Output => read_selected_output(&selection),
+        };
+        let requested = requested
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("System Default"));
+        let requested = requested?;
+
+        let (inputs, outputs) = ratrix_media::linux::probe::probe_pipewire_audio_devices();
+        let list = match direction {
+            AudioDeviceDirection::Input => &inputs,
+            AudioDeviceDirection::Output => &outputs,
+        };
+        match ratrix_media::linux::resolve_pw_target_node_name(list, Some(&requested)) {
+            ratrix_media::linux::PwTargetResolution::SystemDefault => None,
+            ratrix_media::linux::PwTargetResolution::Pinned(node_name) => Some(node_name),
+            ratrix_media::linux::PwTargetResolution::Missing(missing) => {
+                tracing::warn!(
+                    requested = %missing,
+                    ?direction,
+                    "Pinned PipeWire audio device unavailable; falling back in memory to System Default"
+                );
+                None
+            }
+        }
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn find_windows_communications_cpal_device(
+    host: &cpal::Host,
+    direction: AudioDeviceDirection,
+) -> Option<cpal::Device> {
+    let target_name = ratrix_media::windows::get_default_communications_endpoint_name(direction)?;
+    let target_trimmed = target_name.trim();
+    if target_trimmed.is_empty() {
+        return None;
+    }
+    let target_low = target_trimmed.to_ascii_lowercase();
+    let devices: Vec<cpal::Device> = match direction {
+        AudioDeviceDirection::Input => host.input_devices().ok()?.collect(),
+        AudioDeviceDirection::Output => host.output_devices().ok()?.collect(),
+    };
+    let mut exact = None;
+    let mut substr = None;
+    for dev in devices {
+        if let Ok(desc) = dev.description() {
+            let name = desc.name().trim().to_owned();
+            if name.eq_ignore_ascii_case(target_trimmed) {
+                exact = Some(dev);
+                break;
+            }
+            if substr.is_none() && name.to_ascii_lowercase().contains(&target_low) {
+                substr = Some(dev);
+            }
+        }
+    }
+    exact.or(substr)
+}
+
 #[inline]
 pub(crate) fn stream_reopen_backoff_ms(attempt: usize) -> u64 {
     let shift = attempt.saturating_sub(1).min(16) as u32;
@@ -362,6 +438,8 @@ pub fn enumerate_cpal_audio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceI
                     name,
                     direction: AudioDeviceDirection::Input,
                     is_default,
+                    node_name: None,
+                    is_virtual: false,
                 });
             }
         }
@@ -386,6 +464,8 @@ pub fn enumerate_cpal_audio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceI
                     name,
                     direction: AudioDeviceDirection::Output,
                     is_default,
+                    node_name: None,
+                    is_virtual: false,
                 });
             }
         }
@@ -410,6 +490,12 @@ pub(crate) fn resolve_cpal_input_device(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("System Default"));
     if explicit_target.is_none() {
+        #[cfg(target_os = "windows")]
+        if let Some(comm_dev) =
+            find_windows_communications_cpal_device(host, AudioDeviceDirection::Input)
+        {
+            return Some(comm_dev);
+        }
         if let Some(default_dev) = host.default_input_device() {
             return Some(default_dev);
         }
@@ -474,6 +560,12 @@ pub(crate) fn resolve_cpal_output_device(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("System Default"));
     if explicit_target.is_none() {
+        #[cfg(target_os = "windows")]
+        if let Some(comm_dev) =
+            find_windows_communications_cpal_device(host, AudioDeviceDirection::Output)
+        {
+            return Some(comm_dev);
+        }
         if let Some(default_dev) = host.default_output_device() {
             return Some(default_dev);
         }
@@ -1188,6 +1280,139 @@ fn run_mic_thread(
     stop_flag: Arc<AtomicBool>,
     init_tx: flume::Sender<Result<(), String>>,
 ) {
+    #[cfg(target_os = "linux")]
+    {
+        if run_mic_thread_pipewire(
+            &tx,
+            target_channels,
+            Arc::clone(&selection),
+            &stop_flag,
+            &init_tx,
+        ) {
+            return;
+        }
+    }
+    run_mic_thread_cpal(tx, target_channels, selection, stop_flag, init_tx);
+}
+
+#[cfg(target_os = "linux")]
+fn run_mic_thread_pipewire(
+    tx: &FrameSender<RawAudioFrame>,
+    target_channels: AudioChannels,
+    selection: Arc<Mutex<AudioDeviceSelection>>,
+    stop_flag: &Arc<AtomicBool>,
+    init_tx: &flume::Sender<Result<(), String>>,
+) -> bool {
+    let ch = target_channels.count().max(1);
+    let cap = aligned_ring_samples(CANONICAL_AUDIO_SAMPLE_RATE_HZ, ch, RING_CAPACITY_MS);
+    let (mut producer, mut consumer) = rtrb::RingBuffer::<f32>::new(cap);
+    let mic_worker_parked = Arc::new(AtomicBool::new(false));
+    let parked_cb = Arc::clone(&mic_worker_parked);
+    let worker_thread = thread::current();
+    let resolver = build_pw_target_resolver(Arc::clone(&selection), AudioDeviceDirection::Input);
+
+    let on_pcm = Box::new(move |samples: &[f32]| {
+        if push_frame_aligned_samples(&mut producer, samples, ch, cap) > 0 {
+            signal_mic_worker(&parked_cb, &worker_thread);
+        }
+    });
+
+    let mut pw_handle =
+        match ratrix_media::linux::start_pipewire_mic_capture(target_channels, resolver, on_pcm) {
+            Ok(h) => {
+                NATIVE_PW_AUDIO_ACTIVE.store(true, Ordering::Release);
+                h
+            }
+            Err(ratrix_media::linux::PwAudioOpenError::DaemonUnavailable(err)) => {
+                tracing::warn!(
+                    %err,
+                    "PipeWire daemon unavailable; falling back to cpal ALSA for microphone capture"
+                );
+                NATIVE_PW_AUDIO_ACTIVE.store(false, Ordering::Release);
+                return false;
+            }
+            Err(ratrix_media::linux::PwAudioOpenError::DeviceError(err)) => {
+                let _ = init_tx.send(Err(err));
+                return true;
+            }
+        };
+
+    let _ = init_tx.send(Ok(()));
+
+    let chunk_len = CAPTURE_CHUNK_FRAMES_48K * ch;
+    let mut raw_scratch = vec![0.0_f32; chunk_len * 2];
+    let mut accum_48k = Vec::<f32>::with_capacity(chunk_len * 2);
+    let mut mic_dsp = MicDspProcessor::new();
+    let mut logged_first_frame = false;
+    let mut last_telemetry = Instant::now();
+    let mut ts_us = 0u64;
+
+    while !stop_flag.load(Ordering::Acquire) && !tx.is_closed() && pw_handle.is_alive() {
+        let popped = pop_frame_aligned_samples(&mut consumer, &mut raw_scratch, ch);
+        if popped > 0 {
+            accum_48k.extend_from_slice(&raw_scratch[..popped]);
+            while accum_48k.len() >= chunk_len {
+                let mut pkt: Vec<f32> = accum_48k.drain(..chunk_len).collect();
+                let (mic_gain, ns_enabled) = read_mic_dsp_settings(&selection);
+                mic_dsp.process_chunk_in_place(&mut pkt, mic_gain, ns_enabled);
+                if !logged_first_frame || last_telemetry.elapsed() >= AUDIO_STAGE_TELEMETRY_INTERVAL
+                {
+                    let lvl = ratrix_media::compute_audio_level(&pkt);
+                    if !logged_first_frame {
+                        tracing::info!(
+                            backend = "pipewire",
+                            sample_rate_hz = CANONICAL_AUDIO_SAMPLE_RATE_HZ,
+                            channels = ch,
+                            mic_gain,
+                            noise_suppression_enabled = ns_enabled,
+                            rms_dbfs = lvl.rms_dbfs,
+                            peak_dbfs = lvl.peak_dbfs,
+                            "First raw microphone frame captured"
+                        );
+                        logged_first_frame = true;
+                    } else {
+                        tracing::debug!(
+                            backend = "pipewire",
+                            rms_dbfs = lvl.rms_dbfs,
+                            peak_dbfs = lvl.peak_dbfs,
+                            mic_gain,
+                            noise_suppression_enabled = ns_enabled,
+                            "Audio mic stage telemetry"
+                        );
+                    }
+                    last_telemetry = Instant::now();
+                }
+                if let Ok(frame) = RawAudioFrame::new_48khz(target_channels, pkt, ts_us) {
+                    ts_us = ts_us.saturating_add(frame.duration_us());
+                    if tx.send_drop_oldest(frame).is_err() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            mic_worker_wait(
+                &mic_worker_parked,
+                || {
+                    consumer.slots() >= ch
+                        || stop_flag.load(Ordering::Acquire)
+                        || !pw_handle.is_alive()
+                },
+                MIC_IDLE_WAIT,
+            );
+        }
+    }
+
+    pw_handle.stop_blocking();
+    true
+}
+
+fn run_mic_thread_cpal(
+    tx: FrameSender<RawAudioFrame>,
+    target_channels: AudioChannels,
+    selection: Arc<Mutex<AudioDeviceSelection>>,
+    stop_flag: Arc<AtomicBool>,
+    init_tx: flume::Sender<Result<(), String>>,
+) {
     let host = cpal::default_host();
     let stream_errored = Arc::new(AtomicBool::new(false));
     let mic_worker_parked = Arc::new(AtomicBool::new(false));
@@ -1397,6 +1622,157 @@ fn run_mic_thread(
 }
 
 fn run_playback_thread(
+    rx: FrameReceiver<RawAudioFrame>,
+    selection: Arc<Mutex<AudioDeviceSelection>>,
+    stop_flag: Arc<AtomicBool>,
+    output_muted: Arc<AtomicBool>,
+    init_tx: flume::Sender<Result<(), String>>,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        if run_playback_thread_pipewire(
+            &rx,
+            Arc::clone(&selection),
+            &stop_flag,
+            &output_muted,
+            &init_tx,
+        ) {
+            return;
+        }
+    }
+    run_playback_thread_cpal(rx, selection, stop_flag, output_muted, init_tx);
+}
+
+#[cfg(target_os = "linux")]
+fn run_playback_thread_pipewire(
+    rx: &FrameReceiver<RawAudioFrame>,
+    selection: Arc<Mutex<AudioDeviceSelection>>,
+    stop_flag: &Arc<AtomicBool>,
+    output_muted: &Arc<AtomicBool>,
+    init_tx: &flume::Sender<Result<(), String>>,
+) -> bool {
+    let dst_layout = AudioChannels::Stereo;
+    let dst_channels = dst_layout.count();
+    let cap = aligned_ring_samples(
+        CANONICAL_AUDIO_SAMPLE_RATE_HZ,
+        dst_channels,
+        RING_CAPACITY_MS,
+    );
+    let max_queued_samples = aligned_ring_samples(
+        CANONICAL_AUDIO_SAMPLE_RATE_HZ,
+        dst_channels,
+        PLAYBACK_MAX_QUEUED_MS,
+    )
+    .min(cap);
+    let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(cap);
+    let underruns = Arc::new(AtomicU64::new(0));
+    let callback_count = Arc::new(AtomicU64::new(0));
+    let mut reader = PlaybackRingReader::with_counters(
+        consumer,
+        CANONICAL_AUDIO_SAMPLE_RATE_HZ,
+        dst_channels,
+        Arc::clone(&underruns),
+        Arc::clone(&callback_count),
+    );
+    let muted_cb = Arc::clone(output_muted);
+    let resolver = build_pw_target_resolver(selection, AudioDeviceDirection::Output);
+
+    let fill_pcm = Box::new(move |dst: &mut [f32]| {
+        if muted_cb.load(Ordering::Acquire) {
+            reader.clear();
+            dst.fill(0.0);
+            return;
+        }
+        let _ = reader.fill_output(dst);
+    });
+
+    let mut pw_handle = match ratrix_media::linux::start_pipewire_audio_output(
+        ratrix_media::linux::PwAudioRole::VoiceOutput,
+        dst_layout,
+        resolver,
+        fill_pcm,
+    ) {
+        Ok(h) => {
+            NATIVE_PW_AUDIO_ACTIVE.store(true, Ordering::Release);
+            h
+        }
+        Err(ratrix_media::linux::PwAudioOpenError::DaemonUnavailable(err)) => {
+            tracing::warn!(
+                %err,
+                "PipeWire daemon unavailable; falling back to cpal ALSA for playback output"
+            );
+            NATIVE_PW_AUDIO_ACTIVE.store(false, Ordering::Release);
+            return false;
+        }
+        Err(ratrix_media::linux::PwAudioOpenError::DeviceError(err)) => {
+            let _ = init_tx.send(Err(err));
+            return true;
+        }
+    };
+
+    let _ = init_tx.send(Ok(()));
+
+    let mut last_telemetry = Instant::now();
+    let mut frames_received_in_window = 0u64;
+    while !stop_flag.load(Ordering::Acquire) && pw_handle.is_alive() {
+        let first_frame = match rx.recv_timeout(PLAYBACK_IDLE_WAIT) {
+            Ok(frame) => Some(frame),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        if let Some(frame) = first_frame {
+            let mut next = Some(frame);
+            loop {
+                let frame = match next.take() {
+                    Some(f) => f,
+                    None => match rx.try_recv() {
+                        Ok(f) => f,
+                        Err(
+                            ratrix_media::TryRecvError::Disconnected
+                            | ratrix_media::TryRecvError::Empty,
+                        ) => break,
+                    },
+                };
+                frames_received_in_window = frames_received_in_window.saturating_add(1);
+                if output_muted.load(Ordering::Acquire) {
+                    continue;
+                }
+                let src_ch = frame.channels().count();
+                let layout_samples = if src_ch == dst_channels {
+                    frame.into_samples()
+                } else {
+                    match convert_interleaved_channels(frame.samples(), src_ch, dst_layout) {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    }
+                };
+                let _ = push_frame_aligned_samples(
+                    &mut producer,
+                    &layout_samples,
+                    dst_channels,
+                    max_queued_samples,
+                );
+            }
+        }
+        if last_telemetry.elapsed() >= AUDIO_STAGE_TELEMETRY_INTERVAL {
+            tracing::debug!(
+                backend = "pipewire",
+                output_muted = output_muted.load(Ordering::Acquire),
+                underruns = underruns.load(Ordering::Relaxed),
+                callbacks = callback_count.load(Ordering::Relaxed),
+                frames_rx = frames_received_in_window,
+                "Audio playback stage telemetry"
+            );
+            last_telemetry = Instant::now();
+            frames_received_in_window = 0;
+        }
+    }
+
+    pw_handle.stop_blocking();
+    true
+}
+
+fn run_playback_thread_cpal(
     rx: FrameReceiver<RawAudioFrame>,
     selection: Arc<Mutex<AudioDeviceSelection>>,
     stop_flag: Arc<AtomicBool>,

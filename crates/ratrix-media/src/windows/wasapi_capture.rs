@@ -324,7 +324,7 @@ fn run_wasapi_loop(
                     tracing::warn!(
                         %exclude_err,
                         self_pid,
-                        "WASAPI self-process-tree exclusion unavailable (requires Windows 10 build 20348+); falling back to default render loopback"
+                        "WASAPI self-process-tree exclusion unavailable (requires Windows 10 build 20348+); falling back to default render loopback — Ratrix playback/call voices may echo"
                     );
                     let enumerator = match DeviceEnumerator::new() {
                         Ok(e) => e,

@@ -267,12 +267,16 @@ pub struct UiEncoderCapability {
 pub struct UiAudioDeviceInfo {
     pub name: String,
     pub is_default: bool,
+    /// Stable backend node identifier when available (e.g., PipeWire `node.name`).
+    pub node_name: Option<String>,
+    /// `true` for virtual/DSP/null audio endpoints (EasyEffects, NoiseTorch, Broadcast, etc.).
+    pub is_virtual: bool,
 }
 
 /// Returns `true` when `device_name` matches a known Linux ALSA virtual
-/// utility, resampler, or bridge plugin (e.g., `null`, `lavrate`, `speexrate`,
-/// `upmix`, `vdownmix`, `oss`, `jack`) while guarding against false positives
-/// on real hardware names such as `"Front Headphone Jack"` or `"Easy Effects Source"`.
+/// utility, resampler, bridge plugin, monitor pseudo-source, or dummy/null sink
+/// while guarding against false positives on real hardware names such as
+/// `"Front Headphone Jack"` or `"Easy Effects Source"`.
 pub fn is_virtual_alsa_plugin(device_name: &str) -> bool {
     let trimmed = device_name.trim();
     if trimmed.is_empty() {
@@ -282,6 +286,11 @@ pub fn is_virtual_alsa_plugin(device_name: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
 
     if lower == "null"
+        || lower == "auto_null"
+        || lower.starts_with("auto_null.")
+        || lower.ends_with(".monitor")
+        || lower.starts_with("monitor of ")
+        || lower.contains("dummy output")
         || lower.contains("discard all samples")
         || lower.contains("generate zero samples")
         || lower.contains("libav/ffmpeg")
@@ -310,6 +319,74 @@ pub fn is_virtual_alsa_plugin(device_name: &str) -> bool {
     LEADING_PLUGIN_TOKENS
         .iter()
         .any(|token| starts_with_standalone_token(&lower, token))
+}
+
+/// Returns `true` for dummy/null audio sinks (`"null"`, `"auto_null"`, `"Dummy Output"`, etc.).
+pub fn is_dummy_or_null_output(dev: &UiAudioDeviceInfo) -> bool {
+    let matches_dummy = |raw: &str| {
+        let low = raw.trim().to_ascii_lowercase();
+        low == "null"
+            || low == "auto_null"
+            || low.starts_with("auto_null.")
+            || low.contains("dummy output")
+            || low.contains("discard all samples")
+            || low.contains("generate zero samples")
+    };
+    matches_dummy(&dev.name) || dev.node_name.as_deref().is_some_and(matches_dummy)
+}
+
+/// Returns `true` when an input device likely already runs noise suppression
+/// (EasyEffects source, NoiseTorch, DeepFilterNet, RNNoise, NVIDIA Broadcast, Krisp).
+pub fn is_denoised_virtual_mic(dev: &UiAudioDeviceInfo) -> bool {
+    const TOKENS: &[&str] = &[
+        "easyeffects_source",
+        "easyeffects source",
+        "easy effects source",
+        "noisetorch",
+        "deepfilternet",
+        "rnnoise",
+        "nvidia broadcast",
+        "krisp",
+    ];
+    let matches = |raw: &str| {
+        let low = raw.trim().to_ascii_lowercase();
+        TOKENS.iter().any(|tok| low.contains(tok))
+    };
+    matches(&dev.name) || dev.node_name.as_deref().is_some_and(matches)
+}
+
+/// Returns `Some(active_mic_name)` when built-in RNNoise is enabled while the
+/// active microphone already looks like a virtual denoised mic.
+pub fn should_warn_double_noise_suppression(
+    inputs: &[UiAudioDeviceInfo],
+    selected_input: Option<&str>,
+    ns_enabled: bool,
+) -> Option<String> {
+    if !ns_enabled {
+        return None;
+    }
+    let active = selected_input
+        .and_then(|sel| inputs.iter().find(|d| d.name == sel))
+        .or_else(|| inputs.iter().find(|d| d.is_default))?;
+    is_denoised_virtual_mic(active).then(|| active.name.clone())
+}
+
+/// Returns `true` when the active output is a dummy/null sink or when only
+/// dummy/null sinks are available.
+pub fn should_warn_dummy_output(
+    outputs: &[UiAudioDeviceInfo],
+    selected_output: Option<&str>,
+) -> bool {
+    if outputs.is_empty() {
+        return false;
+    }
+    if outputs.iter().all(is_dummy_or_null_output) {
+        return true;
+    }
+    let active = selected_output
+        .and_then(|sel| outputs.iter().find(|d| d.name == sel))
+        .or_else(|| outputs.iter().find(|d| d.is_default));
+    active.is_some_and(is_dummy_or_null_output)
 }
 
 fn starts_with_standalone_token(lower: &str, token: &str) -> bool {
@@ -494,7 +571,7 @@ impl UiVoiceProfile {
                 "48 kHz fullband Opus (96 kbps). WebRTC AGC, Noise Suppression, and AEC bypassed so clean microphones stay natural and uncompressed."
             }
             Self::Balanced => {
-                "48 kHz Opus (48 kbps) with WebRTC Acoustic Echo Cancellation (AEC) and light Noise Suppression (NS) for speakers or noisy rooms."
+                "48 kHz Opus (48 kbps) with DTX/RED for lower bandwidth; pair with RNNoise toggle below (live WebRTC AEC3 queued for v0.4.6)."
             }
         }
     }
@@ -914,12 +991,34 @@ pub struct UiParticipantState {
     pub is_speaking: bool,
     pub mic_muted_remotely: bool,
     pub has_screenshare_video: bool,
+    pub screenshare_video_track_ids: Vec<String>,
+    pub screenshare_video_subscribed: bool,
     pub has_screenshare_audio: bool,
+    pub screenshare_audio_track_ids: Vec<String>,
+    pub screenshare_audio_subscribed: bool,
     pub e2ee_key_installed: bool,
     pub testing_mic: bool,
 }
 
 impl UiParticipantState {
+    /// Returns the primary published remote screenshare video track SID, if known.
+    #[inline]
+    pub fn published_video_track_id(&self) -> Option<&str> {
+        self.screenshare_video_track_ids.first().map(String::as_str)
+    }
+
+    /// Returns `true` when the remote participant has a published screenshare video track that
+    /// is currently subscribed/watched locally.
+    #[inline]
+    pub const fn is_watching_screenshare_video(&self) -> bool {
+        self.has_screenshare_video && self.screenshare_video_subscribed
+    }
+
+    #[inline]
+    pub const fn is_watching_screenshare(&self) -> bool {
+        self.is_watching_screenshare_video()
+    }
+
     #[inline]
     pub const fn voice_gain(&self) -> f32 {
         self.audio.voice_volume
@@ -1001,6 +1100,7 @@ pub struct UiRtcState {
     pub selected_audio_input: Option<String>,
     pub selected_audio_output: Option<String>,
     pub noise_suppression_enabled: bool,
+    pub auto_watch_screenshares: bool,
     pub mic_input_gain: f32,
     pub capture_targets: Vec<UiCaptureTarget>,
     pub audio_targets: Vec<UiAppAudioTarget>,
@@ -1008,6 +1108,7 @@ pub struct UiRtcState {
     pub soundboard_muted_users: BTreeSet<String>,
     pub call_notice: Option<String>,
     pub pending_takeover_prompt: Option<UiCallTakeoverPrompt>,
+    pub mic_unavailable_warning: Option<String>,
     pub last_error: Option<String>,
 }
 
@@ -1036,6 +1137,7 @@ impl Default for UiRtcState {
             selected_audio_input: None,
             selected_audio_output: None,
             noise_suppression_enabled: true,
+            auto_watch_screenshares: true,
             mic_input_gain: 1.0,
             capture_targets: Vec::new(),
             audio_targets: Vec::new(),
@@ -1043,6 +1145,7 @@ impl Default for UiRtcState {
             soundboard_muted_users: BTreeSet::new(),
             call_notice: None,
             pending_takeover_prompt: None,
+            mic_unavailable_warning: None,
             last_error: None,
         }
     }
@@ -1481,6 +1584,7 @@ pub enum RtcViewCommand {
     SetAudioInputDevice(Option<String>),
     SetAudioOutputDevice(Option<String>),
     SetNoiseSuppressionEnabled(bool),
+    SetAutoWatchScreenshares(bool),
     SetMicInputGain(f32),
     RefreshAudioDevices,
     ResetAudioDefaults,
@@ -1495,6 +1599,11 @@ pub enum RtcViewCommand {
         enabled: bool,
     },
     SetLocalScreensharePreviewEnabled(bool),
+    SetRemoteScreenshareWatching {
+        participant_id: String,
+        video_track_id: String,
+        subscribed: bool,
+    },
     SetParticipantVoiceVolume {
         participant_id: String,
         volume: f32,
@@ -2111,6 +2220,10 @@ mod tests {
             "jack",
             "jack:CARD=Generic",
             "JACK Audio Connection Kit",
+            "Monitor of Built-in Audio Analog Stereo",
+            "alsa_output.pci.analog-stereo.monitor",
+            "auto_null",
+            "Dummy Output",
         ];
 
         for name in virtual_plugins {
@@ -2135,7 +2248,6 @@ mod tests {
             "USB Audio Device",
             "Scarlett 2i2 USB",
             "Blue Yeti Stereo Microphone",
-            "Monitor of Built-in Audio Analog Stereo",
             "Front Headphone Jack",
             "Front Mic Jack",
             "USB Mic Input (3.5mm Jack)",
@@ -2155,6 +2267,8 @@ mod tests {
         let dev = |name: &str, is_default: bool| UiAudioDeviceInfo {
             name: name.to_owned(),
             is_default,
+            node_name: None,
+            is_virtual: false,
         };
 
         let devices = vec![
@@ -2164,9 +2278,12 @@ mod tests {
             dev("Easy Effects Source", false),
             dev("JACK Audio Connection Kit", false),
             dev("Front Headphone Jack", false),
+            dev("Monitor of Built-in Audio Analog Stereo", false),
+            dev("alsa_output.pci.analog-stereo.monitor", false),
+            dev("Dummy Output", false),
         ];
 
-        // 1. Default (`show_raw_alsa == false`): hides virtual plugins, keeps real ones.
+        // 1. Default (`show_raw_alsa == false`): hides virtual plugins, monitors, and dummy sinks.
         let visible = filter_visible_audio_devices(&devices, None, false);
         let names: Vec<&str> = visible.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(
@@ -2191,10 +2308,75 @@ mod tests {
         let visible_all = filter_visible_audio_devices(&devices, None, true);
         assert_eq!(visible_all.len(), devices.len());
 
-        // 4. Defensive fallback: if all devices are virtual plugins, return full list.
-        let only_virtual = vec![dev("null", false), dev("oss", false)];
+        // 4. Defensive fallback: if all devices are virtual/dummy plugins, return full list.
+        let only_virtual = vec![dev("Dummy Output", true), dev("oss", false)];
         let fallback = filter_visible_audio_devices(&only_virtual, None, false);
         assert_eq!(fallback.len(), only_virtual.len());
+    }
+
+    #[test]
+    fn audio_device_warnings_cover_double_noise_suppression_and_dummy_output() {
+        let inputs = vec![
+            UiAudioDeviceInfo {
+                name: "EasyEffects Source".to_owned(),
+                is_default: true,
+                node_name: Some("easyeffects_source".to_owned()),
+                is_virtual: true,
+            },
+            UiAudioDeviceInfo {
+                name: "USB Studio Mic".to_owned(),
+                is_default: false,
+                node_name: Some("alsa_input.usb-mic".to_owned()),
+                is_virtual: false,
+            },
+        ];
+
+        assert_eq!(
+            should_warn_double_noise_suppression(&inputs, None, true),
+            Some("EasyEffects Source".to_owned())
+        );
+        assert_eq!(
+            should_warn_double_noise_suppression(&inputs, None, false),
+            None
+        );
+        assert_eq!(
+            should_warn_double_noise_suppression(&inputs, Some("USB Studio Mic"), true),
+            None
+        );
+        // If pinned input is missing, falls back to OS default (EasyEffects Source).
+        assert_eq!(
+            should_warn_double_noise_suppression(&inputs, Some("Unplugged Mic"), true),
+            Some("EasyEffects Source".to_owned())
+        );
+
+        let only_dummy = vec![UiAudioDeviceInfo {
+            name: "Dummy Output".to_owned(),
+            is_default: true,
+            node_name: Some("auto_null".to_owned()),
+            is_virtual: true,
+        }];
+        assert!(should_warn_dummy_output(&only_dummy, None));
+
+        let mixed_real_default = vec![
+            UiAudioDeviceInfo {
+                name: "Dummy Output".to_owned(),
+                is_default: false,
+                node_name: Some("auto_null".to_owned()),
+                is_virtual: true,
+            },
+            UiAudioDeviceInfo {
+                name: "Headphones".to_owned(),
+                is_default: true,
+                node_name: Some("alsa_output.headphones".to_owned()),
+                is_virtual: false,
+            },
+        ];
+        assert!(!should_warn_dummy_output(&mixed_real_default, None));
+        assert!(should_warn_dummy_output(
+            &mixed_real_default,
+            Some("Dummy Output")
+        ));
+        assert!(!should_warn_dummy_output(&[], None));
     }
 
     #[test]
@@ -2214,7 +2396,11 @@ mod tests {
             is_speaking: false,
             mic_muted_remotely: false,
             has_screenshare_video: true,
+            screenshare_video_track_ids: vec!["TR_BOB".to_owned()],
+            screenshare_video_subscribed: true,
             has_screenshare_audio: true,
+            screenshare_audio_track_ids: vec!["TR_BOB_AUD".to_owned()],
+            screenshare_audio_subscribed: true,
             e2ee_key_installed: true,
             testing_mic: false,
         };

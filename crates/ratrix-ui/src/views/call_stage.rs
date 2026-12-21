@@ -12,14 +12,15 @@ use ratrix_theme::{borders, palette, semantic, spacing, typography};
 use crate::{
     layouts::shared::resolve_call_room_display_name,
     rtc_bridge::{
-        is_local_preview_stream_key, RtcViewCommand, UiCallConnectionState, UiParticipantState,
-        UiRtcState, UiVoiceInputMode,
+        is_local_preview_stream_key, RtcViewCommand, UiAudioStreamKind, UiCallConnectionState,
+        UiParticipantState, UiRtcState, UiVoiceInputMode,
     },
     shell::RatrixShell,
     style::{
         call_connection_semantic_hue, classify_call_quality, mono_call_e2ee_badge, mono_cta_button,
-        mono_ghost_button, mono_inline_audio_badge, mono_rgb, mono_screenshare_audio_badge,
-        mono_toggle_button, semantic_danger_button, semantic_danger_toggle_button, semantic_rgb,
+        mono_ghost_button, mono_hairline_h, mono_inline_audio_badge, mono_rgb,
+        mono_screenshare_audio_badge, mono_toggle_button, render_connection_health_pill,
+        semantic_danger_button, semantic_danger_toggle_button, semantic_rgb,
     },
     timeline_state::derive_monogram_initials,
     views::{
@@ -27,9 +28,64 @@ use crate::{
         participant_mixer::{
             can_open_participant_mixer, format_remote_screenshare_audio_badge,
             format_remote_voice_override_badge, remote_participants_for_mixer,
+            render_participant_stream_control_row,
         },
+        stream_popout::should_show_popout_placeholder,
     },
 };
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteStreamContextMenuState {
+    pub participant_id: String,
+    pub track_id: Option<String>,
+    pub display_name: String,
+    pub pos: (f32, f32),
+}
+
+pub const REMOTE_STREAM_CONTEXT_MENU_WIDTH: f32 = 252.0;
+const REMOTE_STREAM_CONTEXT_MENU_HEIGHT_WITH_AUDIO: f32 = 224.0;
+const REMOTE_STREAM_CONTEXT_MENU_HEIGHT_NO_AUDIO: f32 = 166.0;
+
+#[inline]
+pub const fn remote_stream_context_menu_height(has_audio: bool) -> f32 {
+    if has_audio {
+        REMOTE_STREAM_CONTEXT_MENU_HEIGHT_WITH_AUDIO
+    } else {
+        REMOTE_STREAM_CONTEXT_MENU_HEIGHT_NO_AUDIO
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteStreamContextMenuOptions {
+    pub show_audio_controls: bool,
+    pub pop_out_label: &'static str,
+    pub fullscreen_label: &'static str,
+    pub can_stop_watching: bool,
+}
+
+/// Pure option descriptor for the main-stage remote screenshare context menu.
+#[inline]
+pub const fn resolve_remote_stream_context_menu_options(
+    has_active_audio: bool,
+    is_popped_out: bool,
+    in_fullscreen: bool,
+    has_track_id: bool,
+) -> RemoteStreamContextMenuOptions {
+    RemoteStreamContextMenuOptions {
+        show_audio_controls: has_active_audio,
+        pop_out_label: if is_popped_out {
+            "Dock Back"
+        } else {
+            "Pop Out"
+        },
+        fullscreen_label: if in_fullscreen {
+            "Exit Fullscreen"
+        } else {
+            "Enter Fullscreen"
+        },
+        can_stop_watching: has_track_id,
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CallStageOverride {
@@ -54,7 +110,10 @@ pub fn has_active_call_video(
     rtc.active_screenshare.is_some()
         || active_video_stream.is_some()
         || !available_video_streams.is_empty()
-        || rtc.participants.values().any(|p| p.has_screenshare_video)
+        || rtc
+            .participants
+            .values()
+            .any(UiParticipantState::is_watching_screenshare_video)
 }
 
 pub fn resolve_call_stage_presentation(
@@ -154,7 +213,10 @@ pub const fn should_show_local_screenshare_audio_badge(rtc: &UiRtcState) -> bool
 /// Returns `true` when a remote participant's screenshare tile/row should display `[AUDIO]`.
 #[inline]
 pub const fn should_show_remote_screenshare_audio_badge(participant: &UiParticipantState) -> bool {
-    participant.has_screenshare_video && participant.has_screenshare_audio
+    participant.has_screenshare_video
+        && participant.screenshare_video_subscribed
+        && participant.has_screenshare_audio
+        && participant.screenshare_audio_subscribed
 }
 
 /// Returns `true` when the Call Stage header should render remote stream metadata/controls
@@ -275,6 +337,34 @@ impl ScreenshareAudioWarningState {
     }
 }
 
+/// UI watch-state action derived for a remote participant's screenshare video publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteVideoWatchAction {
+    None,
+    Watching { track_id: String },
+    Stopped { track_id: String },
+}
+
+/// Derives whether a remote participant should display `[STOP WATCHING]`, `[WATCH STREAM]`, or
+/// no watch control based on their published video track SID and subscription state.
+pub fn resolve_remote_video_watch_action(
+    video_track_id: Option<&str>,
+    is_watching: bool,
+) -> RemoteVideoWatchAction {
+    let Some(track_id) = video_track_id.filter(|id| !id.trim().is_empty()) else {
+        return RemoteVideoWatchAction::None;
+    };
+    if is_watching {
+        RemoteVideoWatchAction::Watching {
+            track_id: track_id.to_owned(),
+        }
+    } else {
+        RemoteVideoWatchAction::Stopped {
+            track_id: track_id.to_owned(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallParticipantBadge {
     pub key: String,
@@ -287,6 +377,8 @@ pub struct CallParticipantBadge {
     pub voice_locally_muted: bool,
     pub voice_override_badge: Option<String>,
     pub is_sharing_screen: bool,
+    pub video_track_id: Option<String>,
+    pub is_watching_screen: bool,
     pub has_screenshare_audio: bool,
     pub screenshare_audio_locally_muted: bool,
     pub screenshare_audio_badge: Option<String>,
@@ -333,6 +425,8 @@ pub fn collect_call_participants(
         voice_locally_muted: false,
         voice_override_badge: None,
         is_sharing_screen: rtc.active_screenshare.is_some(),
+        video_track_id: None,
+        is_watching_screen: false,
         has_screenshare_audio: should_show_local_screenshare_audio_badge(rtc),
         screenshare_audio_locally_muted: false,
         screenshare_audio_badge: None,
@@ -375,6 +469,8 @@ pub fn collect_call_participants(
                 p.voice_locally_muted(),
             ),
             is_sharing_screen: p.has_screenshare_video,
+            video_track_id: p.published_video_track_id().map(str::to_owned),
+            is_watching_screen: p.is_watching_screenshare_video(),
             has_screenshare_audio: has_screen_audio,
             screenshare_audio_locally_muted: p.screenshare_audio_locally_muted(),
             screenshare_audio_badge: format_remote_screenshare_audio_badge(
@@ -727,10 +823,20 @@ pub fn render_call_stage(
     let hud_line = rtc.telemetry.format_hud_line();
     let hud_expanded = shell.telemetry_hud_expanded;
     let has_video = shell.active_video_stream.is_some();
+    let in_stage_fullscreen = shell.is_viewing_stage_fullscreen();
+    let fs_chrome_visible = shell.is_fullscreen_chrome_visible();
+    let fs_health_pill = in_stage_fullscreen
+        .then(|| shell.active_connection_health_pill())
+        .flatten();
     let is_local_preview = shell
         .active_video_stream
         .as_ref()
         .is_some_and(is_local_preview_stream_key);
+    let focused_remote_track_id = shell
+        .active_video_stream
+        .as_ref()
+        .filter(|k| !is_local_preview_stream_key(k))
+        .map(|k| k.1.clone());
     let is_watching_preview = shell.is_watching_local_preview();
     let multi_streams = shell.available_video_streams.clone();
     let local_audio_badge = should_show_local_screenshare_audio_badge(&rtc);
@@ -780,7 +886,261 @@ pub fn render_call_stage(
         should_show_generic_rtc_error(rtc.last_error.as_deref(), audio_warning_msg.as_deref())
             .map(str::to_owned);
 
-    let stage_canvas: AnyElement = if has_video {
+    let mut fullscreen_canvas_overlay_left: Option<AnyElement> = None;
+    let is_popped_out = !is_local_preview
+        && should_show_popout_placeholder(
+            shell.active_video_stream.as_ref(),
+            shell.popped_out_stream_key.as_ref(),
+        );
+    let stage_canvas: AnyElement = if has_video && is_popped_out {
+        let remote_name = focused_remote_label
+            .clone()
+            .unwrap_or_else(|| "Remote Stream".to_owned());
+        let active_key = shell.active_video_stream.clone();
+        div()
+            .id("stage-popout-placeholder")
+            .relative()
+            .flex_1()
+            .min_h(px(120.0))
+            .w_full()
+            .overflow_hidden()
+            .bg(mono_rgb(palette::BG_VOID))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(spacing::SPACE_3))
+            .p(px(spacing::SPACE_4))
+            .child(
+                div()
+                    .px(px(spacing::SPACE_4))
+                    .py(px(spacing::SPACE_3))
+                    .bg(mono_rgb(palette::BG_ELEVATED))
+                    .border_1()
+                    .border_color(mono_rgb(palette::BORDER_STRONG))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(spacing::SPACE_2))
+                    .child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_SM))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(mono_rgb(palette::PURE_WHITE))
+                            .child(SharedString::from(format!(
+                                "STREAM POPPED OUT · {remote_name}"
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                            .child("Playing in a separate window — right-click video for audio & controls."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                mono_toggle_button(
+                                    "stage-popout-dock-back-btn",
+                                    "[DOCK BACK]",
+                                    false,
+                                )
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dock_back_remote_video(window, cx);
+                                })),
+                            )
+                            .when_some(active_key, |row, (pid, tid)| {
+                                row.child(
+                                    mono_ghost_button(
+                                        "stage-popout-stop-watching-btn",
+                                        "[STOP WATCHING]",
+                                    )
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.set_remote_video_watching(
+                                            pid.clone(),
+                                            tid.clone(),
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    } else if has_video {
+        if is_local_preview && in_stage_fullscreen {
+            fullscreen_canvas_overlay_left = Some(
+                div()
+                    .id("stage-fs-canvas-overlay")
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.set_fullscreen_chrome_hovered(*hovered, cx);
+                    }))
+                    .flex()
+                    .items_center()
+                    .gap(px(spacing::SPACE_1))
+                    .child(
+                        div()
+                            .px(px(spacing::SPACE_2))
+                            .py(px(2.0))
+                            .bg(mono_rgb(palette::BG_ELEVATED))
+                            .border_1()
+                            .border_color(mono_rgb(palette::BORDER_STRONG))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(mono_rgb(palette::PURE_WHITE))
+                            .child("LOCAL PREVIEW · Right-click to hide"),
+                    )
+                    .when(local_audio_badge, |row| {
+                        row.child(mono_screenshare_audio_badge())
+                    })
+                    .into_any_element(),
+            );
+        } else if !is_local_preview && in_stage_fullscreen {
+            if let Some(remote_p) = focused_remote_participant.clone() {
+                let remote_name = remote_p.display_name.clone();
+                let pid_audio = remote_p.participant_id.clone();
+                let pid_vol = remote_p.participant_id.clone();
+                let pid_pop = remote_p.participant_id.clone();
+                let pop_name = remote_p.display_name.clone();
+                let pid_stop = remote_p.participant_id.clone();
+                let stop_tid = focused_remote_track_id
+                    .clone()
+                    .or_else(|| remote_p.published_video_track_id().map(str::to_owned));
+                let pop_tid = stop_tid.clone();
+                let audio_badge = focused_remote_audio_badge.clone();
+                fullscreen_canvas_overlay_left = Some(
+                    div()
+                        .id("stage-fs-canvas-overlay")
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            this.set_fullscreen_chrome_hovered(*hovered, cx);
+                        }))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_1))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(2.0))
+                                .bg(mono_rgb(palette::BG_ELEVATED))
+                                .border_1()
+                                .border_color(mono_rgb(palette::BORDER_STRONG))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::PURE_WHITE))
+                                .child(SharedString::from(format!("STREAM · {remote_name}"))),
+                        )
+                        .when_some(audio_badge, |row, (label, muted)| {
+                            row.child(
+                                mono_inline_audio_badge(
+                                    "stage-canvas-remote-audio-badge",
+                                    label,
+                                    muted,
+                                    true,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_participant_volume_mixer(
+                                            pid_audio.clone(),
+                                            f32::from(ev.position.x),
+                                            f32::from(ev.position.y),
+                                            cx,
+                                        );
+                                    }),
+                                ),
+                            )
+                        })
+                        .child(
+                            mono_toggle_button(
+                                "stage-canvas-remote-vol-btn",
+                                "[VOL]",
+                                focused_remote_mixer_open,
+                            )
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_participant_volume_mixer(
+                                        pid_vol.clone(),
+                                        f32::from(ev.position.x),
+                                        f32::from(ev.position.y),
+                                        cx,
+                                    );
+                                }),
+                            ),
+                        )
+                        .when_some(pop_tid, |row, track_id| {
+                            row.child(
+                                mono_ghost_button("stage-canvas-popout-btn", "[POP OUT]")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(4.0))
+                                    .py(px(1.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.pop_out_remote_video(
+                                                (pid_pop.clone(), track_id.clone()),
+                                                pop_name.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ),
+                            )
+                        })
+                        .when_some(stop_tid, |row, track_id| {
+                            row.child(
+                                mono_ghost_button(
+                                    "stage-canvas-stop-watching-btn",
+                                    "[STOP WATCHING]",
+                                )
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.set_remote_video_watching(
+                                            pid_stop.clone(),
+                                            track_id.clone(),
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+        }
         div()
             .id("stage-video-canvas")
             .relative()
@@ -812,69 +1172,17 @@ pub fn render_call_stage(
                             );
                         }),
                     )
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(spacing::SPACE_2))
-                            .left(px(spacing::SPACE_2))
-                            .flex()
-                            .items_center()
-                            .gap(px(spacing::SPACE_1))
-                            .child(
-                                div()
-                                    .px(px(spacing::SPACE_2))
-                                    .py(px(2.0))
-                                    .bg(mono_rgb(palette::BG_ELEVATED))
-                                    .border_1()
-                                    .border_color(mono_rgb(palette::BORDER_STRONG))
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_2XS))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(mono_rgb(palette::PURE_WHITE))
-                                    .child("LOCAL PREVIEW · Right-click to hide"),
-                            )
-                            .when(local_audio_badge, |row| {
-                                row.child(mono_screenshare_audio_badge())
-                            }),
-                    )
-            })
-            .when_some(
-                (!is_local_preview)
-                    .then_some(focused_remote_participant.clone())
-                    .flatten(),
-                |canvas, remote_p| {
-                    let remote_name = remote_p.display_name.clone();
-                    let pid_canvas = remote_p.participant_id.clone();
-                    let pid_audio = remote_p.participant_id.clone();
-                    let pid_vol = remote_p.participant_id.clone();
-                    let audio_badge = focused_remote_audio_badge.clone();
-                    canvas
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.open_participant_volume_mixer(
-                                    pid_canvas.clone(),
-                                    f32::from(ev.position.x),
-                                    f32::from(ev.position.y),
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child(
+                    .when(!in_stage_fullscreen, |canvas| {
+                        canvas.child(
                             div()
                                 .absolute()
                                 .top(px(spacing::SPACE_2))
                                 .left(px(spacing::SPACE_2))
-                                .right(px(spacing::SPACE_2))
-                                .overflow_hidden()
                                 .flex()
                                 .items_center()
                                 .gap(px(spacing::SPACE_1))
                                 .child(
                                     div()
-                                        .min_w_0()
-                                        .truncate()
                                         .px(px(spacing::SPACE_2))
                                         .py(px(2.0))
                                         .bg(mono_rgb(palette::BG_ELEVATED))
@@ -884,24 +1192,116 @@ pub fn render_call_stage(
                                         .text_size(px(typography::TEXT_2XS))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(mono_rgb(palette::PURE_WHITE))
-                                        .child(SharedString::from(format!(
-                                            "STREAM · {remote_name}"
-                                        ))),
+                                        .child("LOCAL PREVIEW · Right-click to hide"),
                                 )
-                                .when_some(audio_badge, |row, (label, muted)| {
-                                    row.child(
-                                        mono_inline_audio_badge(
-                                            "stage-canvas-remote-audio-badge",
-                                            label,
-                                            muted,
-                                            true,
+                                .when(local_audio_badge, |row| {
+                                    row.child(mono_screenshare_audio_badge())
+                                }),
+                        )
+                    })
+            })
+            .when_some(
+                (!is_local_preview)
+                    .then_some(focused_remote_participant.clone())
+                    .flatten(),
+                |canvas, remote_p| {
+                    let remote_name = remote_p.display_name.clone();
+                    let pid_ctx = remote_p.participant_id.clone();
+                    let ctx_name = remote_p.display_name.clone();
+                    let pid_audio = remote_p.participant_id.clone();
+                    let pid_vol = remote_p.participant_id.clone();
+                    let pid_pop = remote_p.participant_id.clone();
+                    let pop_name = remote_p.display_name.clone();
+                    let pid_stop = remote_p.participant_id.clone();
+                    let stop_tid = focused_remote_track_id
+                        .clone()
+                        .or_else(|| remote_p.published_video_track_id().map(str::to_owned));
+                    let ctx_tid = stop_tid.clone();
+                    let pop_tid = stop_tid.clone();
+                    let audio_badge = focused_remote_audio_badge.clone();
+                    canvas
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_remote_stream_context_menu(
+                                    pid_ctx.clone(),
+                                    ctx_tid.clone(),
+                                    ctx_name.clone(),
+                                    f32::from(ev.position.x),
+                                    f32::from(ev.position.y),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .when(!in_stage_fullscreen, |canvas| {
+                            canvas.child(
+                                div()
+                                    .absolute()
+                                    .top(px(spacing::SPACE_2))
+                                    .left(px(spacing::SPACE_2))
+                                    .right(px(spacing::SPACE_2))
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::SPACE_1))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .px(px(spacing::SPACE_2))
+                                            .py(px(2.0))
+                                            .bg(mono_rgb(palette::BG_ELEVATED))
+                                            .border_1()
+                                            .border_color(mono_rgb(palette::BORDER_STRONG))
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_2XS))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(mono_rgb(palette::PURE_WHITE))
+                                            .child(SharedString::from(format!(
+                                                "STREAM · {remote_name}"
+                                            ))),
+                                    )
+                                    .when_some(audio_badge, |row, (label, muted)| {
+                                        row.child(
+                                            mono_inline_audio_badge(
+                                                "stage-canvas-remote-audio-badge",
+                                                label,
+                                                muted,
+                                                true,
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |this, ev: &MouseDownEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.toggle_participant_volume_mixer(
+                                                            pid_audio.clone(),
+                                                            f32::from(ev.position.x),
+                                                            f32::from(ev.position.y),
+                                                            cx,
+                                                        );
+                                                    },
+                                                ),
+                                            ),
                                         )
+                                    })
+                                    .child(
+                                        mono_toggle_button(
+                                            "stage-canvas-remote-vol-btn",
+                                            "[VOL]",
+                                            focused_remote_mixer_open,
+                                        )
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px(px(4.0))
+                                        .py(px(1.0))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                                 cx.stop_propagation();
                                                 this.toggle_participant_volume_mixer(
-                                                    pid_audio.clone(),
+                                                    pid_vol.clone(),
                                                     f32::from(ev.position.x),
                                                     f32::from(ev.position.y),
                                                     cx,
@@ -909,30 +1309,57 @@ pub fn render_call_stage(
                                             }),
                                         ),
                                     )
-                                })
-                                .child(
-                                    mono_toggle_button(
-                                        "stage-canvas-remote-vol-btn",
-                                        "[VOL]",
-                                        focused_remote_mixer_open,
-                                    )
-                                    .flex_shrink_0()
-                                    .px(px(4.0))
-                                    .py(px(1.0))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            this.toggle_participant_volume_mixer(
-                                                pid_vol.clone(),
-                                                f32::from(ev.position.x),
-                                                f32::from(ev.position.y),
-                                                cx,
-                                            );
-                                        }),
-                                    ),
-                                ),
-                        )
+                                    .when_some(pop_tid, |row, track_id| {
+                                        row.child(
+                                            mono_ghost_button(
+                                                "stage-canvas-popout-btn",
+                                                "[POP OUT]",
+                                            )
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .px(px(4.0))
+                                            .py(px(1.0))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.pop_out_remote_video(
+                                                        (pid_pop.clone(), track_id.clone()),
+                                                        pop_name.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                    })
+                                    .when_some(stop_tid, |row, track_id| {
+                                        row.child(
+                                            mono_ghost_button(
+                                                "stage-canvas-stop-watching-btn",
+                                                "[STOP WATCHING]",
+                                            )
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .px(px(4.0))
+                                            .py(px(1.0))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.set_remote_video_watching(
+                                                        pid_stop.clone(),
+                                                        track_id.clone(),
+                                                        false,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                    }),
+                            )
+                        })
                 },
             )
             .into_any_element()
@@ -960,6 +1387,11 @@ pub fn render_call_stage(
                     p.screenshare_audio_locally_muted(),
                 );
                 let mixer_open = shell.is_participant_volume_mixer_open_for(&p.participant_id);
+                let watch_action = resolve_remote_video_watch_action(
+                    p.published_video_track_id(),
+                    p.is_watching_screenshare_video(),
+                );
+                let pid_watch = p.participant_id.clone();
                 let pid_ctx = p.participant_id.clone();
                 let pid_aud = p.participant_id.clone();
                 let pid_vol = p.participant_id.clone();
@@ -1122,6 +1554,56 @@ pub fn render_call_stage(
                                 ))
                             }),
                     )
+                    .when(watch_action != RemoteVideoWatchAction::None, |card| {
+                        let pid_btn = pid_watch.clone();
+                        let btn = match watch_action.clone() {
+                            RemoteVideoWatchAction::Watching { track_id } => mono_ghost_button(
+                                SharedString::from(format!(
+                                    "stage-card-watch-{}",
+                                    p.participant_id
+                                )),
+                                "[STOP WATCHING]",
+                            )
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_remote_video_watching(
+                                    pid_btn.clone(),
+                                    track_id.clone(),
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element(),
+                            RemoteVideoWatchAction::Stopped { track_id } => mono_toggle_button(
+                                SharedString::from(format!(
+                                    "stage-card-watch-{}",
+                                    p.participant_id
+                                )),
+                                "[WATCH STREAM]",
+                                false,
+                            )
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_remote_video_watching(
+                                    pid_btn.clone(),
+                                    track_id.clone(),
+                                    true,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element(),
+                            RemoteVideoWatchAction::None => unreachable!(),
+                        };
+                        card.child(div().flex().items_center().justify_end().child(btn))
+                    })
                     .into_any_element()
             })
             .collect();
@@ -1290,6 +1772,723 @@ pub fn render_call_stage(
         format!("Standby · {standby_room_label}")
     };
 
+    let header_bar = div()
+        .id("stage-fs-top-bar")
+        .when(in_stage_fullscreen, |bar| {
+            bar.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.set_fullscreen_chrome_hovered(*hovered, cx);
+            }))
+        })
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .h(px(spacing::ROOM_HEADER_HEIGHT))
+        .flex_shrink_0()
+        .px(px(spacing::SPACE_3))
+        .bg(mono_rgb(palette::BG_VOID))
+        .border_b_1()
+        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(spacing::SPACE_2))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_2))
+                .min_w_0()
+                .flex_1()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_SM))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if is_active {
+                            stage_status_color
+                        } else {
+                            mono_rgb(palette::TEXT_PRIMARY)
+                        })
+                        .child(SharedString::from(header_room_label)),
+                )
+                .when(!compact_summary.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .text_color(stage_quality_color)
+                            .child(SharedString::from(compact_summary)),
+                    )
+                })
+                .when_some(
+                    show_header_remote_controls
+                        .then_some(focused_remote_label.clone())
+                        .flatten(),
+                    |row, remote_name| {
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                .child(SharedString::from(format!("STREAM: {remote_name}"))),
+                        )
+                    },
+                )
+                .when(is_active, |row| {
+                    row.child(
+                        mono_call_e2ee_badge(rtc.telemetry.e2ee_status.clone()).flex_shrink_0(),
+                    )
+                })
+                .when_some(focused_remote_voice_override, |row, (label, muted)| {
+                    row.child(mono_inline_audio_badge(
+                        "stage-hdr-remote-voice-ovr",
+                        label,
+                        muted,
+                        false,
+                    ))
+                })
+                .when(show_header_remote_controls && header_audio_badge, |row| {
+                    if let (Some(pid), Some((label, muted))) = (
+                        focused_remote_id.clone(),
+                        focused_remote_audio_badge.clone(),
+                    ) {
+                        row.child(
+                            mono_inline_audio_badge(
+                                "stage-hdr-remote-audio-badge",
+                                label,
+                                muted,
+                                true,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_participant_volume_mixer(
+                                        pid.clone(),
+                                        f32::from(ev.position.x),
+                                        f32::from(ev.position.y),
+                                        cx,
+                                    );
+                                }),
+                            ),
+                        )
+                    } else {
+                        row.child(mono_screenshare_audio_badge())
+                    }
+                })
+                .when_some(
+                    show_header_remote_controls
+                        .then_some(focused_remote_id.clone())
+                        .flatten(),
+                    |row, pid| {
+                        row.child(
+                            mono_toggle_button(
+                                "stage-hdr-remote-vol-btn",
+                                "[VOL]",
+                                focused_remote_mixer_open,
+                            )
+                            .flex_shrink_0()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_participant_volume_mixer(
+                                        pid.clone(),
+                                        f32::from(ev.position.x),
+                                        f32::from(ev.position.y),
+                                        cx,
+                                    );
+                                }),
+                            ),
+                        )
+                    },
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_1))
+                .flex_shrink_0()
+                .when(is_sharing, |row| {
+                    row.child(
+                        mono_toggle_button(
+                            "stage-preview-toggle-btn",
+                            "Preview",
+                            is_watching_preview,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_local_screenshare_preview(window, cx);
+                        })),
+                    )
+                })
+                .child(
+                    mono_toggle_button(
+                        "stage-telemetry-toggle-btn",
+                        if hud_expanded { "Stats ▾" } else { "Stats" },
+                        hud_expanded,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_telemetry_hud(cx);
+                    })),
+                )
+                .when(is_active, |row| {
+                    let fs_active = shell.stage_fullscreen;
+                    row.child(
+                        mono_toggle_button(
+                            "stage-fullscreen-btn",
+                            if fs_active {
+                                "[EXIT FS]"
+                            } else {
+                                "[FULLSCREEN]"
+                            },
+                            fs_active,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_stage_fullscreen(window, cx);
+                        })),
+                    )
+                })
+                .children(right_hud_control),
+        );
+
+    let telemetry_strip = hud_expanded.then(|| {
+        let quality_border = stage_quality_hue
+            .map(|hue| semantic_rgb(semantic::tone(hue).fg))
+            .unwrap_or_else(|| mono_rgb(palette::BORDER_STRONG));
+        let quality_tag = match stage_quality_hue {
+            Some(ratrix_theme::SemanticHue::Ok) => Some("[GOOD]"),
+            Some(ratrix_theme::SemanticHue::Warn) => Some("[DEGRADED]"),
+            Some(ratrix_theme::SemanticHue::Danger) => Some("[POOR]"),
+            None => None,
+        };
+        div()
+            .id("stage-fs-telemetry-strip")
+            .when(in_stage_fullscreen, |bar| {
+                bar.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.set_fullscreen_chrome_hovered(*hovered, cx);
+                }))
+            })
+            .w_full()
+            .flex_shrink_0()
+            .bg(mono_rgb(palette::BG_BASE))
+            .border_b_1()
+            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+            .child(
+                div()
+                    .w_full()
+                    .pl(px(spacing::SPACE_3 - 2.0))
+                    .pr(px(spacing::SPACE_3))
+                    .py(px(spacing::SPACE_1))
+                    .border_l_2()
+                    .border_color(quality_border)
+                    .flex()
+                    .items_center()
+                    .gap(px(spacing::SPACE_2))
+                    .overflow_hidden()
+                    .when_some(quality_tag, |row, tag| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(stage_quality_color)
+                                .child(tag),
+                        )
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                            .child(SharedString::from(hud_line)),
+                    ),
+            )
+    });
+
+    let audio_warning_banner = audio_warning_msg.map(|msg| {
+        div()
+            .id("stage-fs-audio-warn")
+            .when(in_stage_fullscreen, |bar| {
+                bar.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.set_fullscreen_chrome_hovered(*hovered, cx);
+                }))
+            })
+            .w_full()
+            .flex_shrink_0()
+            .bg(semantic_rgb(semantic::WARN_BG))
+            .border_b_1()
+            .border_color(semantic_rgb(semantic::WARN_BORDER))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .pl(px(spacing::SPACE_3 - 2.0))
+                    .pr(px(spacing::SPACE_3))
+                    .py(px(spacing::SPACE_2))
+                    .border_l_2()
+                    .border_color(semantic_rgb(semantic::WARN_FG))
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(spacing::SPACE_2))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .flex()
+                            .items_start()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(semantic_rgb(semantic::WARN_FG))
+                                    .child("[AUDIO CAPTURE UNAVAILABLE]"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                    .child(SharedString::from(msg)),
+                            ),
+                    )
+                    .child(
+                        mono_ghost_button("stage-dismiss-audio-warn-btn", "[DISMISS]")
+                            .flex_shrink_0()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dismiss_screenshare_audio_warning(cx);
+                            })),
+                    ),
+            )
+    });
+
+    let mic_unavailable_msg = rtc.mic_unavailable_warning.as_deref().map(str::to_owned);
+    let mic_warning_banner = mic_unavailable_msg.clone().map(|msg| {
+        div()
+            .id("stage-mic-unavail-warn")
+            .when(in_stage_fullscreen, |bar| {
+                bar.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.set_fullscreen_chrome_hovered(*hovered, cx);
+                }))
+            })
+            .w_full()
+            .flex_shrink_0()
+            .bg(semantic_rgb(semantic::WARN_BG))
+            .border_b_1()
+            .border_color(semantic_rgb(semantic::WARN_BORDER))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .pl(px(spacing::SPACE_3 - 2.0))
+                    .pr(px(spacing::SPACE_3))
+                    .py(px(spacing::SPACE_2))
+                    .border_l_2()
+                    .border_color(semantic_rgb(semantic::WARN_FG))
+                    .flex()
+                    .items_start()
+                    .gap(px(spacing::SPACE_2))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(semantic_rgb(semantic::WARN_FG))
+                            .child("[NO MIC]"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                            .child(SharedString::from(msg)),
+                    ),
+            )
+    });
+
+    let rtc_error_banner = generic_rtc_error.map(|err| {
+        div()
+            .id("stage-fs-rtc-err")
+            .when(in_stage_fullscreen, |bar| {
+                bar.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.set_fullscreen_chrome_hovered(*hovered, cx);
+                }))
+            })
+            .w_full()
+            .flex_shrink_0()
+            .bg(semantic_rgb(semantic::DANGER_BG))
+            .border_b_1()
+            .border_color(semantic_rgb(semantic::DANGER_BORDER))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .pl(px(spacing::SPACE_3 - 2.0))
+                    .pr(px(spacing::SPACE_3))
+                    .py(px(spacing::SPACE_2))
+                    .border_l_2()
+                    .border_color(semantic_rgb(semantic::DANGER_FG))
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(spacing::SPACE_2))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .flex()
+                            .items_start()
+                            .gap(px(spacing::SPACE_1))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(semantic_rgb(semantic::DANGER_FG))
+                                    .child("[RTC ERROR]"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                    .child(SharedString::from(err)),
+                            ),
+                    )
+                    .child(
+                        mono_ghost_button("stage-dismiss-err-btn", "Dismiss")
+                            .flex_shrink_0()
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.dispatch_rtc(RtcViewCommand::DismissError);
+                            })),
+                    ),
+            )
+    });
+
+    let multi_stream_bar = (multi_streams.len() > 1).then(|| {
+        let active_key = shell.active_video_stream.clone();
+        let chips: Vec<AnyElement> = multi_streams
+            .into_iter()
+            .enumerate()
+            .map(|(idx, key)| {
+                let is_sel = active_key.as_ref() == Some(&key);
+                let label = format_stream_selector_label(&key, idx, &rtc);
+                let key_for_click = key.clone();
+                mono_toggle_button(
+                    SharedString::from(format!("stage-stream-sel-{idx}")),
+                    label,
+                    is_sel,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_video_stream(key_for_click.clone(), window, cx);
+                }))
+                .into_any_element()
+            })
+            .collect();
+        div()
+            .id("stage-fs-multi-stream-bar")
+            .when(in_stage_fullscreen, |bar| {
+                bar.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.set_fullscreen_chrome_hovered(*hovered, cx);
+                }))
+            })
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .px(px(spacing::SPACE_3))
+            .py(px(spacing::SPACE_1))
+            .bg(mono_rgb(palette::BG_ELEVATED))
+            .border_b_1()
+            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(spacing::SPACE_1))
+            .children(chips)
+    });
+
+    let bottom_control_bar = div()
+        .id("stage-fs-bottom-bar")
+        .when(in_stage_fullscreen, |bar| {
+            bar.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.set_fullscreen_chrome_hovered(*hovered, cx);
+            }))
+        })
+        .min_h(px(spacing::CALL_CONTROL_BAR_HEIGHT))
+        .flex_shrink_0()
+        .px(px(spacing::SPACE_3))
+        .py(px(spacing::SPACE_1))
+        .bg(mono_rgb(palette::BG_ELEVATED))
+        .border_t_1()
+        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(spacing::SPACE_2))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(spacing::SPACE_1))
+                .min_w_0()
+                .when(show_primary_call_controls, |row| {
+                    row.child(
+                        semantic_danger_toggle_button(
+                            "stage-mic-btn",
+                            if rtc.mic_muted { "Muted" } else { "Mic" },
+                            rtc.mic_muted,
+                        )
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.dispatch_rtc(RtcViewCommand::SetMicMuted(!rtc.mic_muted));
+                        })),
+                    )
+                    .when(rtc.mic_unavailable_warning.is_some(), |r| {
+                        r.child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(spacing::SPACE_1))
+                                .py(px(2.0))
+                                .bg(semantic_rgb(semantic::WARN_BG))
+                                .border_1()
+                                .border_color(semantic_rgb(semantic::WARN_BORDER))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(semantic_rgb(semantic::WARN_FG))
+                                .child("[NO MIC]"),
+                        )
+                    })
+                    .child(
+                        semantic_danger_toggle_button(
+                            "stage-deaf-btn",
+                            if rtc.deafened { "Deaf" } else { "Deafen" },
+                            rtc.deafened,
+                        )
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.dispatch_rtc(RtcViewCommand::SetDeafened(!rtc.deafened));
+                        })),
+                    )
+                    .when(is_ptt, |row| {
+                        row.child(
+                            mono_toggle_button(
+                                "stage-ptt-hold-btn",
+                                if rtc.ptt_pressed { "PTT · TX" } else { "PTT" },
+                                rtc.ptt_pressed,
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _| {
+                                    this.dispatch_rtc(RtcViewCommand::SetPttPressed(true));
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _| {
+                                    this.dispatch_rtc(RtcViewCommand::SetPttPressed(false));
+                                }),
+                            ),
+                        )
+                    })
+                    .child(
+                        mono_toggle_button(
+                            "stage-share-btn",
+                            if is_sharing { "Stop Share" } else { "Share" },
+                            is_sharing,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if is_sharing {
+                                    this.stop_screenshare(window, cx);
+                                } else if is_connected {
+                                    this.submit_screenshare_config(false, cx);
+                                } else {
+                                    this.open_encoder_rack(EncoderRackTab::Encoder, cx);
+                                }
+                            },
+                        )),
+                    )
+                    .child(
+                        div()
+                            .w(px(borders::HAIRLINE_DIVIDER))
+                            .h(px(spacing::SPACE_4))
+                            .mx(px(spacing::SPACE_1))
+                            .bg(mono_rgb(palette::BORDER_SUBTLE)),
+                    )
+                })
+                .when(is_sharing, |row| {
+                    row.child(
+                        mono_toggle_button(
+                            "stage-share-audio-btn",
+                            share_audio_toggle_label(rtc.local_screenshare_audio_active),
+                            rtc.local_screenshare_audio_active,
+                        )
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.toggle_local_screenshare_audio();
+                        })),
+                    )
+                })
+                .child(
+                    mono_toggle_button("stage-encoder-rack-btn", "Screenshare", rack_enc_active)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if rack_enc_active {
+                                this.close_encoder_rack(cx);
+                            } else {
+                                this.open_encoder_rack(EncoderRackTab::Encoder, cx);
+                            }
+                        })),
+                )
+                .child(
+                    mono_toggle_button(
+                        "stage-mixer-btn",
+                        SharedString::from(format!("Mixer ({remote_participant_count})")),
+                        rack_mix_active,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if rack_mix_active {
+                            this.close_encoder_rack(cx);
+                        } else {
+                            this.open_encoder_rack(EncoderRackTab::Mixer, cx);
+                        }
+                    })),
+                )
+                .child(
+                    mono_toggle_button("stage-soundboard-btn", "Soundboard", rack_sb_active)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if rack_sb_active {
+                                this.close_encoder_rack(cx);
+                            } else {
+                                this.open_encoder_rack(EncoderRackTab::Soundboard, cx);
+                            }
+                        })),
+                ),
+        )
+        .when(show_primary_call_controls, |bar| {
+            bar.child(if is_active {
+                semantic_danger_button("stage-disconnect-btn", "Disconnect", true)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.disconnect_call(window, cx);
+                    }))
+                    .into_any_element()
+            } else {
+                let can_join =
+                    crate::layouts::shared::can_join_call_in_room(is_active, &join_room_for_bar);
+                mono_cta_button("stage-join-btn", "Join Call", can_join)
+                    .when(can_join, |btn| {
+                        btn.on_click(cx.listener(move |this, _, _, _| {
+                            this.join_call_in_room(join_room_for_bar.clone());
+                        }))
+                    })
+                    .into_any_element()
+            })
+        });
+
+    if in_stage_fullscreen {
+        let show_overlay_row = (fs_chrome_visible && fullscreen_canvas_overlay_left.is_some())
+            || fs_health_pill.is_some();
+        return div()
+            .relative()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(mono_rgb(palette::BG_VOID))
+            .flex()
+            .flex_col()
+            // Full-bleed video/stage canvas stays fixed size while floating chrome hides/shows.
+            .child(stage_canvas)
+            // Floating top chrome stack (header + HUD + always-visible banners + multi-stream + canvas overlay / health pill).
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .when(fs_chrome_visible, |top| top.child(header_bar))
+                    .when(fs_chrome_visible, |top| top.children(telemetry_strip))
+                    .children(audio_warning_banner)
+                    .children(mic_warning_banner)
+                    .children(rtc_error_banner)
+                    .when(fs_chrome_visible, |top| top.children(multi_stream_bar))
+                    .when(show_overlay_row, |top| {
+                        top.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px(px(spacing::SPACE_2))
+                                .pt(px(spacing::SPACE_2))
+                                .flex()
+                                .items_start()
+                                .justify_between()
+                                .gap(px(spacing::SPACE_2))
+                                .when(fs_chrome_visible, |row| {
+                                    row.children(fullscreen_canvas_overlay_left)
+                                })
+                                .when_some(fs_health_pill, |row, pill_kind| {
+                                    row.child(
+                                        div()
+                                            .id("fullscreen-connection-health-pill-anchor")
+                                            .flex_shrink_0()
+                                            .ml_auto()
+                                            .child(render_connection_health_pill(
+                                                "fullscreen-connection-health-pill",
+                                                pill_kind,
+                                            )),
+                                    )
+                                }),
+                        )
+                    }),
+            )
+            // Floating bottom Call Control Strip (auto-hides with top chrome).
+            .when(fs_chrome_visible, |col| {
+                col.child(bottom_control_bar.absolute().bottom_0().left_0().right_0())
+            })
+            .into_any_element();
+    }
+
     div()
         .flex_1()
         .w_full()
@@ -1300,604 +2499,216 @@ pub fn render_call_stage(
         .flex()
         .flex_col()
         // 1. Compact single-line Call Stage header
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .overflow_hidden()
-                .h(px(spacing::ROOM_HEADER_HEIGHT))
-                .flex_shrink_0()
-                .px(px(spacing::SPACE_3))
-                .bg(mono_rgb(palette::BG_VOID))
-                .border_b_1()
-                .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(spacing::SPACE_2))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(spacing::SPACE_2))
-                        .min_w_0()
-                        .flex_1()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_SM))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(if is_active {
-                                    stage_status_color
-                                } else {
-                                    mono_rgb(palette::TEXT_PRIMARY)
-                                })
-                                .child(SharedString::from(header_room_label)),
-                        )
-                        .when(!compact_summary.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_XS))
-                                    .text_color(stage_quality_color)
-                                    .child(SharedString::from(compact_summary)),
-                            )
-                        })
-                        .when_some(
-                            show_header_remote_controls
-                                .then_some(focused_remote_label.clone())
-                                .flatten(),
-                            |row, remote_name| {
-                                row.child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_family(typography::FONT_TABULAR_MONO)
-                                        .text_size(px(typography::TEXT_XS))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(mono_rgb(palette::TEXT_PRIMARY))
-                                        .child(SharedString::from(format!(
-                                            "STREAM: {remote_name}"
-                                        ))),
-                                )
-                            },
-                        )
-                        .when(is_active, |row| {
-                            row.child(
-                                mono_call_e2ee_badge(rtc.telemetry.e2ee_status.clone())
-                                    .flex_shrink_0(),
-                            )
-                        })
-                        .when_some(focused_remote_voice_override, |row, (label, muted)| {
-                            row.child(mono_inline_audio_badge(
-                                "stage-hdr-remote-voice-ovr",
-                                label,
-                                muted,
-                                false,
-                            ))
-                        })
-                        .when(show_header_remote_controls && header_audio_badge, |row| {
-                            if let (Some(pid), Some((label, muted))) = (
-                                focused_remote_id.clone(),
-                                focused_remote_audio_badge.clone(),
-                            ) {
-                                row.child(
-                                    mono_inline_audio_badge(
-                                        "stage-hdr-remote-audio-badge",
-                                        label,
-                                        muted,
-                                        true,
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            this.toggle_participant_volume_mixer(
-                                                pid.clone(),
-                                                f32::from(ev.position.x),
-                                                f32::from(ev.position.y),
-                                                cx,
-                                            );
-                                        }),
-                                    ),
-                                )
-                            } else {
-                                row.child(mono_screenshare_audio_badge())
-                            }
-                        })
-                        .when_some(
-                            show_header_remote_controls
-                                .then_some(focused_remote_id.clone())
-                                .flatten(),
-                            |row, pid| {
-                                row.child(
-                                    mono_toggle_button(
-                                        "stage-hdr-remote-vol-btn",
-                                        "[VOL]",
-                                        focused_remote_mixer_open,
-                                    )
-                                    .flex_shrink_0()
-                                    .px(px(4.0))
-                                    .py(px(1.0))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            this.toggle_participant_volume_mixer(
-                                                pid.clone(),
-                                                f32::from(ev.position.x),
-                                                f32::from(ev.position.y),
-                                                cx,
-                                            );
-                                        }),
-                                    ),
-                                )
-                            },
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(spacing::SPACE_1))
-                        .flex_shrink_0()
-                        .when(is_sharing, |row| {
-                            row.child(
-                                mono_toggle_button(
-                                    "stage-preview-toggle-btn",
-                                    "Preview",
-                                    is_watching_preview,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.toggle_local_screenshare_preview(window, cx);
-                                    },
-                                )),
-                            )
-                        })
-                        .child(
-                            mono_toggle_button(
-                                "stage-telemetry-toggle-btn",
-                                if hud_expanded { "Stats ▾" } else { "Stats" },
-                                hud_expanded,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.telemetry_hud_expanded = !this.telemetry_hud_expanded;
-                                cx.notify();
-                            })),
-                        )
-                        .when(is_active, |row| {
-                            let fs_active = shell.stage_fullscreen;
-                            row.child(
-                                mono_toggle_button(
-                                    "stage-fullscreen-btn",
-                                    if fs_active {
-                                        "[EXIT FS]"
-                                    } else {
-                                        "[FULLSCREEN]"
-                                    },
-                                    fs_active,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.toggle_stage_fullscreen(window, cx);
-                                    },
-                                )),
-                            )
-                        })
-                        .children(right_hud_control),
-                ),
-        )
+        .child(header_bar)
         // Expandable detailed Telemetry HUD strip (collapsed by default)
-        .when(hud_expanded, |col| {
-            let quality_border = stage_quality_hue
-                .map(|hue| semantic_rgb(semantic::tone(hue).fg))
-                .unwrap_or_else(|| mono_rgb(palette::BORDER_STRONG));
-            let quality_tag = match stage_quality_hue {
-                Some(ratrix_theme::SemanticHue::Ok) => Some("[GOOD]"),
-                Some(ratrix_theme::SemanticHue::Warn) => Some("[DEGRADED]"),
-                Some(ratrix_theme::SemanticHue::Danger) => Some("[POOR]"),
-                None => None,
-            };
-            col.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .bg(mono_rgb(palette::BG_BASE))
-                    .border_b_1()
-                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                    .child(
-                        div()
-                            .w_full()
-                            .pl(px(spacing::SPACE_3 - 2.0))
-                            .pr(px(spacing::SPACE_3))
-                            .py(px(spacing::SPACE_1))
-                            .border_l_2()
-                            .border_color(quality_border)
-                            .flex()
-                            .items_center()
-                            .gap(px(spacing::SPACE_2))
-                            .overflow_hidden()
-                            .when_some(quality_tag, |row, tag| {
-                                row.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .font_family(typography::FONT_TABULAR_MONO)
-                                        .text_size(px(typography::TEXT_XS))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(stage_quality_color)
-                                        .child(tag),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_XS))
-                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                    .child(SharedString::from(hud_line)),
-                            ),
-                    ),
-            )
-        })
+        .children(telemetry_strip)
         // Non-fatal screenshare audio capture warning banner
-        .when_some(audio_warning_msg, |col, msg| {
-            col.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .bg(semantic_rgb(semantic::WARN_BG))
-                    .border_b_1()
-                    .border_color(semantic_rgb(semantic::WARN_BORDER))
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .pl(px(spacing::SPACE_3 - 2.0))
-                            .pr(px(spacing::SPACE_3))
-                            .py(px(spacing::SPACE_2))
-                            .border_l_2()
-                            .border_color(semantic_rgb(semantic::WARN_FG))
-                            .flex()
-                            .items_start()
-                            .justify_between()
-                            .gap(px(spacing::SPACE_2))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .flex()
-                                    .items_start()
-                                    .gap(px(spacing::SPACE_2))
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .whitespace_nowrap()
-                                            .font_family(typography::FONT_TABULAR_MONO)
-                                            .text_size(px(typography::TEXT_XS))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(semantic_rgb(semantic::WARN_FG))
-                                            .child("[AUDIO CAPTURE UNAVAILABLE]"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .whitespace_normal()
-                                            .font_family(typography::FONT_TABULAR_MONO)
-                                            .text_size(px(typography::TEXT_XS))
-                                            .text_color(mono_rgb(palette::TEXT_PRIMARY))
-                                            .child(SharedString::from(msg)),
-                                    ),
-                            )
-                            .child(
-                                mono_ghost_button("stage-dismiss-audio-warn-btn", "[DISMISS]")
-                                    .flex_shrink_0()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.dismiss_screenshare_audio_warning(cx);
-                                    })),
-                            ),
-                    ),
-            )
-        })
+        .children(audio_warning_banner)
+        // Non-fatal listen-only / dead-mic warning banner
+        .children(mic_warning_banner)
         // Optional non-fatal RTC error strip
-        .when_some(generic_rtc_error, |col, err| {
-            col.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .bg(semantic_rgb(semantic::DANGER_BG))
-                    .border_b_1()
-                    .border_color(semantic_rgb(semantic::DANGER_BORDER))
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .pl(px(spacing::SPACE_3 - 2.0))
-                            .pr(px(spacing::SPACE_3))
-                            .py(px(spacing::SPACE_2))
-                            .border_l_2()
-                            .border_color(semantic_rgb(semantic::DANGER_FG))
-                            .flex()
-                            .items_start()
-                            .justify_between()
-                            .gap(px(spacing::SPACE_2))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .flex()
-                                    .items_start()
-                                    .gap(px(spacing::SPACE_1))
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .whitespace_nowrap()
-                                            .font_family(typography::FONT_TABULAR_MONO)
-                                            .text_size(px(typography::TEXT_XS))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(semantic_rgb(semantic::DANGER_FG))
-                                            .child("[RTC ERROR]"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .whitespace_normal()
-                                            .font_family(typography::FONT_TABULAR_MONO)
-                                            .text_size(px(typography::TEXT_XS))
-                                            .text_color(mono_rgb(palette::TEXT_PRIMARY))
-                                            .child(SharedString::from(err)),
-                                    ),
-                            )
-                            .child(
-                                mono_ghost_button("stage-dismiss-err-btn", "Dismiss")
-                                    .flex_shrink_0()
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        this.dispatch_rtc(RtcViewCommand::DismissError);
-                                    })),
-                            ),
-                    ),
-            )
-        })
+        .children(rtc_error_banner)
         // Optional multi-stream selector when >1 remote screenshares are active
-        .when(multi_streams.len() > 1, |col| {
-            let active_key = shell.active_video_stream.clone();
-            let chips: Vec<AnyElement> = multi_streams
-                .into_iter()
-                .enumerate()
-                .map(|(idx, key)| {
-                    let is_sel = active_key.as_ref() == Some(&key);
-                    let label = format_stream_selector_label(&key, idx, &rtc);
-                    let key_for_click = key.clone();
-                    mono_toggle_button(
-                        SharedString::from(format!("stage-stream-sel-{idx}")),
-                        label,
-                        is_sel,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_video_stream(key_for_click.clone(), window, cx);
-                    }))
-                    .into_any_element()
-                })
-                .collect();
-            col.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex_shrink_0()
-                    .px(px(spacing::SPACE_3))
-                    .py(px(spacing::SPACE_1))
-                    .bg(mono_rgb(palette::BG_ELEVATED))
-                    .border_b_1()
-                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(spacing::SPACE_1))
-                    .children(chips),
-            )
-        })
+        .children(multi_stream_bar)
         // 2. Full-bleed #000000 video canvas
         .child(stage_canvas)
         // 3. Bottom Call Control Strip (`44px` min-height wrapping single/multi-row Swiss control bar)
-        .child(
-            div()
-                .min_h(px(spacing::CALL_CONTROL_BAR_HEIGHT))
-                .flex_shrink_0()
-                .px(px(spacing::SPACE_3))
-                .py(px(spacing::SPACE_1))
-                .bg(mono_rgb(palette::BG_ELEVATED))
-                .border_t_1()
-                .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(spacing::SPACE_2))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(spacing::SPACE_1))
-                        .min_w_0()
-                        .when(show_primary_call_controls, |row| {
-                            row.child(
-                                semantic_danger_toggle_button(
-                                    "stage-mic-btn",
-                                    if rtc.mic_muted { "Muted" } else { "Mic" },
-                                    rtc.mic_muted,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, _| {
-                                        this.dispatch_rtc(RtcViewCommand::SetMicMuted(
-                                            !rtc.mic_muted,
-                                        ));
-                                    },
-                                )),
-                            )
-                            .child(
-                                semantic_danger_toggle_button(
-                                    "stage-deaf-btn",
-                                    if rtc.deafened { "Deaf" } else { "Deafen" },
-                                    rtc.deafened,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, _| {
-                                        this.dispatch_rtc(RtcViewCommand::SetDeafened(
-                                            !rtc.deafened,
-                                        ));
-                                    },
-                                )),
-                            )
-                            .when(is_ptt, |row| {
-                                row.child(
-                                    mono_toggle_button(
-                                        "stage-ptt-hold-btn",
-                                        if rtc.ptt_pressed { "PTT · TX" } else { "PTT" },
-                                        rtc.ptt_pressed,
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, _| {
-                                            this.dispatch_rtc(RtcViewCommand::SetPttPressed(true));
-                                        }),
-                                    )
-                                    .on_mouse_up(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, _| {
-                                            this.dispatch_rtc(RtcViewCommand::SetPttPressed(false));
-                                        }),
-                                    ),
-                                )
-                            })
-                            .child(
-                                mono_toggle_button(
-                                    "stage-share-btn",
-                                    if is_sharing { "Stop Share" } else { "Share" },
-                                    is_sharing,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        if is_sharing {
-                                            this.stop_screenshare(window, cx);
-                                        } else if is_connected {
-                                            this.submit_screenshare_config(false, cx);
-                                        } else {
-                                            this.open_encoder_rack(EncoderRackTab::Encoder, cx);
-                                        }
-                                    },
-                                )),
-                            )
-                            .child(
-                                div()
-                                    .w(px(borders::HAIRLINE_DIVIDER))
-                                    .h(px(spacing::SPACE_4))
-                                    .mx(px(spacing::SPACE_1))
-                                    .bg(mono_rgb(palette::BORDER_SUBTLE)),
-                            )
-                        })
-                        .when(is_sharing, |row| {
-                            row.child(
-                                mono_toggle_button(
-                                    "stage-share-audio-btn",
-                                    share_audio_toggle_label(rtc.local_screenshare_audio_active),
-                                    rtc.local_screenshare_audio_active,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, _| {
-                                        this.toggle_local_screenshare_audio();
-                                    },
-                                )),
-                            )
-                        })
-                        .child(
-                            mono_toggle_button(
-                                "stage-encoder-rack-btn",
-                                "Screenshare",
-                                rack_enc_active,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    if rack_enc_active {
-                                        this.encoder_rack_open = false;
-                                        cx.notify();
-                                    } else {
-                                        this.open_encoder_rack(EncoderRackTab::Encoder, cx);
-                                    }
-                                },
-                            )),
-                        )
-                        .child(
-                            mono_toggle_button(
-                                "stage-mixer-btn",
-                                SharedString::from(format!("Mixer ({remote_participant_count})")),
-                                rack_mix_active,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    if rack_mix_active {
-                                        this.encoder_rack_open = false;
-                                        cx.notify();
-                                    } else {
-                                        this.open_encoder_rack(EncoderRackTab::Mixer, cx);
-                                    }
-                                },
-                            )),
-                        )
-                        .child(
-                            mono_toggle_button(
-                                "stage-soundboard-btn",
-                                "Soundboard",
-                                rack_sb_active,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    if rack_sb_active {
-                                        this.encoder_rack_open = false;
-                                        cx.notify();
-                                    } else {
-                                        this.open_encoder_rack(EncoderRackTab::Soundboard, cx);
-                                    }
-                                },
-                            )),
-                        ),
-                )
-                .when(show_primary_call_controls, |bar| {
-                    bar.child(if is_active {
-                        semantic_danger_button("stage-disconnect-btn", "Disconnect", true)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.disconnect_call(window, cx);
-                            }))
-                            .into_any_element()
-                    } else {
-                        let can_join = crate::layouts::shared::can_join_call_in_room(
-                            is_active,
-                            &join_room_for_bar,
-                        );
-                        mono_cta_button("stage-join-btn", "Join Call", can_join)
-                            .when(can_join, |btn| {
-                                btn.on_click(cx.listener(move |this, _, _, _| {
-                                    this.join_call_in_room(join_room_for_bar.clone());
-                                }))
-                            })
-                            .into_any_element()
-                    })
-                }),
-        )
+        .child(bottom_control_bar)
         .into_any_element()
+}
+
+/// Renders the root-level right-click monochrome context menu over the active remote screenshare.
+pub fn render_remote_stream_context_menu(
+    shell: &RatrixShell,
+    window: &Window,
+    cx: &mut Context<RatrixShell>,
+) -> Option<AnyElement> {
+    let menu = shell.remote_stream_context_menu.clone()?;
+    let participant = shell.rtc_state().participants.get(&menu.participant_id);
+    let has_active_audio =
+        participant.is_some_and(|p| p.has_screenshare_audio && p.screenshare_audio_subscribed);
+    let stream_key = menu
+        .track_id
+        .as_ref()
+        .map(|tid| (menu.participant_id.clone(), tid.clone()));
+    let is_popped_out =
+        stream_key.is_some() && shell.popped_out_stream_key.as_ref() == stream_key.as_ref();
+    let in_fullscreen = shell.is_viewing_stage_fullscreen();
+    let opts = resolve_remote_stream_context_menu_options(
+        has_active_audio,
+        is_popped_out,
+        in_fullscreen,
+        menu.track_id.is_some(),
+    );
+
+    let viewport = window.viewport_size();
+    let (x, y) = clamp_context_menu_position(
+        menu.pos.0,
+        menu.pos.1,
+        REMOTE_STREAM_CONTEXT_MENU_WIDTH,
+        remote_stream_context_menu_height(opts.show_audio_controls),
+        f32::from(viewport.width),
+        f32::from(viewport.height),
+    );
+
+    let audio_section: AnyElement = if let Some(p) =
+        participant.filter(|p| p.has_screenshare_audio && p.screenshare_audio_subscribed)
+    {
+        render_participant_stream_control_row(
+            "stage-remote-ctx",
+            p,
+            UiAudioStreamKind::ScreenshareAudio,
+            false,
+            shell.rtc_bridge(),
+        )
+    } else {
+        div()
+            .font_family(typography::FONT_TABULAR_MONO)
+            .text_size(px(typography::TEXT_2XS))
+            .text_color(mono_rgb(palette::TEXT_MUTED))
+            .child("No screenshare audio track")
+            .into_any_element()
+    };
+
+    let pid_pop = menu.participant_id.clone();
+    let tid_pop = menu.track_id.clone();
+    let name_pop = menu.display_name.clone();
+    let pid_stop = menu.participant_id.clone();
+    let tid_stop = menu.track_id.clone();
+
+    Some(
+        div()
+            .id("stage-remote-ctx-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_remote_stream_context_menu(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.close_remote_stream_context_menu(cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("stage-remote-ctx-menu")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(REMOTE_STREAM_CONTEXT_MENU_WIDTH))
+                    .bg(mono_rgb(palette::BG_BASE))
+                    .border_1()
+                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                    .p(px(spacing::SPACE_2))
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::SPACE_2))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .truncate()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(mono_rgb(palette::PURE_WHITE))
+                            .child(SharedString::from(format!(
+                                "STREAM · {}",
+                                menu.display_name
+                            ))),
+                    )
+                    .child(mono_hairline_h())
+                    .child(audio_section)
+                    .child(mono_hairline_h())
+                    .when(opts.can_stop_watching, |col| {
+                        col.child(
+                            div()
+                                .id("stage-remote-ctx-popout")
+                                .cursor_pointer()
+                                .w_full()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_1))
+                                .bg(mono_rgb(palette::BG_ELEVATED))
+                                .hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.close_remote_stream_context_menu(cx);
+                                    if is_popped_out {
+                                        this.dock_back_remote_video(window, cx);
+                                    } else if let Some(tid) = tid_pop.clone() {
+                                        this.pop_out_remote_video(
+                                            (pid_pop.clone(), tid),
+                                            name_pop.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(opts.pop_out_label),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("stage-remote-ctx-fullscreen")
+                            .cursor_pointer()
+                            .w_full()
+                            .px(px(spacing::SPACE_2))
+                            .py(px(spacing::SPACE_1))
+                            .bg(mono_rgb(palette::BG_ELEVATED))
+                            .hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_remote_stream_context_menu(cx);
+                                this.toggle_stage_fullscreen(window, cx);
+                            }))
+                            .child(opts.fullscreen_label),
+                    )
+                    .when(opts.can_stop_watching, |col| {
+                        col.child(
+                            div()
+                                .id("stage-remote-ctx-stop-watching")
+                                .cursor_pointer()
+                                .w_full()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_1))
+                                .bg(mono_rgb(palette::BG_ELEVATED))
+                                .hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::PURE_WHITE))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(tid) = tid_stop.clone() {
+                                        this.set_remote_video_watching(
+                                            pid_stop.clone(),
+                                            tid,
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.close_remote_stream_context_menu(cx);
+                                    }
+                                }))
+                                .child("Stop Watching"),
+                        )
+                    }),
+            )
+            .into_any_element(),
+    )
 }
 
 /// Renders the root-level right-click monochrome context menu over the active local preview.
@@ -2202,7 +3013,11 @@ mod tests {
                 is_speaking: true,
                 mic_muted_remotely: false,
                 has_screenshare_video: false,
+                screenshare_video_track_ids: Vec::new(),
+                screenshare_video_subscribed: false,
                 has_screenshare_audio: false,
+                screenshare_audio_track_ids: Vec::new(),
+                screenshare_audio_subscribed: false,
                 e2ee_key_installed: true,
                 testing_mic: false,
             },
@@ -2218,7 +3033,11 @@ mod tests {
                 is_speaking: true,
                 mic_muted_remotely: false,
                 has_screenshare_video: true,
+                screenshare_video_track_ids: vec!["TR_BOB_1".to_owned()],
+                screenshare_video_subscribed: true,
                 has_screenshare_audio: false,
+                screenshare_audio_track_ids: Vec::new(),
+                screenshare_audio_subscribed: false,
                 e2ee_key_installed: true,
                 testing_mic: false,
             },
@@ -2352,7 +3171,11 @@ mod tests {
             is_speaking: false,
             mic_muted_remotely: false,
             has_screenshare_video: false,
+            screenshare_video_track_ids: Vec::new(),
+            screenshare_video_subscribed: false,
             has_screenshare_audio: true,
+            screenshare_audio_track_ids: vec!["audio-track".to_owned()],
+            screenshare_audio_subscribed: true,
             e2ee_key_installed: true,
             testing_mic: false,
         };
@@ -2360,6 +3183,8 @@ mod tests {
         assert!(!should_show_remote_screenshare_audio_badge(&bob));
 
         bob.has_screenshare_video = true;
+        bob.screenshare_video_track_ids = vec!["screen-track".to_owned()];
+        bob.screenshare_video_subscribed = true;
         assert!(should_show_remote_screenshare_audio_badge(&bob));
 
         let remote_key = ("p-bob".to_owned(), "screen-track".to_owned());
@@ -2492,5 +3317,104 @@ mod tests {
         rtc.connection = UiCallConnectionState::Idle;
         assert!(warn.sync_with_rtc_state(&rtc));
         assert_eq!(warn.active_message(), None);
+    }
+
+    #[test]
+    fn remote_video_watch_action_and_audio_badge_survive_stop_watching() {
+        use super::{
+            has_active_call_video, resolve_remote_video_watch_action,
+            should_show_remote_screenshare_audio_badge, RemoteVideoWatchAction,
+        };
+
+        // Not sharing -> no watch control, no audio badge.
+        assert_eq!(
+            resolve_remote_video_watch_action(None, false),
+            RemoteVideoWatchAction::None
+        );
+        assert_eq!(
+            resolve_remote_video_watch_action(Some(""), true),
+            RemoteVideoWatchAction::None
+        );
+
+        let mut bob = UiParticipantState {
+            participant_id: "p-bob".to_owned(),
+            user_id: "@bob:hs".to_owned(),
+            device_id: "DEV2".to_owned(),
+            display_name: "Bob".to_owned(),
+            audio: UiParticipantAudio::default(),
+            is_speaking: false,
+            mic_muted_remotely: false,
+            has_screenshare_video: true,
+            screenshare_video_track_ids: vec!["TR_VID_1".to_owned()],
+            screenshare_video_subscribed: true,
+            has_screenshare_audio: true,
+            screenshare_audio_track_ids: vec!["TR_SAUD_1".to_owned()],
+            screenshare_audio_subscribed: true,
+            e2ee_key_installed: true,
+            testing_mic: false,
+        };
+        let mut rtc = UiRtcState::default();
+        rtc.participants.insert("p-bob".to_owned(), bob.clone());
+
+        assert_eq!(
+            resolve_remote_video_watch_action(
+                bob.published_video_track_id(),
+                bob.is_watching_screenshare_video()
+            ),
+            RemoteVideoWatchAction::Watching {
+                track_id: "TR_VID_1".to_owned(),
+            }
+        );
+        assert!(has_active_call_video(&rtc, None, &[]));
+        assert!(should_show_remote_screenshare_audio_badge(&bob));
+
+        // After Stop Watching: watch button switches to Stopped (Watch Stream),
+        // `has_active_call_video` ignores the unsubscribed share, and active [AUDIO] badge hides
+        // because Stop Watching unsubscribes both video and ScreenShareAudio.
+        bob.screenshare_video_subscribed = false;
+        bob.screenshare_audio_subscribed = false;
+        rtc.participants.insert("p-bob".to_owned(), bob.clone());
+        assert_eq!(
+            resolve_remote_video_watch_action(
+                bob.published_video_track_id(),
+                bob.is_watching_screenshare_video()
+            ),
+            RemoteVideoWatchAction::Stopped {
+                track_id: "TR_VID_1".to_owned(),
+            }
+        );
+        assert!(!has_active_call_video(&rtc, None, &[]));
+        assert!(!should_show_remote_screenshare_audio_badge(&bob));
+    }
+
+    #[test]
+    fn remote_stream_context_menu_options_and_clamping() {
+        use super::{
+            clamp_context_menu_position, remote_stream_context_menu_height,
+            resolve_remote_stream_context_menu_options, REMOTE_STREAM_CONTEXT_MENU_WIDTH,
+        };
+
+        let opts_windowed = resolve_remote_stream_context_menu_options(true, false, false, true);
+        assert!(opts_windowed.show_audio_controls);
+        assert_eq!(opts_windowed.pop_out_label, "Pop Out");
+        assert_eq!(opts_windowed.fullscreen_label, "Enter Fullscreen");
+        assert!(opts_windowed.can_stop_watching);
+
+        let opts_fs_popped = resolve_remote_stream_context_menu_options(false, true, true, true);
+        assert!(!opts_fs_popped.show_audio_controls);
+        assert_eq!(opts_fs_popped.pop_out_label, "Dock Back");
+        assert_eq!(opts_fs_popped.fullscreen_label, "Exit Fullscreen");
+        assert!(opts_fs_popped.can_stop_watching);
+
+        let (x, y) = clamp_context_menu_position(
+            1270.0,
+            790.0,
+            REMOTE_STREAM_CONTEXT_MENU_WIDTH,
+            remote_stream_context_menu_height(true),
+            1280.0,
+            800.0,
+        );
+        assert!(x + REMOTE_STREAM_CONTEXT_MENU_WIDTH <= 1280.0);
+        assert!(y + remote_stream_context_menu_height(true) <= 800.0);
     }
 }

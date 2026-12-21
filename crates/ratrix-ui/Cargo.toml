@@ -17,6 +17,7 @@ image.workspace = true
 mime_guess.workspace = true
 ratrix-core.workspace = true
 ratrix-theme.workspace = true
+raw-window-handle = "=0.6.2"
 tracing.workspace = true
 unicode-segmentation.workspace = true
 yuv.workspace = true

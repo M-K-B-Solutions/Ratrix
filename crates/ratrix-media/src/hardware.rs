@@ -148,6 +148,12 @@ pub struct AudioDeviceInfo {
     pub direction: AudioDeviceDirection,
     #[serde(default)]
     pub is_default: bool,
+    /// Stable backend node identifier when available (e.g., PipeWire `node.name`).
+    #[serde(default)]
+    pub node_name: Option<String>,
+    /// `true` for virtual/DSP/null audio endpoints (EasyEffects, NoiseTorch, Broadcast, etc.).
+    #[serde(default)]
+    pub is_virtual: bool,
 }
 
 /// Result of resolving a preferred audio device against enumerated host endpoints.
@@ -157,12 +163,89 @@ pub struct ResolvedAudioDevice {
     pub fell_back: bool,
 }
 
-/// Returns `true` for blank, virtual, or noisy ALSA pseudo-device names that should not be
-/// selected as fallback physical endpoints.
+/// Returns `true` for monitor capture pseudo-sources (`.monitor` suffix or `"Monitor of ..."`).
+pub fn is_monitor_audio_device(name: &str, node_name: Option<&str>) -> bool {
+    let name_low = name.trim().to_ascii_lowercase();
+    let node_low = node_name
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    name_low.ends_with(".monitor")
+        || name_low.starts_with("monitor of ")
+        || node_low.ends_with(".monitor")
+        || node_low.starts_with("monitor of ")
+}
+
+/// Returns `true` for dummy/null audio sinks (`"null"`, `"auto_null"`, `"Dummy Output"`, etc.).
+pub fn is_dummy_or_null_sink(name: &str, node_name: Option<&str>) -> bool {
+    let matches_dummy = |raw: &str| {
+        let low = raw.trim().to_ascii_lowercase();
+        low == "null"
+            || low == "auto_null"
+            || low.starts_with("auto_null.")
+            || low == "dummy output"
+            || low.contains("dummy output")
+            || low.contains("discard all samples")
+            || low.contains("generate zero samples")
+    };
+    matches_dummy(name) || node_name.is_some_and(matches_dummy)
+}
+
+/// Returns `true` when an audio endpoint looks like a virtual, DSP, or null/dummy device
+/// (EasyEffects, NoiseTorch, DeepFilterNet, RNNoise, Krisp, Voicemeeter, VB-Cable, Sonar,
+/// Broadcast, virtual/null/auto_null/dummy).
+pub fn is_virtual_audio_device_hint(name: &str, node_name: Option<&str>) -> bool {
+    const TOKENS: &[&str] = &[
+        "easyeffects_",
+        "easy effects",
+        "noisetorch",
+        "deepfilternet",
+        "rnnoise",
+        "krisp",
+        "voicemeeter",
+        "vb-cable",
+        "vbcable",
+        "sonar",
+        "broadcast",
+        "virtual",
+        "auto_null",
+        "dummy",
+    ];
+    let matches = |raw: &str| {
+        let low = raw.trim().to_ascii_lowercase();
+        low == "null" || TOKENS.iter().any(|tok| low.contains(tok))
+    };
+    matches(name)
+        || node_name.is_some_and(matches)
+        || is_dummy_or_null_sink(name, node_name)
+        || is_monitor_audio_device(name, node_name)
+}
+
+/// Returns `true` when a microphone endpoint likely already performs noise suppression
+/// (EasyEffects source, NoiseTorch, DeepFilterNet, RNNoise, NVIDIA Broadcast, Krisp).
+pub fn is_denoised_virtual_mic(name: &str, node_name: Option<&str>) -> bool {
+    const TOKENS: &[&str] = &[
+        "easyeffects_source",
+        "easy effects source",
+        "noisetorch",
+        "deepfilternet",
+        "rnnoise",
+        "nvidia broadcast",
+        "krisp",
+    ];
+    let matches = |raw: &str| {
+        let low = raw.trim().to_ascii_lowercase();
+        TOKENS.iter().any(|tok| low.contains(tok))
+    };
+    matches(name) || node_name.is_some_and(matches)
+}
+
+/// Returns `true` for blank, virtual pseudo-plugin, monitor, dummy/null, or noisy ALSA
+/// device names that should not be selected as automatic fallback endpoints.
 pub fn is_virtual_or_pseudo_audio_device(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     lower.is_empty()
-        || lower == "null"
+        || is_monitor_audio_device(&lower, None)
+        || is_dummy_or_null_sink(&lower, None)
         || lower == "default"
         || lower == "sysdefault"
         || lower == "system default"
@@ -273,11 +356,25 @@ pub fn normalize_audio_devices(devices: Vec<AudioDeviceInfo>) -> Vec<AudioDevice
             continue;
         }
         dev.name = trimmed.to_owned();
-        if let Some(existing) = out
-            .iter_mut()
-            .find(|e| e.direction == dev.direction && e.name.eq_ignore_ascii_case(&dev.name))
-        {
+        dev.node_name = dev
+            .node_name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        dev.is_virtual |= is_virtual_audio_device_hint(&dev.name, dev.node_name.as_deref());
+        if let Some(existing) = out.iter_mut().find(|e| {
+            e.direction == dev.direction
+                && (e
+                    .node_name
+                    .as_deref()
+                    .zip(dev.node_name.as_deref())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                    || e.name.eq_ignore_ascii_case(&dev.name))
+        }) {
             existing.is_default |= dev.is_default;
+            existing.is_virtual |= dev.is_virtual;
+            if existing.node_name.is_none() {
+                existing.node_name = dev.node_name;
+            }
         } else {
             out.push(dev);
         }
@@ -858,74 +955,97 @@ mod tests {
 
     #[test]
     fn normalize_audio_devices_deduplicates_filters_blanks_and_orders_default_first() {
+        let mk = |name: &str, is_default: bool| AudioDeviceInfo {
+            name: name.to_owned(),
+            direction: AudioDeviceDirection::Input,
+            is_default,
+            node_name: None,
+            is_virtual: false,
+        };
         let normalized = normalize_audio_devices(vec![
-            AudioDeviceInfo {
-                name: "   ".to_owned(),
-                direction: AudioDeviceDirection::Input,
-                is_default: false,
-            },
-            AudioDeviceInfo {
-                name: "null".to_owned(),
-                direction: AudioDeviceDirection::Input,
-                is_default: false,
-            },
-            AudioDeviceInfo {
-                name: "USB Condenser Mic".to_owned(),
-                direction: AudioDeviceDirection::Input,
-                is_default: false,
-            },
+            mk("   ", false),
+            mk("null", false),
+            mk("USB Condenser Mic", false),
             AudioDeviceInfo {
                 name: "usb condenser mic ".to_owned(),
                 direction: AudioDeviceDirection::Input,
                 is_default: true,
+                node_name: Some("alsa_input.usb-mic".to_owned()),
+                is_virtual: false,
             },
-            AudioDeviceInfo {
-                name: "Analog Mic".to_owned(),
-                direction: AudioDeviceDirection::Input,
-                is_default: false,
-            },
+            mk("Analog Mic", false),
         ]);
         assert_eq!(normalized.len(), 2);
         assert_eq!(normalized[0].name, "USB Condenser Mic");
         assert!(normalized[0].is_default);
+        assert_eq!(
+            normalized[0].node_name.as_deref(),
+            Some("alsa_input.usb-mic")
+        );
+        assert!(!normalized[0].is_virtual);
         assert_eq!(normalized[1].name, "Analog Mic");
         assert!(!normalized[1].is_default);
+    }
+
+    #[test]
+    fn audio_device_metadata_classifies_virtual_monitor_dummy_and_denoised_mics() {
+        assert!(is_monitor_audio_device("Monitor of Built-in Audio", None));
+        assert!(is_monitor_audio_device(
+            "Headset",
+            Some("alsa_output.usb.monitor")
+        ));
+        assert!(!is_monitor_audio_device(
+            "USB Mic",
+            Some("alsa_input.usb-mic")
+        ));
+        assert!(is_virtual_or_pseudo_audio_device("Monitor of HDMI"));
+        assert!(is_virtual_or_pseudo_audio_device("Dummy Output"));
+        assert!(is_virtual_or_pseudo_audio_device("auto_null"));
+        assert!(is_dummy_or_null_sink("Dummy Output", Some("auto_null")));
+        assert!(!is_dummy_or_null_sink(
+            "USB Headset",
+            Some("alsa_output.usb")
+        ));
+        assert!(is_virtual_audio_device_hint(
+            "Easy Effects Source",
+            Some("easyeffects_source")
+        ));
+        assert!(!is_virtual_or_pseudo_audio_device("Easy Effects Source"));
+        assert!(is_denoised_virtual_mic(
+            "Easy Effects Source",
+            Some("easyeffects_source")
+        ));
+        assert!(is_denoised_virtual_mic("NoiseTorch Microphone", None));
+        assert!(is_denoised_virtual_mic("NVIDIA Broadcast", None));
+        assert!(!is_denoised_virtual_mic(
+            "USB Condenser Mic",
+            Some("alsa_input.usb-mic")
+        ));
     }
 
     #[test]
     fn resolve_preferred_or_fallback_device_handles_exact_fallback_and_empty() {
         assert!(resolve_preferred_or_fallback_device(&[], Some("USB Headset")).is_none());
 
+        let mk_dir =
+            |name: &str, direction: AudioDeviceDirection, is_default: bool| AudioDeviceInfo {
+                name: name.to_owned(),
+                direction,
+                is_default,
+                node_name: None,
+                is_virtual: false,
+            };
+
         let virtual_only = vec![
-            AudioDeviceInfo {
-                name: "null".to_owned(),
-                direction: AudioDeviceDirection::Output,
-                is_default: true,
-            },
-            AudioDeviceInfo {
-                name: "  ".to_owned(),
-                direction: AudioDeviceDirection::Output,
-                is_default: false,
-            },
+            mk_dir("null", AudioDeviceDirection::Output, true),
+            mk_dir("  ", AudioDeviceDirection::Output, false),
         ];
         assert!(resolve_preferred_or_fallback_device(&virtual_only, Some("USB Headset")).is_none());
 
         let devices = vec![
-            AudioDeviceInfo {
-                name: "null".to_owned(),
-                direction: AudioDeviceDirection::Output,
-                is_default: false,
-            },
-            AudioDeviceInfo {
-                name: "USB Headset".to_owned(),
-                direction: AudioDeviceDirection::Output,
-                is_default: false,
-            },
-            AudioDeviceInfo {
-                name: "Built-in Speakers".to_owned(),
-                direction: AudioDeviceDirection::Output,
-                is_default: true,
-            },
+            mk_dir("null", AudioDeviceDirection::Output, false),
+            mk_dir("USB Headset", AudioDeviceDirection::Output, false),
+            mk_dir("Built-in Speakers", AudioDeviceDirection::Output, true),
         ];
 
         // Exact match selected without fallback.
@@ -964,21 +1084,9 @@ mod tests {
 
         // When no device is marked default, falls back to first valid non-virtual device.
         let no_default = vec![
-            AudioDeviceInfo {
-                name: "null".to_owned(),
-                direction: AudioDeviceDirection::Input,
-                is_default: true,
-            },
-            AudioDeviceInfo {
-                name: "Analog Mic".to_owned(),
-                direction: AudioDeviceDirection::Input,
-                is_default: false,
-            },
-            AudioDeviceInfo {
-                name: "Webcam Mic".to_owned(),
-                direction: AudioDeviceDirection::Input,
-                is_default: false,
-            },
+            mk_dir("null", AudioDeviceDirection::Input, true),
+            mk_dir("Analog Mic", AudioDeviceDirection::Input, false),
+            mk_dir("Webcam Mic", AudioDeviceDirection::Input, false),
         ];
         assert_eq!(
             resolve_preferred_or_fallback_device(&no_default, Some("Missing Mic")),

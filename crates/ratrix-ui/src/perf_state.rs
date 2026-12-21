@@ -1,0 +1,373 @@
+//! Opt-in, zero-dependency performance state telemetry types for `scripts/perf_baseline.py`.
+//!
+//! `PerfStateSnapshot` mirrors the minimal phase-relevant fields from `AppState`, `UiRtcState`,
+//! and `ForegroundCoordinator`. `PerfStateEmitter` owns an optional host-provided sink callback
+//! (`PerfStateSinkFn`) plus the last emitted snapshot, comparing all fields except `ts_ms` so
+//! unchanged updates (telemetry ticks, pointer moves) perform zero I/O.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ratrix_core::{AuthState, SyncLifecycle};
+
+use crate::rtc_bridge::{UiCallConnectionState, UiResolutionPreset, UiRtcState};
+
+/// Schema version emitted in every JSONL telemetry line.
+pub const PERF_STATE_SCHEMA_V: u32 = 1;
+
+/// Host-supplied sink invoked only when `RATRIX_PERF_STATE_FILE` is configured and state changes.
+pub type PerfStateSinkFn = Arc<dyn Fn(&PerfStateSnapshot) + Send + Sync + 'static>;
+
+/// Compact, phase-relevant snapshot serialized as one JSONL line for `perf_baseline.py`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PerfStateSnapshot {
+    pub schema_v: u32,
+    pub ts_ms: u64,
+    pub pid: u32,
+    pub auth: &'static str,
+    pub sync: &'static str,
+    pub call: &'static str,
+    pub active_room_encrypted: bool,
+    pub local_share_active: bool,
+    pub local_share_res: Option<String>,
+    pub local_share_fps: Option<u32>,
+    pub remote_video_published_count: usize,
+    pub remote_video_subscribed_count: usize,
+    pub remote_video_attached_count: usize,
+    pub remote_audio_published_count: usize,
+    pub remote_audio_subscribed_count: usize,
+    pub fullscreen: bool,
+    pub popout_active: bool,
+    pub shutting_down: bool,
+}
+
+impl PerfStateSnapshot {
+    /// Returns `true` when every phase-relevant field matches `other` (ignoring `ts_ms`).
+    pub fn same_state(&self, other: &Self) -> bool {
+        self.schema_v == other.schema_v
+            && self.pid == other.pid
+            && self.auth == other.auth
+            && self.sync == other.sync
+            && self.call == other.call
+            && self.active_room_encrypted == other.active_room_encrypted
+            && self.local_share_active == other.local_share_active
+            && self.local_share_res == other.local_share_res
+            && self.local_share_fps == other.local_share_fps
+            && self.remote_video_published_count == other.remote_video_published_count
+            && self.remote_video_subscribed_count == other.remote_video_subscribed_count
+            && self.remote_video_attached_count == other.remote_video_attached_count
+            && self.remote_audio_published_count == other.remote_audio_published_count
+            && self.remote_audio_subscribed_count == other.remote_audio_subscribed_count
+            && self.fullscreen == other.fullscreen
+            && self.popout_active == other.popout_active
+            && self.shutting_down == other.shutting_down
+    }
+
+    /// Serializes this snapshot as a single JSON object line ending with `\n`.
+    pub fn to_jsonl_line(&self) -> String {
+        let mut out = String::with_capacity(288);
+        out.push_str("{\"schema_v\":");
+        let _ = write!(out, "{}", self.schema_v);
+        out.push_str(",\"ts_ms\":");
+        let _ = write!(out, "{}", self.ts_ms);
+        out.push_str(",\"pid\":");
+        let _ = write!(out, "{}", self.pid);
+        out.push_str(",\"auth\":");
+        push_json_str(&mut out, self.auth);
+        out.push_str(",\"sync\":");
+        push_json_str(&mut out, self.sync);
+        out.push_str(",\"call\":");
+        push_json_str(&mut out, self.call);
+        out.push_str(",\"active_room_encrypted\":");
+        out.push_str(if self.active_room_encrypted {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"local_share_active\":");
+        out.push_str(if self.local_share_active {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"local_share_res\":");
+        match self.local_share_res.as_deref() {
+            Some(res) => push_json_str(&mut out, res),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"local_share_fps\":");
+        match self.local_share_fps {
+            Some(fps) => {
+                let _ = write!(out, "{fps}");
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"remote_video_published_count\":");
+        let _ = write!(out, "{}", self.remote_video_published_count);
+        out.push_str(",\"remote_video_subscribed_count\":");
+        let _ = write!(out, "{}", self.remote_video_subscribed_count);
+        out.push_str(",\"remote_video_attached_count\":");
+        let _ = write!(out, "{}", self.remote_video_attached_count);
+        out.push_str(",\"remote_audio_published_count\":");
+        let _ = write!(out, "{}", self.remote_audio_published_count);
+        out.push_str(",\"remote_audio_subscribed_count\":");
+        let _ = write!(out, "{}", self.remote_audio_subscribed_count);
+        out.push_str(",\"fullscreen\":");
+        out.push_str(if self.fullscreen { "true" } else { "false" });
+        out.push_str(",\"popout_active\":");
+        out.push_str(if self.popout_active { "true" } else { "false" });
+        out.push_str(",\"shutting_down\":");
+        out.push_str(if self.shutting_down { "true" } else { "false" });
+        out.push_str("}\n");
+        out
+    }
+}
+
+/// Builds a snapshot from current coordinator state using current epoch milliseconds.
+#[allow(clippy::too_many_arguments)]
+pub fn build_perf_state_snapshot(
+    auth: &AuthState,
+    sync: SyncLifecycle,
+    active_room_encrypted: bool,
+    rtc: &UiRtcState,
+    remote_video_attached_count: usize,
+    fullscreen: bool,
+    popout_active: bool,
+    shutting_down: bool,
+) -> PerfStateSnapshot {
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    let (local_share_active, local_share_res, local_share_fps) =
+        if let Some(plan) = rtc.active_screenshare.as_ref() {
+            let res = match plan.config.resolution {
+                UiResolutionPreset::P720 => "720p",
+                UiResolutionPreset::P1080 => "1080p",
+                UiResolutionPreset::P1440 => "1440p",
+                UiResolutionPreset::Native => "native",
+            };
+            (true, Some(res.to_owned()), Some(plan.config.fps.as_u32()))
+        } else {
+            (false, None, None)
+        };
+    let mut remote_video_published_count = 0usize;
+    let mut remote_video_subscribed_count = 0usize;
+    let mut remote_audio_published_count = 0usize;
+    let mut remote_audio_subscribed_count = 0usize;
+    for p in rtc.participants.values() {
+        if p.has_screenshare_video {
+            remote_video_published_count += 1;
+            if p.screenshare_video_subscribed {
+                remote_video_subscribed_count += 1;
+            }
+        }
+        if p.has_screenshare_audio {
+            remote_audio_published_count += 1;
+            if p.screenshare_audio_subscribed {
+                remote_audio_subscribed_count += 1;
+            }
+        }
+    }
+    PerfStateSnapshot {
+        schema_v: PERF_STATE_SCHEMA_V,
+        ts_ms,
+        pid: std::process::id(),
+        auth: auth_tag(auth),
+        sync: sync_tag(sync),
+        call: call_tag(&rtc.connection),
+        active_room_encrypted,
+        local_share_active,
+        local_share_res,
+        local_share_fps,
+        remote_video_published_count,
+        remote_video_subscribed_count,
+        remote_video_attached_count,
+        remote_audio_published_count,
+        remote_audio_subscribed_count,
+        fullscreen,
+        popout_active,
+        shutting_down,
+    }
+}
+
+/// Deduplicating emitter that stays inert (`None`) when telemetry is disabled.
+#[derive(Default)]
+pub struct PerfStateEmitter {
+    sink: Option<PerfStateSinkFn>,
+    last: Option<PerfStateSnapshot>,
+}
+
+impl PerfStateEmitter {
+    pub fn new(sink: Option<PerfStateSinkFn>) -> Self {
+        Self { sink, last: None }
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.sink.is_some()
+    }
+
+    /// Calls `build` and invokes the sink only when enabled and state changed (ignoring `ts_ms`).
+    pub fn maybe_emit(&mut self, build: impl FnOnce() -> PerfStateSnapshot) -> bool {
+        let Some(sink) = self.sink.as_ref() else {
+            return false;
+        };
+        let next = build();
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|prev| prev.same_state(&next))
+        {
+            return false;
+        }
+        sink(&next);
+        self.last = Some(next);
+        true
+    }
+}
+
+fn auth_tag(auth: &AuthState) -> &'static str {
+    match auth {
+        AuthState::LoggedOut => "logged_out",
+        AuthState::Discovering { .. } => "discovering",
+        AuthState::AwaitingOAuthBrowser { .. } => "oauth",
+        AuthState::Authenticating { .. } => "authenticating",
+        AuthState::LoggedIn(_) => "logged_in",
+        AuthState::Failed { .. } => "failed",
+    }
+}
+
+fn sync_tag(sync: SyncLifecycle) -> &'static str {
+    match sync {
+        SyncLifecycle::Offline => "offline",
+        SyncLifecycle::Connecting => "connecting",
+        SyncLifecycle::Syncing => "syncing",
+        SyncLifecycle::Reconnecting => "reconnecting",
+    }
+}
+
+fn call_tag(conn: &UiCallConnectionState) -> &'static str {
+    match conn {
+        UiCallConnectionState::Idle => "idle",
+        UiCallConnectionState::DiscoveringFocus => "discovering_focus",
+        UiCallConnectionState::Joining => "joining",
+        UiCallConnectionState::Connected => "connected",
+        UiCallConnectionState::Reconnecting => "reconnecting",
+        UiCallConnectionState::Failed(_) => "failed",
+    }
+}
+
+fn push_json_str(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    fn sample_snapshot(ts_ms: u64) -> PerfStateSnapshot {
+        PerfStateSnapshot {
+            schema_v: PERF_STATE_SCHEMA_V,
+            ts_ms,
+            pid: 4242,
+            auth: "logged_out",
+            sync: "offline",
+            call: "idle",
+            active_room_encrypted: false,
+            local_share_active: false,
+            local_share_res: None,
+            local_share_fps: None,
+            remote_video_published_count: 0,
+            remote_video_subscribed_count: 0,
+            remote_video_attached_count: 0,
+            remote_audio_published_count: 0,
+            remote_audio_subscribed_count: 0,
+            fullscreen: false,
+            popout_active: false,
+            shutting_down: false,
+        }
+    }
+
+    #[test]
+    fn jsonl_serialization_includes_all_fields_nulls_and_escapes_strings() {
+        let s_null = sample_snapshot(1234);
+        let line_null = s_null.to_jsonl_line();
+        assert!(line_null.ends_with('\n'));
+        assert_eq!(
+            line_null.trim_end(),
+            "{\"schema_v\":1,\"ts_ms\":1234,\"pid\":4242,\"auth\":\"logged_out\",\"sync\":\"offline\",\"call\":\"idle\",\"active_room_encrypted\":false,\"local_share_active\":false,\"local_share_res\":null,\"local_share_fps\":null,\"remote_video_published_count\":0,\"remote_video_subscribed_count\":0,\"remote_video_attached_count\":0,\"remote_audio_published_count\":0,\"remote_audio_subscribed_count\":0,\"fullscreen\":false,\"popout_active\":false,\"shutting_down\":false}"
+        );
+
+        let mut s_escaped = sample_snapshot(5678);
+        s_escaped.local_share_active = true;
+        s_escaped.local_share_res = Some("1080p\"\\\n\t\u{01}".to_owned());
+        s_escaped.local_share_fps = Some(60);
+        s_escaped.fullscreen = true;
+        s_escaped.popout_active = true;
+        s_escaped.shutting_down = true;
+        let line_escaped = s_escaped.to_jsonl_line();
+        assert!(line_escaped.contains("\"local_share_res\":\"1080p\\\"\\\\\\n\\t\\u0001\""));
+        assert!(line_escaped.contains("\"local_share_fps\":60"));
+        assert!(line_escaped.contains("\"fullscreen\":true"));
+        assert!(line_escaped.contains("\"popout_active\":true"));
+        assert!(line_escaped.contains("\"shutting_down\":true"));
+    }
+
+    #[test]
+    fn emitter_deduplicates_ignoring_ts_ms_and_skips_when_disabled() {
+        let mut disabled = PerfStateEmitter::new(None);
+        let mut built = false;
+        assert!(!disabled.maybe_emit(|| {
+            built = true;
+            sample_snapshot(1)
+        }));
+        assert!(!built, "disabled emitter must not construct snapshots");
+
+        let recorded: Arc<Mutex<Vec<PerfStateSnapshot>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_clone = Arc::clone(&recorded);
+        let mut emitter = PerfStateEmitter::new(Some(Arc::new(move |snap| {
+            rec_clone.lock().unwrap().push(snap.clone());
+        })));
+
+        assert!(emitter.maybe_emit(|| sample_snapshot(100)));
+        assert!(!emitter.maybe_emit(|| sample_snapshot(200)));
+
+        let mut changed = sample_snapshot(300);
+        changed.fullscreen = true;
+        assert!(emitter.maybe_emit(|| changed));
+
+        let mut changed2 = sample_snapshot(400);
+        changed2.fullscreen = true;
+        changed2.remote_video_attached_count = 1;
+        changed2.remote_audio_published_count = 1;
+        changed2.remote_audio_subscribed_count = 1;
+        assert!(emitter.maybe_emit(|| changed2));
+
+        let seen = recorded.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].ts_ms, 100);
+        assert!(seen[1].fullscreen);
+        assert_eq!(seen[2].remote_video_attached_count, 1);
+        assert_eq!(seen[2].remote_audio_subscribed_count, 1);
+    }
+}

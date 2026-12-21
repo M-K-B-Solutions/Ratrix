@@ -70,13 +70,27 @@ pub struct ParticipantState {
     pub is_speaking: bool,
     pub mic_muted_remotely: bool,
     pub has_screenshare_video: bool,
+    #[serde(default)]
+    pub screenshare_video_track_ids: Vec<String>,
+    #[serde(default)]
+    pub screenshare_video_subscribed: bool,
     pub has_screenshare_audio: bool,
+    #[serde(default)]
+    pub screenshare_audio_track_ids: Vec<String>,
+    #[serde(default)]
+    pub screenshare_audio_subscribed: bool,
     pub e2ee_key_installed: bool,
     pub soundboard_muted: bool,
     pub testing_mic: bool,
 }
 
 impl ParticipantState {
+    /// Returns the primary published remote screenshare video track SID, if any.
+    #[inline]
+    pub fn published_video_track_id(&self) -> Option<&str> {
+        self.screenshare_video_track_ids.first().map(String::as_str)
+    }
+
     /// Applies a [`ParticipantVolumeOverride`] onto both `audio` and the direct per-stream fields.
     pub fn apply_volume_override(&mut self, ov: ParticipantVolumeOverride) {
         let clean = ov.sanitized();
@@ -103,6 +117,7 @@ pub struct RtcState {
     pub ptt_pressed: bool,
     pub active_screenshare: Option<ResolvedScreensharePlan>,
     pub local_screenshare_audio_active: bool,
+    pub auto_watch_screenshares: bool,
     pub local_testing_mic: bool,
     pub participants: BTreeMap<String, ParticipantState>,
     pub participant_volume_overrides: BTreeMap<String, ParticipantVolumeOverride>,
@@ -112,6 +127,7 @@ pub struct RtcState {
     pub hardware: HardwareCapabilities,
     pub call_notice: Option<String>,
     pub pending_takeover_prompt: Option<CallTakeoverPrompt>,
+    pub mic_unavailable_warning: Option<String>,
     pub last_error: Option<String>,
 }
 
@@ -130,6 +146,7 @@ impl RtcState {
             ptt_pressed: false,
             active_screenshare: None,
             local_screenshare_audio_active: false,
+            auto_watch_screenshares: true,
             local_testing_mic: false,
             participants: BTreeMap::new(),
             participant_volume_overrides: BTreeMap::new(),
@@ -139,6 +156,7 @@ impl RtcState {
             hardware,
             call_notice: None,
             pending_takeover_prompt: None,
+            mic_unavailable_warning: None,
             last_error: None,
         }
     }
@@ -406,6 +424,32 @@ impl RtcState {
                     RtcEffect::SetLocalScreensharePreviewEnabled(enabled),
                 )
             }
+            RtcCommand::SetRemoteScreenshareWatching {
+                participant_id,
+                video_track_id,
+                subscribed,
+            } => {
+                if participant_id.trim().is_empty() {
+                    return RtcReduceOutcome::noop();
+                }
+                RtcReduceOutcome::with_effect(
+                    false,
+                    RtcEffect::SetRemoteScreenshareWatching {
+                        participant_id,
+                        video_track_id,
+                        subscribed,
+                    },
+                )
+            }
+            RtcCommand::SetAutoWatchScreenshares(enabled) => {
+                let changed = self.auto_watch_screenshares != enabled;
+                self.auto_watch_screenshares = enabled;
+                if changed {
+                    RtcReduceOutcome::changed()
+                } else {
+                    RtcReduceOutcome::noop()
+                }
+            }
             RtcCommand::SetMicMeterStreaming(_) => RtcReduceOutcome::noop(),
             RtcCommand::SetMicTestingState { active, loopback } => {
                 let effective_active = active && self.connection.is_active();
@@ -612,7 +656,11 @@ impl RtcState {
                         is_speaking: false,
                         mic_muted_remotely: false,
                         has_screenshare_video: false,
+                        screenshare_video_track_ids: Vec::new(),
+                        screenshare_video_subscribed: false,
                         has_screenshare_audio: false,
+                        screenshare_audio_track_ids: Vec::new(),
+                        screenshare_audio_subscribed: false,
                         e2ee_key_installed: false,
                         soundboard_muted,
                         testing_mic: false,
@@ -644,8 +692,50 @@ impl RtcState {
                 active,
             } => {
                 if let Some(p) = self.participants.get_mut(&participant_id) {
-                    if p.has_screenshare_video != active {
+                    if p.has_screenshare_video != active || p.screenshare_video_subscribed != active
+                    {
                         p.has_screenshare_video = active;
+                        p.screenshare_video_subscribed = active;
+                        return RtcReduceOutcome::changed();
+                    }
+                }
+                RtcReduceOutcome::noop()
+            }
+            RtcInternalEvent::RemoteScreenshareVideoPublicationState {
+                participant_id,
+                track_ids,
+                subscribed,
+            } => {
+                if let Some(p) = self.participants.get_mut(&participant_id) {
+                    let has_video = !track_ids.is_empty();
+                    let effective_subscribed = has_video && subscribed;
+                    if p.has_screenshare_video != has_video
+                        || p.screenshare_video_track_ids != track_ids
+                        || p.screenshare_video_subscribed != effective_subscribed
+                    {
+                        p.has_screenshare_video = has_video;
+                        p.screenshare_video_track_ids = track_ids;
+                        p.screenshare_video_subscribed = effective_subscribed;
+                        return RtcReduceOutcome::changed();
+                    }
+                }
+                RtcReduceOutcome::noop()
+            }
+            RtcInternalEvent::RemoteScreenshareAudioPublicationState {
+                participant_id,
+                track_ids,
+                subscribed,
+            } => {
+                if let Some(p) = self.participants.get_mut(&participant_id) {
+                    let has_audio = !track_ids.is_empty();
+                    let effective_subscribed = has_audio && subscribed;
+                    if p.has_screenshare_audio != has_audio
+                        || p.screenshare_audio_track_ids != track_ids
+                        || p.screenshare_audio_subscribed != effective_subscribed
+                    {
+                        p.has_screenshare_audio = has_audio;
+                        p.screenshare_audio_track_ids = track_ids;
+                        p.screenshare_audio_subscribed = effective_subscribed;
                         return RtcReduceOutcome::changed();
                     }
                 }
@@ -656,8 +746,10 @@ impl RtcState {
                 active,
             } => {
                 if let Some(p) = self.participants.get_mut(&participant_id) {
-                    if p.has_screenshare_audio != active {
+                    if p.has_screenshare_audio != active || p.screenshare_audio_subscribed != active
+                    {
                         p.has_screenshare_audio = active;
+                        p.screenshare_audio_subscribed = active;
                         return RtcReduceOutcome::changed();
                     }
                 }
@@ -781,6 +873,14 @@ impl RtcState {
                 self.call_notice = Some(message);
                 RtcReduceOutcome::changed()
             }
+            RtcInternalEvent::MicUnavailableChanged { warning } => {
+                if self.mic_unavailable_warning == warning {
+                    RtcReduceOutcome::noop()
+                } else {
+                    self.mic_unavailable_warning = warning;
+                    RtcReduceOutcome::changed()
+                }
+            }
             RtcInternalEvent::Error {
                 scope,
                 message,
@@ -829,6 +929,7 @@ impl RtcState {
         self.local_testing_mic = false;
         self.call_notice = None;
         self.pending_takeover_prompt = None;
+        self.mic_unavailable_warning = None;
         self.last_error = None;
         self.telemetry = CallTelemetry::default();
 
@@ -1075,6 +1176,7 @@ impl RtcState {
         self.active_screenshare = None;
         self.local_screenshare_audio_active = false;
         self.local_testing_mic = false;
+        self.mic_unavailable_warning = None;
         self.participants.clear();
         self.telemetry = CallTelemetry::default();
     }

@@ -87,6 +87,16 @@ pub enum RtcCommand {
     },
     /// Toggles zero-copy/zero-overhead cloning of local screenshare frames for UI preview.
     SetLocalScreensharePreviewEnabled(bool),
+    /// Subscribes or unsubscribes a remote participant's screenshare video AND screenshare audio
+    /// publications without disconnecting from the call or affecting normal microphone voice audio.
+    SetRemoteScreenshareWatching {
+        participant_id: String,
+        video_track_id: String,
+        subscribed: bool,
+    },
+    /// Controls whether newly published remote screenshare video + `ScreenshareAudio` tracks are
+    /// automatically subscribed. Does not interrupt already-watched streams or manually stopped ones.
+    SetAutoWatchScreenshares(bool),
     /// Enables continuous 20 Hz `MicLevelUpdated` emission while Audio Settings or a mic test
     /// is visible; when false, only first-frame and gate-open edge updates are emitted.
     SetMicMeterStreaming(bool),
@@ -287,6 +297,11 @@ pub enum RtcEffect {
         enabled: bool,
     },
     SetLocalScreensharePreviewEnabled(bool),
+    SetRemoteScreenshareWatching {
+        participant_id: String,
+        video_track_id: String,
+        subscribed: bool,
+    },
     ApplyMicTestingState {
         active: bool,
         loopback: bool,
@@ -329,9 +344,22 @@ pub enum RtcInternalEvent {
         participant_id: String,
         active: bool,
     },
+    RemoteScreenshareVideoPublicationState {
+        participant_id: String,
+        track_ids: Vec<String>,
+        subscribed: bool,
+    },
+    RemoteScreenshareAudioPublicationState {
+        participant_id: String,
+        track_ids: Vec<String>,
+        subscribed: bool,
+    },
     RemoteScreenshareAudioState {
         participant_id: String,
         active: bool,
+    },
+    MicUnavailableChanged {
+        warning: Option<String>,
     },
     RemoteMicTestState {
         participant_id: String,

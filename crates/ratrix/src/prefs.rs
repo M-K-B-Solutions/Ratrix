@@ -48,6 +48,10 @@ fn default_noise_suppression_enabled() -> bool {
     true
 }
 
+fn default_auto_watch_screenshares() -> bool {
+    true
+}
+
 fn default_mic_input_gain() -> f32 {
     ratrix_rtc::DEFAULT_MIC_INPUT_GAIN
 }
@@ -160,6 +164,8 @@ pub struct PersistedRtcPrefs {
     pub noise_suppression_default_on_migrated: bool,
     #[serde(default = "default_mic_input_gain")]
     pub mic_input_gain: f32,
+    #[serde(default = "default_auto_watch_screenshares")]
+    pub auto_watch_screenshares: bool,
 }
 
 impl Default for PersistedRtcPrefs {
@@ -186,6 +192,7 @@ impl Default for PersistedRtcPrefs {
             noise_suppression_enabled: true,
             noise_suppression_default_on_migrated: true,
             mic_input_gain: ratrix_rtc::DEFAULT_MIC_INPUT_GAIN,
+            auto_watch_screenshares: true,
         }
     }
 }
@@ -686,6 +693,7 @@ mod tests {
             noise_suppression_enabled: false,
             noise_suppression_default_on_migrated: true,
             mic_input_gain: 1.5,
+            auto_watch_screenshares: false,
         };
 
         save_rtc_prefs(dir.path(), &saved).expect("save prefs");
@@ -1053,6 +1061,7 @@ mod tests {
             noise_suppression_enabled: true,
             noise_suppression_default_on_migrated: true,
             mic_input_gain: ratrix_rtc::DEFAULT_MIC_INPUT_GAIN,
+            auto_watch_screenshares: true,
         };
 
         prefs.reset_audio_defaults();
@@ -1119,5 +1128,31 @@ mod tests {
         assert!(!opt_out.noise_suppression_enabled);
         assert!(opt_out.noise_suppression_default_on_migrated);
         assert_eq!(opt_out.mic_input_gain, ratrix_rtc::MIC_INPUT_GAIN_MIN);
+    }
+
+    #[test]
+    fn auto_watch_screenshares_defaults_true_and_persists_false() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert!(PersistedRtcPrefs::default().auto_watch_screenshares);
+
+        // Legacy config missing `auto_watch_screenshares` defaults to `true`.
+        let legacy_json = serde_json::json!({
+            "noise_suppression_enabled": true
+        });
+        fs::write(
+            rtc_prefs_path(dir.path()),
+            serde_json::to_vec(&legacy_json).unwrap(),
+        )
+        .unwrap();
+        assert!(load_rtc_prefs(dir.path()).auto_watch_screenshares);
+
+        // Explicit `false` persists cleanly across save/load round-trips.
+        let prefs = PersistedRtcPrefs {
+            auto_watch_screenshares: false,
+            ..Default::default()
+        };
+        save_rtc_prefs(dir.path(), &prefs).unwrap();
+        assert!(!load_rtc_prefs(dir.path()).auto_watch_screenshares);
     }
 }

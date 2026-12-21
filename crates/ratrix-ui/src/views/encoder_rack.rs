@@ -289,8 +289,7 @@ pub fn render_encoder_rack_overlay(
         .child(
             mono_ghost_button("rack-close-btn", "Close (Esc)").on_click(cx.listener(
                 |this, _, _, cx| {
-                    this.encoder_rack_open = false;
-                    cx.notify();
+                    this.close_encoder_rack(cx);
                 },
             )),
         );
@@ -317,8 +316,7 @@ pub fn render_encoder_rack_overlay(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
-                this.encoder_rack_open = false;
-                cx.notify();
+                this.close_encoder_rack(cx);
             }),
         )
         .child(

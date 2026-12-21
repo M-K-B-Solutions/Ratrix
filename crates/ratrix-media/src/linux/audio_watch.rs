@@ -100,13 +100,15 @@ impl WatcherState {
         } else {
             &mut self.last_default_source
         };
+        let was_unset = slot.is_none();
         if slot.as_deref() == Some(node_name.as_str()) {
             return false;
         }
         *slot = Some(node_name.clone());
 
-        // Skip emitting synthetic change events for the initial metadata dump during startup.
-        if !self.initial_sync_done {
+        // Skip emitting synthetic change events for the initial metadata dump during startup
+        // (or the very first baseline observation if WirePlumber delivers metadata after sync).
+        if !self.initial_sync_done || was_unset {
             return false;
         }
 
@@ -310,15 +312,18 @@ fn run_pipewire_device_watch_loop(
     });
     let _ = flush_timer.update_timer(Some(FLUSH_TICK_INTERVAL), Some(FLUSH_TICK_INTERVAL));
 
-    // Mark initial registry/metadata burst complete once the first core.sync returns.
-    let initial_sync_seq = core.sync(0).ok();
+    // Mark initial registry/metadata burst complete only after the initial sync — and, when the
+    // `"default"` Metadata object is bound during registry enumeration, after a follow-up sync
+    // that flushes its initial property dump.
+    let initial_sync_seq = Rc::new(std::cell::Cell::new(None));
+    let initial_sync_done_seq = Rc::clone(&initial_sync_seq);
     let state_sync = Rc::clone(&state);
     let disconnected_err = Rc::clone(&disconnected);
     let ml_core_err = mainloop.clone();
     let _core_listener = core
         .add_listener_local()
         .done(move |id, seq| {
-            if Some(seq) == initial_sync_seq && id == pw::core::PW_ID_CORE {
+            if Some(seq) == initial_sync_done_seq.get() && id == pw::core::PW_ID_CORE {
                 state_sync.borrow_mut().initial_sync_done = true;
             }
         })
@@ -338,6 +343,8 @@ fn run_pipewire_device_watch_loop(
         .register();
 
     let registry_for_bind = registry.clone();
+    let core_for_sync = core.clone();
+    let initial_sync_seq_bind = Rc::clone(&initial_sync_seq);
     let state_global = Rc::clone(&state);
     let state_remove = Rc::clone(&state);
     let _reg_listener = registry
@@ -369,6 +376,11 @@ fn run_pipewire_device_watch_loop(
                     .borrow_mut()
                     .metadata_proxies
                     .push((metadata, listener));
+                if !state_global.borrow().initial_sync_done {
+                    if let Ok(seq) = core_for_sync.sync(0) {
+                        initial_sync_seq_bind.set(Some(seq));
+                    }
+                }
             }
             ObjectType::Node => {
                 let Some(props) = global.props else {
@@ -431,6 +443,8 @@ fn run_pipewire_device_watch_loop(
         })
         .register();
 
+    initial_sync_seq.set(core.sync(0).ok());
+
     tracing::info!("ratrix-pw-devwatch: listening for PipeWire audio device/default changes");
     mainloop.run();
     disconnected.load(Ordering::Acquire)
@@ -485,6 +499,30 @@ mod tests {
             t0 + Duration::from_millis(50)
         ));
 
+        // Even if metadata arrives for the first time *after* initial_sync_done flips true,
+        // seeding the baseline value silently must not emit a spurious DefaultChanged event.
+        state.display_by_node_name.insert(
+            "alsa_input.usb-mic".to_owned(),
+            "USB Condenser Mic".to_owned(),
+        );
+        assert!(!state.handle_metadata_property(
+            Some("default.audio.source"),
+            Some(r#"{"name":"alsa_input.usb-mic"}"#),
+            t0 + Duration::from_millis(60)
+        ));
+        assert!(state.debouncer.is_empty());
+
+        // Subsequent real default microphone switch must emit DefaultChanged.
+        state.display_by_node_name.insert(
+            "alsa_input.headset-mic".to_owned(),
+            "Headset Mic".to_owned(),
+        );
+        assert!(state.handle_metadata_property(
+            Some("default.audio.source"),
+            Some(r#"{"name":"alsa_input.headset-mic"}"#),
+            t0 + Duration::from_millis(80)
+        ));
+
         state.display_by_node_name.insert(
             "alsa_output.hdmi".to_owned(),
             "HDMI Display Audio".to_owned(),
@@ -495,9 +533,16 @@ mod tests {
             t0 + Duration::from_millis(100)
         ));
         let flushed = state.debouncer.flush_ready(t0 + Duration::from_millis(500));
-        assert_eq!(flushed.len(), 1);
-        assert_eq!(flushed[0].direction, AudioDeviceDirection::Output);
-        assert_eq!(flushed[0].kind, AudioDeviceChangeKind::DefaultChanged);
-        assert_eq!(flushed[0].device_id.as_deref(), Some("HDMI Display Audio"));
+        assert_eq!(flushed.len(), 2);
+        assert!(flushed.iter().any(|e| {
+            e.direction == AudioDeviceDirection::Input
+                && e.kind == AudioDeviceChangeKind::DefaultChanged
+                && e.device_id.as_deref() == Some("Headset Mic")
+        }));
+        assert!(flushed.iter().any(|e| {
+            e.direction == AudioDeviceDirection::Output
+                && e.kind == AudioDeviceChangeKind::DefaultChanged
+                && e.device_id.as_deref() == Some("HDMI Display Audio")
+        }));
     }
 }

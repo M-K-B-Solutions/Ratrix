@@ -10,16 +10,26 @@ use crate::{
     style::classify_call_quality,
 };
 
+/// Minimum dBFS delta required to repaint the Audio Settings level bar (avoids float jitter).
+pub(crate) const MIC_METER_DBFS_EPSILON: f32 = 0.25;
+
 /// Call views render only `gate_open`. The Audio settings tab renders a continuous level bar,
-/// so it alone follows every changed sample.
+/// gated by a small dBFS deadband. Nothing repaints while the main window is hidden or minimized.
 pub(crate) fn mic_meter_needs_repaint(
     prev: &UiMicMeter,
     next: &UiMicMeter,
     call_active: bool,
     audio_tab_open: bool,
+    window_hidden: bool,
 ) -> bool {
+    if window_hidden {
+        return false;
+    }
     if audio_tab_open {
-        prev != next
+        prev.gate_open != next.gate_open
+            || prev.testing_idle_mic != next.testing_idle_mic
+            || (prev.rms_dbfs - next.rms_dbfs).abs() >= MIC_METER_DBFS_EPSILON
+            || (prev.peak_dbfs - next.peak_dbfs).abs() >= MIC_METER_DBFS_EPSILON
     } else {
         call_active && prev.gate_open != next.gate_open
     }
@@ -141,7 +151,8 @@ mod tests {
                 &meter(-40.0, gate),
                 &meter(-12.0, gate),
                 true,
-                false
+                false,
+                false,
             ));
         }
     }
@@ -149,8 +160,8 @@ mod tests {
     #[test]
     fn mic_gate_transitions_repaint_call_views() {
         let (closed, open) = (meter(-60.0, false), meter(-20.0, true));
-        assert!(mic_meter_needs_repaint(&closed, &open, true, false));
-        assert!(mic_meter_needs_repaint(&open, &closed, true, false));
+        assert!(mic_meter_needs_repaint(&closed, &open, true, false, false));
+        assert!(mic_meter_needs_repaint(&open, &closed, true, false, false));
     }
 
     #[test]
@@ -159,7 +170,8 @@ mod tests {
             &meter(-60.0, false),
             &meter(-20.0, true),
             false,
-            false
+            false,
+            false,
         ));
     }
 
@@ -170,15 +182,31 @@ mod tests {
                 &meter(-40.0, true),
                 &meter(-39.0, true),
                 call_active,
-                true
+                true,
+                false,
             ));
         }
+        // Sub-epsilon dBFS jitter does not churn repaints.
+        assert!(!mic_meter_needs_repaint(
+            &meter(-40.0, true),
+            &meter(-40.1, true),
+            true,
+            true,
+            false,
+        ));
     }
 
     #[test]
     fn visible_audio_tab_ignores_identical_samples() {
         let same = meter(-40.0, true);
-        assert!(!mic_meter_needs_repaint(&same, &same, true, true));
+        assert!(!mic_meter_needs_repaint(&same, &same, true, true, false));
+    }
+
+    #[test]
+    fn hidden_window_suppresses_all_mic_meter_repaints() {
+        let (closed, open) = (meter(-60.0, false), meter(-10.0, true));
+        assert!(!mic_meter_needs_repaint(&closed, &open, true, false, true));
+        assert!(!mic_meter_needs_repaint(&closed, &open, true, true, true));
     }
 
     #[test]
@@ -188,7 +216,7 @@ mod tests {
             testing_idle_mic: true,
             ..off
         };
-        assert!(mic_meter_needs_repaint(&off, &on, false, true));
+        assert!(mic_meter_needs_repaint(&off, &on, false, true, false));
     }
 
     fn sample() -> UiCallTelemetry {

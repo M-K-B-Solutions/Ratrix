@@ -41,8 +41,9 @@ pub use actor::{
 };
 #[cfg(feature = "audio-io")]
 pub use audio_io::{
-    enumerate_cpal_audio_devices, validate_mic_input_gain, AudioDeviceSelection, CpalAudioDevice,
-    DEFAULT_MIC_INPUT_GAIN, MIC_INPUT_GAIN_MAX, MIC_INPUT_GAIN_MIN,
+    enumerate_cpal_audio_devices, is_native_pipewire_audio_active, validate_mic_input_gain,
+    AudioDeviceSelection, CpalAudioDevice, DEFAULT_MIC_INPUT_GAIN, MIC_INPUT_GAIN_MAX,
+    MIC_INPUT_GAIN_MIN,
 };
 pub use encoder::{
     compatible_backends_for_codec, default_bitrate_bps, reconcile_hardware_with_runtime_encoders,
@@ -110,9 +111,9 @@ pub use traits::{
     SignallingSubscription, TransportEvent,
 };
 pub use voice::{
-    encode_mic_test_signal, parse_mic_test_signal, MicTestSignal, VoiceGate, VoiceGateDecision,
-    VoiceInputMode, VoiceProfile, VoiceProfileParams, BALANCED_DEFAULT_BITRATE_BPS,
-    DEFAULT_PTT_RELEASE_DELAY_MS, DEFAULT_VAD_HOLDOVER_MS, DEFAULT_VAD_THRESHOLD_DBFS,
-    MAX_MIC_TEST_PAYLOAD_BYTES, MIC_TEST_DATA_TOPIC, STUDIO_PURE_DEFAULT_BITRATE_BPS,
-    STUDIO_PURE_MIN_BITRATE_BPS,
+    classify_audio_device_error, encode_mic_test_signal, parse_mic_test_signal, MicTestSignal,
+    VoiceGate, VoiceGateDecision, VoiceInputMode, VoiceProfile, VoiceProfileParams,
+    BALANCED_DEFAULT_BITRATE_BPS, DEFAULT_PTT_RELEASE_DELAY_MS, DEFAULT_VAD_HOLDOVER_MS,
+    DEFAULT_VAD_THRESHOLD_DBFS, MAX_MIC_TEST_PAYLOAD_BYTES, MIC_TEST_DATA_TOPIC,
+    STUDIO_PURE_DEFAULT_BITRATE_BPS, STUDIO_PURE_MIN_BITRATE_BPS,
 };

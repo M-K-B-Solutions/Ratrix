@@ -16,7 +16,10 @@ use crate::{
         mono_avatar_tile, mono_ghost_button, mono_hairline_h, mono_inline_audio_badge, mono_rgb,
         mono_screenshare_audio_badge, mono_toggle_button,
     },
-    views::call_stage::{clamp_context_menu_position, CallParticipantBadge},
+    views::call_stage::{
+        clamp_context_menu_position, resolve_remote_video_watch_action, CallParticipantBadge,
+        RemoteVideoWatchAction,
+    },
 };
 
 pub const PARTICIPANT_MIXER_STEP: f32 = 0.1;
@@ -77,7 +80,9 @@ pub fn remote_participants_for_mixer<'a>(
 /// Returns `true` when the Screenshare Audio row should be displayed in the mixer.
 #[inline]
 pub fn should_show_screenshare_audio_row(participant: &UiParticipantState) -> bool {
-    participant.has_screenshare_audio
+    let active_audio = participant.has_screenshare_audio
+        && (!participant.has_screenshare_video || participant.screenshare_audio_subscribed);
+    active_audio
         || (participant.screenshare_audio_gain() - 1.0).abs() >= 1e-4
         || participant.screenshare_audio_locally_muted()
 }
@@ -708,6 +713,7 @@ pub struct SidebarParticipantStatusBadges {
     pub voice_override: bool,
     pub live: bool,
     pub audio: bool,
+    pub watch_action: bool,
     pub testing_mic: bool,
 }
 
@@ -715,7 +721,12 @@ impl SidebarParticipantStatusBadges {
     /// Returns `true` when any status/mixer badge should be rendered.
     #[inline]
     pub fn has_any(self) -> bool {
-        self.muted || self.voice_override || self.live || self.audio || self.testing_mic
+        self.muted
+            || self.voice_override
+            || self.live
+            || self.audio
+            || self.watch_action
+            || self.testing_mic
     }
 
     /// Returns `true` when the row needs a second line for badges instead of a single clean line.
@@ -729,6 +740,11 @@ impl SidebarParticipantStatusBadges {
 pub fn sidebar_participant_status_badges(
     badge: &CallParticipantBadge,
 ) -> SidebarParticipantStatusBadges {
+    let watch_action = !badge.is_local
+        && resolve_remote_video_watch_action(
+            badge.video_track_id.as_deref(),
+            badge.is_watching_screen,
+        ) != RemoteVideoWatchAction::None;
     SidebarParticipantStatusBadges {
         muted: if badge.is_local {
             badge.is_muted
@@ -738,6 +754,7 @@ pub fn sidebar_participant_status_badges(
         voice_override: !badge.is_local && badge.voice_override_badge.is_some(),
         live: badge.is_sharing_screen,
         audio: badge.is_sharing_screen && badge.has_screenshare_audio,
+        watch_action,
         testing_mic: badge.testing_mic,
     }
 }
@@ -771,6 +788,12 @@ pub fn render_sidebar_voice_participant_row(
     let pid_ctx = badge.key.clone();
     let pid_audio = badge.key.clone();
     let pid_vol = badge.key.clone();
+    let pid_watch = badge.key.clone();
+    let watch_action = if badge.is_local {
+        RemoteVideoWatchAction::None
+    } else {
+        resolve_remote_video_watch_action(badge.video_track_id.as_deref(), badge.is_watching_screen)
+    };
     let status_badges = sidebar_participant_status_badges(badge);
 
     div()
@@ -956,6 +979,61 @@ pub fn render_sidebar_voice_participant_row(
                                 ),
                             )
                         }
+                    })
+                    .when(status_badges.watch_action, |badges| {
+                        let pid_btn = pid_watch.clone();
+                        match watch_action.clone() {
+                            RemoteVideoWatchAction::Watching { track_id } => badges.child(
+                                mono_ghost_button(
+                                    SharedString::from(format!(
+                                        "{id_prefix}-voice-watch-{room_id}-{}",
+                                        badge.key
+                                    )),
+                                    "[STOP WATCHING]",
+                                )
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.set_remote_video_watching(
+                                            pid_btn.clone(),
+                                            track_id.clone(),
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                            RemoteVideoWatchAction::Stopped { track_id } => badges.child(
+                                mono_toggle_button(
+                                    SharedString::from(format!(
+                                        "{id_prefix}-voice-watch-{room_id}-{}",
+                                        badge.key
+                                    )),
+                                    "[WATCH STREAM]",
+                                    false,
+                                )
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.set_remote_video_watching(
+                                            pid_btn.clone(),
+                                            track_id.clone(),
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                            RemoteVideoWatchAction::None => badges,
+                        }
                     }),
             )
         })
@@ -982,7 +1060,19 @@ mod tests {
             is_speaking: false,
             mic_muted_remotely: false,
             has_screenshare_video: has_screenshare_audio,
+            screenshare_video_track_ids: if has_screenshare_audio {
+                vec!["TR_SCREEN".to_owned()]
+            } else {
+                Vec::new()
+            },
+            screenshare_video_subscribed: has_screenshare_audio,
             has_screenshare_audio,
+            screenshare_audio_track_ids: if has_screenshare_audio {
+                vec!["TR_SAUD".to_owned()]
+            } else {
+                Vec::new()
+            },
+            screenshare_audio_subscribed: has_screenshare_audio,
             e2ee_key_installed: true,
             testing_mic: false,
         }
@@ -1178,6 +1268,8 @@ mod tests {
             voice_locally_muted: false,
             voice_override_badge: None,
             is_sharing_screen: false,
+            video_track_id: None,
+            is_watching_screen: false,
             has_screenshare_audio: false,
             screenshare_audio_locally_muted: false,
             screenshare_audio_badge: None,
@@ -1242,5 +1334,31 @@ mod tests {
         let badges = sidebar_participant_status_badges(&testing);
         assert!(badges.testing_mic);
         assert!(badges.needs_second_line());
+
+        // Remote published video triggers `watch_action` for both watching and stopped states;
+        // when watching is stopped, active `audio` badge hides (video+audio unsubscribed) while
+        // `live` and `watch_action` ([WATCH STREAM]) remain visible.
+        let mut remote_watching = CallParticipantBadge {
+            is_sharing_screen: true,
+            video_track_id: Some("TR_1".to_owned()),
+            is_watching_screen: true,
+            has_screenshare_audio: true,
+            screenshare_audio_badge: Some("[AUDIO]".to_owned()),
+            testing_mic: false,
+            ..testing.clone()
+        };
+        let b_watch = sidebar_participant_status_badges(&remote_watching);
+        assert!(b_watch.live && b_watch.audio && b_watch.watch_action);
+        assert!(b_watch.needs_second_line());
+
+        remote_watching.is_watching_screen = false;
+        remote_watching.has_screenshare_audio = false;
+        remote_watching.screenshare_audio_badge = None;
+        let b_stopped = sidebar_participant_status_badges(&remote_watching);
+        assert!(b_stopped.live && !b_stopped.audio && b_stopped.watch_action);
+
+        let mut local_sharing = remote_watching;
+        local_sharing.is_local = true;
+        assert!(!sidebar_participant_status_badges(&local_sharing).watch_action);
     }
 }

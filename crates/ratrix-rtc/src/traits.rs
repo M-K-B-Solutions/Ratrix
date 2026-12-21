@@ -237,6 +237,16 @@ pub enum TransportEvent {
     ParticipantDisconnected {
         participant_id: String,
     },
+    RemoteAudioTrackPublished {
+        participant_id: String,
+        track_id: String,
+        role: AudioTrackRole,
+    },
+    RemoteAudioTrackUnpublished {
+        participant_id: String,
+        track_id: String,
+        role: AudioTrackRole,
+    },
     RemoteAudioTrackSubscribed {
         participant_id: String,
         track_id: String,
@@ -247,6 +257,14 @@ pub enum TransportEvent {
         participant_id: String,
         track_id: String,
         role: AudioTrackRole,
+    },
+    RemoteVideoTrackPublished {
+        participant_id: String,
+        track_id: String,
+    },
+    RemoteVideoTrackUnpublished {
+        participant_id: String,
+        track_id: String,
     },
     RemoteVideoTrackSubscribed {
         participant_id: String,
@@ -302,6 +320,26 @@ impl std::fmt::Debug for TransportEvent {
                 .debug_struct("ParticipantDisconnected")
                 .field("participant_id", participant_id)
                 .finish(),
+            Self::RemoteAudioTrackPublished {
+                participant_id,
+                track_id,
+                role,
+            } => f
+                .debug_struct("RemoteAudioTrackPublished")
+                .field("participant_id", participant_id)
+                .field("track_id", track_id)
+                .field("role", role)
+                .finish(),
+            Self::RemoteAudioTrackUnpublished {
+                participant_id,
+                track_id,
+                role,
+            } => f
+                .debug_struct("RemoteAudioTrackUnpublished")
+                .field("participant_id", participant_id)
+                .field("track_id", track_id)
+                .field("role", role)
+                .finish(),
             Self::RemoteAudioTrackSubscribed {
                 participant_id,
                 track_id,
@@ -322,6 +360,22 @@ impl std::fmt::Debug for TransportEvent {
                 .field("participant_id", participant_id)
                 .field("track_id", track_id)
                 .field("role", role)
+                .finish(),
+            Self::RemoteVideoTrackPublished {
+                participant_id,
+                track_id,
+            } => f
+                .debug_struct("RemoteVideoTrackPublished")
+                .field("participant_id", participant_id)
+                .field("track_id", track_id)
+                .finish(),
+            Self::RemoteVideoTrackUnpublished {
+                participant_id,
+                track_id,
+            } => f
+                .debug_struct("RemoteVideoTrackUnpublished")
+                .field("participant_id", participant_id)
+                .field("track_id", track_id)
                 .finish(),
             Self::RemoteVideoTrackSubscribed {
                 participant_id,
@@ -460,6 +514,22 @@ pub trait RtcTransportSession: Send + Sync {
     fn unpublish_screenshare_audio(
         &mut self,
     ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>>;
+
+    /// Updates SFU subscription state for a remote participant's published track.
+    ///
+    /// Defaults to a no-op `Ok(())` so deterministic in-memory test mocks stay unchanged.
+    fn set_remote_track_subscribed<'a>(
+        &'a self,
+        _participant_id: &'a str,
+        _track_id: &'a str,
+        _subscribed: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Updates whether inbound remote video `inbound-rtp` stats should be extracted during
+    /// [`Self::collect_stats`] (skipped while no remote video track is subscribed).
+    fn set_inbound_video_stats_enabled(&self, _enabled: bool) {}
 
     fn collect_stats(
         &self,

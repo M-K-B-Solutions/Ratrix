@@ -27,12 +27,13 @@ use windows::{
     Win32::{
         Foundation::{PROPERTYKEY, RPC_E_CHANGED_MODE, S_FALSE, S_OK},
         Media::Audio::{
-            eCapture, eConsole, eRender, AudioSessionDisconnectReason, AudioSessionState,
-            DisconnectReasonDeviceRemoval, DisconnectReasonExclusiveModeOverride,
-            DisconnectReasonFormatChanged, DisconnectReasonServerShutdown, EDataFlow, ERole,
-            IAudioSessionControl, IAudioSessionEvents, IAudioSessionEvents_Impl,
-            IAudioSessionManager, IMMDeviceEnumerator, IMMNotificationClient,
-            IMMNotificationClient_Impl, MMDeviceEnumerator, DEVICE_STATE,
+            eCapture, eCommunications, eConsole, eRender, AudioSessionDisconnectReason,
+            AudioSessionState, DisconnectReasonDeviceRemoval,
+            DisconnectReasonExclusiveModeOverride, DisconnectReasonFormatChanged,
+            DisconnectReasonServerShutdown, EDataFlow, ERole, IAudioSessionControl,
+            IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager,
+            IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+            MMDeviceEnumerator, DEVICE_STATE,
         },
         System::Com::{
             CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
@@ -96,9 +97,12 @@ impl IMMNotificationClient_Impl for NotificationClient_Impl {
     fn OnDefaultDeviceChanged(
         &self,
         flow: EDataFlow,
-        _role: ERole,
+        role: ERole,
         pwstrdefaultdeviceid: &PCWSTR,
     ) -> WinResult<()> {
+        if role != eCommunications && role != eConsole {
+            return Ok(());
+        }
         let direction = if flow == eRender {
             AudioDeviceDirection::Output
         } else if flow == eCapture {
@@ -198,7 +202,12 @@ fn register_session_listener(
     direction: AudioDeviceDirection,
     raw_tx: mpsc::Sender<AudioDeviceChangeEvent>,
 ) -> Option<(IAudioSessionControl, IAudioSessionEvents)> {
-    let device = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }.ok()?;
+    let device = unsafe {
+        enumerator
+            .GetDefaultAudioEndpoint(flow, eCommunications)
+            .or_else(|_| enumerator.GetDefaultAudioEndpoint(flow, eConsole))
+    }
+    .ok()?;
     let manager: IAudioSessionManager = unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
     let control = unsafe { manager.GetAudioSessionControl(None, 0) }.ok()?;
     let events: IAudioSessionEvents = SessionEventsClient { direction, raw_tx }.into();
