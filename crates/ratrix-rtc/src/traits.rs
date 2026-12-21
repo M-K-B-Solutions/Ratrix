@@ -662,6 +662,16 @@ pub trait LocalAudioDevice: Send + Sync + 'static {
         false
     }
 
+    /// Updates whether WebRTC AEC3 processing is requested for microphone capture.
+    fn set_aec_enabled(&self, _enabled: bool) {}
+
+    /// Updates whether in-call microphone test/loopback is active (bypasses and resets AEC3).
+    fn set_mic_testing_active(&self, _active: bool) {}
+
+    /// Attaches or clears the lock-free mono 48 kHz far-end reverse reference ring for AEC3.
+    #[cfg(feature = "audio-io")]
+    fn set_aec_reverse_ref(&self, _consumer: Option<rtrb::Consumer<f32>>) {}
+
     fn start_mic_capture(
         &self,
         channels: AudioChannels,

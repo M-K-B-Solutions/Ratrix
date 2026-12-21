@@ -96,7 +96,7 @@ pub use soundboard::{
     SOUNDBOARD_DATA_TOPIC,
 };
 #[cfg(feature = "audio-io")]
-pub use soundboard_output::SoundboardPlaybackHandle;
+pub use soundboard_output::{SoundboardPlaybackHandle, SoundboardReverseTap};
 pub use state::{
     CallConnectionState, CallTakeoverPrompt, ParticipantState, RtcState,
     CALL_ACTIVE_ON_OTHER_DEVICE_WARNING, CALL_MOVED_TO_OTHER_DEVICE_NOTICE,

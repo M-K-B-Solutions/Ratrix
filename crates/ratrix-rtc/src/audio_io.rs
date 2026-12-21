@@ -43,6 +43,21 @@ const PLAYBACK_MAX_QUEUED_MS: usize = 120;
 const PLAYBACK_IDLE_WAIT: Duration = Duration::from_millis(25);
 const MIC_IDLE_WAIT: Duration = Duration::from_millis(25);
 const CAPTURE_CHUNK_FRAMES_48K: usize = CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize / 100; // 10 ms
+/// Mono 48 kHz 10 ms AEC3 reverse-reference frame size (480 samples).
+pub(crate) const AEC_REVERSE_FRAME_SAMPLES: usize = CAPTURE_CHUNK_FRAMES_48K;
+/// Bounded 250 ms mono 48 kHz reverse-reference ring capacity (`25 * 480 = 12_000` samples).
+pub(crate) const AEC_REVERSE_RING_CAPACITY_SAMPLES: usize = AEC_REVERSE_FRAME_SAMPLES * 25;
+/// Drain excess oldest reverse-reference frames when buffered lag exceeds 4 frames (40 ms).
+const AEC_REVERSE_STALL_TRIGGER_FRAMES: usize = 4;
+/// Target buffered depth (~2 frames / 20 ms) after stall-recovery draining.
+const AEC_REVERSE_STALL_TARGET_FRAMES: usize = 2;
+/// Nominal seeded playback-to-capture echo delay in milliseconds (Linux PipeWire & Windows WASAPI).
+#[cfg(feature = "livekit-transport")]
+pub(crate) const DEFAULT_AEC_STREAM_DELAY_MS: i32 = 60;
+#[cfg(feature = "livekit-transport")]
+const MAX_AEC_STREAM_DELAY_MS: i32 = 500;
+#[cfg(feature = "livekit-transport")]
+const PCM_I16_SCALE: f32 = 32_767.0;
 const STREAM_REOPEN_MAX_ATTEMPTS: usize = 8;
 const STREAM_REOPEN_BASE_DELAY_MS: u64 = 150;
 const STREAM_REOPEN_MAX_DELAY_MS: u64 = 1_500;
@@ -305,11 +320,13 @@ pub fn validate_mic_input_gain(gain: f32) -> f32 {
 }
 
 #[inline]
-fn read_mic_dsp_settings(selection: &Mutex<AudioDeviceSelection>) -> (f32, bool) {
+fn read_mic_dsp_settings(selection: &Mutex<AudioDeviceSelection>) -> (f32, bool, bool, bool) {
     let guard = selection.lock().unwrap_or_else(|p| p.into_inner());
     (
         validate_mic_input_gain(guard.mic_input_gain),
         guard.noise_suppression_enabled,
+        guard.aec_enabled,
+        guard.mic_testing_active,
     )
 }
 
@@ -322,6 +339,10 @@ pub struct AudioDeviceSelection {
     pub mic_input_gain: f32,
     /// Built-in pure-Rust RNNoise (`nnnoiseless`) toggle (default `true`, zero reopen).
     pub noise_suppression_enabled: bool,
+    /// WebRTC AEC3 + HPF toggle derived from `VoiceProfile::params().echo_cancellation`.
+    pub aec_enabled: bool,
+    /// `true` while in-call `Test Mic` / `Hear Yourself` loopback is active (bypasses/resets AEC3).
+    pub mic_testing_active: bool,
 }
 
 impl Default for AudioDeviceSelection {
@@ -331,15 +352,295 @@ impl Default for AudioDeviceSelection {
             output_device: None,
             mic_input_gain: DEFAULT_MIC_INPUT_GAIN,
             noise_suppression_enabled: true,
+            aec_enabled: false,
+            mic_testing_active: false,
         }
     }
 }
 
-/// Pre-allocated microphone DSP pipeline (smart stereo fold, soft-limited gain, and boxed
-/// `nnnoiseless::DenoiseState`) — zero per-frame heap allocation in the capture worker.
+/// Sanitizes and mono-folds a single interleaved stereo pair (`0.5 * (L + R)`, clamped to `[-1.0, 1.0]`).
+#[inline]
+pub(crate) fn fold_stereo_pair_clamped(left: f32, right: f32) -> f32 {
+    let l = if left.is_finite() { left } else { 0.0 };
+    let r = if right.is_finite() { right } else { 0.0 };
+    (0.5 * (l + r)).clamp(-1.0, 1.0)
+}
+
+/// Mono-folds interleaved stereo 48 kHz samples into `dst`, returning frames written.
+pub(crate) fn fold_stereo_to_mono_clamped_into(stereo: &[f32], dst: &mut [f32]) -> usize {
+    let (pairs, _) = stereo.as_chunks::<2>();
+    let n = pairs.len().min(dst.len());
+    for (out, pair) in dst[..n].iter_mut().zip(pairs[..n].iter()) {
+        *out = fold_stereo_pair_clamped(pair[0], pair[1]);
+    }
+    n
+}
+
+/// Non-blocking wait-free push of a full mono chunk into the bounded reverse-reference ring.
+/// Skips the push when the ring lacks room so playback never blocks.
+pub(crate) fn push_reverse_ref_chunk(producer: &mut rtrb::Producer<f32>, mono: &[f32]) -> usize {
+    if mono.is_empty() || producer.slots() < mono.len() {
+        return 0;
+    }
+    if let Ok(mut chunk) = producer.write_chunk(mono.len()) {
+        let (first, second) = chunk.as_mut_slices();
+        let n1 = first.len();
+        first.copy_from_slice(&mono[..n1]);
+        if !second.is_empty() {
+            second.copy_from_slice(&mono[n1..]);
+        }
+        chunk.commit_all();
+        mono.len()
+    } else {
+        0
+    }
+}
+
+/// Pops up to `dst.len()` mono samples from the reverse-reference ring.
+pub(crate) fn pop_reverse_ref_samples(
+    consumer: &mut rtrb::Consumer<f32>,
+    dst: &mut [f32],
+) -> usize {
+    let to_read = consumer.slots().min(dst.len());
+    if to_read == 0 {
+        return 0;
+    }
+    if let Ok(chunk) = consumer.read_chunk(to_read) {
+        let (first, second) = chunk.as_slices();
+        let n1 = first.len();
+        dst[..n1].copy_from_slice(first);
+        if !second.is_empty() {
+            dst[n1..to_read].copy_from_slice(second);
+        }
+        chunk.commit_all();
+        to_read
+    } else {
+        0
+    }
+}
+
+/// Stall recovery: when more than 4 frames (40 ms) are queued, discards whole oldest
+/// 480-sample chunks until at most 2 frames (20 ms) remain. Returns samples discarded.
+pub(crate) fn drain_reverse_ref_stall(consumer: &mut rtrb::Consumer<f32>) -> usize {
+    let avail = consumer.slots();
+    let trigger = AEC_REVERSE_STALL_TRIGGER_FRAMES * AEC_REVERSE_FRAME_SAMPLES;
+    if avail <= trigger {
+        return 0;
+    }
+    let target = AEC_REVERSE_STALL_TARGET_FRAMES * AEC_REVERSE_FRAME_SAMPLES;
+    let discard_frames = avail
+        .saturating_sub(target)
+        .div_ceil(AEC_REVERSE_FRAME_SAMPLES)
+        .min(avail / AEC_REVERSE_FRAME_SAMPLES);
+    let discard_samples = discard_frames * AEC_REVERSE_FRAME_SAMPLES;
+    if discard_samples == 0 {
+        return 0;
+    }
+    if let Ok(chunk) = consumer.read_chunk(discard_samples) {
+        chunk.commit_all();
+        discard_samples
+    } else {
+        0
+    }
+}
+
+#[cfg(feature = "livekit-transport")]
+#[inline]
+fn sanitize_f32_to_i16(sample: f32) -> i16 {
+    let clean = if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    (clean * PCM_I16_SCALE).round() as i16
+}
+
+#[cfg(feature = "livekit-transport")]
+#[inline]
+fn i16_to_f32_clamped(sample: i16) -> f32 {
+    (f32::from(sample) / PCM_I16_SCALE).clamp(-1.0, 1.0)
+}
+
+#[cfg(feature = "livekit-transport")]
+pub(crate) struct ApmStage {
+    apm: Option<livekit::webrtc::native::apm::AudioProcessingModule>,
+    capture_i16: Box<[i16; CAPTURE_CHUNK_FRAMES_48K]>,
+    reverse_i16: Box<[i16; CAPTURE_CHUNK_FRAMES_48K]>,
+    reverse_f32_scratch: Box<[f32; CAPTURE_CHUNK_FRAMES_48K]>,
+    reverse_rx: Option<rtrb::Consumer<f32>>,
+    delay_ms: i32,
+    logged_reverse_err: bool,
+    logged_delay_err: bool,
+    logged_process_err: bool,
+}
+
+#[cfg(feature = "livekit-transport")]
+impl ApmStage {
+    pub(crate) fn new() -> Self {
+        Self {
+            apm: None,
+            capture_i16: Box::new([0; CAPTURE_CHUNK_FRAMES_48K]),
+            reverse_i16: Box::new([0; CAPTURE_CHUNK_FRAMES_48K]),
+            reverse_f32_scratch: Box::new([0.0; CAPTURE_CHUNK_FRAMES_48K]),
+            reverse_rx: None,
+            delay_ms: DEFAULT_AEC_STREAM_DELAY_MS,
+            logged_reverse_err: false,
+            logged_delay_err: false,
+            logged_process_err: false,
+        }
+    }
+
+    pub(crate) fn set_reverse_rx(&mut self, rx: Option<rtrb::Consumer<f32>>) {
+        self.reverse_rx = rx;
+        self.reset();
+    }
+
+    pub(crate) fn take_reverse_rx(&mut self) -> Option<rtrb::Consumer<f32>> {
+        self.reverse_rx.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_active(&self) -> bool {
+        self.apm.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_delay_ms(&mut self, delay_ms: i32) {
+        self.delay_ms = delay_ms.clamp(0, MAX_AEC_STREAM_DELAY_MS);
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.apm = None;
+        self.logged_reverse_err = false;
+        self.logged_delay_err = false;
+        self.logged_process_err = false;
+    }
+
+    /// Runs HPF + AEC3 on a 48 kHz mono 10 ms capture chunk prior to input gain and RNNoise.
+    ///
+    /// Bypasses and resets filter state whenever AEC is disabled, no reverse-reference ring
+    /// is attached (e.g. idle mic test), or in-call mic testing/loopback is active.
+    pub(crate) fn process_capture_in_place(
+        &mut self,
+        samples: &mut [f32],
+        aec_enabled: bool,
+        mic_testing_active: bool,
+    ) {
+        if !aec_enabled
+            || mic_testing_active
+            || self.reverse_rx.is_none()
+            || samples.len() != CAPTURE_CHUNK_FRAMES_48K
+        {
+            if self.apm.is_some() {
+                self.reset();
+            }
+            return;
+        }
+
+        let apm = self.apm.get_or_insert_with(|| {
+            // AEC3 ON, AGC2 OFF, HPF ON, WebRTC NS OFF so nnnoiseless stays the sole NS stage.
+            livekit::webrtc::native::apm::AudioProcessingModule::new(true, false, true, false)
+        });
+
+        let sample_rate = CANONICAL_AUDIO_SAMPLE_RATE_HZ as i32;
+        if let Some(rx) = self.reverse_rx.as_mut() {
+            let _ = drain_reverse_ref_stall(rx);
+            if rx.slots() >= AEC_REVERSE_FRAME_SAMPLES {
+                let popped = pop_reverse_ref_samples(rx, &mut self.reverse_f32_scratch[..]);
+                if popped == AEC_REVERSE_FRAME_SAMPLES {
+                    for (dst, &src) in self
+                        .reverse_i16
+                        .iter_mut()
+                        .zip(self.reverse_f32_scratch.iter())
+                    {
+                        *dst = sanitize_f32_to_i16(src);
+                    }
+                    if let Err(err) =
+                        apm.process_reverse_stream(&mut self.reverse_i16[..], sample_rate, 1)
+                    {
+                        if !self.logged_reverse_err {
+                            tracing::warn!(
+                                %err,
+                                "WebRTC APM process_reverse_stream failed; suppressing repeat logs"
+                            );
+                            self.logged_reverse_err = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (dst, &src) in self.capture_i16.iter_mut().zip(samples.iter()) {
+            *dst = sanitize_f32_to_i16(src);
+        }
+
+        if let Err(err) = apm.set_stream_delay_ms(self.delay_ms.clamp(0, MAX_AEC_STREAM_DELAY_MS)) {
+            if !self.logged_delay_err {
+                tracing::warn!(
+                    %err,
+                    delay_ms = self.delay_ms,
+                    "WebRTC APM set_stream_delay_ms failed; suppressing repeat logs"
+                );
+                self.logged_delay_err = true;
+            }
+        }
+
+        match apm.process_stream(&mut self.capture_i16[..], sample_rate, 1) {
+            Ok(()) => {
+                for (dst, &src) in samples.iter_mut().zip(self.capture_i16.iter()) {
+                    *dst = i16_to_f32_clamped(src);
+                }
+            }
+            Err(err) => {
+                if !self.logged_process_err {
+                    tracing::warn!(
+                        %err,
+                        "WebRTC APM process_stream failed; suppressing repeat logs"
+                    );
+                    self.logged_process_err = true;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "livekit-transport"))]
+pub(crate) struct ApmStage {
+    reverse_rx: Option<rtrb::Consumer<f32>>,
+}
+
+#[cfg(not(feature = "livekit-transport"))]
+impl ApmStage {
+    pub(crate) fn new() -> Self {
+        Self { reverse_rx: None }
+    }
+
+    pub(crate) fn set_reverse_rx(&mut self, rx: Option<rtrb::Consumer<f32>>) {
+        self.reverse_rx = rx;
+    }
+
+    pub(crate) fn take_reverse_rx(&mut self) -> Option<rtrb::Consumer<f32>> {
+        self.reverse_rx.take()
+    }
+
+    pub(crate) fn reset(&mut self) {}
+
+    pub(crate) fn process_capture_in_place(
+        &mut self,
+        _samples: &mut [f32],
+        _aec_enabled: bool,
+        _mic_testing_active: bool,
+    ) {
+    }
+}
+
+/// Pre-allocated microphone DSP pipeline (smart stereo fold, WebRTC APM HPF + AEC3,
+/// soft-limited gain, boxed `nnnoiseless::DenoiseState`, and safety limiter) — zero
+/// per-frame heap allocation in the capture worker.
 pub(crate) struct MicDspProcessor {
     stereo_folder: SmartStereoToMonoFolder,
     mono_scratch: Vec<f32>,
+    apm: ApmStage,
     denoiser: Box<nnnoiseless::DenoiseState<'static>>,
     rnnoise_in: Box<[f32; nnnoiseless::DenoiseState::FRAME_SIZE]>,
     rnnoise_out: Box<[f32; nnnoiseless::DenoiseState::FRAME_SIZE]>,
@@ -351,6 +652,7 @@ impl MicDspProcessor {
         Self {
             stereo_folder: SmartStereoToMonoFolder::default(),
             mono_scratch: Vec::with_capacity(CAPTURE_CHUNK_FRAMES_48K * 4),
+            apm: ApmStage::new(),
             denoiser: nnnoiseless::DenoiseState::new(),
             rnnoise_in: Box::new([0.0; nnnoiseless::DenoiseState::FRAME_SIZE]),
             rnnoise_out: Box::new([0.0; nnnoiseless::DenoiseState::FRAME_SIZE]),
@@ -358,19 +660,36 @@ impl MicDspProcessor {
         }
     }
 
+    pub(crate) fn set_aec_reverse_rx(&mut self, rx: Option<rtrb::Consumer<f32>>) {
+        self.apm.set_reverse_rx(rx);
+    }
+
+    pub(crate) fn take_aec_reverse_rx(&mut self) -> Option<rtrb::Consumer<f32>> {
+        self.apm.take_reverse_rx()
+    }
+
+    pub(crate) fn reset_aec(&mut self) {
+        self.apm.reset();
+    }
+
     pub(crate) fn fold_stereo_to_mono<'a>(&'a mut self, stereo: &[f32]) -> &'a [f32] {
         self.stereo_folder.fold_into(stereo, &mut self.mono_scratch);
         self.mono_scratch.as_slice()
     }
 
-    /// Applies clamped soft-limited input gain and (when enabled on 480-sample 48 kHz mono chunks)
-    /// runs `nnnoiseless` RNNoise in place with NaN sanitization and final `-1.5 dBFS` safety limiting.
+    /// Processes a 48 kHz mono 10 ms capture chunk strictly in order:
+    /// `raw mic -> APM (HPF + AEC3) -> soft-limited input gain -> nnnoiseless RNNoise -> MicSafetyLimiter`.
     pub(crate) fn process_chunk_in_place(
         &mut self,
         samples: &mut [f32],
         gain: f32,
         noise_suppression_enabled: bool,
+        aec_enabled: bool,
+        mic_testing_active: bool,
     ) {
+        self.apm
+            .process_capture_in_place(samples, aec_enabled, mic_testing_active);
+
         let clamped_gain = validate_mic_input_gain(gain);
         for s in samples.iter_mut() {
             *s = apply_soft_limited_gain(*s, clamped_gain);
@@ -396,16 +715,64 @@ impl MicDspProcessor {
     }
 }
 
+#[derive(Default)]
+struct AecReverseRefSlot {
+    generation: AtomicU64,
+    consumer: Mutex<Option<rtrb::Consumer<f32>>>,
+}
+
+impl AecReverseRefSlot {
+    fn install(&self, consumer: Option<rtrb::Consumer<f32>>) {
+        let mut guard = self.consumer.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = consumer;
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    fn take_if_changed(&self, seen_gen: &mut u64) -> Option<Option<rtrb::Consumer<f32>>> {
+        let current = self.generation.load(Ordering::Acquire);
+        if current == *seen_gen {
+            return None;
+        }
+        let mut guard = self.consumer.lock().unwrap_or_else(|p| p.into_inner());
+        *seen_gen = self.generation.load(Ordering::Acquire);
+        Some(guard.take())
+    }
+
+    fn return_if_unchanged(&self, seen_gen: u64, consumer: rtrb::Consumer<f32>) {
+        if self.generation.load(Ordering::Acquire) != seen_gen {
+            return;
+        }
+        let mut guard = self.consumer.lock().unwrap_or_else(|p| p.into_inner());
+        if self.generation.load(Ordering::Acquire) == seen_gen && guard.is_none() {
+            *guard = Some(consumer);
+            // Bump generation so the next mic worker thread pulls the returned consumer cleanly.
+            self.generation.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
 /// Production [`LocalAudioDevice`] using `cpal` (ALSA/PipeWire on Linux, WASAPI on Windows).
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct CpalAudioDevice {
     selection: Arc<Mutex<AudioDeviceSelection>>,
+    aec_reverse_ref: Arc<AecReverseRefSlot>,
+}
+
+impl std::fmt::Debug for CpalAudioDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CpalAudioDevice")
+            .field("selection", &self.selection)
+            .finish()
+    }
 }
 
 impl CpalAudioDevice {
     /// Creates a [`CpalAudioDevice`] backed by a shared runtime-updatable [`AudioDeviceSelection`].
     pub fn with_selection(selection: Arc<Mutex<AudioDeviceSelection>>) -> Self {
-        Self { selection }
+        Self {
+            selection,
+            aec_reverse_ref: Arc::new(AecReverseRefSlot::default()),
+        }
     }
 
     /// Enumerates selectable host input (microphone) and output (speaker/headset) audio devices
@@ -905,11 +1272,30 @@ impl LocalAudioDevice for CpalAudioDevice {
             .filter(|s| !s.is_empty());
     }
 
+    fn set_aec_enabled(&self, enabled: bool) {
+        self.selection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .aec_enabled = enabled;
+    }
+
+    fn set_mic_testing_active(&self, active: bool) {
+        self.selection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .mic_testing_active = active;
+    }
+
+    fn set_aec_reverse_ref(&self, consumer: Option<rtrb::Consumer<f32>>) {
+        self.aec_reverse_ref.install(consumer);
+    }
+
     async fn start_mic_capture(
         &self,
         target_channels: AudioChannels,
     ) -> Result<LocalMicSession, RtcError> {
         let selection = Arc::clone(&self.selection);
+        let aec_reverse_ref = Arc::clone(&self.aec_reverse_ref);
         let (tx, rx) = frame_channel::<RawAudioFrame>(DEFAULT_AUDIO_QUEUE_CAPACITY);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop_flag);
@@ -918,7 +1304,14 @@ impl LocalAudioDevice for CpalAudioDevice {
         let join = thread::Builder::new()
             .name("ratrix-audio-io-mic".to_owned())
             .spawn(move || {
-                run_mic_thread(tx, target_channels, selection, stop_worker, init_tx);
+                run_mic_thread(
+                    tx,
+                    target_channels,
+                    selection,
+                    aec_reverse_ref,
+                    stop_worker,
+                    init_tx,
+                );
             })
             .map_err(|e| RtcError::AudioDevice(format!("failed spawning mic audio thread: {e}")))?;
 
@@ -1277,6 +1670,7 @@ fn run_mic_thread(
     tx: FrameSender<RawAudioFrame>,
     target_channels: AudioChannels,
     selection: Arc<Mutex<AudioDeviceSelection>>,
+    aec_reverse_ref: Arc<AecReverseRefSlot>,
     stop_flag: Arc<AtomicBool>,
     init_tx: flume::Sender<Result<(), String>>,
 ) {
@@ -1286,13 +1680,21 @@ fn run_mic_thread(
             &tx,
             target_channels,
             Arc::clone(&selection),
+            Arc::clone(&aec_reverse_ref),
             &stop_flag,
             &init_tx,
         ) {
             return;
         }
     }
-    run_mic_thread_cpal(tx, target_channels, selection, stop_flag, init_tx);
+    run_mic_thread_cpal(
+        tx,
+        target_channels,
+        selection,
+        aec_reverse_ref,
+        stop_flag,
+        init_tx,
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -1300,6 +1702,7 @@ fn run_mic_thread_pipewire(
     tx: &FrameSender<RawAudioFrame>,
     target_channels: AudioChannels,
     selection: Arc<Mutex<AudioDeviceSelection>>,
+    aec_reverse_ref: Arc<AecReverseRefSlot>,
     stop_flag: &Arc<AtomicBool>,
     init_tx: &flume::Sender<Result<(), String>>,
 ) -> bool {
@@ -1343,6 +1746,7 @@ fn run_mic_thread_pipewire(
     let mut raw_scratch = vec![0.0_f32; chunk_len * 2];
     let mut accum_48k = Vec::<f32>::with_capacity(chunk_len * 2);
     let mut mic_dsp = MicDspProcessor::new();
+    let mut seen_rev_gen = u64::MAX;
     let mut logged_first_frame = false;
     let mut last_telemetry = Instant::now();
     let mut ts_us = 0u64;
@@ -1352,9 +1756,19 @@ fn run_mic_thread_pipewire(
         if popped > 0 {
             accum_48k.extend_from_slice(&raw_scratch[..popped]);
             while accum_48k.len() >= chunk_len {
+                if let Some(new_rev) = aec_reverse_ref.take_if_changed(&mut seen_rev_gen) {
+                    mic_dsp.set_aec_reverse_rx(new_rev);
+                }
                 let mut pkt: Vec<f32> = accum_48k.drain(..chunk_len).collect();
-                let (mic_gain, ns_enabled) = read_mic_dsp_settings(&selection);
-                mic_dsp.process_chunk_in_place(&mut pkt, mic_gain, ns_enabled);
+                let (mic_gain, ns_enabled, aec_enabled, mic_testing_active) =
+                    read_mic_dsp_settings(&selection);
+                mic_dsp.process_chunk_in_place(
+                    &mut pkt,
+                    mic_gain,
+                    ns_enabled,
+                    aec_enabled,
+                    mic_testing_active,
+                );
                 if !logged_first_frame || last_telemetry.elapsed() >= AUDIO_STAGE_TELEMETRY_INTERVAL
                 {
                     let lvl = ratrix_media::compute_audio_level(&pkt);
@@ -1365,6 +1779,7 @@ fn run_mic_thread_pipewire(
                             channels = ch,
                             mic_gain,
                             noise_suppression_enabled = ns_enabled,
+                            aec_enabled,
                             rms_dbfs = lvl.rms_dbfs,
                             peak_dbfs = lvl.peak_dbfs,
                             "First raw microphone frame captured"
@@ -1377,6 +1792,7 @@ fn run_mic_thread_pipewire(
                             peak_dbfs = lvl.peak_dbfs,
                             mic_gain,
                             noise_suppression_enabled = ns_enabled,
+                            aec_enabled,
                             "Audio mic stage telemetry"
                         );
                     }
@@ -1402,6 +1818,9 @@ fn run_mic_thread_pipewire(
         }
     }
 
+    if let Some(rev) = mic_dsp.take_aec_reverse_rx() {
+        aec_reverse_ref.return_if_unchanged(seen_rev_gen, rev);
+    }
     pw_handle.stop_blocking();
     true
 }
@@ -1410,6 +1829,7 @@ fn run_mic_thread_cpal(
     tx: FrameSender<RawAudioFrame>,
     target_channels: AudioChannels,
     selection: Arc<Mutex<AudioDeviceSelection>>,
+    aec_reverse_ref: Arc<AecReverseRefSlot>,
     stop_flag: Arc<AtomicBool>,
     init_tx: flume::Sender<Result<(), String>>,
 ) {
@@ -1452,6 +1872,7 @@ fn run_mic_thread_cpal(
         Vec::<f32>::with_capacity(CAPTURE_CHUNK_FRAMES_48K * target_channels.count() * 2);
     let chunk_len = CAPTURE_CHUNK_FRAMES_48K * target_channels.count();
     let mut mic_dsp = MicDspProcessor::new();
+    let mut seen_rev_gen = u64::MAX;
     let mut ts_us = 0u64;
 
     while !stop_flag.load(Ordering::Acquire) && !tx.is_closed() {
@@ -1472,6 +1893,7 @@ fn run_mic_thread_cpal(
         if stream_errored.swap(false, Ordering::AcqRel) {
             drop(stream.take());
             accum_48k.clear();
+            mic_dsp.reset_aec();
 
             let mut reopened = None;
             for attempt in 1..=STREAM_REOPEN_MAX_ATTEMPTS {
@@ -1568,9 +1990,19 @@ fn run_mic_thread_cpal(
             }
 
             while accum_48k.len() >= chunk_len {
+                if let Some(new_rev) = aec_reverse_ref.take_if_changed(&mut seen_rev_gen) {
+                    mic_dsp.set_aec_reverse_rx(new_rev);
+                }
                 let mut pkt: Vec<f32> = accum_48k.drain(..chunk_len).collect();
-                let (mic_gain, ns_enabled) = read_mic_dsp_settings(&selection);
-                mic_dsp.process_chunk_in_place(&mut pkt, mic_gain, ns_enabled);
+                let (mic_gain, ns_enabled, aec_enabled, mic_testing_active) =
+                    read_mic_dsp_settings(&selection);
+                mic_dsp.process_chunk_in_place(
+                    &mut pkt,
+                    mic_gain,
+                    ns_enabled,
+                    aec_enabled,
+                    mic_testing_active,
+                );
                 if !logged_first_frame || last_telemetry.elapsed() >= AUDIO_STAGE_TELEMETRY_INTERVAL
                 {
                     let lvl = ratrix_media::compute_audio_level(&pkt);
@@ -1580,6 +2012,7 @@ fn run_mic_thread_cpal(
                             channels = src_channels,
                             mic_gain,
                             noise_suppression_enabled = ns_enabled,
+                            aec_enabled,
                             rms_dbfs = lvl.rms_dbfs,
                             peak_dbfs = lvl.peak_dbfs,
                             "First raw microphone frame captured"
@@ -1591,6 +2024,7 @@ fn run_mic_thread_cpal(
                             peak_dbfs = lvl.peak_dbfs,
                             mic_gain,
                             noise_suppression_enabled = ns_enabled,
+                            aec_enabled,
                             xruns = xruns.load(Ordering::Relaxed),
                             callbacks = callback_count.load(Ordering::Relaxed),
                             "Audio mic stage telemetry"
@@ -1618,6 +2052,9 @@ fn run_mic_thread_cpal(
         }
     }
 
+    if let Some(rev) = mic_dsp.take_aec_reverse_rx() {
+        aec_reverse_ref.return_if_unchanged(seen_rev_gen, rev);
+    }
     drop(stream.take());
 }
 
@@ -2515,7 +2952,7 @@ mod tests {
 
         // 1. Silence stays near silence with zero NaNs.
         let mut silence = vec![0.0_f32; n];
-        dsp.process_chunk_in_place(&mut silence, 1.0, true);
+        dsp.process_chunk_in_place(&mut silence, 1.0, true, false, false);
         assert!(silence.iter().all(|s| s.is_finite() && s.abs() < 1e-3));
 
         // 2. Synthetic steady white noise is attenuated by RNNoise once warmed up.
@@ -2529,7 +2966,7 @@ mod tests {
         for _ in 0..20 {
             let mut buf: Vec<f32> = (0..n).map(|_| next_noise()).collect();
             raw_rms_last = ratrix_media::compute_audio_level(&buf).rms;
-            dsp.process_chunk_in_place(&mut buf, 1.0, true);
+            dsp.process_chunk_in_place(&mut buf, 1.0, true, false, false);
             assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
             out_rms_last = ratrix_media::compute_audio_level(&buf).rms;
         }
@@ -2541,14 +2978,14 @@ mod tests {
         // 3. Peak/NaN inputs remain finite and safely capped at the -1.5 dBFS ear-safety ceiling.
         let mut spikes = vec![2.5_f32; n];
         spikes[0] = f32::NAN;
-        dsp.process_chunk_in_place(&mut spikes, 4.0, true);
+        dsp.process_chunk_in_place(&mut spikes, 4.0, true, false, false);
         assert!(spikes
             .iter()
             .all(|s| s.is_finite() && s.abs() <= ratrix_media::MIC_SAFETY_LIMITER_CEILING));
 
         // 3b. RNNoise-off path also enforces the -1.5 dBFS hard ceiling at 4.0x gain.
         let mut bypass_scream = vec![0.95_f32; n];
-        dsp.process_chunk_in_place(&mut bypass_scream, 4.0, false);
+        dsp.process_chunk_in_place(&mut bypass_scream, 4.0, false, false, false);
         assert!(bypass_scream
             .iter()
             .all(|s| s.is_finite() && s.abs() <= ratrix_media::MIC_SAFETY_LIMITER_CEILING));
@@ -2556,7 +2993,219 @@ mod tests {
         // 4. Bypass (ns_enabled = false) passes normal speech untouched below ceiling.
         dsp.safety_limiter.reset();
         let mut bypass = vec![0.2_f32; n];
-        dsp.process_chunk_in_place(&mut bypass, 1.5, false);
+        dsp.process_chunk_in_place(&mut bypass, 1.5, false, false, false);
         assert!(bypass.iter().all(|&s| (s - 0.3).abs() < 1e-5));
+    }
+
+    #[test]
+    fn reverse_ref_ring_mono_fold_steady_state_overflow_and_stall_recovery() {
+        use super::{
+            drain_reverse_ref_stall, fold_stereo_to_mono_clamped_into, pop_reverse_ref_samples,
+            push_reverse_ref_chunk, AEC_REVERSE_FRAME_SAMPLES, AEC_REVERSE_RING_CAPACITY_SAMPLES,
+        };
+
+        // 1. Mono-fold sanitizes non-finite and clamps 0.5*(L+R).
+        let stereo = [0.8_f32, 0.4, f32::NAN, 0.6, 2.0, 2.0, -2.0, -2.0];
+        let mut mono = [0.0_f32; 4];
+        assert_eq!(fold_stereo_to_mono_clamped_into(&stereo, &mut mono), 4);
+        assert!((mono[0] - 0.6).abs() < 1e-6);
+        assert!((mono[1] - 0.3).abs() < 1e-6);
+        assert_eq!(mono[2], 1.0);
+        assert_eq!(mono[3], -1.0);
+
+        // 2. Steady-state 1:1 push/pop drops zero frames.
+        let (mut prod, mut cons) = rtrb::RingBuffer::<f32>::new(AEC_REVERSE_RING_CAPACITY_SAMPLES);
+        let mut frame = vec![0.0_f32; AEC_REVERSE_FRAME_SAMPLES];
+        let mut out = vec![0.0_f32; AEC_REVERSE_FRAME_SAMPLES];
+        for i in 0..40 {
+            frame.fill(i as f32 * 0.01);
+            assert_eq!(
+                push_reverse_ref_chunk(&mut prod, &frame),
+                AEC_REVERSE_FRAME_SAMPLES
+            );
+            assert_eq!(drain_reverse_ref_stall(&mut cons), 0);
+            assert_eq!(
+                pop_reverse_ref_samples(&mut cons, &mut out),
+                AEC_REVERSE_FRAME_SAMPLES
+            );
+            assert!((out[0] - i as f32 * 0.01).abs() < 1e-6);
+        }
+
+        // 3. Overfilling the 250 ms ring skips without blocking.
+        for i in 0..30 {
+            frame.fill(i as f32);
+            let pushed = push_reverse_ref_chunk(&mut prod, &frame);
+            if i < 25 {
+                assert_eq!(pushed, AEC_REVERSE_FRAME_SAMPLES);
+            } else {
+                assert_eq!(pushed, 0);
+            }
+        }
+        assert_eq!(cons.slots(), AEC_REVERSE_RING_CAPACITY_SAMPLES);
+
+        // 4. Stall recovery drains excess (> 4 frames) down to <= 2 frames of newest audio.
+        let discarded = drain_reverse_ref_stall(&mut cons);
+        assert_eq!(discarded, 23 * AEC_REVERSE_FRAME_SAMPLES);
+        assert_eq!(cons.slots(), 2 * AEC_REVERSE_FRAME_SAMPLES);
+        assert_eq!(
+            pop_reverse_ref_samples(&mut cons, &mut out),
+            AEC_REVERSE_FRAME_SAMPLES
+        );
+        assert_eq!(out[0], 23.0);
+        assert_eq!(
+            pop_reverse_ref_samples(&mut cons, &mut out),
+            AEC_REVERSE_FRAME_SAMPLES
+        );
+        assert_eq!(out[0], 24.0);
+    }
+
+    #[cfg(feature = "livekit-transport")]
+    #[test]
+    fn aec3_cancels_delayed_echo_preserves_length_and_runs_before_input_gain() {
+        use super::{
+            push_reverse_ref_chunk, MicDspProcessor, AEC_REVERSE_FRAME_SAMPLES,
+            AEC_REVERSE_RING_CAPACITY_SAMPLES,
+        };
+        use std::collections::VecDeque;
+
+        let n = AEC_REVERSE_FRAME_SAMPLES;
+        let delay_frames = 6usize; // 60 ms == DEFAULT_AEC_STREAM_DELAY_MS
+        let echo_gain = 0.65_f32; // Loud echo: at 4.0x gain (2.6 > 0.85 soft-knee) would clip before APM!
+        let total_frames = 250usize; // 2.5 s so AEC3 delay estimator + adaptive filter converge fully
+
+        // Amplitude-modulated broadband noise (realistic non-periodic speech-like excitation)
+        // so AEC3's cross-correlation delay estimator locks unambiguously instead of triggering
+        // stationary pure-tone near-end protection.
+        let make_far_frame = |start_sample: usize, lfsr: &mut u32| -> Vec<f32> {
+            let mut far = vec![0.0_f32; n];
+            for (k, s) in far.iter_mut().enumerate() {
+                *lfsr = lfsr.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let white = (*lfsr as f32 / u32::MAX as f32) * 2.0 - 1.0;
+                let t = (start_sample + k) as f32 / 48_000.0;
+                let env = 0.3 + 0.7 * (2.0 * std::f32::consts::PI * 2.5 * t).sin().abs();
+                *s = (white * env * 0.5).clamp(-0.95, 0.95);
+            }
+            far
+        };
+
+        let run_echo_pass = |mic_gain: f32, change_gain_midway: bool| -> f32 {
+            let (mut rev_prod, rev_cons) =
+                rtrb::RingBuffer::<f32>::new(AEC_REVERSE_RING_CAPACITY_SAMPLES);
+            let mut dsp = MicDspProcessor::new();
+            dsp.set_aec_reverse_rx(Some(rev_cons));
+            dsp.apm.set_delay_ms(60);
+
+            let mut delay_line: VecDeque<Vec<f32>> = VecDeque::new();
+            for _ in 0..delay_frames {
+                delay_line.push_back(vec![0.0_f32; n]);
+            }
+
+            let mut lfsr = 0xCAFE_BABEu32;
+            let mut in_energy = 0.0_f64;
+            let mut out_energy = 0.0_f64;
+
+            for frame_idx in 0..total_frames {
+                let far = make_far_frame(frame_idx * n, &mut lfsr);
+                assert_eq!(push_reverse_ref_chunk(&mut rev_prod, &far), n);
+                delay_line.push_back(far);
+
+                let delayed = delay_line.pop_front().unwrap();
+                let mut capture: Vec<f32> = delayed.iter().map(|&s| s * echo_gain).collect();
+                let raw_in_rms_sq: f64 = capture.iter().map(|&s| f64::from(s * s)).sum();
+
+                let gain_now = if change_gain_midway && frame_idx >= total_frames / 2 {
+                    4.0
+                } else {
+                    mic_gain
+                };
+                dsp.process_chunk_in_place(&mut capture, gain_now, false, true, false);
+                assert_eq!(capture.len(), n);
+                assert!(capture.iter().all(|s| s.is_finite()));
+
+                // Measure tail window (last 50 frames / 500 ms) after AEC3 converges.
+                if frame_idx >= total_frames - 50 {
+                    in_energy += raw_in_rms_sq;
+                    let norm_out_sq: f64 = capture
+                        .iter()
+                        .map(|&s| {
+                            let u = f64::from(s) / f64::from(gain_now);
+                            u * u
+                        })
+                        .sum();
+                    out_energy += norm_out_sq;
+                }
+            }
+
+            (10.0 * (in_energy / out_energy.max(1e-12)).log10()) as f32
+        };
+
+        let erle_unity = run_echo_pass(1.0, false);
+        let erle_high_gain_switch = run_echo_pass(0.75, true);
+        let erle_constant_4x = run_echo_pass(4.0, false);
+        eprintln!(
+            "AEC3 synthetic ERLE (60 ms delay, echo_gain={echo_gain}): unity={erle_unity:.2} dB, switch_0.75_to_4.0={erle_high_gain_switch:.2} dB, constant_4.0={erle_constant_4x:.2} dB"
+        );
+        assert!(
+            erle_unity >= 30.0,
+            "expected >= 30 dB synthetic echo attenuation at unity gain, got {erle_unity:.2} dB"
+        );
+        assert!(
+            erle_high_gain_switch >= 30.0,
+            "expected >= 30 dB synthetic echo attenuation with post-APM 4.0x gain switch, got {erle_high_gain_switch:.2} dB"
+        );
+        assert!(
+            erle_constant_4x >= 30.0,
+            "expected >= 30 dB synthetic echo attenuation with constant 4.0x post-APM gain, got {erle_constant_4x:.2} dB"
+        );
+        // Because gain runs strictly AFTER APM, 4.0x gain and mid-call 0.75x -> 4.0x switches
+        // neither soft-clip echo before AEC3 nor disturb filter convergence.
+        assert!(
+            (erle_unity - erle_high_gain_switch).abs() < 0.5
+                && (erle_unity - erle_constant_4x).abs() < 0.5,
+            "expected gain-after-APM ERLE invariance: unity={erle_unity:.2} dB switch={erle_high_gain_switch:.2} dB const4x={erle_constant_4x:.2} dB"
+        );
+    }
+
+    #[cfg(feature = "livekit-transport")]
+    #[test]
+    fn aec3_bypasses_and_resets_when_disabled_unattached_or_testing_mic() {
+        use super::{
+            MicDspProcessor, AEC_REVERSE_FRAME_SAMPLES, AEC_REVERSE_RING_CAPACITY_SAMPLES,
+        };
+
+        let n = AEC_REVERSE_FRAME_SAMPLES;
+        let mut dsp = MicDspProcessor::new();
+
+        // 1. Missing reverse consumer (idle mic test) bypasses APM cleanly while keeping gain.
+        let mut idle = vec![0.2_f32; n];
+        dsp.process_chunk_in_place(&mut idle, 1.5, false, true, false);
+        assert!(!dsp.apm.is_active());
+        assert!(idle.iter().all(|&s| (s - 0.3).abs() < 1e-5));
+
+        // 2. Attached consumer + aec_enabled=false bypasses APM cleanly.
+        let (_prod, cons) = rtrb::RingBuffer::<f32>::new(AEC_REVERSE_RING_CAPACITY_SAMPLES);
+        dsp.set_aec_reverse_rx(Some(cons));
+        dsp.safety_limiter.reset();
+        let mut off = vec![0.2_f32; n];
+        dsp.process_chunk_in_place(&mut off, 1.5, false, false, false);
+        assert!(!dsp.apm.is_active());
+        assert!(off.iter().all(|&s| (s - 0.3).abs() < 1e-5));
+
+        // 3. Enabling AEC activates APM lazily.
+        let mut active = vec![0.1_f32; n];
+        dsp.process_chunk_in_place(&mut active, 1.0, false, true, false);
+        assert!(dsp.apm.is_active());
+
+        // 4. Entering Test Mic / Hear Yourself bypasses AND resets APM state immediately.
+        dsp.safety_limiter.reset();
+        let mut testing = vec![0.2_f32; n];
+        dsp.process_chunk_in_place(&mut testing, 1.5, false, true, true);
+        assert!(!dsp.apm.is_active());
+        assert!(testing.iter().all(|&s| (s - 0.3).abs() < 1e-5));
+
+        // 5. Exiting Test Mic lazily reconstructs a clean APM instance.
+        let mut resumed = vec![0.1_f32; n];
+        dsp.process_chunk_in_place(&mut resumed, 1.0, false, true, false);
+        assert!(dsp.apm.is_active());
     }
 }

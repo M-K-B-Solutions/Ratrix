@@ -37,7 +37,8 @@ use ratrix_rtc::{
     ParticipantState, ReqwestJwtExchanger, ResolutionPreset, ResolvedScreensharePlan,
     RtcActorOptions, RtcCommand, RtcError, RtcEvent, RtcState, RtcUiBridge,
     ScreenshareCaptureProvider, ScreenshareCaptureStopper, ScreenshareConfig,
-    SoundboardPlaybackHandle, VoiceGate, VoiceInputMode, VoiceProfile, DEFAULT_MIC_INPUT_GAIN,
+    SoundboardPlaybackHandle, SoundboardReverseTap, VoiceGate, VoiceInputMode, VoiceProfile,
+    DEFAULT_MIC_INPUT_GAIN,
 };
 use ratrix_ui::rtc_bridge::UiVideoBufferRecycler;
 use ratrix_ui::{
@@ -655,7 +656,10 @@ async fn run_rtc_host_loop(
         output_device: prefs.selected_audio_output.clone(),
         mic_input_gain: validate_mic_input_gain(prefs.mic_input_gain),
         noise_suppression_enabled: prefs.noise_suppression_enabled,
+        aec_enabled: prefs.voice_profile.params().echo_cancellation,
+        mic_testing_active: false,
     }));
+    let soundboard_reverse_tap = SoundboardReverseTap::new();
 
     // Supplement PipeWire/WASAPI hardware-probe audio devices with live CPAL enumeration
     // without blocking startup.
@@ -698,7 +702,8 @@ async fn run_rtc_host_loop(
         Arc::new(StaticHardwareProbe(hardware_caps.clone())),
         RtcActorOptions::<NoopPttBackend, PlatformScreenshareProvider>::with_screenshare(
             screenshare_provider,
-        ),
+        )
+        .with_soundboard_reverse_tap(soundboard_reverse_tap.clone()),
     ));
 
     // Seed actor with persisted VoiceProfile, VoiceInputMode, auto-watch, and soundboard volume/mutes.
@@ -732,7 +737,8 @@ async fn run_rtc_host_loop(
         ui_state.soundboard_master_volume,
         ui_state.deafened,
         prefs.selected_audio_output.clone(),
-    );
+    )
+    .with_reverse_tap(soundboard_reverse_tap);
     let (sb_open_tx, mut sb_open_rx) =
         mpsc::channel::<(u64, Result<SoundboardPlaybackHandle, RtcError>)>(4);
     let mut soundboard_lru =
@@ -922,6 +928,8 @@ async fn run_rtc_host_loop(
                     RtcViewCommand::SetVoiceProfile(profile) => {
                         let core_profile = to_voice_profile(profile);
                         prefs.voice_profile = core_profile;
+                        prefs.voice_profile_balanced_default_migrated = true;
+                        sync_audio_selection_voice_profile(&audio_selection, core_profile);
                         if let Err(err) = save_rtc_prefs(&store_dir, &prefs) {
                             tracing::warn!(%err, "Failed persisting voice_profile");
                         }
@@ -1157,6 +1165,7 @@ async fn run_rtc_host_loop(
                             sel.output_device = None;
                             sel.mic_input_gain = DEFAULT_MIC_INPUT_GAIN;
                             sel.noise_suppression_enabled = true;
+                            sel.aec_enabled = prefs.voice_profile.params().echo_cancellation;
                         }
                         lock_unpoisoned(&idle_voice_gate).set_mode(prefs.voice_input_mode);
                         ui_state.selected_audio_input = None;
@@ -2604,12 +2613,20 @@ enum LazySoundboardState<H> {
 
 /// Lazy state machine for `SoundboardPlaybackHandle` so normal voice calls open zero
 /// soundboard CPAL/PipeWire threads until the first soundboard clip actually plays.
+fn sync_audio_selection_voice_profile(
+    selection: &StdMutex<AudioDeviceSelection>,
+    profile: VoiceProfile,
+) {
+    lock_unpoisoned(selection).aec_enabled = profile.params().echo_cancellation;
+}
+
 struct LazySoundboardSlot<H> {
     state: LazySoundboardState<H>,
     generation: u64,
     master_volume: f32,
     deafened: bool,
     output_device: Option<String>,
+    reverse_tap: Option<SoundboardReverseTap>,
 }
 
 impl<H: SoundboardOutputBackend> LazySoundboardSlot<H> {
@@ -2620,7 +2637,13 @@ impl<H: SoundboardOutputBackend> LazySoundboardSlot<H> {
             master_volume,
             deafened,
             output_device,
+            reverse_tap: None,
         }
+    }
+
+    fn with_reverse_tap(mut self, tap: SoundboardReverseTap) -> Self {
+        self.reverse_tap = Some(tap);
+        self
     }
 
     #[inline]
@@ -2813,9 +2836,15 @@ fn spawn_soundboard_open(
         return;
     };
     let tx = open_tx.clone();
+    let reverse_tap = slot.reverse_tap.clone();
     tokio::spawn(async move {
         let res = match tokio::task::spawn_blocking(move || {
-            SoundboardPlaybackHandle::start_with_device(volume, deafened, device)
+            SoundboardPlaybackHandle::start_with_device_and_tap(
+                volume,
+                deafened,
+                device,
+                reverse_tap,
+            )
         })
         .await
         {
@@ -4825,5 +4854,17 @@ mod tests {
         );
         assert_eq!(pw_disconnected.len(), 1);
         assert_eq!(pw_disconnected[0].rebind_to, Some(None));
+    }
+
+    #[test]
+    fn voice_profile_sync_updates_audio_selection_aec_enabled() {
+        let sel = StdMutex::new(AudioDeviceSelection::default());
+        assert!(!lock_unpoisoned(&sel).aec_enabled);
+
+        sync_audio_selection_voice_profile(&sel, VoiceProfile::Balanced);
+        assert!(lock_unpoisoned(&sel).aec_enabled);
+
+        sync_audio_selection_voice_profile(&sel, VoiceProfile::StudioPure);
+        assert!(!lock_unpoisoned(&sel).aec_enabled);
     }
 }

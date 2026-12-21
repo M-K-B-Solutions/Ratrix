@@ -8,7 +8,7 @@ use std::{
     collections::VecDeque,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -23,13 +23,14 @@ use ratrix_media::{DecodedSoundClip, FixedStereoOutputResampler, SoundboardMixer
 use crate::{
     audio_io::{
         find_enumerated_fallback_output_device, flag_stream_error_unless_xrun,
-        resolve_cpal_output_device, stream_reopen_backoff_ms,
+        fold_stereo_pair_clamped, resolve_cpal_output_device, stream_reopen_backoff_ms,
     },
     error::RtcError,
 };
 
 const CMD_RING_CAPACITY: usize = 64;
 const RECYCLE_RING_CAPACITY: usize = 256;
+const TAP_RETURN_RING_CAPACITY: usize = 8;
 const FEEDER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Idle feeder poll cadence while the hardware stream is paused (4 Hz instead of 50 Hz, still
 /// responsive to `stop_flag` and `stream_errored`).
@@ -65,6 +66,138 @@ impl IdlePauseTracker {
     }
 }
 
+#[derive(Default)]
+struct SoundboardReverseTapInner {
+    generation: u64,
+    producer: Option<rtrb::Producer<f32>>,
+}
+
+/// Shared, opaque handle carrying an optional wait-free mono 48 kHz AEC3 reverse-reference tap
+/// from the lazy `SoundboardPlaybackHandle` thread into `spawn_playback_mixer_task`.
+///
+/// Wrapping `rtrb::Producer<f32>` here keeps `ratrix` free of any direct `rtrb` dependency while
+/// preserving zero locks and zero deallocations on the real-time soundboard audio callback.
+#[derive(Clone, Default)]
+pub struct SoundboardReverseTap {
+    generation: Arc<AtomicU64>,
+    inner: Arc<Mutex<SoundboardReverseTapInner>>,
+}
+
+impl std::fmt::Debug for SoundboardReverseTap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SoundboardReverseTap")
+            .field("generation", &self.generation.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl SoundboardReverseTap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Installs a fresh reverse-reference ring producer (called on call join).
+    pub(crate) fn attach(&self, producer: rtrb::Producer<f32>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.producer = Some(producer);
+        self.generation.store(guard.generation, Ordering::Release);
+    }
+
+    /// Clears the active reverse-reference tap (called on call leave/teardown).
+    pub(crate) fn clear(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.producer = None;
+        self.generation.store(guard.generation, Ordering::Release);
+    }
+
+    /// Returns `Some((new_gen, producer_opt))` when a newer generation has been installed since
+    /// `seen_gen`. Callers only advance `seen_gen` after committing the command to the RT ring.
+    fn take_if_changed(&self, seen_gen: u64) -> Option<(u64, Option<rtrb::Producer<f32>>)> {
+        let current = self.generation.load(Ordering::Acquire);
+        if current == seen_gen {
+            return None;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let next_gen = guard.generation;
+        if next_gen == seen_gen {
+            return None;
+        }
+        Some((next_gen, guard.producer.take()))
+    }
+
+    /// Restores a producer reclaimed on soundboard stream teardown/reopen if no newer call
+    /// generation has superseded it.
+    fn return_if_current(&self, prod_gen: u64, producer: rtrb::Producer<f32>) {
+        if self.generation.load(Ordering::Acquire) != prod_gen {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.generation == prod_gen && guard.producer.is_none() {
+            guard.producer = Some(producer);
+            // Keep generation unchanged — caller marks `seen_gen` back to 0 on reopen so it pulls.
+        }
+    }
+}
+
+/// Real-time callback owner for the optional mono 48 kHz soundboard reverse-reference tap.
+/// Returns displaced or dropped producers to the feeder thread over a wait-free SPSC ring so
+/// the audio callback never locks or deallocates.
+struct SoundboardTapGuard {
+    active: Option<(u64, rtrb::Producer<f32>)>,
+    return_prod: rtrb::Producer<(u64, rtrb::Producer<f32>)>,
+}
+
+impl SoundboardTapGuard {
+    fn new(
+        initial: Option<(u64, rtrb::Producer<f32>)>,
+        return_prod: rtrb::Producer<(u64, rtrb::Producer<f32>)>,
+    ) -> Self {
+        Self {
+            active: initial,
+            return_prod,
+        }
+    }
+
+    fn replace(&mut self, next: Option<(u64, rtrb::Producer<f32>)>) {
+        if let Some(prev) = std::mem::replace(&mut self.active, next) {
+            let _ = self.return_prod.push(prev);
+        }
+    }
+
+    /// Wait-free mono-fold (`0.5 * (L + R)`, clamped to `[-1.0, 1.0]`) and drop-newest push.
+    fn push_stereo_f32(&mut self, stereo: &[f32]) {
+        let Some((_, prod)) = self.active.as_mut() else {
+            return;
+        };
+        let (pairs, _) = stereo.as_chunks::<2>();
+        let to_write = pairs.len().min(prod.slots());
+        if to_write == 0 {
+            return;
+        }
+        if let Ok(mut chunk) = prod.write_chunk(to_write) {
+            let (first, second) = chunk.as_mut_slices();
+            let n1 = first.len();
+            for (dst, pair) in first.iter_mut().zip(pairs[..n1].iter()) {
+                *dst = fold_stereo_pair_clamped(pair[0], pair[1]);
+            }
+            for (dst, pair) in second.iter_mut().zip(pairs[n1..to_write].iter()) {
+                *dst = fold_stereo_pair_clamped(pair[0], pair[1]);
+            }
+            chunk.commit_all();
+        }
+    }
+}
+
+impl Drop for SoundboardTapGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.active.take() {
+            let _ = self.return_prod.push(prev);
+        }
+    }
+}
+
 enum SoundboardWorkerCmd {
     Play {
         clip: Arc<DecodedSoundClip>,
@@ -81,6 +214,10 @@ enum SoundboardRtCmd {
     },
     MuteSender(u64),
     StopAll,
+    SetReverseTap {
+        generation: u64,
+        producer: Option<rtrb::Producer<f32>>,
+    },
 }
 
 /// Handle to the dedicated soundboard thread and real-time `cpal::Stream`.
@@ -104,6 +241,16 @@ impl SoundboardPlaybackHandle {
         initial_volume: f32,
         initial_deafened: bool,
         preferred_output: Option<String>,
+    ) -> Result<Self, RtcError> {
+        Self::start_with_device_and_tap(initial_volume, initial_deafened, preferred_output, None)
+    }
+
+    /// Spawns the dedicated `ratrix-soundboard-io` thread with an optional AEC3 reverse-reference tap.
+    pub fn start_with_device_and_tap(
+        initial_volume: f32,
+        initial_deafened: bool,
+        preferred_output: Option<String>,
+        reverse_tap: Option<SoundboardReverseTap>,
     ) -> Result<Self, RtcError> {
         let clamped_vol = if initial_volume.is_finite() {
             initial_volume.clamp(0.0, 1.0)
@@ -132,6 +279,7 @@ impl SoundboardPlaybackHandle {
                     deaf_worker,
                     stop_worker,
                     alive_worker,
+                    reverse_tap,
                     init_tx,
                 );
             })
@@ -233,6 +381,7 @@ struct OpenedSoundboardStream {
     stream: Stream,
     cmd_prod: rtrb::Producer<SoundboardRtCmd>,
     recycle_cons: rtrb::Consumer<Arc<DecodedSoundClip>>,
+    tap_return_cons: rtrb::Consumer<(u64, rtrb::Producer<f32>)>,
 }
 
 fn sleep_interruptible(stop_flag: &AtomicBool, total_ms: u64) -> bool {
@@ -255,6 +404,7 @@ fn try_open_soundboard_device(
     deafened: &Arc<AtomicBool>,
     stream_errored: &Arc<AtomicBool>,
     active_voices: &Arc<AtomicUsize>,
+    initial_tap: Option<(u64, rtrb::Producer<f32>)>,
 ) -> Result<OpenedSoundboardStream, String> {
     let supported = device
         .default_output_config()
@@ -267,6 +417,9 @@ fn try_open_soundboard_device(
     let (cmd_prod, cmd_cons) = rtrb::RingBuffer::<SoundboardRtCmd>::new(CMD_RING_CAPACITY);
     let (recycle_prod, recycle_cons) =
         rtrb::RingBuffer::<Arc<DecodedSoundClip>>::new(RECYCLE_RING_CAPACITY);
+    let (tap_return_prod, tap_return_cons) =
+        rtrb::RingBuffer::<(u64, rtrb::Producer<f32>)>::new(TAP_RETURN_RING_CAPACITY);
+    let tap_guard = SoundboardTapGuard::new(initial_tap, tap_return_prod);
 
     let stream = build_typed_soundboard_stream(
         device,
@@ -276,6 +429,7 @@ fn try_open_soundboard_device(
         dst_channels,
         cmd_cons,
         recycle_prod,
+        tap_guard,
         Arc::clone(volume_bits),
         Arc::clone(deafened),
         Arc::clone(stream_errored),
@@ -288,9 +442,11 @@ fn try_open_soundboard_device(
         stream,
         cmd_prod,
         recycle_cons,
+        tap_return_cons,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_soundboard_stream_with_fallback(
     host: &cpal::Host,
     preferred_output: Option<&str>,
@@ -298,14 +454,25 @@ fn open_soundboard_stream_with_fallback(
     deafened: &Arc<AtomicBool>,
     stream_errored: &Arc<AtomicBool>,
     active_voices: &Arc<AtomicUsize>,
+    reverse_tap: Option<&SoundboardReverseTap>,
+    seen_tap_gen: &mut u64,
 ) -> Result<OpenedSoundboardStream, String> {
+    let take_initial = |seen: &mut u64| -> Option<(u64, rtrb::Producer<f32>)> {
+        let tap = reverse_tap?;
+        let (gen, prod_opt) = tap.take_if_changed(*seen)?;
+        *seen = gen;
+        prod_opt.map(|p| (gen, p))
+    };
+
     if let Some(preferred_dev) = resolve_cpal_output_device(host, preferred_output) {
+        let initial_tap = take_initial(seen_tap_gen);
         match try_open_soundboard_device(
             &preferred_dev,
             volume_bits,
             deafened,
             stream_errored,
             active_voices,
+            initial_tap,
         ) {
             Ok(opened) => return Ok(opened),
             Err(err) => {
@@ -324,24 +491,28 @@ fn open_soundboard_stream_with_fallback(
     }
 
     if let Some(default_dev) = host.default_output_device() {
+        let initial_tap = take_initial(seen_tap_gen);
         if let Ok(opened) = try_open_soundboard_device(
             &default_dev,
             volume_bits,
             deafened,
             stream_errored,
             active_voices,
+            initial_tap,
         ) {
             return Ok(opened);
         }
     }
 
     if let Some(first_valid) = find_enumerated_fallback_output_device(host) {
+        let initial_tap = take_initial(seen_tap_gen);
         return try_open_soundboard_device(
             &first_valid,
             volume_bits,
             deafened,
             stream_errored,
             active_voices,
+            initial_tap,
         );
     }
 
@@ -399,6 +570,7 @@ fn drain_deferred_cmds(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_soundboard_io_thread(
     worker_rx: flume::Receiver<SoundboardWorkerCmd>,
     preferred_output: Option<String>,
@@ -406,6 +578,7 @@ fn run_soundboard_io_thread(
     deafened: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    reverse_tap: Option<SoundboardReverseTap>,
     init_tx: flume::Sender<Result<(), String>>,
 ) {
     #[cfg(target_os = "linux")]
@@ -417,6 +590,7 @@ fn run_soundboard_io_thread(
             Arc::clone(&deafened),
             Arc::clone(&stop_flag),
             Arc::clone(&alive),
+            reverse_tap.as_ref(),
             &init_tx,
         ) {
             return;
@@ -429,11 +603,13 @@ fn run_soundboard_io_thread(
         deafened,
         stop_flag,
         alive,
+        reverse_tap,
         init_tx,
     );
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn run_soundboard_io_thread_pipewire(
     worker_rx: &flume::Receiver<SoundboardWorkerCmd>,
     preferred_output: Option<String>,
@@ -441,11 +617,21 @@ fn run_soundboard_io_thread_pipewire(
     deafened: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    reverse_tap: Option<&SoundboardReverseTap>,
     init_tx: &flume::Sender<Result<(), String>>,
 ) -> bool {
     let (mut cmd_prod, mut cmd_cons) = rtrb::RingBuffer::<SoundboardRtCmd>::new(CMD_RING_CAPACITY);
     let (mut recycle_prod, mut recycle_cons) =
         rtrb::RingBuffer::<Arc<DecodedSoundClip>>::new(RECYCLE_RING_CAPACITY);
+    let (tap_return_prod, mut tap_return_cons) =
+        rtrb::RingBuffer::<(u64, rtrb::Producer<f32>)>::new(TAP_RETURN_RING_CAPACITY);
+    let mut seen_tap_gen = 0u64;
+    let initial_tap = reverse_tap.and_then(|tap| {
+        let (gen, prod_opt) = tap.take_if_changed(seen_tap_gen)?;
+        seen_tap_gen = gen;
+        prod_opt.map(|p| (gen, p))
+    });
+    let mut tap_guard = SoundboardTapGuard::new(initial_tap, tap_return_prod);
     let active_voices = Arc::new(AtomicUsize::new(0));
     let active_voices_cb = Arc::clone(&active_voices);
     let volume_cb = Arc::clone(&volume_bits);
@@ -490,6 +676,12 @@ fn run_soundboard_io_thread_pipewire(
                         let _ = recycle_prod.push(clip);
                     });
                 }
+                SoundboardRtCmd::SetReverseTap {
+                    generation,
+                    producer,
+                } => {
+                    tap_guard.replace(producer.map(|p| (generation, p)));
+                }
             }
         }
         let master_vol = f32::from_bits(volume_cb.load(Ordering::Relaxed));
@@ -497,6 +689,7 @@ fn run_soundboard_io_thread_pipewire(
         engine.render_stereo_48k(dst, master_vol, is_deaf, |done| {
             let _ = recycle_prod.push(done);
         });
+        tap_guard.push_stereo_f32(dst);
         active_voices_cb.store(engine.active_voice_count(), Ordering::Relaxed);
     });
 
@@ -538,6 +731,8 @@ fn run_soundboard_io_thread_pipewire(
         }
 
         drain_recycle_ring(&mut recycle_cons);
+        drain_tap_returns(&mut tap_return_cons, None);
+        sync_reverse_tap(reverse_tap, &mut seen_tap_gen, &mut cmd_prod);
         drain_deferred_cmds(&mut deferred_cmds, &mut cmd_prod);
 
         let wait = if paused {
@@ -552,6 +747,8 @@ fn run_soundboard_io_thread_pipewire(
         };
 
         drain_recycle_ring(&mut recycle_cons);
+        drain_tap_returns(&mut tap_return_cons, None);
+        sync_reverse_tap(reverse_tap, &mut seen_tap_gen, &mut cmd_prod);
         let is_play = matches!(cmd, SoundboardWorkerCmd::Play { .. });
         let rt_cmd = match cmd {
             SoundboardWorkerCmd::Play { clip, sender_key } => {
@@ -586,9 +783,11 @@ fn run_soundboard_io_thread_pipewire(
 
     pw_handle.stop_blocking();
     drain_recycle_ring(&mut recycle_cons);
+    drain_tap_returns(&mut tap_return_cons, reverse_tap);
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_soundboard_io_thread_cpal(
     worker_rx: flume::Receiver<SoundboardWorkerCmd>,
     preferred_output: Option<String>,
@@ -596,12 +795,14 @@ fn run_soundboard_io_thread_cpal(
     deafened: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    reverse_tap: Option<SoundboardReverseTap>,
     init_tx: flume::Sender<Result<(), String>>,
 ) {
     let _alive_guard = AliveExitGuard(alive);
     let host = cpal::default_host();
     let stream_errored = Arc::new(AtomicBool::new(false));
     let active_voices = Arc::new(AtomicUsize::new(0));
+    let mut seen_tap_gen = 0u64;
     let opened = match open_soundboard_stream_with_fallback(
         &host,
         preferred_output.as_deref(),
@@ -609,6 +810,8 @@ fn run_soundboard_io_thread_cpal(
         &deafened,
         &stream_errored,
         &active_voices,
+        reverse_tap.as_ref(),
+        &mut seen_tap_gen,
     ) {
         Ok(o) => o,
         Err(msg) => {
@@ -621,6 +824,7 @@ fn run_soundboard_io_thread_cpal(
     let mut stream = Some(opened.stream);
     let mut cmd_prod = opened.cmd_prod;
     let mut recycle_cons = opened.recycle_cons;
+    let mut tap_return_cons = opened.tap_return_cons;
     let mut deferred_cmds: VecDeque<SoundboardRtCmd> = VecDeque::with_capacity(8);
     let mut idle = IdlePauseTracker::default();
     let mut paused = false;
@@ -631,6 +835,8 @@ fn run_soundboard_io_thread_cpal(
             idle = IdlePauseTracker::default();
             paused = false;
             drain_recycle_ring(&mut recycle_cons);
+            drain_tap_returns(&mut tap_return_cons, reverse_tap.as_ref());
+            seen_tap_gen = 0;
 
             let mut reopened = None;
             for attempt in 1..=STREAM_REOPEN_MAX_ATTEMPTS {
@@ -645,6 +851,8 @@ fn run_soundboard_io_thread_cpal(
                     &deafened,
                     &stream_errored,
                     &active_voices,
+                    reverse_tap.as_ref(),
+                    &mut seen_tap_gen,
                 ) {
                     Ok(o) => {
                         tracing::warn!(
@@ -669,6 +877,7 @@ fn run_soundboard_io_thread_cpal(
                     stream = Some(o.stream);
                     cmd_prod = o.cmd_prod;
                     recycle_cons = o.recycle_cons;
+                    tap_return_cons = o.tap_return_cons;
                     drain_deferred_cmds(&mut deferred_cmds, &mut cmd_prod);
                 }
                 None => {
@@ -709,6 +918,8 @@ fn run_soundboard_io_thread_cpal(
         // Guard #2: Always drain RecycleRing before waiting or pushing any new command so the
         // real-time callback never encounters a full recycle ring.
         drain_recycle_ring(&mut recycle_cons);
+        drain_tap_returns(&mut tap_return_cons, None);
+        sync_reverse_tap(reverse_tap.as_ref(), &mut seen_tap_gen, &mut cmd_prod);
         drain_deferred_cmds(&mut deferred_cmds, &mut cmd_prod);
 
         let wait = if paused {
@@ -723,6 +934,8 @@ fn run_soundboard_io_thread_cpal(
         };
 
         drain_recycle_ring(&mut recycle_cons);
+        drain_tap_returns(&mut tap_return_cons, None);
+        sync_reverse_tap(reverse_tap.as_ref(), &mut seen_tap_gen, &mut cmd_prod);
         let is_play = matches!(cmd, SoundboardWorkerCmd::Play { .. });
         let rt_cmd = match cmd {
             SoundboardWorkerCmd::Play { clip, sender_key } => {
@@ -766,12 +979,53 @@ fn run_soundboard_io_thread_cpal(
 
     drop(stream.take());
     drain_recycle_ring(&mut recycle_cons);
+    drain_tap_returns(&mut tap_return_cons, reverse_tap.as_ref());
 }
 
 #[inline]
 fn drain_recycle_ring(recycle_cons: &mut rtrb::Consumer<Arc<DecodedSoundClip>>) {
     while let Ok(recycled) = recycle_cons.pop() {
         drop(recycled);
+    }
+}
+
+#[inline]
+fn drain_tap_returns(
+    tap_return_cons: &mut rtrb::Consumer<(u64, rtrb::Producer<f32>)>,
+    restore_to: Option<&SoundboardReverseTap>,
+) {
+    while let Ok((prod_gen, prod)) = tap_return_cons.pop() {
+        if let Some(tap) = restore_to {
+            tap.return_if_current(prod_gen, prod);
+        }
+    }
+}
+
+#[inline]
+fn sync_reverse_tap(
+    reverse_tap: Option<&SoundboardReverseTap>,
+    seen_tap_gen: &mut u64,
+    cmd_prod: &mut rtrb::Producer<SoundboardRtCmd>,
+) {
+    let Some(tap) = reverse_tap else {
+        return;
+    };
+    if let Some((next_gen, producer)) = tap.take_if_changed(*seen_tap_gen) {
+        match cmd_prod.push(SoundboardRtCmd::SetReverseTap {
+            generation: next_gen,
+            producer,
+        }) {
+            Ok(()) => {
+                *seen_tap_gen = next_gen;
+            }
+            Err(rtrb::PushError::Full(SoundboardRtCmd::SetReverseTap {
+                generation,
+                producer: Some(prod),
+            })) => {
+                tap.return_if_current(generation, prod);
+            }
+            Err(rtrb::PushError::Full(_)) => {}
+        }
     }
 }
 
@@ -784,6 +1038,7 @@ fn build_typed_soundboard_stream(
     dst_channels: usize,
     cmd_cons: rtrb::Consumer<SoundboardRtCmd>,
     recycle_prod: rtrb::Producer<Arc<DecodedSoundClip>>,
+    tap_guard: SoundboardTapGuard,
     volume_bits: Arc<AtomicU32>,
     deafened: Arc<AtomicBool>,
     stream_errored: Arc<AtomicBool>,
@@ -797,6 +1052,7 @@ fn build_typed_soundboard_stream(
             dst_channels,
             cmd_cons,
             recycle_prod,
+            tap_guard,
             volume_bits,
             deafened,
             stream_errored,
@@ -809,6 +1065,7 @@ fn build_typed_soundboard_stream(
             dst_channels,
             cmd_cons,
             recycle_prod,
+            tap_guard,
             volume_bits,
             deafened,
             stream_errored,
@@ -821,6 +1078,7 @@ fn build_typed_soundboard_stream(
             dst_channels,
             cmd_cons,
             recycle_prod,
+            tap_guard,
             volume_bits,
             deafened,
             stream_errored,
@@ -833,6 +1091,7 @@ fn build_typed_soundboard_stream(
             dst_channels,
             cmd_cons,
             recycle_prod,
+            tap_guard,
             volume_bits,
             deafened,
             stream_errored,
@@ -852,6 +1111,7 @@ fn build_output_for<T>(
     dst_channels: usize,
     mut cmd_cons: rtrb::Consumer<SoundboardRtCmd>,
     mut recycle_prod: rtrb::Producer<Arc<DecodedSoundClip>>,
+    mut tap_guard: SoundboardTapGuard,
     volume_bits: Arc<AtomicU32>,
     deafened: Arc<AtomicBool>,
     stream_errored: Arc<AtomicBool>,
@@ -886,6 +1146,12 @@ where
                                 let _ = recycle_prod.push(clip);
                             });
                         }
+                        SoundboardRtCmd::SetReverseTap {
+                            generation,
+                            producer,
+                        } => {
+                            tap_guard.replace(producer.map(|p| (generation, p)));
+                        }
                     }
                 }
 
@@ -900,6 +1166,7 @@ where
                         engine.render_stereo_48k(stereo_buf, master_vol, is_deaf, |done| {
                             let _ = recycle_prod.push(done);
                         });
+                        tap_guard.push_stereo_f32(stereo_buf);
                     },
                     |idx, sample| {
                         data[idx] = T::from_sample(sample);
@@ -989,5 +1256,79 @@ mod tests {
         tracker.mark_resumed();
         assert!(!tracker.observe(0, base + Duration::from_secs(5)));
         assert!(tracker.observe(0, base + Duration::from_secs(5) + IDLE_STREAM_PAUSE));
+    }
+
+    #[test]
+    fn soundboard_reverse_tap_folds_arbitrary_chunks_and_drops_newest_when_full() {
+        use super::{SoundboardReverseTap, SoundboardTapGuard, TAP_RETURN_RING_CAPACITY};
+        use crate::audio_io::{pop_reverse_ref_samples, AEC_REVERSE_RING_CAPACITY_SAMPLES};
+
+        let tap = SoundboardReverseTap::new();
+        let (prod, mut cons) = rtrb::RingBuffer::<f32>::new(AEC_REVERSE_RING_CAPACITY_SAMPLES);
+        tap.attach(prod);
+
+        let (gen1, taken) = tap.take_if_changed(0).expect("initial attach visible");
+        assert!(taken.is_some());
+        assert!(tap.take_if_changed(gen1).is_none());
+
+        let (ret_prod, mut ret_cons) = rtrb::RingBuffer::new(TAP_RETURN_RING_CAPACITY);
+        let mut guard = SoundboardTapGuard::new(taken.map(|p| (gen1, p)), ret_prod);
+
+        // Push arbitrary callback chunk sizes: 256, 512, 1024 stereo frames.
+        let mut expected = Vec::new();
+        for frames in [256usize, 512, 1024] {
+            let mut stereo = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let l = if i == 3 && frames == 256 {
+                    f32::NAN
+                } else {
+                    0.6
+                };
+                let r = if i == 3 && frames == 256 {
+                    f32::INFINITY
+                } else {
+                    -0.2
+                };
+                stereo.push(l);
+                stereo.push(r);
+                let exp_l = if l.is_finite() { l } else { 0.0 };
+                let exp_r = if r.is_finite() { r } else { 0.0 };
+                expected.push((0.5 * (exp_l + exp_r)).clamp(-1.0, 1.0));
+            }
+            guard.push_stereo_f32(&stereo);
+        }
+
+        let mut got = vec![0.0_f32; expected.len()];
+        let popped = pop_reverse_ref_samples(&mut cons, &mut got);
+        assert_eq!(popped, expected.len());
+        for (idx, (&a, &e)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (a - e).abs() < 1e-6,
+                "sample {idx}: actual={a} expected={e}"
+            );
+        }
+
+        // Fill ring to capacity, then verify additional writes drop newest without blocking.
+        let big = vec![0.5_f32; (AEC_REVERSE_RING_CAPACITY_SAMPLES + 512) * 2];
+        guard.push_stereo_f32(&big);
+        assert_eq!(cons.slots(), AEC_REVERSE_RING_CAPACITY_SAMPLES);
+
+        // Dropping the guard returns the producer over the wait-free ring.
+        drop(guard);
+        let (ret_gen, ret_p) = ret_cons.pop().expect("producer returned on drop");
+        assert_eq!(ret_gen, gen1);
+        tap.return_if_current(ret_gen, ret_p);
+
+        // Re-taking with seen_gen=0 (simulating stream reopen) recovers the same ring producer.
+        let (gen_reopen, recovered) = tap.take_if_changed(0).expect("recovered producer");
+        assert_eq!(gen_reopen, gen1);
+        assert!(recovered.is_some());
+
+        // Clearing bumps generation and discards any stale returned producer.
+        tap.clear();
+        let (gen_clear, cleared_opt) = tap.take_if_changed(gen1).expect("clear visible");
+        assert!(cleared_opt.is_none());
+        tap.return_if_current(gen1, recovered.unwrap());
+        assert!(tap.take_if_changed(gen_clear).is_none());
     }
 }

@@ -600,28 +600,10 @@ async fn v031_audio_profile_reset_device_rebind_ptt_and_speaking_reset() {
     .await
     .expect("connected");
 
-    // Profile switch Balanced -> StudioPure preserves live audio frames.
-    bridge.send(RtcCommand::SetVoiceProfile(VoiceProfile::Balanced));
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while tr.published_profiles.lock().unwrap().len() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("balanced republished");
-    {
-        let guard = tr.active_rx.lock().await;
-        let rx = guard.as_ref().expect("balanced receiver");
-        let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-            .await
-            .expect("frame timeout")
-            .expect("frame open");
-        assert!(frame.samples().iter().any(|&s| s.abs() > 0.1));
-    }
-
+    // Profile switch Balanced (default) -> StudioPure -> Balanced preserves live audio frames.
     bridge.send(RtcCommand::SetVoiceProfile(VoiceProfile::StudioPure));
     tokio::time::timeout(Duration::from_secs(2), async {
-        while tr.published_profiles.lock().unwrap().len() < 3 {
+        while tr.published_profiles.lock().unwrap().len() < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -630,6 +612,24 @@ async fn v031_audio_profile_reset_device_rebind_ptt_and_speaking_reset() {
     {
         let guard = tr.active_rx.lock().await;
         let rx = guard.as_ref().expect("studio receiver");
+        let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("frame timeout")
+            .expect("frame open");
+        assert!(frame.samples().iter().any(|&s| s.abs() > 0.1));
+    }
+
+    bridge.send(RtcCommand::SetVoiceProfile(VoiceProfile::Balanced));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while tr.published_profiles.lock().unwrap().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("balanced republished");
+    {
+        let guard = tr.active_rx.lock().await;
+        let rx = guard.as_ref().expect("balanced receiver");
         let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
             .await
             .expect("frame timeout")

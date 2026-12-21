@@ -540,8 +540,8 @@ impl UiGraphicsPrefs {
 /// Voice fidelity profile selector (`SPEC.md` §4.4).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UiVoiceProfile {
-    #[default]
     StudioPure,
+    #[default]
     Balanced,
 }
 
@@ -551,28 +551,16 @@ impl UiVoiceProfile {
     #[inline]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::StudioPure => "Studio / Pure",
-            Self::Balanced => "Balanced Call",
+            Self::StudioPure => "Headphones & Studio Mic",
+            Self::Balanced => "Speakers & Everyday Calls",
         }
     }
 
     #[inline]
     pub const fn short_tag(self) -> &'static str {
         match self {
-            Self::StudioPure => "[STUDIO // PURE]",
-            Self::Balanced => "[BALANCED]",
-        }
-    }
-
-    #[inline]
-    pub const fn description(self) -> &'static str {
-        match self {
-            Self::StudioPure => {
-                "48 kHz fullband Opus (96 kbps). WebRTC AGC, Noise Suppression, and AEC bypassed so clean microphones stay natural and uncompressed."
-            }
-            Self::Balanced => {
-                "48 kHz Opus (48 kbps) with DTX/RED for lower bandwidth; pair with RNNoise toggle below (live WebRTC AEC3 queued for v0.4.6)."
-            }
+            Self::StudioPure => "[96K · RAW]",
+            Self::Balanced => "[48K · AEC3]",
         }
     }
 }

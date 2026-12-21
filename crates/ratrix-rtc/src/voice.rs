@@ -86,10 +86,10 @@ pub const DEFAULT_PTT_RELEASE_DELAY_MS: u32 = 120;
 /// Voice fidelity profile selector (`SPEC.md` §4.4).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VoiceProfile {
-    /// 48 kHz fullband high-bitrate Opus (`64–96 kbps`), WebRTC AGC and NS bypassed.
-    #[default]
+    /// 48 kHz fullband high-bitrate Opus (`64–96 kbps`), WebRTC AGC, NS, and AEC3 bypassed.
     StudioPure,
-    /// Enables WebRTC Acoustic Echo Cancellation (AEC) and light Noise Suppression (NS).
+    /// Enables live WebRTC AEC3 + HPF and DTX/RED (default; pair with RNNoise toggle).
+    #[default]
     Balanced,
 }
 
@@ -324,7 +324,7 @@ mod tests {
 
     #[test]
     fn voice_profile_defaults_and_dsp_flags() {
-        assert_eq!(VoiceProfile::default(), VoiceProfile::StudioPure);
+        assert_eq!(VoiceProfile::default(), VoiceProfile::Balanced);
 
         let pure = VoiceProfile::StudioPure.params();
         assert_eq!(pure.sample_rate_hz, 48_000);

@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-21
+
+Real WebRTC AEC3 + HPF echo cancellation on Linux PipeWire and `cpal` ALSA/WASAPI, echo-safe capture DSP reordering with a mixed playback and soundboard reverse reference, `Balanced` (`Speakers & Everyday Calls`) default with one-time migration, simplified monochrome `Voice Mode` UI, tightened remote stream teardown, and `v0.4.6-rc` perf / GPU retention verification.
+
+### Added
+- **Real WebRTC AEC3 + HPF (`livekit::webrtc::native::apm::AudioProcessingModule`):** Wired WebRTC APM (`AEC3` + `HPF` ON, `AGC2` OFF, WebRTC `NS` OFF so `nnnoiseless` remains the sole NS stage) identically across Linux native PipeWire and `cpal` ALSA/WASAPI with zero new crates and zero `vendor/webrtc-sys/` edits. Guarded with `#[cfg(feature = "livekit-transport")]` so `--no-default-features` and `--no-default-features --features audio-io` keep compiling cleanly.
+- **Mixed playback & soundboard reverse reference:** Added a bounded `250 ms` mono-folded `rtrb` reverse reference combining post-gain/post-deafen `Voice` + `ScreenShareAudio` and a wait-free recycling-ring `SoundboardReverseTap`, with stall-only draining (`> 4` frames → `<= 2`), `60 ms` seed delay (`DEFAULT_AEC_STREAM_DELAY_MS`), and full `Test Mic` / `Hear Yourself` bypass and reset.
+
+### Changed
+- **Echo-safe capture DSP order:** Reordered capture DSP to `raw mic (48 kHz, 10 ms) → APM (HPF + AEC3) → apply_soft_limited_gain → nnnoiseless RNNoise → MicSafetyLimiter → VoiceGate → Opus` so mid-call gain changes and soft-limiting do not distort echo cancellation (`50.78 dB` synthetic ERLE across `1.0x`, `0.75x → 4.0x`, and `4.0x`, `0.00 dB` delta).
+- **Default `Balanced` (`Speakers & Everyday Calls`) with one-time migration:** Flipped `VoiceProfile` and `UiVoiceProfile` defaults to `Balanced` (AEC3 ON) so fresh installs are echo-cancelled out of the box, and added `voice_profile_balanced_default_migrated` in `prefs.rs` to migrate pre-`v0.4.6` configs once while permanently preserving any subsequent manual switch back to `StudioPure`.
+- **Cleaner `Voice Mode` UI (`Settings -> Audio`):** Stripped multi-line descriptions and renamed options to plain single-line monochrome rows with right-aligned tags: `Headphones & Studio Mic` (`[96K · RAW]`), `Speakers & Everyday Calls` (`[48K · AEC3]`), and `Background Noise Filter` (`[RNNOISE]` `[ON]` / `[OFF]`). Kept the conditional `easyeffects_source` double-NS warning row intact.
+
+### Fixed
+- **Tightened remote stream teardown (`livekit_transport.rs`):** Updated `abort_remote_stream_task` / `abort_participant_remote_streams` with `250 ms` bounded `abort_and_await_*` helpers at async unsubscribe, unpublish, and disconnect sites (keeping `Drop` and the synchronous fallback non-blocking).
+
+### Verified (`v0.4.6-rc` Perf & GPU Retention)
+- Live AEC3 added `+1.26 pp` avg CPU (`2.07% → 3.33%`) in `voice_call_encrypted` vs `v0.4.5-rc2` (`private_dirty -0.75 MB`, `pss_mb -10.02 MB`, `-4` threads / `-4` FDs, `app_shutdown 151.2 ms`).
+- Prior `v0.4.5-rc3` Phase 8/9 NVDEC retention did not reproduce (standalone viewer `57 → 36` NV FDs / `186 → 57 MiB`; `v0.4.6-rc` `60 → 57` NV FDs / `308 → 240 MB` VRAM / `51 → 48` threads).
+- Confirmed `post_full_disconnect` `anon_mb = 37.33 MB` reflects glibc `M_ARENA_MAX=2` + THP hysteresis after peak 1080p60 load (`post_voice_call` returned cleanly to `anon=20.95 MB` / `private_dirty=57.92 MB`).
+
 ## [0.4.5] - 2026-12-21
 
 Native Linux PipeWire voice/playback routing and smart audio device management, per-app screenshare audio voice-duplication fix, fullscreen auto-hide chrome, full `Stop Watching` / `auto_watch_screenshares` selective subscriptions, standalone pop-out screenshare window with cross-OS `Keep Always on Top`, and dual-client/auto-detecting QA perf tooling.

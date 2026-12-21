@@ -71,6 +71,7 @@ use std::sync::Mutex as StdMutex;
 const SCREENSHARE_AUDIO_BITRATE_BPS: u64 = 128_000;
 const AUDIO_CHUNK_FRAMES_10MS: usize = (CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize) / 100; // 480 frames = 10 ms
 const LIVEKIT_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const REMOTE_STREAM_ABORT_TIMEOUT: Duration = Duration::from_millis(250);
 const DATA_PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_FRAME_TIMESTAMP_STEP_US: i64 = 1_000;
 const SCREENSHARE_IDLE_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(1_000);
@@ -609,7 +610,8 @@ impl RtcTransport for LiveKitTransport {
                         let pid = p.identity().to_string();
                         tracing::info!(participant_id = %pid, "LiveKit remote participant disconnected");
                         active_speakers.remove(&pid);
-                        abort_participant_remote_streams(&remote_stream_tasks_ev, &pid);
+                        abort_and_await_participant_remote_streams(&remote_stream_tasks_ev, &pid)
+                            .await;
                         let _ = evt_tx
                             .send_async(TransportEvent::ParticipantDisconnected {
                                 participant_id: pid,
@@ -684,7 +686,8 @@ impl RtcTransport for LiveKitTransport {
                                 source = ?publication.source(),
                                 "LiveKit remote screenshare video unpublished"
                             );
-                            abort_remote_stream_task(&remote_stream_tasks_ev, &pid, &tid);
+                            abort_and_await_remote_stream_task(&remote_stream_tasks_ev, &pid, &tid)
+                                .await;
                             let _ = evt_tx
                                 .send_async(TransportEvent::RemoteVideoTrackUnpublished {
                                     participant_id: pid,
@@ -702,7 +705,8 @@ impl RtcTransport for LiveKitTransport {
                                 source = ?publication.source(),
                                 "LiveKit remote screenshare audio unpublished"
                             );
-                            abort_remote_stream_task(&remote_stream_tasks_ev, &pid, &tid);
+                            abort_and_await_remote_stream_task(&remote_stream_tasks_ev, &pid, &tid)
+                                .await;
                             let _ = evt_tx
                                 .send_async(TransportEvent::RemoteAudioTrackUnpublished {
                                     participant_id: pid,
@@ -750,7 +754,8 @@ impl RtcTransport for LiveKitTransport {
                             source = ?publication.source(),
                             "LiveKit remote track unsubscribed"
                         );
-                        abort_remote_stream_task(&remote_stream_tasks_ev, &pid, &tid);
+                        abort_and_await_remote_stream_task(&remote_stream_tasks_ev, &pid, &tid)
+                            .await;
                         match track {
                             RemoteTrack::Audio(_) => {
                                 let role = map_audio_role(publication.source());
@@ -1874,7 +1879,11 @@ fn abort_all_remote_streams(tasks: &RemoteStreamTaskMap) {
     }
 }
 
-fn abort_remote_stream_task(tasks: &RemoteStreamTaskMap, participant_id: &str, track_id: &str) {
+fn abort_remote_stream_task(
+    tasks: &RemoteStreamTaskMap,
+    participant_id: &str,
+    track_id: &str,
+) -> Option<JoinHandle<()>> {
     let key = (participant_id.to_owned(), track_id.to_owned());
     let removed = {
         let mut guard = tasks.lock().unwrap_or_else(|e| e.into_inner());
@@ -1882,10 +1891,36 @@ fn abort_remote_stream_task(tasks: &RemoteStreamTaskMap, participant_id: &str, t
     };
     if let Some(handle) = removed {
         handle.abort();
+        Some(handle)
+    } else {
+        None
     }
 }
 
-fn abort_participant_remote_streams(tasks: &RemoteStreamTaskMap, participant_id: &str) {
+async fn abort_and_await_remote_stream_task(
+    tasks: &RemoteStreamTaskMap,
+    participant_id: &str,
+    track_id: &str,
+) {
+    if let Some(handle) = abort_remote_stream_task(tasks, participant_id, track_id) {
+        if tokio::time::timeout(REMOTE_STREAM_ABORT_TIMEOUT, handle)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                participant_id,
+                track_id,
+                timeout_ms = REMOTE_STREAM_ABORT_TIMEOUT.as_millis() as u64,
+                "Timed out waiting for aborted remote stream task to drop"
+            );
+        }
+    }
+}
+
+fn abort_participant_remote_streams(
+    tasks: &RemoteStreamTaskMap,
+    participant_id: &str,
+) -> Vec<JoinHandle<()>> {
     let removed: Vec<JoinHandle<()>> = {
         let mut guard = tasks.lock().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<(String, String)> = guard
@@ -1895,8 +1930,32 @@ fn abort_participant_remote_streams(tasks: &RemoteStreamTaskMap, participant_id:
             .collect();
         keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
     };
-    for handle in removed {
+    for handle in &removed {
         handle.abort();
+    }
+    removed
+}
+
+async fn abort_and_await_participant_remote_streams(
+    tasks: &RemoteStreamTaskMap,
+    participant_id: &str,
+) {
+    let handles = abort_participant_remote_streams(tasks, participant_id);
+    if handles.is_empty() {
+        return;
+    }
+    if tokio::time::timeout(
+        REMOTE_STREAM_ABORT_TIMEOUT,
+        futures_util::future::join_all(handles),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!(
+            participant_id,
+            timeout_ms = REMOTE_STREAM_ABORT_TIMEOUT.as_millis() as u64,
+            "Timed out waiting for aborted participant remote stream tasks to drop"
+        );
     }
 }
 
@@ -1970,7 +2029,7 @@ fn build_subscribed_track_event(
     track: RemoteTrack,
     remote_stream_tasks: &RemoteStreamTaskMap,
 ) -> TransportEvent {
-    abort_remote_stream_task(remote_stream_tasks, &participant_id, &track_id);
+    let _ = abort_remote_stream_task(remote_stream_tasks, &participant_id, &track_id);
     let key = (participant_id.clone(), track_id.clone());
 
     match track {
@@ -2122,6 +2181,7 @@ async fn forward_subscribed_track_async(
     evt_tx: &flume::Sender<TransportEvent>,
     remote_stream_tasks: &RemoteStreamTaskMap,
 ) {
+    abort_and_await_remote_stream_task(remote_stream_tasks, &participant_id, &track_id).await;
     let ev =
         build_subscribed_track_event(participant_id, track_id, source, track, remote_stream_tasks);
     let _ = evt_tx.send_async(ev).await;
@@ -4132,6 +4192,85 @@ mod tests {
         assert!(
             b_peak_2 > -40.0,
             "Phase 2: Peer B should decrypt Peer A2 after overwriting key_index=0 with new bytes, got rms={b_rms_2} peak={b_peak_2}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abort_and_await_remote_stream_task_drops_cleanly_and_bounds_stuck_tasks() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+
+        struct MarkDropped(Arc<AtomicBool>);
+        impl Drop for MarkDropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        // 1. Normal async task is aborted and its stream guard drops before return.
+        let tasks: RemoteStreamTaskMap = Arc::new(StdMutex::new(HashMap::new()));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = MarkDropped(Arc::clone(&dropped));
+        let normal = tokio::spawn(async move {
+            let _keep = guard;
+            std::future::pending::<()>().await;
+        });
+        tasks
+            .lock()
+            .unwrap()
+            .insert(("@alice:hs".to_owned(), "TR_1".to_owned()), normal);
+        abort_and_await_remote_stream_task(&tasks, "@alice:hs", "TR_1").await;
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "aborted remote stream task guard must be dropped before return"
+        );
+        assert!(tasks.lock().unwrap().is_empty());
+
+        // 2. Participant batch abort drops all tracks for that participant only.
+        let d_a = Arc::new(AtomicBool::new(false));
+        let d_b = Arc::new(AtomicBool::new(false));
+        let g_a = MarkDropped(Arc::clone(&d_a));
+        let g_b = MarkDropped(Arc::clone(&d_b));
+        tasks.lock().unwrap().insert(
+            ("@alice:hs".to_owned(), "TR_V".to_owned()),
+            tokio::spawn(async move {
+                let _keep = g_a;
+                std::future::pending::<()>().await;
+            }),
+        );
+        tasks.lock().unwrap().insert(
+            ("@bob:hs".to_owned(), "TR_V".to_owned()),
+            tokio::spawn(async move {
+                let _keep = g_b;
+                std::future::pending::<()>().await;
+            }),
+        );
+        abort_and_await_participant_remote_streams(&tasks, "@alice:hs").await;
+        assert!(d_a.load(Ordering::Acquire));
+        assert!(!d_b.load(Ordering::Acquire));
+        assert_eq!(tasks.lock().unwrap().len(), 1);
+        abort_and_await_remote_stream_task(&tasks, "@bob:hs", "TR_V").await;
+        assert!(d_b.load(Ordering::Acquire));
+
+        // 3. An in-flight non-yielding task returns cleanly at the bounded ~250 ms timeout.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let stuck_sync = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            std::thread::sleep(Duration::from_millis(450));
+        });
+        started_rx.await.expect("stuck task started");
+        // Ensure the worker thread has entered the blocking sleep before aborting.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tasks
+            .lock()
+            .unwrap()
+            .insert(("@stuck:hs".to_owned(), "TR_S".to_owned()), stuck_sync);
+        let start = Instant::now();
+        abort_and_await_remote_stream_task(&tasks, "@stuck:hs", "TR_S").await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(420),
+            "expected bounded ~250ms timeout on stuck task, elapsed={elapsed:?}"
         );
     }
 }

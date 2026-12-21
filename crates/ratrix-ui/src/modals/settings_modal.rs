@@ -1696,50 +1696,54 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                     el.hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
                 })
                 .flex()
-                .flex_col()
-                .gap(px(spacing::SPACE_MICRO))
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_3))
                 .on_click(cx.listener(move |this, _, _, _| {
                     this.dispatch_rtc(RtcViewCommand::SetVoiceProfile(prof));
                 }))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_SM))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(mono_rgb(palette::PURE_WHITE))
-                                .child(prof.label()),
-                        )
-                        .child(
-                            div()
-                                .px(px(spacing::SPACE_2))
-                                .py(px(spacing::SPACE_MICRO))
-                                .bg(mono_rgb(if active {
-                                    palette::PURE_WHITE
-                                } else {
-                                    palette::BG_BASE
-                                }))
-                                .text_color(mono_rgb(if active {
-                                    palette::INVERT_FG
-                                } else {
-                                    palette::TEXT_SECONDARY
-                                }))
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_2XS))
-                                .font_weight(FontWeight::BOLD)
-                                .child(if active { "Active" } else { prof.short_tag() }),
-                        ),
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_SM))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(mono_rgb(if active {
+                            palette::PURE_WHITE
+                        } else {
+                            palette::TEXT_SECONDARY
+                        }))
+                        .child(prof.label()),
                 )
                 .child(
                     div()
-                        .font_family(typography::FONT_UI_SANS)
-                        .text_size(px(typography::TEXT_SM))
-                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                        .child(prof.description()),
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(prof.short_tag()),
+                        )
+                        .when(active, |g| {
+                            g.child(
+                                div()
+                                    .px(px(spacing::SPACE_2))
+                                    .py(px(spacing::SPACE_MICRO))
+                                    .bg(mono_rgb(palette::PURE_WHITE))
+                                    .text_color(mono_rgb(palette::INVERT_FG))
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("[ACTIVE]"),
+                            )
+                        }),
                 )
                 .into_any_element()
         })
@@ -2140,41 +2144,43 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                     div()
                         .flex_1()
                         .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .font_family(typography::FONT_UI_SANS)
-                                .text_size(px(typography::TEXT_SM))
-                                .text_color(mono_rgb(if ns_enabled {
-                                    palette::PURE_WHITE
-                                } else {
-                                    palette::TEXT_SECONDARY
-                                }))
-                                .child("Noise Suppression (RNNoise)"),
-                        )
-                        .child(
-                            div()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_2XS))
-                                .text_color(mono_rgb(palette::TEXT_MUTED))
-                                .child("Built-in pure-Rust nnnoiseless filter (live toggle)"),
-                        ),
+                        .truncate()
+                        .font_family(typography::FONT_UI_SANS)
+                        .text_size(px(typography::TEXT_SM))
+                        .text_color(mono_rgb(if ns_enabled {
+                            palette::PURE_WHITE
+                        } else {
+                            palette::TEXT_SECONDARY
+                        }))
+                        .child("Background Noise Filter"),
                 ),
         )
         .child(
             div()
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .font_family(typography::FONT_TABULAR_MONO)
-                .text_size(px(typography::TEXT_2XS))
-                .font_weight(FontWeight::BOLD)
-                .text_color(mono_rgb(if ns_enabled {
-                    palette::PURE_WHITE
-                } else {
-                    palette::TEXT_MUTED
-                }))
-                .child(if ns_enabled { "[ON]" } else { "[OFF]" }),
+                .flex()
+                .items_center()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                        .child("[RNNOISE]"),
+                )
+                .child(
+                    div()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(mono_rgb(if ns_enabled {
+                            palette::PURE_WHITE
+                        } else {
+                            palette::TEXT_MUTED
+                        }))
+                        .child(if ns_enabled { "[ON]" } else { "[OFF]" }),
+                ),
         );
 
     let gain_steps: Vec<AnyElement> = (0usize..=14)
@@ -2340,7 +2346,7 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                 .child(
                     div()
                         .pb(px(spacing::SPACE_2))
-                        .child(mono_section_overline("Voice Profile (Opus & DSP)")),
+                        .child(mono_section_overline("Voice Mode")),
                 )
                 .children(profile_cards),
         )

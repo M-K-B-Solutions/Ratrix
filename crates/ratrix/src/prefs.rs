@@ -48,6 +48,10 @@ fn default_noise_suppression_enabled() -> bool {
     true
 }
 
+fn default_voice_profile() -> VoiceProfile {
+    VoiceProfile::Balanced
+}
+
 fn default_auto_watch_screenshares() -> bool {
     true
 }
@@ -134,8 +138,10 @@ pub struct PersistedRtcPrefs {
     pub default_encoder_backend: Option<EncoderBackend>,
     #[serde(default)]
     pub default_screenshare_codec: Option<VideoCodec>,
-    #[serde(default)]
+    #[serde(default = "default_voice_profile")]
     pub voice_profile: VoiceProfile,
+    #[serde(default)]
+    pub voice_profile_balanced_default_migrated: bool,
     #[serde(default)]
     pub voice_input_mode: VoiceInputMode,
     #[serde(default)]
@@ -178,6 +184,7 @@ impl Default for PersistedRtcPrefs {
             default_encoder_backend: None,
             default_screenshare_codec: None,
             voice_profile: VoiceProfile::default(),
+            voice_profile_balanced_default_migrated: true,
             voice_input_mode: VoiceInputMode::default(),
             ptt_preferred_trigger: None,
             selected_audio_input: None,
@@ -342,6 +349,18 @@ impl PersistedRtcPrefs {
         true
     }
 
+    /// One-time v0.4.6 migration: switches `voice_profile` to `Balanced` (live WebRTC AEC3 ON)
+    /// once for installs whose `rtc_prefs.json` predates `voice_profile_balanced_default_migrated`,
+    /// preserving any subsequent switch back to `StudioPure`.
+    pub fn migrate_voice_profile_balanced_default(&mut self) -> bool {
+        if self.voice_profile_balanced_default_migrated {
+            return false;
+        }
+        self.voice_profile = VoiceProfile::Balanced;
+        self.voice_profile_balanced_default_migrated = true;
+        true
+    }
+
     /// Clamps persisted `mic_input_gain` into `[0.5, 4.0]` (non-finite -> `1.0`).
     pub fn sanitize_mic_input_gain(&mut self) {
         self.mic_input_gain = ratrix_rtc::validate_mic_input_gain(self.mic_input_gain);
@@ -351,7 +370,8 @@ impl PersistedRtcPrefs {
     /// mic input gain, and soundboard master volume back to defaults while preserving GPU/encoder
     /// prefs, `room_drafts`, and per-user mixer overrides/mutes.
     pub fn reset_audio_defaults(&mut self) {
-        self.voice_profile = VoiceProfile::default();
+        self.voice_profile = VoiceProfile::Balanced;
+        self.voice_profile_balanced_default_migrated = true;
         self.voice_input_mode = VoiceInputMode::default();
         self.ptt_preferred_trigger = None;
         self.selected_audio_input = None;
@@ -382,7 +402,8 @@ pub fn load_rtc_prefs(store_dir: &Path) -> PersistedRtcPrefs {
             prefs.sanitize_mic_input_gain();
             let migrated_tray = prefs.migrate_minimize_to_tray_default();
             let migrated_ns = prefs.migrate_noise_suppression_default();
-            if migrated_tray || migrated_ns {
+            let migrated_vp = prefs.migrate_voice_profile_balanced_default();
+            if migrated_tray || migrated_ns || migrated_vp {
                 if let Err(err) = save_rtc_prefs(store_dir, &prefs) {
                     tracing::warn!(%err, path = %path.display(), "Failed persisting default migration");
                 }
@@ -663,6 +684,7 @@ mod tests {
             default_encoder_backend: Some(EncoderBackend::Vaapi),
             default_screenshare_codec: Some(VideoCodec::H264),
             voice_profile: VoiceProfile::Balanced,
+            voice_profile_balanced_default_migrated: true,
             voice_input_mode: VoiceInputMode::PushToTalk {
                 release_delay_ms: 150,
             },
@@ -1031,6 +1053,7 @@ mod tests {
             default_encoder_backend: Some(EncoderBackend::Vaapi),
             default_screenshare_codec: Some(VideoCodec::Vp9),
             voice_profile: VoiceProfile::Balanced,
+            voice_profile_balanced_default_migrated: true,
             voice_input_mode: VoiceInputMode::PushToTalk {
                 release_delay_ms: 400,
             },
@@ -1154,5 +1177,56 @@ mod tests {
         };
         save_rtc_prefs(dir.path(), &prefs).unwrap();
         assert!(!load_rtc_prefs(dir.path()).auto_watch_screenshares);
+    }
+
+    #[test]
+    fn voice_profile_balanced_default_and_one_time_migration() {
+        // 1. Fresh default prefs uses Balanced (AEC3 ON) with migration marked complete.
+        let fresh = PersistedRtcPrefs::default();
+        assert_eq!(fresh.voice_profile, VoiceProfile::Balanced);
+        assert!(fresh.voice_profile_balanced_default_migrated);
+
+        // 2. Legacy JSON omitting `voice_profile` defaults and migrates to Balanced.
+        let omitted_dir = TempDir::new().expect("tempdir");
+        fs::write(
+            rtc_prefs_path(omitted_dir.path()),
+            r#"{"gpu_prompt_completed": true}"#,
+        )
+        .unwrap();
+        let omitted = load_rtc_prefs(omitted_dir.path());
+        assert_eq!(omitted.voice_profile, VoiceProfile::Balanced);
+        assert!(omitted.voice_profile_balanced_default_migrated);
+
+        // 3. Pre-v0.4.6 JSON with StudioPure and missing migration flag flips once to Balanced.
+        let legacy_dir = TempDir::new().expect("tempdir");
+        fs::write(
+            rtc_prefs_path(legacy_dir.path()),
+            r#"{"voice_profile": "StudioPure"}"#,
+        )
+        .unwrap();
+        let migrated = load_rtc_prefs(legacy_dir.path());
+        assert_eq!(migrated.voice_profile, VoiceProfile::Balanced);
+        assert!(migrated.voice_profile_balanced_default_migrated);
+        let disk_after: serde_json::Value =
+            serde_json::from_slice(&fs::read(rtc_prefs_path(legacy_dir.path())).unwrap()).unwrap();
+        assert_eq!(disk_after["voice_profile"], "Balanced");
+        assert_eq!(disk_after["voice_profile_balanced_default_migrated"], true);
+
+        // 4. v0.4.6+ JSON with StudioPure and migration flag true preserves explicit opt-out.
+        let opt_out_dir = TempDir::new().expect("tempdir");
+        fs::write(
+            rtc_prefs_path(opt_out_dir.path()),
+            r#"{"voice_profile": "StudioPure", "voice_profile_balanced_default_migrated": true}"#,
+        )
+        .unwrap();
+        let opt_out = load_rtc_prefs(opt_out_dir.path());
+        assert_eq!(opt_out.voice_profile, VoiceProfile::StudioPure);
+        assert!(opt_out.voice_profile_balanced_default_migrated);
+
+        // 5. reset_audio_defaults() restores Balanced and keeps migration marked complete.
+        let mut reset_target = opt_out;
+        reset_target.reset_audio_defaults();
+        assert_eq!(reset_target.voice_profile, VoiceProfile::Balanced);
+        assert!(reset_target.voice_profile_balanced_default_migrated);
     }
 }

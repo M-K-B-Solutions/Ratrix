@@ -255,6 +255,9 @@ pub struct RtcActorOptions<P, C> {
     pub screenshare_provider: Arc<C>,
     /// Optional externally supplied mic receiver (used in headless/E2E tests instead of `cpal`).
     pub override_mic_rx: Option<FrameReceiver<RawAudioFrame>>,
+    /// Optional shared reverse-reference tap receiving mono 48 kHz soundboard PCM for AEC3.
+    #[cfg(feature = "audio-io")]
+    pub soundboard_reverse_tap: Option<crate::soundboard_output::SoundboardReverseTap>,
 }
 
 impl<C: ScreenshareCaptureProvider> RtcActorOptions<NoopPttBackend, C> {
@@ -268,7 +271,18 @@ impl<C: ScreenshareCaptureProvider> RtcActorOptions<NoopPttBackend, C> {
             },
             screenshare_provider,
             override_mic_rx: None,
+            #[cfg(feature = "audio-io")]
+            soundboard_reverse_tap: None,
         }
+    }
+
+    #[cfg(feature = "audio-io")]
+    pub fn with_soundboard_reverse_tap(
+        mut self,
+        tap: crate::soundboard_output::SoundboardReverseTap,
+    ) -> Self {
+        self.soundboard_reverse_tap = Some(tap);
+        self
     }
 }
 
@@ -407,6 +421,8 @@ struct ActiveCallRuntime {
     pending_unconfirmed_keys: HashMap<(String, String), PendingUnconfirmedCallKey>,
     e2ee_track_errors: HashMap<String, String>,
     e2ee_verified_tracks: usize,
+    #[cfg(feature = "audio-io")]
+    aec_cleanup: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 /// Runs the background Tokio `RtcActor` loop, bridging `RtcCommand` / `RtcEvent` with
@@ -443,6 +459,8 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
     let mut active: Option<ActiveCallRuntime> = None;
     let mut ptt_session: Option<GlobalPttSession> = None;
     let mut override_mic_rx = options.override_mic_rx;
+    #[cfg(feature = "audio-io")]
+    let soundboard_reverse_tap = options.soundboard_reverse_tap;
     // Local screenshare preview defaults to enabled (`true`) on share start;
     // toggling to `false` immediately stops cloning RawVideoFrames in the tee.
     let local_preview_enabled = Arc::new(AtomicBool::new(true));
@@ -479,6 +497,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                             match effect {
                                 RtcEffect::ShutdownActor => {
                                     mic_testing_active.store(false, Ordering::Release);
+                                    audio_device.set_mic_testing_active(false);
                                     teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg).await;
                                     telemetry_tick = None;
                                     soundboard_limiter.clear();
@@ -492,6 +511,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                     force_takeover,
                                 } => {
                                     mic_testing_active.store(false, Ordering::Release);
+                                    audio_device.set_mic_testing_active(false);
                                     if active.is_some() {
                                         tracing::warn!(
                                             new_room_id = %room_id,
@@ -528,6 +548,8 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                         override_mic_rx.take(),
                                         &mic_meter_detail_active,
                                         &mic_testing_active,
+                                        #[cfg(feature = "audio-io")]
+                                        soundboard_reverse_tap.as_ref(),
                                     ).await {
                                         Err(err) => {
                                             tracing::error!(room_id = %room_id, error = %err, "LiveKit call join failed");
@@ -619,6 +641,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                     }
                                 }
                                 RtcEffect::UpdateMicrophoneProcessing { profile } => {
+                                    audio_device.set_aec_enabled(profile.params().echo_cancellation);
                                     if let Some(rt) = active.as_mut() {
                                         if state.connection == CallConnectionState::Reconnecting {
                                             rt.pending_mic_profile_republish = Some(profile);
@@ -983,6 +1006,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                 }
                                 RtcEffect::ApplyMicTestingState { active: test_active, loopback } => {
                                     mic_testing_active.store(test_active, Ordering::Release);
+                                    audio_device.set_mic_testing_active(test_active);
                                     if let Some(rt) = active.as_mut() {
                                         if test_active && loopback {
                                             if rt.mic_loopback_session.is_none() {
@@ -1399,6 +1423,9 @@ async fn start_call<S, J, T, A>(
     override_mic_rx: Option<FrameReceiver<RawAudioFrame>>,
     mic_meter_detail_active: &Arc<AtomicBool>,
     mic_testing_active: &Arc<AtomicBool>,
+    #[cfg(feature = "audio-io")] soundboard_reverse_tap: Option<
+        &crate::soundboard_output::SoundboardReverseTap,
+    >,
 ) -> Result<StartCallOutcome, RtcError>
 where
     S: MatrixRtcSignalling,
@@ -1594,6 +1621,8 @@ where
         if state.deafened {
             lock_unpoisoned(voice_gate).set_ptt_pressed(false, now_ms());
         }
+        audio_device.set_aec_enabled(voice_profile.params().echo_cancellation);
+        audio_device.set_mic_testing_active(mic_testing_active.load(Ordering::Acquire));
 
         let playback_session = audio_device
             .start_playback_output()
@@ -1609,6 +1638,31 @@ where
         let playback_tx_slot = Arc::new(StdMutex::new(Some(playback_session.frames.clone())));
         cleanup_playback = Some(playback_session);
 
+        #[cfg(feature = "audio-io")]
+        let (aec_reverse_prod, aec_sb_tap_rx, aec_cleanup) = {
+            let (rev_prod, rev_cons) = rtrb::RingBuffer::<f32>::new(
+                crate::audio_io::AEC_REVERSE_RING_CAPACITY_SAMPLES,
+            );
+            audio_device.set_aec_reverse_ref(Some(rev_cons));
+            let sb_tap_rx = soundboard_reverse_tap.map(|tap| {
+                let (sb_prod, sb_cons) = rtrb::RingBuffer::<f32>::new(
+                    crate::audio_io::AEC_REVERSE_RING_CAPACITY_SAMPLES,
+                );
+                tap.attach(sb_prod);
+                sb_cons
+            });
+            let dev_cleanup = Arc::clone(audio_device);
+            let sb_cleanup = soundboard_reverse_tap.cloned();
+            let cleanup: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+                dev_cleanup.set_aec_reverse_ref(None);
+                dev_cleanup.set_mic_testing_active(false);
+                if let Some(tap) = sb_cleanup {
+                    tap.clear();
+                }
+            });
+            (Some(rev_prod), sb_tap_rx, Some(cleanup))
+        };
+
         let (mixer_cmd_tx, mixer_cmd_rx) = flume::bounded::<MixerTrackCmd>(64);
         let mixer_task = spawn_playback_mixer_task(
             Arc::clone(shared_mixer),
@@ -1616,6 +1670,10 @@ where
             Arc::clone(&playback_tx_slot),
             evt_tx.clone(),
             audio_device.reports_device_loss(),
+            #[cfg(feature = "audio-io")]
+            aec_reverse_prod,
+            #[cfg(feature = "audio-io")]
+            aec_sb_tap_rx,
         );
         cleanup_mixer = Some(mixer_task);
 
@@ -1718,6 +1776,8 @@ where
             pending_unconfirmed_keys: HashMap::new(),
             e2ee_track_errors: HashMap::new(),
             e2ee_verified_tracks: 0,
+            #[cfg(feature = "audio-io")]
+            aec_cleanup,
         })
     }
     .await;
@@ -1725,6 +1785,14 @@ where
     let mut rt = match setup_res {
         Ok(rt) => rt,
         Err(err) => {
+            #[cfg(feature = "audio-io")]
+            {
+                audio_device.set_aec_reverse_ref(None);
+                audio_device.set_mic_testing_active(false);
+                if let Some(tap) = soundboard_reverse_tap {
+                    tap.clear();
+                }
+            }
             if let Some(t) = cleanup_heartbeat.take() {
                 t.abort();
                 let _ = tokio::time::timeout(TASK_JOIN_TIMEOUT, t).await;
@@ -3568,6 +3636,10 @@ async fn teardown_active_call<S: MatrixRtcSignalling>(
     if let Some(mut pb) = rt.playback_session.take() {
         pb.stop().await;
     }
+    #[cfg(feature = "audio-io")]
+    if let Some(cleanup) = rt.aec_cleanup.take() {
+        cleanup();
+    }
     if let Some(mut session) = rt.session.take() {
         let _ = tokio::time::timeout(RTC_TEARDOWN_TIMEOUT, session.disconnect()).await;
         // Drop the LiveKit session (releasing `LkRuntime`/`PeerConnectionFactory`) before
@@ -3776,12 +3848,39 @@ fn spawn_mic_gate_pump(
     })
 }
 
+#[cfg(feature = "audio-io")]
+pub(crate) fn mix_reverse_ref_frame(
+    mixed_stereo_48k: &[f32],
+    soundboard_tap_rx: Option<&mut rtrb::Consumer<f32>>,
+    reverse_mono: &mut [f32; STEREO_10MS_SAMPLES / 2],
+    sb_scratch: &mut [f32; STEREO_10MS_SAMPLES / 2],
+) {
+    let n =
+        crate::audio_io::fold_stereo_to_mono_clamped_into(mixed_stereo_48k, &mut reverse_mono[..]);
+    if n < reverse_mono.len() {
+        reverse_mono[n..].fill(0.0);
+    }
+    if let Some(sb_rx) = soundboard_tap_rx {
+        let _ = crate::audio_io::drain_reverse_ref_stall(sb_rx);
+        let sb_len = crate::audio_io::pop_reverse_ref_samples(sb_rx, &mut sb_scratch[..]);
+        for (dst, &src) in reverse_mono[..sb_len]
+            .iter_mut()
+            .zip(sb_scratch[..sb_len].iter())
+        {
+            let clean = if src.is_finite() { src } else { 0.0 };
+            *dst = (*dst + clean).clamp(-1.0, 1.0);
+        }
+    }
+}
+
 fn spawn_playback_mixer_task(
     shared_mixer: Arc<SharedMixerGains>,
     cmd_rx: flume::Receiver<MixerTrackCmd>,
     playback_tx_slot: Arc<StdMutex<Option<FrameSender<RawAudioFrame>>>>,
     evt_tx: flume::Sender<RtcEvent>,
     report_device_loss: bool,
+    #[cfg(feature = "audio-io")] mut aec_reverse_prod: Option<rtrb::Producer<f32>>,
+    #[cfg(feature = "audio-io")] mut soundboard_tap_rx: Option<rtrb::Consumer<f32>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         struct OwnedTrackEntry {
@@ -3811,6 +3910,10 @@ fn spawn_playback_mixer_task(
         let mut screen_rms_dbfs = ratrix_media::SILENCE_DBFS;
         let mut post_mix_peak_dbfs = ratrix_media::SILENCE_DBFS;
         let mut post_mix_rms_dbfs = ratrix_media::SILENCE_DBFS;
+        #[cfg(feature = "audio-io")]
+        let mut reverse_mono_scratch = [0.0_f32; STEREO_10MS_SAMPLES / 2];
+        #[cfg(feature = "audio-io")]
+        let mut soundboard_tap_scratch = [0.0_f32; STEREO_10MS_SAMPLES / 2];
 
         loop {
             interval.tick().await;
@@ -3946,6 +4049,16 @@ fn spawn_playback_mixer_task(
 
             // Deafen is already applied per-role above so ScreenShareAudio stays audible.
             let mixed = mixer.mix_gains_into(STEREO_10MS_SAMPLES, false, inputs);
+            #[cfg(feature = "audio-io")]
+            if let Some(rev_prod) = aec_reverse_prod.as_mut() {
+                mix_reverse_ref_frame(
+                    mixed,
+                    soundboard_tap_rx.as_mut(),
+                    &mut reverse_mono_scratch,
+                    &mut soundboard_tap_scratch,
+                );
+                let _ = crate::audio_io::push_reverse_ref_chunk(rev_prod, &reverse_mono_scratch);
+            }
             let mix_lvl = ratrix_media::compute_audio_level(mixed);
             if mix_lvl.peak_dbfs >= post_mix_peak_dbfs {
                 post_mix_peak_dbfs = mix_lvl.peak_dbfs;
@@ -8297,34 +8410,11 @@ mod tests {
         .await
         .unwrap();
 
-        // 1. StudioPure -> Balanced
-        bridge.send(RtcCommand::SetVoiceProfile(VoiceProfile::Balanced));
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if tr.published_profiles.lock().unwrap().len() >= 2 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-
-        let balanced_frame = {
-            let guard = tr.active_rx.lock().await;
-            let rx = guard.as_ref().expect("Balanced FrameReceiver present");
-            tokio::time::timeout(Duration::from_secs(1), rx.recv())
-                .await
-                .expect("Balanced FrameReceiver must receive frames after switch")
-                .expect("Balanced FrameReceiver must stay open")
-        };
-        assert!(balanced_frame.samples().iter().any(|&s| s.abs() > 0.1));
-
-        // 2. Balanced -> StudioPure
+        // 1. Balanced (default) -> StudioPure
         bridge.send(RtcCommand::SetVoiceProfile(VoiceProfile::StudioPure));
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if tr.published_profiles.lock().unwrap().len() >= 3 {
+                if tr.published_profiles.lock().unwrap().len() >= 2 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -8342,6 +8432,29 @@ mod tests {
                 .expect("StudioPure FrameReceiver must stay open")
         };
         assert!(studio_frame.samples().iter().any(|&s| s.abs() > 0.1));
+
+        // 2. StudioPure -> Balanced
+        bridge.send(RtcCommand::SetVoiceProfile(VoiceProfile::Balanced));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if tr.published_profiles.lock().unwrap().len() >= 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let balanced_frame = {
+            let guard = tr.active_rx.lock().await;
+            let rx = guard.as_ref().expect("Balanced FrameReceiver present");
+            tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("Balanced FrameReceiver must receive frames after switch")
+                .expect("Balanced FrameReceiver must stay open")
+        };
+        assert!(balanced_frame.samples().iter().any(|&s| s.abs() > 0.1));
 
         // 3. Switch VoiceProfile while Reconnecting -> deferred until Reconnected without killing pump.
         let tr_tx = tr.evt_tx.lock().unwrap().clone().unwrap();
@@ -8361,7 +8474,7 @@ mod tests {
         .await
         .unwrap();
 
-        bridge.send(RtcCommand::SetVoiceProfile(VoiceProfile::Balanced));
+        bridge.send(RtcCommand::SetVoiceProfile(VoiceProfile::StudioPure));
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(
             tr.published_profiles.lock().unwrap().len(),
@@ -8382,7 +8495,7 @@ mod tests {
         .unwrap();
 
         let reconn_prof = tr.published_profiles.lock().unwrap()[3];
-        assert_eq!(reconn_prof, VoiceProfile::Balanced);
+        assert_eq!(reconn_prof, VoiceProfile::StudioPure);
         let reconn_frame = {
             let guard = tr.active_rx.lock().await;
             let rx = guard.as_ref().expect("Reconnected FrameReceiver present");
@@ -11672,6 +11785,8 @@ mod tests {
             pending_unconfirmed_keys: HashMap::new(),
             e2ee_track_errors: HashMap::new(),
             e2ee_verified_tracks: 0,
+            #[cfg(feature = "audio-io")]
+            aec_cleanup: None,
         }
     }
 
@@ -11946,6 +12061,10 @@ mod tests {
             playback_tx_slot,
             evt_tx,
             false,
+            #[cfg(feature = "audio-io")]
+            None,
+            #[cfg(feature = "audio-io")]
+            None,
         );
 
         let (voice_tx, voice_rx) = frame_channel(8);
@@ -12573,5 +12692,42 @@ mod tests {
         bridge.send(RtcCommand::LeaveCall);
         bridge.send(RtcCommand::Shutdown);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[cfg(feature = "audio-io")]
+    #[test]
+    fn mix_reverse_ref_frame_sums_soundboard_tap_and_clamps_without_mutating_playback() {
+        use crate::audio_io::{push_reverse_ref_chunk, AEC_REVERSE_RING_CAPACITY_SAMPLES};
+
+        let mixed_stereo = vec![0.4_f32; STEREO_10MS_SAMPLES];
+        let mixed_snapshot = mixed_stereo.clone();
+        let (mut sb_prod, mut sb_cons) =
+            rtrb::RingBuffer::<f32>::new(AEC_REVERSE_RING_CAPACITY_SAMPLES);
+        // Partial soundboard chunk (256 mono samples) + NaN check + overflow clamp check.
+        let mut sb_chunk = vec![0.3_f32; 256];
+        sb_chunk[10] = f32::NAN;
+        sb_chunk[20] = 0.9;
+        assert_eq!(push_reverse_ref_chunk(&mut sb_prod, &sb_chunk), 256);
+
+        let mut reverse_mono = [0.0_f32; STEREO_10MS_SAMPLES / 2];
+        let mut sb_scratch = [0.0_f32; STEREO_10MS_SAMPLES / 2];
+        mix_reverse_ref_frame(
+            &mixed_stereo,
+            Some(&mut sb_cons),
+            &mut reverse_mono,
+            &mut sb_scratch,
+        );
+
+        // Original playback slice untouched.
+        assert_eq!(mixed_stereo, mixed_snapshot);
+        // First 256 samples include soundboard tap (0.4 + 0.3 = 0.7), NaN sanitized to 0.0 (0.4),
+        // and overflow clamped to 1.0 (0.4 + 0.9 -> 1.0).
+        assert!((reverse_mono[0] - 0.7).abs() < 1e-6);
+        assert!((reverse_mono[10] - 0.4).abs() < 1e-6);
+        assert_eq!(reverse_mono[20], 1.0);
+        assert!((reverse_mono[255] - 0.7).abs() < 1e-6);
+        // Remaining 224 samples contain only mono-folded mixer output (0.4).
+        assert!((reverse_mono[256] - 0.4).abs() < 1e-6);
+        assert!((reverse_mono[479] - 0.4).abs() < 1e-6);
     }
 }
