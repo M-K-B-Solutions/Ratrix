@@ -61,7 +61,7 @@ impl HardwareProbe for WindowsHardwareProbe {
         }
         encoders.push(software_fallback_encoder());
 
-        let (audio_inputs, audio_outputs) = probe_wasapi_audio_devices();
+        let (audio_inputs, audio_outputs) = probe_windows_audio_devices();
 
         HardwareCapabilities {
             gpus,
@@ -123,7 +123,9 @@ fn default_endpoint_id_preferring_communications(
     }
 }
 
-fn probe_wasapi_audio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>) {
+/// Enumerates the currently active WASAPI `(inputs, outputs)`; `is_default` marks the default
+/// communications endpoint. Blocking COM calls: run it off async worker threads.
+pub fn probe_windows_audio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>) {
     let _ = wasapi::initialize_mta();
     let Ok(enumerator) = wasapi::DeviceEnumerator::new() else {
         return (Vec::new(), Vec::new());

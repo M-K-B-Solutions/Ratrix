@@ -40,6 +40,7 @@ use crate::{
 pub struct WindowsAppAudioCapture;
 
 const WASAPI_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const WASAPI_START_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct WasapiController {
     stop_flag: Arc<AtomicBool>,
@@ -116,6 +117,35 @@ impl Drop for WasapiController {
     }
 }
 
+/// Why the capture thread did not report a running loopback stream.
+#[derive(Debug)]
+struct WasapiStartFailure {
+    reason: String,
+    /// The thread is still blocked in WASAPI, so joining it would block too.
+    stalled: bool,
+}
+
+/// Waits for the capture thread to report that the loopback stream started.
+async fn await_wasapi_ready(
+    ready_rx: tokio::sync::oneshot::Receiver<Result<(), String>>,
+    timeout: Duration,
+) -> Result<(), WasapiStartFailure> {
+    let failed = |reason: String| WasapiStartFailure {
+        reason,
+        stalled: false,
+    };
+    match tokio::time::timeout(timeout, ready_rx).await {
+        Ok(Ok(result)) => result.map_err(failed),
+        Ok(Err(_)) => Err(failed(
+            "WASAPI capture thread exited during startup".to_owned(),
+        )),
+        Err(_) => Err(WasapiStartFailure {
+            reason: format!("WASAPI loopback startup timed out after {timeout:?}"),
+            stalled: true,
+        }),
+    }
+}
+
 impl AppAudioCaptureSource for WindowsAppAudioCapture {
     async fn list_targets(&self) -> Result<Vec<AppAudioTargetDescriptor>, MediaError> {
         tokio::task::spawn_blocking(enumerate_windows_audio_targets)
@@ -152,18 +182,10 @@ impl AppAudioCaptureSource for WindowsAppAudioCapture {
                 MediaError::Backend(format!("failed to spawn WASAPI capture thread: {err}"))
             })?;
 
-        match ready_rx.await {
-            Ok(Ok(())) => {}
-            Ok(Err(reason)) => {
-                stop_flag.store(true, Ordering::Release);
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = join_handle.join();
-                })
-                .await;
-                return Err(MediaError::Backend(reason));
-            }
-            Err(_) => {
-                stop_flag.store(true, Ordering::Release);
+        if let Err(failure) = await_wasapi_ready(ready_rx, WASAPI_START_TIMEOUT).await {
+            stop_flag.store(true, Ordering::Release);
+            // A stalled thread is left detached; `stop_flag` ends it if activation ever returns.
+            if !failure.stalled {
                 let _ = tokio::time::timeout(
                     WASAPI_STOP_TIMEOUT,
                     tokio::task::spawn_blocking(move || {
@@ -171,10 +193,8 @@ impl AppAudioCaptureSource for WindowsAppAudioCapture {
                     }),
                 )
                 .await;
-                return Err(MediaError::Backend(
-                    "WASAPI capture thread exited during startup".to_owned(),
-                ));
             }
+            return Err(MediaError::Backend(failure.reason));
         }
 
         Ok(AudioCaptureSession::new(
@@ -478,4 +498,24 @@ fn now_us() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stalled_loopback_startup_times_out_with_an_error() {
+        // The sender stays alive and silent, like a hung `ActivateAudioInterfaceAsync`.
+        let (_ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            await_wasapi_ready(ready_rx, Duration::from_millis(20)),
+        )
+        .await
+        .expect("startup wait must enforce its own timeout");
+        let failure = outcome.expect_err("stall is an error");
+        assert!(failure.stalled);
+        assert!(failure.reason.contains("timed out"));
+    }
 }

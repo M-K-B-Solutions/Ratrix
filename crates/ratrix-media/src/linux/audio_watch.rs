@@ -29,8 +29,8 @@ use pw::{
 
 use crate::{
     audio_watch::{
-        AudioDeviceChangeEvent, AudioDeviceChangeKind, AudioDeviceEventDebouncer,
-        AudioDeviceWatcherHandle, AUDIO_DEVICE_DEBOUNCE_WINDOW,
+        next_reconnect_attempt, AudioDeviceChangeEvent, AudioDeviceChangeKind,
+        AudioDeviceEventDebouncer, AudioDeviceWatcherHandle, AUDIO_DEVICE_DEBOUNCE_WINDOW,
         AUDIO_DEVICE_WATCH_CHANNEL_CAPACITY,
     },
     error::MediaError,
@@ -228,8 +228,10 @@ fn run_pipewire_device_watch_supervisor(
         if let Ok(mut guard) = active_ctrl.lock() {
             *guard = Some(ctrl_tx);
         }
-        let disconnected =
-            run_pipewire_device_watch_loop(Arc::clone(&stop_flag), ctrl_rx, event_tx.clone());
+        let WatchLoopExit {
+            disconnected,
+            synced,
+        } = run_pipewire_device_watch_loop(Arc::clone(&stop_flag), ctrl_rx, event_tx.clone());
         if let Ok(mut guard) = active_ctrl.lock() {
             guard.take();
         }
@@ -239,7 +241,8 @@ fn run_pipewire_device_watch_supervisor(
         if !disconnected {
             break;
         }
-        attempt = attempt.saturating_add(1);
+        // A session that completed its initial sync was a clean connection: start a new budget.
+        attempt = next_reconnect_attempt(attempt, synced);
         if attempt > RECONNECT_MAX_ATTEMPTS {
             tracing::warn!(
                 attempts = RECONNECT_MAX_ATTEMPTS,
@@ -261,26 +264,43 @@ fn run_pipewire_device_watch_supervisor(
     tracing::info!("ratrix-pw-devwatch: exited cleanly");
 }
 
+/// How one watcher session ended.
+struct WatchLoopExit {
+    /// The daemon connection was lost (or never made), so reconnecting is worthwhile.
+    disconnected: bool,
+    /// The initial registry/metadata sync completed during this session.
+    synced: bool,
+}
+
+impl WatchLoopExit {
+    const fn unsynced(disconnected: bool) -> Self {
+        Self {
+            disconnected,
+            synced: false,
+        }
+    }
+}
+
 fn run_pipewire_device_watch_loop(
     stop_flag: Arc<AtomicBool>,
     ctrl_rx: pw::channel::Receiver<WatchControl>,
     event_tx: flume::Sender<AudioDeviceChangeEvent>,
-) -> bool {
+) -> WatchLoopExit {
     let Ok(mainloop) = MainLoopRc::new(None) else {
         tracing::warn!("ratrix-pw-devwatch: failed to create PipeWire MainLoop");
-        return false;
+        return WatchLoopExit::unsynced(false);
     };
     let Ok(context) = ContextRc::new(&mainloop, None) else {
         tracing::warn!("ratrix-pw-devwatch: failed to create PipeWire Context");
-        return false;
+        return WatchLoopExit::unsynced(false);
     };
     let Ok(core) = context.connect_rc(None) else {
         tracing::warn!("ratrix-pw-devwatch: failed to connect to PipeWire daemon");
-        return true;
+        return WatchLoopExit::unsynced(true);
     };
     let Ok(registry) = core.get_registry_rc() else {
         tracing::warn!("ratrix-pw-devwatch: failed to acquire PipeWire registry");
-        return true;
+        return WatchLoopExit::unsynced(true);
     };
 
     let state = Rc::new(RefCell::new(WatcherState::new()));
@@ -447,7 +467,11 @@ fn run_pipewire_device_watch_loop(
 
     tracing::info!("ratrix-pw-devwatch: listening for PipeWire audio device/default changes");
     mainloop.run();
-    disconnected.load(Ordering::Acquire)
+    let synced = state.borrow().initial_sync_done;
+    WatchLoopExit {
+        disconnected: disconnected.load(Ordering::Acquire),
+        synced,
+    }
 }
 
 #[cfg(test)]

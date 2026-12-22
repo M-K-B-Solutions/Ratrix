@@ -205,9 +205,30 @@ impl Drop for AudioDeviceWatcherHandle {
     }
 }
 
+/// Returns the 1-based reconnect attempt to use after a lost PipeWire connection. A connection
+/// that was healthy starts a fresh budget instead of inheriting earlier failures.
+pub fn next_reconnect_attempt(previous_attempt: usize, was_healthy: bool) -> usize {
+    if was_healthy {
+        1
+    } else {
+        previous_attempt.saturating_add(1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_attempt_restarts_after_a_healthy_connection() {
+        // Consecutive failures keep climbing the backoff schedule.
+        assert_eq!(next_reconnect_attempt(0, false), 1);
+        assert_eq!(next_reconnect_attempt(1, false), 2);
+        assert_eq!(next_reconnect_attempt(7, false), 8);
+        // A connection that became healthy gets the full budget back, even after 8 attempts.
+        assert_eq!(next_reconnect_attempt(8, true), 1);
+        assert_eq!(next_reconnect_attempt(3, true), 1);
+    }
 
     #[test]
     fn debouncer_coalesces_400ms_burst_per_direction_and_device() {

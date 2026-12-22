@@ -182,6 +182,27 @@ pub fn build_screenshare_audio_source_options() -> AudioSourceOptions {
     }
 }
 
+/// Builds LiveKit [`AudioSourceOptions`] for the voice microphone track.
+///
+/// Every voice profile disables libwebrtc's source DSP: echo cancellation and noise suppression
+/// already run locally (`ApmStage`, `nnnoiseless`) and must not be stacked a second time.
+fn build_microphone_audio_source_options() -> AudioSourceOptions {
+    AudioSourceOptions {
+        echo_cancellation: false,
+        noise_suppression: false,
+        auto_gain_control: false,
+    }
+}
+
+/// Channel count requested from LiveKit's decoder for a remote audio track. Voice is published
+/// mono and upmixed by [`normalize_remote_audio_frame`]; screenshare audio stays stereo.
+fn remote_audio_stream_channels(role: AudioTrackRole) -> i32 {
+    match role {
+        AudioTrackRole::Voice => 1,
+        AudioTrackRole::ScreenShareAudio => 2,
+    }
+}
+
 /// Builds LiveKit [`TrackPublishOptions`] for the dedicated `TrackSource::ScreenshareAudio` track.
 pub fn build_screenshare_audio_publish_options() -> TrackPublishOptions {
     TrackPublishOptions {
@@ -1072,11 +1093,7 @@ impl RtcTransportSession for LiveKitSession {
             self.unpublish_microphone().await?;
 
             let params = profile.params();
-            let audio_opts = AudioSourceOptions {
-                echo_cancellation: params.echo_cancellation,
-                noise_suppression: params.noise_suppression,
-                auto_gain_control: params.auto_gain_control,
-            };
+            let audio_opts = build_microphone_audio_source_options();
             let source = NativeAudioSource::new(audio_opts, CANONICAL_AUDIO_SAMPLE_RATE_HZ, 1, 100);
             let track = LocalAudioTrack::create_audio_track(
                 "ratrix-mic",
@@ -1092,6 +1109,8 @@ impl RtcTransportSession for LiveKitSession {
                 }),
                 ..Default::default()
             };
+            // LiveKit disables Opus RED on E2EE rooms, whatever was requested.
+            let red_active = !self.is_e2ee_enabled() && pub_opts.red;
 
             let pub_handle = self
                 .room
@@ -1109,6 +1128,7 @@ impl RtcTransportSession for LiveKitSession {
                 track_sid = %pub_handle.sid(),
                 profile = ?profile,
                 bitrate_bps = params.opus_bitrate_bps,
+                red_active,
                 "Published LiveKit microphone track"
             );
 
@@ -1431,6 +1451,7 @@ impl RtcTransportSession for LiveKitSession {
             );
 
             let pub_opts = build_screenshare_audio_publish_options();
+            let red_active = !self.is_e2ee_enabled() && pub_opts.red;
 
             let pub_handle = self
                 .room
@@ -1442,6 +1463,12 @@ impl RtcTransportSession for LiveKitSession {
                 })?;
             self.sync_local_sender_e2ee_key("screenshare_audio", &pub_handle.sid().to_string())
                 .await;
+
+            tracing::info!(
+                track_sid = %pub_handle.sid(),
+                red_active,
+                "Published LiveKit screenshare audio track"
+            );
 
             let pump = spawn_audio_frame_pump(spec.frames, source, 2, "screenshare_audio");
             self.screen_audio_track = Some(track);
@@ -2039,7 +2066,7 @@ fn build_subscribed_track_event(
             let mut stream = NativeAudioStream::new(
                 audio_track.rtc_track(),
                 CANONICAL_AUDIO_SAMPLE_RATE_HZ as i32,
-                2,
+                remote_audio_stream_channels(role),
             );
             let log_pid = participant_id.clone();
             let log_tid = track_id.clone();
@@ -2954,6 +2981,23 @@ mod tests {
         assert_eq!(
             map_audio_role(TrackSource::Microphone),
             AudioTrackRole::Voice
+        );
+    }
+
+    #[test]
+    fn microphone_source_disables_webrtc_dsp_for_every_voice_profile() {
+        let opts = build_microphone_audio_source_options();
+        assert!(!opts.echo_cancellation);
+        assert!(!opts.noise_suppression);
+        assert!(!opts.auto_gain_control);
+    }
+
+    #[test]
+    fn remote_voice_decodes_mono_and_screenshare_audio_stays_stereo() {
+        assert_eq!(remote_audio_stream_channels(AudioTrackRole::Voice), 1);
+        assert_eq!(
+            remote_audio_stream_channels(AudioTrackRole::ScreenShareAudio),
+            2
         );
     }
 

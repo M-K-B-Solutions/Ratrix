@@ -377,11 +377,14 @@ impl Drop for SoundboardPlaybackHandle {
     }
 }
 
+/// Feeder-side end of the ring a tap guard uses to hand reverse-tap producers back.
+type TapReturnConsumer = rtrb::Consumer<(u64, rtrb::Producer<f32>)>;
+
 struct OpenedSoundboardStream {
     stream: Stream,
     cmd_prod: rtrb::Producer<SoundboardRtCmd>,
     recycle_cons: rtrb::Consumer<Arc<DecodedSoundClip>>,
-    tap_return_cons: rtrb::Consumer<(u64, rtrb::Producer<f32>)>,
+    tap_return_cons: TapReturnConsumer,
 }
 
 fn sleep_interruptible(stop_flag: &AtomicBool, total_ms: u64) -> bool {
@@ -404,7 +407,8 @@ fn try_open_soundboard_device(
     deafened: &Arc<AtomicBool>,
     stream_errored: &Arc<AtomicBool>,
     active_voices: &Arc<AtomicUsize>,
-    initial_tap: Option<(u64, rtrb::Producer<f32>)>,
+    reverse_tap: Option<&SoundboardReverseTap>,
+    seen_tap_gen: &mut u64,
 ) -> Result<OpenedSoundboardStream, String> {
     let supported = device
         .default_output_config()
@@ -417,33 +421,59 @@ fn try_open_soundboard_device(
     let (cmd_prod, cmd_cons) = rtrb::RingBuffer::<SoundboardRtCmd>::new(CMD_RING_CAPACITY);
     let (recycle_prod, recycle_cons) =
         rtrb::RingBuffer::<Arc<DecodedSoundClip>>::new(RECYCLE_RING_CAPACITY);
-    let (tap_return_prod, tap_return_cons) =
-        rtrb::RingBuffer::<(u64, rtrb::Producer<f32>)>::new(TAP_RETURN_RING_CAPACITY);
-    let tap_guard = SoundboardTapGuard::new(initial_tap, tap_return_prod);
-
-    let stream = build_typed_soundboard_stream(
-        device,
-        stream_cfg,
-        sample_format,
-        dst_rate,
-        dst_channels,
-        cmd_cons,
-        recycle_prod,
-        tap_guard,
-        Arc::clone(volume_bits),
-        Arc::clone(deafened),
-        Arc::clone(stream_errored),
-        Arc::clone(active_voices),
-    )?;
-    stream
-        .play()
-        .map_err(|e| format!("failed starting soundboard stream: {e}"))?;
+    let (stream, tap_return_cons) =
+        open_with_reverse_tap(reverse_tap, seen_tap_gen, |tap_guard| {
+            let stream = build_typed_soundboard_stream(
+                device,
+                stream_cfg,
+                sample_format,
+                dst_rate,
+                dst_channels,
+                cmd_cons,
+                recycle_prod,
+                tap_guard,
+                Arc::clone(volume_bits),
+                Arc::clone(deafened),
+                Arc::clone(stream_errored),
+                Arc::clone(active_voices),
+            )?;
+            stream
+                .play()
+                .map_err(|e| format!("failed starting soundboard stream: {e}"))?;
+            Ok(stream)
+        })?;
     Ok(OpenedSoundboardStream {
         stream,
         cmd_prod,
         recycle_cons,
         tap_return_cons,
     })
+}
+
+/// Runs one device-open attempt with a tap guard built from any newly attached reverse tap.
+fn open_with_reverse_tap<T>(
+    reverse_tap: Option<&SoundboardReverseTap>,
+    seen_tap_gen: &mut u64,
+    open: impl FnOnce(SoundboardTapGuard) -> Result<T, String>,
+) -> Result<(T, TapReturnConsumer), String> {
+    let (tap_return_prod, mut tap_return_cons) =
+        rtrb::RingBuffer::<(u64, rtrb::Producer<f32>)>::new(TAP_RETURN_RING_CAPACITY);
+    let previous_gen = *seen_tap_gen;
+    let initial_tap = reverse_tap.and_then(|tap| {
+        let (gen, prod_opt) = tap.take_if_changed(*seen_tap_gen)?;
+        *seen_tap_gen = gen;
+        prod_opt.map(|p| (gen, p))
+    });
+    match open(SoundboardTapGuard::new(initial_tap, tap_return_prod)) {
+        Ok(opened) => Ok((opened, tap_return_cons)),
+        Err(err) => {
+            // The failed open dropped the guard, which sent the producer back over the ring.
+            // Restore it and rewind so the next candidate takes it again.
+            drain_tap_returns(&mut tap_return_cons, reverse_tap);
+            *seen_tap_gen = previous_gen;
+            Err(err)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -457,22 +487,15 @@ fn open_soundboard_stream_with_fallback(
     reverse_tap: Option<&SoundboardReverseTap>,
     seen_tap_gen: &mut u64,
 ) -> Result<OpenedSoundboardStream, String> {
-    let take_initial = |seen: &mut u64| -> Option<(u64, rtrb::Producer<f32>)> {
-        let tap = reverse_tap?;
-        let (gen, prod_opt) = tap.take_if_changed(*seen)?;
-        *seen = gen;
-        prod_opt.map(|p| (gen, p))
-    };
-
     if let Some(preferred_dev) = resolve_cpal_output_device(host, preferred_output) {
-        let initial_tap = take_initial(seen_tap_gen);
         match try_open_soundboard_device(
             &preferred_dev,
             volume_bits,
             deafened,
             stream_errored,
             active_voices,
-            initial_tap,
+            reverse_tap,
+            seen_tap_gen,
         ) {
             Ok(opened) => return Ok(opened),
             Err(err) => {
@@ -491,28 +514,28 @@ fn open_soundboard_stream_with_fallback(
     }
 
     if let Some(default_dev) = host.default_output_device() {
-        let initial_tap = take_initial(seen_tap_gen);
         if let Ok(opened) = try_open_soundboard_device(
             &default_dev,
             volume_bits,
             deafened,
             stream_errored,
             active_voices,
-            initial_tap,
+            reverse_tap,
+            seen_tap_gen,
         ) {
             return Ok(opened);
         }
     }
 
     if let Some(first_valid) = find_enumerated_fallback_output_device(host) {
-        let initial_tap = take_initial(seen_tap_gen);
         return try_open_soundboard_device(
             &first_valid,
             volume_bits,
             deafened,
             stream_errored,
             active_voices,
-            initial_tap,
+            reverse_tap,
+            seen_tap_gen,
         );
     }
 
@@ -1256,6 +1279,35 @@ mod tests {
         tracker.mark_resumed();
         assert!(!tracker.observe(0, base + Duration::from_secs(5)));
         assert!(tracker.observe(0, base + Duration::from_secs(5) + IDLE_STREAM_PAUSE));
+    }
+
+    #[test]
+    fn failed_preferred_device_open_keeps_reverse_tap_for_the_fallback() {
+        use super::{open_with_reverse_tap, SoundboardReverseTap, SoundboardTapGuard};
+        use crate::audio_io::AEC_REVERSE_RING_CAPACITY_SAMPLES;
+
+        let tap = SoundboardReverseTap::new();
+        let (prod, mut cons) = rtrb::RingBuffer::<f32>::new(AEC_REVERSE_RING_CAPACITY_SAMPLES);
+        tap.attach(prod);
+        let mut seen = 0u64;
+
+        // Preferred device: the guard is built, then the open fails and drops it.
+        let failed = open_with_reverse_tap(Some(&tap), &mut seen, |guard| {
+            drop(guard);
+            Err::<SoundboardTapGuard, _>("preferred device open failed".to_owned())
+        });
+        assert!(failed.is_err());
+
+        // Fallback device: must receive the same ring and feed it.
+        let (mut guard, _returns) =
+            open_with_reverse_tap(Some(&tap), &mut seen, Ok).expect("fallback opens");
+        guard.push_stereo_f32(&[0.5, 0.5]);
+        assert_eq!(
+            cons.slots(),
+            1,
+            "fallback stream lost the soundboard reverse tap"
+        );
+        assert_eq!(cons.pop(), Ok(0.5));
     }
 
     #[test]

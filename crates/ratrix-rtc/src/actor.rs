@@ -3862,13 +3862,16 @@ pub(crate) fn mix_reverse_ref_frame(
     }
     if let Some(sb_rx) = soundboard_tap_rx {
         let _ = crate::audio_io::drain_reverse_ref_stall(sb_rx);
-        let sb_len = crate::audio_io::pop_reverse_ref_samples(sb_rx, &mut sb_scratch[..]);
-        for (dst, &src) in reverse_mono[..sb_len]
-            .iter_mut()
-            .zip(sb_scratch[..sb_len].iter())
-        {
-            let clean = if src.is_finite() { src } else { 0.0 };
-            *dst = (*dst + clean).clamp(-1.0, 1.0);
+        // Whole frames only: a partial pop would shift every later frame boundary.
+        if sb_rx.slots() >= sb_scratch.len() {
+            let sb_len = crate::audio_io::pop_reverse_ref_samples(sb_rx, &mut sb_scratch[..]);
+            for (dst, &src) in reverse_mono[..sb_len]
+                .iter_mut()
+                .zip(sb_scratch[..sb_len].iter())
+            {
+                let clean = if src.is_finite() { src } else { 0.0 };
+                *dst = (*dst + clean).clamp(-1.0, 1.0);
+            }
         }
     }
 }
@@ -12718,16 +12721,27 @@ mod tests {
             &mut sb_scratch,
         );
 
+        // A fragment shorter than one frame stays queued instead of misaligning the boundary.
+        assert_eq!(sb_cons.slots(), 256);
+        assert!(reverse_mono.iter().all(|&s| (s - 0.4).abs() < 1e-6));
+
+        // Once a full frame is available it is mixed whole.
+        assert_eq!(push_reverse_ref_chunk(&mut sb_prod, &[0.3_f32; 224]), 224);
+        mix_reverse_ref_frame(
+            &mixed_stereo,
+            Some(&mut sb_cons),
+            &mut reverse_mono,
+            &mut sb_scratch,
+        );
+
         // Original playback slice untouched.
         assert_eq!(mixed_stereo, mixed_snapshot);
-        // First 256 samples include soundboard tap (0.4 + 0.3 = 0.7), NaN sanitized to 0.0 (0.4),
-        // and overflow clamped to 1.0 (0.4 + 0.9 -> 1.0).
+        // Soundboard tap summed (0.4 + 0.3 = 0.7), NaN sanitized to 0.0 (0.4), and overflow
+        // clamped to 1.0 (0.4 + 0.9 -> 1.0).
         assert!((reverse_mono[0] - 0.7).abs() < 1e-6);
         assert!((reverse_mono[10] - 0.4).abs() < 1e-6);
         assert_eq!(reverse_mono[20], 1.0);
-        assert!((reverse_mono[255] - 0.7).abs() < 1e-6);
-        // Remaining 224 samples contain only mono-folded mixer output (0.4).
-        assert!((reverse_mono[256] - 0.4).abs() < 1e-6);
-        assert!((reverse_mono[479] - 0.4).abs() < 1e-6);
+        assert!((reverse_mono[479] - 0.7).abs() < 1e-6);
+        assert_eq!(sb_cons.slots(), 0);
     }
 }

@@ -47,10 +47,17 @@ const CAPTURE_CHUNK_FRAMES_48K: usize = CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize 
 pub(crate) const AEC_REVERSE_FRAME_SAMPLES: usize = CAPTURE_CHUNK_FRAMES_48K;
 /// Bounded 250 ms mono 48 kHz reverse-reference ring capacity (`25 * 480 = 12_000` samples).
 pub(crate) const AEC_REVERSE_RING_CAPACITY_SAMPLES: usize = AEC_REVERSE_FRAME_SAMPLES * 25;
-/// Drain excess oldest reverse-reference frames when buffered lag exceeds 4 frames (40 ms).
-const AEC_REVERSE_STALL_TRIGGER_FRAMES: usize = 4;
-/// Target buffered depth (~2 frames / 20 ms) after stall-recovery draining.
+/// Buffered lag above 8 frames (80 ms) counts as a stall. Kept well above the ~5-frame bursts of
+/// a 2048-frame PipeWire quantum (42.7 ms).
+const AEC_REVERSE_STALL_TRIGGER_FRAMES: usize = 8;
+/// Target buffered depth (~2 frames / 20 ms) after stall recovery.
 const AEC_REVERSE_STALL_TARGET_FRAMES: usize = 2;
+/// Extra reverse frames AEC3 is fed per capture tick while catching up on a stall.
+#[cfg(feature = "livekit-transport")]
+const AEC_REVERSE_CATCHUP_FRAMES_PER_TICK: usize = 2;
+/// Lag beyond 16 frames (160 ms) is discarded instead of fed to AEC3.
+#[cfg(feature = "livekit-transport")]
+const AEC_REVERSE_HARD_CAP_FRAMES: usize = 16;
 /// Nominal seeded playback-to-capture echo delay in milliseconds (Linux PipeWire & Windows WASAPI).
 #[cfg(feature = "livekit-transport")]
 pub(crate) const DEFAULT_AEC_STREAM_DELAY_MS: i32 = 60;
@@ -419,11 +426,15 @@ pub(crate) fn pop_reverse_ref_samples(
     }
 }
 
-/// Stall recovery: when more than 4 frames (40 ms) are queued, discards whole oldest
+/// Stall recovery: when more than 8 frames (80 ms) are queued, discards whole oldest
 /// 480-sample chunks until at most 2 frames (20 ms) remain. Returns samples discarded.
 pub(crate) fn drain_reverse_ref_stall(consumer: &mut rtrb::Consumer<f32>) -> usize {
+    drain_reverse_ref_above(consumer, AEC_REVERSE_STALL_TRIGGER_FRAMES)
+}
+
+fn drain_reverse_ref_above(consumer: &mut rtrb::Consumer<f32>, trigger_frames: usize) -> usize {
     let avail = consumer.slots();
-    let trigger = AEC_REVERSE_STALL_TRIGGER_FRAMES * AEC_REVERSE_FRAME_SAMPLES;
+    let trigger = trigger_frames * AEC_REVERSE_FRAME_SAMPLES;
     if avail <= trigger {
         return 0;
     }
@@ -442,6 +453,53 @@ pub(crate) fn drain_reverse_ref_stall(consumer: &mut rtrb::Consumer<f32>) -> usi
     } else {
         0
     }
+}
+
+/// Discards everything queued, so audio that built up while AEC3 was not consuming never reaches it.
+#[cfg(feature = "livekit-transport")]
+fn drain_reverse_ref_all(consumer: &mut rtrb::Consumer<f32>) {
+    let queued = consumer.slots();
+    if let Ok(chunk) = consumer.read_chunk(queued) {
+        chunk.commit_all();
+    }
+}
+
+/// Advances AEC3's render timeline for one 10 ms capture tick.
+///
+/// Always feeds one frame, substituting silence on underflow so render never slips against
+/// capture. Once lag passes the stall trigger, up to two extra frames are fed per tick until the
+/// ring is back at its target depth; audio is only discarded past the hard cap.
+#[cfg(feature = "livekit-transport")]
+pub(crate) fn feed_reverse_ref_tick(
+    consumer: &mut rtrb::Consumer<f32>,
+    catching_up: &mut bool,
+    scratch: &mut [f32; AEC_REVERSE_FRAME_SAMPLES],
+    mut feed: impl FnMut(&[f32]),
+) {
+    let _ = drain_reverse_ref_above(consumer, AEC_REVERSE_HARD_CAP_FRAMES);
+    if consumer.slots() > AEC_REVERSE_STALL_TRIGGER_FRAMES * AEC_REVERSE_FRAME_SAMPLES {
+        *catching_up = true;
+    }
+
+    if consumer.slots() >= AEC_REVERSE_FRAME_SAMPLES {
+        let _ = pop_reverse_ref_samples(consumer, &mut scratch[..]);
+    } else {
+        scratch.fill(0.0);
+    }
+    feed(&scratch[..]);
+
+    if !*catching_up {
+        return;
+    }
+    let target = AEC_REVERSE_STALL_TARGET_FRAMES * AEC_REVERSE_FRAME_SAMPLES;
+    for _ in 0..AEC_REVERSE_CATCHUP_FRAMES_PER_TICK {
+        if consumer.slots() <= target {
+            break;
+        }
+        let _ = pop_reverse_ref_samples(consumer, &mut scratch[..]);
+        feed(&scratch[..]);
+    }
+    *catching_up = consumer.slots() > target;
 }
 
 #[cfg(feature = "livekit-transport")]
@@ -468,6 +526,7 @@ pub(crate) struct ApmStage {
     reverse_i16: Box<[i16; CAPTURE_CHUNK_FRAMES_48K]>,
     reverse_f32_scratch: Box<[f32; CAPTURE_CHUNK_FRAMES_48K]>,
     reverse_rx: Option<rtrb::Consumer<f32>>,
+    reverse_catching_up: bool,
     delay_ms: i32,
     logged_reverse_err: bool,
     logged_delay_err: bool,
@@ -483,6 +542,7 @@ impl ApmStage {
             reverse_i16: Box::new([0; CAPTURE_CHUNK_FRAMES_48K]),
             reverse_f32_scratch: Box::new([0.0; CAPTURE_CHUNK_FRAMES_48K]),
             reverse_rx: None,
+            reverse_catching_up: false,
             delay_ms: DEFAULT_AEC_STREAM_DELAY_MS,
             logged_reverse_err: false,
             logged_delay_err: false,
@@ -490,7 +550,10 @@ impl ApmStage {
         }
     }
 
-    pub(crate) fn set_reverse_rx(&mut self, rx: Option<rtrb::Consumer<f32>>) {
+    pub(crate) fn set_reverse_rx(&mut self, mut rx: Option<rtrb::Consumer<f32>>) {
+        if let Some(rx) = rx.as_mut() {
+            drain_reverse_ref_all(rx);
+        }
         self.reverse_rx = rx;
         self.reset();
     }
@@ -511,6 +574,7 @@ impl ApmStage {
 
     pub(crate) fn reset(&mut self) {
         self.apm = None;
+        self.reverse_catching_up = false;
         self.logged_reverse_err = false;
         self.logged_delay_err = false;
         self.logged_process_err = false;
@@ -531,6 +595,12 @@ impl ApmStage {
             || self.reverse_rx.is_none()
             || samples.len() != CAPTURE_CHUNK_FRAMES_48K
         {
+            // The playback side keeps pushing while bypassed; don't let it pile up.
+            if !aec_enabled || mic_testing_active {
+                if let Some(rx) = self.reverse_rx.as_mut() {
+                    drain_reverse_ref_all(rx);
+                }
+            }
             if self.apm.is_some() {
                 self.reset();
             }
@@ -538,36 +608,38 @@ impl ApmStage {
         }
 
         let apm = self.apm.get_or_insert_with(|| {
+            if let Some(rx) = self.reverse_rx.as_mut() {
+                drain_reverse_ref_all(rx);
+            }
             // AEC3 ON, AGC2 OFF, HPF ON, WebRTC NS OFF so nnnoiseless stays the sole NS stage.
             livekit::webrtc::native::apm::AudioProcessingModule::new(true, false, true, false)
         });
 
         let sample_rate = CANONICAL_AUDIO_SAMPLE_RATE_HZ as i32;
         if let Some(rx) = self.reverse_rx.as_mut() {
-            let _ = drain_reverse_ref_stall(rx);
-            if rx.slots() >= AEC_REVERSE_FRAME_SAMPLES {
-                let popped = pop_reverse_ref_samples(rx, &mut self.reverse_f32_scratch[..]);
-                if popped == AEC_REVERSE_FRAME_SAMPLES {
-                    for (dst, &src) in self
-                        .reverse_i16
-                        .iter_mut()
-                        .zip(self.reverse_f32_scratch.iter())
-                    {
+            let reverse_i16 = &mut self.reverse_i16;
+            let logged_reverse_err = &mut self.logged_reverse_err;
+            feed_reverse_ref_tick(
+                rx,
+                &mut self.reverse_catching_up,
+                &mut self.reverse_f32_scratch,
+                |frame| {
+                    for (dst, &src) in reverse_i16.iter_mut().zip(frame.iter()) {
                         *dst = sanitize_f32_to_i16(src);
                     }
                     if let Err(err) =
-                        apm.process_reverse_stream(&mut self.reverse_i16[..], sample_rate, 1)
+                        apm.process_reverse_stream(&mut reverse_i16[..], sample_rate, 1)
                     {
-                        if !self.logged_reverse_err {
+                        if !*logged_reverse_err {
                             tracing::warn!(
                                 %err,
                                 "WebRTC APM process_reverse_stream failed; suppressing repeat logs"
                             );
-                            self.logged_reverse_err = true;
+                            *logged_reverse_err = true;
                         }
                     }
-                }
-            }
+                },
+            );
         }
 
         for (dst, &src) in self.capture_i16.iter_mut().zip(samples.iter()) {
@@ -1747,6 +1819,7 @@ fn run_mic_thread_pipewire(
     let mut accum_48k = Vec::<f32>::with_capacity(chunk_len * 2);
     let mut mic_dsp = MicDspProcessor::new();
     let mut seen_rev_gen = u64::MAX;
+    let mut seen_reconnect_gen = 0u64;
     let mut logged_first_frame = false;
     let mut last_telemetry = Instant::now();
     let mut ts_us = 0u64;
@@ -1754,6 +1827,13 @@ fn run_mic_thread_pipewire(
     while !stop_flag.load(Ordering::Acquire) && !tx.is_closed() && pw_handle.is_alive() {
         let popped = pop_frame_aligned_samples(&mut consumer, &mut raw_scratch, ch);
         if popped > 0 {
+            // An internal reconnect invalidates the echo canceller and any partial frame.
+            let reconnect_gen = pw_handle.reconnect_generation();
+            if reconnect_gen != seen_reconnect_gen {
+                seen_reconnect_gen = reconnect_gen;
+                accum_48k.clear();
+                mic_dsp.reset_aec();
+            }
             accum_48k.extend_from_slice(&raw_scratch[..popped]);
             while accum_48k.len() >= chunk_len {
                 if let Some(new_rev) = aec_reverse_ref.take_if_changed(&mut seen_rev_gen) {
@@ -3043,7 +3123,7 @@ mod tests {
         }
         assert_eq!(cons.slots(), AEC_REVERSE_RING_CAPACITY_SAMPLES);
 
-        // 4. Stall recovery drains excess (> 4 frames) down to <= 2 frames of newest audio.
+        // 4. Stall recovery drains excess (> 8 frames) down to <= 2 frames of newest audio.
         let discarded = drain_reverse_ref_stall(&mut cons);
         assert_eq!(discarded, 23 * AEC_REVERSE_FRAME_SAMPLES);
         assert_eq!(cons.slots(), 2 * AEC_REVERSE_FRAME_SAMPLES);
@@ -3164,6 +3244,130 @@ mod tests {
                 && (erle_unity - erle_constant_4x).abs() < 0.5,
             "expected gain-after-APM ERLE invariance: unity={erle_unity:.2} dB switch={erle_high_gain_switch:.2} dB const4x={erle_constant_4x:.2} dB"
         );
+    }
+
+    #[cfg(feature = "livekit-transport")]
+    #[test]
+    fn aec3_drains_stale_reverse_audio_on_bypass_attach_and_creation() {
+        use super::{
+            push_reverse_ref_chunk, MicDspProcessor, AEC_REVERSE_FRAME_SAMPLES,
+            AEC_REVERSE_RING_CAPACITY_SAMPLES,
+        };
+
+        let n = AEC_REVERSE_FRAME_SAMPLES;
+        let capacity = AEC_REVERSE_RING_CAPACITY_SAMPLES;
+        let stale = vec![0.25_f32; n];
+        let fill = |prod: &mut rtrb::Producer<f32>| {
+            for _ in 0..5 {
+                assert_eq!(push_reverse_ref_chunk(prod, &stale), n);
+            }
+        };
+
+        // Attaching a ring that filled while nobody was consuming (listen-only upgrade).
+        let (mut prod, cons) = rtrb::RingBuffer::<f32>::new(capacity);
+        fill(&mut prod);
+        let mut dsp = MicDspProcessor::new();
+        dsp.set_aec_reverse_rx(Some(cons));
+        assert_eq!(prod.slots(), capacity, "attach must drain stale audio");
+
+        // StudioPure (AEC off) keeps the ring empty so switching to Balanced starts live.
+        fill(&mut prod);
+        let mut capture = vec![0.1_f32; n];
+        dsp.process_chunk_in_place(&mut capture, 1.0, false, false, false);
+        assert_eq!(prod.slots(), capacity, "AEC-off bypass must drain");
+
+        // Test Mic / Hear Yourself does the same.
+        fill(&mut prod);
+        dsp.process_chunk_in_place(&mut capture, 1.0, false, true, true);
+        assert_eq!(prod.slots(), capacity, "mic-test bypass must drain");
+
+        // Creating a fresh APM (first AEC tick after a reset) drops whatever queued meanwhile.
+        fill(&mut prod);
+        dsp.process_chunk_in_place(&mut capture, 1.0, false, true, false);
+        assert!(dsp.apm.is_active());
+        assert_eq!(prod.slots(), capacity, "APM creation must drain");
+    }
+
+    #[cfg(feature = "livekit-transport")]
+    #[test]
+    fn reverse_feed_substitutes_a_zero_frame_on_underflow() {
+        use super::{
+            feed_reverse_ref_tick, push_reverse_ref_chunk, AEC_REVERSE_FRAME_SAMPLES,
+            AEC_REVERSE_RING_CAPACITY_SAMPLES,
+        };
+
+        let (mut prod, mut cons) = rtrb::RingBuffer::<f32>::new(AEC_REVERSE_RING_CAPACITY_SAMPLES);
+        let mut catching_up = false;
+        let mut scratch = [0.7_f32; AEC_REVERSE_FRAME_SAMPLES];
+        let mut fed: Vec<Vec<f32>> = Vec::new();
+
+        // Empty ring.
+        feed_reverse_ref_tick(&mut cons, &mut catching_up, &mut scratch, |f| {
+            fed.push(f.to_vec())
+        });
+        assert_eq!(
+            fed.len(),
+            1,
+            "an empty ring must still advance the render timeline"
+        );
+        assert!(fed[0].len() == AEC_REVERSE_FRAME_SAMPLES && fed[0].iter().all(|&s| s == 0.0));
+
+        // A partial frame stays queued and a zero frame goes out in its place.
+        assert_eq!(push_reverse_ref_chunk(&mut prod, &[0.5_f32; 200]), 200);
+        fed.clear();
+        feed_reverse_ref_tick(&mut cons, &mut catching_up, &mut scratch, |f| {
+            fed.push(f.to_vec())
+        });
+        assert_eq!(fed.len(), 1);
+        assert!(fed[0].iter().all(|&s| s == 0.0));
+        assert_eq!(cons.slots(), 200);
+    }
+
+    #[cfg(feature = "livekit-transport")]
+    #[test]
+    fn reverse_feed_keeps_bursts_and_catches_up_on_backlog_without_discarding() {
+        use super::{
+            feed_reverse_ref_tick, push_reverse_ref_chunk, AEC_REVERSE_FRAME_SAMPLES,
+            AEC_REVERSE_RING_CAPACITY_SAMPLES,
+        };
+
+        let n = AEC_REVERSE_FRAME_SAMPLES;
+        let run = |burst: usize, ticks: usize| -> Vec<Vec<f32>> {
+            let (mut prod, mut cons) =
+                rtrb::RingBuffer::<f32>::new(AEC_REVERSE_RING_CAPACITY_SAMPLES);
+            for i in 1..=burst {
+                assert_eq!(push_reverse_ref_chunk(&mut prod, &vec![i as f32; n]), n);
+            }
+            let mut catching_up = false;
+            let mut scratch = [0.0_f32; AEC_REVERSE_FRAME_SAMPLES];
+            (0..ticks)
+                .map(|_| {
+                    let mut fed = Vec::new();
+                    feed_reverse_ref_tick(&mut cons, &mut catching_up, &mut scratch, |f| {
+                        fed.push(f[0])
+                    });
+                    fed
+                })
+                .collect()
+        };
+
+        // A PipeWire 2048-frame quantum bursts ~5 frames: one per tick, in order, none dropped.
+        assert_eq!(
+            run(5, 5),
+            vec![vec![1.0], vec![2.0], vec![3.0], vec![4.0], vec![5.0]]
+        );
+
+        // A 12-frame backlog is fed at up to 3 per tick until only 2 frames remain.
+        let ticks = run(12, 6);
+        assert_eq!(ticks[0], vec![1.0, 2.0, 3.0]);
+        assert_eq!(ticks[1], vec![4.0, 5.0, 6.0]);
+        assert_eq!(ticks[2], vec![7.0, 8.0, 9.0]);
+        assert_eq!(ticks[3], vec![10.0]);
+        assert_eq!(ticks[4], vec![11.0]);
+        assert_eq!(ticks[5], vec![12.0]);
+
+        // Only an extreme backlog (> 16 frames) is dropped, back to the newest 2 frames.
+        assert_eq!(run(20, 2), vec![vec![19.0], vec![20.0]]);
     }
 
     #[cfg(feature = "livekit-transport")]

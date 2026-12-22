@@ -15,15 +15,15 @@
 //!   cleanly instead of silently routing onto the wrong device.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     io::Cursor,
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use pipewire as pw;
@@ -49,6 +49,7 @@ use crate::{
         convert_interleaved_channels, AudioChannels, LinearResampler,
         CANONICAL_AUDIO_SAMPLE_RATE_HZ,
     },
+    audio_watch::next_reconnect_attempt,
     hardware::AudioDeviceInfo,
     linux::pipewire_capture::{decode_pipewire_audio_bytes, ensure_pipewire_init},
 };
@@ -66,6 +67,9 @@ const PW_STARTUP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Bounded per-callback output frame cap (20 ms @ 48 kHz, safely under the 30 ms pre-roll).
 const PW_PLAYBACK_MAX_CHUNK_FRAMES: usize = 960;
 const PW_REOPEN_POLL_MS: u64 = 25;
+/// A connected (at least `Paused`) stream surviving this long restores the reconnect budget even
+/// if it never reached `Streaming`.
+const PW_HEALTHY_AFTER: Duration = Duration::from_secs(5);
 /// Reconnect schedule totaling 14.75 s (~15 s) to survive `systemctl --user restart pipewire wireplumber`.
 pub const PW_REOPEN_SCHEDULE_MS: [u64; 8] = [150, 300, 600, 1_200, 2_000, 3_000, 3_500, 4_000];
 pub const PW_REOPEN_MAX_ATTEMPTS: usize = PW_REOPEN_SCHEDULE_MS.len();
@@ -270,10 +274,18 @@ pub struct PwAudioStreamHandle {
     stop_flag: Arc<AtomicBool>,
     stop_sent: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    reconnects: Arc<AtomicU64>,
     join_handle: Option<JoinHandle<()>>,
 }
 
 impl PwAudioStreamHandle {
+    /// Monotonic count of internal reconnects. Consumers compare it between reads to discard
+    /// state (echo canceller, partial frames) that belongs to the previous stream.
+    #[inline]
+    pub fn reconnect_generation(&self) -> u64 {
+        self.reconnects.load(Ordering::Acquire)
+    }
+
     #[inline]
     pub fn signal_stop(&self) {
         send_stop_once(&self.ctrl_tx, &self.stop_flag, &self.stop_sent);
@@ -391,10 +403,12 @@ fn spawn_pw_audio_thread(
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_sent = Arc::new(AtomicBool::new(false));
     let alive = Arc::new(AtomicBool::new(true));
+    let reconnects = Arc::new(AtomicU64::new(0));
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), PwAudioOpenError>>(1);
 
     let stop_worker = Arc::clone(&stop_flag);
     let alive_worker = Arc::clone(&alive);
+    let reconnects_worker = Arc::clone(&reconnects);
     let join_handle = thread::Builder::new()
         .name(role.thread_name().to_owned())
         .spawn(move || {
@@ -406,6 +420,7 @@ fn spawn_pw_audio_thread(
                 ctrl_rx,
                 stop_worker,
                 alive_worker,
+                reconnects_worker,
                 ready_tx,
             );
         })
@@ -422,6 +437,7 @@ fn spawn_pw_audio_thread(
             stop_flag,
             stop_sent,
             alive,
+            reconnects,
             join_handle: Some(join_handle),
         }),
         Ok(Err(err)) => {
@@ -455,7 +471,40 @@ struct PwPlaybackState {
 
 enum PwWorkerRunResult {
     Stopped,
-    StreamLost { daemon_lost: bool, reason: String },
+    StreamLost {
+        daemon_lost: bool,
+        was_healthy: bool,
+        reason: String,
+    },
+}
+
+/// Health of one stream attempt, read after its main loop exits to decide the reconnect budget.
+#[derive(Default)]
+struct PwAttemptHealth {
+    streamed: Cell<bool>,
+    connected_since: Cell<Option<Instant>>,
+}
+
+impl PwAttemptHealth {
+    fn note_state(&self, state: &StreamState) {
+        if !matches!(state, StreamState::Paused | StreamState::Streaming) {
+            return;
+        }
+        if self.connected_since.get().is_none() {
+            self.connected_since.set(Some(Instant::now()));
+        }
+        if matches!(state, StreamState::Streaming) {
+            self.streamed.set(true);
+        }
+    }
+
+    fn is_healthy(&self) -> bool {
+        self.streamed.get()
+            || self
+                .connected_since
+                .get()
+                .is_some_and(|since| since.elapsed() > PW_HEALTHY_AFTER)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -467,6 +516,7 @@ fn run_pw_audio_worker(
     ctrl_rx: pw::channel::Receiver<PwAudioControl>,
     stop_flag: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    reconnects: Arc<AtomicU64>,
     ready_tx: mpsc::SyncSender<Result<(), PwAudioOpenError>>,
 ) {
     let _alive_guard = AliveGuard(alive);
@@ -530,6 +580,7 @@ fn run_pw_audio_worker(
             &mut mode,
             &active_stream_cell,
             &stop_flag,
+            &reconnects,
             &mut ready_tx,
         );
 
@@ -537,6 +588,7 @@ fn run_pw_audio_worker(
             PwWorkerRunResult::Stopped => break,
             PwWorkerRunResult::StreamLost {
                 daemon_lost,
+                was_healthy,
                 reason,
             } => {
                 if let Some(tx) = ready_tx.take() {
@@ -551,7 +603,7 @@ fn run_pw_audio_worker(
                 if stop_flag.load(Ordering::Acquire) {
                     break;
                 }
-                attempt = attempt.saturating_add(1);
+                attempt = next_reconnect_attempt(attempt, was_healthy);
                 if attempt > PW_REOPEN_MAX_ATTEMPTS {
                     tracing::warn!(
                         node = role.node_name(),
@@ -594,6 +646,7 @@ fn run_single_pw_stream_attempt(
     mode: &mut PwStreamMode,
     active_stream_cell: &Rc<RefCell<Option<StreamRc>>>,
     stop_flag: &Arc<AtomicBool>,
+    reconnects: &AtomicU64,
     ready_tx: &mut Option<mpsc::SyncSender<Result<(), PwAudioOpenError>>>,
 ) -> PwWorkerRunResult {
     let core = match context.connect_rc(None) {
@@ -601,6 +654,7 @@ fn run_single_pw_stream_attempt(
         Err(err) => {
             return PwWorkerRunResult::StreamLost {
                 daemon_lost: true,
+                was_healthy: false,
                 reason: format!("no pipewire daemon connection: {err}"),
             };
         }
@@ -627,6 +681,7 @@ fn run_single_pw_stream_attempt(
         Err(err) => {
             return PwWorkerRunResult::StreamLost {
                 daemon_lost: false,
+                was_healthy: false,
                 reason: format!("PipeWire StreamRc failed for {stream_name}: {err}"),
             };
         }
@@ -636,6 +691,8 @@ fn run_single_pw_stream_attempt(
     let exit_state = Rc::clone(&stream_exit);
     let ml_state = mainloop.clone();
     let stop_state = Arc::clone(stop_flag);
+    let health = Rc::new(PwAttemptHealth::default());
+    let health_state = Rc::clone(&health);
 
     // Move callback closure out temporarily and restore it after the listener drops so reconnects
     // reuse the exact same ring consumer/producer state with zero dropped setup.
@@ -652,23 +709,26 @@ fn run_single_pw_stream_attempt(
             let state_out = Rc::clone(&state);
             let reg = stream
                 .add_local_listener_with_user_data(state)
-                .state_changed(move |_, _, old, new| match new {
-                    StreamState::Error(ref err) => {
-                        if !stop_state.load(Ordering::Acquire) {
-                            *exit_state.borrow_mut() = Some(err.clone());
+                .state_changed(move |_, _, old, new| {
+                    health_state.note_state(&new);
+                    match new {
+                        StreamState::Error(ref err) => {
+                            if !stop_state.load(Ordering::Acquire) {
+                                *exit_state.borrow_mut() = Some(err.clone());
+                            }
+                            ml_state.quit();
                         }
-                        ml_state.quit();
-                    }
-                    StreamState::Unconnected
-                        if matches!(old, StreamState::Streaming | StreamState::Paused) =>
-                    {
-                        if !stop_state.load(Ordering::Acquire) {
-                            *exit_state.borrow_mut() =
-                                Some("PipeWire input stream disconnected".to_owned());
+                        StreamState::Unconnected
+                            if matches!(old, StreamState::Streaming | StreamState::Paused) =>
+                        {
+                            if !stop_state.load(Ordering::Acquire) {
+                                *exit_state.borrow_mut() =
+                                    Some("PipeWire input stream disconnected".to_owned());
+                            }
+                            ml_state.quit();
                         }
-                        ml_state.quit();
+                        _ => {}
                     }
-                    _ => {}
                 })
                 .param_changed(move |_, user_data, id, param| {
                     let Some(param) = param else {
@@ -763,6 +823,7 @@ fn run_single_pw_stream_attempt(
                         mainloop,
                         active_stream_cell,
                         stop_flag,
+                        reconnects,
                         ready_tx,
                     );
                     drop(listener);
@@ -770,7 +831,7 @@ fn run_single_pw_stream_attempt(
                         std::mem::replace(&mut state_out.borrow_mut().on_pcm, Box::new(|_| {}));
                     *on_pcm_slot = restored;
                     drop(state_out);
-                    finish_pw_attempt(res, &daemon_lost, &stream_exit, stop_flag)
+                    finish_pw_attempt(res, &daemon_lost, &stream_exit, &health, stop_flag)
                 }
                 Err(err) => {
                     let restored =
@@ -778,6 +839,7 @@ fn run_single_pw_stream_attempt(
                     *on_pcm_slot = restored;
                     PwWorkerRunResult::StreamLost {
                         daemon_lost: false,
+                        was_healthy: false,
                         reason: format!("PipeWire listener registration failed: {err}"),
                     }
                 }
@@ -794,23 +856,26 @@ fn run_single_pw_stream_attempt(
             let state_out = Rc::clone(&state);
             let reg = stream
                 .add_local_listener_with_user_data(state)
-                .state_changed(move |_, _, old, new| match new {
-                    StreamState::Error(ref err) => {
-                        if !stop_state.load(Ordering::Acquire) {
-                            *exit_state.borrow_mut() = Some(err.clone());
+                .state_changed(move |_, _, old, new| {
+                    health_state.note_state(&new);
+                    match new {
+                        StreamState::Error(ref err) => {
+                            if !stop_state.load(Ordering::Acquire) {
+                                *exit_state.borrow_mut() = Some(err.clone());
+                            }
+                            ml_state.quit();
                         }
-                        ml_state.quit();
-                    }
-                    StreamState::Unconnected
-                        if matches!(old, StreamState::Streaming | StreamState::Paused) =>
-                    {
-                        if !stop_state.load(Ordering::Acquire) {
-                            *exit_state.borrow_mut() =
-                                Some("PipeWire output stream disconnected".to_owned());
+                        StreamState::Unconnected
+                            if matches!(old, StreamState::Streaming | StreamState::Paused) =>
+                        {
+                            if !stop_state.load(Ordering::Acquire) {
+                                *exit_state.borrow_mut() =
+                                    Some("PipeWire output stream disconnected".to_owned());
+                            }
+                            ml_state.quit();
                         }
-                        ml_state.quit();
+                        _ => {}
                     }
-                    _ => {}
                 })
                 .process(move |stream, user_data| {
                     let Some(mut buffer) = stream.dequeue_buffer() else {
@@ -862,6 +927,7 @@ fn run_single_pw_stream_attempt(
                         mainloop,
                         active_stream_cell,
                         stop_flag,
+                        reconnects,
                         ready_tx,
                     );
                     drop(listener);
@@ -869,7 +935,7 @@ fn run_single_pw_stream_attempt(
                         std::mem::replace(&mut state_out.borrow_mut().fill_pcm, Box::new(|_| {}));
                     *fill_pcm_slot = restored;
                     drop(state_out);
-                    finish_pw_attempt(res, &daemon_lost, &stream_exit, stop_flag)
+                    finish_pw_attempt(res, &daemon_lost, &stream_exit, &health, stop_flag)
                 }
                 Err(err) => {
                     let restored =
@@ -877,6 +943,7 @@ fn run_single_pw_stream_attempt(
                     *fill_pcm_slot = restored;
                     PwWorkerRunResult::StreamLost {
                         daemon_lost: false,
+                        was_healthy: false,
                         reason: format!("PipeWire listener registration failed: {err}"),
                     }
                 }
@@ -900,6 +967,7 @@ fn connect_and_run_pw_stream(
     mainloop: &MainLoopRc,
     active_stream_cell: &Rc<RefCell<Option<StreamRc>>>,
     stop_flag: &AtomicBool,
+    reconnects: &AtomicU64,
     ready_tx: &mut Option<mpsc::SyncSender<Result<(), PwAudioOpenError>>>,
 ) -> Result<(), String> {
     let Some(pod) = Pod::from_bytes(format_bytes) else {
@@ -930,6 +998,9 @@ fn connect_and_run_pw_stream(
 
     if let Some(tx) = ready_tx.take() {
         let _ = tx.send(Ok(()));
+    } else {
+        // Bumped before the main loop runs, so no new-stream samples precede the new value.
+        reconnects.fetch_add(1, Ordering::Release);
     }
 
     *active_stream_cell.borrow_mut() = Some(stream);
@@ -948,26 +1019,31 @@ fn finish_pw_attempt(
     connect_res: Result<(), String>,
     daemon_lost: &RefCell<Option<String>>,
     stream_exit: &RefCell<Option<String>>,
+    health: &PwAttemptHealth,
     stop_flag: &AtomicBool,
 ) -> PwWorkerRunResult {
     if stop_flag.load(Ordering::Acquire) {
         return PwWorkerRunResult::Stopped;
     }
+    let was_healthy = health.is_healthy();
     if let Err(err) = connect_res {
         return PwWorkerRunResult::StreamLost {
             daemon_lost: false,
+            was_healthy,
             reason: err,
         };
     }
     if let Some(reason) = daemon_lost.borrow().clone() {
         return PwWorkerRunResult::StreamLost {
             daemon_lost: true,
+            was_healthy,
             reason,
         };
     }
     if let Some(reason) = stream_exit.borrow().clone() {
         return PwWorkerRunResult::StreamLost {
             daemon_lost: false,
+            was_healthy,
             reason,
         };
     }

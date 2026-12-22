@@ -661,17 +661,9 @@ async fn run_rtc_host_loop(
     }));
     let soundboard_reverse_tap = SoundboardReverseTap::new();
 
-    // Supplement PipeWire/WASAPI hardware-probe audio devices with live CPAL enumeration
-    // without blocking startup.
-    let base_audio_inputs = hardware_caps.audio_inputs.clone();
-    let base_audio_outputs = hardware_caps.audio_outputs.clone();
-    refresh_audio_devices(
-        &base_audio_inputs,
-        &base_audio_outputs,
-        &mut hardware_caps,
-        &mut ui_state,
-    )
-    .await;
+    // Refresh the hardware-probe audio devices and add live CPAL enumeration without blocking
+    // startup.
+    refresh_audio_devices(&mut hardware_caps, &mut ui_state).await;
     let _ = endpoints
         .evt_tx
         .try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
@@ -1145,13 +1137,7 @@ async fn run_rtc_host_loop(
                         let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
                     RtcViewCommand::RefreshAudioDevices => {
-                        refresh_audio_devices(
-                            &base_audio_inputs,
-                            &base_audio_outputs,
-                            &mut hardware_caps,
-                            &mut ui_state,
-                        )
-                        .await;
+                        refresh_audio_devices(&mut hardware_caps, &mut ui_state).await;
                         let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                     }
                     RtcViewCommand::ResetAudioDefaults => {
@@ -1832,13 +1818,7 @@ async fn run_rtc_host_loop(
             }
             watch_ev = recv_opt_flume(audio_device_watch_rx.as_ref()) => {
                 if let Some(ev) = watch_ev {
-                    refresh_audio_devices(
-                        &base_audio_inputs,
-                        &base_audio_outputs,
-                        &mut hardware_caps,
-                        &mut ui_state,
-                    )
-                    .await;
+                    refresh_audio_devices(&mut hardware_caps, &mut ui_state).await;
                     let actions = audio_device_watch_state.evaluate_with_routing(
                         &ev,
                         prefs.selected_audio_input.as_deref(),
@@ -2186,33 +2166,43 @@ async fn stop_host_ptt_with<S: HostPttSessionHandle>(
     ptt_config.backend_status = "STANDBY".to_owned();
 }
 
+/// Combines the platform probe with `cpal`'s enumeration into the selectable device list.
+fn merge_audio_device_lists(
+    probed: Vec<AudioDeviceInfo>,
+    cpal: Vec<AudioDeviceInfo>,
+) -> Vec<AudioDeviceInfo> {
+    // WASAPI reports the communications default, which is what Ratrix opens; `cpal` reports the
+    // console default, which would mark a second device as default.
+    #[cfg(target_os = "windows")]
+    let cpal = {
+        let mut cpal = cpal;
+        if probed.iter().any(|d| d.is_default) {
+            cpal.iter_mut().for_each(|d| d.is_default = false);
+        }
+        cpal
+    };
+    let mut merged = probed;
+    merged.extend(cpal);
+    normalize_audio_devices(merged)
+}
+
 async fn refresh_audio_devices(
-    base_inputs: &[AudioDeviceInfo],
-    base_outputs: &[AudioDeviceInfo],
     hardware_caps: &mut HardwareCapabilities,
     ui_state: &mut UiRtcState,
 ) {
+    // Always probe afresh: a startup snapshot would keep unplugged devices listed forever.
     #[cfg(target_os = "linux")]
-    let (live_inputs, live_outputs) = {
-        let _ = (base_inputs, base_outputs);
-        tokio::task::spawn_blocking(ratrix_media::linux::probe::probe_pipewire_audio_devices)
-            .await
-            .unwrap_or_default()
-    };
-    #[cfg(not(target_os = "linux"))]
-    let (live_inputs, live_outputs) = (base_inputs.to_vec(), base_outputs.to_vec());
+    let probe = ratrix_media::linux::probe::probe_pipewire_audio_devices;
+    #[cfg(target_os = "windows")]
+    let probe = ratrix_media::windows::probe_windows_audio_devices;
+    let (live_inputs, live_outputs) = tokio::task::spawn_blocking(probe).await.unwrap_or_default();
 
     let (cpal_inputs, cpal_outputs) = tokio::task::spawn_blocking(enumerate_cpal_audio_devices)
         .await
         .unwrap_or_default();
 
-    let mut merged_inputs = live_inputs;
-    merged_inputs.extend(cpal_inputs);
-    let mut merged_outputs = live_outputs;
-    merged_outputs.extend(cpal_outputs);
-
-    hardware_caps.audio_inputs = normalize_audio_devices(merged_inputs);
-    hardware_caps.audio_outputs = normalize_audio_devices(merged_outputs);
+    hardware_caps.audio_inputs = merge_audio_device_lists(live_inputs, cpal_inputs);
+    hardware_caps.audio_outputs = merge_audio_device_lists(live_outputs, cpal_outputs);
     ui_state.hardware = from_hardware_caps(hardware_caps);
 }
 
@@ -3698,6 +3688,34 @@ mod tests {
     use ratrix_rtc::ParticipantAudioState;
 
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn audio_device_merge_marks_only_the_probed_default_on_windows() {
+        let dev = |name: &str, is_default: bool| AudioDeviceInfo {
+            name: name.to_owned(),
+            direction: AudioDeviceDirection::Output,
+            is_default,
+            node_name: None,
+            is_virtual: false,
+        };
+        // WASAPI reports the communications default; cpal reports the console default.
+        let merged = merge_audio_device_lists(
+            vec![dev("USB Headset", true), dev("Speakers", false)],
+            vec![dev("Speakers", true), dev("USB Headset", false)],
+        );
+        let defaults: Vec<&str> = merged
+            .iter()
+            .filter(|d| d.is_default)
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(defaults, ["USB Headset"]);
+        assert_eq!(merged.len(), 2);
+
+        // If the probe fails, cpal's default still counts.
+        let fallback = merge_audio_device_lists(Vec::new(), vec![dev("Speakers", true)]);
+        assert!(fallback[0].is_default);
+    }
 
     fn gtx_1650_super_raw_caps() -> HardwareCapabilities {
         let hw = |backend, codecs: Vec<VideoCodec>| EncoderCapability {

@@ -10,7 +10,9 @@ pub mod wgc;
 pub mod window_ops;
 
 pub use audio_watch::start_audio_device_watcher;
-pub use probe::{get_default_communications_endpoint_name, WindowsHardwareProbe};
+pub use probe::{
+    get_default_communications_endpoint_name, probe_windows_audio_devices, WindowsHardwareProbe,
+};
 pub use ptt::WindowsGlobalPtt;
 pub use wasapi_capture::WindowsAppAudioCapture;
 pub use wgc::WindowsScreenCapture;
