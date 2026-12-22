@@ -204,6 +204,21 @@ impl StreamPopoutView {
         cx.notify();
     }
 
+    /// Swaps in a new receiver for the same popped-out stream (reconnect / re-subscribe).
+    /// `VideoViewport::attach_stream` clears and `drop_image`s the previous frame first.
+    pub fn reattach_stream(
+        &mut self,
+        frames: crate::rtc_bridge::UiVideoFrameReceiver,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self.stream_key.clone();
+        self.video_viewport.update(cx, |vp, cx| {
+            vp.attach_stream(key, frames, Some(window), cx);
+        });
+        cx.notify();
+    }
+
     pub fn clear_gpu_resources(&mut self, window: Option<&mut Window>, cx: &mut App) {
         self.video_viewport.update(cx, |vp, cx| {
             vp.clear_stream(window, cx);

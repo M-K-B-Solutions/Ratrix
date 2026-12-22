@@ -1,5 +1,10 @@
 //! Live 1 Hz call telemetry snapshots, delta bitrate/loss calculation, and monospace HUD formatting.
 
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
 use ratrix_media::{EncoderBackend, VideoCodec};
 use serde::{Deserialize, Serialize};
 
@@ -311,9 +316,396 @@ impl TelemetryAggregator {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Structured ~5 s screenshare frame-drop telemetry.
+//
+// The pure types below are filled from `libwebrtc` `RtcStats` by `livekit_transport` and logged
+// as one compact `tracing::info!` line, so a single log grep answers "where did frames go?":
+// capture -> I420 convert -> `capture_frame` -> encoder -> pacer/BWE -> SFU -> viewer decode.
+// ---------------------------------------------------------------------------------------------
+
+/// Cadence of the structured screenshare frame-drop summary.
+pub const SCREENSHARE_STATS_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Upper bound on per-window I420 conversion samples (≈ 8 s at 120 fps); oldest are discarded.
+const CONVERT_SAMPLE_WINDOW_CAP: usize = 1024;
+
+/// Rate gate for periodic summaries: the first call arms the window, then one emit per interval.
+#[derive(Debug, Clone)]
+pub struct StatsLogGate {
+    interval: Duration,
+    window_started: Option<Instant>,
+}
+
+impl StatsLogGate {
+    pub const fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            window_started: None,
+        }
+    }
+
+    pub fn should_emit(&mut self, now: Instant) -> bool {
+        match self.window_started {
+            None => {
+                self.window_started = Some(now);
+                false
+            }
+            Some(started) if now.saturating_duration_since(started) >= self.interval => {
+                self.window_started = Some(now);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct CaptureWindowAccum {
+    live_frames: u64,
+    keepalive_frames: u64,
+    capture_rejected: u64,
+    convert_failed: u64,
+    convert_us: Vec<u32>,
+}
+
+/// Capture-side counters written by the local screenshare video pump (one short lock per frame)
+/// and drained by the periodic summary.
+#[derive(Debug, Default)]
+pub struct ScreenshareCaptureStats {
+    inner: Mutex<CaptureWindowAccum>,
+}
+
+impl ScreenshareCaptureStats {
+    fn lock(&self) -> std::sync::MutexGuard<'_, CaptureWindowAccum> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Clears all counters (new screenshare publish).
+    pub fn reset(&self) {
+        *self.lock() = CaptureWindowAccum::default();
+    }
+
+    /// Records one `convert_raw_frame_to_i420` call.
+    pub fn record_convert(&self, elapsed: Duration, ok: bool) {
+        let mut g = self.lock();
+        if !ok {
+            g.convert_failed = g.convert_failed.saturating_add(1);
+        }
+        if g.convert_us.len() >= CONVERT_SAMPLE_WINDOW_CAP {
+            g.convert_us.remove(0);
+        }
+        g.convert_us
+            .push(u32::try_from(elapsed.as_micros()).unwrap_or(u32::MAX));
+    }
+
+    /// Records one `NativeVideoSource::capture_frame` call (`accepted == false` is a drop).
+    pub fn record_capture(&self, keepalive: bool, accepted: bool) {
+        let mut g = self.lock();
+        if keepalive {
+            g.keepalive_frames = g.keepalive_frames.saturating_add(1);
+        } else {
+            g.live_frames = g.live_frames.saturating_add(1);
+        }
+        if !accepted {
+            g.capture_rejected = g.capture_rejected.saturating_add(1);
+        }
+    }
+
+    /// Drains the current window into a summary and starts a fresh one.
+    pub fn take_window(&self) -> CaptureWindowSummary {
+        let mut acc = std::mem::take(&mut *self.lock());
+        CaptureWindowSummary {
+            live_frames: acc.live_frames,
+            keepalive_frames: acc.keepalive_frames,
+            capture_rejected: acc.capture_rejected,
+            convert_failed: acc.convert_failed,
+            convert: summarize_latency_us(&mut acc.convert_us),
+        }
+    }
+}
+
+/// Average + nearest-rank p95 of a latency window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LatencySummary {
+    pub samples: usize,
+    pub avg_ms: f64,
+    pub p95_ms: f64,
+}
+
+/// Summarizes microsecond samples (sorts in place). `None` when empty.
+pub fn summarize_latency_us(samples: &mut [u32]) -> Option<LatencySummary> {
+    if samples.is_empty() {
+        return None;
+    }
+    samples.sort_unstable();
+    let n = samples.len();
+    let sum: u64 = samples.iter().map(|&v| u64::from(v)).sum();
+    // Nearest-rank: ceil(0.95 * n), 1-based.
+    let rank = (n * 95).div_ceil(100).clamp(1, n);
+    Some(LatencySummary {
+        samples: n,
+        avg_ms: sum as f64 / n as f64 / 1_000.0,
+        p95_ms: f64::from(samples[rank - 1]) / 1_000.0,
+    })
+}
+
+/// `total / frames` (e.g. `qp_sum / frames_encoded`), `None` while no frames were counted.
+pub fn per_frame_average(total: f64, frames: u64) -> Option<f64> {
+    (frames > 0).then(|| total / frames as f64)
+}
+
+/// Capture-side window counters (local sharer).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct CaptureWindowSummary {
+    pub live_frames: u64,
+    pub keepalive_frames: u64,
+    /// `NativeVideoSource::capture_frame` returned `false`.
+    pub capture_rejected: u64,
+    pub convert_failed: u64,
+    pub convert: Option<LatencySummary>,
+}
+
+/// `MediaSource` (`kind == "video"`) counters: what WebRTC actually received from us.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct MediaSourceVideoSummary {
+    pub frames: u32,
+    pub frames_per_second: f64,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// One outbound video RTP stream (simulcast layer) plus encoder / BWE state.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct OutboundVideoSummary {
+    pub ssrc: u32,
+    pub rid: String,
+    pub width: u32,
+    pub height: u32,
+    pub frames_per_second: f64,
+    pub frames_encoded: u32,
+    pub frames_sent: u32,
+    pub key_frames_encoded: u32,
+    pub huge_frames_sent: u32,
+    pub avg_qp: Option<f64>,
+    pub avg_encode_ms: Option<f64>,
+    pub target_bitrate_bps: f64,
+    /// `none` / `bandwidth` / `cpu` / `other`.
+    pub quality_limitation_reason: &'static str,
+    /// Sorted `reason=seconds` pairs.
+    pub quality_limitation_durations: String,
+    pub quality_limitation_resolution_changes: u32,
+    pub retransmitted_packets_sent: u64,
+    pub nack_count: u32,
+    pub pli_count: u32,
+    pub fir_count: u32,
+    pub encoder_implementation: String,
+}
+
+/// One `RemoteInboundRtp` report, kept per SSRC so audio and video loss are never summed.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct RemoteInboundSummary {
+    pub ssrc: u32,
+    pub kind: String,
+    pub packets_lost: i64,
+    pub fraction_lost: f64,
+    pub rtt_ms: Option<u32>,
+}
+
+/// One inbound (viewer-side) remote video stream.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct InboundVideoSummary {
+    pub ssrc: u32,
+    pub frames_received: u64,
+    pub frames_decoded: u32,
+    pub frames_dropped: u32,
+    pub frames_rendered: u32,
+    pub key_frames_decoded: u32,
+    pub pli_count: u32,
+    pub nack_count: u32,
+    pub fec_packets_received: u64,
+    pub freeze_count: u32,
+    pub total_freeze_duration_s: f64,
+    pub avg_decode_ms: Option<f64>,
+    pub decoder_implementation: String,
+}
+
+/// One structured ~5 s screenshare frame-drop snapshot.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ScreenshareFrameDropSummary {
+    pub capture: Option<CaptureWindowSummary>,
+    pub media_source: Option<MediaSourceVideoSummary>,
+    pub outbound_video: Vec<OutboundVideoSummary>,
+    pub available_outgoing_bitrate_bps: Option<f64>,
+    pub remote_inbound: Vec<RemoteInboundSummary>,
+    pub inbound_video: Vec<InboundVideoSummary>,
+}
+
+/// Formats `quality_limitation_durations` deterministically (`bandwidth=0.40,cpu=0.00,...`).
+pub fn format_quality_limitation_durations<'a, I>(durations: I) -> String
+where
+    I: IntoIterator<Item = (&'a String, &'a f64)>,
+{
+    let mut pairs: Vec<(&String, &f64)> = durations.into_iter().collect();
+    pairs.sort_by(|a, b| a.0.cmp(b.0));
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v:.2}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn fmt_opt_ms(v: Option<f64>) -> String {
+    v.map_or_else(|| "-".to_owned(), |ms| format!("{ms:.2}"))
+}
+
+impl std::fmt::Display for CaptureWindowSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "live={} keepalive={} capture_rejected={} convert_failed={} convert_avg_ms={} convert_p95_ms={}",
+            self.live_frames,
+            self.keepalive_frames,
+            self.capture_rejected,
+            self.convert_failed,
+            fmt_opt_ms(self.convert.map(|c| c.avg_ms)),
+            fmt_opt_ms(self.convert.map(|c| c.p95_ms)),
+        )
+    }
+}
+
+impl std::fmt::Display for OutboundVideoSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ssrc={} rid={} {}x{}@{:.1} enc={} sent={} key={} huge={} qp={} enc_ms={} target_bps={:.0} ql={} ql_dur=[{}] ql_res_changes={} rtx={} nack={} pli={} fir={} impl={}",
+            self.ssrc,
+            if self.rid.is_empty() { "-" } else { &self.rid },
+            self.width,
+            self.height,
+            self.frames_per_second,
+            self.frames_encoded,
+            self.frames_sent,
+            self.key_frames_encoded,
+            self.huge_frames_sent,
+            fmt_opt_ms(self.avg_qp),
+            fmt_opt_ms(self.avg_encode_ms),
+            self.target_bitrate_bps,
+            self.quality_limitation_reason,
+            self.quality_limitation_durations,
+            self.quality_limitation_resolution_changes,
+            self.retransmitted_packets_sent,
+            self.nack_count,
+            self.pli_count,
+            self.fir_count,
+            if self.encoder_implementation.is_empty() { "-" } else { &self.encoder_implementation },
+        )
+    }
+}
+
+impl std::fmt::Display for RemoteInboundSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:ssrc={} lost={} frac_lost={:.3} rtt_ms={}",
+            self.kind,
+            self.ssrc,
+            self.packets_lost,
+            self.fraction_lost,
+            self.rtt_ms
+                .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+        )
+    }
+}
+
+impl std::fmt::Display for InboundVideoSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ssrc={} recv={} dec={} drop={} rend={} key={} pli={} nack={} fec={} freezes={} freeze_s={:.2} dec_ms={} impl={}",
+            self.ssrc,
+            self.frames_received,
+            self.frames_decoded,
+            self.frames_dropped,
+            self.frames_rendered,
+            self.key_frames_decoded,
+            self.pli_count,
+            self.nack_count,
+            self.fec_packets_received,
+            self.freeze_count,
+            self.total_freeze_duration_s,
+            fmt_opt_ms(self.avg_decode_ms),
+            if self.decoder_implementation.is_empty() { "-" } else { &self.decoder_implementation },
+        )
+    }
+}
+
+/// Joins displayable items with ` | `, or `-` when empty.
+pub fn join_display<T: std::fmt::Display>(items: &[T]) -> String {
+    if items.is_empty() {
+        return "-".to_owned();
+    }
+    items
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshare_capture_stats_window_counts_drops_and_latency_then_resets() {
+        let stats = ScreenshareCaptureStats::default();
+        for i in 1..=20u64 {
+            stats.record_convert(Duration::from_micros(i * 1_000), i != 7);
+            stats.record_capture(false, i % 10 != 0);
+        }
+        stats.record_capture(true, true);
+        let w = stats.take_window();
+        assert_eq!(w.live_frames, 20);
+        assert_eq!(w.keepalive_frames, 1);
+        assert_eq!(w.capture_rejected, 2);
+        assert_eq!(w.convert_failed, 1);
+        let conv = w.convert.expect("latency");
+        assert_eq!(conv.samples, 20);
+        assert!((conv.avg_ms - 10.5).abs() < 1e-9);
+        assert!(
+            (conv.p95_ms - 19.0).abs() < 1e-9,
+            "nearest-rank p95 of 1..=20 ms is 19 ms"
+        );
+        // Window drained.
+        assert_eq!(stats.take_window(), CaptureWindowSummary::default());
+    }
+
+    #[test]
+    fn stats_log_gate_arms_then_emits_once_per_interval() {
+        let base = Instant::now();
+        let mut gate = StatsLogGate::new(SCREENSHARE_STATS_LOG_INTERVAL);
+        assert!(!gate.should_emit(base), "first call only arms the window");
+        assert!(!gate.should_emit(base + Duration::from_secs(4)));
+        assert!(gate.should_emit(base + Duration::from_secs(5)));
+        assert!(!gate.should_emit(base + Duration::from_secs(6)));
+        assert!(gate.should_emit(base + Duration::from_secs(11)));
+    }
+
+    #[test]
+    fn telemetry_helpers_handle_empty_windows_and_sort_quality_durations() {
+        assert_eq!(summarize_latency_us(&mut []), None);
+        assert_eq!(per_frame_average(10.0, 0), None);
+        assert_eq!(per_frame_average(10.0, 4), Some(2.5));
+        let mut d = std::collections::HashMap::new();
+        d.insert("none".to_owned(), 4.5);
+        d.insert("bandwidth".to_owned(), 0.25);
+        d.insert("cpu".to_owned(), 0.0);
+        assert_eq!(
+            format_quality_limitation_durations(&d),
+            "bandwidth=0.25,cpu=0.00,none=4.50"
+        );
+        assert_eq!(join_display::<RemoteInboundSummary>(&[]), "-");
+    }
 
     #[test]
     fn aggregator_computes_1hz_bitrate_fps_loss_and_handles_reset() {

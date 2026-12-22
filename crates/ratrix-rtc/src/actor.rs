@@ -1170,37 +1170,15 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
             audio_ended_res = screenshare_audio_ended_rx.recv_async() => {
                 if let Ok((ended_gen, maybe_err)) = audio_ended_res {
                     if let Some(rt) = active.as_mut() {
-                        if rt.screenshare_generation == ended_gen && rt.local_screenshare_audio_published {
-                            let warn_msg = match maybe_err {
-                                Some(reason) => format!(
-                                    "System audio capture stopped ({reason}); video screenshare remains active"
-                                ),
-                                None => "System audio capture disconnected; video screenshare remains active".to_owned(),
-                            };
-                            tracing::warn!(
-                                event = "screenshare_audio_stopped_unexpectedly",
-                                generation = ended_gen,
-                                message = %warn_msg,
-                                "Screenshare audio stream exited unexpectedly"
-                            );
-                            stop_screenshare_audio_only(rt, "unexpected_end").await;
-                            let out = state.reduce_internal_event(
-                                RtcInternalEvent::LocalScreenshareAudioState { active: false },
-                            );
-                            let _ = emit_state_and_errors(
+                        if rt.screenshare_generation == ended_gen {
+                            end_local_screenshare_audio_unexpectedly(
+                                rt,
+                                &mut state,
                                 &endpoints.evt_tx,
-                                &state,
-                                out.state_changed,
-                                &out.edge_events,
+                                "System audio capture",
+                                maybe_err,
                             )
                             .await;
-                            let _ = endpoints
-                                .evt_tx
-                                .send_async(RtcEvent::ErrorOccurred {
-                                    scope: "screenshare_audio".to_owned(),
-                                    message: warn_msg,
-                                })
-                                .await;
                         }
                     }
                 }
@@ -2290,6 +2268,50 @@ fn sync_remote_screenshare_audio_publication_state(
     })
 }
 
+/// `true` when `participant_id` has a subscribed or explicitly requested remote screenshare video.
+fn participant_is_watching_remote_video(
+    remote_video_tracks: &HashMap<String, BTreeSet<String>>,
+    requested_watch_video_tracks: &BTreeSet<(String, String)>,
+    participant_id: &str,
+) -> bool {
+    remote_video_tracks
+        .get(participant_id)
+        .is_some_and(|set| !set.is_empty())
+        || requested_watch_video_tracks
+            .iter()
+            .any(|(pid, _)| pid == participant_id)
+}
+
+/// Decides whether a newly published remote `ScreenshareAudio` track is subscribed.
+///
+/// Auto-watch viewers always subscribe; manual viewers (`auto_watch == false`) subscribe only
+/// when they already watch that participant's video, so enabling audio mid-share just works.
+/// An explicit Stop Watching (`already_unsubscribed`) always wins.
+const fn should_subscribe_published_screenshare_audio(
+    auto_watch_screenshares: bool,
+    already_unsubscribed: bool,
+    participant_watching_video: bool,
+) -> bool {
+    !already_unsubscribed && (auto_watch_screenshares || participant_watching_video)
+}
+
+/// `true` when a `RemoteVideoTrackUnsubscribed` arrived for a track the user still wants watched
+/// (rapid Stop Watching -> Watch Stream with the first unsubscribe landing late).
+fn should_resubscribe_after_late_video_unsubscribe(
+    requested_watch_video_tracks: &BTreeSet<(String, String)>,
+    unsubscribed_remote_video_tracks: &BTreeSet<(String, String)>,
+    published_remote_video_tracks: &HashMap<String, BTreeSet<String>>,
+    participant_id: &str,
+    track_id: &str,
+) -> bool {
+    let key = (participant_id.to_owned(), track_id.to_owned());
+    requested_watch_video_tracks.contains(&key)
+        && !unsubscribed_remote_video_tracks.contains(&key)
+        && published_remote_video_tracks
+            .get(participant_id)
+            .is_some_and(|set| set.contains(track_id))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_remote_video_publication_state(
     participant_id: &str,
@@ -2503,11 +2525,25 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
                     .entry(participant_id.clone())
                     .or_default()
                     .insert(track_id.clone());
-                let should_subscribe = state.auto_watch_screenshares
-                    && !rt
-                        .unsubscribed_remote_screenshare_audio_tracks
-                        .contains(&key);
+                let already_unsubscribed = rt
+                    .unsubscribed_remote_screenshare_audio_tracks
+                    .contains(&key);
+                let watching_video = participant_is_watching_remote_video(
+                    &rt.remote_video_tracks,
+                    &rt.requested_watch_video_tracks,
+                    &participant_id,
+                );
+                let should_subscribe = should_subscribe_published_screenshare_audio(
+                    state.auto_watch_screenshares,
+                    already_unsubscribed,
+                    watching_video,
+                );
                 if should_subscribe {
+                    if !state.auto_watch_screenshares {
+                        // Manual viewer enabling audio mid-share: mark it requested so the
+                        // `RemoteAudioTrackSubscribed` race guard accepts the frames.
+                        rt.requested_watch_audio_tracks.insert(key.clone());
+                    }
                     if let Some(session) = rt.session.as_ref() {
                         if let Err(err) = session
                             .set_remote_track_subscribed(&participant_id, &track_id, true)
@@ -2791,11 +2827,50 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
             let _ = emit_state_and_errors(evt_tx, state, out.state_changed, &out.edge_events).await;
             let _ = evt_tx
                 .send_async(RtcEvent::RemoteVideoTrackDetached {
-                    participant_id,
-                    track_id,
+                    participant_id: participant_id.clone(),
+                    track_id: track_id.clone(),
                 })
                 .await;
+            // Late unsubscribe from an earlier Stop Watching racing a newer Watch Stream: the
+            // SFU-side subscription is now off although the user wants it on, so re-request it.
+            if should_resubscribe_after_late_video_unsubscribe(
+                &rt.requested_watch_video_tracks,
+                &rt.unsubscribed_remote_video_tracks,
+                &rt.published_remote_video_tracks,
+                &participant_id,
+                &track_id,
+            ) {
+                tracing::info!(
+                    participant_id = %participant_id,
+                    track_id = %track_id,
+                    "Late remote video unsubscribe for an actively watched track; resubscribing"
+                );
+                if let Some(session) = rt.session.as_ref() {
+                    if let Err(err) = session
+                        .set_remote_track_subscribed(&participant_id, &track_id, true)
+                        .await
+                    {
+                        tracing::warn!(
+                            participant_id = %participant_id,
+                            track_id = %track_id,
+                            %err,
+                            "Failed resubscribing remote screenshare video after late unsubscribe"
+                        );
+                    }
+                }
+            }
             let _ = tokio::task::spawn_blocking(trim_allocator_after_call).await;
+            false
+        }
+        TransportEvent::LocalScreenshareAudioEnded { reason } => {
+            end_local_screenshare_audio_unexpectedly(
+                rt,
+                state,
+                evt_tx,
+                "Screenshare audio publishing",
+                reason,
+            )
+            .await;
             false
         }
         TransportEvent::ParticipantSpeakingChanged {
@@ -3181,7 +3256,7 @@ fn should_forward_preview_frame(
 /// preview receiver.
 ///
 /// Moves `Arc`-wrapped frames into `encode_tx` and (when preview is enabled & unthrottled) shares
-/// the same allocation with `preview_tx` via `Arc::clone` — zero full-frame `Vec<u8>` clones.
+/// the same allocation with `preview_tx` via `Arc::clone` â€” zero full-frame `Vec<u8>` clones.
 /// Emits `(gen)` on `ended_tx` if `src` closes cleanly (e.g., external compositor/portal stop).
 fn spawn_screenshare_preview_tee(
     src: FrameReceiver<RawVideoFrame>,
@@ -3224,6 +3299,43 @@ struct ScreenshareStartOutcome {
     effective_plan: ResolvedScreensharePlan,
     audio_active: bool,
     audio_warning: Option<String>,
+}
+
+/// Ends local screenshare audio after its capture or outbound pump died, keeping video live.
+///
+/// No-op unless screenshare audio is currently published, so late / duplicate notifications from
+/// the capture watcher and the LiveKit pump never double-stop or flip UI state twice.
+async fn end_local_screenshare_audio_unexpectedly(
+    rt: &mut ActiveCallRuntime,
+    state: &mut RtcState,
+    evt_tx: &flume::Sender<RtcEvent>,
+    stage: &'static str,
+    maybe_err: Option<String>,
+) -> bool {
+    if !rt.local_screenshare_audio_published {
+        return false;
+    }
+    let warn_msg = match maybe_err {
+        Some(reason) => format!("{stage} stopped ({reason}); video screenshare remains active"),
+        None => format!("{stage} disconnected; video screenshare remains active"),
+    };
+    tracing::warn!(
+        event = "screenshare_audio_stopped_unexpectedly",
+        generation = rt.screenshare_generation,
+        message = %warn_msg,
+        "Screenshare audio stream exited unexpectedly"
+    );
+    stop_screenshare_audio_only(rt, "unexpected_end").await;
+    let out =
+        state.reduce_internal_event(RtcInternalEvent::LocalScreenshareAudioState { active: false });
+    let _ = emit_state_and_errors(evt_tx, state, out.state_changed, &out.edge_events).await;
+    let _ = evt_tx
+        .send_async(RtcEvent::ErrorOccurred {
+            scope: "screenshare_audio".to_owned(),
+            message: warn_msg,
+        })
+        .await;
+    true
 }
 
 fn spawn_screenshare_audio_ended_watcher(
@@ -3842,7 +3954,7 @@ fn spawn_mic_gate_pump(
         if report_device_loss {
             let _ = evt_tx.try_send(RtcEvent::ErrorOccurred {
                 scope: "audio_input".to_owned(),
-                message: "Microphone audio device disconnected and could not be recovered. Select another input device in Settings → Audio.".to_owned(),
+                message: "Microphone audio device disconnected and could not be recovered. Select another input device in Settings â†’ Audio.".to_owned(),
             });
         }
     })
@@ -4103,7 +4215,7 @@ fn spawn_playback_mixer_task(
                         if report_device_loss {
                             let _ = evt_tx.try_send(RtcEvent::ErrorOccurred {
                                 scope: "audio_output".to_owned(),
-                                message: "Audio output device disconnected and could not be recovered. Select another output device in Settings → Audio.".to_owned(),
+                                message: "Audio output device disconnected and could not be recovered. Select another output device in Settings â†’ Audio.".to_owned(),
                             });
                         }
                     }
@@ -12743,5 +12855,425 @@ mod tests {
         assert_eq!(reverse_mono[20], 1.0);
         assert!((reverse_mono[479] - 0.7).abs() < 1e-6);
         assert_eq!(sb_cons.slots(), 0);
+    }
+
+    #[test]
+    fn watch_race_decisions_resubscribe_requested_tracks_and_gate_manual_audio() {
+        let bob = "@bob:localhost:BDEV".to_owned();
+        let key = (bob.clone(), "TR_VID_1".to_owned());
+        let mut published = HashMap::<String, BTreeSet<String>>::new();
+        published
+            .entry(bob.clone())
+            .or_default()
+            .insert("TR_VID_1".to_owned());
+        let requested = BTreeSet::from([key.clone()]);
+        let none = BTreeSet::new();
+        assert!(should_resubscribe_after_late_video_unsubscribe(
+            &requested, &none, &published, &bob, "TR_VID_1"
+        ));
+        // Stop Watching won the race (explicitly unsubscribed): leave it off.
+        assert!(!should_resubscribe_after_late_video_unsubscribe(
+            &requested,
+            &BTreeSet::from([key.clone()]),
+            &published,
+            &bob,
+            "TR_VID_1"
+        ));
+        // Not requested, or no longer published: leave it off.
+        assert!(!should_resubscribe_after_late_video_unsubscribe(
+            &none, &none, &published, &bob, "TR_VID_1"
+        ));
+        assert!(!should_resubscribe_after_late_video_unsubscribe(
+            &requested,
+            &none,
+            &HashMap::new(),
+            &bob,
+            "TR_VID_1"
+        ));
+
+        assert!(should_subscribe_published_screenshare_audio(
+            true, false, false
+        ));
+        assert!(should_subscribe_published_screenshare_audio(
+            false, false, true
+        ));
+        assert!(!should_subscribe_published_screenshare_audio(
+            false, false, false
+        ));
+        assert!(!should_subscribe_published_screenshare_audio(
+            true, true, true
+        ));
+        assert!(participant_is_watching_remote_video(
+            &HashMap::new(),
+            &requested,
+            &bob
+        ));
+        assert!(!participant_is_watching_remote_video(
+            &HashMap::new(),
+            &requested,
+            "@carol:localhost:CDEV"
+        ));
+    }
+
+    type WatchRaceCalls = Arc<StdMutex<Vec<(String, String, bool)>>>;
+
+    /// Records `set_remote_track_subscribed` and, like LiveKit, answers `subscribed = true` with a
+    /// `Remote*TrackSubscribed` event (`*SAUD*` track ids are screenshare audio).
+    struct WatchRaceSession {
+        local_id: String,
+        calls: WatchRaceCalls,
+        evt_tx: flume::Sender<TransportEvent>,
+    }
+
+    impl RtcTransportSession for WatchRaceSession {
+        fn local_identity(&self) -> &str {
+            &self.local_id
+        }
+        fn is_e2ee_enabled(&self) -> bool {
+            false
+        }
+        fn is_data_encryption_enabled(&self) -> bool {
+            false
+        }
+        fn set_participant_key<'a>(
+            &'a self,
+            _: &'a str,
+            _: u8,
+            _: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn ratchet_local_key<'a>(
+            &'a self,
+            _: u8,
+            _: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn publish_microphone(
+            &mut self,
+            _: VoiceProfile,
+        ) -> Pin<Box<dyn Future<Output = Result<FrameSender<RawAudioFrame>, RtcError>> + Send + '_>>
+        {
+            let (tx, _rx) = frame_channel::<RawAudioFrame>(4);
+            Box::pin(async move { Ok(tx) })
+        }
+        fn set_microphone_muted(
+            &mut self,
+            _: bool,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn unpublish_microphone(
+            &mut self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn publish_screenshare_video(
+            &mut self,
+            _: ScreenshareVideoPublishSpec,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn unpublish_screenshare_video(
+            &mut self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn publish_screenshare_audio(
+            &mut self,
+            _: ScreenshareAudioPublishSpec,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn unpublish_screenshare_audio(
+            &mut self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn set_remote_track_subscribed<'a>(
+            &'a self,
+            participant_id: &'a str,
+            track_id: &'a str,
+            subscribed: bool,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
+            self.calls.lock().unwrap().push((
+                participant_id.to_owned(),
+                track_id.to_owned(),
+                subscribed,
+            ));
+            let tx = self.evt_tx.clone();
+            let pid = participant_id.to_owned();
+            let tid = track_id.to_owned();
+            Box::pin(async move {
+                if subscribed {
+                    let ev = if tid.contains("SAUD") {
+                        let (_ftx, frx) = frame_channel::<RawAudioFrame>(2);
+                        TransportEvent::RemoteAudioTrackSubscribed {
+                            participant_id: pid,
+                            track_id: tid,
+                            role: AudioTrackRole::ScreenShareAudio,
+                            frames: frx,
+                        }
+                    } else {
+                        let (_ftx, frx) = frame_channel::<RawVideoFrame>(2);
+                        TransportEvent::RemoteVideoTrackSubscribed {
+                            participant_id: pid,
+                            track_id: tid,
+                            frames: frx,
+                        }
+                    };
+                    let _ = tx.send_async(ev).await;
+                }
+                Ok(())
+            })
+        }
+        fn collect_stats(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<RawTransportStats, RtcError>> + Send + '_>>
+        {
+            Box::pin(async { Ok(RawTransportStats::default()) })
+        }
+        fn send_encrypted_data(
+            &self,
+            _: String,
+            _: Vec<u8>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn disconnect(
+            &mut self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct WatchRaceTransport {
+        calls: WatchRaceCalls,
+        evt_tx: StdMutex<Option<flume::Sender<TransportEvent>>>,
+    }
+
+    impl RtcTransport for WatchRaceTransport {
+        async fn connect(
+            &self,
+            req: ConnectRequest,
+        ) -> Result<
+            (
+                Box<dyn RtcTransportSession>,
+                flume::Receiver<TransportEvent>,
+            ),
+            RtcError,
+        > {
+            let (tx, rx) = flume::bounded(32);
+            *self.evt_tx.lock().unwrap() = Some(tx.clone());
+            Ok((
+                Box::new(WatchRaceSession {
+                    local_id: req.local_sfu_identity.clone(),
+                    calls: Arc::clone(&self.calls),
+                    evt_tx: tx,
+                }),
+                rx,
+            ))
+        }
+    }
+
+    async fn wait_for_rtc_state<F>(rx: &flume::Receiver<RtcEvent>, what: &str, pred: F)
+    where
+        F: Fn(&crate::state::RtcState) -> bool,
+    {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(RtcEvent::StateChanged(st)) = rx.recv_async().await {
+                    if pred(&st) {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for: {what}"));
+    }
+
+    async fn wait_for_calls<F>(calls: &WatchRaceCalls, what: &str, pred: F)
+    where
+        F: Fn(&[(String, String, bool)]) -> bool,
+    {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !pred(&calls.lock().unwrap()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for: {what}"));
+    }
+
+    /// Starts an actor with `auto_watch_screenshares = false`, joins, connects `bob`, and publishes
+    /// `TR_VID_1`. Returns the bridge, actor task, transport event sender, and call log.
+    async fn start_manual_watch_call_with_bob_share() -> (
+        crate::protocol::RtcUiBridge,
+        JoinHandle<()>,
+        flume::Sender<TransportEvent>,
+        WatchRaceCalls,
+        String,
+    ) {
+        let (bridge, endpoints) = create_rtc_bridge();
+        let sig = Arc::new(MockSignalling {
+            user_id: "@alice:localhost:8008".to_owned(),
+            device_id: "ADEV".to_owned(),
+            ..Default::default()
+        });
+        let calls: WatchRaceCalls = Arc::new(StdMutex::new(Vec::new()));
+        let tr = Arc::new(WatchRaceTransport {
+            calls: Arc::clone(&calls),
+            evt_tx: StdMutex::new(None),
+        });
+        let caps = HardwareCapabilities {
+            gpus: vec![],
+            encoders: vec![software_fallback_encoder()],
+            ..Default::default()
+        };
+        let task = tokio::spawn(run_rtc_actor(
+            endpoints,
+            sig,
+            Arc::new(MockJwt),
+            Arc::clone(&tr),
+            Arc::new(crate::traits::NullAudioDevice),
+            Arc::new(StaticHardwareProbe(caps)),
+            RtcActorOptions::with_screenshare(Arc::new(UnavailableScreenshareProvider)),
+        ));
+
+        bridge.send(RtcCommand::SetAutoWatchScreenshares(false));
+        wait_for_rtc_state(&bridge.evt_rx, "auto_watch=false", |st| {
+            !st.auto_watch_screenshares
+        })
+        .await;
+        bridge.send(RtcCommand::JoinCall {
+            room_id: "!r:localhost:8008".to_owned(),
+        });
+        wait_for_rtc_state(&bridge.evt_rx, "connected", |st| {
+            st.connection == CallConnectionState::Connected
+        })
+        .await;
+
+        let tr_tx = tr.evt_tx.lock().unwrap().clone().unwrap();
+        let bob = "@bob:localhost:8008:BDEV".to_owned();
+        tr_tx
+            .send_async(TransportEvent::ParticipantConnected {
+                participant_id: bob.clone(),
+                display_name: Some("Bob".to_owned()),
+            })
+            .await
+            .unwrap();
+        tr_tx
+            .send_async(TransportEvent::RemoteVideoTrackPublished {
+                participant_id: bob.clone(),
+                track_id: "TR_VID_1".to_owned(),
+            })
+            .await
+            .unwrap();
+        wait_for_rtc_state(&bridge.evt_rx, "bob share published, unsubscribed", |st| {
+            st.participants
+                .get(&bob)
+                .is_some_and(|p| p.has_screenshare_video && !p.screenshare_video_subscribed)
+        })
+        .await;
+        (bridge, task, tr_tx, calls, bob)
+    }
+
+    fn count_calls(calls: &[(String, String, bool)], tid: &str, subscribed: bool) -> usize {
+        calls
+            .iter()
+            .filter(|(_, t, s)| t == tid && *s == subscribed)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn actor_rapid_stop_watching_then_watch_with_late_unsubscribe_auto_resubscribes() {
+        let (bridge, task, tr_tx, calls, bob) = start_manual_watch_call_with_bob_share().await;
+        let watch = |subscribed| RtcCommand::SetRemoteScreenshareWatching {
+            participant_id: bob.clone(),
+            video_track_id: "TR_VID_1".to_owned(),
+            subscribed,
+        };
+
+        bridge.send(watch(true));
+        wait_for_calls(&calls, "first watch", |c| {
+            count_calls(c, "TR_VID_1", true) == 1
+        })
+        .await;
+        // Rapid Stop Watching -> Watch Stream before the SFU confirms the unsubscribe.
+        bridge.send(watch(false));
+        wait_for_calls(&calls, "stop watching", |c| {
+            count_calls(c, "TR_VID_1", false) == 1
+        })
+        .await;
+        bridge.send(watch(true));
+        wait_for_calls(&calls, "second watch", |c| {
+            count_calls(c, "TR_VID_1", true) == 2
+        })
+        .await;
+
+        // The unsubscribe triggered by Stop Watching lands late, after the second Watch Stream.
+        tr_tx
+            .send_async(TransportEvent::RemoteVideoTrackUnsubscribed {
+                participant_id: bob.clone(),
+                track_id: "TR_VID_1".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        wait_for_calls(&calls, "auto-resubscribe after late unsubscribe", |c| {
+            count_calls(c, "TR_VID_1", true) == 3
+        })
+        .await;
+        wait_for_rtc_state(&bridge.evt_rx, "video re-attached", |st| {
+            st.participants
+                .get(&bob)
+                .is_some_and(|p| p.screenshare_video_subscribed)
+        })
+        .await;
+
+        bridge.send(RtcCommand::LeaveCall);
+        bridge.send(RtcCommand::Shutdown);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn actor_manual_viewer_watching_video_subscribes_screenshare_audio_published_mid_share() {
+        let (bridge, task, tr_tx, calls, bob) = start_manual_watch_call_with_bob_share().await;
+        bridge.send(RtcCommand::SetRemoteScreenshareWatching {
+            participant_id: bob.clone(),
+            video_track_id: "TR_VID_1".to_owned(),
+            subscribed: true,
+        });
+        wait_for_rtc_state(&bridge.evt_rx, "manual watch subscribed video", |st| {
+            st.participants
+                .get(&bob)
+                .is_some_and(|p| p.screenshare_video_subscribed)
+        })
+        .await;
+
+        // Bob enables system audio mid-share while auto_watch_screenshares == false.
+        tr_tx
+            .send_async(TransportEvent::RemoteAudioTrackPublished {
+                participant_id: bob.clone(),
+                track_id: "TR_SAUD_1".to_owned(),
+                role: AudioTrackRole::ScreenShareAudio,
+            })
+            .await
+            .unwrap();
+
+        wait_for_rtc_state(&bridge.evt_rx, "mid-share audio subscribed", |st| {
+            st.participants
+                .get(&bob)
+                .is_some_and(|p| p.has_screenshare_audio && p.screenshare_audio_subscribed)
+        })
+        .await;
+        assert_eq!(count_calls(&calls.lock().unwrap(), "TR_SAUD_1", true), 1);
+        assert_eq!(count_calls(&calls.lock().unwrap(), "TR_SAUD_1", false), 0);
+
+        bridge.send(RtcCommand::LeaveCall);
+        bridge.send(RtcCommand::Shutdown);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 }

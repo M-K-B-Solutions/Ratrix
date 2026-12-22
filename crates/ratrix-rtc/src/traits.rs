@@ -297,6 +297,11 @@ pub enum TransportEvent {
         reliable: bool,
         was_encrypted: bool,
     },
+    /// The outbound local screenshare-audio pump stopped (e.g. `capture_frame` failed), so the
+    /// actor must end screenshare audio instead of leaving the UI stuck on `[AUDIO: ON]`.
+    LocalScreenshareAudioEnded {
+        reason: Option<String>,
+    },
 }
 
 impl std::fmt::Debug for TransportEvent {
@@ -437,6 +442,10 @@ impl std::fmt::Debug for TransportEvent {
                 .field("payload_len", &payload.len())
                 .field("reliable", reliable)
                 .field("was_encrypted", was_encrypted)
+                .finish(),
+            Self::LocalScreenshareAudioEnded { reason } => f
+                .debug_struct("LocalScreenshareAudioEnded")
+                .field("reason", reason)
                 .finish(),
         }
     }

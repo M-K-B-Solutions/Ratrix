@@ -1271,6 +1271,16 @@ pub(crate) fn decide_remote_video_attach(
     RemoteVideoAttachAction::AttachNow
 }
 
+/// `true` when a freshly attached remote video receiver must be forwarded to the open pop-out
+/// window (its stream key is popped out), so re-attach after reconnect never freezes it.
+pub(crate) fn should_forward_attach_to_popout(
+    key: &(String, String),
+    popped_out_stream_key: Option<&(String, String)>,
+    popout_window_open: bool,
+) -> bool {
+    popout_window_open && popped_out_stream_key == Some(key)
+}
+
 /// Returns `true` when active `stage_fullscreen` must auto-exit on logout or call disconnect.
 #[inline]
 pub const fn should_exit_stage_fullscreen(
@@ -11075,14 +11085,28 @@ pub fn run_app_with_updater(
                     } => {
                         cx.update(|cx| {
                             let key = (participant_id, track_id);
-                            let active_window = {
+                            let (active_window, popout_window) = {
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
                                 coord
                                     .attached_video_streams
                                     .insert(key.clone(), frames.clone());
                                 coord.maybe_emit_perf_state();
-                                coord.active_window
+                                let forward = should_forward_attach_to_popout(
+                                    &key,
+                                    coord.popped_out_stream_key.as_ref(),
+                                    coord.popout_window.is_some(),
+                                );
+                                let popout = if forward { coord.popout_window } else { None };
+                                (coord.active_window, popout)
                             };
+                            // The main shell defers (`DeferPoppedOut`); without this the open
+                            // pop-out keeps rendering the dead receiver from before reconnect.
+                            if let Some(popout_handle) = popout_window {
+                                let popout_frames = frames.clone();
+                                let _ = popout_handle.update(cx, |view, window, cx| {
+                                    view.reattach_stream(popout_frames, window, cx);
+                                });
+                            }
                             if let Some(handle) = active_window {
                                 let _ = handle.update(cx, |shell, window, cx| {
                                     shell.attach_remote_video_stream(key, frames, window, cx);
@@ -12498,6 +12522,43 @@ mod tests {
             Some(std::time::Duration::from_secs(15)),
             interval
         ));
+    }
+
+    #[test]
+    fn popped_out_stream_reattach_forwards_new_receiver_only_to_matching_open_popout() {
+        use super::{
+            decide_remote_video_attach, should_forward_attach_to_popout, RemoteVideoAttachAction,
+        };
+        let popped = ("@bob:localhost:BDEV".to_owned(), "TR_VID_1".to_owned());
+        let other = ("@carol:localhost:CDEV".to_owned(), "TR_VID_9".to_owned());
+        // Re-attach after reconnect: main shell defers, so the pop-out must get the receiver.
+        assert_eq!(
+            decide_remote_video_attach(
+                &popped,
+                Some(&popped),
+                std::slice::from_ref(&popped),
+                Some(&popped),
+                false,
+                true,
+            ),
+            RemoteVideoAttachAction::DeferPoppedOut
+        );
+        assert!(should_forward_attach_to_popout(
+            &popped,
+            Some(&popped),
+            true
+        ));
+        assert!(!should_forward_attach_to_popout(
+            &other,
+            Some(&popped),
+            true
+        ));
+        assert!(!should_forward_attach_to_popout(
+            &popped,
+            Some(&popped),
+            false
+        ));
+        assert!(!should_forward_attach_to_popout(&popped, None, true));
     }
 
     #[test]

@@ -25,6 +25,7 @@ use windows_capture::{
 };
 
 use crate::{
+    capture_fps_gate::CaptureFpsGate,
     channel::{try_frame_channel, FrameSender},
     error::MediaError,
     frame::{FrameBufferRecycler, PixelFormat, RawVideoFrame},
@@ -87,12 +88,58 @@ type WgcCaptureControl = CaptureControl<WgcHandler, Box<dyn std::error::Error + 
 struct WgcFlags {
     frame_tx: FrameSender<RawVideoFrame>,
     stop_flag: Arc<AtomicBool>,
+    /// Software FPS gate for builds without `MinimumUpdateInterval` (Win10 / Win11 <= 23H2).
+    fps_gate: Option<CaptureFpsGate>,
 }
 
+/// `WgcHandler` owns the only `FrameSender` for the capture session.
+///
+/// `frame_tx` is an `Option` so `on_closed` (window closed / monitor unplugged) and fatal frame
+/// errors can drop it immediately: the receiver then observes channel closure and the share ends
+/// cleanly instead of the transport keepalive re-sending the last frozen frame forever.
 struct WgcHandler {
-    frame_tx: FrameSender<RawVideoFrame>,
+    frame_tx: Option<FrameSender<RawVideoFrame>>,
     stop_flag: Arc<AtomicBool>,
     buffer_pool: WgcBufferPool,
+    fps_gate: Option<CaptureFpsGate>,
+}
+
+impl WgcHandler {
+    fn from_flags(flags: WgcFlags) -> Self {
+        Self {
+            frame_tx: Some(flags.frame_tx),
+            stop_flag: flags.stop_flag,
+            buffer_pool: WgcBufferPool::new(),
+            fps_gate: flags.fps_gate,
+        }
+    }
+
+    /// Ends the outbound stream: marks the session stopped and drops the only `FrameSender`.
+    fn end_stream(&mut self, reason: &'static str) {
+        self.stop_flag.store(true, Ordering::Release);
+        if self.frame_tx.take().is_some() {
+            tracing::info!(reason, "WGC capture stream ended; frame channel closed");
+        }
+    }
+
+    /// Returns `true` when the capture callback should keep running at all.
+    fn is_live(&self) -> bool {
+        !self.stop_flag.load(Ordering::Acquire)
+            && self.frame_tx.as_ref().is_some_and(|tx| !tx.is_closed())
+    }
+
+    /// Software FPS gate, evaluated *before* `Frame::buffer()` so dropped frames never allocate
+    /// a D3D11 staging texture or copy the GPU surface.
+    fn admit_frame(&mut self, now: Instant) -> bool {
+        self.fps_gate
+            .as_mut()
+            .is_none_or(|gate| gate.should_accept(now))
+    }
+}
+
+/// Builds the software FPS gate only when WGC cannot rate-limit natively.
+fn resolve_wgc_software_fps_gate(target_fps: u32, caps: WgcCapabilities) -> Option<CaptureFpsGate> {
+    (target_fps > 0 && !caps.min_interval).then(|| CaptureFpsGate::new(target_fps))
 }
 
 impl GraphicsCaptureApiHandler for WgcHandler {
@@ -100,11 +147,7 @@ impl GraphicsCaptureApiHandler for WgcHandler {
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        Ok(Self {
-            frame_tx: ctx.flags.frame_tx,
-            stop_flag: ctx.flags.stop_flag,
-            buffer_pool: WgcBufferPool::new(),
-        })
+        Ok(Self::from_flags(ctx.flags))
     }
 
     fn on_frame_arrived(
@@ -112,13 +155,36 @@ impl GraphicsCaptureApiHandler for WgcHandler {
         frame: &mut Frame,
         capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
-        if self.stop_flag.load(Ordering::Acquire) || self.frame_tx.is_closed() {
-            self.stop_flag.store(true, Ordering::Release);
+        if !self.is_live() {
+            self.end_stream("stopped_or_receiver_closed");
             capture_control.stop();
             return Ok(());
         }
 
-        let mut buffer = frame.buffer()?;
+        if !self.admit_frame(Instant::now()) {
+            return Ok(());
+        }
+
+        if frame.width() == 0 || frame.height() == 0 {
+            tracing::warn!(
+                width = frame.width(),
+                height = frame.height(),
+                "WGC delivered a zero-size frame (target closed or minimized away); ending capture"
+            );
+            self.end_stream("zero_size_frame");
+            capture_control.stop();
+            return Ok(());
+        }
+
+        let mut buffer = match frame.buffer() {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                tracing::warn!(%err, "WGC frame buffer mapping failed; ending capture");
+                self.end_stream("frame_buffer_error");
+                capture_control.stop();
+                return Ok(());
+            }
+        };
         let width = buffer.width();
         let height = buffer.height();
         let stride = buffer.row_pitch();
@@ -135,14 +201,16 @@ impl GraphicsCaptureApiHandler for WgcHandler {
             now_us(),
             Some(recycler),
         ) {
-            let _ = self.frame_tx.send_drop_oldest(raw_frame);
+            if let Some(tx) = self.frame_tx.as_ref() {
+                let _ = tx.send_drop_oldest(raw_frame);
+            }
         }
 
         Ok(())
     }
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
-        self.stop_flag.store(true, Ordering::Release);
+        self.end_stream("capture_item_closed");
         Ok(())
     }
 }
@@ -402,9 +470,17 @@ fn start_wgc_on_item(
             "WGC optional settings unsupported on this Windows build; falling back to ::Default"
         );
     }
+    let fps_gate = resolve_wgc_software_fps_gate(req.target_fps, caps);
+    if fps_gate.is_some() {
+        tracing::info!(
+            target_fps = req.target_fps,
+            "WGC MinimumUpdateInterval unsupported; gating capture callbacks in software before frame copy"
+        );
+    }
     let flags = WgcFlags {
         frame_tx,
         stop_flag,
+        fps_gate,
     };
 
     match req.target {
@@ -502,6 +578,7 @@ fn now_us() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channel::{frame_channel, FrameReceiver, TryRecvError};
 
     #[test]
     fn wgc_buffer_pool_reuses_and_caps_returned_buffers() {
@@ -672,5 +749,72 @@ mod tests {
             )
         );
         assert!(wgc_fallback_toggle_names(60, win11_24h2).is_empty());
+    }
+
+    fn test_handler(
+        fps_gate: Option<CaptureFpsGate>,
+    ) -> (WgcHandler, FrameReceiver<RawVideoFrame>) {
+        let (tx, rx) = frame_channel::<RawVideoFrame>(2);
+        let handler = WgcHandler::from_flags(WgcFlags {
+            frame_tx: tx,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            fps_gate,
+        });
+        (handler, rx)
+    }
+
+    #[test]
+    fn wgc_on_closed_drops_frame_tx_so_receiver_observes_channel_closure() {
+        let (mut handler, rx) = test_handler(None);
+        assert!(handler.is_live());
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+        handler.on_closed().expect("on_closed");
+
+        assert!(handler.frame_tx.is_none(), "on_closed must take frame_tx");
+        assert!(handler.stop_flag.load(Ordering::Acquire));
+        assert!(!handler.is_live());
+        assert!(
+            matches!(rx.try_recv(), Err(TryRecvError::Disconnected)),
+            "receiver must see closure immediately, not keep the share frozen"
+        );
+        // Idempotent: a second close (or a later fatal error) is a no-op.
+        handler.end_stream("zero_size_frame");
+        assert!(handler.frame_tx.is_none());
+    }
+
+    #[test]
+    fn wgc_software_fps_gate_only_without_min_interval_and_throttles_240hz_callbacks() {
+        let native = WgcCapabilities {
+            cursor: true,
+            border: true,
+            min_interval: true,
+        };
+        let legacy = WgcCapabilities {
+            min_interval: false,
+            ..native
+        };
+        assert!(resolve_wgc_software_fps_gate(60, native).is_none());
+        assert!(resolve_wgc_software_fps_gate(0, legacy).is_none());
+
+        // Win11 24H2+: native MinimumUpdateInterval, every callback admitted.
+        let (mut native_handler, _rx_native) =
+            test_handler(resolve_wgc_software_fps_gate(60, native));
+        let base = Instant::now();
+        let step_240hz = Duration::from_nanos(1_000_000_000 / 240);
+        assert!((0..240).all(|i| native_handler.admit_frame(base + step_240hz * i)));
+
+        // Win10 / Win11 <= 23H2: 240 Hz WGC callbacks gated to ~60 FPS before buffer().
+        let (mut legacy_handler, _rx_legacy) =
+            test_handler(resolve_wgc_software_fps_gate(60, legacy));
+        let admitted = (0..240)
+            .filter(|&i| legacy_handler.admit_frame(base + step_240hz * i))
+            .count();
+        assert!(
+            (59..=61).contains(&admitted),
+            "expected ~60 admitted frames from 240 Hz WGC callbacks, got {admitted}"
+        );
+        // Gating never ends the stream.
+        assert!(legacy_handler.is_live());
     }
 }

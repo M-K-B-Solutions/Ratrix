@@ -8,6 +8,7 @@ compile_error!("Ratrix targets Linux and Windows desktop platforms only.");
 
 pub mod audio;
 pub mod audio_watch;
+mod capture_fps_gate;
 pub mod channel;
 pub mod error;
 pub mod frame;

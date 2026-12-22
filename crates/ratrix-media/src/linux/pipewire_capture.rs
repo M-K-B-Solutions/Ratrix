@@ -52,6 +52,7 @@ use crate::{
         convert_interleaved_channels, pcm_i16_to_f32, pcm_le_f32_bytes_to_vec, pcm_s32_to_f32,
         AudioChannels, LinearResampler, RawAudioFrame, CANONICAL_AUDIO_SAMPLE_RATE_HZ,
     },
+    capture_fps_gate::CaptureFpsGate,
     channel::{frame_channel, FrameSender},
     error::MediaError,
     frame::{FrameBufferRecycler, PixelFormat, RawVideoFrame},
@@ -376,48 +377,6 @@ impl ScreenCaptureSource for LinuxScreenCapture {
             lease.metadata,
             Box::new(controller),
         ))
-    }
-}
-
-#[derive(Debug, Clone)]
-struct CaptureFpsGate {
-    min_interval: Duration,
-    jitter_tolerance: Duration,
-    next_deadline: Option<Instant>,
-}
-
-impl CaptureFpsGate {
-    fn new(target_fps: u32) -> Self {
-        let clamped_fps = target_fps.clamp(1, 240);
-        let min_interval = Duration::from_nanos(1_000_000_000 / u64::from(clamped_fps));
-        let jitter_tolerance = min_interval / 8;
-        Self {
-            min_interval,
-            jitter_tolerance,
-            next_deadline: None,
-        }
-    }
-
-    fn should_accept(&mut self, now: Instant) -> bool {
-        let Some(deadline) = self.next_deadline else {
-            self.next_deadline = Some(now + self.min_interval);
-            return true;
-        };
-
-        let earliest = deadline
-            .checked_sub(self.jitter_tolerance)
-            .unwrap_or(deadline);
-        if now < earliest {
-            return false;
-        }
-
-        let next = deadline + self.min_interval;
-        self.next_deadline = Some(if now > next {
-            now + self.min_interval
-        } else {
-            next
-        });
-        true
     }
 }
 

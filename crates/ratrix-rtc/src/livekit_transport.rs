@@ -57,7 +57,12 @@ use crate::{
     error::RtcError,
     mixer::{f32_to_i16_into, AudioTrackRole},
     signalling::LIVEKIT_KEY_RING_SIZE,
-    telemetry::RawTransportStats,
+    telemetry::{
+        format_quality_limitation_durations, join_display, per_frame_average, CaptureWindowSummary,
+        InboundVideoSummary, MediaSourceVideoSummary, OutboundVideoSummary, RawTransportStats,
+        RemoteInboundSummary, ScreenshareCaptureStats, ScreenshareFrameDropSummary, StatsLogGate,
+        SCREENSHARE_STATS_LOG_INTERVAL,
+    },
     tls::ensure_rustls_crypto_provider,
     traits::{
         ConnectRequest, RtcTransport, RtcTransportSession, ScreenshareAudioPublishSpec,
@@ -453,7 +458,10 @@ pub(crate) fn build_livekit_room_options(
 ) -> RoomOptions {
     let mut options = RoomOptions::default();
     options.auto_subscribe = false;
-    options.adaptive_stream = true;
+    // `adaptive_stream` pauses / downgrades remote video layers unless the viewer reports its
+    // rendered viewport via `update_video_dimensions`, which Ratrix does not do yet (v0.4.7+).
+    // Keep it off so simulcast peers never stall on low/paused layers.
+    options.adaptive_stream = false;
     options.dynacast = true;
     options.encryption = if enable_e2ee {
         key_provider.map(|kp| E2eeOptions {
@@ -464,6 +472,228 @@ pub(crate) fn build_livekit_room_options(
         None
     };
     options
+}
+
+/// Server-assigned SIDs of our own published tracks.
+///
+/// Shared (`Arc<StdMutex<_>>`, never held across `.await`) between the session (publish /
+/// unpublish / stats) and the LiveKit event task. After a full reconnect LiveKit unpublishes and
+/// republishes every local track with a *fresh* SID (`RoomEvent::LocalTrackRepublished`), so the
+/// event task rewrites the matching slot; otherwise later unpublishes target a dead SID and leave
+/// the republished track orphaned on the SFU.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct LocalPublicationSids {
+    mic: Option<TrackSid>,
+    screen_video: Option<TrackSid>,
+    screen_audio: Option<TrackSid>,
+}
+
+type SharedLocalSids = Arc<StdMutex<LocalPublicationSids>>;
+
+/// Result of reconciling one `LocalTrackRepublished` event against [`LocalPublicationSids`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalRepublishOutcome {
+    /// Slot pointed at `previous_sid` and now holds the new SID.
+    Updated(&'static str),
+    /// Slot was already cleared (concurrent unpublish) or replaced by a newer publish: the
+    /// republished track is orphaned and must be unpublished.
+    Orphaned(&'static str),
+    /// Source Ratrix never publishes (e.g. camera); ignore.
+    Untracked,
+}
+
+impl LocalPublicationSids {
+    fn slot_mut(&mut self, source: TrackSource) -> Option<(&'static str, &mut Option<TrackSid>)> {
+        match source {
+            TrackSource::Microphone => Some(("microphone", &mut self.mic)),
+            TrackSource::Screenshare => Some(("screenshare_video", &mut self.screen_video)),
+            TrackSource::ScreenshareAudio => Some(("screenshare_audio", &mut self.screen_audio)),
+            _ => None,
+        }
+    }
+
+    fn apply_republish(
+        &mut self,
+        source: TrackSource,
+        previous_sid: &TrackSid,
+        new_sid: TrackSid,
+    ) -> LocalRepublishOutcome {
+        let Some((track_kind, slot)) = self.slot_mut(source) else {
+            return LocalRepublishOutcome::Untracked;
+        };
+        if slot.as_ref() == Some(previous_sid) {
+            *slot = Some(new_sid);
+            LocalRepublishOutcome::Updated(track_kind)
+        } else {
+            LocalRepublishOutcome::Orphaned(track_kind)
+        }
+    }
+}
+
+fn lock_sids(
+    sids: &StdMutex<LocalPublicationSids>,
+) -> std::sync::MutexGuard<'_, LocalPublicationSids> {
+    sids.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Local sender E2EE key state, shared between the session and the LiveKit event task so a
+/// republished track's new `FrameCryptor` can be re-synced to the *current* (possibly ratcheted)
+/// local key index instead of the index-0 default.
+struct LocalSenderE2ee {
+    key_provider: Option<KeyProvider>,
+    local_identity: String,
+    /// Serializes `KeyProvider::set_key`, `reassert_local_key_index`, local `FrameCryptor`
+    /// key-index updates, and `publish_data` so remote key installs never race data-channel
+    /// encryption's read of `KeyProvider::latest_key_index`.
+    key_lock: TokioMutex<(i32, Zeroizing<Vec<u8>>)>,
+}
+
+impl LocalSenderE2ee {
+    fn reassert_local_key_index_locked(
+        &self,
+        local_idx: i32,
+        local_key: &[u8],
+    ) -> Result<(), RtcError> {
+        let Some(ref key_provider) = self.key_provider else {
+            return Ok(());
+        };
+        let prev_latest_key_index = key_provider.get_latest_key_index();
+        if prev_latest_key_index != local_idx {
+            let ok = key_provider.set_key(
+                &ParticipantIdentity(self.local_identity.clone()),
+                local_idx,
+                local_key.to_vec(),
+            );
+            if !ok {
+                tracing::error!(
+                    local_identity = %self.local_identity,
+                    local_idx,
+                    prev_latest_key_index,
+                    "Failed to reassert local E2EE key index on LiveKit KeyProvider"
+                );
+                return Err(RtcError::E2ee(format!(
+                    "KeyProvider failed to reassert local key index {local_idx}"
+                )));
+            }
+            tracing::debug!(
+                local_identity = %self.local_identity,
+                prev_latest_key_index,
+                local_idx,
+                "Reasserted KeyProvider latest_key_index back to local sender index"
+            );
+        }
+        Ok(())
+    }
+
+    /// Reasserts the local key index and pushes it onto every local `FrameCryptor` via
+    /// `sync_cryptors`. Returns `(key_index, cryptors_updated)`.
+    async fn sync_sender_key<S>(
+        &self,
+        track_kind: &'static str,
+        track_sid: &str,
+        room_encrypted: bool,
+        mut sync_cryptors: S,
+    ) -> Result<(i32, usize), RtcError>
+    where
+        S: FnMut(i32) -> usize,
+    {
+        let guard = self.key_lock.lock().await;
+        let key_index = guard.0;
+        match reassert_then_sync_local_key(
+            || self.reassert_local_key_index_locked(guard.0, &guard.1),
+            || {
+                if self.key_provider.is_none() {
+                    0
+                } else {
+                    sync_cryptors(key_index)
+                }
+            },
+        ) {
+            Ok(updated) => {
+                let latest_key_index = self
+                    .key_provider
+                    .as_ref()
+                    .map(KeyProvider::get_latest_key_index);
+                tracing::info!(
+                    track_kind,
+                    track_sid,
+                    local_identity = %self.local_identity,
+                    key_index,
+                    ?latest_key_index,
+                    local_frame_cryptors_updated = updated,
+                    room_encrypted,
+                    "Reasserted local E2EE key index and synced FrameCryptor"
+                );
+                Ok((key_index, updated))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    track_kind,
+                    track_sid,
+                    key_index,
+                    room_encrypted,
+                    "Failed reasserting local E2EE key index after track publish"
+                );
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Pushes `key_index` onto every local-sender `FrameCryptor` of `room`.
+fn sync_room_local_frame_cryptors(room: &Room, local_identity: &str, key_index: i32) -> usize {
+    let cryptors = room.e2ee_manager().frame_cryptors();
+    apply_local_key_index_to_cryptors(
+        local_identity,
+        key_index,
+        cryptors
+            .into_iter()
+            .map(|((pid, _sid), cryptor)| (pid.to_string(), cryptor)),
+        |cryptor, idx| cryptor.set_key_index(idx),
+    )
+}
+
+/// Handles `RoomEvent::LocalTrackRepublished`: rewrites the stored SID for the track's source and,
+/// when it was a track we still own, re-syncs its sender `FrameCryptor` to the current local key
+/// index (peers otherwise fail to decrypt once the room key ratcheted past index `0`).
+async fn reconcile_local_track_republished<S>(
+    sids: &StdMutex<LocalPublicationSids>,
+    e2ee: &LocalSenderE2ee,
+    source: TrackSource,
+    previous_sid: &TrackSid,
+    new_sid: TrackSid,
+    room_encrypted: bool,
+    sync_cryptors: S,
+) -> LocalRepublishOutcome
+where
+    S: FnMut(i32) -> usize,
+{
+    let new_sid_str = new_sid.to_string();
+    let outcome = lock_sids(sids).apply_republish(source, previous_sid, new_sid);
+    match outcome {
+        LocalRepublishOutcome::Updated(track_kind) => {
+            tracing::info!(
+                track_kind,
+                previous_sid = %previous_sid,
+                track_sid = %new_sid_str,
+                "LiveKit republished local track after full reconnect; updated stored SID"
+            );
+            let _ = e2ee
+                .sync_sender_key(track_kind, &new_sid_str, room_encrypted, sync_cryptors)
+                .await;
+        }
+        LocalRepublishOutcome::Orphaned(track_kind) => {
+            tracing::warn!(
+                track_kind,
+                previous_sid = %previous_sid,
+                track_sid = %new_sid_str,
+                "LiveKit republished a local track Ratrix no longer owns; unpublishing orphan"
+            );
+        }
+        LocalRepublishOutcome::Untracked => {}
+    }
+    outcome
 }
 
 /// Production [`RtcTransport`] backed by `livekit` (`0.13`, Apache-2.0).
@@ -546,7 +776,13 @@ impl RtcTransport for LiveKitTransport {
             }
         }
         let latest_key_index = key_provider.as_ref().map(KeyProvider::get_latest_key_index);
-        let e2ee_key_lock = TokioMutex::new((i32::from(local_key_index), local_key));
+        let e2ee = Arc::new(LocalSenderE2ee {
+            key_provider,
+            local_identity: actual_identity.clone(),
+            key_lock: TokioMutex::new((i32::from(local_key_index), local_key)),
+        });
+        let room = Arc::new(room);
+        let local_sids: SharedLocalSids = Arc::new(StdMutex::new(LocalPublicationSids::default()));
         tracing::info!(
             participant_id = %actual_identity,
             req_local_identity = %req_local_identity,
@@ -611,6 +847,11 @@ impl RtcTransport for LiveKitTransport {
 
         let remote_stream_tasks_ev = Arc::clone(&remote_stream_tasks);
         let screen_video_refresh_ev = Arc::clone(&screen_video_refresh_notify);
+        let local_sids_ev = Arc::clone(&local_sids);
+        let e2ee_ev = Arc::clone(&e2ee);
+        // Weak so the event task never keeps the `Room` alive past session teardown.
+        let room_ev = Arc::downgrade(&room);
+        let session_evt_tx = evt_tx.clone();
         let event_task = tokio::spawn(async move {
             let mut sent_disconnected = false;
             let mut active_speakers = BTreeSet::<String>::new();
@@ -893,7 +1134,66 @@ impl RtcTransport for LiveKitTransport {
                         let _ = evt_tx.send_async(TransportEvent::Reconnecting).await;
                     }
                     RoomEvent::Reconnected => {
+                        if lock_sids(&local_sids_ev).screen_video.is_some() {
+                            screen_video_refresh_ev.notify_one();
+                            tracing::info!(
+                                "LiveKit reconnected with active local screenshare; requested keyframe refresh"
+                            );
+                        }
                         let _ = evt_tx.send_async(TransportEvent::Reconnected).await;
+                    }
+                    RoomEvent::LocalTrackRepublished {
+                        previous_sid,
+                        publication,
+                        ..
+                    } => {
+                        let Some(room) = room_ev.upgrade() else {
+                            continue;
+                        };
+                        let new_sid = publication.sid();
+                        let room_encrypted = room.e2ee_manager().enabled();
+                        let local_identity = e2ee_ev.local_identity.clone();
+                        let outcome = reconcile_local_track_republished(
+                            &local_sids_ev,
+                            &e2ee_ev,
+                            publication.source(),
+                            &previous_sid,
+                            new_sid.clone(),
+                            room_encrypted,
+                            |idx| sync_room_local_frame_cryptors(&room, &local_identity, idx),
+                        )
+                        .await;
+                        if let LocalRepublishOutcome::Orphaned(_) = outcome {
+                            match tokio::time::timeout(
+                                LIVEKIT_TEARDOWN_TIMEOUT,
+                                room.local_participant().unpublish_track(&new_sid),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(err)) => tracing::warn!(
+                                    %err,
+                                    track_sid = %new_sid,
+                                    "Failed unpublishing orphaned republished local track"
+                                ),
+                                Err(_) => tracing::warn!(
+                                    track_sid = %new_sid,
+                                    "Timed out unpublishing orphaned republished local track"
+                                ),
+                            }
+                        }
+                    }
+                    RoomEvent::TrackSubscriptionFailed {
+                        participant,
+                        error,
+                        track_sid,
+                    } => {
+                        tracing::warn!(
+                            participant_id = %participant.identity(),
+                            track_id = %track_sid,
+                            %error,
+                            "LiveKit remote track subscription failed"
+                        );
                     }
                     RoomEvent::Disconnected { reason } => {
                         tracing::info!(reason = ?reason, "LiveKit room disconnected");
@@ -920,24 +1220,26 @@ impl RtcTransport for LiveKitTransport {
         });
 
         let session = LiveKitSession {
-            room: Arc::new(room),
-            key_provider,
+            room,
+            e2ee,
             local_identity: actual_identity,
-            e2ee_key_lock,
+            local_sids,
+            evt_tx: session_evt_tx,
             mic_track: None,
-            mic_pub_sid: None,
             mic_pump: None,
             screen_video_track: None,
-            screen_video_pub_sid: None,
             screen_video_pump: None,
             screen_video_refresh_notify,
             screen_audio_track: None,
-            screen_audio_pub_sid: None,
             screen_audio_pump: None,
             remote_stream_tasks,
             event_task: Some(event_task),
             inbound_video_stats_enabled: AtomicBool::new(false),
             last_logged_decoder_implementation: StdMutex::new(None),
+            screenshare_capture_stats: Arc::new(ScreenshareCaptureStats::default()),
+            screenshare_stats_gate: StdMutex::new(StatsLogGate::new(
+                SCREENSHARE_STATS_LOG_INTERVAL,
+            )),
         };
 
         Ok((Box::new(session), evt_rx))
@@ -946,21 +1248,19 @@ impl RtcTransport for LiveKitTransport {
 
 struct LiveKitSession {
     room: Arc<Room>,
-    key_provider: Option<KeyProvider>,
+    /// Shared with the event task for `LocalTrackRepublished` sender-key re-sync.
+    e2ee: Arc<LocalSenderE2ee>,
     local_identity: String,
-    /// Serializes `KeyProvider::set_key`, `reassert_local_key_index`, local `FrameCryptor`
-    /// key-index updates, and `publish_data` so remote key installs never race data-channel
-    /// encryption's read of `KeyProvider::latest_key_index`.
-    e2ee_key_lock: TokioMutex<(i32, Zeroizing<Vec<u8>>)>,
+    /// Shared with the event task, which rewrites SIDs on `LocalTrackRepublished`.
+    local_sids: SharedLocalSids,
+    /// Lets local pumps surface failures (e.g. screenshare audio `capture_frame` errors).
+    evt_tx: flume::Sender<TransportEvent>,
     mic_track: Option<LocalAudioTrack>,
-    mic_pub_sid: Option<TrackSid>,
     mic_pump: Option<JoinHandle<()>>,
     screen_video_track: Option<LocalVideoTrack>,
-    screen_video_pub_sid: Option<TrackSid>,
     screen_video_pump: Option<JoinHandle<()>>,
     screen_video_refresh_notify: Arc<tokio::sync::Notify>,
     screen_audio_track: Option<LocalAudioTrack>,
-    screen_audio_pub_sid: Option<TrackSid>,
     screen_audio_pump: Option<JoinHandle<()>>,
     remote_stream_tasks: RemoteStreamTaskMap,
     event_task: Option<JoinHandle<()>>,
@@ -969,6 +1269,10 @@ struct LiveKitSession {
     /// Last `decoder_implementation` logged for inbound remote video stats; used to emit a
     /// single `tracing::info!` when it first appears or changes.
     last_logged_decoder_implementation: StdMutex<Option<String>>,
+    /// Capture-side counters written by the screenshare video pump, drained every summary.
+    screenshare_capture_stats: Arc<ScreenshareCaptureStats>,
+    /// Rate-limits the structured screenshare frame-drop summary to one line every ~5 s.
+    screenshare_stats_gate: StdMutex<StatsLogGate>,
 }
 
 impl Drop for LiveKitSession {
@@ -1013,10 +1317,10 @@ impl RtcTransportSession for LiveKitSession {
         key: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
         Box::pin(async move {
-            let Some(ref key_provider) = self.key_provider else {
+            let Some(ref key_provider) = self.e2ee.key_provider else {
                 return Ok(());
             };
-            let mut guard = self.e2ee_key_lock.lock().await;
+            let mut guard = self.e2ee.key_lock.lock().await;
             let ok = key_provider.set_key(
                 &ParticipantIdentity(participant_identity.to_owned()),
                 i32::from(key_index),
@@ -1035,7 +1339,8 @@ impl RtcTransportSession for LiveKitSession {
             if participant_identity == self.local_identity {
                 *guard = (i32::from(key_index), Zeroizing::new(key.to_vec()));
             } else {
-                self.reassert_local_key_index_locked(guard.0, &guard.1)?;
+                self.e2ee
+                    .reassert_local_key_index_locked(guard.0, &guard.1)?;
             }
             tracing::debug!(
                 participant_identity,
@@ -1053,10 +1358,10 @@ impl RtcTransportSession for LiveKitSession {
         new_key: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
         Box::pin(async move {
-            let Some(ref key_provider) = self.key_provider else {
+            let Some(ref key_provider) = self.e2ee.key_provider else {
                 return Ok(());
             };
-            let mut guard = self.e2ee_key_lock.lock().await;
+            let mut guard = self.e2ee.key_lock.lock().await;
             let idx = i32::from(key_index);
             let ok = key_provider.set_key(
                 &ParticipantIdentity(self.local_identity.clone()),
@@ -1118,11 +1423,12 @@ impl RtcTransportSession for LiveKitSession {
                 .publish_track(LocalTrack::Audio(track.clone()), pub_opts)
                 .await
                 .map_err(|e| RtcError::Transport(format!("publish_microphone failed: {e}")))?;
+            lock_sids(&self.local_sids).mic = Some(pub_handle.sid());
             self.sync_local_sender_e2ee_key("microphone", &pub_handle.sid().to_string())
                 .await;
 
             let (tx, rx) = frame_channel::<RawAudioFrame>(DEFAULT_AUDIO_QUEUE_CAPACITY);
-            let pump = spawn_audio_frame_pump(rx, source, 1, "microphone");
+            let pump = spawn_audio_frame_pump(rx, source, 1, "microphone", None);
 
             tracing::info!(
                 track_sid = %pub_handle.sid(),
@@ -1133,7 +1439,6 @@ impl RtcTransportSession for LiveKitSession {
             );
 
             self.mic_track = Some(track);
-            self.mic_pub_sid = Some(pub_handle.sid());
             self.mic_pump = Some(pump);
             Ok(tx)
         })
@@ -1167,7 +1472,8 @@ impl RtcTransportSession for LiveKitSession {
                 let _ = tokio::time::timeout(LIVEKIT_TEARDOWN_TIMEOUT, pump).await;
             }
             self.mic_track = None;
-            if let Some(sid) = self.mic_pub_sid.take() {
+            let mic_sid = lock_sids(&self.local_sids).mic.take();
+            if let Some(sid) = mic_sid {
                 match tokio::time::timeout(
                     LIVEKIT_TEARDOWN_TIMEOUT,
                     self.room.local_participant().unpublish_track(&sid),
@@ -1240,6 +1546,7 @@ impl RtcTransportSession for LiveKitSession {
                     )));
                 }
             };
+            lock_sids(&self.local_sids).screen_video = Some(pub_handle.sid());
             self.sync_local_sender_e2ee_key("screenshare_video", &pub_handle.sid().to_string())
                 .await;
 
@@ -1247,6 +1554,8 @@ impl RtcTransportSession for LiveKitSession {
             let fps = cfg.fps.as_u32();
             let frames = spec.frames;
             let refresh_notify = Arc::clone(&self.screen_video_refresh_notify);
+            self.screenshare_capture_stats.reset();
+            let capture_stats = Arc::clone(&self.screenshare_capture_stats);
 
             let pump = tokio::spawn(async move {
                 let mut pacer = FrameDeadlinePacer::new(fps);
@@ -1278,11 +1587,13 @@ impl RtcTransportSession for LiveKitSession {
                             let src_w = latest.width();
                             let src_h = latest.height();
                             let src_fmt = latest.format().as_str();
+                            let convert_started = Instant::now();
                             let i420_opt = convert_raw_frame_to_i420_with_scratch(
                                 &latest,
                                 resolution,
                                 &mut bgra_downscale_scratch,
                             );
+                            capture_stats.record_convert(convert_started.elapsed(), i420_opt.is_some());
                             drop(latest);
                             if let Some(i420) = i420_opt {
                                 let out_w = i420.width();
@@ -1324,7 +1635,7 @@ impl RtcTransportSession for LiveKitSession {
                                     frame_metadata: None,
                                     buffer: i420,
                                 };
-                                let _ = source.capture_frame(&vf);
+                                capture_stats.record_capture(false, source.capture_frame(&vf));
                                 last_frame = Some(vf);
                                 let now_tk = tokio::time::Instant::now();
                                 pacer.advance_after_send(now_tk);
@@ -1336,7 +1647,7 @@ impl RtcTransportSession for LiveKitSession {
                             if keepalive.request_refresh(now_tk) {
                                 if let Some(ref mut vf) = last_frame {
                                     vf.timestamp_us = timestamper.next_timestamp_us(Instant::now());
-                                    let _ = source.capture_frame(vf);
+                                    capture_stats.record_capture(true, source.capture_frame(vf));
                                     let count = keepalive.on_resubmit_sent(now_tk, true);
                                     tracing::debug!(
                                         refresh_count = count,
@@ -1352,7 +1663,7 @@ impl RtcTransportSession for LiveKitSession {
                             if let Some(ref mut vf) = last_frame {
                                 let now_tk = tokio::time::Instant::now();
                                 vf.timestamp_us = timestamper.next_timestamp_us(Instant::now());
-                                let _ = source.capture_frame(vf);
+                                capture_stats.record_capture(true, source.capture_frame(vf));
                                 let count = keepalive.on_resubmit_sent(now_tk, is_refresh);
                                 if is_refresh || count == 1 || count.is_multiple_of(30) {
                                     tracing::debug!(
@@ -1372,7 +1683,6 @@ impl RtcTransportSession for LiveKitSession {
             });
 
             self.screen_video_track = Some(track);
-            self.screen_video_pub_sid = Some(pub_handle.sid());
             self.screen_video_pump = Some(pump);
             Ok(())
         })
@@ -1388,7 +1698,7 @@ impl RtcTransportSession for LiveKitSession {
         Box::pin(async move {
             let started = Instant::now();
             let had_track = self.screen_video_track.is_some();
-            let had_sid = self.screen_video_pub_sid.is_some();
+            let had_sid = lock_sids(&self.local_sids).screen_video.is_some();
             if had_track || had_sid || self.screen_video_pump.is_some() {
                 tracing::info!(
                     "LiveKit unpublish_screenshare_video started (had_track={}, had_sid={})",
@@ -1406,7 +1716,8 @@ impl RtcTransportSession for LiveKitSession {
                 drop(track);
                 tracing::info!("LiveKit local screenshare video track disabled and dropped");
             }
-            if let Some(sid) = self.screen_video_pub_sid.take() {
+            let screen_video_sid = lock_sids(&self.local_sids).screen_video.take();
+            if let Some(sid) = screen_video_sid {
                 match tokio::time::timeout(
                     LIVEKIT_TEARDOWN_TIMEOUT,
                     self.room.local_participant().unpublish_track(&sid),
@@ -1461,6 +1772,7 @@ impl RtcTransportSession for LiveKitSession {
                 .map_err(|e| {
                     RtcError::Transport(format!("publish_screenshare_audio failed: {e}"))
                 })?;
+            lock_sids(&self.local_sids).screen_audio = Some(pub_handle.sid());
             self.sync_local_sender_e2ee_key("screenshare_audio", &pub_handle.sid().to_string())
                 .await;
 
@@ -1470,9 +1782,14 @@ impl RtcTransportSession for LiveKitSession {
                 "Published LiveKit screenshare audio track"
             );
 
-            let pump = spawn_audio_frame_pump(spec.frames, source, 2, "screenshare_audio");
+            let pump = spawn_audio_frame_pump(
+                spec.frames,
+                source,
+                2,
+                "screenshare_audio",
+                Some(self.evt_tx.clone()),
+            );
             self.screen_audio_track = Some(track);
-            self.screen_audio_pub_sid = Some(pub_handle.sid());
             self.screen_audio_pump = Some(pump);
             Ok(())
         })
@@ -1484,7 +1801,7 @@ impl RtcTransportSession for LiveKitSession {
         Box::pin(async move {
             let started = Instant::now();
             let had_track = self.screen_audio_track.is_some();
-            let had_sid = self.screen_audio_pub_sid.is_some();
+            let had_sid = lock_sids(&self.local_sids).screen_audio.is_some();
             if had_track || had_sid || self.screen_audio_pump.is_some() {
                 tracing::info!(
                     "LiveKit unpublish_screenshare_audio started (had_track={}, had_sid={})",
@@ -1502,7 +1819,8 @@ impl RtcTransportSession for LiveKitSession {
                 drop(track);
                 tracing::info!("LiveKit local screenshare audio track disabled and dropped");
             }
-            if let Some(sid) = self.screen_audio_pub_sid.take() {
+            let screen_audio_sid = lock_sids(&self.local_sids).screen_audio.take();
+            if let Some(sid) = screen_audio_sid {
                 match tokio::time::timeout(
                     LIVEKIT_TEARDOWN_TIMEOUT,
                     self.room.local_participant().unpublish_track(&sid),
@@ -1549,14 +1867,33 @@ impl RtcTransportSession for LiveKitSession {
                 .unwrap_or(0);
 
             let include_inbound_video = self.inbound_video_stats_enabled.load(Ordering::Acquire);
+            let local_video_active = lock_sids(&self.local_sids).screen_video.is_some();
             let raw = extract_raw_stats_inner(
                 now_ms,
                 &stats.publisher_stats,
                 &stats.subscriber_stats,
-                self.screen_video_pub_sid.is_some(),
+                local_video_active,
                 include_inbound_video,
             );
             log_decoder_implementation_change(&self.last_logged_decoder_implementation, &raw);
+
+            if local_video_active || include_inbound_video {
+                let due = self
+                    .screenshare_stats_gate
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .should_emit(Instant::now());
+                if due {
+                    let summary = build_screenshare_frame_drop_summary(
+                        &stats.publisher_stats,
+                        &stats.subscriber_stats,
+                        local_video_active.then(|| self.screenshare_capture_stats.take_window()),
+                        local_video_active,
+                        include_inbound_video,
+                    );
+                    log_screenshare_frame_drop_summary(&summary);
+                }
+            }
 
             Ok(raw)
         })
@@ -1574,8 +1911,9 @@ impl RtcTransportSession for LiveKitSession {
                         .to_owned(),
                 ));
             }
-            let guard = self.e2ee_key_lock.lock().await;
-            self.reassert_local_key_index_locked(guard.0, &guard.1)?;
+            let guard = self.e2ee.key_lock.lock().await;
+            self.e2ee
+                .reassert_local_key_index_locked(guard.0, &guard.1)?;
             let res = tokio::time::timeout(
                 DATA_PUBLISH_TIMEOUT,
                 self.room.local_participant().publish_data(DataPacket {
@@ -1740,90 +2078,31 @@ where
 
 impl LiveKitSession {
     async fn sync_local_sender_e2ee_key(&self, track_kind: &'static str, track_sid: &str) {
-        let guard = self.e2ee_key_lock.lock().await;
         let room_encrypted = self.is_e2ee_enabled();
-        match reassert_then_sync_local_key(
-            || self.reassert_local_key_index_locked(guard.0, &guard.1),
-            || self.sync_local_frame_cryptors_key_index(guard.0),
-        ) {
-            Ok(updated) => {
-                let latest_key_index = self
-                    .key_provider
-                    .as_ref()
-                    .map(KeyProvider::get_latest_key_index);
-                tracing::info!(
-                    track_kind,
-                    track_sid,
-                    local_identity = %self.local_identity,
-                    key_index = guard.0,
-                    ?latest_key_index,
-                    local_frame_cryptors_updated = updated,
-                    room_encrypted,
-                    "Reasserted local E2EE key index and synced FrameCryptor"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    %err,
-                    track_kind,
-                    track_sid,
-                    key_index = guard.0,
-                    room_encrypted,
-                    "Failed reasserting local E2EE key index after track publish"
-                );
-            }
-        }
-    }
-
-    fn reassert_local_key_index_locked(
-        &self,
-        local_idx: i32,
-        local_key: &[u8],
-    ) -> Result<(), RtcError> {
-        let Some(ref key_provider) = self.key_provider else {
-            return Ok(());
-        };
-        let prev_latest_key_index = key_provider.get_latest_key_index();
-        if prev_latest_key_index != local_idx {
-            let ok = key_provider.set_key(
-                &ParticipantIdentity(self.local_identity.clone()),
-                local_idx,
-                local_key.to_vec(),
-            );
-            if !ok {
-                tracing::error!(
-                    local_identity = %self.local_identity,
-                    local_idx,
-                    prev_latest_key_index,
-                    "Failed to reassert local E2EE key index on LiveKit KeyProvider"
-                );
-                return Err(RtcError::E2ee(format!(
-                    "KeyProvider failed to reassert local key index {local_idx}"
-                )));
-            }
-            tracing::debug!(
-                local_identity = %self.local_identity,
-                prev_latest_key_index,
-                local_idx,
-                "Reasserted KeyProvider latest_key_index back to local sender index"
-            );
-        }
-        Ok(())
+        let room = &self.room;
+        let local_identity = self.local_identity.as_str();
+        let _ = self
+            .e2ee
+            .sync_sender_key(track_kind, track_sid, room_encrypted, |idx| {
+                sync_room_local_frame_cryptors(room, local_identity, idx)
+            })
+            .await;
     }
 
     fn sync_local_frame_cryptors_key_index(&self, key_index: i32) -> usize {
-        if self.key_provider.is_none() {
+        if self.e2ee.key_provider.is_none() {
             return 0;
         }
-        let cryptors = self.room.e2ee_manager().frame_cryptors();
-        apply_local_key_index_to_cryptors(
-            &self.local_identity,
-            key_index,
-            cryptors
-                .into_iter()
-                .map(|((pid, _sid), cryptor)| (pid.to_string(), cryptor)),
-            |cryptor, idx| cryptor.set_key_index(idx),
-        )
+        sync_room_local_frame_cryptors(&self.room, &self.local_identity, key_index)
+    }
+}
+
+/// Builds the transport event that ends local screenshare audio after a `capture_frame` failure.
+fn screenshare_audio_capture_failed_event(track_label: &str) -> TransportEvent {
+    TransportEvent::LocalScreenshareAudioEnded {
+        reason: Some(format!(
+            "LiveKit {track_label} source rejected an audio frame (capture_frame failed)"
+        )),
     }
 }
 
@@ -1832,6 +2111,7 @@ fn spawn_audio_frame_pump(
     source: NativeAudioSource,
     target_channels: usize,
     track_label: &'static str,
+    on_capture_error: Option<flume::Sender<TransportEvent>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut pending_i16 =
@@ -1888,7 +2168,17 @@ fn spawn_audio_frame_pump(
                     num_channels: target_channels as u32,
                     samples_per_channel: AUDIO_CHUNK_FRAMES_10MS as u32,
                 };
-                if source.capture_frame(&audio_frame).await.is_err() {
+                if let Err(err) = source.capture_frame(&audio_frame).await {
+                    tracing::warn!(
+                        track_kind = track_label,
+                        ?err,
+                        "LiveKit NativeAudioSource::capture_frame failed; stopping outbound audio pump"
+                    );
+                    if let Some(tx) = on_capture_error.as_ref() {
+                        let _ = tx
+                            .send_async(screenshare_audio_capture_failed_event(track_label))
+                            .await;
+                    }
                     return;
                 }
             }
@@ -2582,6 +2872,164 @@ fn convert_livekit_video_to_raw_with_pool(
     pack_i420_planes_to_raw_video_frame_with_buffer(w, h, y, sy, u, su, v, sv, ts_us, buf, recycler)
 }
 
+const fn quality_limitation_label(reason: QualityLimitationReason) -> &'static str {
+    match reason {
+        QualityLimitationReason::None => "none",
+        QualityLimitationReason::Bandwidth => "bandwidth",
+        QualityLimitationReason::Cpu => "cpu",
+        QualityLimitationReason::Other => "other",
+    }
+}
+
+/// Builds the structured ~5 s screenshare frame-drop summary from raw `libwebrtc` stats.
+///
+/// Outbound / media-source / BWE sections are filled only while a local screenshare video track
+/// is published; inbound sections only while a remote video track is subscribed. Remote-inbound
+/// reports stay split per SSRC and kind so audio and video loss are never summed together.
+fn build_screenshare_frame_drop_summary(
+    publisher_stats: &[RtcStats],
+    subscriber_stats: &[RtcStats],
+    capture: Option<CaptureWindowSummary>,
+    local_video_active: bool,
+    include_inbound_video: bool,
+) -> ScreenshareFrameDropSummary {
+    let mut out = ScreenshareFrameDropSummary {
+        capture,
+        ..Default::default()
+    };
+    // Single-PC mode carries inbound stats in `publisher_stats` (see `extract_raw_stats_inner`).
+    let subscriber_has_inbound = subscriber_stats
+        .iter()
+        .any(|s| matches!(s, RtcStats::InboundRtp(_)));
+    let inbound_src: &[RtcStats] = if subscriber_has_inbound {
+        subscriber_stats
+    } else {
+        publisher_stats
+    };
+
+    if local_video_active {
+        for stat in publisher_stats {
+            match stat {
+                RtcStats::MediaSource(ms) if ms.source.kind == "video" => {
+                    out.media_source = Some(MediaSourceVideoSummary {
+                        frames: ms.video.frames,
+                        frames_per_second: ms.video.frames_per_second,
+                        width: ms.video.width,
+                        height: ms.video.height,
+                    });
+                }
+                RtcStats::OutboundRtp(o) if o.stream.kind == "video" && o.outbound.active => {
+                    let frames_encoded = u64::from(o.outbound.frames_encoded);
+                    out.outbound_video.push(OutboundVideoSummary {
+                        ssrc: o.stream.ssrc,
+                        rid: o.outbound.rid.clone(),
+                        width: o.outbound.frame_width,
+                        height: o.outbound.frame_height,
+                        frames_per_second: o.outbound.frames_per_second,
+                        frames_encoded: o.outbound.frames_encoded,
+                        frames_sent: o.outbound.frames_sent,
+                        key_frames_encoded: o.outbound.key_frames_encoded,
+                        huge_frames_sent: o.outbound.huge_frames_sent,
+                        avg_qp: per_frame_average(o.outbound.qp_sum as f64, frames_encoded),
+                        avg_encode_ms: per_frame_average(
+                            o.outbound.total_encode_time * 1_000.0,
+                            frames_encoded,
+                        ),
+                        target_bitrate_bps: o.outbound.target_bitrate,
+                        quality_limitation_reason: quality_limitation_label(
+                            o.outbound.quality_limitation_reason,
+                        ),
+                        quality_limitation_durations: format_quality_limitation_durations(
+                            &o.outbound.quality_limitation_durations,
+                        ),
+                        quality_limitation_resolution_changes: o
+                            .outbound
+                            .quality_limitation_resolution_changes,
+                        retransmitted_packets_sent: o.outbound.retransmitted_packets_sent,
+                        nack_count: o.outbound.nack_count,
+                        pli_count: o.outbound.pli_count,
+                        fir_count: o.outbound.fir_count,
+                        encoder_implementation: o.outbound.encoder_implementation.clone(),
+                    });
+                }
+                RtcStats::CandidatePair(cp)
+                    if cp.candidate_pair.nominated
+                        && cp.candidate_pair.available_outgoing_bitrate > 0.0 =>
+                {
+                    out.available_outgoing_bitrate_bps =
+                        Some(cp.candidate_pair.available_outgoing_bitrate);
+                }
+                RtcStats::RemoteInboundRtp(ri) => {
+                    out.remote_inbound.push(RemoteInboundSummary {
+                        ssrc: ri.stream.ssrc,
+                        kind: ri.stream.kind.clone(),
+                        packets_lost: ri.received.packets_lost,
+                        fraction_lost: ri.remote_inbound.fraction_lost,
+                        rtt_ms: (ri.remote_inbound.round_trip_time > 0.0)
+                            .then(|| (ri.remote_inbound.round_trip_time * 1_000.0).round() as u32),
+                    });
+                }
+                _ => {}
+            }
+        }
+        out.outbound_video.sort_by_key(|o| o.ssrc);
+        out.remote_inbound
+            .sort_by(|a, b| a.kind.cmp(&b.kind).then(a.ssrc.cmp(&b.ssrc)));
+    }
+
+    if include_inbound_video {
+        for stat in inbound_src {
+            if let RtcStats::InboundRtp(i) = stat {
+                if i.stream.kind != "video" {
+                    continue;
+                }
+                out.inbound_video.push(InboundVideoSummary {
+                    ssrc: i.stream.ssrc,
+                    frames_received: i.inbound.frames_received,
+                    frames_decoded: i.inbound.frames_decoded,
+                    frames_dropped: i.inbound.frames_dropped,
+                    frames_rendered: i.inbound.frames_rendered,
+                    key_frames_decoded: i.inbound.key_frames_decoded,
+                    pli_count: i.inbound.pli_count,
+                    nack_count: i.inbound.nack_count,
+                    fec_packets_received: i.inbound.fec_packets_received,
+                    freeze_count: i.inbound.freeze_count,
+                    total_freeze_duration_s: i.inbound.total_freeze_duration,
+                    avg_decode_ms: per_frame_average(
+                        i.inbound.total_decode_time * 1_000.0,
+                        u64::from(i.inbound.frames_decoded),
+                    ),
+                    decoder_implementation: i.inbound.decoder_implementation.clone(),
+                });
+            }
+        }
+        out.inbound_video.sort_by_key(|i| i.ssrc);
+    }
+    out
+}
+
+fn log_screenshare_frame_drop_summary(summary: &ScreenshareFrameDropSummary) {
+    let primary = summary.outbound_video.first();
+    let ms = summary.media_source.as_ref();
+    tracing::info!(
+        event = "screenshare_frame_stats",
+        source_frames = ms.map(|m| m.frames),
+        source_fps = ms.map(|m| m.frames_per_second),
+        source_width = ms.map(|m| m.width),
+        source_height = ms.map(|m| m.height),
+        capture = %summary
+            .capture
+            .as_ref()
+            .map_or_else(|| "-".to_owned(), ToString::to_string),
+        quality_limitation_reason = primary.map(|o| o.quality_limitation_reason),
+        available_outgoing_bitrate_bps = summary.available_outgoing_bitrate_bps,
+        outbound_video = %join_display(&summary.outbound_video),
+        remote_inbound = %join_display(&summary.remote_inbound),
+        inbound_video = %join_display(&summary.inbound_video),
+        "Screenshare frame-drop telemetry (5 s window)"
+    );
+}
+
 #[cfg(test)]
 fn extract_raw_stats(
     timestamp_ms: u64,
@@ -2882,6 +3330,214 @@ mod tests {
 
     use super::*;
     use crate::encoder::{FrameRatePreset, ResolutionPreset, ScreenshareConfig};
+
+    fn tsid(s: &str) -> TrackSid {
+        TrackSid::try_from(s.to_owned()).expect("valid TR_ sid")
+    }
+
+    #[tokio::test]
+    async fn local_track_republished_after_ratchet_to_index_2_updates_sids_and_resyncs_sender_key()
+    {
+        let local = "@alice:matrix.org:ADEV";
+        let kp = KeyProvider::new(build_livekit_key_provider_options());
+        let local_id = ParticipantIdentity(local.to_owned());
+        assert!(kp.set_key(&local_id, 0, vec![0x10; 32]));
+        // Local key ratcheted to index 2 before the full reconnect.
+        assert!(kp.set_key(&local_id, 2, vec![0x12; 32]));
+        // A remote key install moves the provider's latest index off our sender index.
+        assert!(kp.set_key(
+            &ParticipantIdentity("@bob:matrix.org:BDEV".to_owned()),
+            0,
+            vec![0x20; 32]
+        ));
+        assert_ne!(kp.get_latest_key_index(), 2);
+
+        let e2ee = LocalSenderE2ee {
+            key_provider: Some(kp.clone()),
+            local_identity: local.to_owned(),
+            key_lock: TokioMutex::new((2, Zeroizing::new(vec![0x12; 32]))),
+        };
+        let sids = StdMutex::new(LocalPublicationSids {
+            mic: Some(tsid("TR_MIC_OLD")),
+            screen_video: Some(tsid("TR_SV_OLD")),
+            screen_audio: Some(tsid("TR_SA_OLD")),
+        });
+        let synced = StdMutex::new(Vec::<i32>::new());
+
+        for (source, prev, new, kind) in [
+            (
+                TrackSource::Microphone,
+                "TR_MIC_OLD",
+                "TR_MIC_NEW",
+                "microphone",
+            ),
+            (
+                TrackSource::Screenshare,
+                "TR_SV_OLD",
+                "TR_SV_NEW",
+                "screenshare_video",
+            ),
+            (
+                TrackSource::ScreenshareAudio,
+                "TR_SA_OLD",
+                "TR_SA_NEW",
+                "screenshare_audio",
+            ),
+        ] {
+            let outcome = reconcile_local_track_republished(
+                &sids,
+                &e2ee,
+                source,
+                &tsid(prev),
+                tsid(new),
+                true,
+                |idx| {
+                    synced.lock().unwrap().push(idx);
+                    1
+                },
+            )
+            .await;
+            assert_eq!(outcome, LocalRepublishOutcome::Updated(kind));
+        }
+
+        assert_eq!(
+            *sids.lock().unwrap(),
+            LocalPublicationSids {
+                mic: Some(tsid("TR_MIC_NEW")),
+                screen_video: Some(tsid("TR_SV_NEW")),
+                screen_audio: Some(tsid("TR_SA_NEW")),
+            }
+        );
+        assert_eq!(
+            *synced.lock().unwrap(),
+            vec![2, 2, 2],
+            "every republished sender FrameCryptor must be re-synced to ratcheted index 2"
+        );
+        assert_eq!(
+            kp.get_latest_key_index(),
+            2,
+            "local sender index reasserted"
+        );
+
+        // A republish for a SID we no longer own (concurrent unpublish / newer publish) is an
+        // orphan: stored SIDs stay intact and no key re-sync happens.
+        let outcome = reconcile_local_track_republished(
+            &sids,
+            &e2ee,
+            TrackSource::Microphone,
+            &tsid("TR_MIC_OLD"),
+            tsid("TR_MIC_ZOMBIE"),
+            true,
+            |idx| {
+                synced.lock().unwrap().push(idx);
+                1
+            },
+        )
+        .await;
+        assert_eq!(outcome, LocalRepublishOutcome::Orphaned("microphone"));
+        assert_eq!(sids.lock().unwrap().mic, Some(tsid("TR_MIC_NEW")));
+        assert_eq!(synced.lock().unwrap().len(), 3);
+
+        // Sources Ratrix never publishes are ignored.
+        assert_eq!(
+            lock_sids(&sids).apply_republish(
+                TrackSource::Camera,
+                &tsid("TR_CAM"),
+                tsid("TR_CAM_2")
+            ),
+            LocalRepublishOutcome::Untracked
+        );
+    }
+
+    #[test]
+    fn livekit_room_options_disable_adaptive_stream_until_viewport_dimensions_are_reported() {
+        let options = build_livekit_room_options(false, None);
+        assert!(!options.adaptive_stream);
+        assert!(options.dynacast);
+        assert!(!options.auto_subscribe);
+    }
+
+    #[test]
+    fn screenshare_frame_drop_summary_splits_remote_inbound_by_kind_and_derives_averages() {
+        use livekit::webrtc::stats::{InboundRtpStats, MediaSourceStats, RemoteInboundRtpStats};
+
+        let mut ob = OutboundRtpStats::default();
+        ob.stream.kind = "video".to_owned();
+        ob.stream.ssrc = 111;
+        ob.outbound.active = true;
+        ob.outbound.frames_encoded = 100;
+        ob.outbound.frames_sent = 98;
+        ob.outbound.qp_sum = 2_500;
+        ob.outbound.total_encode_time = 0.5;
+        ob.outbound.quality_limitation_reason = QualityLimitationReason::Cpu;
+        ob.outbound
+            .quality_limitation_durations
+            .insert("cpu".to_owned(), 1.5);
+
+        let mut ms = MediaSourceStats::default();
+        ms.source.kind = "video".to_owned();
+        ms.video.frames = 300;
+        ms.video.frames_per_second = 60.0;
+
+        let mut ri_video = RemoteInboundRtpStats::default();
+        ri_video.stream.kind = "video".to_owned();
+        ri_video.stream.ssrc = 111;
+        ri_video.received.packets_lost = 7;
+        let mut ri_audio = RemoteInboundRtpStats::default();
+        ri_audio.stream.kind = "audio".to_owned();
+        ri_audio.stream.ssrc = 222;
+        ri_audio.received.packets_lost = 3;
+
+        let mut inbound = InboundRtpStats::default();
+        inbound.stream.kind = "video".to_owned();
+        inbound.stream.ssrc = 333;
+        inbound.inbound.frames_decoded = 50;
+        inbound.inbound.frames_dropped = 4;
+        inbound.inbound.total_decode_time = 0.25;
+
+        let publisher = vec![
+            RtcStats::OutboundRtp(ob),
+            RtcStats::MediaSource(ms),
+            RtcStats::RemoteInboundRtp(ri_video),
+            RtcStats::RemoteInboundRtp(ri_audio),
+        ];
+        let subscriber = vec![RtcStats::InboundRtp(inbound)];
+
+        let s = build_screenshare_frame_drop_summary(&publisher, &subscriber, None, true, true);
+        assert_eq!(s.media_source.as_ref().map(|m| m.frames), Some(300));
+        let o = &s.outbound_video[0];
+        assert_eq!(o.quality_limitation_reason, "cpu");
+        assert_eq!(o.quality_limitation_durations, "cpu=1.50");
+        assert_eq!(o.avg_qp, Some(25.0));
+        assert_eq!(o.avg_encode_ms, Some(5.0));
+        assert_eq!(
+            s.remote_inbound.len(),
+            2,
+            "audio and video loss stay separate"
+        );
+        assert_eq!(
+            (
+                s.remote_inbound[0].kind.as_str(),
+                s.remote_inbound[0].packets_lost
+            ),
+            ("audio", 3)
+        );
+        assert_eq!(
+            (
+                s.remote_inbound[1].kind.as_str(),
+                s.remote_inbound[1].packets_lost
+            ),
+            ("video", 7)
+        );
+        assert_eq!(s.inbound_video[0].frames_dropped, 4);
+        assert_eq!(s.inbound_video[0].avg_decode_ms, Some(5.0));
+
+        // Viewer-only: no local share -> no outbound / BWE sections.
+        let viewer =
+            build_screenshare_frame_drop_summary(&publisher, &subscriber, None, false, true);
+        assert!(viewer.outbound_video.is_empty() && viewer.remote_inbound.is_empty());
+        assert_eq!(viewer.inbound_video.len(), 1);
+    }
 
     #[test]
     fn reassert_then_sync_local_key_enforces_ordering_and_short_circuits_on_error() {
