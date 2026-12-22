@@ -75,6 +75,57 @@ NV_ENC_LEVEL H264LevelToNvEncLevel(webrtc::H264Level level) {
   return NV_ENC_LEVEL_AUTOSELECT;  // Default value.
 }
 
+namespace {
+
+// RATRIX PATCH (v0.4.6): CBR VBV depth in frames. 5 frames let a single
+// complex frame (IDR, scene cut, scrolling screenshare) burst to several
+// times the per-frame budget; WebRTC's media-opt frame dropper then reacted
+// to the overshoot by dropping input frames (FPS collapse). A 2-frame VBV
+// forces NVENC to absorb the spike through QP instead.
+constexpr uint32_t kNvencVbvBufferFrames = 2;
+
+// RATRIX PATCH (v0.4.6): standard WebRTC H.264 QP thresholds (same values as
+// the OpenH264 H264EncoderImpl) for QualityScaler-driven resolution
+// adaptation. `encoded_image_.qp_` is parsed from every slice in
+// ProcessEncodedFrame().
+constexpr int kLowH264QpThreshold = 24;
+constexpr int kHighH264QpThreshold = 37;
+
+// RATRIX PATCH (v0.4.6): VBV size in bits for `vbv_frames` frames at
+// `average_bitrate_bps` / `frame_rate`, in 64-bit math, clamped to uint32_t
+// and with `frame_rate >= 1`.
+uint32_t ComputeVbvBufferSizeBits(uint32_t average_bitrate_bps,
+                                  uint32_t frame_rate,
+                                  uint32_t vbv_frames) {
+  const uint64_t fps = std::max<uint32_t>(frame_rate, 1);
+  const uint64_t vbv_bits =
+      static_cast<uint64_t>(average_bitrate_bps) * vbv_frames / fps;
+  return static_cast<uint32_t>(std::min<uint64_t>(
+      vbv_bits, std::numeric_limits<uint32_t>::max()));
+}
+
+// RATRIX PATCH (v0.4.6): NVENC profile for the negotiated H.264 profile.
+// Unknown/unsupported profiles (High 4:4:4 Predictive cannot be produced from
+// the 4:2:0 input buffers) fall back to Baseline, the profile this factory
+// advertises (42e01f).
+GUID H264ProfileToNvEncProfileGuid(H264Profile profile) {
+  switch (profile) {
+    case H264Profile::kProfileConstrainedBaseline:
+    case H264Profile::kProfileBaseline:
+      return NV_ENC_H264_PROFILE_BASELINE_GUID;
+    case H264Profile::kProfileMain:
+      return NV_ENC_H264_PROFILE_MAIN_GUID;
+    case H264Profile::kProfileConstrainedHigh:
+    case H264Profile::kProfileHigh:
+      return NV_ENC_H264_PROFILE_HIGH_GUID;
+    case H264Profile::kProfilePredictiveHigh444:
+      break;
+  }
+  return NV_ENC_H264_PROFILE_BASELINE_GUID;
+}
+
+}  // namespace
+
 
 NvidiaH264EncoderImpl::NvidiaH264EncoderImpl(
     const webrtc::Environment& env,
@@ -91,13 +142,22 @@ NvidiaH264EncoderImpl::NvidiaH264EncoderImpl(
       packetization_mode_(
           H264EncoderSettings::Parse(format).packetization_mode),
       format_(format) {
-  std::string hexString = format_.parameters.at("profile-level-id");
-  std::optional<webrtc::H264ProfileLevelId> profile_level_id =
-      webrtc::ParseH264ProfileLevelId(hexString.c_str());
-  if (profile_level_id.has_value()) {
-    profile_ = profile_level_id->profile;
-    level_ = profile_level_id->level;
+  // RATRIX PATCH (v0.4.6): `profile-level-id` is optional in an
+  // SdpVideoFormat; `.at()` threw std::out_of_range when it was absent.
+  // Missing or unparsable values keep the ConstrainedBaseline defaults.
+  const auto profile_level_id_it = format_.parameters.find("profile-level-id");
+  if (profile_level_id_it != format_.parameters.end()) {
+    std::optional<webrtc::H264ProfileLevelId> profile_level_id =
+        webrtc::ParseH264ProfileLevelId(profile_level_id_it->second.c_str());
+    if (profile_level_id.has_value()) {
+      profile_ = profile_level_id->profile;
+      level_ = profile_level_id->level;
+    }
   }
+
+  // RATRIX PATCH (v0.4.6): nv_profile_guid_ was never assigned, so
+  // InitEncode() copied an indeterminate GUID into profileGUID.
+  nv_profile_guid_ = H264ProfileToNvEncProfileGuid(profile_);
 
   nv_enc_level_ = NV_ENC_LEVEL_AUTOSELECT;
   if (level_ != H264Level::kLevel1_b) {
@@ -240,13 +300,22 @@ int32_t NvidiaH264EncoderImpl::InitEncode(
   nv_encode_config_.rcParams.version = NV_ENC_RC_PARAMS_VER;
   nv_encode_config_.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
   nv_encode_config_.rcParams.averageBitRate = configuration_.target_bps;
-  nv_encode_config_.rcParams.vbvBufferSize =
-      (nv_encode_config_.rcParams.averageBitRate *
-       nv_initialize_params_.frameRateDen /
-       nv_initialize_params_.frameRateNum) *
-      5;
+  // RATRIX PATCH (v0.4.6): 2-frame CBR VBV (was 5 frames, computed in
+  // 32-bit math) so bitrate spikes are absorbed by QP rather than by WebRTC
+  // dropping whole frames. frameRateDen is 1, frameRateNum is >= 1.
+  nv_encode_config_.rcParams.vbvBufferSize = ComputeVbvBufferSizeBits(
+      nv_encode_config_.rcParams.averageBitRate,
+      nv_initialize_params_.frameRateNum /
+          std::max<uint32_t>(nv_initialize_params_.frameRateDen, 1),
+      kNvencVbvBufferFrames);
   nv_encode_config_.rcParams.vbvInitialDelay =
       nv_encode_config_.rcParams.vbvBufferSize;
+  // RATRIX PATCH (v0.4.6): no reordering delay (num_reorder_frames=0, valid
+  // with frameIntervalP=1 / no B-frames) and spatial AQ so CBR redistributes
+  // bits inside the frame instead of overshooting on detailed content. Both
+  // are NV_ENC_RC_PARAMS bitfields usable with NV_ENC_PARAMS_RC_CBR.
+  nv_encode_config_.rcParams.zeroReorderDelay = 1;
+  nv_encode_config_.rcParams.enableAQ = 1;
 
   try {
     encoder_->CreateEncoder(&nv_initialize_params_);
@@ -265,7 +334,18 @@ int32_t NvidiaH264EncoderImpl::InitEncode(
   VideoBitrateAllocation allocation =
       init_allocator.Allocate(VideoBitrateAllocationParameters(
           DataRate::KilobitsPerSec(codec_.startBitrate), codec_.maxFramerate));
-  SetRates(RateControlParameters(allocation, codec_.maxFramerate));
+  // RATRIX PATCH (v0.4.6): a failed initial rate configuration used to leave
+  // configuration_.sending == false with InitEncode() reporting success, so
+  // every Encode() returned NO_OUTPUT until a later SetRates() happened to
+  // succeed. Fail the init instead so WebRTC sees the failure and can switch
+  // encoders, rather than keeping a silently non-sending one.
+  if (!ApplyRates(RateControlParameters(allocation, codec_.maxFramerate))) {
+    RTC_LOG(LS_ERROR) << "NVIDIA H264 NVENC: initial rate configuration "
+                         "failed.";
+    ReportError();
+    Release();
+    return WEBRTC_VIDEO_CODEC_ERROR;
+  }
   return WEBRTC_VIDEO_CODEC_OK;
 }
 
@@ -327,9 +407,11 @@ int32_t NvidiaH264EncoderImpl::Encode(
     is_keyframe_needed = true;
   }
 
+  // RATRIX PATCH (v0.4.6): an empty frame_types vector was indexed with [0].
+  const bool has_frame_types = frame_types != nullptr && !frame_types->empty();
   bool send_key_frame =
       is_keyframe_needed ||
-      (frame_types && (*frame_types)[0] == VideoFrameType::kVideoFrameKey);
+      (has_frame_types && (*frame_types)[0] == VideoFrameType::kVideoFrameKey);
   if (send_key_frame) {
     is_keyframe_needed = true;
     configuration_.key_frame_request = false;
@@ -342,7 +424,7 @@ int32_t NvidiaH264EncoderImpl::Encode(
     return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
   }
 
-  if (frame_types != nullptr) {
+  if (has_frame_types) {
     // Skip frame?
     if ((*frame_types)[0] == VideoFrameType::kEmptyFrame) {
       return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
@@ -377,8 +459,15 @@ int32_t NvidiaH264EncoderImpl::Encode(
       }
     }
   } catch (const NVENCException& e) {
+    // RATRIX PATCH (v0.4.6): NvEncoder::EncodeFrame() now unmaps the input
+    // buffer(s) it mapped before rethrowing, so the session stays usable.
+    // Drop only this frame (ERROR instead of ENCODER_FAILURE, on which
+    // WebRTC's VideoStreamEncoder requests an encoder switch away from NVENC)
+    // and force an IDR on the next frame in case NVENC advanced its
+    // reference state for a frame we never sent.
     RTC_LOG(LS_ERROR) << "Failed EncodeFrame NvEncoder " << e.what();
-    return WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
+    configuration_.key_frame_request = true;
+    return WEBRTC_VIDEO_CODEC_ERROR;
   }
 
   return WEBRTC_VIDEO_CODEC_OK;
@@ -437,7 +526,17 @@ VideoEncoder::EncoderInfo NvidiaH264EncoderImpl::GetEncoderInfo() const {
   EncoderInfo info;
   info.supports_native_handle = false;
   info.implementation_name = "NVIDIA H264 Encoder";
-  info.scaling_settings = VideoEncoder::ScalingSettings::kOff;
+  // RATRIX PATCH (v0.4.6): enable QP-based quality scaling (was kOff, which
+  // left frame dropping as WebRTC's only lever under congestion) and keep
+  // every downscaled resolution even, as required by the 4:2:0 NVENC input.
+  info.scaling_settings = VideoEncoder::ScalingSettings(kLowH264QpThreshold,
+                                                        kHighH264QpThreshold);
+  info.requested_resolution_alignment = 2;
+  // RATRIX PATCH (v0.4.6): stays false (explicitly). Even with a 2-frame CBR
+  // VBV, NVENC can overshoot on forced IDRs and scene cuts, and this flag
+  // would disable WebRTC's media-opt frame dropper that guards against delay
+  // build-up. Only flip it after measuring overshoot-free output.
+  info.has_trusted_rate_controller = false;
   info.is_hardware_accelerated = true;
   info.supports_simulcast = false;
   info.preferred_pixel_formats = {VideoFrameBuffer::Type::kI420};
@@ -446,37 +545,56 @@ VideoEncoder::EncoderInfo NvidiaH264EncoderImpl::GetEncoderInfo() const {
 
 void NvidiaH264EncoderImpl::SetRates(
     const RateControlParameters& parameters) {
+  ApplyRates(parameters);
+}
+
+bool NvidiaH264EncoderImpl::ApplyRates(
+    const RateControlParameters& parameters) {
   if (!encoder_) {
     RTC_LOG(LS_WARNING) << "SetRates() while uninitialized.";
-    return;
+    return false;
   }
 
-  if (!std::isfinite(parameters.framerate_fps) ||
-      parameters.framerate_fps < 1.0) {
-    RTC_LOG(LS_WARNING) << "Invalid frame rate: " << parameters.framerate_fps;
-    return;
+  // RATRIX PATCH (v0.4.6): a non-positive/non-finite framerate used to drop
+  // the whole rate update (including the new bitrate). Fall back to the last
+  // configured framerate instead; (0, 1) fps still rounds/clamps to 1 below.
+  double framerate_fps = parameters.framerate_fps;
+  if (!std::isfinite(framerate_fps) || framerate_fps <= 0.0) {
+    const uint32_t fallback_fps = std::max<uint32_t>(codec_.maxFramerate, 1);
+    RTC_LOG(LS_WARNING) << "Invalid frame rate " << parameters.framerate_fps
+                        << "; using " << fallback_fps << " fps.";
+    framerate_fps = static_cast<double>(fallback_fps);
+  }
+
+  // RATRIX PATCH (v0.4.6): make the encoder's CUDA context current, as
+  // InitEncode() does, before touching the NVENC session from this thread.
+  const CUresult ctx_result = cuCtxSetCurrent(cu_context_);
+  if (ctx_result != CUDA_SUCCESS) {
+    RTC_LOG(LS_WARNING) << "SetRates(): cuCtxSetCurrent failed: "
+                        << static_cast<int>(ctx_result);
+    return false;
   }
 
   const uint32_t target_bps = parameters.bitrate.get_sum_bps();
   if (target_bps == 0) {
     configuration_.SetStreamState(false);
-    return;
+    return true;
   }
 
   const uint32_t frame_rate = static_cast<uint32_t>(std::clamp(
-      std::round(parameters.framerate_fps), 1.0,
+      std::round(framerate_fps), 1.0,
       static_cast<double>(std::numeric_limits<uint32_t>::max())));
   try {
-    if (!encoder_->SetRates(frame_rate, target_bps)) {
+    if (!encoder_->SetRates(frame_rate, target_bps, kNvencVbvBufferFrames)) {
       RTC_LOG(LS_WARNING) << "Failed to reconfigure NVENC rates: encoder is "
                              "not initialized.";
-      return;
+      return false;
     }
   } catch (const NVENCException& e) {
     RTC_LOG(LS_WARNING) << "Failed to reconfigure NVENC rates to "
                         << target_bps << " bps @ " << frame_rate
                         << " fps: " << e.what();
-    return;
+    return false;
   }
 
   codec_.maxFramerate = frame_rate;
@@ -484,6 +602,7 @@ void NvidiaH264EncoderImpl::SetRates(
   configuration_.target_bps = target_bps;
   configuration_.max_frame_rate = frame_rate;
   configuration_.SetStreamState(true);
+  return true;
 }
 
 void NvidiaH264EncoderImpl::LayerConfig::SetStreamState(bool send_stream) {

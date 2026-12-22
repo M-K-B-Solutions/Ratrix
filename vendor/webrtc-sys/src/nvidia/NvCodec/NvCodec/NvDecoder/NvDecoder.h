@@ -197,6 +197,13 @@ public:
     int Decode(const uint8_t *pData, int nSize, int nFlags = 0, int64_t nTimestamp = 0);
 
     /**
+    *   @brief  RATRIX PATCH (v0.4.6): true when the most recent Decode() call hit a failed
+    *   cuvidDecodePicture() or displayed a picture whose cuvidGetDecodeStatus() reported
+    *   cuvidDecodeStatus_Error / cuvidDecodeStatus_Error_Concealed. Reset by every Decode().
+    */
+    bool HasDecodeError() const { return m_bDecodeError; }
+
+    /**
     *   @brief  This function returns a decoded frame and timestamp. This function should be called in a loop for
     *   fetching all the frames that are available for display.
     */
@@ -348,6 +355,8 @@ private:
     unsigned int m_nMaxWidth = 0, m_nMaxHeight = 0;
     bool m_bReconfigExternal = false;
     bool m_bReconfigExtPPChange = false;
+    // RATRIX PATCH (v0.4.6): see HasDecodeError().
+    bool m_bDecodeError = false;
     StopWatch m_stDecode_time;
 
     unsigned int m_nOperatingPoint = 0;

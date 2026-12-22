@@ -118,8 +118,13 @@ class NvEncoder {
    *  @brief  Dynamically updates the encode bitrate and framerate on the live
    *  session. Returns false if the encoder is not initialized and throws
    *  NVENCException if reconfiguration fails.
+   *  RATRIX PATCH (v0.4.6): `vbvBufferFrames` sets the CBR VBV depth in frames
+   *  (clamped to >= 1). The default of 5 keeps the H265/AV1 behaviour; H264
+   *  passes 2.
    */
-  bool SetRates(uint32_t frameRate, uint32_t averageBitrate);
+  bool SetRates(uint32_t frameRate,
+                uint32_t averageBitrate,
+                uint32_t vbvBufferFrames = 5);
 
   /**
    *  @brief  This function is used to get the next available input buffer.
@@ -387,6 +392,14 @@ class NvEncoder {
    *  @brief This function is used to map the input buffers to NvEncodeAPI.
    */
   void MapResources(uint32_t bfrIdx);
+
+  /**
+   *  @brief RATRIX PATCH (v0.4.6): best-effort unmap of the input (and, in
+   *  ME-only mode, reference) buffer mapped by MapResources() for `bfrIdx`.
+   *  Never throws; used on EncodeFrame() error paths so a failed encode does
+   *  not leave the slot mapped and wedge every later MapResources() call.
+   */
+  void UnmapResources(uint32_t bfrIdx);
 
   /**
    *  @brief This function is used to wait for completion of encode command.

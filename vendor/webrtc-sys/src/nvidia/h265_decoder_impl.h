@@ -37,7 +37,11 @@ class NvidiaH265DecoderImpl : public VideoDecoder {
   livekit_ffi::CudaContext* cuda_context_ = nullptr;
   CUcontext cu_context_ = nullptr;
   std::unique_ptr<NvDecoder> decoder_;
+  // RATRIX PATCH (v0.4.6): true once NVDEC has produced a picture.
   bool is_configured_decoder_;
+  // RATRIX PATCH (v0.4.6): consecutive Decode() failures, used only to
+  // rate-limit logging while waiting for a requested key frame.
+  uint32_t consecutive_decode_failures_ = 0;
 
   Settings settings_;
 

@@ -69,6 +69,11 @@ class NvidiaH264EncoderImpl : public VideoEncoder {
  private:
   int32_t ProcessEncodedFrame(std::vector<uint8_t>& packet,
                               const ::webrtc::VideoFrame& inputFrame);
+  // RATRIX PATCH (v0.4.6): SetRates() body. Returns false only when the live
+  // NVENC session could not be reconfigured (uninitialized encoder, CUDA
+  // context failure or NVENCException); a zero target bitrate pauses the
+  // stream and still returns true.
+  bool ApplyRates(const RateControlParameters& parameters);
  private:
   const webrtc::Environment& env_;
   EncodedImageCallback* encoded_image_callback_ = nullptr;
@@ -81,7 +86,9 @@ class NvidiaH264EncoderImpl : public VideoEncoder {
   NV_ENC_BUFFER_FORMAT nv_format_;
   NV_ENC_INITIALIZE_PARAMS nv_initialize_params_;
   NV_ENC_CONFIG nv_encode_config_;
-  GUID nv_profile_guid_;
+  // RATRIX PATCH (v0.4.6): derived from profile_ in the constructor (was
+  // left uninitialized and copied into NV_ENC_CONFIG::profileGUID).
+  GUID nv_profile_guid_ = NV_ENC_H264_PROFILE_BASELINE_GUID;
   NV_ENC_LEVEL nv_enc_level_;
 
   LayerConfig configuration_;

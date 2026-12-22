@@ -565,8 +565,17 @@ int NvDecoder::HandlePictureDecode(CUVIDPICPARAMS *pPicParams) {
     }
     m_nPicNumInDecodeOrder[pPicParams->CurrPicIdx] = m_nDecodePicCnt++;
     CUDA_DRVAPI_CALL(cuCtxPushCurrent(m_cuContext));
-    cuvidDecodePicture(m_hDecoder, pPicParams);
-    if (m_bForce_zero_latency && ((!pPicParams->field_pic_flag) || (pPicParams->second_field)))
+    // RATRIX PATCH (v0.4.6): the cuvidDecodePicture() result was ignored, so a
+    // rejected picture was still reported as decoded. Record the failure (the
+    // WebRTC wrapper returns WEBRTC_VIDEO_CODEC_ERROR -> key frame request)
+    // and skip the zero-latency display of a picture that was never decoded.
+    // Not thrown here: that would skip cuCtxPopCurrent() below.
+    const CUresult decodeResult = cuvidDecodePicture(m_hDecoder, pPicParams);
+    if (decodeResult != CUDA_SUCCESS)
+    {
+        m_bDecodeError = true;
+    }
+    if (decodeResult == CUDA_SUCCESS && m_bForce_zero_latency && ((!pPicParams->field_pic_flag) || (pPicParams->second_field)))
     {
         CUVIDPARSERDISPINFO dispInfo;
         memset(&dispInfo, 0, sizeof(dispInfo));
@@ -642,6 +651,10 @@ int NvDecoder::HandlePictureDisplay(CUVIDPARSERDISPINFO *pDispInfo) {
     CUresult result = cuvidGetDecodeStatus(m_hDecoder, pDispInfo->picture_index, &DecodeStatus);
     if (result == CUDA_SUCCESS && (DecodeStatus.decodeStatus == cuvidDecodeStatus_Error || DecodeStatus.decodeStatus == cuvidDecodeStatus_Error_Concealed))
     {
+        // RATRIX PATCH (v0.4.6): surface corrupt/concealed pictures to the
+        // WebRTC wrapper instead of only printing them. A non-CUDA_SUCCESS
+        // result (e.g. status query unsupported on older GPUs) is not an error.
+        m_bDecodeError = true;
         printf("Decode Error occurred for picture %d\n", m_nPicNumInDecodeOrder[pDispInfo->picture_index]);
     }
 
@@ -842,6 +855,8 @@ int NvDecoder::Decode(const uint8_t *pData, int nSize, int nFlags, int64_t nTime
 {
     m_nDecodedFrame = 0;
     m_nDecodedFrameReturned = 0;
+    // RATRIX PATCH (v0.4.6): per-call decode error state, see HasDecodeError().
+    m_bDecodeError = false;
     CUVIDSOURCEDATAPACKET packet = { 0 };
     packet.payload = pData;
     packet.payload_size = nSize;

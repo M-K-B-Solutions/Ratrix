@@ -26,6 +26,17 @@ static ColorSpace ExtractColorSpaceFromFormat(const CUVIDEOFORMAT& format) {
           format.video_signal_description.video_full_range_flag));
 }
 
+namespace {
+
+// RATRIX PATCH (v0.4.6): log the first failure of a run, then every 100th,
+// so a decoder waiting for a requested key frame does not log at frame rate.
+bool ShouldLogDecodeFailure(uint32_t& consecutive_failures) {
+  ++consecutive_failures;
+  return consecutive_failures == 1 || consecutive_failures % 100 == 0;
+}
+
+}  // namespace
+
 NvidiaH265DecoderImpl::NvidiaH265DecoderImpl()
     : cuda_context_(nullptr),
       cu_context_(nullptr),
@@ -107,6 +118,7 @@ int32_t NvidiaH265DecoderImpl::Release() {
   // All CUDA objects must be destroyed before the CudaContext ref is dropped.
   decoder_.reset();
   is_configured_decoder_ = false;
+  consecutive_decode_failures_ = 0;
   if (cuda_context_) {
     RTC_LOG(LS_INFO) << "NvidiaH265DecoderImpl::Release: releasing CUDA "
                         "context ref.";
@@ -118,7 +130,7 @@ int32_t NvidiaH265DecoderImpl::Release() {
 }
 
 int32_t NvidiaH265DecoderImpl::Decode(const EncodedImage& input_image,
-                                      bool /*missing_frames*/,
+                                      bool missing_frames,
                                       int64_t /*render_time_ms*/) {
   if (!decoder_ || cu_context_ == nullptr) {
     RTC_LOG(LS_ERROR) << "decode failed: decoder is not configured";
@@ -137,14 +149,67 @@ int32_t NvidiaH265DecoderImpl::Decode(const EncodedImage& input_image,
     return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
   }
 
+  // RATRIX PATCH (v0.4.6): `missing_frames` is the deprecated Decode()
+  // parameter (EncodedImage has no such field; the two-argument Decode()
+  // forwards false). A delta frame after a reported gap cannot be decoded
+  // correctly: return ERROR so WebRTC requests a key frame.
+  if (missing_frames && !input_image.IsKey()) {
+    if (ShouldLogDecodeFailure(consecutive_decode_failures_)) {
+      RTC_LOG(LS_WARNING) << "NVIDIA H265 decoder: frames missing before "
+                             "delta frame; requesting key frame.";
+    }
+    return WEBRTC_VIDEO_CODEC_ERROR;
+  }
+
+  // RATRIX PATCH (v0.4.6): exactly one Decode() per access unit (the old
+  // `do { ... } while (nFrameReturned == 0)` re-fed the same packet forever
+  // when NVDEC could not output a picture), and NVDECException is caught
+  // instead of escaping into WebRTC's decode thread (std::terminate()).
   int nFrameReturned = 0;
-  do {
+  try {
     nFrameReturned = decoder_->Decode(
         input_image.data(), static_cast<int>(input_image.size()),
         CUVID_PKT_TIMESTAMP, input_image.RtpTimestamp());
-  } while (nFrameReturned == 0);
+  } catch (const NVDECException& e) {
+    if (ShouldLogDecodeFailure(consecutive_decode_failures_)) {
+      RTC_LOG(LS_ERROR) << "NVIDIA H265 decoder: NvDecoder::Decode failed: "
+                        << e.what();
+    }
+    return WEBRTC_VIDEO_CODEC_ERROR;
+  }
 
-  is_configured_decoder_ = true;
+  if (nFrameReturned > 0) {
+    is_configured_decoder_ = true;
+  }
+
+  // RATRIX PATCH (v0.4.6): cuvidDecodePicture() failure or a picture that
+  // cuvidGetDecodeStatus() reported as error/concealed -> key frame request.
+  if (decoder_->HasDecodeError()) {
+    if (ShouldLogDecodeFailure(consecutive_decode_failures_)) {
+      RTC_LOG(LS_WARNING) << "NVIDIA H265 decoder: corrupt or concealed "
+                             "picture (rtp ts "
+                          << input_image.RtpTimestamp()
+                          << "); requesting key frame.";
+    }
+    return WEBRTC_VIDEO_CODEC_ERROR;
+  }
+
+  // RATRIX PATCH (v0.4.6): NvDecoder is created with bLowLatency
+  // (ulMaxDisplayDelay = 0). For the no-reorder streams WebRTC carries, a
+  // complete access unit that yields no picture was dropped by the parser
+  // (no VPS/SPS/PPS or IRAP yet, missing reference). Request a key frame.
+  // (A stream signalling sps_max_num_reorder_pics > 0 holds only its first
+  // picture, costing one extra key frame request at stream start.)
+  if (nFrameReturned <= 0) {
+    if (ShouldLogDecodeFailure(consecutive_decode_failures_)) {
+      RTC_LOG(LS_WARNING) << "NVIDIA H265 decoder: no picture from access "
+                             "unit (rtp ts "
+                          << input_image.RtpTimestamp()
+                          << "); requesting key frame.";
+    }
+    return WEBRTC_VIDEO_CODEC_ERROR;
+  }
+  consecutive_decode_failures_ = 0;
 
   if (decoder_->GetOutputFormat() != cudaVideoSurfaceFormat_NV12) {
     RTC_LOG(LS_ERROR) << "not supported output format: "

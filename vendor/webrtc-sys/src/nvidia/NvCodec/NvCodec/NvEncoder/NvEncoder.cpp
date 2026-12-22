@@ -521,9 +521,38 @@ void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>>& vPacket,
 
   if (nvStatus == NV_ENC_SUCCESS || nvStatus == NV_ENC_ERR_NEED_MORE_INPUT) {
     m_iToSend++;
-    GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, true);
+    try {
+      GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, true);
+    } catch (...) {
+      // RATRIX PATCH (v0.4.6): the frame at m_iGot failed to lock/unlock or
+      // unmap. Release its input mapping and skip it so the next
+      // EncodeFrame() can map that slot again, then rethrow.
+      if (m_iGot < m_iToSend) {
+        UnmapResources(m_iGot % m_nEncoderBuffer);
+        m_iGot++;
+      }
+      vPacket.clear();
+      throw;
+    }
   } else {
+    // RATRIX PATCH (v0.4.6): nvEncEncodePicture() rejected the frame, so the
+    // hardware does not own the input; unmap it before throwing (it used to
+    // stay mapped, making every later MapResources() on this slot fail).
+    UnmapResources(bfrIdx);
     NVENC_THROW_ERROR("nvEncEncodePicture API failed", nvStatus);
+  }
+}
+
+void NvEncoder::UnmapResources(uint32_t bfrIdx) {
+  if (bfrIdx < m_vMappedInputBuffers.size() &&
+      m_vMappedInputBuffers[bfrIdx]) {
+    m_nvenc.nvEncUnmapInputResource(m_hEncoder, m_vMappedInputBuffers[bfrIdx]);
+    m_vMappedInputBuffers[bfrIdx] = nullptr;
+  }
+  if (m_bMotionEstimationOnly && bfrIdx < m_vMappedRefBuffers.size() &&
+      m_vMappedRefBuffers[bfrIdx]) {
+    m_nvenc.nvEncUnmapInputResource(m_hEncoder, m_vMappedRefBuffers[bfrIdx]);
+    m_vMappedRefBuffers[bfrIdx] = nullptr;
   }
 }
 
@@ -690,12 +719,17 @@ bool NvEncoder::Reconfigure(
   return true;
 }
 
-bool NvEncoder::SetRates(uint32_t frameRate, uint32_t averageBitrate) {
+bool NvEncoder::SetRates(uint32_t frameRate,
+                         uint32_t averageBitrate,
+                         uint32_t vbvBufferFrames) {
   if (!IsHWEncoderInitialized()) {
     return false;
   }
   if (frameRate == 0) {
     frameRate = 1;
+  }
+  if (vbvBufferFrames == 0) {
+    vbvBufferFrames = 1;
   }
 
   NV_ENC_RECONFIGURE_PARAMS reconfigureParams = {};
@@ -716,7 +750,7 @@ bool NvEncoder::SetRates(uint32_t frameRate, uint32_t averageBitrate) {
   encodeConfig.rcParams.averageBitRate = averageBitrate;
   encodeConfig.rcParams.maxBitRate = averageBitrate;
   const uint64_t vbvBufferSize =
-      static_cast<uint64_t>(averageBitrate) * 5 / frameRate;
+      static_cast<uint64_t>(averageBitrate) * vbvBufferFrames / frameRate;
   encodeConfig.rcParams.vbvBufferSize = static_cast<uint32_t>(
       std::min<uint64_t>(vbvBufferSize,
                          std::numeric_limits<uint32_t>::max()));

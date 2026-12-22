@@ -138,6 +138,71 @@ is queried:
   - `setReconfigParams()`: host output buffers allocated with `new uint8_t[]` are now freed with
     `delete[]` (previously `delete`, a mismatched deallocation).
 
+## v0.4.6 Slice B: NVENC rate adaptation + NVDEC spin-loop/crash/PLI fixes (`rust-sdks#1428`)
+
+### NVENC H.264 encoder
+
+- `src/nvidia/h264_encoder_impl.{h,cpp}`
+  - `nv_profile_guid_` (previously never assigned, so `profileGUID` got an indeterminate GUID) is
+    set in the constructor from `profile_`: `ConstrainedBaseline`/`Baseline` ->
+    `NV_ENC_H264_PROFILE_BASELINE_GUID`, `Main` -> `NV_ENC_H264_PROFILE_MAIN_GUID`,
+    `ConstrainedHigh`/`High` -> `NV_ENC_H264_PROFILE_HIGH_GUID`, anything else (High 4:4:4
+    Predictive) -> Baseline. The member also defaults to Baseline in the header.
+  - `profile-level-id` is read with `parameters.find(...) != end()` instead of `.at()`, which threw
+    `std::out_of_range` when the parameter was absent.
+  - `Encode()` only indexes `(*frame_types)[0]` when `frame_types != nullptr && !empty()`.
+  - CBR VBV is 2 frames (`averageBitRate * 2 / frameRate`, 64-bit math, `frameRate >= 1`,
+    clamped to `uint32_t`) instead of 5, in `InitEncode()` and in every `SetRates()`
+    reconfigure, so bursts are absorbed by QP instead of WebRTC's frame dropper collapsing FPS.
+  - `rcParams.zeroReorderDelay = 1` and `rcParams.enableAQ = 1` (both `NV_ENC_RC_PARAMS`
+    bitfields, valid with `NV_ENC_PARAMS_RC_CBR`; `frameIntervalP = 1`, so no B-frames).
+  - `SetRates()` delegates to the new private `ApplyRates()`, which makes `cu_context_` current
+    (`cuCtxSetCurrent`) before reconfiguring, falls back to `codec_.maxFramerate` (clamped
+    `>= 1`) when `framerate_fps` is non-finite or `<= 0` instead of discarding the whole update,
+    and returns `false` on a real reconfigure failure.
+  - `InitEncode()` returns `WEBRTC_VIDEO_CODEC_ERROR` (after `Release()`) when the initial rate
+    configuration fails, instead of succeeding with `sending == false` forever.
+  - `GetEncoderInfo()`: `scaling_settings = ScalingSettings(24, 37)` (standard WebRTC H.264 QP
+    thresholds; `encoded_image_.qp_` is parsed per frame), `requested_resolution_alignment = 2`,
+    and `has_trusted_rate_controller = false` stated explicitly (NVENC can still overshoot on
+    IDR/scene cuts; keep WebRTC's media-opt frame dropper until overshoot is measured).
+  - An `NVENCException` from `EncodeFrame()` now drops only that frame
+    (`WEBRTC_VIDEO_CODEC_ERROR` instead of `ENCODER_FAILURE`) and forces an IDR on the next frame.
+- `src/nvidia/NvCodec/NvCodec/NvEncoder/NvEncoder.{h,cpp}`
+  - `SetRates(frameRate, averageBitrate, vbvBufferFrames = 5)`: VBV depth is a parameter
+    (clamped `>= 1`); H.264 passes 2, H.265/AV1 keep the previous 5 by default.
+  - New protected `UnmapResources(bfrIdx)` (best effort, never throws). `EncodeFrame()` calls it
+    when `nvEncEncodePicture()` fails, and for the frame at `m_iGot` (then skips it) when
+    `GetEncodedPacket()` throws, before rethrowing. Previously the input stayed mapped and every
+    later `MapResources()` on that slot failed, wedging the session.
+
+### NVDEC H.264 / H.265 decoders
+
+- `src/nvidia/NvCodec/NvCodec/NvDecoder/NvDecoder.{h,cpp}`
+  - New `HasDecodeError()` (`m_bDecodeError`, reset by every `Decode()`), set when
+    `cuvidDecodePicture()` does not return `CUDA_SUCCESS` (result was ignored) or when
+    `cuvidGetDecodeStatus()` reports `cuvidDecodeStatus_Error` / `cuvidDecodeStatus_Error_Concealed`.
+    A failed picture skips the zero-latency display path; the flag is set instead of throwing so
+    `cuCtxPopCurrent()` still runs.
+- `src/nvidia/h264_decoder_impl.{h,cpp}` and `src/nvidia/h265_decoder_impl.{h,cpp}`
+  - The `do { Decode(...) } while (frames == 0)` loop is gone: one `NvDecoder::Decode()` per
+    access unit. The loop re-fed the same packet forever when NVDEC could not output a picture
+    (delta frame before the first IDR, lost reference), hanging the decode thread.
+  - `NvDecoder::Decode()` is wrapped in `try { } catch (const NVDECException&)`, which logs and
+    returns `WEBRTC_VIDEO_CODEC_ERROR` instead of letting the exception reach WebRTC's decode
+    thread (`std::terminate()`).
+  - `WEBRTC_VIDEO_CODEC_ERROR` (WebRTC then requests a key frame / PLI) is returned for
+    `HasDecodeError()`, for an access unit that produced no picture, and for
+    `missing_frames && !IsKey()`. `missing_frames` is the deprecated `Decode()` parameter in this
+    libwebrtc (`EncodedImage` has no such field; the two-argument `Decode()` forwards `false`).
+  - Failure logging is rate-limited (first failure of a run, then every 100th).
+  - `is_configured_decoder_` is set only once NVDEC has output a picture (output size valid).
+  - H.264 only: `setReconfigParams(nullptr, nullptr)` runs only when the access unit carries an SPS
+    NAL unit (`H264::FindNaluIndices` / `kSps`) and the SPS size (width aligned to 2 like the NV12
+    `GetWidth()`, unaligned luma height like `GetHeight()`) differs from the current output. It
+    used to fire whenever no SPS had been parsed, and compared the unaligned SPS width with the
+    2-aligned `GetWidth()`, freeing and reallocating host frame buffers on delta frames.
+
 ## Windows / non-CUDA builds
 
 All modified `src/nvidia/*` files are compiled only under `USE_NVIDIA_VIDEO_CODEC` (Linux with
