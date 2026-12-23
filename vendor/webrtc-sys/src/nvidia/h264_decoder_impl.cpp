@@ -2,11 +2,8 @@
 
 #include <api/video/i420_buffer.h>
 #include <api/video/video_codec_type.h>
-#include <common_video/h264/h264_common.h>
 #include <modules/video_coding/include/video_error_codes.h>
 #include <third_party/libyuv/include/libyuv/convert.h>
-
-#include <span>
 
 #include "NvDecoder/NvDecoder.h"
 #include "Utils/NvCodecUtils.h"
@@ -31,21 +28,12 @@ ColorSpace ExtractH264ColorSpace(const CUVIDEOFORMAT& format) {
 
 namespace {
 
-// RATRIX PATCH (v0.4.6): true when this access unit itself carries an SPS NAL
-// unit (the bitstream parser's sps() persists the last SPS ever seen).
-bool ContainsH264Sps(const EncodedImage& input_image) {
-  const std::span<const uint8_t> bitstream(input_image.data(),
-                                           input_image.size());
-  for (const H264::NaluIndex& nalu : H264::FindNaluIndices(bitstream)) {
-    if (nalu.payload_size > 0 &&
-        nalu.payload_start_offset < bitstream.size() &&
-        H264::ParseNaluType(bitstream[nalu.payload_start_offset]) ==
-            H264::kSps) {
-      return true;
-    }
-  }
-  return false;
-}
+// RATRIX PATCH (v0.4.6): NVDEC legitimately outputs nothing for a while: without
+// CUVID_PKT_ENDOFPICTURE the parser finishes a picture only when the next access
+// unit starts, and a stream that allows reordering is held back by up to its
+// DPB size (16 pictures at most). A longer silence with no key frame in between
+// means the bitstream is not decodable.
+constexpr uint32_t kMaxFramesWithoutPicture = 30;
 
 // RATRIX PATCH (v0.4.6): log the first failure of a run, then every 100th,
 // so a decoder waiting for a requested key frame does not log at frame rate.
@@ -60,7 +48,6 @@ NvidiaH264DecoderImpl::NvidiaH264DecoderImpl()
     : cuda_context_(nullptr),
       cu_context_(nullptr),
       decoder_(nullptr),
-      is_configured_decoder_(false),
       decoded_complete_callback_(nullptr),
       buffer_pool_(false) {}
 
@@ -140,8 +127,8 @@ int32_t NvidiaH264DecoderImpl::Release() {
   // immediately on track detach instead of waiting for destructor teardown.
   // All CUDA objects must be destroyed before the CudaContext ref is dropped.
   decoder_.reset();
-  is_configured_decoder_ = false;
   consecutive_decode_failures_ = 0;
+  frames_without_picture_ = 0;
   if (cuda_context_) {
     RTC_LOG(LS_INFO) << "NvidiaH264DecoderImpl::Release: releasing CUDA "
                         "context ref.";
@@ -187,26 +174,12 @@ int32_t NvidiaH264DecoderImpl::Decode(const EncodedImage& input_image,
 
   h264_bitstream_parser_.ParseBitstream(input_image);
   std::optional<int> qp = h264_bitstream_parser_.GetLastSliceQp();
-  std::optional<SpsParser::SpsState> sps = h264_bitstream_parser_.sps();
 
   int nFrameReturnd = 0;
   try {
-    // RATRIX PATCH (v0.4.6): only ask NVDEC for an external reconfigure when
-    // this access unit carries an SPS and the SPS output size (width aligned
-    // to 2 like the NV12 GetWidth(); GetHeight() is the unaligned luma
-    // height) differs from the current output. The old guard also fired when
-    // no SPS had been parsed yet and compared the unaligned SPS width against
-    // the 2-aligned GetWidth(), so delta frames could free and reallocate the
-    // host frame buffers on every call.
-    if (is_configured_decoder_ && sps.has_value() &&
-        ContainsH264Sps(input_image)) {
-      const uint32_t sps_aligned_width = (sps->width + 1) & ~1u;
-      if (sps_aligned_width != static_cast<uint32_t>(decoder_->GetWidth()) ||
-          sps->height != static_cast<uint32_t>(decoder_->GetHeight())) {
-        decoder_->setReconfigParams(nullptr, nullptr);
-      }
-    }
-
+    // RATRIX PATCH (v0.4.6): no setReconfigParams() here. NVDEC activates a new
+    // SPS in a later Decode() than the one carrying it, so only NvDecoder's
+    // sequence callback can switch the output size and buffers safely.
     // RATRIX PATCH (v0.4.6): exactly one Decode() per access unit. The old
     // `do { ... } while (nFrameReturnd == 0)` re-fed the same packet forever
     // when NVDEC could not output a picture (delta frame before the first
@@ -224,10 +197,6 @@ int32_t NvidiaH264DecoderImpl::Decode(const EncodedImage& input_image,
     return WEBRTC_VIDEO_CODEC_ERROR;
   }
 
-  if (nFrameReturnd > 0) {
-    is_configured_decoder_ = true;
-  }
-
   // RATRIX PATCH (v0.4.6): cuvidDecodePicture() failure or a picture that
   // cuvidGetDecodeStatus() reported as error/concealed. ERROR makes WebRTC
   // request a key frame (PLI) instead of rendering a corrupt reference chain.
@@ -241,20 +210,23 @@ int32_t NvidiaH264DecoderImpl::Decode(const EncodedImage& input_image,
     return WEBRTC_VIDEO_CODEC_ERROR;
   }
 
-  // RATRIX PATCH (v0.4.6): NvDecoder is created with bLowLatency
-  // (ulMaxDisplayDelay = 0) and libwebrtc's SpsVuiRewriter disables frame
-  // buffering in the H.264 SPS VUI, so a complete access unit that yields no
-  // picture was dropped by the parser (no SPS/PPS or IDR yet, missing
-  // reference). Request a key frame.
+  // RATRIX PATCH (v0.4.6): no picture from an accepted access unit is normal
+  // buffering, not a decode error. Reporting ERROR here requested a key frame at
+  // every stream start and resolution change (PLI storm). Only a stream that
+  // stays silent for kMaxFramesWithoutPicture requests one key frame.
   if (nFrameReturnd <= 0) {
-    if (ShouldLogDecodeFailure(consecutive_decode_failures_)) {
-      RTC_LOG(LS_WARNING) << "NVIDIA H264 decoder: no picture from access "
-                             "unit (rtp ts "
-                          << input_image.RtpTimestamp()
-                          << "); requesting key frame.";
+    frames_without_picture_ =
+        input_image.IsKey() ? 1 : frames_without_picture_ + 1;
+    if (frames_without_picture_ < kMaxFramesWithoutPicture) {
+      return WEBRTC_VIDEO_CODEC_OK;
     }
+    RTC_LOG(LS_WARNING) << "NVIDIA H264 decoder: no picture from "
+                        << frames_without_picture_
+                        << " consecutive access units; requesting key frame.";
+    frames_without_picture_ = 0;
     return WEBRTC_VIDEO_CODEC_ERROR;
   }
+  frames_without_picture_ = 0;
   consecutive_decode_failures_ = 0;
 
   // todo: support other output format

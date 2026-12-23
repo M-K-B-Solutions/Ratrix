@@ -226,7 +226,8 @@ public:
     void UnlockFrame(uint8_t **pFrame);
 
     /**
-    *   @brief  This function allows app to set decoder reconfig params
+    *   @brief  This function allows app to set decoder reconfig params. They are recorded and applied
+    *   by the next sequence callback; a plain resolution change does not need this call.
     *   @param  pCropRect - cropping rectangle coordinates
     *   @param  pResizeDim - width and height of resized output
     */
@@ -314,6 +315,27 @@ private:
     */
     int ReconfigureDecoder(CUVIDEOFORMAT *pVideoFormat);
 
+    /**
+    *   @brief  RATRIX PATCH (v0.4.6): changes the output size and, if it differs, releases the output
+    *   buffers with it. Pictures displayed earlier in the same Decode() call and not returned yet are
+    *   dropped, so every frame returned by Decode() has the geometry reported by the getters.
+    */
+    void SetOutputSize(unsigned int nWidth, unsigned int nLumaHeight);
+
+    /**
+    *   @brief  RATRIX PATCH (v0.4.6): frees every output buffer and resets the frame counters.
+    */
+    void ReleaseFramePool();
+
+    /**
+    *   @brief  RATRIX PATCH (v0.4.6): bytes one output picture occupies at the current geometry.
+    */
+    size_t GetRequiredFrameBytes();
+
+    // RATRIX PATCH (v0.4.6): single alloc/free pair for output buffers. m_mtxVPFrame must be held.
+    uint8_t *AllocateFrameBuffer();
+    void FreeFrameBuffer(uint8_t *pFrame);
+
 private:
     CUcontext m_cuContext = NULL;
     CUvideoctxlock m_ctxLock;
@@ -335,6 +357,8 @@ private:
     Rect m_displayRect = {};
     // stock of frames
     std::vector<uint8_t *> m_vpFrame;
+    // RATRIX PATCH (v0.4.6): allocated bytes of every output buffer, including locked ones.
+    std::map<uint8_t *, size_t> m_mFrameCapacity;
     // timestamps of decoded frames
     std::vector<int64_t> m_vTimestamp;
     int m_nDecodedFrame = 0, m_nDecodedFrameReturned = 0;

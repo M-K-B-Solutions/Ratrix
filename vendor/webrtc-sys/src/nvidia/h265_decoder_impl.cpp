@@ -28,6 +28,13 @@ static ColorSpace ExtractColorSpaceFromFormat(const CUVIDEOFORMAT& format) {
 
 namespace {
 
+// RATRIX PATCH (v0.4.6): NVDEC legitimately outputs nothing for a while: without
+// CUVID_PKT_ENDOFPICTURE the parser finishes a picture only when the next access
+// unit starts, and a stream that allows reordering is held back by up to its
+// DPB size (16 pictures at most). A longer silence with no key frame in between
+// means the bitstream is not decodable.
+constexpr uint32_t kMaxFramesWithoutPicture = 30;
+
 // RATRIX PATCH (v0.4.6): log the first failure of a run, then every 100th,
 // so a decoder waiting for a requested key frame does not log at frame rate.
 bool ShouldLogDecodeFailure(uint32_t& consecutive_failures) {
@@ -119,6 +126,7 @@ int32_t NvidiaH265DecoderImpl::Release() {
   decoder_.reset();
   is_configured_decoder_ = false;
   consecutive_decode_failures_ = 0;
+  frames_without_picture_ = 0;
   if (cuda_context_) {
     RTC_LOG(LS_INFO) << "NvidiaH265DecoderImpl::Release: releasing CUDA "
                         "context ref.";
@@ -194,21 +202,23 @@ int32_t NvidiaH265DecoderImpl::Decode(const EncodedImage& input_image,
     return WEBRTC_VIDEO_CODEC_ERROR;
   }
 
-  // RATRIX PATCH (v0.4.6): NvDecoder is created with bLowLatency
-  // (ulMaxDisplayDelay = 0). For the no-reorder streams WebRTC carries, a
-  // complete access unit that yields no picture was dropped by the parser
-  // (no VPS/SPS/PPS or IRAP yet, missing reference). Request a key frame.
-  // (A stream signalling sps_max_num_reorder_pics > 0 holds only its first
-  // picture, costing one extra key frame request at stream start.)
+  // RATRIX PATCH (v0.4.6): no picture from an accepted access unit is normal
+  // buffering, not a decode error. Reporting ERROR here requested a key frame at
+  // every stream start and resolution change (PLI storm). Only a stream that
+  // stays silent for kMaxFramesWithoutPicture requests one key frame.
   if (nFrameReturned <= 0) {
-    if (ShouldLogDecodeFailure(consecutive_decode_failures_)) {
-      RTC_LOG(LS_WARNING) << "NVIDIA H265 decoder: no picture from access "
-                             "unit (rtp ts "
-                          << input_image.RtpTimestamp()
-                          << "); requesting key frame.";
+    frames_without_picture_ =
+        input_image.IsKey() ? 1 : frames_without_picture_ + 1;
+    if (frames_without_picture_ < kMaxFramesWithoutPicture) {
+      return WEBRTC_VIDEO_CODEC_OK;
     }
+    RTC_LOG(LS_WARNING) << "NVIDIA H265 decoder: no picture from "
+                        << frames_without_picture_
+                        << " consecutive access units; requesting key frame.";
+    frames_without_picture_ = 0;
     return WEBRTC_VIDEO_CODEC_ERROR;
   }
+  frames_without_picture_ = 0;
   consecutive_decode_failures_ = 0;
 
   if (decoder_->GetOutputFormat() != cudaVideoSurfaceFormat_NV12) {

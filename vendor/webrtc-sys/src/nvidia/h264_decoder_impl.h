@@ -48,12 +48,12 @@ class NvidiaH264DecoderImpl : public VideoDecoder {
   livekit_ffi::CudaContext* cuda_context_ = nullptr;
   CUcontext cu_context_ = nullptr;
   std::unique_ptr<NvDecoder> decoder_;
-  // RATRIX PATCH (v0.4.6): true once NVDEC has produced a picture, i.e. its
-  // output dimensions (GetWidth()/GetHeight()) are valid.
-  bool is_configured_decoder_;
   // RATRIX PATCH (v0.4.6): consecutive Decode() failures, used only to
   // rate-limit logging while waiting for a requested key frame.
   uint32_t consecutive_decode_failures_ = 0;
+  // RATRIX PATCH (v0.4.6): access units accepted since the last key frame
+  // without NVDEC outputting any picture, see kMaxFramesWithoutPicture.
+  uint32_t frames_without_picture_ = 0;
 
   Settings settings_;
 

@@ -473,7 +473,9 @@ impl StreamPopoutView {
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
                                         .on_click(|_, _, cx| {
-                                            crate::shell::dock_back_popout_window(cx);
+                                            // GPUI cannot update (or close) a window while it is
+                                            // dispatching an event to it, so wait until it is done.
+                                            cx.defer(crate::shell::dock_back_popout_window);
                                         }),
                                 )
                                 .child(
@@ -484,7 +486,7 @@ impl StreamPopoutView {
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
                                     .on_click(|_, _, cx| {
-                                        crate::shell::stop_watching_popout_window(cx);
+                                        cx.defer(crate::shell::stop_watching_popout_window);
                                     }),
                                 ),
                         ),
@@ -543,7 +545,7 @@ impl Render for StreamPopoutView {
                                 .whitespace_nowrap()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
-                                    crate::shell::dock_back_popout_window(cx);
+                                    cx.defer(crate::shell::dock_back_popout_window);
                                 }),
                         ),
                 )

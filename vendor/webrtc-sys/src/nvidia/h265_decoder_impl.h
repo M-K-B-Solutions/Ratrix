@@ -42,6 +42,9 @@ class NvidiaH265DecoderImpl : public VideoDecoder {
   // RATRIX PATCH (v0.4.6): consecutive Decode() failures, used only to
   // rate-limit logging while waiting for a requested key frame.
   uint32_t consecutive_decode_failures_ = 0;
+  // RATRIX PATCH (v0.4.6): access units accepted since the last key frame
+  // without NVDEC outputting any picture, see kMaxFramesWithoutPicture.
+  uint32_t frames_without_picture_ = 0;
 
   Settings settings_;
 

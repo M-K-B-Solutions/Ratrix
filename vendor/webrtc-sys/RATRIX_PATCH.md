@@ -192,16 +192,72 @@ is queried:
     returns `WEBRTC_VIDEO_CODEC_ERROR` instead of letting the exception reach WebRTC's decode
     thread (`std::terminate()`).
   - `WEBRTC_VIDEO_CODEC_ERROR` (WebRTC then requests a key frame / PLI) is returned for
-    `HasDecodeError()`, for an access unit that produced no picture, and for
-    `missing_frames && !IsKey()`. `missing_frames` is the deprecated `Decode()` parameter in this
+    `HasDecodeError()` and for `missing_frames && !IsKey()`. (It was also returned for every access
+    unit that produced no picture; corrected in Slice B2 below.) `missing_frames` is the deprecated `Decode()` parameter in this
     libwebrtc (`EncodedImage` has no such field; the two-argument `Decode()` forwards `false`).
   - Failure logging is rate-limited (first failure of a run, then every 100th).
-  - `is_configured_decoder_` is set only once NVDEC has output a picture (output size valid).
-  - H.264 only: `setReconfigParams(nullptr, nullptr)` runs only when the access unit carries an SPS
-    NAL unit (`H264::FindNaluIndices` / `kSps`) and the SPS size (width aligned to 2 like the NV12
-    `GetWidth()`, unaligned luma height like `GetHeight()`) differs from the current output. It
-    used to fire whenever no SPS had been parsed, and compared the unaligned SPS width with the
-    2-aligned `GetWidth()`, freeing and reallocating host frame buffers on delta frames.
+  - H.264 called `setReconfigParams(nullptr, nullptr)` ahead of `Decode()` when the access unit
+    carried an SPS of a different size. Removed in Slice B2 below.
+
+## v0.4.6 Slice B2: NVDEC resolution-change heap corruption + startup PLI storm
+
+### Heap corruption on `1280x720 -> 1920x1080` (`corrupted double-linked list`)
+
+Root cause, traced on real NVDEC (H.264, 720p -> 1080p at access unit 12):
+
+| `Decode()` | parser callbacks | output buffer pool (`m_vpFrame`) |
+|---|---|---|
+| before AU 12 | `h264_decoder_impl.cpp` sees the 1080p SPS, calls `setReconfigParams()` | freed, now empty |
+| AU 12 | displays the pending 720p pictures 10 and 11 | refilled with two 1,382,400-byte buffers |
+| AU 13 | sequence callback, `ReconfigureDecoder()` sets 1920x1080 | **not touched** |
+| AU 14 | displays picture 12, first 1080p picture | 3,110,400 bytes copied into a 1,382,400-byte buffer |
+
+NVDEC activates an SPS one `Decode()` after the one that carries it, so no caller can free the
+buffers at the right moment, and `HandlePictureDisplay()` only checked how many buffers there were,
+never how large. The same missing check also overflowed on a display-area-only change
+(1920x1080 -> 1920x1088), and H.265, which never called `setReconfigParams()`, stayed scaled to
+its first resolution.
+
+- `src/nvidia/NvCodec/NvCodec/NvDecoder/NvDecoder.{h,cpp}`
+  - `SetOutputSize()` is the only place that changes the output size of a live decoder. When width
+    or height differs it calls `ReleaseFramePool()`, which frees all buffers (`delete[]` host,
+    `cuMemFree` device) and resets the frame/timestamp/pitch state. It compares dimensions, not
+    byte size: 1280x720 and 720x1280 need the same number of bytes.
+  - Pictures of the old size that were displayed earlier in the same `Decode()` are dropped, so
+    every returned frame matches `GetWidth()` / `GetHeight()` / `GetDeviceFramePitch()`. WebRTC
+    streams without reordering have none pending; a B-frame stream loses the few it held back.
+  - `m_mFrameCapacity` records the allocated bytes of each buffer. `HandlePictureDisplay()`
+    replaces a buffer smaller than the picture before copying, whatever path it came from.
+  - `ReconfigureDecoder()` always outputs the new sequence at its native size, commits the new
+    geometry only after `cuvidReconfigureDecoder()` succeeded, and pops the CUDA context on
+    failure. Display-area-only changes update the stored format, so changing back is detected.
+  - `setReconfigParams()` only records crop/resize parameters; it no longer frees buffers.
+  - `HandleVideoSequence()`: growing beyond `ulMaxWidth` / `ulMaxHeight` still recreates the
+    decoder (v0.4.1), now through `ReleaseFramePool()`. It previously left `m_nDecodedFrame`
+    counting freed buffers, so a later display or `GetFrame()` indexed past the empty pool. A
+    failed `cuvidCreateDecoder()` is retried on the next sequence instead of reconfiguring a NULL
+    decoder.
+- `src/nvidia/h264_decoder_impl.{h,cpp}`: removed the `setReconfigParams()` call and the SPS scan
+  and `is_configured_decoder_` flag that only served it.
+
+### Startup PLI storm
+
+- `src/nvidia/h264_decoder_impl.{h,cpp}` and `src/nvidia/h265_decoder_impl.{h,cpp}`
+  - An access unit accepted without error but without output returns `WEBRTC_VIDEO_CODEC_OK`.
+    NVDEC outputs nothing for the first access unit(s) of a stream (1 for H.265, 2 for raw NVENC
+    H.264 Baseline), so Slice B's `ERROR` requested a key frame at every start and after decoder
+    recreation. Exceptions, `HasDecodeError()` and `missing_frames` on a delta frame still return
+    `ERROR`.
+  - Stall guard: `kMaxFramesWithoutPicture` (30) consecutive access units without a picture since
+    the last key frame return `ERROR` once and restart the count. 30 is above the longest legal
+    delay (16 reordered pictures plus one for the parser).
+  - `ulMaxDisplayDelay` is unchanged (already 0 via `bLowLatency`).
+
+### Regression test
+
+`src/nvidia/tests/nv_decoder_reconfigure_test.cpp` runs the real `NvDecoder.cpp` against a fake
+CUDA / cuvid layer that checks every copy against its target buffer. It needs `cuda.h` but no GPU,
+is not part of the crate build, and carries its build command in the header comment.
 
 ## Windows / non-CUDA builds
 

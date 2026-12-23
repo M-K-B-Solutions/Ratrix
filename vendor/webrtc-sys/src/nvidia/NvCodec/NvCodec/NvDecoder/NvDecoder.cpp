@@ -233,36 +233,22 @@ int NvDecoder::HandleVideoSequence(CUVIDEOFORMAT *pVideoFormat)
         return nDecodeSurface;
     }
 
-    if (m_nWidth && m_nLumaHeight && m_nChromaHeight) {
+    // RATRIX PATCH (v0.4.6): gated on m_hDecoder too. The output size is set before
+    // cuvidCreateDecoder(), so after a failed (re)create a size alone would route
+    // every later sequence to cuvidReconfigureDecoder() on a NULL decoder.
+    if (m_hDecoder && m_nWidth && m_nLumaHeight && m_nChromaHeight) {
         // RATRIX PATCH (v0.4.1): if the incoming stream grew beyond the
         // surface pool dimensions, ReconfigureDecoder() would throw. Destroy
         // the old decoder and its output buffers, grow the max dimensions and
         // fall through to recreate the decoder at the larger size.
-        if (m_hDecoder && ((int)pVideoFormat->coded_width > (int)m_nMaxWidth ||
-                           (int)pVideoFormat->coded_height > (int)m_nMaxHeight)) {
+        if ((int)pVideoFormat->coded_width > (int)m_nMaxWidth ||
+            (int)pVideoFormat->coded_height > (int)m_nMaxHeight) {
             CUDA_DRVAPI_CALL(cuCtxPushCurrent(m_cuContext));
             cuvidDestroyDecoder(m_hDecoder);
             m_hDecoder = NULL;
             CUDA_DRVAPI_CALL(cuCtxPopCurrent(NULL));
 
-            {
-                std::lock_guard<std::mutex> lock(m_mtxVPFrame);
-                for (uint8_t *pFrame : m_vpFrame)
-                {
-                    if (m_bUseDeviceFrame)
-                    {
-                        CUDA_DRVAPI_CALL(cuCtxPushCurrent(m_cuContext));
-                        cuMemFree((CUdeviceptr)pFrame);
-                        CUDA_DRVAPI_CALL(cuCtxPopCurrent(NULL));
-                    }
-                    else
-                    {
-                        delete[] pFrame;
-                    }
-                }
-                m_vpFrame.clear();
-                m_vTimestamp.clear();
-            }
+            ReleaseFramePool();
 
             int alignedWidth = (pVideoFormat->coded_width + 15) & ~15;
             int alignedHeight = (pVideoFormat->coded_height + 15) & ~15;
@@ -428,13 +414,16 @@ int NvDecoder::ReconfigureDecoder(CUVIDEOFORMAT *pVideoFormat)
     if (!bDecodeResChange && !m_bReconfigExtPPChange) {
         // if the coded_width/coded_height hasn't changed but display resolution has changed, then need to update width/height for
         // correct output without cropping. Example : 1920x1080 vs 1920x1088
-        if (bDisplayRectChange)
+        // RATRIX PATCH (v0.4.6): the output buffers follow the new size (1080 -> 1088
+        // grew the copy past the old buffers), and the new display area is remembered so
+        // that a later change back to the original one is detected. An explicit crop or
+        // resize keeps defining the output size.
+        if (bDisplayRectChange && !(m_cropRect.r && m_cropRect.b) && !(m_resizeDim.w && m_resizeDim.h))
         {
-            m_nWidth = pVideoFormat->display_area.right - pVideoFormat->display_area.left;
-            m_nLumaHeight = pVideoFormat->display_area.bottom - pVideoFormat->display_area.top;
-            m_nChromaHeight = (int)ceil(m_nLumaHeight * GetChromaHeightFactor(m_eOutputFormat));
-            m_nNumChromaPlanes = GetChromaPlaneCount(m_eOutputFormat);
+            SetOutputSize(pVideoFormat->display_area.right - pVideoFormat->display_area.left,
+                pVideoFormat->display_area.bottom - pVideoFormat->display_area.top);
         }
+        m_videoFormat = *pVideoFormat;
 
         // no need for reconfigureDecoder(). Just return
         return 1;
@@ -442,71 +431,134 @@ int NvDecoder::ReconfigureDecoder(CUVIDEOFORMAT *pVideoFormat)
 
     CUVIDRECONFIGUREDECODERINFO reconfigParams = { 0 };
 
-    reconfigParams.ulWidth = m_videoFormat.coded_width = pVideoFormat->coded_width;
-    reconfigParams.ulHeight = m_videoFormat.coded_height = pVideoFormat->coded_height;
+    reconfigParams.ulWidth = pVideoFormat->coded_width;
+    reconfigParams.ulHeight = pVideoFormat->coded_height;
 
-    // Dont change display rect and get scaled output from decoder. This will help display app to present apps smoothly
-    reconfigParams.display_area.bottom = m_displayRect.b;
-    reconfigParams.display_area.top = m_displayRect.t;
-    reconfigParams.display_area.left = m_displayRect.l;
-    reconfigParams.display_area.right = m_displayRect.r;
-    reconfigParams.ulTargetWidth = m_nSurfaceWidth;
-    reconfigParams.ulTargetHeight = m_nSurfaceHeight;
-
-    // If external reconfigure is called along with resolution change even if post processing params is not changed,
-    // do full reconfigure params update
-    if ((m_bReconfigExternal && bDecodeResChange) || m_bReconfigExtPPChange) {
-        // update display rect and target resolution if requested explicitely
-        m_bReconfigExternal = false;
-        m_bReconfigExtPPChange = false;
-        m_videoFormat = *pVideoFormat;
-        if (!(m_cropRect.r && m_cropRect.b) && !(m_resizeDim.w && m_resizeDim.h)) {
-            m_nWidth = pVideoFormat->display_area.right - pVideoFormat->display_area.left;
-            m_nLumaHeight = pVideoFormat->display_area.bottom - pVideoFormat->display_area.top;
-            reconfigParams.ulTargetWidth = pVideoFormat->coded_width;
-            reconfigParams.ulTargetHeight = pVideoFormat->coded_height;
-        }
-        else {
-            if (m_resizeDim.w && m_resizeDim.h) {
-                reconfigParams.display_area.left = pVideoFormat->display_area.left;
-                reconfigParams.display_area.top = pVideoFormat->display_area.top;
-                reconfigParams.display_area.right = pVideoFormat->display_area.right;
-                reconfigParams.display_area.bottom = pVideoFormat->display_area.bottom;
-                m_nWidth = m_resizeDim.w;
-                m_nLumaHeight = m_resizeDim.h;
-            }
-
-            if (m_cropRect.r && m_cropRect.b) {
-                reconfigParams.display_area.left = m_cropRect.l;
-                reconfigParams.display_area.top = m_cropRect.t;
-                reconfigParams.display_area.right = m_cropRect.r;
-                reconfigParams.display_area.bottom = m_cropRect.b;
-                m_nWidth = m_cropRect.r - m_cropRect.l;
-                m_nLumaHeight = m_cropRect.b - m_cropRect.t;
-            }
-            reconfigParams.ulTargetWidth = m_nWidth;
-            reconfigParams.ulTargetHeight = m_nLumaHeight;
+    // RATRIX PATCH (v0.4.6): always output the new sequence at its native size. The
+    // sample kept the first target size (NVDEC scaling every later resolution to it)
+    // unless setReconfigParams() had been called ahead of Decode(), which left the
+    // caller guessing in which Decode() the parser would activate the new sequence.
+    unsigned int nOutputWidth = pVideoFormat->display_area.right - pVideoFormat->display_area.left;
+    unsigned int nOutputHeight = pVideoFormat->display_area.bottom - pVideoFormat->display_area.top;
+    reconfigParams.ulTargetWidth = pVideoFormat->coded_width;
+    reconfigParams.ulTargetHeight = pVideoFormat->coded_height;
+    if ((m_cropRect.r && m_cropRect.b) || (m_resizeDim.w && m_resizeDim.h)) {
+        if (m_resizeDim.w && m_resizeDim.h) {
+            reconfigParams.display_area.left = pVideoFormat->display_area.left;
+            reconfigParams.display_area.top = pVideoFormat->display_area.top;
+            reconfigParams.display_area.right = pVideoFormat->display_area.right;
+            reconfigParams.display_area.bottom = pVideoFormat->display_area.bottom;
+            nOutputWidth = m_resizeDim.w;
+            nOutputHeight = m_resizeDim.h;
         }
 
-        m_nChromaHeight = (int)ceil(m_nLumaHeight * GetChromaHeightFactor(m_eOutputFormat));
-        m_nNumChromaPlanes = GetChromaPlaneCount(m_eOutputFormat);
-        m_nSurfaceHeight = reconfigParams.ulTargetHeight;
-        m_nSurfaceWidth = reconfigParams.ulTargetWidth;
-        m_displayRect.b = reconfigParams.display_area.bottom;
-        m_displayRect.t = reconfigParams.display_area.top;
-        m_displayRect.l = reconfigParams.display_area.left;
-        m_displayRect.r = reconfigParams.display_area.right;
+        if (m_cropRect.r && m_cropRect.b) {
+            reconfigParams.display_area.left = m_cropRect.l;
+            reconfigParams.display_area.top = m_cropRect.t;
+            reconfigParams.display_area.right = m_cropRect.r;
+            reconfigParams.display_area.bottom = m_cropRect.b;
+            nOutputWidth = m_cropRect.r - m_cropRect.l;
+            nOutputHeight = m_cropRect.b - m_cropRect.t;
+        }
+        reconfigParams.ulTargetWidth = nOutputWidth;
+        reconfigParams.ulTargetHeight = nOutputHeight;
     }
 
     reconfigParams.ulNumDecodeSurfaces = nDecodeSurface;
 
     START_TIMER
     CUDA_DRVAPI_CALL(cuCtxPushCurrent(m_cuContext));
-    NVDEC_API_CALL(cuvidReconfigureDecoder(m_hDecoder, &reconfigParams));
+    const CUresult reconfigResult = cuvidReconfigureDecoder(m_hDecoder, &reconfigParams);
     CUDA_DRVAPI_CALL(cuCtxPopCurrent(NULL));
+    // RATRIX PATCH (v0.4.6): commit the new geometry only once NVDEC accepted it, so a
+    // failed reconfigure cannot leave the output size ahead of the mapped surface.
+    NVDEC_API_CALL(reconfigResult);
     STOP_TIMER("Session Reconfigure Time: ");
 
+    m_bReconfigExternal = false;
+    m_bReconfigExtPPChange = false;
+    m_videoFormat = *pVideoFormat;
+    SetOutputSize(nOutputWidth, nOutputHeight);
+    m_nSurfaceHeight = reconfigParams.ulTargetHeight;
+    m_nSurfaceWidth = reconfigParams.ulTargetWidth;
+    m_displayRect.b = reconfigParams.display_area.bottom;
+    m_displayRect.t = reconfigParams.display_area.top;
+    m_displayRect.l = reconfigParams.display_area.left;
+    m_displayRect.r = reconfigParams.display_area.right;
+
     return nDecodeSurface;
+}
+
+// RATRIX PATCH (v0.4.6): the only place that changes the output size of a live decoder.
+void NvDecoder::SetOutputSize(unsigned int nWidth, unsigned int nLumaHeight)
+{
+    if (nWidth == m_nWidth && nLumaHeight == m_nLumaHeight)
+    {
+        return;
+    }
+    ReleaseFramePool();
+    m_nWidth = nWidth;
+    m_nLumaHeight = nLumaHeight;
+    m_nChromaHeight = (int)ceil(m_nLumaHeight * GetChromaHeightFactor(m_eOutputFormat));
+    m_nNumChromaPlanes = GetChromaPlaneCount(m_eOutputFormat);
+}
+
+void NvDecoder::ReleaseFramePool()
+{
+    std::lock_guard<std::mutex> lock(m_mtxVPFrame);
+    for (uint8_t *pFrame : m_vpFrame)
+    {
+        FreeFrameBuffer(pFrame);
+    }
+    m_vpFrame.clear();
+    m_vTimestamp.clear();
+    m_nFrameAlloc = 0;
+    m_nDecodedFrame = 0;
+    m_nDecodedFrameReturned = 0;
+    m_nDeviceFramePitch = 0;
+}
+
+size_t NvDecoder::GetRequiredFrameBytes()
+{
+    return (size_t)GetDeviceFramePitch() * (m_nLumaHeight + (size_t)m_nChromaHeight * m_nNumChromaPlanes);
+}
+
+uint8_t *NvDecoder::AllocateFrameBuffer()
+{
+    uint8_t *pFrame = NULL;
+    if (m_bUseDeviceFrame)
+    {
+        if (m_bDeviceFramePitched)
+        {
+            CUDA_DRVAPI_CALL(cuMemAllocPitch((CUdeviceptr *)&pFrame, &m_nDeviceFramePitch, GetWidth() * m_nBPP, m_nLumaHeight + (m_nChromaHeight * m_nNumChromaPlanes), 16));
+        }
+        else
+        {
+            CUDA_DRVAPI_CALL(cuMemAlloc((CUdeviceptr *)&pFrame, GetRequiredFrameBytes()));
+        }
+    }
+    else
+    {
+        pFrame = new uint8_t[GetRequiredFrameBytes()];
+    }
+    m_mFrameCapacity[pFrame] = GetRequiredFrameBytes();
+    m_nFrameAlloc++;
+    return pFrame;
+}
+
+void NvDecoder::FreeFrameBuffer(uint8_t *pFrame)
+{
+    m_mFrameCapacity.erase(pFrame);
+    if (m_bUseDeviceFrame)
+    {
+        cuCtxPushCurrent(m_cuContext);
+        cuMemFree((CUdeviceptr)pFrame);
+        cuCtxPopCurrent(NULL);
+    }
+    else
+    {
+        delete[] pFrame;
+    }
 }
 
 int NvDecoder::setReconfigParams(const Rect *pCropRect, const Dim *pResizeDim)
@@ -531,25 +583,10 @@ int NvDecoder::setReconfigParams(const Rect *pCropRect, const Dim *pResizeDim)
         }
     }
 
-    // Clear existing output buffers of different size
-    uint8_t *pFrame = NULL;
-    while (!m_vpFrame.empty())
-    {
-        pFrame = m_vpFrame.back();
-        m_vpFrame.pop_back();
-        if (m_bUseDeviceFrame)
-        {
-            CUDA_DRVAPI_CALL(cuCtxPushCurrent(m_cuContext));
-            CUDA_DRVAPI_CALL(cuMemFree((CUdeviceptr)pFrame));
-            CUDA_DRVAPI_CALL(cuCtxPopCurrent(NULL));
-        }
-        else
-        {
-            // RATRIX PATCH (v0.4.1): buffers are allocated with new uint8_t[],
-            // so release them with delete[].
-            delete[] pFrame;
-        }
-    }
+    // RATRIX PATCH (v0.4.6): this only records parameters for the next sequence callback.
+    // It used to free the output buffers here, before the parser had flushed the pictures
+    // of the old sequence; those refilled the pool at the old size and the first picture
+    // after ReconfigureDecoder() overflowed them. SetOutputSize() owns the release now.
 
     return 1;
 }
@@ -664,24 +701,16 @@ int NvDecoder::HandlePictureDisplay(CUVIDPARSERDISPINFO *pDispInfo) {
         if ((unsigned)++m_nDecodedFrame > m_vpFrame.size())
         {
             // Not enough frames in stock
-            m_nFrameAlloc++;
-            uint8_t *pFrame = NULL;
-            if (m_bUseDeviceFrame)
-            {
-                if (m_bDeviceFramePitched)
-                {
-                    CUDA_DRVAPI_CALL(cuMemAllocPitch((CUdeviceptr *)&pFrame, &m_nDeviceFramePitch, GetWidth() * m_nBPP, m_nLumaHeight + (m_nChromaHeight * m_nNumChromaPlanes), 16));
-                }
-                else
-                {
-                    CUDA_DRVAPI_CALL(cuMemAlloc((CUdeviceptr *)&pFrame, GetFrameSize()));
-                }
-            }
-            else
-            {
-                pFrame = new uint8_t[GetFrameSize()];
-            }
-            m_vpFrame.push_back(pFrame);
+            m_vpFrame.push_back(AllocateFrameBuffer());
+        }
+        else if (m_mFrameCapacity[m_vpFrame[m_nDecodedFrame - 1]] < GetRequiredFrameBytes())
+        {
+            // RATRIX PATCH (v0.4.6): never copy a picture into a smaller buffer, however it
+            // got here (e.g. UnlockFrame() returning one allocated before a reconfigure).
+            uint8_t *&pSlot = m_vpFrame[m_nDecodedFrame - 1];
+            uint8_t *pStale = pSlot;
+            pSlot = AllocateFrameBuffer();
+            FreeFrameBuffer(pStale);
         }
         pDecodedFrame = m_vpFrame[m_nDecodedFrame - 1];
     }
@@ -821,19 +850,7 @@ NvDecoder::~NvDecoder() {
         cuvidDestroyDecoder(m_hDecoder);
     }
 
-    std::lock_guard<std::mutex> lock(m_mtxVPFrame);
-
-    for (uint8_t *pFrame : m_vpFrame)
-    {
-        if (m_bUseDeviceFrame)
-        {
-            cuMemFree((CUdeviceptr)pFrame);
-        }
-        else
-        {
-            delete[] pFrame;
-        }
-    }
+    ReleaseFramePool();
     // RATRIX PATCH (v0.4.1): destroy the CUDA stream created in the
     // constructor (inside the existing context push/pop guard) so each
     // NvDecoder instance does not leak a CUstream on teardown.
