@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [0.4.6] - 2026-12-21
 
+- **Special Thanks:** Huge thanks to **Don** ([@STX05](https://github.com/STX05)) for helping implement and test the `v0.4.6` Windows, screenshare, audio, and NVENC/NVDEC fixes.
+
 Real WebRTC AEC3 + HPF echo cancellation on Linux PipeWire and `cpal` ALSA/WASAPI, echo-safe capture DSP reordering with a mixed playback and soundboard reverse reference, `Balanced` (`Speakers & Everyday Calls`) default with one-time migration, simplified monochrome `Voice Mode` UI, tightened remote stream teardown, and `v0.4.6-rc` perf / GPU retention verification.
 
 ### Added
@@ -21,11 +23,15 @@ Real WebRTC AEC3 + HPF echo cancellation on Linux PipeWire and `cpal` ALSA/WASAP
 
 ### Fixed
 - **Tightened remote stream teardown (`livekit_transport.rs`):** Updated `abort_remote_stream_task` / `abort_participant_remote_streams` with `250 ms` bounded `abort_and_await_*` helpers at async unsubscribe, unpublish, and disconnect sites (keeping `Drop` and the synchronous fallback non-blocking).
+- **Screenshare rate adaptation & NVENC/NVDEC stability (`vendor/webrtc-sys`):** Tightened NVENC CBR VBV (`5 → 2` frames), enabled `zeroReorderDelay`, `enableAQ`, `requested_resolution_alignment = 2`, and `ScalingSettings(24, 37)`, and initialized `nv_profile_guid_` deterministically. Fixed NVDEC spin-loop, uncaught `NVDECException` aborts, missing-PLI stalls (`rust-sdks#1428`), startup PLI storm (`nFrameReturned == 0`), and dynamic resolution upscale (`720p → 1080p`) host-buffer reallocation.
+- **Reconnect E2EE, Windows WGC/WASAPI & screenshare races:** Handled `RoomEvent::LocalTrackRepublished` to refresh stored track SIDs and re-sync sender E2EE keys after full reconnect; fixed Windows WGC `on_closed` teardown and Win10/23H2 FPS gating; fixed Windows WASAPI device refresh and 5 s loopback start timeout; fixed rapid `Stop → Watch` blanking, pop-out `DeferPoppedOut` re-attach, pop-out `[DOCK BACK]` / `[STOP WATCHING]` deferred-close handling, manual-viewer mid-share audio, `ScreenShareAudio` error signaling, `adaptive_stream = false`, and added 5 s structured screenshare telemetry.
+- **AEC3 & PipeWire hardening:** Drained stale reverse-ring audio on bypass/init, fed zero frames on underflow, raised stall threshold to 80 ms with gradual catch-up, preserved `SoundboardReverseTap` on fallback, disabled libwebrtc mic double-DSP, switched remote Voice decode to mono (`1` ch), and reset PipeWire reconnect budgets + mic AEC on internal reconnect.
 
-### Verified (`v0.4.6-rc` Perf & GPU Retention)
+### Verified (`v0.4.6-rc` / `v0.4.6-rc2` Perf & GPU Retention)
 - Live AEC3 added `+1.26 pp` avg CPU (`2.07% → 3.33%`) in `voice_call_encrypted` vs `v0.4.5-rc2` (`private_dirty -0.75 MB`, `pss_mb -10.02 MB`, `-4` threads / `-4` FDs, `app_shutdown 151.2 ms`).
 - Prior `v0.4.5-rc3` Phase 8/9 NVDEC retention did not reproduce (standalone viewer `57 → 36` NV FDs / `186 → 57 MiB`; `v0.4.6-rc` `60 → 57` NV FDs / `308 → 240 MB` VRAM / `51 → 48` threads).
 - Confirmed `post_full_disconnect` `anon_mb = 37.33 MB` reflects glibc `M_ARENA_MAX=2` + THP hysteresis after peak 1080p60 load (`post_voice_call` returned cleanly to `anon=20.95 MB` / `private_dirty=57.92 MB`).
+- **`v0.4.6-rc2` update:** `822` passing tests; remote 1080p60 `-68 MB` VRAM / `-3.73 pp` CPU vs `v0.4.6-rc`; `post_full_disconnect` dropped to `290.5 MB` RSS / `61.1 MB` PrivateDirty / `20.9 MB` anon (`app_shutdown 191.8 ms`).
 
 ## [0.4.5] - 2026-12-21
 
