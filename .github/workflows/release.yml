@@ -152,6 +152,17 @@ jobs:
           strings target/release/ratrix | grep -Fq 'Using NVIDIA HW encoder (NVENC) for H264'
           strings target/release/ratrix | grep -Fq 'VAAPI is supported.'
 
+      - name: Verify NVIDIA libraries are not hard-linked
+        run: |
+          set -euo pipefail
+          DYNAMIC_DEPS="$(LC_ALL=C readelf -d target/release/ratrix)"
+          if printf '%s\n' "${DYNAMIC_DEPS}" | grep -Eq '\(NEEDED\).*(libcuda|libnvidia-encode|libnvcuvid)'; then
+            echo "ERROR: ratrix must dlopen NVIDIA libraries lazily, not hard-link them:" >&2
+            printf '%s\n' "${DYNAMIC_DEPS}" | grep -E '\(NEEDED\).*(libcuda|libnvidia-encode|libnvcuvid)' >&2
+            exit 1
+          fi
+          echo "Verified libcuda, libnvidia-encode, and libnvcuvid are absent from DT_NEEDED."
+
       - name: Package Linux release tarball
         run: |
           set -euo pipefail
