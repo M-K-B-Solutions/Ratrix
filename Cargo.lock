@@ -7151,7 +7151,9 @@ checksum = "f2d43a8c8c74056248124068fde0df374d1ddf9039e747d190f01c36faeaab08"
 name = "ratrix"
 version = "0.4.6"
 dependencies = [
+ "base64 0.22.1",
  "dirs 5.0.1",
+ "ed25519-dalek",
  "embed-resource",
  "flume",
  "getrandom 0.3.4",
@@ -7163,8 +7165,10 @@ dependencies = [
  "ratrix-rtc",
  "ratrix-theme",
  "ratrix-ui",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",

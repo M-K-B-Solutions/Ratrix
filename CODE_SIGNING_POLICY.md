@@ -24,6 +24,7 @@ The following are **not** signed under this policy:
 
 - All signed binaries are built transparently on GitHub-hosted runners (`windows-latest`) via `.github/workflows/release.yml` using `cargo build --release -p ratrix --locked`.
 - Private signing keys are stored exclusively inside SignPath's **HSM** (Hardware Security Module). Maintainers never hold, export, or access private signing keys, and no local signing is performed.
+- Independently of Windows Authenticode signing, `.github/workflows/release.yml` also supports detached Ed25519 signing of `SHA256SUMS.txt` (`SHA256SUMS.txt.sig` via `packaging/signing/sign_checksums.py`, gated on `RELEASE_ED25519_PRIVATE_KEY` and `RATRIX_RELEASE_PUBLIC_KEY_B64`). In-app updates fail closed whenever the key is unpinned or verification fails (`ed25519_dalek::VerifyingKey::verify_strict` + SHA-256 + TOCTOU re-verify).
 
 ## Team Roles & MFA
 

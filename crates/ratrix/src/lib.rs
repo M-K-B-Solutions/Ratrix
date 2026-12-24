@@ -8,3 +8,4 @@ pub mod logging;
 pub mod media_host;
 pub mod prefs;
 pub mod startup_env;
+pub mod update_verify;

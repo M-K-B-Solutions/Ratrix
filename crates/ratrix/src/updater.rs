@@ -3,13 +3,23 @@
 
 use std::{
     env, fs,
+    io::Write as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use ratrix_ui::shell::{UpdateUiBridge, UpdateUiCommand, UpdateUiEvent, UpdateUiStatus};
+use ratrix::update_verify::{
+    atomic_swap_with_rollback, configured_verifying_key, extract_expected_sha256,
+    validate_release_download_url, verify_checksums_signature, verify_file_sha256,
+    MAX_CHECKSUM_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_UPDATE_ASSET_BYTES,
+};
+use ratrix_ui::shell::{
+    UpdateDownloadStage, UpdateUiBridge, UpdateUiCommand, UpdateUiEvent, UpdateUiStatus,
+};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::prefs::{load_rtc_prefs, save_rtc_prefs};
 
@@ -141,6 +151,26 @@ impl InstallMethod {
     /// which creates a Start Menu shortcut carrying `io.github.m_k_b_solutions.Ratrix` as its `AppUserModelID`.
     pub fn uses_registered_windows_aumid(&self) -> bool {
         matches!(self, Self::WindowsInstaller { .. })
+    }
+
+    /// Returns `true` when this install method supports signed in-app download + verification.
+    pub fn supports_in_app_download(&self, os: TargetOs) -> bool {
+        matches!(
+            (self, os),
+            (
+                Self::WindowsInstaller { .. } | Self::WindowsPortable,
+                TargetOs::Windows
+            ) | (Self::AppImage { .. }, TargetOs::Linux)
+        )
+    }
+
+    /// Primary action button label shown once a signed update has been downloaded and verified.
+    pub fn apply_action_label(&self) -> &'static str {
+        match self {
+            Self::WindowsInstaller { .. } | Self::AppImage { .. } => "[INSTALL & RESTART]",
+            Self::WindowsPortable => "[OPEN STAGED ZIP]",
+            _ => "[UPDATE]",
+        }
     }
 
     /// Exact shell command to update Ratrix for this installation method.
@@ -1058,17 +1088,574 @@ fn launch_update(
     }
 }
 
-/// Starts the background update-check actor and returns the initial UI status + bridge.
+/// Builds the HTTPS GitHub Releases asset download URL for `tag` and `filename`.
+pub fn release_download_url(tag: &str, filename: &str) -> String {
+    format!("https://github.com/M-K-B-Solutions/Ratrix/releases/download/{tag}/{filename}")
+}
+
+/// Resolves the local staging directory for in-app signed update downloads.
+pub fn resolve_update_staging_dir() -> PathBuf {
+    let base = env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::cache_dir)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    base.join("ratrix").join("updates")
+}
+
+/// Builds silent Inno Setup upgrade flags matching the detected install scope.
+///
+/// Includes `/RATRIX_RELAUNCH` so `assets/windows/ratrix.iss`'s silent relaunch `[Run]` entry
+/// restarts Ratrix only for in-app updates (never for headless CI/admin silent installs).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn windows_installer_silent_args(scope: WindowsInstallScope) -> Vec<&'static str> {
+    let scope_flag = match scope {
+        WindowsInstallScope::PerUser => "/CURRENTUSER",
+        WindowsInstallScope::AllUsers => "/ALLUSERS",
+    };
+    vec![
+        "/VERYSILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        scope_flag,
+        "/RATRIX_RELAUNCH",
+    ]
+}
+
+/// Update handoff executed in `main()` strictly AFTER `StoreInstanceLock` is dropped,
+/// preventing the newly launched AppImage or Windows silent installer from racing the old lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostExitUpdateAction {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    LaunchWindowsInstaller {
+        installer_path: PathBuf,
+        expected_sha256: String,
+        scope: WindowsInstallScope,
+    },
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    RelaunchAppImage { appimage_path: PathBuf },
+}
+
+/// Shared slot written by the updater actor before `RequestAppQuit` and consumed after exit.
+pub type PostExitActionSlot = Arc<Mutex<Option<PostExitUpdateAction>>>;
+
+/// Executes the deferred post-exit update handoff after `StoreInstanceLock` has been released.
+pub fn execute_post_exit_action(action: PostExitUpdateAction) {
+    match action {
+        #[cfg(target_os = "windows")]
+        PostExitUpdateAction::LaunchWindowsInstaller {
+            installer_path,
+            expected_sha256,
+            scope,
+        } => {
+            if let Err(err) = verify_file_sha256(&installer_path, &expected_sha256) {
+                tracing::error!(
+                    path = %installer_path.display(),
+                    %err,
+                    "Refusing to launch staged installer after post-exit checksum re-check failed"
+                );
+                return;
+            }
+            let args = windows_installer_silent_args(scope);
+            if let Err(err) =
+                ratrix::startup_env::scrub_injected_env(&mut Command::new(&installer_path))
+                    .args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            {
+                tracing::error!(
+                    path = %installer_path.display(),
+                    %err,
+                    "Failed launching staged Windows installer after exit"
+                );
+            }
+        }
+        #[cfg(target_os = "linux")]
+        PostExitUpdateAction::RelaunchAppImage { appimage_path } => {
+            if let Err(err) =
+                ratrix::startup_env::scrub_injected_env(&mut Command::new(&appimage_path))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            {
+                tracing::error!(
+                    path = %appimage_path.display(),
+                    %err,
+                    "Failed relaunching updated AppImage after exit"
+                );
+            }
+        }
+        #[allow(unreachable_patterns)]
+        _ => {}
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StagedVerifiedUpdate {
+    asset_name: String,
+    staged_path: PathBuf,
+    expected_sha256: String,
+}
+
+enum DownloadWorkerMsg {
+    Stage(UpdateDownloadStage),
+    Ready {
+        staged: StagedVerifiedUpdate,
+        verified_sha256_prefix: String,
+        action_label: String,
+    },
+    Failed(String),
+}
+
+fn build_update_http_client(current_version: &str) -> Result<reqwest::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("Too many redirects while downloading update");
+        }
+        if let Err(err) = validate_release_download_url(attempt.url().as_str()) {
+            return attempt.error(err);
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .user_agent(format!("ratrix/{current_version}"))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(300))
+        .redirect(policy)
+        .build()
+        .map_err(|e| format!("Failed initializing update HTTP client: {e}"))
+}
+
+async fn download_bounded_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    validate_release_download_url(url).map_err(|e| e.to_string())?;
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed downloading {url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Download failed with HTTP {} for {url}",
+            resp.status()
+        ));
+    }
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "Metadata file exceeds size limit ({len} > {max_bytes} bytes)"
+            ));
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Error reading response body: {e}"))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "Metadata file exceeds size limit ({max_bytes} bytes)"
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+async fn run_signed_download_worker(
+    current_version: String,
+    tag: String,
+    asset_name: String,
+    action_label: String,
+    staging_root: PathBuf,
+    verifying_key: ed25519_dalek::VerifyingKey,
+    tx: tokio::sync::mpsc::Sender<DownloadWorkerMsg>,
+) {
+    let client = match build_update_http_client(&current_version) {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = tx.send(DownloadWorkerMsg::Failed(err)).await;
+            return;
+        }
+    };
+
+    let _ = tx
+        .send(DownloadWorkerMsg::Stage(
+            UpdateDownloadStage::FetchingManifest,
+        ))
+        .await;
+
+    let sums_url = release_download_url(&tag, "SHA256SUMS.txt");
+    let sig_url = release_download_url(&tag, "SHA256SUMS.txt.sig");
+    let sums_bytes = match download_bounded_bytes(&client, &sums_url, MAX_CHECKSUM_FILE_BYTES).await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = tx.send(DownloadWorkerMsg::Failed(err)).await;
+            return;
+        }
+    };
+    let sig_bytes = match download_bounded_bytes(&client, &sig_url, MAX_SIGNATURE_FILE_BYTES).await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = tx.send(DownloadWorkerMsg::Failed(err)).await;
+            return;
+        }
+    };
+
+    let _ = tx
+        .send(DownloadWorkerMsg::Stage(
+            UpdateDownloadStage::VerifyingSignature,
+        ))
+        .await;
+    let sig_text = match std::str::from_utf8(&sig_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = tx
+                .send(DownloadWorkerMsg::Failed(
+                    "Invalid UTF-8 in SHA256SUMS.txt.sig".to_owned(),
+                ))
+                .await;
+            return;
+        }
+    };
+    if let Err(err) = verify_checksums_signature(&sums_bytes, sig_text, &verifying_key) {
+        let _ = tx.send(DownloadWorkerMsg::Failed(err.to_string())).await;
+        return;
+    }
+
+    let sums_text = match std::str::from_utf8(&sums_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = tx
+                .send(DownloadWorkerMsg::Failed(
+                    "Invalid UTF-8 in SHA256SUMS.txt".to_owned(),
+                ))
+                .await;
+            return;
+        }
+    };
+    let expected_sha256 = match extract_expected_sha256(sums_text, &asset_name) {
+        Ok(h) => h,
+        Err(err) => {
+            let _ = tx.send(DownloadWorkerMsg::Failed(err.to_string())).await;
+            return;
+        }
+    };
+
+    let tag_dir = staging_root.join(&tag);
+    if let Err(err) = fs::create_dir_all(&tag_dir) {
+        let _ = tx
+            .send(DownloadWorkerMsg::Failed(format!(
+                "Failed creating staging dir {}: {err}",
+                tag_dir.display()
+            )))
+            .await;
+        return;
+    }
+    let part_path = tag_dir.join(format!("{asset_name}.part"));
+    let final_path = tag_dir.join(&asset_name);
+
+    let asset_url = release_download_url(&tag, &asset_name);
+    if let Err(err) = validate_release_download_url(&asset_url) {
+        let _ = tx.send(DownloadWorkerMsg::Failed(err.to_string())).await;
+        return;
+    }
+
+    let mut resp = match client.get(&asset_url).send().await {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = tx
+                .send(DownloadWorkerMsg::Failed(format!(
+                    "Failed downloading {asset_name}: {err}"
+                )))
+                .await;
+            return;
+        }
+    };
+    if !resp.status().is_success() {
+        let _ = tx
+            .send(DownloadWorkerMsg::Failed(format!(
+                "Download failed with HTTP {} for {asset_name}",
+                resp.status()
+            )))
+            .await;
+        return;
+    }
+    let total_bytes = resp.content_length();
+    if let Some(len) = total_bytes {
+        if len > MAX_UPDATE_ASSET_BYTES {
+            let _ = tx
+                .send(DownloadWorkerMsg::Failed(format!(
+                    "Update asset exceeds size limit ({len} > {MAX_UPDATE_ASSET_BYTES} bytes)"
+                )))
+                .await;
+            return;
+        }
+    }
+
+    let mut file = match fs::File::create(&part_path) {
+        Ok(f) => f,
+        Err(err) => {
+            let _ = tx
+                .send(DownloadWorkerMsg::Failed(format!(
+                    "Failed creating temp file {}: {err}",
+                    part_path.display()
+                )))
+                .await;
+            return;
+        }
+    };
+
+    let mut hasher = Sha256::new();
+    let mut downloaded_bytes: u64 = 0;
+    let start = Instant::now();
+    let mut last_emit = Instant::now() - Duration::from_millis(200);
+
+    loop {
+        let chunk = match resp.chunk().await {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(err) => {
+                let _ = fs::remove_file(&part_path);
+                let _ = tx
+                    .send(DownloadWorkerMsg::Failed(format!(
+                        "Download interrupted: {err}"
+                    )))
+                    .await;
+                return;
+            }
+        };
+        downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
+        if downloaded_bytes > MAX_UPDATE_ASSET_BYTES {
+            let _ = fs::remove_file(&part_path);
+            let _ = tx
+                .send(DownloadWorkerMsg::Failed(format!(
+                    "Update asset exceeds size limit ({MAX_UPDATE_ASSET_BYTES} bytes)"
+                )))
+                .await;
+            return;
+        }
+        hasher.update(&chunk);
+        if let Err(err) = file.write_all(&chunk) {
+            let _ = fs::remove_file(&part_path);
+            let _ = tx
+                .send(DownloadWorkerMsg::Failed(format!(
+                    "Disk write failed: {err}"
+                )))
+                .await;
+            return;
+        }
+
+        if last_emit.elapsed() >= Duration::from_millis(100) {
+            last_emit = Instant::now();
+            let elapsed_secs = start.elapsed().as_secs_f64();
+            let bytes_per_sec = if elapsed_secs >= 0.1 {
+                Some((downloaded_bytes as f64 / elapsed_secs) as u64)
+            } else {
+                None
+            };
+            let eta_secs = match (total_bytes, bytes_per_sec) {
+                (Some(total), Some(bps)) if bps > 0 && total >= downloaded_bytes => {
+                    Some((total - downloaded_bytes) / bps)
+                }
+                _ => None,
+            };
+            let _ = tx
+                .send(DownloadWorkerMsg::Stage(UpdateDownloadStage::Downloading {
+                    asset_name: asset_name.clone(),
+                    downloaded_bytes,
+                    total_bytes,
+                    bytes_per_sec,
+                    eta_secs,
+                }))
+                .await;
+        }
+    }
+
+    if let Err(err) = file.flush().and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&part_path);
+        let _ = tx
+            .send(DownloadWorkerMsg::Failed(format!(
+                "Failed flushing downloaded update: {err}"
+            )))
+            .await;
+        return;
+    }
+    drop(file);
+
+    let _ = tx
+        .send(DownloadWorkerMsg::Stage(
+            UpdateDownloadStage::VerifyingChecksum,
+        ))
+        .await;
+    let actual_sha256 = ratrix::update_verify::bytes_to_lower_hex(&hasher.finalize());
+    if actual_sha256 != expected_sha256 {
+        let _ = fs::remove_file(&part_path);
+        let _ = tx
+            .send(DownloadWorkerMsg::Failed(format!(
+                "SHA-256 mismatch for {asset_name} (expected {expected_sha256}, got {actual_sha256})"
+            )))
+            .await;
+        return;
+    }
+
+    if let Err(err) = fs::rename(&part_path, &final_path) {
+        let _ = fs::remove_file(&part_path);
+        let _ = tx
+            .send(DownloadWorkerMsg::Failed(format!(
+                "Failed finalizing staged update: {err}"
+            )))
+            .await;
+        return;
+    }
+
+    let prefix = expected_sha256.chars().take(12).collect::<String>();
+    let _ = tx
+        .send(DownloadWorkerMsg::Ready {
+            staged: StagedVerifiedUpdate {
+                asset_name,
+                staged_path: final_path,
+                expected_sha256,
+            },
+            verified_sha256_prefix: prefix,
+            action_label,
+        })
+        .await;
+}
+
+/// Applies a verified staged update and returns an optional post-exit handoff action.
+///
+/// When `Ok(Some(action))` is returned, the caller stores `action` and quits the app so
+/// `main()` drops `StoreInstanceLock` strictly before spawning the installer or new AppImage.
+fn apply_verified_update_sync(
+    install_method: &InstallMethod,
+    staged: &StagedVerifiedUpdate,
+) -> Result<Option<PostExitUpdateAction>, String> {
+    // TOCTOU protection: re-verify the staged file digest right before executing/swapping it.
+    verify_file_sha256(&staged.staged_path, &staged.expected_sha256).map_err(|e| e.to_string())?;
+
+    match install_method {
+        #[cfg(target_os = "windows")]
+        InstallMethod::WindowsInstaller { scope } => {
+            Ok(Some(PostExitUpdateAction::LaunchWindowsInstaller {
+                installer_path: staged.staged_path.clone(),
+                expected_sha256: staged.expected_sha256.clone(),
+                scope: *scope,
+            }))
+        }
+        #[cfg(target_os = "windows")]
+        InstallMethod::WindowsPortable => {
+            ratrix::startup_env::scrub_injected_env(&mut Command::new("explorer.exe"))
+                .arg(format!("/select,{}", staged.staged_path.display()))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Failed revealing staged archive: {e}"))?;
+            Ok(None)
+        }
+        #[cfg(target_os = "linux")]
+        InstallMethod::AppImage { path } => {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&staged.staged_path)
+                .map_err(|e| format!("Failed reading staged AppImage metadata: {e}"))?
+                .permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&staged.staged_path, perms)
+                .map_err(|e| format!("Failed marking staged AppImage executable: {e}"))?;
+
+            let backup_path = path.with_extension("AppImage.bak");
+            atomic_swap_with_rollback(path, &staged.staged_path, &backup_path)?;
+            Ok(Some(PostExitUpdateAction::RelaunchAppImage {
+                appimage_path: path.clone(),
+            }))
+        }
+        _ => {
+            let _ = atomic_swap_with_rollback;
+            Err("In-app apply is not supported for this install method.".to_owned())
+        }
+    }
+}
+
+fn remove_part_files_in_dir(dir: &Path) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && p.extension().is_some_and(|e| e == "part") {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+}
+
+fn cleanup_partial_downloads(staging_root: &Path, tag: Option<&str>) {
+    if let Some(tag) = tag {
+        remove_part_files_in_dir(&staging_root.join(tag));
+    } else if let Ok(entries) = fs::read_dir(staging_root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                remove_part_files_in_dir(&p);
+            }
+        }
+    }
+}
+
+/// Ensures any in-flight download task is aborted and stale `.part` files are cleaned up on drop
+/// (covers both graceful channel close and `updater_handle.abort()` during app shutdown).
+struct ActiveDownloadGuard {
+    staging_root: PathBuf,
+    active_download: Option<tokio::task::JoinHandle<()>>,
+    active_download_tag: Option<String>,
+}
+
+impl ActiveDownloadGuard {
+    fn new(staging_root: PathBuf) -> Self {
+        Self {
+            staging_root,
+            active_download: None,
+            active_download_tag: None,
+        }
+    }
+}
+
+impl Drop for ActiveDownloadGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.active_download.take() {
+            prev.abort();
+        }
+        cleanup_partial_downloads(&self.staging_root, None);
+    }
+}
+
+/// Starts the background update-check actor and returns the initial UI status, bridge,
+/// post-exit action slot, and task handle.
 pub fn start_updater_host(
     bg_runtime: &tokio::runtime::Runtime,
     store_dir: PathBuf,
     auto_check_updates: bool,
     install_method: InstallMethod,
-) -> (UpdateUiStatus, UpdateUiBridge, tokio::task::JoinHandle<()>) {
+) -> (
+    UpdateUiStatus,
+    UpdateUiBridge,
+    PostExitActionSlot,
+    tokio::task::JoinHandle<()>,
+) {
     let current_version = env!("CARGO_PKG_VERSION").to_owned();
     let update_command = install_method.update_command();
     let launch_action = install_method.launch_action_for(TargetOs::current());
+    let supports_in_app_download = install_method.supports_in_app_download(TargetOs::current());
     let cache_path = resolve_update_cache_path();
+    let staging_root = resolve_update_staging_dir();
 
     let mut initial_status = UpdateUiStatus {
         current_version: current_version.clone(),
@@ -1079,6 +1666,8 @@ pub fn start_updater_host(
         available_version: None,
         release_url: None,
         last_check_error: None,
+        supports_in_app_download,
+        download_stage: UpdateDownloadStage::Idle,
     };
 
     // Hydrate any cached available version immediately without network I/O.
@@ -1087,16 +1676,63 @@ pub fn start_updater_host(
 
     let (cmd_tx, cmd_rx) = flume::bounded::<UpdateUiCommand>(16);
     let (evt_tx, evt_rx) = flume::bounded::<UpdateUiEvent>(16);
+    let (dl_tx, mut dl_rx) = tokio::sync::mpsc::channel::<DownloadWorkerMsg>(32);
+    let post_exit_slot: PostExitActionSlot = Arc::new(Mutex::new(None));
+    let actor_post_exit_slot = Arc::clone(&post_exit_slot);
 
     let mut actor_status = initial_status.clone();
     let handle = bg_runtime.spawn(async move {
         let mut pending_startup_auto_check = actor_status.auto_check_updates;
         let startup_delay = tokio::time::sleep(AUTO_UPDATE_STARTUP_DELAY);
         tokio::pin!(startup_delay);
+        let mut dl_guard = ActiveDownloadGuard::new(staging_root.clone());
+        let mut staged_update: Option<StagedVerifiedUpdate> = None;
 
         loop {
             tokio::select! {
                 biased;
+                Some(dl_msg) = dl_rx.recv() => {
+                    match dl_msg {
+                        DownloadWorkerMsg::Stage(stage) => {
+                            actor_status.download_stage = stage;
+                            let _ = evt_tx
+                                .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
+                                .await;
+                        }
+                        DownloadWorkerMsg::Ready {
+                            staged,
+                            verified_sha256_prefix,
+                            action_label,
+                        } => {
+                            dl_guard.active_download = None;
+                            dl_guard.active_download_tag = None;
+                            let asset_name = staged.asset_name.clone();
+                            staged_update = Some(staged);
+                            actor_status.download_stage = UpdateDownloadStage::ReadyToApply {
+                                asset_name,
+                                verified_sha256_prefix,
+                                action_label,
+                            };
+                            let _ = evt_tx
+                                .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
+                                .await;
+                        }
+                        DownloadWorkerMsg::Failed(message) => {
+                            dl_guard.active_download = None;
+                            let failed_tag = dl_guard.active_download_tag.take();
+                            let root = staging_root.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                cleanup_partial_downloads(&root, failed_tag.as_deref());
+                            })
+                            .await;
+                            staged_update = None;
+                            actor_status.download_stage = UpdateDownloadStage::Failed { message };
+                            let _ = evt_tx
+                                .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
+                                .await;
+                        }
+                    }
+                }
                 cmd = cmd_rx.recv_async() => {
                     let Ok(cmd) = cmd else {
                         break;
@@ -1107,7 +1743,7 @@ pub fn start_updater_host(
                             actor_status.checking = true;
                             actor_status.last_check_error = None;
                             let _ = evt_tx
-                                .send_async(UpdateUiEvent::StatusUpdated(actor_status.clone()))
+                                .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
                                 .await;
 
                             let cp = cache_path.clone();
@@ -1132,7 +1768,7 @@ pub fn start_updater_host(
                                 }
                             }
                             let _ = evt_tx
-                                .send_async(UpdateUiEvent::StatusUpdated(actor_status.clone()))
+                                .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
                                 .await;
                         }
                         UpdateUiCommand::SetAutoCheck(enabled) => {
@@ -1150,7 +1786,7 @@ pub fn start_updater_host(
                             })
                             .await;
                             let _ = evt_tx
-                                .send_async(UpdateUiEvent::StatusUpdated(actor_status.clone()))
+                                .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
                                 .await;
                         }
                         UpdateUiCommand::LaunchTerminalUpdate => {
@@ -1170,6 +1806,164 @@ pub fn start_updater_host(
                                 })
                                 .await;
                         }
+                        UpdateUiCommand::StartInAppDownload => {
+                            if let Some(prev) = dl_guard.active_download.take() {
+                                prev.abort();
+                                let _ = prev.await;
+                            }
+                            dl_guard.active_download_tag = None;
+                            let root_cleanup = staging_root.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                cleanup_partial_downloads(&root_cleanup, None);
+                            })
+                            .await;
+                            staged_update = None;
+
+                            if !supports_in_app_download {
+                                actor_status.download_stage = UpdateDownloadStage::Failed {
+                                    message: "In-app download is not supported for this install method."
+                                        .to_owned(),
+                                };
+                                let _ = evt_tx
+                                    .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
+                                    .await;
+                                continue;
+                            }
+
+                            let Some(tag) = actor_status.available_version.clone() else {
+                                actor_status.download_stage = UpdateDownloadStage::Failed {
+                                    message: "No newer release is currently available.".to_owned(),
+                                };
+                                let _ = evt_tx
+                                    .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
+                                    .await;
+                                continue;
+                            };
+                            let Some(asset_name) =
+                                install_method.release_asset_name_for(&tag, TargetOs::current())
+                            else {
+                                actor_status.download_stage = UpdateDownloadStage::Failed {
+                                    message: format!(
+                                        "No release asset matches {} ({tag}).",
+                                        install_method.label()
+                                    ),
+                                };
+                                let _ = evt_tx
+                                    .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
+                                    .await;
+                                continue;
+                            };
+
+                            let verifying_key = match configured_verifying_key() {
+                                Ok(k) => k,
+                                Err(err) => {
+                                    actor_status.download_stage = UpdateDownloadStage::Failed {
+                                        message: err.to_string(),
+                                    };
+                                    let _ = evt_tx
+                                        .send_async(UpdateUiEvent::StatusUpdated(Box::new(
+                                            actor_status.clone(),
+                                        )))
+                                        .await;
+                                    continue;
+                                }
+                            };
+
+                            dl_guard.active_download_tag = Some(tag.clone());
+                            actor_status.download_stage = UpdateDownloadStage::FetchingManifest;
+                            let _ = evt_tx
+                                .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
+                                .await;
+
+                            let cv = current_version.clone();
+                            let label = install_method.apply_action_label().to_owned();
+                            let root = staging_root.clone();
+                            let worker_tx = dl_tx.clone();
+                            dl_guard.active_download = Some(tokio::spawn(run_signed_download_worker(
+                                cv,
+                                tag,
+                                asset_name,
+                                label,
+                                root,
+                                verifying_key,
+                                worker_tx,
+                            )));
+                        }
+                        UpdateUiCommand::CancelInAppDownload => {
+                            if let Some(prev) = dl_guard.active_download.take() {
+                                prev.abort();
+                                let _ = prev.await;
+                            }
+                            let root = staging_root.clone();
+                            let tag = dl_guard.active_download_tag.take();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                cleanup_partial_downloads(&root, tag.as_deref());
+                            })
+                            .await;
+                            staged_update = None;
+                            actor_status.download_stage = UpdateDownloadStage::Idle;
+                            let _ = evt_tx
+                                .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
+                                .await;
+                        }
+                        UpdateUiCommand::ApplyDownloadedUpdate => {
+                            let Some(staged) = staged_update.take() else {
+                                actor_status.download_stage = UpdateDownloadStage::Failed {
+                                    message: "No verified update is staged to apply.".to_owned(),
+                                };
+                                let _ = evt_tx
+                                    .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
+                                    .await;
+                                continue;
+                            };
+
+                            actor_status.download_stage = UpdateDownloadStage::Applying;
+                            let _ = evt_tx
+                                .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
+                                .await;
+
+                            let method = install_method.clone();
+                            let res = tokio::task::spawn_blocking(move || {
+                                apply_verified_update_sync(&method, &staged)
+                            })
+                            .await;
+
+                            match res {
+                                Ok(Ok(Some(action))) => {
+                                    if let Ok(mut slot) = actor_post_exit_slot.lock() {
+                                        *slot = Some(action);
+                                    }
+                                    let _ = evt_tx.send_async(UpdateUiEvent::RequestAppQuit).await;
+                                }
+                                Ok(Ok(None)) => {
+                                    actor_status.download_stage = UpdateDownloadStage::Idle;
+                                    let _ = evt_tx
+                                        .send_async(UpdateUiEvent::StatusUpdated(Box::new(
+                                            actor_status.clone(),
+                                        )))
+                                        .await;
+                                }
+                                Ok(Err(message)) => {
+                                    actor_status.download_stage =
+                                        UpdateDownloadStage::Failed { message };
+                                    let _ = evt_tx
+                                        .send_async(UpdateUiEvent::StatusUpdated(Box::new(
+                                            actor_status.clone(),
+                                        )))
+                                        .await;
+                                }
+                                Err(join_err) => {
+                                    actor_status.download_stage = UpdateDownloadStage::Failed {
+                                        message: format!("Update apply task failed: {join_err}"),
+                                    };
+                                    let _ = evt_tx
+                                        .send_async(UpdateUiEvent::StatusUpdated(Box::new(
+                                            actor_status.clone(),
+                                        )))
+                                        .await;
+                                }
+                            }
+                        }
                     }
                 }
                 () = &mut startup_delay, if pending_startup_auto_check => {
@@ -1182,15 +1976,21 @@ pub fn start_updater_host(
                         actor_status.available_version = avail;
                         actor_status.release_url = url;
                         let _ = evt_tx
-                            .send_async(UpdateUiEvent::StatusUpdated(actor_status.clone()))
+                            .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
                             .await;
                     }
                 }
             }
         }
+        drop(dl_guard);
     });
 
-    (initial_status, UpdateUiBridge { cmd_tx, evt_rx }, handle)
+    (
+        initial_status,
+        UpdateUiBridge { cmd_tx, evt_rx },
+        post_exit_slot,
+        handle,
+    )
 }
 
 #[cfg(test)]
@@ -1917,5 +2717,139 @@ mod tests {
         assert_eq!(all_users.label(), "Windows Installer (All Users)");
         assert_eq!(portable.label(), "Windows Portable");
         assert_eq!(appimage.label(), "AppImage");
+    }
+
+    #[test]
+    fn in_app_download_eligibility_labels_urls_and_silent_args() {
+        let per_user = InstallMethod::WindowsInstaller {
+            scope: WindowsInstallScope::PerUser,
+        };
+        let all_users = InstallMethod::WindowsInstaller {
+            scope: WindowsInstallScope::AllUsers,
+        };
+        let portable = InstallMethod::WindowsPortable;
+        let appimage = InstallMethod::AppImage {
+            path: PathBuf::from("/home/user/Ratrix.AppImage"),
+        };
+
+        assert!(per_user.supports_in_app_download(TargetOs::Windows));
+        assert!(all_users.supports_in_app_download(TargetOs::Windows));
+        assert!(portable.supports_in_app_download(TargetOs::Windows));
+        assert!(appimage.supports_in_app_download(TargetOs::Linux));
+
+        for (method, os) in [
+            (InstallMethod::Apt, TargetOs::Linux),
+            (InstallMethod::Dnf, TargetOs::Linux),
+            (InstallMethod::PacmanAur, TargetOs::Linux),
+            (InstallMethod::Flatpak, TargetOs::Linux),
+            (InstallMethod::Nix, TargetOs::Linux),
+            (InstallMethod::StandaloneBinary, TargetOs::Linux),
+            (
+                InstallMethod::GitSource {
+                    repo_dir: PathBuf::from("/tmp/repo"),
+                },
+                TargetOs::Windows,
+            ),
+        ] {
+            assert!(!method.supports_in_app_download(os), "{method:?}");
+        }
+
+        assert_eq!(per_user.apply_action_label(), "[INSTALL & RESTART]");
+        assert_eq!(appimage.apply_action_label(), "[INSTALL & RESTART]");
+        assert_eq!(portable.apply_action_label(), "[OPEN STAGED ZIP]");
+
+        assert_eq!(
+            windows_installer_silent_args(WindowsInstallScope::PerUser),
+            vec![
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/CURRENTUSER",
+                "/RATRIX_RELAUNCH"
+            ]
+        );
+        assert_eq!(
+            windows_installer_silent_args(WindowsInstallScope::AllUsers),
+            vec![
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/ALLUSERS",
+                "/RATRIX_RELAUNCH"
+            ]
+        );
+        assert_eq!(
+            release_download_url("v0.4.7", "SHA256SUMS.txt.sig"),
+            "https://github.com/M-K-B-Solutions/Ratrix/releases/download/v0.4.7/SHA256SUMS.txt.sig"
+        );
+    }
+
+    #[test]
+    fn cleanup_partial_downloads_sweeps_single_tag_and_all_tags_without_touching_finalized() {
+        let dir = TempDir::new().expect("tempdir");
+        let v1_dir = dir.path().join("v0.4.7");
+        let v2_dir = dir.path().join("v0.4.8");
+        fs::create_dir_all(&v1_dir).expect("mkdir v1");
+        fs::create_dir_all(&v2_dir).expect("mkdir v2");
+
+        let v1_part = v1_dir.join("ratrix.AppImage.part");
+        let v1_final = v1_dir.join("ratrix.AppImage");
+        let v2_part = v2_dir.join("ratrix.AppImage.part");
+        let v2_final = v2_dir.join("ratrix.AppImage");
+        fs::write(&v1_part, b"partial-1").expect("write");
+        fs::write(&v1_final, b"final-1").expect("write");
+        fs::write(&v2_part, b"partial-2").expect("write");
+        fs::write(&v2_final, b"final-2").expect("write");
+
+        cleanup_partial_downloads(dir.path(), Some("v0.4.7"));
+        assert!(!v1_part.exists());
+        assert!(v1_final.exists());
+        assert!(v2_part.exists());
+
+        cleanup_partial_downloads(dir.path(), None);
+        assert!(!v2_part.exists());
+        assert!(v1_final.exists());
+        assert!(v2_final.exists());
+
+        // ActiveDownloadGuard sweeps stale .part files on drop (covers actor shutdown/abort).
+        let v3_dir = dir.path().join("v0.4.9");
+        fs::create_dir_all(&v3_dir).expect("mkdir v3");
+        let v3_part = v3_dir.join("setup.exe.part");
+        fs::write(&v3_part, b"partial-3").expect("write");
+        drop(ActiveDownloadGuard::new(dir.path().to_path_buf()));
+        assert!(!v3_part.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_verified_appimage_defers_relaunch_until_post_exit_action() {
+        let dir = TempDir::new().expect("tempdir");
+        let target = dir.path().join("Ratrix.AppImage");
+        let staged_path = dir.path().join("staged.AppImage");
+        fs::write(&target, b"old-appimage").expect("write old");
+        let payload = b"not-an-elf-sentinel";
+        fs::write(&staged_path, payload).expect("write staged");
+        let expected_sha256 = ratrix::update_verify::sha256_file_hex(&staged_path).expect("sha");
+
+        let staged = StagedVerifiedUpdate {
+            asset_name: "ratrix-v0.4.7-x86_64.AppImage".to_owned(),
+            staged_path,
+            expected_sha256,
+        };
+        let action = apply_verified_update_sync(
+            &InstallMethod::AppImage {
+                path: target.clone(),
+            },
+            &staged,
+        )
+        .expect("swap should succeed without attempting to exec sentinel bytes");
+
+        assert_eq!(
+            action,
+            Some(PostExitUpdateAction::RelaunchAppImage {
+                appimage_path: target.clone()
+            })
+        );
+        assert_eq!(fs::read(&target).expect("read swapped"), payload);
     }
 }

@@ -23,11 +23,11 @@ use crate::{
         UiAudioDeviceInfo, UiEncoderBackend, UiPttConfig, UiRtcState, UiVoiceInputMode,
         UiVoiceProfile,
     },
-    shell::{RatrixShell, UpdateUiCommand},
+    shell::{RatrixShell, UpdateDownloadStage, UpdateUiCommand},
     style::{
-        modal_scrim_bg, mono_cta_button, mono_framed_action_button, mono_ghost_button,
-        mono_hairline_h, mono_modal_header, mono_rgb, mono_section_overline, mono_toggle_button,
-        semantic_danger_button, semantic_rgb,
+        modal_scrim_bg, mono_cta_button, mono_disabled_button, mono_framed_action_button,
+        mono_ghost_button, mono_hairline_h, mono_modal_header, mono_rgb, mono_section_overline,
+        mono_toggle_button, semantic_badge, semantic_danger_button, semantic_rgb,
     },
     timeline_state::format_byte_size,
     views::account_settings::{
@@ -657,11 +657,50 @@ fn render_diagnostics_section(shell: &RatrixShell, cx: &mut Context<RatrixShell>
         .into_any_element()
 }
 
+/// Formats a byte count for monochrome in-app updater progress display.
+pub fn format_update_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Formats an estimated remaining time in seconds as `MM:SS` or `HH:MM:SS`.
+pub fn format_update_eta(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// Returns a clamped `0.0..=1.0` fill ratio for the monochrome update progress bar.
+pub fn compute_update_progress_ratio(downloaded: u64, total: Option<u64>) -> f32 {
+    match total {
+        Some(t) if t > 0 => (downloaded as f64 / t as f64).clamp(0.0, 1.0) as f32,
+        _ => 0.0,
+    }
+}
+
 fn render_updates_about_section(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyElement {
     let upd = shell.update_status().clone();
     let auto_check = upd.auto_check_updates;
     let checking = upd.checking;
     let avail = upd.available_version.clone();
+    let in_app = upd.supports_in_app_download;
+    let stage = upd.download_stage.clone();
     let release_url = upd.release_url.clone().or_else(|| {
         avail
             .as_ref()
@@ -675,6 +714,254 @@ fn render_updates_about_section(shell: &RatrixShell, cx: &mut Context<RatrixShel
         err.clone()
     } else {
         format!("Up to date (v{})", upd.current_version)
+    };
+    let subtitle_line = if in_app {
+        "Signed in-app update via GitHub Releases (Ed25519 + SHA-256)".to_owned()
+    } else {
+        format!("Update command: {}", upd.update_command)
+    };
+    let stage_busy = matches!(
+        stage,
+        UpdateDownloadStage::FetchingManifest
+            | UpdateDownloadStage::Downloading { .. }
+            | UpdateDownloadStage::VerifyingSignature
+            | UpdateDownloadStage::VerifyingChecksum
+            | UpdateDownloadStage::Applying
+    );
+
+    let stage_detail = if in_app {
+        match &stage {
+            UpdateDownloadStage::Idle => None,
+            UpdateDownloadStage::FetchingManifest
+            | UpdateDownloadStage::Downloading { .. }
+            | UpdateDownloadStage::VerifyingSignature
+            | UpdateDownloadStage::VerifyingChecksum => {
+                let (label, metrics, ratio) = match &stage {
+                    UpdateDownloadStage::FetchingManifest => {
+                        ("Fetching signed manifest...".to_owned(), String::new(), 0.0)
+                    }
+                    UpdateDownloadStage::Downloading {
+                        asset_name,
+                        downloaded_bytes,
+                        total_bytes,
+                        bytes_per_sec,
+                        eta_secs,
+                    } => {
+                        let ratio = compute_update_progress_ratio(*downloaded_bytes, *total_bytes);
+                        let mut parts = Vec::new();
+                        if let Some(total) = total_bytes.filter(|&t| t > 0) {
+                            parts.push(format!("{:.1}%", ratio * 100.0));
+                            parts.push(format!(
+                                "{} / {}",
+                                format_update_bytes(*downloaded_bytes),
+                                format_update_bytes(total)
+                            ));
+                        } else {
+                            parts.push(format_update_bytes(*downloaded_bytes));
+                        }
+                        if let Some(bps) = bytes_per_sec.filter(|&s| s > 0) {
+                            parts.push(format!("{}/s", format_update_bytes(bps)));
+                        }
+                        if let Some(eta) = eta_secs {
+                            parts.push(format!("ETA {}", format_update_eta(*eta)));
+                        }
+                        (
+                            format!("Downloading {asset_name}..."),
+                            parts.join(" · "),
+                            ratio,
+                        )
+                    }
+                    UpdateDownloadStage::VerifyingSignature => (
+                        "Verifying Ed25519 signature...".to_owned(),
+                        String::new(),
+                        0.0,
+                    ),
+                    UpdateDownloadStage::VerifyingChecksum => (
+                        "Verifying SHA-256 checksum...".to_owned(),
+                        String::new(),
+                        1.0,
+                    ),
+                    _ => unreachable!(),
+                };
+                Some(
+                    div()
+                        .pt(px(spacing::SPACE_2))
+                        .border_t_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .flex()
+                        .flex_col()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(spacing::SPACE_2))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .overflow_hidden()
+                                        .child(SharedString::from(label)),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                        .flex_shrink_0()
+                                        .child(SharedString::from(metrics)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(8.0))
+                                .bg(mono_rgb(palette::BG_VOID))
+                                .border_1()
+                                .border_color(mono_rgb(palette::BORDER_STRONG))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(ratio))
+                                        .bg(mono_rgb(palette::PURE_WHITE)),
+                                ),
+                        )
+                        .child(div().flex().justify_end().child(
+                            mono_ghost_button("settings-update-cancel-btn", "[CANCEL]").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.send_update_command(UpdateUiCommand::CancelInAppDownload);
+                                    cx.notify();
+                                }),
+                            ),
+                        ))
+                        .into_any_element(),
+                )
+            }
+            UpdateDownloadStage::ReadyToApply {
+                asset_name,
+                verified_sha256_prefix,
+                action_label,
+            } => {
+                let action_text = action_label.clone();
+                Some(
+                    div()
+                        .pt(px(spacing::SPACE_2))
+                        .border_t_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .min_w_0()
+                                .flex_1()
+                                .child(semantic_badge(
+                                    "[VERIFIED · ED25519 + SHA-256]",
+                                    SemanticHue::Ok,
+                                ))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                        .overflow_hidden()
+                                        .child(SharedString::from(format!(
+                                            "{asset_name} · sha256:{verified_sha256_prefix}..."
+                                        ))),
+                                ),
+                        )
+                        .child(
+                            mono_cta_button("settings-update-apply-btn", action_text, true)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.send_update_command(
+                                        UpdateUiCommand::ApplyDownloadedUpdate,
+                                    );
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                )
+            }
+            UpdateDownloadStage::Applying => Some(
+                div()
+                    .pt(px(spacing::SPACE_2))
+                    .border_t_1()
+                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::PURE_WHITE))
+                            .child("Applying verified update..."),
+                    )
+                    .child(mono_disabled_button(
+                        "settings-update-applying-btn",
+                        "[APPLYING...]",
+                    ))
+                    .into_any_element(),
+            ),
+            UpdateDownloadStage::Failed { message } => Some(
+                div()
+                    .p(px(spacing::SPACE_2))
+                    .bg(semantic_rgb(semantic::DANGER_BG))
+                    .border_1()
+                    .border_color(semantic_rgb(semantic::DANGER_BORDER))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(spacing::SPACE_2))
+                    .child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(semantic_rgb(semantic::DANGER_FG))
+                            .min_w_0()
+                            .flex_1()
+                            .child(SharedString::from(message.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(spacing::SPACE_2))
+                            .flex_shrink_0()
+                            .child(
+                                mono_framed_action_button("settings-update-retry-btn", "[RETRY]")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.send_update_command(
+                                            UpdateUiCommand::StartInAppDownload,
+                                        );
+                                        cx.notify();
+                                    })),
+                            )
+                            .when_some(release_url.clone(), |row, url| {
+                                row.child(
+                                    mono_ghost_button(
+                                        "settings-update-fail-notes-btn",
+                                        "[RELEASE NOTES]",
+                                    )
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            cx.open_url(&url);
+                                        },
+                                    ),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+            ),
+        }
+    } else {
+        None
     };
 
     div()
@@ -754,82 +1041,107 @@ fn render_updates_about_section(shell: &RatrixShell, cx: &mut Context<RatrixShel
                 .border_1()
                 .border_color(mono_rgb(palette::BORDER_SUBTLE))
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(spacing::SPACE_3))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(spacing::SPACE_MICRO))
-                        .min_w_0()
-                        .flex_1()
-                        .child(
-                            div()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_XS))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(mono_rgb(if avail.is_some() {
-                                    palette::PURE_WHITE
-                                } else {
-                                    palette::TEXT_PRIMARY
-                                }))
-                                .child(SharedString::from(status_line)),
-                        )
-                        .child(
-                            div()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_2XS))
-                                .text_color(mono_rgb(palette::TEXT_MUTED))
-                                .overflow_hidden()
-                                .child(SharedString::from(format!(
-                                    "Update command: {}",
-                                    upd.update_command
-                                ))),
-                        ),
-                )
+                .flex_col()
+                .gap(px(spacing::SPACE_2))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(spacing::SPACE_2))
-                        .flex_shrink_0()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_3))
                         .child(
-                            mono_framed_action_button(
-                                "settings-check-updates-btn",
-                                if checking {
-                                    "Checking..."
-                                } else {
-                                    "[CHECK FOR UPDATES NOW]"
-                                },
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !checking {
-                                    this.send_update_command(UpdateUiCommand::CheckNow);
-                                    cx.notify();
-                                }
-                            })),
-                        )
-                        .when_some(avail, |row, _| {
-                            row.child(
-                                mono_cta_button("settings-update-now-btn", "[UPDATE]", true)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_update_action(cx);
-                                    })),
-                            )
-                            .when_some(release_url, |row, url| {
-                                row.child(
-                                    mono_ghost_button(
-                                        "settings-update-notes-btn",
-                                        "[RELEASE NOTES]",
-                                    )
-                                    .on_click(move |_, _, cx| {
-                                        cx.open_url(&url);
-                                    }),
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(spacing::SPACE_MICRO))
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(mono_rgb(if avail.is_some() {
+                                            palette::PURE_WHITE
+                                        } else {
+                                            palette::TEXT_PRIMARY
+                                        }))
+                                        .child(SharedString::from(status_line)),
                                 )
-                            })
-                        }),
-                ),
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                                        .overflow_hidden()
+                                        .child(SharedString::from(subtitle_line)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .flex_shrink_0()
+                                .child(
+                                    mono_framed_action_button(
+                                        "settings-check-updates-btn",
+                                        if checking {
+                                            "Checking..."
+                                        } else {
+                                            "[CHECK FOR UPDATES NOW]"
+                                        },
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !checking && !stage_busy {
+                                            this.send_update_command(UpdateUiCommand::CheckNow);
+                                            cx.notify();
+                                        }
+                                    })),
+                                )
+                                .when_some(avail, |row, _| {
+                                    let show_primary = !in_app
+                                        || matches!(stage, UpdateDownloadStage::Idle);
+                                    row.when(show_primary, |row| {
+                                        row.child(
+                                            mono_cta_button(
+                                                "settings-update-now-btn",
+                                                if in_app {
+                                                    "[DOWNLOAD UPDATE]"
+                                                } else {
+                                                    "[UPDATE]"
+                                                },
+                                                true,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.update_status().supports_in_app_download {
+                                                    this.send_update_command(
+                                                        UpdateUiCommand::StartInAppDownload,
+                                                    );
+                                                    cx.notify();
+                                                } else {
+                                                    this.trigger_update_action(cx);
+                                                }
+                                            })),
+                                        )
+                                    })
+                                    .when_some(release_url, |row, url| {
+                                        row.when(!in_app || matches!(stage, UpdateDownloadStage::Idle), |row| {
+                                            row.child(
+                                                mono_ghost_button(
+                                                    "settings-update-notes-btn",
+                                                    "[RELEASE NOTES]",
+                                                )
+                                                .on_click(move |_, _, cx| {
+                                                    cx.open_url(&url);
+                                                }),
+                                            )
+                                        })
+                                    })
+                                }),
+                        ),
+                )
+                .children(stage_detail),
         )
         .into_any_element()
 }
@@ -3676,5 +3988,22 @@ mod tests {
                 holdover_ms: 400,
             }
         );
+    }
+
+    #[test]
+    fn update_progress_formatting_helpers_handle_bytes_eta_and_ratio() {
+        assert_eq!(format_update_bytes(512), "512 B");
+        assert_eq!(format_update_bytes(2048), "2 KB");
+        assert_eq!(format_update_bytes(5 * 1024 * 1024 + 512 * 1024), "5.5 MB");
+        assert_eq!(format_update_bytes(2 * 1024 * 1024 * 1024), "2.0 GB");
+
+        assert_eq!(format_update_eta(0), "00:00");
+        assert_eq!(format_update_eta(65), "01:05");
+        assert_eq!(format_update_eta(3661), "01:01:01");
+
+        assert_eq!(compute_update_progress_ratio(0, None), 0.0);
+        assert_eq!(compute_update_progress_ratio(10, Some(0)), 0.0);
+        assert!((compute_update_progress_ratio(50, Some(100)) - 0.5).abs() < f32::EPSILON);
+        assert_eq!(compute_update_progress_ratio(200, Some(100)), 1.0);
     }
 }
