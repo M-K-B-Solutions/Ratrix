@@ -193,15 +193,15 @@ def validate_windows_installer(root: pathlib.Path) -> None:
         raise ValidationError(f"Missing Windows Inno Setup script: {iss_path}")
     iss_text = iss_path.read_text(encoding="utf-8")
     for tok in (
-        "AppId=dev.ratrix.Ratrix",
+        "AppId=io.github.m_k_b_solutions.Ratrix",
         "PrivilegesRequired=lowest",
         "PrivilegesRequiredOverridesAllowed=dialog",
         r"DefaultDirName={autopf}\Ratrix",
         "CloseApplications=yes",
         "ArchitecturesAllowed=x64compatible",
         "ArchitecturesInstallIn64BitMode=x64compatible",
-        'AppUserModelID: "dev.ratrix.Ratrix"',
-        r"Software\Classes\AppUserModelId\dev.ratrix.Ratrix",
+        'AppUserModelID: "io.github.m_k_b_solutions.Ratrix"',
+        r"Software\Classes\AppUserModelId\io.github.m_k_b_solutions.Ratrix",
         r"Software\Microsoft\Windows\CurrentVersion\Run",
         "OutputBaseFilename=ratrix-{#RatrixTag}-x86_64-windows-setup",
         "skipifsilent",
@@ -215,8 +215,8 @@ def validate_windows_installer(root: pathlib.Path) -> None:
         raise ValidationError("Missing desktop/mod.rs or desktop/windows.rs")
     mod_text = desktop_mod.read_text(encoding="utf-8")
     win_text = desktop_win.read_text(encoding="utf-8")
-    if 'pub const WINDOWS_APP_USER_MODEL_ID: &str = "dev.ratrix.Ratrix";' not in mod_text:
-        raise ValidationError("desktop/mod.rs must define WINDOWS_APP_USER_MODEL_ID = \"dev.ratrix.Ratrix\"")
+    if 'pub const WINDOWS_APP_USER_MODEL_ID: &str = "io.github.m_k_b_solutions.Ratrix";' not in mod_text:
+        raise ValidationError('desktop/mod.rs must define WINDOWS_APP_USER_MODEL_ID = "io.github.m_k_b_solutions.Ratrix"')
     if "resolve_windows_notification_app_id" not in win_text or ".app_id(" not in win_text:
         raise ValidationError("desktop/windows.rs must call .app_id(...) using resolve_windows_notification_app_id")
 
@@ -309,7 +309,7 @@ def run_self_test() -> None:
             passed += 1
 
         bad_aumid_mod = (REPO_ROOT / "crates/ratrix/src/desktop/mod.rs").read_text(encoding="utf-8").replace(
-            '"dev.ratrix.Ratrix"', '"org.wrong.App"'
+            '"io.github.m_k_b_solutions.Ratrix"', '"org.wrong.App"'
         )
         try:
             validate_windows_installer(_make_win_fixture(mod_override=bad_aumid_mod))

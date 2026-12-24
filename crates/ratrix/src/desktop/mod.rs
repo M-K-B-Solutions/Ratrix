@@ -18,7 +18,7 @@ use ratrix_ui::{DesktopBridge, ForegroundTrayInit};
 
 /// Registered Windows `System.AppUserModel.ID` written by `assets/windows/ratrix.iss`.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-pub const WINDOWS_APP_USER_MODEL_ID: &str = "dev.ratrix.Ratrix";
+pub const WINDOWS_APP_USER_MODEL_ID: &str = "io.github.m_k_b_solutions.Ratrix";
 
 /// Returns the registered Windows `AppUserModelID` only when Ratrix was installed via the
 /// Windows installer (which creates the Start Menu shortcut carrying the matching AUMID).
@@ -56,7 +56,7 @@ mod tests {
     fn windows_notification_app_id_only_used_for_registered_installer() {
         assert_eq!(
             resolve_windows_notification_app_id(true),
-            Some("dev.ratrix.Ratrix")
+            Some("io.github.m_k_b_solutions.Ratrix")
         );
         assert_eq!(resolve_windows_notification_app_id(false), None);
     }

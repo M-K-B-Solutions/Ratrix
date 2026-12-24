@@ -73,7 +73,7 @@ pub const GITHUB_LATEST_RELEASE_PAGE_URL: &str =
 /// Inno Setup uninstall registry subkey written by `assets/windows/ratrix.iss`.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub const WINDOWS_INNO_UNINSTALL_SUBKEY: &str =
-    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.ratrix.Ratrix_is1";
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.m_k_b_solutions.Ratrix_is1";
 
 /// Inno Setup uninstaller filename dropped beside `ratrix.exe`.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -138,7 +138,7 @@ impl InstallMethod {
     }
 
     /// Returns `true` only when Ratrix was installed via the Windows Inno Setup installer,
-    /// which creates a Start Menu shortcut carrying `dev.ratrix.Ratrix` as its `AppUserModelID`.
+    /// which creates a Start Menu shortcut carrying `io.github.m_k_b_solutions.Ratrix` as its `AppUserModelID`.
     pub fn uses_registered_windows_aumid(&self) -> bool {
         matches!(self, Self::WindowsInstaller { .. })
     }

@@ -28,7 +28,7 @@
 #endif
 
 [Setup]
-AppId=dev.ratrix.Ratrix
+AppId=io.github.m_k_b_solutions.Ratrix
 AppName=Ratrix
 AppVersion={#RatrixVersion}
 AppVerName=Ratrix {#RatrixVersion}
@@ -76,12 +76,12 @@ Source: "{#RatrixRepoRoot}\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversi
 Source: "{#RatrixRepoRoot}\THIRD_PARTY_LICENSES.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Ratrix"; Filename: "{app}\ratrix.exe"; AppUserModelID: "dev.ratrix.Ratrix"
-Name: "{autodesktop}\Ratrix"; Filename: "{app}\ratrix.exe"; Tasks: desktopicon; AppUserModelID: "dev.ratrix.Ratrix"
+Name: "{autoprograms}\Ratrix"; Filename: "{app}\ratrix.exe"; AppUserModelID: "io.github.m_k_b_solutions.Ratrix"
+Name: "{autodesktop}\Ratrix"; Filename: "{app}\ratrix.exe"; Tasks: desktopicon; AppUserModelID: "io.github.m_k_b_solutions.Ratrix"
 
 [Registry]
-Root: HKA; Subkey: "Software\Classes\AppUserModelId\dev.ratrix.Ratrix"; ValueType: string; ValueName: "DisplayName"; ValueData: "Ratrix"; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\Classes\AppUserModelId\dev.ratrix.Ratrix"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\ratrix.ico"
+Root: HKA; Subkey: "Software\Classes\AppUserModelId\io.github.m_k_b_solutions.Ratrix"; ValueType: string; ValueName: "DisplayName"; ValueData: "Ratrix"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\AppUserModelId\io.github.m_k_b_solutions.Ratrix"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\ratrix.ico"
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Ratrix"; ValueData: """{app}\ratrix.exe"""; Tasks: autostart; Flags: uninsdeletevalue
 
 [Run]

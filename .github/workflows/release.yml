@@ -548,14 +548,14 @@ jobs:
           $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Ratrix.lnk'
           if (-not (Test-Path $shortcut)) { throw "Start Menu shortcut missing: $shortcut" }
 
-          $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.ratrix.Ratrix_is1'
+          $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.m_k_b_solutions.Ratrix_is1'
           if (-not (Test-Path $uninstallKey)) { throw "Uninstall registry key missing: $uninstallKey" }
           $installLoc = (Get-ItemProperty -Path $uninstallKey -Name InstallLocation).InstallLocation.TrimEnd('\')
           if ($installLoc.ToLowerInvariant() -ne $smokeDir.TrimEnd('\').ToLowerInvariant()) {
             throw "Uninstall InstallLocation '$installLoc' != '$smokeDir'"
           }
 
-          $aumidKey = 'HKCU:\Software\Classes\AppUserModelId\dev.ratrix.Ratrix'
+          $aumidKey = 'HKCU:\Software\Classes\AppUserModelId\io.github.m_k_b_solutions.Ratrix'
           if (-not (Test-Path $aumidKey)) { throw "AUMID registry key missing: $aumidKey" }
           $displayName = (Get-ItemProperty -Path $aumidKey -Name DisplayName).DisplayName
           if ($displayName -ne 'Ratrix') { throw "AUMID DisplayName '$displayName' != 'Ratrix'" }
