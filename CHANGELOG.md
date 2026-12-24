@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-12-24
+
+Windows Inno Setup installer with `AppUserModelID` wiring, fail-closed monochrome in-app signed updater, WinGet and SignPath readiness, and `rustc 1.101.0` Clippy compatibility fixes.
+
+### Added
+- **Windows Inno Setup installer & AUMID wiring:** Per-user default (`%LOCALAPPDATA%\Programs\Ratrix`, zero UAC prompt) with optional all-users install, Start Menu / optional Desktop / start-on-login integration, clean Apps & Features uninstaller, `AppUserModelID` toast wiring for installed builds only, accurate installed vs. portable vs. AppImage detection, and `CompanyName` resource parity.
+- **Monochrome in-app signed updater (`Settings -> General`):** Fail-closed Ed25519 (`verify_strict`) + streaming SHA-256 verification against release `SHA256SUMS.txt.sig` with per-hop HTTPS redirect host pinning, live progress/speed/ETA bar, `[CANCEL]` / `[RETRY]`, TOCTOU re-hash before apply, lock-safe relaunch after `_instance_lock` drop (Inno Setup silent relaunch & cross-filesystem-safe atomic AppImage swap with rollback), and zero new external crates.
+- **WinGet & SignPath readiness:** Pure-stdlib WinGet manifest generator (dual `user` / `machine` Inno scopes), secret-gated `winget-releaser` CI job, and `CODE_SIGNING_POLICY.md` / `PRIVACY.md` documentation.
+
+### Fixed
+- **CI & toolchain compatibility:** Fixed `rustc 1.101.0` Clippy `unnecessary_lazy_evaluations` lints in `ratrix-rtc` and `updater.rs`.
+
 ## [0.4.6] - 2026-12-21
 
 - **Special Thanks:** Huge thanks to **Don** ([@STX05](https://github.com/STX05)) for helping implement and test the `v0.4.6` Windows, screenshare, audio, and NVENC/NVDEC fixes.
