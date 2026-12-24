@@ -12,7 +12,7 @@ import tempfile
 
 PACKAGE_IDENTIFIER = "M-K-B-Solutions.Ratrix"
 MANIFEST_VERSION = "1.6.0"
-PRODUCT_CODE = "dev.ratrix.Ratrix_is1"
+PRODUCT_CODE = "io.github.m_k_b_solutions.Ratrix_is1"
 REPO_URL = "https://github.com/M-K-B-Solutions/Ratrix"
 PRIVACY_URL = f"{REPO_URL}/blob/main/PRIVACY.md"
 LICENSE_URL = f"{REPO_URL}/blob/main/LICENSE-MIT"

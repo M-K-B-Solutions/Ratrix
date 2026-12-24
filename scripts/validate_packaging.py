@@ -248,7 +248,7 @@ def validate_winget_and_signing_docs(root: pathlib.Path) -> None:
     gen_text = winget_gen.read_text(encoding="utf-8")
     for tok in (
         "M-K-B-Solutions.Ratrix",
-        "dev.ratrix.Ratrix_is1",
+        "io.github.m_k_b_solutions.Ratrix_is1",
         "ratrix-v{ver}-x86_64-windows-setup.exe",
         "/CURRENTUSER",
         "/ALLUSERS",

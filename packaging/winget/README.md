@@ -1,6 +1,6 @@
 # WinGet Packaging (`M-K-B-Solutions.Ratrix`)
 
-Ratrix publishes dual-scope (`user` default via `/CURRENTUSER`, optional `machine` via `/ALLUSERS`) Inno Setup 6 manifests matching `assets/windows/ratrix.iss` (`AppId=dev.ratrix.Ratrix`, `ProductCode=dev.ratrix.Ratrix_is1`).
+Ratrix publishes dual-scope (`user` default via `/CURRENTUSER`, optional `machine` via `/ALLUSERS`) Inno Setup 6 manifests matching `assets/windows/ratrix.iss` (`AppId=io.github.m_k_b_solutions.Ratrix`, `ProductCode=io.github.m_k_b_solutions.Ratrix_is1`).
 
 ## Initial Submission (`microsoft/winget-pkgs`)
 
