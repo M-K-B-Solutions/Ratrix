@@ -40,6 +40,7 @@ BEGIN
     BEGIN
         BLOCK \"040904B0\"
         BEGIN
+            VALUE \"CompanyName\", \"M-K-B-Solutions\"
             VALUE \"FileDescription\", \"Ratrix\"
             VALUE \"FileVersion\", {display}
             VALUE \"InternalName\", \"ratrix\"
@@ -86,6 +87,7 @@ mod tests {
         assert!(script.starts_with("1 ICON \"D:/a/ratrix/assets/icons/ratrix.ico\"\n"));
         assert!(script.contains("FILEVERSION 0,3,3,0\n"));
         assert!(script.contains("PRODUCTVERSION 0,3,3,0\n"));
+        assert!(script.contains("VALUE \"CompanyName\", \"M-K-B-Solutions\"\n"));
         assert!(script.contains("VALUE \"FileVersion\", \"0.3.3\"\n"));
         assert!(script.contains("VALUE \"ProductVersion\", \"0.3.3\"\n"));
         assert!(script.contains("VALUE \"ProductName\", \"Ratrix\"\n"));

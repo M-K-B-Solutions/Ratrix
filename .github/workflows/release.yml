@@ -439,16 +439,32 @@ jobs:
           if ($info.ProductVersion -ne $expected) { throw "VERSIONINFO ProductVersion '$($info.ProductVersion)' != '$expected'" }
           if ($info.OriginalFilename -ne 'ratrix.exe') { throw "VERSIONINFO OriginalFilename '$($info.OriginalFilename)' != 'ratrix.exe'" }
 
-      # Same naming convention and bundled docs/licenses as the Linux tarball.
-      - name: Package Windows release zip
+      - name: Resolve Windows release version
+        id: version
         run: |
           if ($env:GITHUB_EVENT_NAME -eq 'push') {
-            $version = $env:GITHUB_REF_NAME
+            $tag = $env:GITHUB_REF_NAME
           } else {
             $meta = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
             if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed ($LASTEXITCODE)" }
-            $version = 'v' + ($meta.packages | Where-Object name -eq 'ratrix').version
+            $tag = 'v' + ($meta.packages | Where-Object name -eq 'ratrix').version
           }
+          $semver = $tag -replace '^v', ''
+          if ($semver -notmatch '^(\d+\.\d+\.\d+)') {
+            throw "Unable to derive numeric Windows installer version from '$tag'"
+          }
+          $numeric = "$($Matches[1]).0"
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "semver=$semver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "numeric=$numeric" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Resolved Windows version: tag=$tag semver=$semver numeric=$numeric"
+
+      # Same naming convention and bundled docs/licenses as the Linux tarball.
+      - name: Package Windows release zip
+        env:
+          VERSION: ${{ steps.version.outputs.tag }}
+        run: |
+          $version = $env:VERSION
           $stage = "ratrix-$version-x86_64-pc-windows-msvc"
           $zip = "$stage.zip"
           New-Item -ItemType Directory -Path $stage | Out-Null
@@ -464,11 +480,124 @@ jobs:
           $out = (& (Join-Path $check $stage 'ratrix.exe') --version 2>&1 | Out-String)
           if ($LASTEXITCODE -ne 0 -or $out -notmatch 'ratrix') { throw "packaged ratrix.exe --version failed: $out" }
 
+      - name: Build Windows installer (Inno Setup)
+        env:
+          RATRIX_TAG: ${{ steps.version.outputs.tag }}
+          RATRIX_VERSION: ${{ steps.version.outputs.semver }}
+          RATRIX_VERSION_NUMERIC: ${{ steps.version.outputs.numeric }}
+        run: |
+          function Find-Iscc {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            foreach ($candidate in @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            )) {
+              if ($candidate -and (Test-Path $candidate)) { return $candidate }
+            }
+            return $null
+          }
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed ($LASTEXITCODE)" }
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) { throw "ISCC.exe not found after locating/installing Inno Setup 6" }
+
+          $repoRoot = (Resolve-Path .).Path
+          $exePath = (Resolve-Path .\target\release\ratrix.exe).Path
+          $distDir = Join-Path $repoRoot 'dist'
+          New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+
+          & $iscc `
+            "/DRatrixTag=$env:RATRIX_TAG" `
+            "/DRatrixVersion=$env:RATRIX_VERSION" `
+            "/DRatrixVersionNumeric=$env:RATRIX_VERSION_NUMERIC" `
+            "/DRatrixExePath=$exePath" `
+            "/DRatrixRepoRoot=$repoRoot" `
+            "/DRatrixOutputDir=$distDir" `
+            assets\windows\ratrix.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed ($LASTEXITCODE)" }
+
+          $setupExe = Join-Path $distDir "ratrix-$env:RATRIX_TAG-x86_64-windows-setup.exe"
+          if (-not (Test-Path $setupExe)) { throw "Expected installer not produced: $setupExe" }
+          Write-Host "Built installer: $setupExe"
+
+      - name: Smoke-test Windows installer and uninstaller
+        env:
+          RATRIX_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $setupExe = (Resolve-Path "dist\ratrix-$env:RATRIX_TAG-x86_64-windows-setup.exe").Path
+          $smokeDir = Join-Path $env:RUNNER_TEMP 'ratrix-inno-smoke'
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+
+          $installProc = Start-Process -FilePath $setupExe `
+            -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=$smokeDir") `
+            -Wait -PassThru
+          if ($installProc.ExitCode -ne 0) { throw "Installer exited with code $($installProc.ExitCode)" }
+
+          foreach ($file in 'ratrix.exe', 'ratrix.ico', 'unins000.exe', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD_PARTY_LICENSES.md') {
+            $p = Join-Path $smokeDir $file
+            if (-not (Test-Path $p)) { throw "Installed directory is missing $file ($p)" }
+          }
+
+          $out = (& (Join-Path $smokeDir 'ratrix.exe') --version 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch 'ratrix') { throw "installed ratrix.exe --version failed: $out" }
+
+          $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Ratrix.lnk'
+          if (-not (Test-Path $shortcut)) { throw "Start Menu shortcut missing: $shortcut" }
+
+          $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.m_k_b_solutions.Ratrix_is1'
+          if (-not (Test-Path $uninstallKey)) { throw "Uninstall registry key missing: $uninstallKey" }
+          $installLoc = (Get-ItemProperty -Path $uninstallKey -Name InstallLocation).InstallLocation.TrimEnd('\')
+          if ($installLoc.ToLowerInvariant() -ne $smokeDir.TrimEnd('\').ToLowerInvariant()) {
+            throw "Uninstall InstallLocation '$installLoc' != '$smokeDir'"
+          }
+
+          $aumidKey = 'HKCU:\Software\Classes\AppUserModelId\io.github.m_k_b_solutions.Ratrix'
+          if (-not (Test-Path $aumidKey)) { throw "AUMID registry key missing: $aumidKey" }
+          $displayName = (Get-ItemProperty -Path $aumidKey -Name DisplayName).DisplayName
+          if ($displayName -ne 'Ratrix') { throw "AUMID DisplayName '$displayName' != 'Ratrix'" }
+
+          $uninsExe = Join-Path $smokeDir 'unins000.exe'
+          $uninsProc = Start-Process -FilePath $uninsExe `
+            -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') `
+            -Wait -PassThru
+          if ($uninsProc.ExitCode -ne 0) { throw "Uninstaller exited with code $($uninsProc.ExitCode)" }
+
+          # Inno Setup's uninstaller spawns a temp copy to delete itself; poll until cleanup settles.
+          $deadline = (Get-Date).AddSeconds(30)
+          do {
+            $exeExists = Test-Path (Join-Path $smokeDir 'ratrix.exe')
+            $shortcutExists = Test-Path $shortcut
+            $uninstallExists = Test-Path $uninstallKey
+            $aumidExists = Test-Path $aumidKey
+            if (-not $exeExists -and -not $shortcutExists -and -not $uninstallExists -and -not $aumidExists) {
+              break
+            }
+            Start-Sleep -Milliseconds 500
+          } while ((Get-Date) -lt $deadline)
+
+          if (Test-Path (Join-Path $smokeDir 'ratrix.exe')) { throw "ratrix.exe remained after uninstall" }
+          if (Test-Path $shortcut) { throw "Start Menu shortcut remained after uninstall: $shortcut" }
+          if (Test-Path $uninstallKey) { throw "Uninstall registry key remained after uninstall: $uninstallKey" }
+          if (Test-Path $aumidKey) { throw "AUMID registry key remained after uninstall: $aumidKey" }
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir -ErrorAction SilentlyContinue }
+          Write-Host "Inno Setup install/verify/uninstall smoke test passed."
+
       - name: Upload Windows release zip artifact
         uses: actions/upload-artifact@v6
         with:
           name: ratrix-windows-x86_64
           path: ratrix-*-x86_64-pc-windows-msvc.zip
+          if-no-files-found: error
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ratrix-windows-installer
+          path: dist/ratrix-*-x86_64-windows-setup.exe
           if-no-files-found: error
 
   publish:
@@ -516,12 +645,18 @@ jobs:
           name: ratrix-windows-x86_64
           path: dist
 
+      - name: Download Windows installer artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: ratrix-windows-installer
+          path: dist
+
       - name: Generate SHA256SUMS.txt
         working-directory: dist
         run: |
           set -euo pipefail
           export LC_ALL=C
-          printf '%s\n' ratrix-*.tar.gz Ratrix-*-x86_64.AppImage ratrix_*_amd64.deb ratrix-*.x86_64.rpm ratrix-*-x86_64-pc-windows-msvc.zip \
+          printf '%s\n' ratrix-*.tar.gz Ratrix-*-x86_64.AppImage ratrix_*_amd64.deb ratrix-*.x86_64.rpm ratrix-*-x86_64-pc-windows-msvc.zip ratrix-*-x86_64-windows-setup.exe \
             | sort \
             | xargs -d '\n' sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -546,6 +681,7 @@ jobs:
             dist/ratrix_*_amd64.deb
             dist/ratrix-*.x86_64.rpm
             dist/ratrix-*-x86_64-pc-windows-msvc.zip
+            dist/ratrix-*-x86_64-windows-setup.exe
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -574,6 +710,7 @@ jobs:
             dist/ratrix_*_amd64.deb
             dist/ratrix-*.x86_64.rpm
             dist/ratrix-*-x86_64-pc-windows-msvc.zip
+            dist/ratrix-*-x86_64-windows-setup.exe
             dist/SHA256SUMS.txt
           body_path: ${{ runner.temp }}/release_notes.md
           prerelease: ${{ contains(github.ref_name, '-') }}

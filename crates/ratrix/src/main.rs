@@ -57,7 +57,7 @@ use crate::{
         resolve_store_dir, InstanceLockError, KeyringMediaKeyProvider, OsKeyringSecretStore,
         SessionBootstrap, StoreInstanceLock,
     },
-    updater::start_updater_host,
+    updater::{detect_install_method, start_updater_host},
 };
 
 /// Top-level startup action resolved from process CLI arguments.
@@ -344,9 +344,11 @@ fn main() {
         ui_bridge.send(restore_cmd);
     }
 
-    let (desktop_bridge, foreground_tray_init, desktop_handle) = start_desktop_host(&bg_runtime);
+    let install_method = detect_install_method();
+    let (desktop_bridge, foreground_tray_init, desktop_handle) =
+        start_desktop_host(&bg_runtime, install_method.uses_registered_windows_aumid());
     let (initial_update_status, update_bridge, updater_handle) =
-        start_updater_host(&bg_runtime, store_dir, auto_check_updates);
+        start_updater_host(&bg_runtime, store_dir, auto_check_updates, install_method);
 
     tracing::info!("Launching foreground GPUI shell (Layout A default)");
     ratrix_ui::shell::run_app_with_updater(
