@@ -1377,8 +1377,11 @@ async fn run_signed_download_worker(
         if last_emit.elapsed() >= Duration::from_millis(100) {
             last_emit = Instant::now();
             let elapsed_secs = start.elapsed().as_secs_f64();
-            let bytes_per_sec =
-                (elapsed_secs >= 0.1).then(|| (downloaded_bytes as f64 / elapsed_secs) as u64);
+            let bytes_per_sec = if elapsed_secs >= 0.1 {
+                Some((downloaded_bytes as f64 / elapsed_secs) as u64)
+            } else {
+                None
+            };
             let eta_secs = match (total_bytes, bytes_per_sec) {
                 (Some(total), Some(bps)) if bps > 0 && total >= downloaded_bytes => {
                     Some((total - downloaded_bytes) / bps)
