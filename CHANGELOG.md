@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-24
+
+Windows runtime-loaded NVIDIA NVENC/NVDEC hardware video support and Linux/Windows build and CI reliability guards.
+
+### Added
+- **Windows NVIDIA NVENC/NVDEC hardware video support:** Added a runtime-loaded Win32 dynamic loader (`nvcuda.dll`, `nvcuvid.dll`, `nvEncodeAPI64.dll`) in `webrtc-sys` with zero hard-linked NVIDIA DLL imports so AMD/Intel systems stay 100% compatible, plus Windows release CI CUDA header wiring and PE import verification (`dumpbin /dependents`).
+
+### Fixed
+- **Build & CI reliability:** Tracked `CUDA_HOME` and `CUDA_PATH` in `webrtc-sys/build.rs` to prevent stale non-NVENC cache replays, and added a Linux `readelf -d` `DT_NEEDED` guard to prevent accidental hard links to NVIDIA shared libraries (`libcuda`, `libnvidia-encode`, `libnvcuvid`).
+
 ## [0.4.7] - 2026-12-24
 
 Windows Inno Setup installer with `AppUserModelID` wiring, fail-closed monochrome in-app signed updater, WinGet and SignPath readiness, and `rustc 1.101.0` Clippy compatibility fixes.
