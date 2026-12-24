@@ -70,6 +70,23 @@ pub enum UpdateLaunch {
 pub const GITHUB_LATEST_RELEASE_PAGE_URL: &str =
     "https://github.com/M-K-B-Solutions/Ratrix/releases/latest";
 
+/// Inno Setup uninstall registry subkey written by `assets/windows/ratrix.iss`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub const WINDOWS_INNO_UNINSTALL_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.ratrix.Ratrix_is1";
+
+/// Inno Setup uninstaller filename dropped beside `ratrix.exe`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub const WINDOWS_UNINSTALLER_FILENAME: &str = "unins000.exe";
+
+/// Installation scope for the Windows Inno Setup installer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub enum WindowsInstallScope {
+    PerUser,
+    AllUsers,
+}
+
 /// Detected installation source used to tailor the update command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallMethod {
@@ -85,6 +102,16 @@ pub enum InstallMethod {
     PacmanAur,
     Flatpak,
     Nix,
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    AppImage {
+        path: PathBuf,
+    },
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    WindowsInstaller {
+        scope: WindowsInstallScope,
+    },
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    WindowsPortable,
     StandaloneBinary,
 }
 
@@ -98,8 +125,22 @@ impl InstallMethod {
             Self::PacmanAur => "Pacman / AUR",
             Self::Flatpak => "Flatpak",
             Self::Nix => "Nix",
+            Self::AppImage { .. } => "AppImage",
+            Self::WindowsInstaller {
+                scope: WindowsInstallScope::PerUser,
+            } => "Windows Installer",
+            Self::WindowsInstaller {
+                scope: WindowsInstallScope::AllUsers,
+            } => "Windows Installer (All Users)",
+            Self::WindowsPortable => "Windows Portable",
             Self::StandaloneBinary => "Standalone Binary",
         }
+    }
+
+    /// Returns `true` only when Ratrix was installed via the Windows Inno Setup installer,
+    /// which creates a Start Menu shortcut carrying `dev.ratrix.Ratrix` as its `AppUserModelID`.
+    pub fn uses_registered_windows_aumid(&self) -> bool {
+        matches!(self, Self::WindowsInstaller { .. })
     }
 
     /// Exact shell command to update Ratrix for this installation method.
@@ -110,10 +151,35 @@ impl InstallMethod {
     /// Action taken when the user clicks `[UPDATE]` on `os`.
     pub fn launch_action_for(&self, os: TargetOs) -> UpdateLaunch {
         match (self, os) {
-            (Self::StandaloneBinary, TargetOs::Windows) => {
-                UpdateLaunch::OpenUrl(GITHUB_LATEST_RELEASE_PAGE_URL)
-            }
+            (Self::StandaloneBinary, TargetOs::Windows)
+            | (Self::WindowsInstaller { .. }, _)
+            | (Self::WindowsPortable, _)
+            | (Self::AppImage { .. }, _) => UpdateLaunch::OpenUrl(GITHUB_LATEST_RELEASE_PAGE_URL),
             _ => UpdateLaunch::Terminal(self.update_command_for(os)),
+        }
+    }
+
+    /// Resolves the GitHub Release asset filename matching this install method and OS.
+    ///
+    /// Accepts `"v0.4.7"` or `"0.4.7"` and normalizes to `"v0.4.7"`. Returns `None` for
+    /// invalid/prerelease tags or package-manager/source installs managed outside release assets.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn release_asset_name_for(&self, tag: &str, os: TargetOs) -> Option<String> {
+        let normalized = parse_semver(tag).map(|(ma, mi, pa)| format!("v{ma}.{mi}.{pa}"))?;
+        match (self, os) {
+            (Self::WindowsInstaller { .. }, TargetOs::Windows) => {
+                Some(format!("ratrix-{normalized}-x86_64-windows-setup.exe"))
+            }
+            (Self::WindowsPortable | Self::StandaloneBinary, TargetOs::Windows) => {
+                Some(format!("ratrix-{normalized}-x86_64-pc-windows-msvc.zip"))
+            }
+            (Self::AppImage { .. }, TargetOs::Linux) => {
+                Some(format!("Ratrix-{normalized}-x86_64.AppImage"))
+            }
+            (Self::StandaloneBinary, TargetOs::Linux) => {
+                Some(format!("ratrix-{normalized}-x86_64-linux.tar.gz"))
+            }
+            _ => None,
         }
     }
 
@@ -134,12 +200,15 @@ impl InstallMethod {
             Self::PacmanAur => "yay -Syu ratrix-bin".to_owned(),
             Self::Flatpak => flatpak_update_command(env::var("FLATPAK_ID").ok().as_deref()),
             Self::Nix => "nix profile upgrade ratrix".to_owned(),
+            Self::AppImage { .. } | Self::WindowsInstaller { .. } | Self::WindowsPortable => {
+                GITHUB_LATEST_RELEASE_PAGE_URL.to_owned()
+            }
             Self::StandaloneBinary => match os {
                 TargetOs::Linux => {
                     "curl -fsSL https://raw.githubusercontent.com/M-K-B-Solutions/Ratrix/main/assets/linux/install.sh | bash"
                         .to_owned()
                 }
-                // No installer on Windows: the user downloads the release `.zip`.
+                // Standalone fallback on Windows opens the release page.
                 TargetOs::Windows => GITHUB_LATEST_RELEASE_PAGE_URL.to_owned(),
             },
         }
@@ -261,15 +330,22 @@ pub fn detect_install_method() -> InstallMethod {
     let exe_path = env::current_exe().ok();
     let cur_dir = env::current_dir().ok();
     let flatpak_id = env::var("FLATPAK_ID").ok();
-    detect_install_method_with(
+    let appimage_path = env::var_os("APPIMAGE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    detect_install_method_for_os(
+        TargetOs::current(),
         exe_path.as_deref(),
         cur_dir.as_deref(),
         flatpak_id.as_deref(),
+        appimage_path.as_deref(),
         probe_system_package,
+        probe_windows_installer,
     )
 }
 
-/// Pure, deterministic core of [`detect_install_method`] for unit testing.
+/// Pure, deterministic Linux wrapper around [`detect_install_method_for_os`] for unit testing.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn detect_install_method_with<F>(
     exe_path: Option<&Path>,
     current_dir: Option<&Path>,
@@ -279,28 +355,132 @@ pub fn detect_install_method_with<F>(
 where
     F: Fn(&Path) -> Option<InstallMethod>,
 {
+    detect_install_method_for_os(
+        TargetOs::Linux,
+        exe_path,
+        current_dir,
+        flatpak_id,
+        None,
+        pkg_probe,
+        |_| None,
+    )
+}
+
+/// Pure, deterministic core of [`detect_install_method`] parameterized by OS and probes.
+pub fn detect_install_method_for_os<FL, FW>(
+    os: TargetOs,
+    exe_path: Option<&Path>,
+    current_dir: Option<&Path>,
+    flatpak_id: Option<&str>,
+    appimage_path: Option<&Path>,
+    linux_pkg_probe: FL,
+    windows_installer_probe: FW,
+) -> InstallMethod
+where
+    FL: Fn(&Path) -> Option<InstallMethod>,
+    FW: Fn(&Path) -> Option<WindowsInstallScope>,
+{
     for candidate in [exe_path, current_dir].into_iter().flatten() {
         if let Some(repo_dir) = find_git_cargo_root(candidate) {
             return InstallMethod::GitSource { repo_dir };
         }
     }
 
-    if flatpak_id.is_some_and(|id| !id.trim().is_empty()) {
-        return InstallMethod::Flatpak;
-    }
-
-    if let Some(exe) = exe_path {
-        if exe.starts_with("/nix/store") {
-            return InstallMethod::Nix;
-        }
-        if is_system_install_prefix(exe) {
-            if let Some(pkg) = pkg_probe(exe) {
-                return pkg;
+    match os {
+        TargetOs::Linux => {
+            if flatpak_id.is_some_and(|id| !id.trim().is_empty()) {
+                return InstallMethod::Flatpak;
             }
+            if let Some(path) = appimage_path.filter(|p| !p.as_os_str().is_empty()) {
+                return InstallMethod::AppImage {
+                    path: path.to_path_buf(),
+                };
+            }
+            if let Some(exe) = exe_path {
+                if exe.starts_with("/nix/store") {
+                    return InstallMethod::Nix;
+                }
+                if is_system_install_prefix(exe) {
+                    if let Some(pkg) = linux_pkg_probe(exe) {
+                        return pkg;
+                    }
+                }
+            }
+            InstallMethod::StandaloneBinary
+        }
+        TargetOs::Windows => {
+            if let Some(exe) = exe_path {
+                if let Some(scope) = windows_installer_probe(exe) {
+                    return InstallMethod::WindowsInstaller { scope };
+                }
+            }
+            InstallMethod::WindowsPortable
         }
     }
+}
 
-    InstallMethod::StandaloneBinary
+#[cfg(any(target_os = "windows", test))]
+fn normalize_windows_dir_for_compare(raw: &str) -> String {
+    let mut s = raw.trim().trim_matches('"').to_owned();
+    if let Some(stripped) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/")) {
+        s = stripped.to_owned();
+    }
+    let normalized = s.replace('/', "\\");
+    normalized.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+/// Pure, deterministic Windows Inno Setup installer detection.
+///
+/// Compares the running executable's directory against HKCU/HKLM `InstallLocation` entries first
+/// so a separate portable copy is never misclassified as installed when an installer copy also
+/// exists elsewhere on disk. Falls back to checking for a sibling `unins000.exe`.
+#[cfg(any(target_os = "windows", test))]
+pub fn detect_windows_installer_with(
+    exe_path: Option<&Path>,
+    hkcu_install_loc: Option<&str>,
+    hklm_install_loc: Option<&str>,
+    has_uninstaller_sibling: bool,
+    program_files_dirs: &[&str],
+) -> Option<WindowsInstallScope> {
+    let exe_dir = exe_path.and_then(|p| {
+        let s = p.to_string_lossy();
+        let trimmed = s.trim_end_matches(['\\', '/']);
+        let idx = trimmed.rfind(['\\', '/'])?;
+        Some(trimmed[..idx].to_owned())
+    })?;
+    let exe_norm = normalize_windows_dir_for_compare(&exe_dir);
+    if exe_norm.is_empty() {
+        return None;
+    }
+
+    if hkcu_install_loc
+        .map(normalize_windows_dir_for_compare)
+        .is_some_and(|loc| !loc.is_empty() && loc == exe_norm)
+    {
+        return Some(WindowsInstallScope::PerUser);
+    }
+    if hklm_install_loc
+        .map(normalize_windows_dir_for_compare)
+        .is_some_and(|loc| !loc.is_empty() && loc == exe_norm)
+    {
+        return Some(WindowsInstallScope::AllUsers);
+    }
+    if has_uninstaller_sibling {
+        let under_program_files = program_files_dirs.iter().any(|pf| {
+            let pf_norm = normalize_windows_dir_for_compare(pf);
+            !pf_norm.is_empty()
+                && (exe_norm == pf_norm
+                    || exe_norm
+                        .strip_prefix(&pf_norm)
+                        .is_some_and(|rest| rest.starts_with('\\')))
+        });
+        return Some(if under_program_files {
+            WindowsInstallScope::AllUsers
+        } else {
+            WindowsInstallScope::PerUser
+        });
+    }
+    None
 }
 
 /// Returns `true` only for paths inside system package-manager install prefixes.
@@ -364,6 +544,47 @@ fn probe_system_package(exe: &Path) -> Option<InstallMethod> {
 #[cfg(target_os = "windows")]
 fn probe_system_package(_exe: &Path) -> Option<InstallMethod> {
     None
+}
+
+#[cfg(target_os = "linux")]
+fn probe_windows_installer(_exe: &Path) -> Option<WindowsInstallScope> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_installer(exe: &Path) -> Option<WindowsInstallScope> {
+    use winreg::{
+        enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
+        RegKey,
+    };
+
+    let read_install_location = |hive| -> Option<String> {
+        RegKey::predef(hive)
+            .open_subkey(WINDOWS_INNO_UNINSTALL_SUBKEY)
+            .ok()
+            .and_then(|key| key.get_value::<String, _>("InstallLocation").ok())
+    };
+    let hkcu_loc = read_install_location(HKEY_CURRENT_USER);
+    let hklm_loc = read_install_location(HKEY_LOCAL_MACHINE);
+    let has_uninstaller = exe
+        .parent()
+        .is_some_and(|dir| dir.join(WINDOWS_UNINSTALLER_FILENAME).is_file());
+    let pf = env::var("ProgramFiles").ok();
+    let pf86 = env::var("ProgramFiles(x86)").ok();
+    let mut pf_refs: Vec<&str> = Vec::new();
+    if let Some(v) = pf.as_deref() {
+        pf_refs.push(v);
+    }
+    if let Some(v) = pf86.as_deref() {
+        pf_refs.push(v);
+    }
+    detect_windows_installer_with(
+        Some(exe),
+        hkcu_loc.as_deref(),
+        hklm_loc.as_deref(),
+        has_uninstaller,
+        &pf_refs,
+    )
 }
 
 /// Resolves `$XDG_CACHE_HOME/ratrix/update_check.json` (or platform cache fallback).
@@ -842,9 +1063,9 @@ pub fn start_updater_host(
     bg_runtime: &tokio::runtime::Runtime,
     store_dir: PathBuf,
     auto_check_updates: bool,
+    install_method: InstallMethod,
 ) -> (UpdateUiStatus, UpdateUiBridge, tokio::task::JoinHandle<()>) {
     let current_version = env!("CARGO_PKG_VERSION").to_owned();
-    let install_method = detect_install_method();
     let update_command = install_method.update_command();
     let launch_action = install_method.launch_action_for(TargetOs::current());
     let cache_path = resolve_update_cache_path();
@@ -1449,5 +1670,252 @@ mod tests {
         assert!(win_line.is_ascii(), "Windows prompt must stay ASCII-safe");
         let clean = sanitize_windows_meta("v0.4.2 & calc | %PATH% ^ \"bad\"");
         assert!(!clean.contains('&') && !clean.contains('|') && !clean.contains('%'));
+    }
+
+    #[test]
+    fn detect_windows_installer_matches_registry_and_sibling_without_false_portable_hits() {
+        let pf = [r"C:\Program Files", r"C:\Program Files (x86)"];
+
+        // HKCU match handles trailing backslash, casing differences, and verbatim \\?\ prefix.
+        let per_user_exe = Path::new(r"\\?\C:\Users\Alex\AppData\Local\Programs\Ratrix\ratrix.exe");
+        assert_eq!(
+            detect_windows_installer_with(
+                Some(per_user_exe),
+                Some(r"c:\users\alex\appdata\local\programs\ratrix\"),
+                None,
+                false,
+                &pf,
+            ),
+            Some(WindowsInstallScope::PerUser)
+        );
+
+        // HKLM match resolves to AllUsers.
+        let all_users_exe = Path::new(r"C:\Program Files\Ratrix\ratrix.exe");
+        assert_eq!(
+            detect_windows_installer_with(
+                Some(all_users_exe),
+                None,
+                Some(r"C:\Program Files\Ratrix\"),
+                false,
+                &pf,
+            ),
+            Some(WindowsInstallScope::AllUsers)
+        );
+
+        // Portable copy elsewhere must NOT match an existing HKCU or HKLM install.
+        let portable_exe = Path::new(r"D:\Portable\Ratrix\ratrix.exe");
+        assert_eq!(
+            detect_windows_installer_with(
+                Some(portable_exe),
+                Some(r"C:\Users\Alex\AppData\Local\Programs\Ratrix\"),
+                Some(r"C:\Program Files\Ratrix\"),
+                false,
+                &pf,
+            ),
+            None
+        );
+
+        // Sibling unins000.exe fallback infers scope from Program Files prefix.
+        assert_eq!(
+            detect_windows_installer_with(Some(all_users_exe), None, None, true, &pf),
+            Some(WindowsInstallScope::AllUsers)
+        );
+        assert_eq!(
+            detect_windows_installer_with(
+                Some(Path::new(r"C:\Users\Alex\Custom\Ratrix\ratrix.exe")),
+                None,
+                None,
+                true,
+                &pf,
+            ),
+            Some(WindowsInstallScope::PerUser)
+        );
+    }
+
+    #[test]
+    fn detect_install_method_for_os_covers_windows_and_appimage_precedence() {
+        let dir = TempDir::new().expect("tempdir");
+        fs::create_dir_all(dir.path().join(".git")).expect("create .git");
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"ratrix\"\n",
+        )
+        .expect("write Cargo.toml");
+        let repo_exe = dir.path().join("target/release/ratrix.exe");
+        fs::create_dir_all(repo_exe.parent().expect("parent")).expect("create dir");
+        fs::write(&repo_exe, b"").expect("write exe");
+
+        // GitSource wins on Windows too.
+        assert_eq!(
+            detect_install_method_for_os(
+                TargetOs::Windows,
+                Some(&repo_exe),
+                None,
+                None,
+                None,
+                |_| Some(InstallMethod::Apt),
+                |_| Some(WindowsInstallScope::PerUser),
+            ),
+            InstallMethod::GitSource {
+                repo_dir: dir.path().to_path_buf(),
+            }
+        );
+
+        // Windows installer vs portable.
+        let win_exe = Path::new(r"C:\Users\Alex\AppData\Local\Programs\Ratrix\ratrix.exe");
+        assert_eq!(
+            detect_install_method_for_os(
+                TargetOs::Windows,
+                Some(win_exe),
+                None,
+                None,
+                None,
+                |_| None,
+                |_| Some(WindowsInstallScope::PerUser),
+            ),
+            InstallMethod::WindowsInstaller {
+                scope: WindowsInstallScope::PerUser,
+            }
+        );
+        assert_eq!(
+            detect_install_method_for_os(
+                TargetOs::Windows,
+                Some(win_exe),
+                None,
+                None,
+                None,
+                |_| None,
+                |_| Some(WindowsInstallScope::AllUsers),
+            ),
+            InstallMethod::WindowsInstaller {
+                scope: WindowsInstallScope::AllUsers,
+            }
+        );
+        assert_eq!(
+            detect_install_method_for_os(
+                TargetOs::Windows,
+                Some(win_exe),
+                None,
+                None,
+                None,
+                |_| None,
+                |_| None,
+            ),
+            InstallMethod::WindowsPortable
+        );
+
+        // Linux AppImage detection + Flatpak precedence.
+        let mount_exe = Path::new("/tmp/.mount_Ratrix123/usr/bin/ratrix");
+        let appimage_file = Path::new("/home/user/Applications/Ratrix-v0.4.6-x86_64.AppImage");
+        assert_eq!(
+            detect_install_method_for_os(
+                TargetOs::Linux,
+                Some(mount_exe),
+                None,
+                None,
+                Some(appimage_file),
+                |_| Some(InstallMethod::Apt),
+                |_| Some(WindowsInstallScope::PerUser),
+            ),
+            InstallMethod::AppImage {
+                path: appimage_file.to_path_buf(),
+            }
+        );
+        assert_eq!(
+            detect_install_method_for_os(
+                TargetOs::Linux,
+                Some(mount_exe),
+                None,
+                Some("io.github.m_k_b_solutions.Ratrix"),
+                Some(appimage_file),
+                |_| None,
+                |_| None,
+            ),
+            InstallMethod::Flatpak
+        );
+    }
+
+    #[test]
+    fn release_asset_names_aumid_flag_and_actions_match_install_method() {
+        let per_user = InstallMethod::WindowsInstaller {
+            scope: WindowsInstallScope::PerUser,
+        };
+        let all_users = InstallMethod::WindowsInstaller {
+            scope: WindowsInstallScope::AllUsers,
+        };
+        let portable = InstallMethod::WindowsPortable;
+        let appimage = InstallMethod::AppImage {
+            path: PathBuf::from("/home/user/Ratrix.AppImage"),
+        };
+
+        assert!(per_user.uses_registered_windows_aumid());
+        assert!(all_users.uses_registered_windows_aumid());
+        for method in [
+            &portable,
+            &appimage,
+            &InstallMethod::StandaloneBinary,
+            &InstallMethod::Flatpak,
+            &InstallMethod::Apt,
+            &InstallMethod::GitSource {
+                repo_dir: PathBuf::from("/tmp/repo"),
+            },
+        ] {
+            assert!(!method.uses_registered_windows_aumid(), "{method:?}");
+        }
+
+        assert_eq!(
+            per_user.release_asset_name_for("v0.4.7", TargetOs::Windows),
+            Some("ratrix-v0.4.7-x86_64-windows-setup.exe".to_owned())
+        );
+        assert_eq!(
+            all_users.release_asset_name_for("0.4.7", TargetOs::Windows),
+            Some("ratrix-v0.4.7-x86_64-windows-setup.exe".to_owned())
+        );
+        assert_eq!(
+            portable.release_asset_name_for("v0.4.7", TargetOs::Windows),
+            Some("ratrix-v0.4.7-x86_64-pc-windows-msvc.zip".to_owned())
+        );
+        assert_eq!(
+            InstallMethod::StandaloneBinary.release_asset_name_for("v0.4.7", TargetOs::Windows),
+            Some("ratrix-v0.4.7-x86_64-pc-windows-msvc.zip".to_owned())
+        );
+        assert_eq!(
+            appimage.release_asset_name_for("v0.4.7", TargetOs::Linux),
+            Some("Ratrix-v0.4.7-x86_64.AppImage".to_owned())
+        );
+        assert_eq!(
+            InstallMethod::StandaloneBinary.release_asset_name_for("0.4.7", TargetOs::Linux),
+            Some("ratrix-v0.4.7-x86_64-linux.tar.gz".to_owned())
+        );
+
+        // Reject invalid/prerelease tags and package-manager/source methods.
+        assert_eq!(
+            per_user.release_asset_name_for("v0.4.7-rc.1", TargetOs::Windows),
+            None
+        );
+        assert_eq!(
+            InstallMethod::Apt.release_asset_name_for("v0.4.7", TargetOs::Linux),
+            None
+        );
+
+        // Windows installer, portable, and AppImage never invoke install.sh.
+        for (method, os) in [
+            (&per_user, TargetOs::Windows),
+            (&all_users, TargetOs::Windows),
+            (&portable, TargetOs::Windows),
+            (&appimage, TargetOs::Linux),
+        ] {
+            let cmd = method.update_command_for(os);
+            assert!(!cmd.contains("install.sh"), "{method:?}: {cmd}");
+            assert!(!cmd.contains("| bash"), "{method:?}: {cmd}");
+            assert_eq!(
+                method.launch_action_for(os),
+                UpdateLaunch::OpenUrl(GITHUB_LATEST_RELEASE_PAGE_URL)
+            );
+        }
+        assert_eq!(per_user.label(), "Windows Installer");
+        assert_eq!(all_users.label(), "Windows Installer (All Users)");
+        assert_eq!(portable.label(), "Windows Portable");
+        assert_eq!(appimage.label(), "AppImage");
     }
 }

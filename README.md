@@ -139,9 +139,17 @@ Or download `ratrix-0.4.6-1.x86_64.rpm` from [GitHub Releases](https://github.co
 
 Available starting with `v0.4.0`.
 
+### Windows Installer (Recommended)
+
+1. Download `ratrix-v<version>-x86_64-windows-setup.exe` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
+2. Optionally compare `Get-FileHash <setup.exe>` against the matching line in `SHA256SUMS.txt`.
+3. Run the installer. It installs **per-user by default** (`%LOCALAPPDATA%\Programs\Ratrix`, zero UAC admin prompt), with optional all-users installation, Desktop shortcut, and start-on-login tasks, registered `AppUserModelID` for toast notifications, and a clean **Apps & Features** uninstaller.
+
+### Portable Archive (`.zip`)
+
 1. Download `ratrix-v<version>-x86_64-pc-windows-msvc.zip` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
 2. Optionally compare `Get-FileHash <zip>` against the matching line in `SHA256SUMS.txt`.
-3. Extract the archive and run `ratrix.exe`. There is no installer; to update, quit Ratrix and replace the folder with a newer release.
+3. Extract the archive and run `ratrix.exe`. To update, quit Ratrix and replace the folder with a newer release.
 
 To build locally, install Rust (MSVC toolchain), Visual Studio Build Tools with the C++ workload and Windows SDK, CMake, and NASM, then run:
 

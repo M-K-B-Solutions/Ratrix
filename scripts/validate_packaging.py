@@ -187,11 +187,57 @@ def validate_install_script(root: pathlib.Path) -> None:
         raise ValidationError("release.yml archive/checksum naming no longer matches install.sh")
 
 
+def validate_windows_installer(root: pathlib.Path) -> None:
+    iss_path = root / "assets/windows/ratrix.iss"
+    if not iss_path.is_file():
+        raise ValidationError(f"Missing Windows Inno Setup script: {iss_path}")
+    iss_text = iss_path.read_text(encoding="utf-8")
+    for tok in (
+        "AppId=dev.ratrix.Ratrix",
+        "PrivilegesRequired=lowest",
+        "PrivilegesRequiredOverridesAllowed=dialog",
+        r"DefaultDirName={autopf}\Ratrix",
+        "CloseApplications=yes",
+        "ArchitecturesAllowed=x64compatible",
+        "ArchitecturesInstallIn64BitMode=x64compatible",
+        'AppUserModelID: "dev.ratrix.Ratrix"',
+        r"Software\Classes\AppUserModelId\dev.ratrix.Ratrix",
+        r"Software\Microsoft\Windows\CurrentVersion\Run",
+        "OutputBaseFilename=ratrix-{#RatrixTag}-x86_64-windows-setup",
+        "skipifsilent",
+    ):
+        if tok not in iss_text:
+            raise ValidationError(f"assets/windows/ratrix.iss missing '{tok}'")
+
+    desktop_mod = root / "crates/ratrix/src/desktop/mod.rs"
+    desktop_win = root / "crates/ratrix/src/desktop/windows.rs"
+    if not desktop_mod.is_file() or not desktop_win.is_file():
+        raise ValidationError("Missing desktop/mod.rs or desktop/windows.rs")
+    mod_text = desktop_mod.read_text(encoding="utf-8")
+    win_text = desktop_win.read_text(encoding="utf-8")
+    if 'pub const WINDOWS_APP_USER_MODEL_ID: &str = "dev.ratrix.Ratrix";' not in mod_text:
+        raise ValidationError("desktop/mod.rs must define WINDOWS_APP_USER_MODEL_ID = \"dev.ratrix.Ratrix\"")
+    if "resolve_windows_notification_app_id" not in win_text or ".app_id(" not in win_text:
+        raise ValidationError("desktop/windows.rs must call .app_id(...) using resolve_windows_notification_app_id")
+
+    rel_path = root / ".github/workflows/release.yml"
+    rel_text = rel_path.read_text(encoding="utf-8")
+    if r"assets\windows\ratrix.iss" not in rel_text and "assets/windows/ratrix.iss" not in rel_text:
+        raise ValidationError("release.yml must invoke assets/windows/ratrix.iss")
+    if "ratrix-windows-installer" not in rel_text:
+        raise ValidationError("release.yml missing ratrix-windows-installer artifact")
+    if rel_text.count("ratrix-*-x86_64-windows-setup.exe") < 4:
+        raise ValidationError(
+            "release.yml must include ratrix-*-x86_64-windows-setup.exe in upload, SHA256SUMS.txt, bundle, and release"
+        )
+
+
 def validate_repo(root: pathlib.Path) -> int:
     suites = (
         validate_install_script,
         validate_linux_repos,
         validate_workflows_and_no_snap,
+        validate_windows_installer,
     )
     for check in suites:
         check(root)
@@ -231,6 +277,43 @@ def run_self_test() -> None:
         try:
             check_workflow_no_secrets_in_if(bad_wf, bad_wf_text)
             raise AssertionError("Expected ValidationError for `if:` referencing `secrets.`")
+        except ValidationError:
+            passed += 1
+
+        def _make_win_fixture(iss_override: str | None = None, mod_override: str | None = None) -> pathlib.Path:
+            fx = tmp_path / f"win_fx_{passed}"
+            (fx / "assets/windows").mkdir(parents=True, exist_ok=True)
+            (fx / "crates/ratrix/src/desktop").mkdir(parents=True, exist_ok=True)
+            (fx / ".github/workflows").mkdir(parents=True, exist_ok=True)
+            iss_src = (REPO_ROOT / "assets/windows/ratrix.iss").read_text(encoding="utf-8")
+            mod_src = (REPO_ROOT / "crates/ratrix/src/desktop/mod.rs").read_text(encoding="utf-8")
+            win_src = (REPO_ROOT / "crates/ratrix/src/desktop/windows.rs").read_text(encoding="utf-8")
+            rel_src = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+            (fx / "assets/windows/ratrix.iss").write_text(
+                iss_src if iss_override is None else iss_override, encoding="utf-8"
+            )
+            (fx / "crates/ratrix/src/desktop/mod.rs").write_text(
+                mod_src if mod_override is None else mod_override, encoding="utf-8"
+            )
+            (fx / "crates/ratrix/src/desktop/windows.rs").write_text(win_src, encoding="utf-8")
+            (fx / ".github/workflows/release.yml").write_text(rel_src, encoding="utf-8")
+            return fx
+
+        bad_priv_iss = (REPO_ROOT / "assets/windows/ratrix.iss").read_text(encoding="utf-8").replace(
+            "PrivilegesRequired=lowest", "PrivilegesRequired=admin"
+        )
+        try:
+            validate_windows_installer(_make_win_fixture(iss_override=bad_priv_iss))
+            raise AssertionError("Expected ValidationError for missing PrivilegesRequired=lowest")
+        except ValidationError:
+            passed += 1
+
+        bad_aumid_mod = (REPO_ROOT / "crates/ratrix/src/desktop/mod.rs").read_text(encoding="utf-8").replace(
+            '"dev.ratrix.Ratrix"', '"org.wrong.App"'
+        )
+        try:
+            validate_windows_installer(_make_win_fixture(mod_override=bad_aumid_mod))
+            raise AssertionError("Expected ValidationError for mismatched Windows AppUserModelID")
         except ValidationError:
             passed += 1
 

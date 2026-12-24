@@ -16,9 +16,22 @@ mod windows;
 
 use ratrix_ui::{DesktopBridge, ForegroundTrayInit};
 
+/// Registered Windows `System.AppUserModel.ID` written by `assets/windows/ratrix.iss`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WINDOWS_APP_USER_MODEL_ID: &str = "dev.ratrix.Ratrix";
+
+/// Returns the registered Windows `AppUserModelID` only when Ratrix was installed via the
+/// Windows installer (which creates the Start Menu shortcut carrying the matching AUMID).
+/// Portable and source builds omit `app_id` so Windows does not silently drop toasts.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn resolve_windows_notification_app_id(use_registered_aumid: bool) -> Option<&'static str> {
+    use_registered_aumid.then_some(WINDOWS_APP_USER_MODEL_ID)
+}
+
 /// Starts the platform-native system tray and desktop notification host on `bg_runtime`.
 pub fn start_desktop_host(
     bg_runtime: &tokio::runtime::Runtime,
+    windows_registered_aumid: bool,
 ) -> (
     DesktopBridge,
     Option<ForegroundTrayInit>,
@@ -26,10 +39,25 @@ pub fn start_desktop_host(
 ) {
     #[cfg(target_os = "linux")]
     {
+        let _ = windows_registered_aumid;
         linux::start_linux_host(bg_runtime)
     }
     #[cfg(target_os = "windows")]
     {
-        windows::start_windows_host(bg_runtime)
+        windows::start_windows_host(bg_runtime, windows_registered_aumid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_notification_app_id_only_used_for_registered_installer() {
+        assert_eq!(
+            resolve_windows_notification_app_id(true),
+            Some("dev.ratrix.Ratrix")
+        );
+        assert_eq!(resolve_windows_notification_app_id(false), None);
     }
 }

@@ -69,6 +69,7 @@ fn build_tray_icon(has_unread: bool) -> Result<Icon, tray_icon::BadIcon> {
 
 pub fn start_windows_host(
     bg_runtime: &tokio::runtime::Runtime,
+    use_registered_aumid: bool,
 ) -> (
     DesktopBridge,
     Option<ForegroundTrayInit>,
@@ -169,12 +170,17 @@ pub fn start_windows_host(
                 } => {
                     tokio::task::spawn_blocking(move || {
                         let title = format_notification_title(&sender, &room_name);
-                        if let Err(err) = notify_rust::Notification::new()
+                        let mut notification = notify_rust::Notification::new();
+                        notification
                             .appname("Ratrix")
                             .summary(&title)
-                            .body(&summary)
-                            .show()
-                        {
+                            .body(&summary);
+                        if let Some(app_id) = crate::desktop::resolve_windows_notification_app_id(
+                            use_registered_aumid,
+                        ) {
+                            notification.app_id(app_id);
+                        }
+                        if let Err(err) = notification.show() {
                             tracing::debug!(?err, "Failed to send Windows toast notification");
                         }
                     });
