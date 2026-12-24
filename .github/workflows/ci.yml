@@ -199,7 +199,7 @@ jobs:
           EOF
 
       - name: Verify Python syntax of audit and profiler scripts
-        run: python3 -m py_compile scripts/local_test_stack.py scripts/ratrix_live_audit.py scripts/perf_profile.py scripts/ratrix_mem_probe.py scripts/perf_baseline.py scripts/validate_packaging.py
+        run: python3 -m py_compile scripts/local_test_stack.py scripts/ratrix_live_audit.py scripts/perf_profile.py scripts/ratrix_mem_probe.py scripts/perf_baseline.py scripts/validate_packaging.py packaging/winget/generate_manifests.py
 
       - name: Run Python audit and profiler self-tests
         run: |
@@ -208,6 +208,7 @@ jobs:
           python3 scripts/perf_profile.py --self-test
           python3 scripts/ratrix_mem_probe.py --self-test
           python3 scripts/perf_baseline.py --self-test
+          python3 packaging/winget/generate_manifests.py --self-test
           python3 scripts/validate_packaging.py --self-test
           python3 scripts/validate_packaging.py
 

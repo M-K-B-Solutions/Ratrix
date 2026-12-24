@@ -42,3 +42,10 @@ When reporting, please include:
 2. Steps to reproduce or a minimal proof of concept.
 3. Your Ratrix version/commit, OS/Linux distribution, and desktop session (Wayland/X11).
 4. Any redacted logs (ensure access tokens, recovery keys, and private room IDs are removed).
+
+---
+
+## Related Policies
+
+- [Code Signing Policy](CODE_SIGNING_POLICY.md) — governance, HSM key custody, and SignPath Foundation application status.
+- [Privacy Policy](PRIVACY.md) — network activity disclosure (including the opt-out update check) and local storage summary.

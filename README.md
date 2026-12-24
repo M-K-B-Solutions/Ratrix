@@ -145,6 +145,14 @@ Available starting with `v0.4.0`.
 2. Optionally compare `Get-FileHash <setup.exe>` against the matching line in `SHA256SUMS.txt`.
 3. Run the installer. It installs **per-user by default** (`%LOCALAPPDATA%\Programs\Ratrix`, zero UAC admin prompt), with optional all-users installation, Desktop shortcut, and start-on-login tasks, registered `AppUserModelID` for toast notifications, and a clean **Apps & Features** uninstaller.
 
+### WinGet
+
+Once the initial `v0.4.7` manifest is published to `microsoft/winget-pkgs`:
+
+```powershell
+winget install M-K-B-Solutions.Ratrix
+```
+
 ### Portable Archive (`.zip`)
 
 1. Download `ratrix-v<version>-x86_64-pc-windows-msvc.zip` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
@@ -213,6 +221,8 @@ cargo build --release -p ratrix --locked
 - [Architecture Specification](docs/SPEC.md)
 - [Contributing & Workspace Invariants](CONTRIBUTING.md)
 - [Security Policy & Beta Disclaimer](SECURITY.md)
+- [Code Signing Policy](CODE_SIGNING_POLICY.md)
+- [Privacy Policy](PRIVACY.md)
 - [Changelog](CHANGELOG.md)
 
 Dual-licensed under **`MIT OR Apache-2.0`** ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)). See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for transitive dependency licenses.
