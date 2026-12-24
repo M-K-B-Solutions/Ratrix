@@ -1022,6 +1022,32 @@ pub const fn select_active_top_banner(
     })
 }
 
+/// Live state of an in-app signed update download and verification workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateDownloadStage {
+    #[default]
+    Idle,
+    FetchingManifest,
+    Downloading {
+        asset_name: String,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        bytes_per_sec: Option<u64>,
+        eta_secs: Option<u64>,
+    },
+    VerifyingSignature,
+    VerifyingChecksum,
+    ReadyToApply {
+        asset_name: String,
+        verified_sha256_prefix: String,
+        action_label: String,
+    },
+    Applying,
+    Failed {
+        message: String,
+    },
+}
+
 /// Update status snapshot pushed from `ratrix`'s background updater into `ratrix-ui`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateUiStatus {
@@ -1033,6 +1059,8 @@ pub struct UpdateUiStatus {
     pub available_version: Option<String>,
     pub release_url: Option<String>,
     pub last_check_error: Option<String>,
+    pub supports_in_app_download: bool,
+    pub download_stage: UpdateDownloadStage,
 }
 
 impl Default for UpdateUiStatus {
@@ -1048,6 +1076,8 @@ impl Default for UpdateUiStatus {
             available_version: None,
             release_url: None,
             last_check_error: None,
+            supports_in_app_download: false,
+            download_stage: UpdateDownloadStage::Idle,
         }
     }
 }
@@ -1058,13 +1088,17 @@ pub enum UpdateUiCommand {
     CheckNow,
     SetAutoCheck(bool),
     LaunchTerminalUpdate,
+    StartInAppDownload,
+    CancelInAppDownload,
+    ApplyDownloadedUpdate,
 }
 
 /// Events emitted by `ratrix`'s background updater actor into `ratrix-ui`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateUiEvent {
-    StatusUpdated(UpdateUiStatus),
+    StatusUpdated(Box<UpdateUiStatus>),
     TerminalLaunchResult { launched: bool, command: String },
+    RequestAppQuit,
 }
 
 /// Bounded `flume` bridge between `ratrix`'s background updater and `ratrix-ui`.
@@ -2462,6 +2496,18 @@ impl RatrixShell {
     }
 
     pub fn trigger_update_action(&mut self, cx: &mut Context<Self>) {
+        if self.update_status.supports_in_app_download && self.update_bridge.is_some() {
+            self.active_modal = Some(ActiveModal::Settings);
+            self.settings_tab = SettingsTab::General;
+            if matches!(
+                self.update_status.download_stage,
+                UpdateDownloadStage::Idle | UpdateDownloadStage::Failed { .. }
+            ) {
+                self.send_update_command(UpdateUiCommand::StartInAppDownload);
+            }
+            cx.notify();
+            return;
+        }
         let cmd = self.update_status.update_command.clone();
         cx.write_to_clipboard(ClipboardItem::new_string(cmd));
         if self.update_bridge.is_some() {
@@ -11272,6 +11318,7 @@ pub fn run_app_with_updater(
                 while let Ok(event) = update_evt_rx.recv_async().await {
                     cx.update(|cx| match event {
                         UpdateUiEvent::StatusUpdated(status) => {
+                            let status = *status;
                             let active_window = {
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
                                 coord.update_status = status.clone();
@@ -11299,6 +11346,30 @@ pub fn run_app_with_updater(
                                     });
                                 }
                             }
+                        }
+                        UpdateUiEvent::RequestAppQuit => {
+                            let _ = close_popout_window_internally(cx);
+                            let (active_window, rtc_bridge, desktop_bridge) = {
+                                let coord = cx.global_mut::<ForegroundCoordinator>();
+                                coord.quitting = true;
+                                coord.maybe_emit_perf_state();
+                                (
+                                    coord.active_window,
+                                    coord.rtc_bridge.clone(),
+                                    coord.desktop_bridge.clone(),
+                                )
+                            };
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, window, cx| {
+                                    shell.flush_main_room_draft();
+                                    shell.cancel_main_room_draft();
+                                    shell.clear_gpu_resources(Some(window), cx);
+                                });
+                            }
+                            rtc_bridge.send(RtcViewCommand::Shutdown);
+                            desktop_bridge.send(DesktopCommand::StopRingtone);
+                            desktop_bridge.send(DesktopCommand::Shutdown);
+                            cx.quit();
                         }
                     });
                 }

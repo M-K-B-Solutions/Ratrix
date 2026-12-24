@@ -139,6 +139,8 @@ jobs:
           echo "CUDA_HOME=${RUNNER_TEMP}/cuda-headers" >> "${GITHUB_ENV}"
 
       - name: Build release binary
+        env:
+          RATRIX_RELEASE_PUBLIC_KEY_B64: ${{ vars.RATRIX_RELEASE_PUBLIC_KEY_B64 }}
         run: cargo build --release -p ratrix --locked
 
       - name: Verify dynamic PipeWire pw_init symbol
@@ -411,6 +413,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
+        env:
+          RATRIX_RELEASE_PUBLIC_KEY_B64: ${{ vars.RATRIX_RELEASE_PUBLIC_KEY_B64 }}
         run: cargo build --release -p ratrix --locked
 
       # Release ratrix.exe uses the GUI subsystem (no console). Keep the pipe: piping a GUI-subsystem
@@ -662,6 +666,18 @@ jobs:
           cat SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 
+      - name: Skip Ed25519 checksum signing (RELEASE_ED25519_PRIVATE_KEY unset)
+        env:
+          RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+        if: env.RELEASE_ED25519_PRIVATE_KEY == ''
+        run: echo "Skipping SHA256SUMS.txt.sig generation because RELEASE_ED25519_PRIVATE_KEY is unset."
+
+      - name: Sign SHA256SUMS.txt (Ed25519)
+        env:
+          RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+        if: env.RELEASE_ED25519_PRIVATE_KEY != ''
+        run: python3 packaging/signing/sign_checksums.py --sign dist/SHA256SUMS.txt --out dist/SHA256SUMS.txt.sig
+
       - name: Resolve bundle artifact name
         id: bundle
         env:
@@ -713,6 +729,17 @@ jobs:
             dist/ratrix-*-x86_64-windows-setup.exe
             dist/SHA256SUMS.txt
           body_path: ${{ runner.temp }}/release_notes.md
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          generate_release_notes: false
+
+      - name: Upload SHA256SUMS.txt.sig to GitHub Release
+        env:
+          RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && env.RELEASE_ED25519_PRIVATE_KEY != ''
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/SHA256SUMS.txt.sig
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
           generate_release_notes: false

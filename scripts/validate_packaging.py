@@ -289,6 +289,48 @@ def validate_winget_and_signing_docs(root: pathlib.Path) -> None:
             raise ValidationError(f"release.yml missing '{tok}'")
 
 
+def validate_release_signing(root: pathlib.Path) -> None:
+    sign_script = root / "packaging/signing/sign_checksums.py"
+    if not sign_script.is_file():
+        raise ValidationError(f"Missing Ed25519 signing script: {sign_script}")
+    compile_res = subprocess.run(
+        [sys.executable, "-m", "py_compile", str(sign_script)],
+        capture_output=True,
+        text=True,
+    )
+    if compile_res.returncode != 0:
+        raise ValidationError(
+            f"py_compile failed for {sign_script}: {compile_res.stderr.strip()}"
+        )
+    sign_text = sign_script.read_text(encoding="utf-8")
+    for tok in ("# ratrix-ed25519-v1", "RELEASE_ED25519_PRIVATE_KEY", "-rawin", "--self-test"):
+        if tok not in sign_text:
+            raise ValidationError(f"sign_checksums.py missing '{tok}'")
+
+    verify_rs = root / "crates/ratrix/src/update_verify.rs"
+    if not verify_rs.is_file():
+        raise ValidationError(f"Missing Rust update verifier: {verify_rs}")
+    verify_text = verify_rs.read_text(encoding="utf-8")
+    for tok in (
+        "verify_strict",
+        "SigningKeyNotConfigured",
+        "TRUSTED_RELEASE_HOSTS",
+        "RATRIX_RELEASE_PUBLIC_KEY_B64",
+    ):
+        if tok not in verify_text:
+            raise ValidationError(f"update_verify.rs missing '{tok}'")
+
+    rel_text = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    for tok in (
+        "RELEASE_ED25519_PRIVATE_KEY",
+        "RATRIX_RELEASE_PUBLIC_KEY_B64",
+        "SHA256SUMS.txt.sig",
+        "packaging/signing/sign_checksums.py",
+    ):
+        if tok not in rel_text:
+            raise ValidationError(f"release.yml missing '{tok}'")
+
+
 def validate_repo(root: pathlib.Path) -> int:
     suites = (
         validate_install_script,
@@ -296,6 +338,7 @@ def validate_repo(root: pathlib.Path) -> int:
         validate_workflows_and_no_snap,
         validate_windows_installer,
         validate_winget_and_signing_docs,
+        validate_release_signing,
     )
     for check in suites:
         check(root)
@@ -423,6 +466,42 @@ def run_self_test() -> None:
             f"generate_manifests.py --self-test failed: {winget_selftest.stderr.strip()}"
         )
     passed += 1
+
+    sign_selftest = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "packaging/signing/sign_checksums.py"), "--self-test"],
+        capture_output=True,
+        text=True,
+    )
+    if sign_selftest.returncode != 0:
+        raise ValidationError(
+            f"sign_checksums.py --self-test failed: {sign_selftest.stderr.strip()}"
+        )
+    passed += 1
+
+    with tempfile.TemporaryDirectory() as tmp_sig:
+        fx = pathlib.Path(tmp_sig)
+        (fx / "packaging/signing").mkdir(parents=True, exist_ok=True)
+        (fx / "crates/ratrix/src").mkdir(parents=True, exist_ok=True)
+        (fx / ".github/workflows").mkdir(parents=True, exist_ok=True)
+        (fx / "packaging/signing/sign_checksums.py").write_text(
+            (REPO_ROOT / "packaging/signing/sign_checksums.py").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (fx / "crates/ratrix/src/update_verify.rs").write_text(
+            (REPO_ROOT / "crates/ratrix/src/update_verify.rs")
+            .read_text(encoding="utf-8")
+            .replace("verify_strict", "verify_unchecked"),
+            encoding="utf-8",
+        )
+        (fx / ".github/workflows/release.yml").write_text(
+            (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        try:
+            validate_release_signing(fx)
+            raise AssertionError("Expected ValidationError for missing verify_strict")
+        except ValidationError:
+            passed += 1
 
     if all(shutil.which(t) for t in ("bash", "tar", "sha256sum", "curl", "install")):
         passed += _self_test_install_script_stdin_remote(REPO_ROOT)

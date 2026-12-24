@@ -16,7 +16,9 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+base64.workspace = true
 dirs.workspace = true
+ed25519-dalek.workspace = true
 flume.workspace = true
 getrandom.workspace = true
 ratrix-core = { workspace = true, features = ["sdk"] }
@@ -24,8 +26,10 @@ ratrix-media.workspace = true
 ratrix-rtc.workspace = true
 ratrix-theme.workspace = true
 ratrix-ui.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
