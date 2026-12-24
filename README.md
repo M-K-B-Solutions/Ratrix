@@ -14,7 +14,7 @@
   ![Linux x86_64](https://img.shields.io/badge/Linux-x86__64-0A0A0A?style=flat-square&labelColor=141414)
 </div>
 
-<br />
+# Ratrix
 
 **Ratrix** is an early-stage beta (`v0.4.x`) desktop client for Linux and Windows (`x86_64`) for **Matrix** and **MatrixRTC**, written in Rust on top of [GPUI](https://www.gpui.rs/), [`matrix-sdk`](https://github.com/matrix-org/matrix-rust-sdk), and [`livekit`](https://github.com/livekit/rust-sdks). It is under active development—expect rough edges and breaking changes.
 
