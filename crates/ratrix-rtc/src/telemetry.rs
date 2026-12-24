@@ -256,7 +256,7 @@ impl TelemetryAggregator {
                     .saturating_sub(prev.video_frames_total);
                 let measured_fps = sample
                     .reported_fps
-                    .unwrap_or_else(|| (delta_frames as f64 * 1000.0 / dt_ms as f64) as f32);
+                    .unwrap_or((delta_frames as f64 * 1000.0 / dt_ms as f64) as f32);
 
                 let delta_pkts = sample
                     .packets_received_or_sent_total
@@ -452,7 +452,11 @@ pub fn summarize_latency_us(samples: &mut [u32]) -> Option<LatencySummary> {
 
 /// `total / frames` (e.g. `qp_sum / frames_encoded`), `None` while no frames were counted.
 pub fn per_frame_average(total: f64, frames: u64) -> Option<f64> {
-    (frames > 0).then(|| total / frames as f64)
+    if frames > 0 {
+        Some(total / frames as f64)
+    } else {
+        None
+    }
 }
 
 /// Capture-side window counters (local sharer).
