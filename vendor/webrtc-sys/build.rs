@@ -28,6 +28,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LK_DEBUG_WEBRTC");
     println!("cargo:rerun-if-env-changed=LK_CUSTOM_WEBRTC");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
+    println!("cargo:rerun-if-env-changed=CUDA_PATH");
 
     let mut rust_files = vec![
         "src/peer_connection.rs",
@@ -157,6 +158,39 @@ fn main() {
             //println!("cargo:rustc-link-search=native={}/vaapi-windows/x64/lib", path.display());
             //println!("cargo:rustc-link-lib=dylib=va");
             //println!("cargo:rustc-link-lib=dylib=va_win32");
+
+            if target_arch == "x86_64" {
+                let cuda_include_dir = ["CUDA_HOME", "CUDA_PATH"]
+                    .iter()
+                    .filter_map(|var| env::var_os(var))
+                    .filter(|val| !val.is_empty())
+                    .map(|val| PathBuf::from(val).join("include"))
+                    .find(|inc| inc.join("cuda.h").exists());
+
+                // nvcuda.dll, nvcuvid.dll, and nvEncodeAPI64.dll are loaded
+                // dynamically at runtime; do not link cuda.lib or nvcuvid.lib.
+                if let Some(cuda_include_dir) = cuda_include_dir {
+                    builder
+                        .include(cuda_include_dir)
+                        .include("src/nvidia/NvCodec/include")
+                        .include("src/nvidia/NvCodec/NvCodec")
+                        .file("src/nvidia/NvCodec/NvCodec/NvDecoder/NvDecoder.cpp")
+                        .file("src/nvidia/NvCodec/NvCodec/NvEncoder/NvEncoder.cpp")
+                        .file("src/nvidia/NvCodec/NvCodec/NvEncoder/NvEncoderCuda.cpp")
+                        .file("src/nvidia/h264_encoder_impl.cpp")
+                        .file("src/nvidia/h265_encoder_impl.cpp")
+                        .file("src/nvidia/av1_encoder_impl.cpp")
+                        .file("src/nvidia/h264_decoder_impl.cpp")
+                        .file("src/nvidia/h265_decoder_impl.cpp")
+                        .file("src/nvidia/nvidia_decoder_factory.cpp")
+                        .file("src/nvidia/nvidia_encoder_factory.cpp")
+                        .file("src/nvidia/cuda_context.cpp")
+                        .file("src/nvidia/win_cuda_dynload.cpp")
+                        .define("USE_NVIDIA_VIDEO_CODEC", "1");
+                } else {
+                    println!("cargo:warning=cuda.h not found; building without hardware accelerated video codec support for NVidia GPUs");
+                }
+            }
 
             builder
                 //.include("./vaapi-windows/DirectX-Headers-1.0/include")

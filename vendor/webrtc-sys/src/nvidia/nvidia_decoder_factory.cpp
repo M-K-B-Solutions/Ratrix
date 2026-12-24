@@ -3,11 +3,21 @@
 #include <modules/video_coding/codecs/h264/include/h264.h>
 
 #include <cstdlib>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#include <unistd.h>
+#endif
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unistd.h>
 
 #include "cuda_context.h"
 #include "h264_decoder_impl.h"
@@ -36,10 +46,39 @@ void LogNvdecDisabledByEnv() {
 
 constexpr char kSdpKeyNameCodecImpl[] = "implementation_name";
 constexpr char kCodecName[] = "NvCodec";
+#if defined(_WIN32)
+constexpr char kNvdecRuntimeLibrary[] = "nvcuvid.dll";
+#else
 constexpr char kNvdecRuntimeLibrary[] = "libnvcuvid.so.1";
+#endif
 
 namespace {
 
+#if defined(_WIN32)
+bool CanLoadWindowsLibrary(const char* dll_name, const char* required_symbol) {
+  HMODULE module = LoadLibraryA(dll_name);
+  if (!module) {
+    return false;
+  }
+  const bool ok =
+      !required_symbol || GetProcAddress(module, required_symbol) != nullptr;
+  FreeLibrary(module);
+  return ok;
+}
+
+bool HasNvidiaCudaRuntime() {
+  return CanLoadWindowsLibrary("nvcuda.dll", "cuInit");
+}
+
+bool IsNvdecRuntimeAvailable() {
+  if (!CanLoadWindowsLibrary(kNvdecRuntimeLibrary, "cuvidGetDecoderCaps")) {
+    RTC_LOG(LS_WARNING) << "NVDEC runtime library (" << kNvdecRuntimeLibrary
+                        << ") not found, hardware decoding unavailable.";
+    return false;
+  }
+  return true;
+}
+#else
 // RATRIX PATCH (P08): non-loading filesystem probe. Checks that the NVIDIA
 // control device exists and that `soname` is readable in LD_LIBRARY_PATH or a
 // standard Linux library directory. Never dlopen()s libcuda: its ELF
@@ -106,6 +145,7 @@ bool IsNvdecRuntimeAvailable() {
   }
   return true;
 }
+#endif
 
 // RATRIX PATCH (P08): static Maxwell+/CUDA 11+ decoder format list. Used by
 // the constructor so constructing the factory never initializes CUDA.

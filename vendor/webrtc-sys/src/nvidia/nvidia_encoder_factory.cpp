@@ -18,13 +18,35 @@
 #include "nvEncodeAPI.h"
 #include "rtc_base/logging.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
 #include <unistd.h>
+#endif
 
 namespace webrtc {
 
 namespace {
 
+#if defined(_WIN32)
+bool CanLoadWindowsLibrary(const char* dll_name, const char* required_symbol) {
+  HMODULE module = LoadLibraryA(dll_name);
+  if (!module) {
+    return false;
+  }
+  const bool ok =
+      !required_symbol || GetProcAddress(module, required_symbol) != nullptr;
+  FreeLibrary(module);
+  return ok;
+}
+#else
 // RATRIX PATCH (P08): non-loading filesystem probe. Checks that the NVIDIA
 // control device exists and that `soname` is readable in LD_LIBRARY_PATH or a
 // standard Linux library directory. Never dlopen()s libcuda: its ELF
@@ -78,6 +100,7 @@ bool HasSharedLibraryFile(const char* soname) {
   }
   return false;
 }
+#endif
 
 // RATRIX PATCH (P08): set once the full NVENC hardware + AV1 probe has run.
 std::atomic<bool> g_nvenc_probe_completed{false};
@@ -185,6 +208,27 @@ NvencProbeResult ProbeNvencSupport() {
   // CUDA being available does NOT imply NVENC is present. Compute-only GPUs
   // (H100, A100, etc.) have full CUDA support but no encode hardware.
   // Probe the NVENC library and try to open a session to be sure.
+#if defined(_WIN32)
+#if defined(_WIN64)
+  HMODULE hModule = LoadLibraryA("nvEncodeAPI64.dll");
+  const char* kNvencDllName = "nvEncodeAPI64.dll";
+#else
+  HMODULE hModule = LoadLibraryA("nvEncodeAPI.dll");
+  const char* kNvencDllName = "nvEncodeAPI.dll";
+#endif
+  if (!hModule) {
+    RTC_LOG(LS_WARNING) << "NVENC library (" << kNvencDllName
+                        << ") not found, hardware encoding unavailable.";
+    return result;
+  }
+
+  auto NvEncodeAPIGetMaxSupportedVersion =
+      (NVENCSTATUS(NVENCAPI*)(uint32_t*))GetProcAddress(
+          hModule, "NvEncodeAPIGetMaxSupportedVersion");
+  auto NvEncodeAPICreateInstance =
+      (NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*))GetProcAddress(
+          hModule, "NvEncodeAPICreateInstance");
+#else
   void* hModule = dlopen("libnvidia-encode.so.1", RTLD_LAZY);
   if (!hModule) {
     RTC_LOG(LS_WARNING) << "NVENC library (libnvidia-encode.so.1) not found, "
@@ -198,6 +242,7 @@ NvencProbeResult ProbeNvencSupport() {
   auto NvEncodeAPICreateInstance =
       (NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*))dlsym(
           hModule, "NvEncodeAPICreateInstance");
+#endif
 
   NV_ENCODE_API_FUNCTION_LIST fnList = {NV_ENCODE_API_FUNCTION_LIST_VER};
   CUcontext cuCtx = nullptr;
@@ -278,7 +323,11 @@ NvencProbeResult ProbeNvencSupport() {
   if (cuCtx) {
     cuCtxDestroy(cuCtx);
   }
+#if defined(_WIN32)
+  FreeLibrary(hModule);
+#else
   dlclose(hModule);
+#endif
 
   return result;
 }
@@ -323,10 +372,20 @@ const NvencProbeResult& CachedNvencProbe() {
 }  // namespace
 
 bool NvidiaVideoEncoderFactory::IsRuntimeAvailable() {
+#if defined(_WIN32)
+#if defined(_WIN64)
+  constexpr char kNvencDll[] = "nvEncodeAPI64.dll";
+#else
+  constexpr char kNvencDll[] = "nvEncodeAPI.dll";
+#endif
+  return CanLoadWindowsLibrary("nvcuda.dll", "cuInit") &&
+         CanLoadWindowsLibrary(kNvencDll, "NvEncodeAPICreateInstance");
+#else
   // RATRIX PATCH (P08): non-loading runtime presence check only; no cuInit()
   // and no dlopen() of libcuda/libnvidia-encode.
   return HasSharedLibraryFile("libcuda.so.1") &&
          HasSharedLibraryFile("libnvidia-encode.so.1");
+#endif
 }
 
 bool NvidiaVideoEncoderFactory::IsProbeCompleted() {
