@@ -6,6 +6,7 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -1103,13 +1104,93 @@ pub fn resolve_update_staging_dir() -> PathBuf {
 }
 
 /// Builds silent Inno Setup upgrade flags matching the detected install scope.
+///
+/// Includes `/RATRIX_RELAUNCH` so `assets/windows/ratrix.iss`'s silent relaunch `[Run]` entry
+/// restarts Ratrix only for in-app updates (never for headless CI/admin silent installs).
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub fn windows_installer_silent_args(scope: WindowsInstallScope) -> Vec<&'static str> {
     let scope_flag = match scope {
         WindowsInstallScope::PerUser => "/CURRENTUSER",
         WindowsInstallScope::AllUsers => "/ALLUSERS",
     };
-    vec!["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", scope_flag]
+    vec![
+        "/VERYSILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        scope_flag,
+        "/RATRIX_RELAUNCH",
+    ]
+}
+
+/// Update handoff executed in `main()` strictly AFTER `StoreInstanceLock` is dropped,
+/// preventing the newly launched AppImage or Windows silent installer from racing the old lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostExitUpdateAction {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    LaunchWindowsInstaller {
+        installer_path: PathBuf,
+        expected_sha256: String,
+        scope: WindowsInstallScope,
+    },
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    RelaunchAppImage { appimage_path: PathBuf },
+}
+
+/// Shared slot written by the updater actor before `RequestAppQuit` and consumed after exit.
+pub type PostExitActionSlot = Arc<Mutex<Option<PostExitUpdateAction>>>;
+
+/// Executes the deferred post-exit update handoff after `StoreInstanceLock` has been released.
+pub fn execute_post_exit_action(action: PostExitUpdateAction) {
+    match action {
+        #[cfg(target_os = "windows")]
+        PostExitUpdateAction::LaunchWindowsInstaller {
+            installer_path,
+            expected_sha256,
+            scope,
+        } => {
+            if let Err(err) = verify_file_sha256(&installer_path, &expected_sha256) {
+                tracing::error!(
+                    path = %installer_path.display(),
+                    %err,
+                    "Refusing to launch staged installer after post-exit checksum re-check failed"
+                );
+                return;
+            }
+            let args = windows_installer_silent_args(scope);
+            if let Err(err) =
+                ratrix::startup_env::scrub_injected_env(&mut Command::new(&installer_path))
+                    .args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            {
+                tracing::error!(
+                    path = %installer_path.display(),
+                    %err,
+                    "Failed launching staged Windows installer after exit"
+                );
+            }
+        }
+        #[cfg(target_os = "linux")]
+        PostExitUpdateAction::RelaunchAppImage { appimage_path } => {
+            if let Err(err) =
+                ratrix::startup_env::scrub_injected_env(&mut Command::new(&appimage_path))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            {
+                tracing::error!(
+                    path = %appimage_path.display(),
+                    %err,
+                    "Failed relaunching updated AppImage after exit"
+                );
+            }
+        }
+        #[allow(unreachable_patterns)]
+        _ => {}
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1451,26 +1532,25 @@ async fn run_signed_download_worker(
         .await;
 }
 
-/// Applies a verified staged update and returns `true` when the app should exit gracefully.
+/// Applies a verified staged update and returns an optional post-exit handoff action.
+///
+/// When `Ok(Some(action))` is returned, the caller stores `action` and quits the app so
+/// `main()` drops `StoreInstanceLock` strictly before spawning the installer or new AppImage.
 fn apply_verified_update_sync(
     install_method: &InstallMethod,
     staged: &StagedVerifiedUpdate,
-) -> Result<bool, String> {
+) -> Result<Option<PostExitUpdateAction>, String> {
     // TOCTOU protection: re-verify the staged file digest right before executing/swapping it.
     verify_file_sha256(&staged.staged_path, &staged.expected_sha256).map_err(|e| e.to_string())?;
 
     match install_method {
         #[cfg(target_os = "windows")]
         InstallMethod::WindowsInstaller { scope } => {
-            let args = windows_installer_silent_args(*scope);
-            ratrix::startup_env::scrub_injected_env(&mut Command::new(&staged.staged_path))
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("Failed launching installer: {e}"))?;
-            Ok(true)
+            Ok(Some(PostExitUpdateAction::LaunchWindowsInstaller {
+                installer_path: staged.staged_path.clone(),
+                expected_sha256: staged.expected_sha256.clone(),
+                scope: *scope,
+            }))
         }
         #[cfg(target_os = "windows")]
         InstallMethod::WindowsPortable => {
@@ -1481,7 +1561,7 @@ fn apply_verified_update_sync(
                 .stderr(Stdio::null())
                 .spawn()
                 .map_err(|e| format!("Failed revealing staged archive: {e}"))?;
-            Ok(false)
+            Ok(None)
         }
         #[cfg(target_os = "linux")]
         InstallMethod::AppImage { path } => {
@@ -1495,13 +1575,9 @@ fn apply_verified_update_sync(
 
             let backup_path = path.with_extension("AppImage.bak");
             atomic_swap_with_rollback(path, &staged.staged_path, &backup_path)?;
-            ratrix::startup_env::scrub_injected_env(&mut Command::new(path))
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("Failed relaunching updated AppImage: {e}"))?;
-            Ok(true)
+            Ok(Some(PostExitUpdateAction::RelaunchAppImage {
+                appimage_path: path.clone(),
+            }))
         }
         _ => {
             let _ = atomic_swap_with_rollback;
@@ -1510,27 +1586,70 @@ fn apply_verified_update_sync(
     }
 }
 
-fn cleanup_partial_downloads(staging_root: &Path, tag: Option<&str>) {
-    if let Some(tag) = tag {
-        let dir = staging_root.join(tag);
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().is_some_and(|e| e == "part") {
-                    let _ = fs::remove_file(p);
-                }
+fn remove_part_files_in_dir(dir: &Path) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && p.extension().is_some_and(|e| e == "part") {
+                let _ = fs::remove_file(p);
             }
         }
     }
 }
 
-/// Starts the background update-check actor and returns the initial UI status + bridge.
+fn cleanup_partial_downloads(staging_root: &Path, tag: Option<&str>) {
+    if let Some(tag) = tag {
+        remove_part_files_in_dir(&staging_root.join(tag));
+    } else if let Ok(entries) = fs::read_dir(staging_root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                remove_part_files_in_dir(&p);
+            }
+        }
+    }
+}
+
+/// Ensures any in-flight download task is aborted and stale `.part` files are cleaned up on drop
+/// (covers both graceful channel close and `updater_handle.abort()` during app shutdown).
+struct ActiveDownloadGuard {
+    staging_root: PathBuf,
+    active_download: Option<tokio::task::JoinHandle<()>>,
+    active_download_tag: Option<String>,
+}
+
+impl ActiveDownloadGuard {
+    fn new(staging_root: PathBuf) -> Self {
+        Self {
+            staging_root,
+            active_download: None,
+            active_download_tag: None,
+        }
+    }
+}
+
+impl Drop for ActiveDownloadGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.active_download.take() {
+            prev.abort();
+        }
+        cleanup_partial_downloads(&self.staging_root, None);
+    }
+}
+
+/// Starts the background update-check actor and returns the initial UI status, bridge,
+/// post-exit action slot, and task handle.
 pub fn start_updater_host(
     bg_runtime: &tokio::runtime::Runtime,
     store_dir: PathBuf,
     auto_check_updates: bool,
     install_method: InstallMethod,
-) -> (UpdateUiStatus, UpdateUiBridge, tokio::task::JoinHandle<()>) {
+) -> (
+    UpdateUiStatus,
+    UpdateUiBridge,
+    PostExitActionSlot,
+    tokio::task::JoinHandle<()>,
+) {
     let current_version = env!("CARGO_PKG_VERSION").to_owned();
     let update_command = install_method.update_command();
     let launch_action = install_method.launch_action_for(TargetOs::current());
@@ -1558,14 +1677,15 @@ pub fn start_updater_host(
     let (cmd_tx, cmd_rx) = flume::bounded::<UpdateUiCommand>(16);
     let (evt_tx, evt_rx) = flume::bounded::<UpdateUiEvent>(16);
     let (dl_tx, mut dl_rx) = tokio::sync::mpsc::channel::<DownloadWorkerMsg>(32);
+    let post_exit_slot: PostExitActionSlot = Arc::new(Mutex::new(None));
+    let actor_post_exit_slot = Arc::clone(&post_exit_slot);
 
     let mut actor_status = initial_status.clone();
     let handle = bg_runtime.spawn(async move {
         let mut pending_startup_auto_check = actor_status.auto_check_updates;
         let startup_delay = tokio::time::sleep(AUTO_UPDATE_STARTUP_DELAY);
         tokio::pin!(startup_delay);
-        let mut active_download: Option<tokio::task::JoinHandle<()>> = None;
-        let mut active_download_tag: Option<String> = None;
+        let mut dl_guard = ActiveDownloadGuard::new(staging_root.clone());
         let mut staged_update: Option<StagedVerifiedUpdate> = None;
 
         loop {
@@ -1584,7 +1704,8 @@ pub fn start_updater_host(
                             verified_sha256_prefix,
                             action_label,
                         } => {
-                            active_download = None;
+                            dl_guard.active_download = None;
+                            dl_guard.active_download_tag = None;
                             let asset_name = staged.asset_name.clone();
                             staged_update = Some(staged);
                             actor_status.download_stage = UpdateDownloadStage::ReadyToApply {
@@ -1597,7 +1718,13 @@ pub fn start_updater_host(
                                 .await;
                         }
                         DownloadWorkerMsg::Failed(message) => {
-                            active_download = None;
+                            dl_guard.active_download = None;
+                            let failed_tag = dl_guard.active_download_tag.take();
+                            let root = staging_root.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                cleanup_partial_downloads(&root, failed_tag.as_deref());
+                            })
+                            .await;
                             staged_update = None;
                             actor_status.download_stage = UpdateDownloadStage::Failed { message };
                             let _ = evt_tx
@@ -1680,9 +1807,16 @@ pub fn start_updater_host(
                                 .await;
                         }
                         UpdateUiCommand::StartInAppDownload => {
-                            if let Some(prev) = active_download.take() {
+                            if let Some(prev) = dl_guard.active_download.take() {
                                 prev.abort();
+                                let _ = prev.await;
                             }
+                            dl_guard.active_download_tag = None;
+                            let root_cleanup = staging_root.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                cleanup_partial_downloads(&root_cleanup, None);
+                            })
+                            .await;
                             staged_update = None;
 
                             if !supports_in_app_download {
@@ -1735,7 +1869,7 @@ pub fn start_updater_host(
                                 }
                             };
 
-                            active_download_tag = Some(tag.clone());
+                            dl_guard.active_download_tag = Some(tag.clone());
                             actor_status.download_stage = UpdateDownloadStage::FetchingManifest;
                             let _ = evt_tx
                                 .send_async(UpdateUiEvent::StatusUpdated(Box::new(actor_status.clone())))
@@ -1745,7 +1879,7 @@ pub fn start_updater_host(
                             let label = install_method.apply_action_label().to_owned();
                             let root = staging_root.clone();
                             let worker_tx = dl_tx.clone();
-                            active_download = Some(tokio::spawn(run_signed_download_worker(
+                            dl_guard.active_download = Some(tokio::spawn(run_signed_download_worker(
                                 cv,
                                 tag,
                                 asset_name,
@@ -1756,11 +1890,12 @@ pub fn start_updater_host(
                             )));
                         }
                         UpdateUiCommand::CancelInAppDownload => {
-                            if let Some(prev) = active_download.take() {
+                            if let Some(prev) = dl_guard.active_download.take() {
                                 prev.abort();
+                                let _ = prev.await;
                             }
                             let root = staging_root.clone();
-                            let tag = active_download_tag.take();
+                            let tag = dl_guard.active_download_tag.take();
                             let _ = tokio::task::spawn_blocking(move || {
                                 cleanup_partial_downloads(&root, tag.as_deref());
                             })
@@ -1794,10 +1929,13 @@ pub fn start_updater_host(
                             .await;
 
                             match res {
-                                Ok(Ok(true)) => {
+                                Ok(Ok(Some(action))) => {
+                                    if let Ok(mut slot) = actor_post_exit_slot.lock() {
+                                        *slot = Some(action);
+                                    }
                                     let _ = evt_tx.send_async(UpdateUiEvent::RequestAppQuit).await;
                                 }
-                                Ok(Ok(false)) => {
+                                Ok(Ok(None)) => {
                                     actor_status.download_stage = UpdateDownloadStage::Idle;
                                     let _ = evt_tx
                                         .send_async(UpdateUiEvent::StatusUpdated(Box::new(
@@ -1844,12 +1982,15 @@ pub fn start_updater_host(
                 }
             }
         }
-        if let Some(prev) = active_download.take() {
-            prev.abort();
-        }
+        drop(dl_guard);
     });
 
-    (initial_status, UpdateUiBridge { cmd_tx, evt_rx }, handle)
+    (
+        initial_status,
+        UpdateUiBridge { cmd_tx, evt_rx },
+        post_exit_slot,
+        handle,
+    )
 }
 
 #[cfg(test)]
@@ -2623,7 +2764,8 @@ mod tests {
                 "/VERYSILENT",
                 "/SUPPRESSMSGBOXES",
                 "/NORESTART",
-                "/CURRENTUSER"
+                "/CURRENTUSER",
+                "/RATRIX_RELAUNCH"
             ]
         );
         assert_eq!(
@@ -2632,12 +2774,82 @@ mod tests {
                 "/VERYSILENT",
                 "/SUPPRESSMSGBOXES",
                 "/NORESTART",
-                "/ALLUSERS"
+                "/ALLUSERS",
+                "/RATRIX_RELAUNCH"
             ]
         );
         assert_eq!(
             release_download_url("v0.4.7", "SHA256SUMS.txt.sig"),
             "https://github.com/M-K-B-Solutions/Ratrix/releases/download/v0.4.7/SHA256SUMS.txt.sig"
         );
+    }
+
+    #[test]
+    fn cleanup_partial_downloads_sweeps_single_tag_and_all_tags_without_touching_finalized() {
+        let dir = TempDir::new().expect("tempdir");
+        let v1_dir = dir.path().join("v0.4.7");
+        let v2_dir = dir.path().join("v0.4.8");
+        fs::create_dir_all(&v1_dir).expect("mkdir v1");
+        fs::create_dir_all(&v2_dir).expect("mkdir v2");
+
+        let v1_part = v1_dir.join("ratrix.AppImage.part");
+        let v1_final = v1_dir.join("ratrix.AppImage");
+        let v2_part = v2_dir.join("ratrix.AppImage.part");
+        let v2_final = v2_dir.join("ratrix.AppImage");
+        fs::write(&v1_part, b"partial-1").expect("write");
+        fs::write(&v1_final, b"final-1").expect("write");
+        fs::write(&v2_part, b"partial-2").expect("write");
+        fs::write(&v2_final, b"final-2").expect("write");
+
+        cleanup_partial_downloads(dir.path(), Some("v0.4.7"));
+        assert!(!v1_part.exists());
+        assert!(v1_final.exists());
+        assert!(v2_part.exists());
+
+        cleanup_partial_downloads(dir.path(), None);
+        assert!(!v2_part.exists());
+        assert!(v1_final.exists());
+        assert!(v2_final.exists());
+
+        // ActiveDownloadGuard sweeps stale .part files on drop (covers actor shutdown/abort).
+        let v3_dir = dir.path().join("v0.4.9");
+        fs::create_dir_all(&v3_dir).expect("mkdir v3");
+        let v3_part = v3_dir.join("setup.exe.part");
+        fs::write(&v3_part, b"partial-3").expect("write");
+        drop(ActiveDownloadGuard::new(dir.path().to_path_buf()));
+        assert!(!v3_part.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_verified_appimage_defers_relaunch_until_post_exit_action() {
+        let dir = TempDir::new().expect("tempdir");
+        let target = dir.path().join("Ratrix.AppImage");
+        let staged_path = dir.path().join("staged.AppImage");
+        fs::write(&target, b"old-appimage").expect("write old");
+        let payload = b"not-an-elf-sentinel";
+        fs::write(&staged_path, payload).expect("write staged");
+        let expected_sha256 = ratrix::update_verify::sha256_file_hex(&staged_path).expect("sha");
+
+        let staged = StagedVerifiedUpdate {
+            asset_name: "ratrix-v0.4.7-x86_64.AppImage".to_owned(),
+            staged_path,
+            expected_sha256,
+        };
+        let action = apply_verified_update_sync(
+            &InstallMethod::AppImage {
+                path: target.clone(),
+            },
+            &staged,
+        )
+        .expect("swap should succeed without attempting to exec sentinel bytes");
+
+        assert_eq!(
+            action,
+            Some(PostExitUpdateAction::RelaunchAppImage {
+                appimage_path: target.clone()
+            })
+        );
+        assert_eq!(fs::read(&target).expect("read swapped"), payload);
     }
 }

@@ -4,8 +4,8 @@
 use std::{
     fmt,
     fs::{self, File},
-    io::{BufReader, Read},
-    path::Path,
+    io::{self, BufReader, Read},
+    path::{Path, PathBuf},
 };
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -229,24 +229,110 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<String, Upd
     }
 }
 
+fn build_same_dir_stage_path(target: &Path) -> PathBuf {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ratrix");
+    parent.join(format!(".{file_name}.ratrix-stage.{}", std::process::id()))
+}
+
+fn copy_file_synced_with_permissions(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut reader = File::open(src)?;
+    let perms = reader.metadata()?.permissions();
+    let mut writer = File::create(dst)?;
+    if let Err(err) = io::copy(&mut reader, &mut writer).and_then(|_| writer.sync_all()) {
+        drop(writer);
+        let _ = fs::remove_file(dst);
+        return Err(err);
+    }
+    drop(writer);
+    if let Err(err) = fs::set_permissions(dst, perms) {
+        let _ = fs::remove_file(dst);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Replaces `target` with `staged_new`, keeping `backup_path` to roll back on rename failure.
+///
+/// Always stages `staged_new` into `target`'s parent directory before modifying `target`,
+/// falling back to a synced permission-preserving copy when `staged_new` lives on a different
+/// filesystem (`io::ErrorKind::CrossesDevices` / `EXDEV`).
 pub fn atomic_swap_with_rollback(
     target: &Path,
     staged_new: &Path,
     backup_path: &Path,
 ) -> Result<(), String> {
+    atomic_swap_with_rollback_with_rename(target, staged_new, backup_path, |src, dst| {
+        fs::rename(src, dst)
+    })
+}
+
+fn atomic_swap_with_rollback_with_rename<F>(
+    target: &Path,
+    staged_new: &Path,
+    backup_path: &Path,
+    mut rename_fn: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    if !staged_new.is_file() {
+        return Err(format!(
+            "Staged update file does not exist: {}",
+            staged_new.display()
+        ));
+    }
+
+    let same_dir_stage = build_same_dir_stage_path(target);
+    if same_dir_stage.exists() {
+        let _ = fs::remove_file(&same_dir_stage);
+    }
+
+    let copied_cross_device = match rename_fn(staged_new, &same_dir_stage) {
+        Ok(()) => false,
+        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+            copy_file_synced_with_permissions(staged_new, &same_dir_stage).map_err(|e| {
+                format!(
+                    "Failed copying cross-device update into {}: {e}",
+                    same_dir_stage.display()
+                )
+            })?;
+            true
+        }
+        Err(err) => {
+            return Err(format!(
+                "Failed staging update beside {}: {err}",
+                target.display()
+            ));
+        }
+    };
+
     let had_target = target.exists();
     if had_target {
         if backup_path.exists() {
             let _ = fs::remove_file(backup_path);
         }
-        fs::rename(target, backup_path)
-            .map_err(|e| format!("Failed backing up {}: {e}", target.display()))?;
+        if let Err(err) = rename_fn(target, backup_path) {
+            if !copied_cross_device {
+                let _ = fs::rename(&same_dir_stage, staged_new);
+            } else {
+                let _ = fs::remove_file(&same_dir_stage);
+            }
+            return Err(format!("Failed backing up {}: {err}", target.display()));
+        }
     }
 
-    if let Err(err) = fs::rename(staged_new, target) {
+    if let Err(err) = rename_fn(&same_dir_stage, target) {
         if had_target && backup_path.exists() {
             let _ = fs::rename(backup_path, target);
+        }
+        if !copied_cross_device {
+            let _ = fs::rename(&same_dir_stage, staged_new);
+        } else {
+            let _ = fs::remove_file(&same_dir_stage);
         }
         return Err(format!(
             "Failed moving update into {}: {err}",
@@ -256,6 +342,9 @@ pub fn atomic_swap_with_rollback(
 
     if had_target {
         let _ = fs::remove_file(backup_path);
+    }
+    if copied_cross_device {
+        let _ = fs::remove_file(staged_new);
     }
     Ok(())
 }
@@ -445,5 +534,69 @@ mod tests {
         assert!(atomic_swap_with_rollback(&target, &missing, &backup).is_err());
         assert_eq!(fs::read(&target).expect("restored target"), b"new-binary");
         assert!(!backup.exists(), "backup should be restored back to target");
+    }
+
+    #[test]
+    fn atomic_swap_with_rollback_falls_back_to_same_dir_copy_on_cross_device() {
+        let stage_dir = TempDir::new().expect("stage tempdir");
+        let target_dir = TempDir::new().expect("target tempdir");
+        let target = target_dir.path().join("Ratrix.AppImage");
+        let staged = stage_dir.path().join("Ratrix.new");
+        let backup = target_dir.path().join("Ratrix.bak");
+
+        fs::write(&target, b"old-appimage").expect("write old");
+        fs::write(&staged, b"new-appimage").expect("write new");
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&staged).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&staged, perms).expect("chmod");
+        }
+
+        let stage_path_copy = staged.clone();
+        atomic_swap_with_rollback_with_rename(&target, &staged, &backup, |src, dst| {
+            if src == stage_path_copy {
+                Err(io::Error::from(io::ErrorKind::CrossesDevices))
+            } else {
+                fs::rename(src, dst)
+            }
+        })
+        .expect("cross-device swap should succeed via same-dir copy");
+
+        assert_eq!(fs::read(&target).expect("read target"), b"new-appimage");
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "executable mode must be preserved across copy");
+        }
+        assert!(!staged.exists(), "staged source should be cleaned up");
+        assert!(!backup.exists(), "backup should be cleaned up");
+        assert!(!build_same_dir_stage_path(&target).exists());
+    }
+
+    #[test]
+    fn atomic_swap_with_rollback_restores_backup_when_final_rename_fails() {
+        let dir = TempDir::new().expect("tempdir");
+        let target = dir.path().join("Ratrix.AppImage");
+        let staged = dir.path().join("Ratrix.new");
+        let backup = dir.path().join("Ratrix.bak");
+
+        fs::write(&target, b"old-binary").expect("write old");
+        fs::write(&staged, b"new-binary").expect("write new");
+
+        let target_copy = target.clone();
+        let res = atomic_swap_with_rollback_with_rename(&target, &staged, &backup, |src, dst| {
+            if dst == target_copy {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                fs::rename(src, dst)
+            }
+        });
+        assert!(res.is_err());
+        assert_eq!(fs::read(&target).expect("restored target"), b"old-binary");
+        assert!(staged.exists(), "staged file should be restored on failure");
+        assert!(!backup.exists(), "backup should be restored to target");
     }
 }

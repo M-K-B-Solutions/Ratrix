@@ -205,6 +205,9 @@ def validate_windows_installer(root: pathlib.Path) -> None:
         r"Software\Microsoft\Windows\CurrentVersion\Run",
         "OutputBaseFilename=ratrix-{#RatrixTag}-x86_64-windows-setup",
         "skipifsilent",
+        "/RATRIX_RELAUNCH",
+        "ShouldRelaunchAfterSilentUpdate",
+        "runasoriginaluser",
     ):
         if tok not in iss_text:
             raise ValidationError(f"assets/windows/ratrix.iss missing '{tok}'")

@@ -774,7 +774,7 @@ fn render_updates_about_section(shell: &RatrixShell, cx: &mut Context<RatrixShel
                     UpdateDownloadStage::VerifyingSignature => (
                         "Verifying Ed25519 signature...".to_owned(),
                         String::new(),
-                        1.0,
+                        0.0,
                     ),
                     UpdateDownloadStage::VerifyingChecksum => (
                         "Verifying SHA-256 checksum...".to_owned(),

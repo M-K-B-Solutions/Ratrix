@@ -86,3 +86,22 @@ Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: s
 
 [Run]
 Filename: "{app}\ratrix.exe"; Description: "{cm:LaunchProgram,Ratrix}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\ratrix.exe"; Flags: nowait runasoriginaluser; Check: ShouldRelaunchAfterSilentUpdate
+
+[Code]
+function ShouldRelaunchAfterSilentUpdate: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if not WizardSilent then
+    Exit;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), '/RATRIX_RELAUNCH') = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;

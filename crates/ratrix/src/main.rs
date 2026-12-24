@@ -237,7 +237,7 @@ fn main() {
 
     // Hold an exclusive per-store-directory lock for the full lifetime of `main()` before any
     // keyring probe, SQLite store init, or background worker touches the store.
-    let _instance_lock = match StoreInstanceLock::acquire(&store_dir) {
+    let instance_lock = match StoreInstanceLock::acquire(&store_dir) {
         Ok(lock) => lock,
         Err(err @ InstanceLockError::AlreadyRunning) => {
             tracing::error!(%err, store_dir = %store_dir.display(), "Store directory is already in use");
@@ -347,7 +347,7 @@ fn main() {
     let install_method = detect_install_method();
     let (desktop_bridge, foreground_tray_init, desktop_handle) =
         start_desktop_host(&bg_runtime, install_method.uses_registered_windows_aumid());
-    let (initial_update_status, update_bridge, updater_handle) =
+    let (initial_update_status, update_bridge, post_exit_update_slot, updater_handle) =
         start_updater_host(&bg_runtime, store_dir, auto_check_updates, install_method);
 
     tracing::info!("Launching foreground GPUI shell (Layout A default)");
@@ -439,6 +439,18 @@ fn main() {
     // lingering spawn_blocking thread cannot stall process exit.
     drop(matrix_backend);
     bg_runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+
+    // Release the per-store instance lock strictly BEFORE spawning the updated AppImage or
+    // Windows silent installer, so the relaunched process never hits StoreInstanceLock contention.
+    drop(instance_lock);
+
+    if let Some(action) = post_exit_update_slot
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+    {
+        updater::execute_post_exit_action(action);
+    }
 }
 
 /// Pure `.rc` renderer shared with `build.rs`, compiled here only so its unit tests run.
