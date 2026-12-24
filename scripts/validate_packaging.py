@@ -232,12 +232,70 @@ def validate_windows_installer(root: pathlib.Path) -> None:
         )
 
 
+def validate_winget_and_signing_docs(root: pathlib.Path) -> None:
+    winget_gen = root / "packaging/winget/generate_manifests.py"
+    if not winget_gen.is_file():
+        raise ValidationError(f"Missing WinGet manifest generator: {winget_gen}")
+    compile_res = subprocess.run(
+        [sys.executable, "-m", "py_compile", str(winget_gen)],
+        capture_output=True,
+        text=True,
+    )
+    if compile_res.returncode != 0:
+        raise ValidationError(
+            f"py_compile failed for {winget_gen}: {compile_res.stderr.strip()}"
+        )
+    gen_text = winget_gen.read_text(encoding="utf-8")
+    for tok in (
+        "M-K-B-Solutions.Ratrix",
+        "io.github.m_k_b_solutions.Ratrix_is1",
+        "ratrix-v{ver}-x86_64-windows-setup.exe",
+        "/CURRENTUSER",
+        "/ALLUSERS",
+    ):
+        if tok not in gen_text:
+            raise ValidationError(f"generate_manifests.py missing '{tok}'")
+
+    signing_policy = root / "CODE_SIGNING_POLICY.md"
+    if not signing_policy.is_file():
+        raise ValidationError(f"Missing code signing policy: {signing_policy}")
+    signing_text = signing_policy.read_text(encoding="utf-8")
+    for tok in ("SignPath", "Approvers", "Committers", "HSM", "MFA", "PRIVACY.md", "ratrix.exe"):
+        if tok not in signing_text:
+            raise ValidationError(f"CODE_SIGNING_POLICY.md missing '{tok}'")
+
+    privacy_doc = root / "PRIVACY.md"
+    if not privacy_doc.is_file():
+        raise ValidationError(f"Missing privacy policy: {privacy_doc}")
+    privacy_text = privacy_doc.read_text(encoding="utf-8")
+    for tok in (
+        "telemetry",
+        "api.github.com/repos/M-K-B-Solutions/Ratrix/releases/latest",
+        "auto_check_updates",
+        "Settings -> General",
+    ):
+        if tok not in privacy_text:
+            raise ValidationError(f"PRIVACY.md missing '{tok}'")
+
+    rel_path = root / ".github/workflows/release.yml"
+    rel_text = rel_path.read_text(encoding="utf-8")
+    for tok in (
+        "publish-winget",
+        "vedantmgoyal9/winget-releaser@v2",
+        "M-K-B-Solutions.Ratrix",
+        "env.WINGET_TOKEN != ''",
+    ):
+        if tok not in rel_text:
+            raise ValidationError(f"release.yml missing '{tok}'")
+
+
 def validate_repo(root: pathlib.Path) -> int:
     suites = (
         validate_install_script,
         validate_linux_repos,
         validate_workflows_and_no_snap,
         validate_windows_installer,
+        validate_winget_and_signing_docs,
     )
     for check in suites:
         check(root)
@@ -316,6 +374,55 @@ def run_self_test() -> None:
             raise AssertionError("Expected ValidationError for mismatched Windows AppUserModelID")
         except ValidationError:
             passed += 1
+
+        def _make_winget_fixture(
+            signing_override: str | None = None, privacy_override: str | None = None
+        ) -> pathlib.Path:
+            fx = tmp_path / f"winget_fx_{passed}"
+            (fx / "packaging/winget").mkdir(parents=True, exist_ok=True)
+            (fx / ".github/workflows").mkdir(parents=True, exist_ok=True)
+            gen_src = (REPO_ROOT / "packaging/winget/generate_manifests.py").read_text(encoding="utf-8")
+            sig_src = (REPO_ROOT / "CODE_SIGNING_POLICY.md").read_text(encoding="utf-8")
+            prv_src = (REPO_ROOT / "PRIVACY.md").read_text(encoding="utf-8")
+            rel_src = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+            (fx / "packaging/winget/generate_manifests.py").write_text(gen_src, encoding="utf-8")
+            (fx / "CODE_SIGNING_POLICY.md").write_text(
+                sig_src if signing_override is None else signing_override, encoding="utf-8"
+            )
+            (fx / "PRIVACY.md").write_text(
+                prv_src if privacy_override is None else privacy_override, encoding="utf-8"
+            )
+            (fx / ".github/workflows/release.yml").write_text(rel_src, encoding="utf-8")
+            return fx
+
+        bad_privacy = (REPO_ROOT / "PRIVACY.md").read_text(encoding="utf-8").replace(
+            "auto_check_updates", "removed_flag"
+        )
+        try:
+            validate_winget_and_signing_docs(_make_winget_fixture(privacy_override=bad_privacy))
+            raise AssertionError("Expected ValidationError for missing auto_check_updates disclosure")
+        except ValidationError:
+            passed += 1
+
+        bad_signing = (REPO_ROOT / "CODE_SIGNING_POLICY.md").read_text(encoding="utf-8").replace(
+            "Approvers", "Signers"
+        )
+        try:
+            validate_winget_and_signing_docs(_make_winget_fixture(signing_override=bad_signing))
+            raise AssertionError("Expected ValidationError for missing Approvers section")
+        except ValidationError:
+            passed += 1
+
+    winget_selftest = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "packaging/winget/generate_manifests.py"), "--self-test"],
+        capture_output=True,
+        text=True,
+    )
+    if winget_selftest.returncode != 0:
+        raise ValidationError(
+            f"generate_manifests.py --self-test failed: {winget_selftest.stderr.strip()}"
+        )
+    passed += 1
 
     if all(shutil.which(t) for t in ("bash", "tar", "sha256sum", "curl", "install")):
         passed += _self_test_install_script_stdin_remote(REPO_ROOT)
