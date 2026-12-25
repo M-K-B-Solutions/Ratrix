@@ -16,7 +16,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.4.10"
+version = "0.4.11"
 edition = "2021"
 description = "Pure-Rust, monochrome Matrix & MatrixRTC desktop client built with GPUI."
 repository = "https://github.com/M-K-B-Solutions/Ratrix"

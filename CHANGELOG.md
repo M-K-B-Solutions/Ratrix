@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.11] - 2026-12-25
+
+Windows Media Foundation H.264 hardware encoder and media pipeline hardening, screenshare encode offload with SIMD scaling and remote viewport reporting, post-ring AEC3 alignment with PipeWire 2048-quantum and stereo-fold parity, Windows 10 loopback banner, and pre-redesign modularization.
+
+### Added
+- **Windows Media Foundation H.264 Hardware Encoder & Media Pipeline (`4fe04f2`):** Added lazy-loaded (`LoadLibraryA("mfplat.dll")`, zero static `.lib` / vendor DLL links, P08 lazy init preserved) Windows Media Foundation H.264 hardware encoder for Intel QSV & AMD VCN below NVENC priority, with H.264-only reconciliation and exact-match backend selection; wrapped hardware video encoders in `CreateVideoEncoderSoftwareFallbackWrapper(..., false)` for seamless runtime recovery to OpenH264; added VA-API mid-GOP dynamic rate control (`VAEncMiscParameterRateControl` + `VAEncMiscParameterFrameRate`, `reset = 0`) and fixed sequence `time_scale`; raised WebRTC APM internal processing rate to `48000 Hz` with strict FFI buffer/pointer/channel bounds guards.
+- **Win10 Loopback Degraded-Audio Banner (`46ee56e`):** Surfaced a persistent degraded-audio banner on Windows 10 `< 20348` full-system loopback fallback.
+
+### Changed
+- **Screenshare Encode Offload, SIMD Scaling & Viewport Reporting (`0891d52`):** Moved screenshare color conversion and `NativeVideoSource::capture_frame` off Tokio async workers onto a dedicated `ratrix-screen-encode` OS thread; replaced scalar `downsample_bgra_bilinear` with SIMD `yuv_helper::argb_to_i420` + `I420Buffer::scale`; moved `MonotonicFrameTimestamper` pre-conversion to eliminate conversion-latency BWE jitter; enabled live in-place resolution/FPS updates without capture/track restart; added debounced (300 ms, 64 px quantized) remote viewport dimension/visibility reporting aggregated across main window and pop-out (`adaptive_stream` kept `false`).
+- **Post-Ring AEC3 Alignment & PipeWire 2048-Quantum / Stereo-Fold Parity (`46ee56e`):** Moved main playback AEC3 reverse tap into the post-mute hardware callback alongside soundboard with a lock-free dynamic `AecDelayEstimator` feeding `set_stream_delay_ms` (zero `pw_stream_get_time`); raised PipeWire playback chunk cap to `4096` frames with sawtooth-free large-quantum priming; hardened `AppAudioIdentity` re-acquisition across PID changes (Wine/Proton/Electron); brought `SmartStereoToMonoFolder` 0 dB parity to Linux PipeWire capture for single-sided USB interfaces.
+- **Pre-Redesign Modularization (`2174768`, `eedd270`):** Zero-behavior-change split of `ratrix-ui` (`updater_bridge.rs`, `shell/`, `layouts/shared/`, `modals/settings_modal/`) and `crates/ratrix/src/rtc_host/` into focused submodules.
+
 ## [0.4.10] - 2026-12-25
 
 Image hover action bars and zoomable Image Lightbox, smart read receipts, Space invite search modal, Linux desktop identity / X11 `WM_CLASS` alignment, and voice DSP / auto-VAD / always-on ear protection improvements.
