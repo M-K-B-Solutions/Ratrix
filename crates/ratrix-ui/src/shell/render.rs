@@ -195,28 +195,44 @@ impl Render for RatrixShell {
         let loading_toast = self.state.active_loading_toast();
         let update_toast = self.toasts_and_updates.update_toast.clone();
         let update_banner = if is_logged_in {
-            self.toasts_and_updates
-                .update_status
-                .available_version
-                .as_ref()
-                .filter(|v| {
-                    self.toasts_and_updates
-                        .update_banner_dismissed_version
-                        .as_deref()
-                        != Some(v.as_str())
-                })
-                .cloned()
-                .map(|ver| {
-                    let release_url = self
-                        .toasts_and_updates
-                        .update_status
-                        .release_url
-                        .clone()
-                        .unwrap_or_else(|| {
-                            format!("https://github.com/M-K-B-Solutions/Ratrix/releases/tag/{ver}")
-                        });
-                    (ver, release_url)
-                })
+            if let UpdateDownloadStage::InstalledPendingRestart { ref version } =
+                self.toasts_and_updates.update_status.download_stage
+            {
+                let release_url = self
+                    .toasts_and_updates
+                    .update_status
+                    .release_url
+                    .clone()
+                    .unwrap_or_else(|| {
+                        format!("https://github.com/M-K-B-Solutions/Ratrix/releases/tag/{version}")
+                    });
+                Some((version.clone(), release_url, true))
+            } else {
+                self.toasts_and_updates
+                    .update_status
+                    .available_version
+                    .as_ref()
+                    .filter(|v| {
+                        self.toasts_and_updates
+                            .update_banner_dismissed_version
+                            .as_deref()
+                            != Some(v.as_str())
+                    })
+                    .cloned()
+                    .map(|ver| {
+                        let release_url = self
+                            .toasts_and_updates
+                            .update_status
+                            .release_url
+                            .clone()
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "https://github.com/M-K-B-Solutions/Ratrix/releases/tag/{ver}"
+                                )
+                            });
+                        (ver, release_url, false)
+                    })
+            }
         } else {
             None
         };
@@ -705,10 +721,25 @@ impl Render for RatrixShell {
                             ),
                     ),
                     TopBannerKind::UpdateAvailable => {
-                        let Some((ver, release_url)) = update_banner else {
+                        let Some((ver, release_url, pending_restart)) = update_banner else {
                             return shell_div;
                         };
                         let ver_for_dismiss = ver.clone();
+                        let badge_text = if pending_restart {
+                            format!("[INSTALLED {ver}]")
+                        } else {
+                            format!("[UPDATE {ver}]")
+                        };
+                        let banner_message = if pending_restart {
+                            format!(
+                                "Update installed ({ver}) — restart Ratrix to finish applying."
+                            )
+                        } else {
+                            format!(
+                                "A newer Ratrix release ({ver}) is available via {}.",
+                                self.toasts_and_updates.update_status.install_method_label
+                            )
+                        };
                         shell_div.child(
                             div()
                                 .id("top-update-banner")
@@ -750,9 +781,7 @@ impl Render for RatrixShell {
                                                         .font_family(typography::FONT_TABULAR_MONO)
                                                         .text_size(px(typography::TEXT_2XS))
                                                         .font_weight(FontWeight::BOLD)
-                                                        .child(SharedString::from(format!(
-                                                            "[UPDATE {ver}]"
-                                                        ))),
+                                                        .child(SharedString::from(badge_text)),
                                                 )
                                                 .child(
                                                     div()
@@ -762,10 +791,7 @@ impl Render for RatrixShell {
                                                             palette::TEXT_SECONDARY,
                                                         ))
                                                         .overflow_hidden()
-                                                        .child(SharedString::from(format!(
-                                                            "A newer Ratrix release ({ver}) is available via {}.",
-                                                            self.toasts_and_updates.update_status.install_method_label
-                                                        ))),
+                                                        .child(SharedString::from(banner_message)),
                                                 ),
                                         )
                                         .child(
@@ -775,7 +801,20 @@ impl Render for RatrixShell {
                                                 .gap(px(spacing::SPACE_2))
                                                 .flex_shrink_0()
                                                 .children(pending_chip)
-                                                .child(
+                                                .child(if pending_restart {
+                                                    mono_cta_button(
+                                                        "top-update-restart-btn",
+                                                        "[RESTART NOW]",
+                                                        true,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.send_update_command(
+                                                            UpdateUiCommand::RestartNow,
+                                                        );
+                                                        cx.notify();
+                                                    }))
+                                                    .into_any_element()
+                                                } else {
                                                     mono_cta_button(
                                                         "top-update-now-btn",
                                                         "[UPDATE]",
@@ -783,8 +822,9 @@ impl Render for RatrixShell {
                                                     )
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.trigger_update_action(cx);
-                                                    })),
-                                                )
+                                                    }))
+                                                    .into_any_element()
+                                                })
                                                 .child(
                                                     mono_ghost_button(
                                                         "top-update-notes-btn",

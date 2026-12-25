@@ -306,6 +306,32 @@ pub fn compute_update_progress_ratio(downloaded: u64, total: Option<u64>) -> f32
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UpdateInstalledBannerSpec {
+    pub message: String,
+    pub button_label: &'static str,
+    pub command: UpdateUiCommand,
+}
+
+/// Returns the post-install restart confirmation spec when an in-app update is installed and
+/// waiting for the user to trigger restart.
+pub(super) fn update_installed_banner_spec(
+    stage: &UpdateDownloadStage,
+) -> Option<UpdateInstalledBannerSpec> {
+    match stage {
+        UpdateDownloadStage::InstalledPendingRestart { version } => {
+            Some(UpdateInstalledBannerSpec {
+                message: format!(
+                    "Update installed ({version}) — restart Ratrix to finish applying."
+                ),
+                button_label: "[RESTART NOW]",
+                command: UpdateUiCommand::RestartNow,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn render_updates_about_section(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyElement {
     let upd = shell.update_status().clone();
     let auto_check = upd.auto_check_updates;
@@ -318,8 +344,11 @@ fn render_updates_about_section(shell: &RatrixShell, cx: &mut Context<RatrixShel
             .as_ref()
             .map(|v| format!("https://github.com/M-K-B-Solutions/Ratrix/releases/tag/{v}"))
     });
+    let installed_spec = update_installed_banner_spec(&stage);
     let status_line = if checking {
         "Checking GitHub Releases...".to_owned()
+    } else if let UpdateDownloadStage::InstalledPendingRestart { ref version } = stage {
+        format!("Update installed ({version}) — restart required")
     } else if let Some(ref ver) = avail {
         format!("Update available: {ver}")
     } else if let Some(ref err) = upd.last_check_error {
@@ -339,6 +368,7 @@ fn render_updates_about_section(shell: &RatrixShell, cx: &mut Context<RatrixShel
             | UpdateDownloadStage::VerifyingSignature
             | UpdateDownloadStage::VerifyingChecksum
             | UpdateDownloadStage::Applying
+            | UpdateDownloadStage::InstalledPendingRestart { .. }
     );
 
     let stage_detail = if in_app {
@@ -521,6 +551,45 @@ fn render_updates_about_section(shell: &RatrixShell, cx: &mut Context<RatrixShel
                     ))
                     .into_any_element(),
             ),
+            UpdateDownloadStage::InstalledPendingRestart { .. } => {
+                let spec = installed_spec.expect("matched InstalledPendingRestart");
+                let cmd = spec.command;
+                Some(
+                    div()
+                        .pt(px(spacing::SPACE_2))
+                        .border_t_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_2))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .min_w_0()
+                                .flex_1()
+                                .child(semantic_badge("[INSTALLED]", SemanticHue::Ok))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .overflow_hidden()
+                                        .child(SharedString::from(spec.message)),
+                                ),
+                        )
+                        .child(
+                            mono_cta_button("settings-update-restart-btn", spec.button_label, true)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.send_update_command(cmd.clone());
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                )
+            }
             UpdateDownloadStage::Failed { message } => Some(
                 div()
                     .p(px(spacing::SPACE_2))

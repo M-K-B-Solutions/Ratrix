@@ -21,6 +21,9 @@ pub enum UpdateDownloadStage {
         action_label: String,
     },
     Applying,
+    InstalledPendingRestart {
+        version: String,
+    },
     Failed {
         message: String,
     },
@@ -69,6 +72,7 @@ pub enum UpdateUiCommand {
     StartInAppDownload,
     CancelInAppDownload,
     ApplyDownloadedUpdate,
+    RestartNow,
 }
 
 /// Events emitted by `ratrix`'s background updater actor into `ratrix-ui`.

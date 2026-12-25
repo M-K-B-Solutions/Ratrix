@@ -1,5 +1,6 @@
 use super::*;
 use crate::rtc_bridge::UiRtcState;
+use crate::{UpdateDownloadStage, UpdateUiCommand};
 
 #[test]
 fn only_graphics_encoding_tab_requests_runtime_encoder_probe() {
@@ -220,4 +221,35 @@ fn update_progress_formatting_helpers_handle_bytes_eta_and_ratio() {
     assert_eq!(compute_update_progress_ratio(10, Some(0)), 0.0);
     assert!((compute_update_progress_ratio(50, Some(100)) - 0.5).abs() < f32::EPSILON);
     assert_eq!(compute_update_progress_ratio(200, Some(100)), 1.0);
+}
+
+#[test]
+fn installed_pending_restart_spec_shows_restart_now_command() {
+    assert_eq!(
+        general_tab::update_installed_banner_spec(&UpdateDownloadStage::Idle),
+        None
+    );
+    assert_eq!(
+        general_tab::update_installed_banner_spec(&UpdateDownloadStage::Applying),
+        None
+    );
+    assert_eq!(
+        general_tab::update_installed_banner_spec(&UpdateDownloadStage::Failed {
+            message: "err".to_owned(),
+        }),
+        None
+    );
+
+    let spec =
+        general_tab::update_installed_banner_spec(&UpdateDownloadStage::InstalledPendingRestart {
+            version: "v0.4.12".to_owned(),
+        })
+        .expect("InstalledPendingRestart must yield restart spec");
+    assert_eq!(spec.button_label, "[RESTART NOW]");
+    assert_eq!(spec.command, UpdateUiCommand::RestartNow);
+    assert!(
+        spec.message.contains("v0.4.12"),
+        "expected version in message: {}",
+        spec.message
+    );
 }
