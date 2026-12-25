@@ -28,6 +28,7 @@ pub mod shortcode_autocomplete;
 pub mod style;
 pub mod timeline_state;
 mod typing_idle;
+pub mod updater_bridge;
 pub mod viewport_report;
 pub mod views;
 
@@ -54,6 +55,9 @@ pub use rtc_bridge::{
 };
 pub use shell::{
     run_app, run_app_with_options, RatrixShell, ShellLaunchOptions, MAIN_WINDOW_APP_ID,
+};
+pub use updater_bridge::{
+    UpdateDownloadStage, UpdateUiBridge, UpdateUiCommand, UpdateUiEvent, UpdateUiStatus,
 };
 pub use views::login_view::SessionBootstrapInfo;
 pub use views::stream_popout::{NativePopoutHandle, WindowAlwaysOnTopFn, POPOUT_WINDOW_APP_ID};
