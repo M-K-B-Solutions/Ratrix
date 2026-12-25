@@ -6,5 +6,5 @@ Exec=ratrix
 Icon=ratrix
 Terminal=false
 Categories=Network;InstantMessaging;AudioVideo;
-StartupWMClass=ratrix
+StartupWMClass=dev.ratrix.Ratrix
 StartupNotify=true

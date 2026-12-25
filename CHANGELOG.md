@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.10] - 2026-12-25
+
+Image hover action bars and zoomable Image Lightbox, smart read receipts, Space invite search modal, Linux desktop identity / X11 `WM_CLASS` alignment, and voice DSP / auto-VAD / always-on ear protection improvements.
+
+### Added
+- **Image Hover Bar & Zoomable Image Lightbox (`33eb3d4`):** Anchored media hover action bars cleanly to the rendered image/sticker width across Layouts A/B/C and Thread Drawer; added full-viewport monochrome Image Lightbox with cursor-anchored scroll zoom (`0.5×–8.0×`), drag pan, reset/`Esc`/backdrop close, zero-latency thumbnail placeholder + cache-first full-res decode outside the thumbnail budget, and full `cx.drop_image` cleanup.
+- **Space Invite Search (`e2c0f5e`):** Added `[INVITE PEOPLE]` Space invite modal with instant friend/shared-contact search, deduplication, power-level checks, and manual MXID fallback.
+
+### Changed
+- **Smart Read Receipts (`e2c0f5e`):** Gated automatic `m.read` receipts on window focus, visibility, non-fullscreen stage, open chat drawer, and bottom scroll position with deferred flush on visibility restore.
+- **Linux Desktop Identity & AppImageHub X11 `WM_CLASS` (`e2c0f5e` + `.desktop`):** Set main-window `app_id = "dev.ratrix.Ratrix"`, emitted `WM_CLASS` on X11 window creation with `xcb_flush`, and aligned `StartupWMClass=dev.ratrix.Ratrix`.
+- **Voice DSP, Auto-VAD & Always-On Ear Protection (`8deefc6`):** Reordered capture DSP (`VoiceHighPassFilter` 80 Hz DC/HPF → WebRTC AEC3 → pre-gain RNNoise with neural `vad_prob` & `-12 dB` non-speech floor → gain → `TransientDeclicker` + `EarProtectionLimiter`); added 20 ms onset confirmation + pre-roll + 5 ms smooth fades + default-ON `Auto Sensitivity` mode in `Settings -> Audio`; added always-on per-participant receiver voice ear protection (`-3.0 dBFS` lookahead peak / `-10.0 dBFS` short-term RMS ceiling, leaving screenshare & soundboard audio untouched) and lowered master bus soft ceiling to `-1.0 dBFS`.
+
 ## [0.4.9] - 2026-12-25
 
 Windows and Linux video decoding reliability fixes, DM live-refresh and acceptance gate fixes, pop-out screenshare and close-to-tray decoupling with KDE Plasma Wayland activation handoff, and AppImage packaging improvements.
