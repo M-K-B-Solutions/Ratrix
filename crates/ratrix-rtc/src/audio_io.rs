@@ -13,7 +13,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
@@ -40,7 +40,7 @@ use crate::{
 
 const RING_CAPACITY_MS: usize = 250;
 const PLAYBACK_PRE_ROLL_MS: usize = 30;
-const PLAYBACK_MAX_QUEUED_MS: usize = 120;
+const PLAYBACK_MAX_QUEUED_MS: usize = 160;
 const PLAYBACK_IDLE_WAIT: Duration = Duration::from_millis(25);
 const MIC_IDLE_WAIT: Duration = Duration::from_millis(25);
 const CAPTURE_CHUNK_FRAMES_48K: usize = CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize / 100; // 10 ms
@@ -48,11 +48,17 @@ const CAPTURE_CHUNK_FRAMES_48K: usize = CANONICAL_AUDIO_SAMPLE_RATE_HZ as usize 
 pub(crate) const AEC_REVERSE_FRAME_SAMPLES: usize = CAPTURE_CHUNK_FRAMES_48K;
 /// Bounded 250 ms mono 48 kHz reverse-reference ring capacity (`25 * 480 = 12_000` samples).
 pub(crate) const AEC_REVERSE_RING_CAPACITY_SAMPLES: usize = AEC_REVERSE_FRAME_SAMPLES * 25;
+/// Pre-allocated per-callback mono scratch length for post-ring AEC3 reverse folding (`4096`
+/// frames covers `480`, `1024`, `2048`, and `4096` PipeWire/WASAPI quantums with zero RT alloc).
+const REVERSE_REF_SCRATCH_FRAMES: usize = 4096;
 /// Buffered lag above 8 frames (80 ms) counts as a stall. Kept well above the ~5-frame bursts of
 /// a 2048-frame PipeWire quantum (42.7 ms).
 const AEC_REVERSE_STALL_TRIGGER_FRAMES: usize = 8;
 /// Target buffered depth (~2 frames / 20 ms) after stall recovery.
 const AEC_REVERSE_STALL_TARGET_FRAMES: usize = 2;
+/// Maximum soundboard reverse-tap lag (80 ms @ 48 kHz) before dropping oldest excess samples.
+const SOUNDBOARD_TAP_MAX_LAG_SAMPLES: usize =
+    AEC_REVERSE_STALL_TRIGGER_FRAMES * AEC_REVERSE_FRAME_SAMPLES;
 /// Extra reverse frames AEC3 is fed per capture tick while catching up on a stall.
 #[cfg(feature = "livekit-transport")]
 const AEC_REVERSE_CATCHUP_FRAMES_PER_TICK: usize = 2;
@@ -60,10 +66,12 @@ const AEC_REVERSE_CATCHUP_FRAMES_PER_TICK: usize = 2;
 #[cfg(feature = "livekit-transport")]
 const AEC_REVERSE_HARD_CAP_FRAMES: usize = 16;
 /// Nominal seeded playback-to-capture echo delay in milliseconds (Linux PipeWire & Windows WASAPI).
-#[cfg(feature = "livekit-transport")]
 pub(crate) const DEFAULT_AEC_STREAM_DELAY_MS: i32 = 60;
-#[cfg(feature = "livekit-transport")]
-const MAX_AEC_STREAM_DELAY_MS: i32 = 500;
+pub(crate) const MAX_AEC_STREAM_DELAY_MS: i32 = 500;
+/// Bounded hardware DAC + ADC + acoustic propagation base offset in milliseconds.
+const AEC_DELAY_BASE_OFFSET_MS: f32 = 20.0;
+/// EMA smoothing factor for dynamic `set_stream_delay_ms` updates (~100 ms time constant at 10 ms ticks).
+const AEC_DELAY_EMA_ALPHA: f32 = 0.1;
 #[cfg(feature = "livekit-transport")]
 const PCM_I16_SCALE: f32 = 32_767.0;
 const STREAM_REOPEN_MAX_ATTEMPTS: usize = 8;
@@ -387,6 +395,7 @@ pub(crate) fn fold_stereo_pair_clamped(left: f32, right: f32) -> f32 {
 }
 
 /// Mono-folds interleaved stereo 48 kHz samples into `dst`, returning frames written.
+#[cfg(test)]
 pub(crate) fn fold_stereo_to_mono_clamped_into(stereo: &[f32], dst: &mut [f32]) -> usize {
     let (pairs, _) = stereo.as_chunks::<2>();
     let n = pairs.len().min(dst.len());
@@ -441,10 +450,12 @@ pub(crate) fn pop_reverse_ref_samples(
 
 /// Stall recovery: when more than 8 frames (80 ms) are queued, discards whole oldest
 /// 480-sample chunks until at most 2 frames (20 ms) remain. Returns samples discarded.
+#[cfg(test)]
 pub(crate) fn drain_reverse_ref_stall(consumer: &mut rtrb::Consumer<f32>) -> usize {
     drain_reverse_ref_above(consumer, AEC_REVERSE_STALL_TRIGGER_FRAMES)
 }
 
+#[cfg(any(feature = "livekit-transport", test))]
 fn drain_reverse_ref_above(consumer: &mut rtrb::Consumer<f32>, trigger_frames: usize) -> usize {
     let avail = consumer.slots();
     let trigger = trigger_frames * AEC_REVERSE_FRAME_SAMPLES;
@@ -580,7 +591,6 @@ impl ApmStage {
         self.apm.is_some()
     }
 
-    #[cfg(test)]
     pub(crate) fn set_delay_ms(&mut self, delay_ms: i32) {
         self.delay_ms = delay_ms.clamp(0, MAX_AEC_STREAM_DELAY_MS);
     }
@@ -708,6 +718,8 @@ impl ApmStage {
         self.reverse_rx.take()
     }
 
+    pub(crate) fn set_delay_ms(&mut self, _delay_ms: i32) {}
+
     pub(crate) fn reset(&mut self) {}
 
     pub(crate) fn process_capture_in_place(
@@ -769,9 +781,14 @@ impl MicDspProcessor {
         self.apm.take_reverse_rx()
     }
 
+    pub(crate) fn set_aec_delay_ms(&mut self, delay_ms: i32) {
+        self.apm.set_delay_ms(delay_ms);
+    }
+
     /// Resets all stateful capture DSP stages (HPF, AEC3, RNNoise, de-clicker, ear-protection limiter)
     /// on stream reopen/reconnect so stale state never leaks across device resets.
     pub(crate) fn reset_capture_dsp(&mut self) {
+        self.stereo_folder = SmartStereoToMonoFolder::default();
         self.hpf.reset();
         self.apm.reset();
         self.denoiser = nnnoiseless::DenoiseState::new();
@@ -890,6 +907,332 @@ impl MicDspProcessor {
     }
 }
 
+/// Wait-free atomic delay metrics shared between playback/capture audio callbacks and the mic
+/// worker thread (zero mutexes, zero allocations, zero `pw_stream_get_time` calls).
+#[derive(Default)]
+pub(crate) struct AecDelayMetrics {
+    playback_period_us: AtomicU32,
+    capture_period_us: AtomicU32,
+}
+
+impl AecDelayMetrics {
+    #[inline]
+    pub(crate) fn record_playback_period(&self, frames: usize, sample_rate_hz: u32) {
+        if frames == 0 || sample_rate_hz == 0 {
+            return;
+        }
+        let us = ((frames as u64).saturating_mul(1_000_000) / u64::from(sample_rate_hz))
+            .clamp(1, u64::from(u32::MAX)) as u32;
+        self.playback_period_us.store(us, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_capture_period(&self, frames: usize, sample_rate_hz: u32) {
+        if frames == 0 || sample_rate_hz == 0 {
+            return;
+        }
+        let us = ((frames as u64).saturating_mul(1_000_000) / u64::from(sample_rate_hz))
+            .clamp(1, u64::from(u32::MAX)) as u32;
+        self.capture_period_us.store(us, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn playback_period_ms(&self) -> Option<f32> {
+        let us = self.playback_period_us.load(Ordering::Relaxed);
+        (us > 0).then_some(us as f32 * 0.001)
+    }
+
+    #[inline]
+    pub(crate) fn capture_period_ms(&self) -> Option<f32> {
+        let us = self.capture_period_us.load(Ordering::Relaxed);
+        (us > 0).then_some(us as f32 * 0.001)
+    }
+
+    #[inline]
+    pub(crate) fn reset(&self) {
+        self.playback_period_us.store(0, Ordering::Relaxed);
+        self.capture_period_us.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Pure EMA-smoothed AEC3 playback-to-capture delay estimator (clamped to
+/// `0..=MAX_AEC_STREAM_DELAY_MS`, falling back to `DEFAULT_AEC_STREAM_DELAY_MS = 60` before any
+/// audio callback has reported a hardware period).
+#[derive(Debug, Clone)]
+pub(crate) struct AecDelayEstimator {
+    smoothed_ms: Option<f32>,
+    alpha: f32,
+    base_offset_ms: f32,
+}
+
+impl Default for AecDelayEstimator {
+    fn default() -> Self {
+        Self::new(AEC_DELAY_EMA_ALPHA, AEC_DELAY_BASE_OFFSET_MS)
+    }
+}
+
+impl AecDelayEstimator {
+    pub(crate) fn new(alpha: f32, base_offset_ms: f32) -> Self {
+        Self {
+            smoothed_ms: None,
+            alpha: if alpha.is_finite() {
+                alpha.clamp(0.01, 1.0)
+            } else {
+                AEC_DELAY_EMA_ALPHA
+            },
+            base_offset_ms: if base_offset_ms.is_finite() {
+                base_offset_ms.clamp(0.0, MAX_AEC_STREAM_DELAY_MS as f32)
+            } else {
+                AEC_DELAY_BASE_OFFSET_MS
+            },
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.smoothed_ms = None;
+    }
+
+    #[inline]
+    pub(crate) fn current_delay_ms(&self) -> i32 {
+        self.smoothed_ms
+            .map(|v| v.round().clamp(0.0, MAX_AEC_STREAM_DELAY_MS as f32) as i32)
+            .unwrap_or(DEFAULT_AEC_STREAM_DELAY_MS)
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        playback_period_ms: Option<f32>,
+        capture_period_ms: Option<f32>,
+        capture_queue_ms: f32,
+    ) -> i32 {
+        if playback_period_ms.is_none() && capture_period_ms.is_none() {
+            return self.current_delay_ms();
+        }
+        let sanitize = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        let pb = playback_period_ms.map(sanitize).unwrap_or(0.0);
+        let cap = capture_period_ms.map(sanitize).unwrap_or(0.0);
+        let queue = sanitize(capture_queue_ms);
+        let raw =
+            (self.base_offset_ms + pb + cap + queue).clamp(0.0, MAX_AEC_STREAM_DELAY_MS as f32);
+        let next = match self.smoothed_ms {
+            Some(prev) => prev + self.alpha * (raw - prev),
+            None => raw,
+        };
+        self.smoothed_ms = Some(next.clamp(0.0, MAX_AEC_STREAM_DELAY_MS as f32));
+        self.current_delay_ms()
+    }
+}
+
+/// Pre-allocated, wait-free, zero-allocation post-ring AEC3 reverse-reference bus owned by
+/// [`PlaybackRingReader`] inside the hardware playback callback.
+///
+/// Mono-folds the exact DAC-rendered playback buffer (already zero when `output_muted` is true),
+/// mixes up to `n_frames` matching samples from `soundboard_tap_rx` (after draining backlog above
+/// 80 ms), clamps to `[-1.0, 1.0]`, and pushes into `aec_reverse_prod` at exact DAC-callback phase.
+pub(crate) struct PlaybackReverseBus {
+    aec_reverse_prod: rtrb::Producer<f32>,
+    soundboard_tap_rx: Option<rtrb::Consumer<f32>>,
+    mono_scratch: Box<[f32; REVERSE_REF_SCRATCH_FRAMES]>,
+    sb_scratch: Box<[f32; REVERSE_REF_SCRATCH_FRAMES]>,
+    resample_scratch: Vec<f32>,
+    resampler: Option<(u32, LinearResampler)>,
+}
+
+impl PlaybackReverseBus {
+    pub(crate) fn new(
+        aec_reverse_prod: rtrb::Producer<f32>,
+        soundboard_tap_rx: Option<rtrb::Consumer<f32>>,
+    ) -> Self {
+        Self {
+            aec_reverse_prod,
+            soundboard_tap_rx,
+            mono_scratch: Box::new([0.0; REVERSE_REF_SCRATCH_FRAMES]),
+            sb_scratch: Box::new([0.0; REVERSE_REF_SCRATCH_FRAMES]),
+            resample_scratch: Vec::with_capacity(REVERSE_REF_SCRATCH_FRAMES * 2),
+            resampler: None,
+        }
+    }
+
+    /// Pre-configures the mono output-to-48 kHz resampler outside the RT audio callback when the
+    /// hardware playback device runs at a non-48 kHz rate (e.g. 44.1 kHz or 96 kHz WASAPI).
+    pub(crate) fn configure_sample_rate(&mut self, dst_rate: u32) {
+        let rate = dst_rate.max(1);
+        if rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ {
+            self.resampler = None;
+        } else if self.resampler.as_ref().is_none_or(|(r, _)| *r != rate) {
+            self.resampler =
+                LinearResampler::new(AudioChannels::Mono, rate, CANONICAL_AUDIO_SAMPLE_RATE_HZ)
+                    .ok()
+                    .map(|rs| (rate, rs));
+        }
+    }
+
+    /// Pushes `total_frames` of DAC silence (mixed with any active soundboard reverse tap) at
+    /// `dst_rate` into `aec_reverse_prod` without allocating.
+    fn push_silence_frames(&mut self, total_frames: usize, dst_rate: u32) {
+        let mut remaining = total_frames;
+        while remaining > 0 {
+            let chunk = remaining.min(REVERSE_REF_SCRATCH_FRAMES);
+            self.mono_scratch[..chunk].fill(0.0);
+            self.finalize_and_push_mono_chunk(chunk, dst_rate);
+            remaining -= chunk;
+        }
+    }
+
+    /// Mono-folds exact interleaved `f32` samples rendered to the DAC across ring-buffer slices
+    /// `(first, second)` (with zero-fill for any underrun tail up to `total_frames`), mixes the
+    /// soundboard reverse tap, and pushes into `aec_reverse_prod` without allocating.
+    fn push_rendered_interleaved(
+        &mut self,
+        first: &[f32],
+        second: &[f32],
+        channels: usize,
+        total_frames: usize,
+        dst_rate: u32,
+    ) {
+        let ch = channels.max(1);
+        let first_len = first.len();
+        let written_frames = (first_len + second.len()) / ch;
+        let sample_at = |idx: usize| -> f32 {
+            if idx < first_len {
+                first[idx]
+            } else {
+                second[idx - first_len]
+            }
+        };
+
+        let mut frame_offset = 0usize;
+        while frame_offset < total_frames {
+            let chunk = (total_frames - frame_offset).min(REVERSE_REF_SCRATCH_FRAMES);
+            for i in 0..chunk {
+                let f_idx = frame_offset + i;
+                self.mono_scratch[i] = if f_idx < written_frames {
+                    let base = f_idx * ch;
+                    if ch == 1 {
+                        let s = sample_at(base);
+                        if s.is_finite() {
+                            s.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        fold_stereo_pair_clamped(sample_at(base), sample_at(base + 1))
+                    }
+                } else {
+                    0.0
+                };
+            }
+            self.finalize_and_push_mono_chunk(chunk, dst_rate);
+            frame_offset += chunk;
+        }
+    }
+
+    fn finalize_and_push_mono_chunk(&mut self, n_frames: usize, dst_rate: u32) {
+        if n_frames == 0 {
+            return;
+        }
+        if dst_rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ {
+            Self::mix_soundboard_and_push_slice(
+                &mut self.aec_reverse_prod,
+                self.soundboard_tap_rx.as_mut(),
+                &mut self.sb_scratch[..],
+                &mut self.mono_scratch[..n_frames],
+            );
+        } else if let Some((rate, ref mut rs)) = self.resampler {
+            if rate == dst_rate
+                && rs
+                    .process_into_bounded(
+                        &self.mono_scratch[..n_frames],
+                        &mut self.resample_scratch,
+                    )
+                    .is_ok()
+                && !self.resample_scratch.is_empty()
+            {
+                Self::mix_soundboard_and_push_slice(
+                    &mut self.aec_reverse_prod,
+                    self.soundboard_tap_rx.as_mut(),
+                    &mut self.sb_scratch[..],
+                    &mut self.resample_scratch[..],
+                );
+            }
+        }
+    }
+
+    fn mix_soundboard_and_push_slice(
+        aec_reverse_prod: &mut rtrb::Producer<f32>,
+        soundboard_tap_rx: Option<&mut rtrb::Consumer<f32>>,
+        sb_scratch: &mut [f32],
+        mono_48k: &mut [f32],
+    ) {
+        if mono_48k.is_empty() {
+            return;
+        }
+        if let Some(sb_rx) = soundboard_tap_rx {
+            // Drain excess backlog above 80 ms so soundboard bursts never lag behind live audio.
+            let avail = sb_rx.slots();
+            if avail > SOUNDBOARD_TAP_MAX_LAG_SAMPLES {
+                let target = mono_48k.len().clamp(
+                    AEC_REVERSE_STALL_TARGET_FRAMES * AEC_REVERSE_FRAME_SAMPLES,
+                    SOUNDBOARD_TAP_MAX_LAG_SAMPLES,
+                );
+                let discard = avail.saturating_sub(target);
+                if discard > 0 {
+                    if let Ok(chunk) = sb_rx.read_chunk(discard) {
+                        chunk.commit_all();
+                    }
+                }
+            }
+            let mut offset = 0usize;
+            while offset < mono_48k.len() {
+                let want = (mono_48k.len() - offset).min(sb_scratch.len());
+                let popped = pop_reverse_ref_samples(sb_rx, &mut sb_scratch[..want]);
+                if popped == 0 {
+                    break;
+                }
+                for (dst, &src) in mono_48k[offset..offset + popped]
+                    .iter_mut()
+                    .zip(sb_scratch[..popped].iter())
+                {
+                    let clean = if src.is_finite() { src } else { 0.0 };
+                    *dst = (*dst + clean).clamp(-1.0, 1.0);
+                }
+                offset += popped;
+            }
+        }
+        let _ = push_reverse_ref_chunk(aec_reverse_prod, mono_48k);
+    }
+}
+
+#[derive(Default)]
+struct AecPlaybackBusSlot {
+    generation: AtomicU64,
+    bus: Mutex<Option<PlaybackReverseBus>>,
+}
+
+impl AecPlaybackBusSlot {
+    fn install(&self, bus: Option<PlaybackReverseBus>) {
+        let mut guard = self.bus.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = bus;
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    fn take(&self) -> (u64, Option<PlaybackReverseBus>) {
+        let mut guard = self.bus.lock().unwrap_or_else(|p| p.into_inner());
+        let gen = self.generation.load(Ordering::Acquire);
+        (gen, guard.take())
+    }
+
+    fn return_if_unchanged(&self, seen_gen: u64, bus: PlaybackReverseBus) {
+        if self.generation.load(Ordering::Acquire) != seen_gen {
+            return;
+        }
+        let mut guard = self.bus.lock().unwrap_or_else(|p| p.into_inner());
+        if self.generation.load(Ordering::Acquire) == seen_gen && guard.is_none() {
+            *guard = Some(bus);
+        }
+    }
+}
+
 #[derive(Default)]
 struct AecReverseRefSlot {
     generation: AtomicU64,
@@ -931,6 +1274,8 @@ impl AecReverseRefSlot {
 pub struct CpalAudioDevice {
     selection: Arc<Mutex<AudioDeviceSelection>>,
     aec_reverse_ref: Arc<AecReverseRefSlot>,
+    aec_playback_bus: Arc<AecPlaybackBusSlot>,
+    aec_delay_metrics: Arc<AecDelayMetrics>,
 }
 
 impl std::fmt::Debug for CpalAudioDevice {
@@ -947,6 +1292,8 @@ impl CpalAudioDevice {
         Self {
             selection,
             aec_reverse_ref: Arc::new(AecReverseRefSlot::default()),
+            aec_playback_bus: Arc::new(AecPlaybackBusSlot::default()),
+            aec_delay_metrics: Arc::new(AecDelayMetrics::default()),
         }
     }
 
@@ -1253,19 +1600,34 @@ fn mic_worker_wait(parked: &AtomicBool, has_work: impl Fn() -> bool, timeout: Du
     parked.store(false, Ordering::Relaxed);
 }
 
-/// Wait-free, frame-aligned real-time playback reader with jitter pre-roll priming.
+/// Wait-free, frame-aligned real-time playback reader with jitter pre-roll priming and an optional
+/// post-ring AEC3 reverse-reference bus.
 ///
-/// Ensures `cpal` output callbacks never suffer mutex contention, never misalign multi-channel
-/// frames, and smoothly absorb 10 ms mixer cadence against larger (512–1024 frame) PipeWire/ALSA
-/// hardware periods without half-filled period crackling.
+/// Ensures `cpal` and PipeWire output callbacks never suffer mutex contention, never misalign
+/// multi-channel frames, absorb 10 ms mixer cadence against 512–2048-frame hardware periods without
+/// sawtooth underruns, and feed the exact DAC-rendered buffer (+ soundboard tap) to AEC3.
 pub(crate) struct PlaybackRingReader {
     consumer: rtrb::Consumer<f32>,
+    sample_rate: u32,
     channels: usize,
     pre_roll_samples: usize,
     max_pre_roll_samples: usize,
     priming: bool,
+    output_muted: Arc<AtomicBool>,
     underruns: Arc<AtomicU64>,
     callback_count: Arc<AtomicU64>,
+    delay_metrics: Arc<AecDelayMetrics>,
+    reverse_bus: Option<PlaybackReverseBus>,
+    reverse_bus_return: Option<rtrb::Producer<PlaybackReverseBus>>,
+}
+
+impl Drop for PlaybackRingReader {
+    fn drop(&mut self) {
+        if let (Some(bus), Some(ret)) = (self.reverse_bus.take(), self.reverse_bus_return.as_mut())
+        {
+            let _ = ret.push(bus);
+        }
+    }
 }
 
 impl PlaybackRingReader {
@@ -1275,31 +1637,49 @@ impl PlaybackRingReader {
             consumer,
             sample_rate,
             channels,
+            Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)),
+            Arc::new(AecDelayMetrics::default()),
+            None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_counters(
         consumer: rtrb::Consumer<f32>,
         sample_rate: u32,
         channels: usize,
+        output_muted: Arc<AtomicBool>,
         underruns: Arc<AtomicU64>,
         callback_count: Arc<AtomicU64>,
+        delay_metrics: Arc<AecDelayMetrics>,
+        mut reverse_bus: Option<PlaybackReverseBus>,
+        reverse_bus_return: Option<rtrb::Producer<PlaybackReverseBus>>,
     ) -> Self {
         let ch = channels.max(1);
+        let rate = sample_rate.max(1);
         let cap = consumer.buffer().capacity();
-        let target_pre_roll = aligned_ring_samples(sample_rate, ch, PLAYBACK_PRE_ROLL_MS);
+        let target_pre_roll = aligned_ring_samples(rate, ch, PLAYBACK_PRE_ROLL_MS);
         let max_pre_roll = ((cap / 2) / ch) * ch;
         let max_pre_roll_samples = max_pre_roll.max(ch);
+        if let Some(bus) = reverse_bus.as_mut() {
+            bus.configure_sample_rate(rate);
+        }
         Self {
             consumer,
+            sample_rate: rate,
             channels: ch,
             pre_roll_samples: target_pre_roll.min(max_pre_roll_samples),
             max_pre_roll_samples,
             priming: true,
+            output_muted,
             underruns,
             callback_count,
+            delay_metrics,
+            reverse_bus,
+            reverse_bus_return,
         }
     }
 
@@ -1313,7 +1693,8 @@ impl PlaybackRingReader {
         self.priming = true;
     }
 
-    /// Fills `dst` with frame-aligned PCM samples from the wait-free ring buffer.
+    /// Fills `dst` with frame-aligned PCM samples from the wait-free ring buffer and pushes the
+    /// exact post-mute DAC-rendered mono fold (+ optional soundboard tap) into the AEC3 reverse bus.
     ///
     /// Returns the number of live audio samples written (remainder filled with `T::EQUILIBRIUM`).
     pub(crate) fn fill_output<T>(&mut self, dst: &mut [T]) -> usize
@@ -1327,17 +1708,32 @@ impl PlaybackRingReader {
             dst.fill(T::EQUILIBRIUM);
             return 0;
         }
+        let total_frames = aligned_dst / ch;
+        self.delay_metrics
+            .record_playback_period(total_frames, self.sample_rate);
+
+        if self.output_muted.load(Ordering::Acquire) {
+            self.clear();
+            dst.fill(T::EQUILIBRIUM);
+            if let Some(bus) = self.reverse_bus.as_mut() {
+                bus.push_silence_frames(total_frames, self.sample_rate);
+            }
+            return 0;
+        }
 
         let avail = self.consumer.slots();
         if self.priming {
-            // Guard large hardware periods (>= 30 ms): require at least one full callback period
-            // (capped to half the ring) so we don't immediately underrun and re-prime in a loop.
-            let required = self
-                .pre_roll_samples
-                .max(aligned_dst)
+            // Require a full callback period PLUS the 30 ms pre-roll cushion (capped to half the
+            // ring) so releasing priming on a 1024/2048-frame quantum leaves a cushion instead of
+            // draining straight to 0 and immediately underrunning.
+            let required = aligned_dst
+                .saturating_add(self.pre_roll_samples)
                 .min(self.max_pre_roll_samples);
             if avail < required {
                 dst.fill(T::EQUILIBRIUM);
+                if let Some(bus) = self.reverse_bus.as_mut() {
+                    bus.push_silence_frames(total_frames, self.sample_rate);
+                }
                 return 0;
             }
             self.priming = false;
@@ -1365,8 +1761,22 @@ impl PlaybackRingReader {
                     };
                     *out = T::from_sample(clean);
                 }
+                if let Some(bus) = self.reverse_bus.as_mut() {
+                    bus.push_rendered_interleaved(
+                        first,
+                        second,
+                        ch,
+                        total_frames,
+                        self.sample_rate,
+                    );
+                }
                 chunk.commit_all();
                 written = to_read;
+            }
+        }
+        if written == 0 {
+            if let Some(bus) = self.reverse_bus.as_mut() {
+                bus.push_silence_frames(total_frames, self.sample_rate);
             }
         }
 
@@ -1465,12 +1875,23 @@ impl LocalAudioDevice for CpalAudioDevice {
         self.aec_reverse_ref.install(consumer);
     }
 
+    fn set_aec_playback_reverse_bus(
+        &self,
+        reverse_prod: Option<rtrb::Producer<f32>>,
+        soundboard_tap_rx: Option<rtrb::Consumer<f32>>,
+    ) {
+        self.aec_delay_metrics.reset();
+        self.aec_playback_bus
+            .install(reverse_prod.map(|prod| PlaybackReverseBus::new(prod, soundboard_tap_rx)));
+    }
+
     async fn start_mic_capture(
         &self,
         target_channels: AudioChannels,
     ) -> Result<LocalMicSession, RtcError> {
         let selection = Arc::clone(&self.selection);
         let aec_reverse_ref = Arc::clone(&self.aec_reverse_ref);
+        let aec_delay_metrics = Arc::clone(&self.aec_delay_metrics);
         let (tx, rx) = frame_channel::<RawAudioFrame>(DEFAULT_AUDIO_QUEUE_CAPACITY);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop_flag);
@@ -1484,6 +1905,7 @@ impl LocalAudioDevice for CpalAudioDevice {
                     target_channels,
                     selection,
                     aec_reverse_ref,
+                    aec_delay_metrics,
                     stop_worker,
                     init_tx,
                 );
@@ -1514,6 +1936,8 @@ impl LocalAudioDevice for CpalAudioDevice {
 
     async fn start_playback_output(&self) -> Result<LocalPlaybackSession, RtcError> {
         let selection = Arc::clone(&self.selection);
+        let aec_playback_bus = Arc::clone(&self.aec_playback_bus);
+        let aec_delay_metrics = Arc::clone(&self.aec_delay_metrics);
         let (tx, rx) = frame_channel::<RawAudioFrame>(DEFAULT_AUDIO_QUEUE_CAPACITY);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop_flag);
@@ -1524,7 +1948,15 @@ impl LocalAudioDevice for CpalAudioDevice {
         let join = thread::Builder::new()
             .name("ratrix-audio-io-out".to_owned())
             .spawn(move || {
-                run_playback_thread(rx, selection, stop_worker, output_muted_worker, init_tx);
+                run_playback_thread(
+                    rx,
+                    selection,
+                    aec_playback_bus,
+                    aec_delay_metrics,
+                    stop_worker,
+                    output_muted_worker,
+                    init_tx,
+                );
             })
             .map_err(|e| {
                 RtcError::AudioDevice(format!("failed spawning playback audio thread: {e}"))
@@ -1574,6 +2006,7 @@ struct OpenedOutputStream {
     underruns: Arc<AtomicU64>,
     xruns: Arc<AtomicU64>,
     callback_count: Arc<AtomicU64>,
+    reverse_bus_return: rtrb::Consumer<PlaybackReverseBus>,
 }
 
 fn sleep_interruptible(stop_flag: &AtomicBool, total_ms: u64) -> bool {
@@ -1594,6 +2027,7 @@ fn try_open_input_device(
     stream_errored: &Arc<AtomicBool>,
     mic_worker_parked: &Arc<AtomicBool>,
     worker_thread: &thread::Thread,
+    delay_metrics: &Arc<AecDelayMetrics>,
 ) -> Result<OpenedInputStream, String> {
     let supported = device
         .default_input_config()
@@ -1612,6 +2046,7 @@ fn try_open_input_device(
         device,
         stream_cfg,
         sample_format,
+        src_rate,
         src_channels,
         producer,
         Arc::clone(stream_errored),
@@ -1619,6 +2054,7 @@ fn try_open_input_device(
         worker_thread.clone(),
         Arc::clone(&xruns),
         Arc::clone(&callback_count),
+        Arc::clone(delay_metrics),
     )?;
     stream
         .play()
@@ -1648,6 +2084,7 @@ fn open_input_stream_with_fallback(
     stream_errored: &Arc<AtomicBool>,
     mic_worker_parked: &Arc<AtomicBool>,
     worker_thread: &thread::Thread,
+    delay_metrics: &Arc<AecDelayMetrics>,
 ) -> Result<OpenedInputStream, String> {
     if let Some(preferred_dev) = resolve_cpal_input_device(host, preferred_input) {
         let dev_name = device_display_name(&preferred_dev);
@@ -1656,6 +2093,7 @@ fn open_input_stream_with_fallback(
             stream_errored,
             mic_worker_parked,
             worker_thread,
+            delay_metrics,
         ) {
             Ok(opened) => {
                 tracing::info!(
@@ -1686,6 +2124,7 @@ fn open_input_stream_with_fallback(
             stream_errored,
             mic_worker_parked,
             worker_thread,
+            delay_metrics,
         ) {
             tracing::warn!(
                 requested = ?preferred_input,
@@ -1707,6 +2146,7 @@ fn open_input_stream_with_fallback(
             stream_errored,
             mic_worker_parked,
             worker_thread,
+            delay_metrics,
         )?;
         tracing::warn!(
             requested = ?preferred_input,
@@ -1727,6 +2167,8 @@ fn try_open_output_device(
     device: &cpal::Device,
     output_muted: &Arc<AtomicBool>,
     stream_errored: &Arc<AtomicBool>,
+    delay_metrics: &Arc<AecDelayMetrics>,
+    reverse_bus: &mut Option<PlaybackReverseBus>,
 ) -> Result<OpenedOutputStream, String> {
     let supported = device
         .default_output_config()
@@ -1740,6 +2182,7 @@ fn try_open_output_device(
     let max_queued_samples =
         aligned_ring_samples(dst_rate, dst_channels, PLAYBACK_MAX_QUEUED_MS).min(cap);
     let (producer, consumer) = rtrb::RingBuffer::<f32>::new(cap);
+    let (ret_prod, mut ret_cons) = rtrb::RingBuffer::<PlaybackReverseBus>::new(2);
     let underruns = Arc::new(AtomicU64::new(0));
     let xruns = Arc::new(AtomicU64::new(0));
     let callback_count = Arc::new(AtomicU64::new(0));
@@ -1747,22 +2190,37 @@ fn try_open_output_device(
         consumer,
         dst_rate,
         dst_channels,
+        Arc::clone(output_muted),
         Arc::clone(&underruns),
         Arc::clone(&callback_count),
+        Arc::clone(delay_metrics),
+        reverse_bus.take(),
+        Some(ret_prod),
     );
 
-    let stream = build_typed_output_stream(
+    let stream = match build_typed_output_stream(
         device,
         stream_cfg,
         sample_format,
         reader,
-        Arc::clone(output_muted),
         Arc::clone(stream_errored),
         Arc::clone(&xruns),
-    )?;
-    stream
-        .play()
-        .map_err(|e| format!("failed starting output stream: {e}"))?;
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            if let Ok(bus) = ret_cons.pop() {
+                *reverse_bus = Some(bus);
+            }
+            return Err(err);
+        }
+    };
+    if let Err(err) = stream.play() {
+        drop(stream);
+        if let Ok(bus) = ret_cons.pop() {
+            *reverse_bus = Some(bus);
+        }
+        return Err(format!("failed starting output stream: {err}"));
+    }
     Ok(OpenedOutputStream {
         stream,
         producer,
@@ -1773,6 +2231,7 @@ fn try_open_output_device(
         underruns,
         xruns,
         callback_count,
+        reverse_bus_return: ret_cons,
     })
 }
 
@@ -1781,10 +2240,18 @@ fn open_output_stream_with_fallback(
     preferred_output: Option<&str>,
     output_muted: &Arc<AtomicBool>,
     stream_errored: &Arc<AtomicBool>,
+    delay_metrics: &Arc<AecDelayMetrics>,
+    reverse_bus: &mut Option<PlaybackReverseBus>,
 ) -> Result<OpenedOutputStream, String> {
     if let Some(preferred_dev) = resolve_cpal_output_device(host, preferred_output) {
         let dev_name = device_display_name(&preferred_dev);
-        match try_open_output_device(&preferred_dev, output_muted, stream_errored) {
+        match try_open_output_device(
+            &preferred_dev,
+            output_muted,
+            stream_errored,
+            delay_metrics,
+            reverse_bus,
+        ) {
             Ok(opened) => {
                 tracing::info!(
                     requested = ?preferred_output,
@@ -1809,7 +2276,13 @@ fn open_output_stream_with_fallback(
 
     if let Some(default_dev) = host.default_output_device() {
         let dev_name = device_display_name(&default_dev);
-        if let Ok(opened) = try_open_output_device(&default_dev, output_muted, stream_errored) {
+        if let Ok(opened) = try_open_output_device(
+            &default_dev,
+            output_muted,
+            stream_errored,
+            delay_metrics,
+            reverse_bus,
+        ) {
             tracing::warn!(
                 requested = ?preferred_output,
                 selected = %dev_name,
@@ -1825,7 +2298,13 @@ fn open_output_stream_with_fallback(
 
     if let Some(first_valid) = find_enumerated_fallback_output_device(host) {
         let dev_name = device_display_name(&first_valid);
-        let opened = try_open_output_device(&first_valid, output_muted, stream_errored)?;
+        let opened = try_open_output_device(
+            &first_valid,
+            output_muted,
+            stream_errored,
+            delay_metrics,
+            reverse_bus,
+        )?;
         tracing::warn!(
             requested = ?preferred_output,
             selected = %dev_name,
@@ -1841,11 +2320,43 @@ fn open_output_stream_with_fallback(
     Err("no default output audio device available".to_owned())
 }
 
+/// PipeWire mic capture always requests Stereo (`FL`/`FR`) when `target_channels == Mono` so
+/// PipeWire's SPA channelmix does not apply naive `0.5 * (L + R)` (-6 dB) downmixing to
+/// single-sided USB audio interfaces before [`SmartStereoToMonoFolder`] sees the channels.
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+pub(crate) const fn pipewire_mic_capture_channels(target_channels: AudioChannels) -> AudioChannels {
+    match target_channels {
+        AudioChannels::Mono => AudioChannels::Stereo,
+        AudioChannels::Stereo => AudioChannels::Stereo,
+    }
+}
+
+/// Appends canonical 48 kHz PipeWire mic capture samples into `accum_48k`, routing Stereo→Mono
+/// through [`MicDspProcessor::fold_stereo_to_mono`] (`SmartStereoToMonoFolder`) identically to
+/// `run_mic_thread_cpal`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn append_pipewire_mic_capture_samples(
+    mic_dsp: &mut MicDspProcessor,
+    raw_interleaved: &[f32],
+    capture_channels: AudioChannels,
+    target_channels: AudioChannels,
+    accum_48k: &mut Vec<f32>,
+) {
+    if capture_channels == AudioChannels::Stereo && target_channels == AudioChannels::Mono {
+        let folded = mic_dsp.fold_stereo_to_mono(raw_interleaved);
+        accum_48k.extend_from_slice(folded);
+    } else {
+        accum_48k.extend_from_slice(raw_interleaved);
+    }
+}
+
 fn run_mic_thread(
     tx: FrameSender<RawAudioFrame>,
     target_channels: AudioChannels,
     selection: Arc<Mutex<AudioDeviceSelection>>,
     aec_reverse_ref: Arc<AecReverseRefSlot>,
+    delay_metrics: Arc<AecDelayMetrics>,
     stop_flag: Arc<AtomicBool>,
     init_tx: flume::Sender<Result<(), String>>,
 ) {
@@ -1856,6 +2367,7 @@ fn run_mic_thread(
             target_channels,
             Arc::clone(&selection),
             Arc::clone(&aec_reverse_ref),
+            Arc::clone(&delay_metrics),
             &stop_flag,
             &init_tx,
         ) {
@@ -1867,6 +2379,7 @@ fn run_mic_thread(
         target_channels,
         selection,
         aec_reverse_ref,
+        delay_metrics,
         stop_flag,
         init_tx,
     );
@@ -1878,25 +2391,30 @@ fn run_mic_thread_pipewire(
     target_channels: AudioChannels,
     selection: Arc<Mutex<AudioDeviceSelection>>,
     aec_reverse_ref: Arc<AecReverseRefSlot>,
+    delay_metrics: Arc<AecDelayMetrics>,
     stop_flag: &Arc<AtomicBool>,
     init_tx: &flume::Sender<Result<(), String>>,
 ) -> bool {
-    let ch = target_channels.count().max(1);
-    let cap = aligned_ring_samples(CANONICAL_AUDIO_SAMPLE_RATE_HZ, ch, RING_CAPACITY_MS);
+    let capture_channels = pipewire_mic_capture_channels(target_channels);
+    let capture_ch = capture_channels.count().max(1);
+    let target_ch = target_channels.count().max(1);
+    let cap = aligned_ring_samples(CANONICAL_AUDIO_SAMPLE_RATE_HZ, capture_ch, RING_CAPACITY_MS);
     let (mut producer, mut consumer) = rtrb::RingBuffer::<f32>::new(cap);
     let mic_worker_parked = Arc::new(AtomicBool::new(false));
     let parked_cb = Arc::clone(&mic_worker_parked);
+    let delay_cb = Arc::clone(&delay_metrics);
     let worker_thread = thread::current();
     let resolver = build_pw_target_resolver(Arc::clone(&selection), AudioDeviceDirection::Input);
 
     let on_pcm = Box::new(move |samples: &[f32]| {
-        if push_frame_aligned_samples(&mut producer, samples, ch, cap) > 0 {
+        delay_cb.record_capture_period(samples.len() / capture_ch, CANONICAL_AUDIO_SAMPLE_RATE_HZ);
+        if push_frame_aligned_samples(&mut producer, samples, capture_ch, cap) > 0 {
             signal_mic_worker(&parked_cb, &worker_thread);
         }
     });
 
     let mut pw_handle =
-        match ratrix_media::linux::start_pipewire_mic_capture(target_channels, resolver, on_pcm) {
+        match ratrix_media::linux::start_pipewire_mic_capture(capture_channels, resolver, on_pcm) {
             Ok(h) => {
                 NATIVE_PW_AUDIO_ACTIVE.store(true, Ordering::Release);
                 h
@@ -1917,10 +2435,11 @@ fn run_mic_thread_pipewire(
 
     let _ = init_tx.send(Ok(()));
 
-    let chunk_len = CAPTURE_CHUNK_FRAMES_48K * ch;
-    let mut raw_scratch = vec![0.0_f32; chunk_len * 2];
-    let mut accum_48k = Vec::<f32>::with_capacity(chunk_len * 2);
+    let chunk_len = CAPTURE_CHUNK_FRAMES_48K * target_ch;
+    let mut raw_scratch = vec![0.0_f32; CAPTURE_CHUNK_FRAMES_48K * capture_ch * 8];
+    let mut accum_48k = Vec::<f32>::with_capacity(chunk_len * 8);
     let mut mic_dsp = MicDspProcessor::new();
+    let mut delay_estimator = AecDelayEstimator::default();
     let mut seen_rev_gen = u64::MAX;
     let mut seen_reconnect_gen = 0u64;
     let mut logged_first_frame = false;
@@ -1928,7 +2447,7 @@ fn run_mic_thread_pipewire(
     let mut ts_us = 0u64;
 
     while !stop_flag.load(Ordering::Acquire) && !tx.is_closed() && pw_handle.is_alive() {
-        let popped = pop_frame_aligned_samples(&mut consumer, &mut raw_scratch, ch);
+        let popped = pop_frame_aligned_samples(&mut consumer, &mut raw_scratch, capture_ch);
         if popped > 0 {
             // An internal reconnect invalidates the echo canceller, RNNoise, and any partial frame.
             let reconnect_gen = pw_handle.reconnect_generation();
@@ -1936,12 +2455,31 @@ fn run_mic_thread_pipewire(
                 seen_reconnect_gen = reconnect_gen;
                 accum_48k.clear();
                 mic_dsp.reset_capture_dsp();
+                delay_estimator.reset();
             }
-            accum_48k.extend_from_slice(&raw_scratch[..popped]);
+            append_pipewire_mic_capture_samples(
+                &mut mic_dsp,
+                &raw_scratch[..popped],
+                capture_channels,
+                target_channels,
+                &mut accum_48k,
+            );
             while accum_48k.len() >= chunk_len {
                 if let Some(new_rev) = aec_reverse_ref.take_if_changed(&mut seen_rev_gen) {
                     mic_dsp.set_aec_reverse_rx(new_rev);
+                    delay_estimator.reset();
                 }
+                let capture_queue_ms = ((consumer.slots() / capture_ch)
+                    + (accum_48k.len() / target_ch)) as f32
+                    * 1_000.0
+                    / CANONICAL_AUDIO_SAMPLE_RATE_HZ as f32;
+                let estimated_delay_ms = delay_estimator.update(
+                    delay_metrics.playback_period_ms(),
+                    delay_metrics.capture_period_ms(),
+                    capture_queue_ms,
+                );
+                mic_dsp.set_aec_delay_ms(estimated_delay_ms);
+
                 let mut pkt: Vec<f32> = accum_48k.drain(..chunk_len).collect();
                 let (mic_gain, ns_enabled, aec_enabled, mic_testing_active) =
                     read_mic_dsp_settings(&selection);
@@ -1959,10 +2497,12 @@ fn run_mic_thread_pipewire(
                         tracing::info!(
                             backend = "pipewire",
                             sample_rate_hz = CANONICAL_AUDIO_SAMPLE_RATE_HZ,
-                            channels = ch,
+                            capture_channels = capture_ch,
+                            channels = target_ch,
                             mic_gain,
                             noise_suppression_enabled = ns_enabled,
                             aec_enabled,
+                            aec_delay_ms = estimated_delay_ms,
                             rms_dbfs = lvl.rms_dbfs,
                             peak_dbfs = lvl.peak_dbfs,
                             "First raw microphone frame captured"
@@ -1976,6 +2516,7 @@ fn run_mic_thread_pipewire(
                             mic_gain,
                             noise_suppression_enabled = ns_enabled,
                             aec_enabled,
+                            aec_delay_ms = estimated_delay_ms,
                             "Audio mic stage telemetry"
                         );
                     }
@@ -1993,7 +2534,7 @@ fn run_mic_thread_pipewire(
             mic_worker_wait(
                 &mic_worker_parked,
                 || {
-                    consumer.slots() >= ch
+                    consumer.slots() >= capture_ch
                         || stop_flag.load(Ordering::Acquire)
                         || !pw_handle.is_alive()
                 },
@@ -2014,6 +2555,7 @@ fn run_mic_thread_cpal(
     target_channels: AudioChannels,
     selection: Arc<Mutex<AudioDeviceSelection>>,
     aec_reverse_ref: Arc<AecReverseRefSlot>,
+    delay_metrics: Arc<AecDelayMetrics>,
     stop_flag: Arc<AtomicBool>,
     init_tx: flume::Sender<Result<(), String>>,
 ) {
@@ -2029,6 +2571,7 @@ fn run_mic_thread_cpal(
         &stream_errored,
         &mic_worker_parked,
         &worker_thread,
+        &delay_metrics,
     ) {
         Ok(o) => o,
         Err(msg) => {
@@ -2056,6 +2599,7 @@ fn run_mic_thread_cpal(
         Vec::<f32>::with_capacity(CAPTURE_CHUNK_FRAMES_48K * target_channels.count() * 2);
     let chunk_len = CAPTURE_CHUNK_FRAMES_48K * target_channels.count();
     let mut mic_dsp = MicDspProcessor::new();
+    let mut delay_estimator = AecDelayEstimator::default();
     let mut seen_rev_gen = u64::MAX;
     let mut ts_us = 0u64;
 
@@ -2078,6 +2622,7 @@ fn run_mic_thread_cpal(
             drop(stream.take());
             accum_48k.clear();
             mic_dsp.reset_capture_dsp();
+            delay_estimator.reset();
 
             let mut reopened = None;
             for attempt in 1..=STREAM_REOPEN_MAX_ATTEMPTS {
@@ -2092,6 +2637,7 @@ fn run_mic_thread_cpal(
                     &stream_errored,
                     &mic_worker_parked,
                     &worker_thread,
+                    &delay_metrics,
                 ) {
                     Ok(o) => {
                         tracing::warn!(
@@ -2176,7 +2722,19 @@ fn run_mic_thread_cpal(
             while accum_48k.len() >= chunk_len {
                 if let Some(new_rev) = aec_reverse_ref.take_if_changed(&mut seen_rev_gen) {
                     mic_dsp.set_aec_reverse_rx(new_rev);
+                    delay_estimator.reset();
                 }
+                let ring_ms = (consumer.slots() / src_channels.max(1)) as f32 * 1_000.0
+                    / src_rate.max(1) as f32;
+                let accum_ms = (accum_48k.len() / target_channels.count().max(1)) as f32 * 1_000.0
+                    / CANONICAL_AUDIO_SAMPLE_RATE_HZ as f32;
+                let estimated_delay_ms = delay_estimator.update(
+                    delay_metrics.playback_period_ms(),
+                    delay_metrics.capture_period_ms(),
+                    ring_ms + accum_ms,
+                );
+                mic_dsp.set_aec_delay_ms(estimated_delay_ms);
+
                 let mut pkt: Vec<f32> = accum_48k.drain(..chunk_len).collect();
                 let (mic_gain, ns_enabled, aec_enabled, mic_testing_active) =
                     read_mic_dsp_settings(&selection);
@@ -2197,6 +2755,7 @@ fn run_mic_thread_cpal(
                             mic_gain,
                             noise_suppression_enabled = ns_enabled,
                             aec_enabled,
+                            aec_delay_ms = estimated_delay_ms,
                             rms_dbfs = lvl.rms_dbfs,
                             peak_dbfs = lvl.peak_dbfs,
                             "First raw microphone frame captured"
@@ -2209,6 +2768,7 @@ fn run_mic_thread_cpal(
                             mic_gain,
                             noise_suppression_enabled = ns_enabled,
                             aec_enabled,
+                            aec_delay_ms = estimated_delay_ms,
                             xruns = xruns.load(Ordering::Relaxed),
                             callbacks = callback_count.load(Ordering::Relaxed),
                             "Audio mic stage telemetry"
@@ -2246,6 +2806,8 @@ fn run_mic_thread_cpal(
 fn run_playback_thread(
     rx: FrameReceiver<RawAudioFrame>,
     selection: Arc<Mutex<AudioDeviceSelection>>,
+    aec_playback_bus: Arc<AecPlaybackBusSlot>,
+    delay_metrics: Arc<AecDelayMetrics>,
     stop_flag: Arc<AtomicBool>,
     output_muted: Arc<AtomicBool>,
     init_tx: flume::Sender<Result<(), String>>,
@@ -2255,6 +2817,8 @@ fn run_playback_thread(
         if run_playback_thread_pipewire(
             &rx,
             Arc::clone(&selection),
+            Arc::clone(&aec_playback_bus),
+            Arc::clone(&delay_metrics),
             &stop_flag,
             &output_muted,
             &init_tx,
@@ -2262,13 +2826,23 @@ fn run_playback_thread(
             return;
         }
     }
-    run_playback_thread_cpal(rx, selection, stop_flag, output_muted, init_tx);
+    run_playback_thread_cpal(
+        rx,
+        selection,
+        aec_playback_bus,
+        delay_metrics,
+        stop_flag,
+        output_muted,
+        init_tx,
+    );
 }
 
 #[cfg(target_os = "linux")]
 fn run_playback_thread_pipewire(
     rx: &FrameReceiver<RawAudioFrame>,
     selection: Arc<Mutex<AudioDeviceSelection>>,
+    aec_playback_bus: Arc<AecPlaybackBusSlot>,
+    delay_metrics: Arc<AecDelayMetrics>,
     stop_flag: &Arc<AtomicBool>,
     output_muted: &Arc<AtomicBool>,
     init_tx: &flume::Sender<Result<(), String>>,
@@ -2287,24 +2861,24 @@ fn run_playback_thread_pipewire(
     )
     .min(cap);
     let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(cap);
+    let (bus_gen, reverse_bus) = aec_playback_bus.take();
+    let (ret_prod, mut ret_cons) = rtrb::RingBuffer::<PlaybackReverseBus>::new(2);
     let underruns = Arc::new(AtomicU64::new(0));
     let callback_count = Arc::new(AtomicU64::new(0));
     let mut reader = PlaybackRingReader::with_counters(
         consumer,
         CANONICAL_AUDIO_SAMPLE_RATE_HZ,
         dst_channels,
+        Arc::clone(output_muted),
         Arc::clone(&underruns),
         Arc::clone(&callback_count),
+        delay_metrics,
+        reverse_bus,
+        Some(ret_prod),
     );
-    let muted_cb = Arc::clone(output_muted);
     let resolver = build_pw_target_resolver(selection, AudioDeviceDirection::Output);
 
     let fill_pcm = Box::new(move |dst: &mut [f32]| {
-        if muted_cb.load(Ordering::Acquire) {
-            reader.clear();
-            dst.fill(0.0);
-            return;
-        }
         let _ = reader.fill_output(dst);
     });
 
@@ -2319,6 +2893,9 @@ fn run_playback_thread_pipewire(
             h
         }
         Err(ratrix_media::linux::PwAudioOpenError::DaemonUnavailable(err)) => {
+            if let Ok(bus) = ret_cons.pop() {
+                aec_playback_bus.return_if_unchanged(bus_gen, bus);
+            }
             tracing::warn!(
                 %err,
                 "PipeWire daemon unavailable; falling back to cpal ALSA for playback output"
@@ -2327,6 +2904,9 @@ fn run_playback_thread_pipewire(
             return false;
         }
         Err(ratrix_media::linux::PwAudioOpenError::DeviceError(err)) => {
+            if let Ok(bus) = ret_cons.pop() {
+                aec_playback_bus.return_if_unchanged(bus_gen, bus);
+            }
             let _ = init_tx.send(Err(err));
             return true;
         }
@@ -2391,18 +2971,24 @@ fn run_playback_thread_pipewire(
     }
 
     pw_handle.stop_blocking();
+    if let Ok(bus) = ret_cons.pop() {
+        aec_playback_bus.return_if_unchanged(bus_gen, bus);
+    }
     true
 }
 
 fn run_playback_thread_cpal(
     rx: FrameReceiver<RawAudioFrame>,
     selection: Arc<Mutex<AudioDeviceSelection>>,
+    aec_playback_bus: Arc<AecPlaybackBusSlot>,
+    delay_metrics: Arc<AecDelayMetrics>,
     stop_flag: Arc<AtomicBool>,
     output_muted: Arc<AtomicBool>,
     init_tx: flume::Sender<Result<(), String>>,
 ) {
     let host = cpal::default_host();
     let stream_errored = Arc::new(AtomicBool::new(false));
+    let (bus_gen, mut held_reverse_bus) = aec_playback_bus.take();
 
     let initial_output = read_selected_output(&selection);
     let opened = match open_output_stream_with_fallback(
@@ -2410,9 +2996,14 @@ fn run_playback_thread_cpal(
         initial_output.as_deref(),
         &output_muted,
         &stream_errored,
+        &delay_metrics,
+        &mut held_reverse_bus,
     ) {
         Ok(o) => o,
         Err(msg) => {
+            if let Some(bus) = held_reverse_bus.take() {
+                aec_playback_bus.return_if_unchanged(bus_gen, bus);
+            }
             let _ = init_tx.send(Err(msg));
             return;
         }
@@ -2427,6 +3018,7 @@ fn run_playback_thread_cpal(
     let mut underruns = opened.underruns;
     let mut xruns = opened.xruns;
     let mut callback_count = opened.callback_count;
+    let mut reverse_bus_return = opened.reverse_bus_return;
     let mut last_cb_seen = 0u64;
     let mut last_cb_progress = Instant::now();
     let mut last_telemetry = Instant::now();
@@ -2465,6 +3057,9 @@ fn run_playback_thread_cpal(
 
         if stream_errored.swap(false, Ordering::AcqRel) {
             drop(stream.take());
+            if let Ok(bus) = reverse_bus_return.pop() {
+                held_reverse_bus = Some(bus);
+            }
 
             let mut reopened = None;
             for attempt in 1..=STREAM_REOPEN_MAX_ATTEMPTS {
@@ -2478,6 +3073,8 @@ fn run_playback_thread_cpal(
                     live_output.as_deref(),
                     &output_muted,
                     &stream_errored,
+                    &delay_metrics,
+                    &mut held_reverse_bus,
                 ) {
                     Ok(o) => {
                         tracing::warn!(
@@ -2508,6 +3105,7 @@ fn run_playback_thread_cpal(
                     underruns = o.underruns;
                     xruns = o.xruns;
                     callback_count = o.callback_count;
+                    reverse_bus_return = o.reverse_bus_return;
                     last_cb_seen = 0;
                     last_cb_progress = Instant::now();
                     dst_layout = if dst_channels_usize == 1 {
@@ -2629,6 +3227,12 @@ fn run_playback_thread_cpal(
     }
 
     drop(stream.take());
+    if let Ok(bus) = reverse_bus_return.pop() {
+        held_reverse_bus = Some(bus);
+    }
+    if let Some(bus) = held_reverse_bus.take() {
+        aec_playback_bus.return_if_unchanged(bus_gen, bus);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2636,6 +3240,7 @@ fn build_typed_input_stream(
     device: &cpal::Device,
     config: StreamConfig,
     sample_format: SampleFormat,
+    src_rate: u32,
     src_channels: usize,
     producer: rtrb::Producer<f32>,
     stream_errored: Arc<AtomicBool>,
@@ -2643,11 +3248,13 @@ fn build_typed_input_stream(
     worker_thread: thread::Thread,
     xruns: Arc<AtomicU64>,
     callback_count: Arc<AtomicU64>,
+    delay_metrics: Arc<AecDelayMetrics>,
 ) -> Result<Stream, String> {
     match sample_format {
         SampleFormat::F32 => build_input_for::<f32>(
             device,
             config,
+            src_rate,
             src_channels,
             producer,
             stream_errored,
@@ -2655,10 +3262,12 @@ fn build_typed_input_stream(
             worker_thread,
             xruns,
             callback_count,
+            delay_metrics,
         ),
         SampleFormat::I16 => build_input_for::<i16>(
             device,
             config,
+            src_rate,
             src_channels,
             producer,
             stream_errored,
@@ -2666,10 +3275,12 @@ fn build_typed_input_stream(
             worker_thread,
             xruns,
             callback_count,
+            delay_metrics,
         ),
         SampleFormat::I32 => build_input_for::<i32>(
             device,
             config,
+            src_rate,
             src_channels,
             producer,
             stream_errored,
@@ -2677,10 +3288,12 @@ fn build_typed_input_stream(
             worker_thread,
             xruns,
             callback_count,
+            delay_metrics,
         ),
         SampleFormat::U16 => build_input_for::<u16>(
             device,
             config,
+            src_rate,
             src_channels,
             producer,
             stream_errored,
@@ -2688,6 +3301,7 @@ fn build_typed_input_stream(
             worker_thread,
             xruns,
             callback_count,
+            delay_metrics,
         ),
         other => Err(format!("unsupported cpal input sample format: {other:?}")),
     }
@@ -2697,6 +3311,7 @@ fn build_typed_input_stream(
 fn build_input_for<T>(
     device: &cpal::Device,
     config: StreamConfig,
+    src_rate: u32,
     src_channels: usize,
     mut producer: rtrb::Producer<f32>,
     stream_errored: Arc<AtomicBool>,
@@ -2704,6 +3319,7 @@ fn build_input_for<T>(
     worker_thread: thread::Thread,
     xruns: Arc<AtomicU64>,
     callback_count: Arc<AtomicU64>,
+    delay_metrics: Arc<AecDelayMetrics>,
 ) -> Result<Stream, String>
 where
     T: SizedSample,
@@ -2718,6 +3334,7 @@ where
                 // Guard 3: Zero heap allocation, zero mutexes (wait-free SPSC ring buffer).
                 callback_count.fetch_add(1, Ordering::Relaxed);
                 let aligned = (data.len() / ch) * ch;
+                delay_metrics.record_capture_period(aligned / ch, src_rate);
                 let to_write = ((aligned.min(producer.slots())) / ch) * ch;
                 if to_write == 0 {
                     return;
@@ -2760,23 +3377,14 @@ fn build_typed_output_stream(
     config: StreamConfig,
     sample_format: SampleFormat,
     reader: PlaybackRingReader,
-    output_muted: Arc<AtomicBool>,
     stream_errored: Arc<AtomicBool>,
     xruns: Arc<AtomicU64>,
 ) -> Result<Stream, String> {
     match sample_format {
-        SampleFormat::F32 => {
-            build_output_for::<f32>(device, config, reader, output_muted, stream_errored, xruns)
-        }
-        SampleFormat::I16 => {
-            build_output_for::<i16>(device, config, reader, output_muted, stream_errored, xruns)
-        }
-        SampleFormat::I32 => {
-            build_output_for::<i32>(device, config, reader, output_muted, stream_errored, xruns)
-        }
-        SampleFormat::U16 => {
-            build_output_for::<u16>(device, config, reader, output_muted, stream_errored, xruns)
-        }
+        SampleFormat::F32 => build_output_for::<f32>(device, config, reader, stream_errored, xruns),
+        SampleFormat::I16 => build_output_for::<i16>(device, config, reader, stream_errored, xruns),
+        SampleFormat::I32 => build_output_for::<i32>(device, config, reader, stream_errored, xruns),
+        SampleFormat::U16 => build_output_for::<u16>(device, config, reader, stream_errored, xruns),
         other => Err(format!("unsupported cpal output sample format: {other:?}")),
     }
 }
@@ -2785,7 +3393,6 @@ fn build_output_for<T>(
     device: &cpal::Device,
     config: StreamConfig,
     mut reader: PlaybackRingReader,
-    output_muted: Arc<AtomicBool>,
     stream_errored: Arc<AtomicBool>,
     xruns: Arc<AtomicU64>,
 ) -> Result<Stream, String>
@@ -2798,11 +3405,8 @@ where
             config,
             move |data: &mut [T], _info| {
                 // Guard 3: Zero heap allocation, zero mutexes (wait-free SPSC ring buffer).
-                if output_muted.load(Ordering::Acquire) {
-                    reader.clear();
-                    data.fill(T::EQUILIBRIUM);
-                    return;
-                }
+                // `fill_output` enforces `output_muted` internally and still feeds silence (+
+                // optional soundboard tap) to the post-ring AEC3 reverse bus at exact DAC phase.
                 let _ = reader.fill_output(data);
             },
             move |err| {
@@ -3094,29 +3698,262 @@ mod tests {
         let (mut prod, cons) = rtrb::RingBuffer::<f32>::new(cap);
         let mut reader = PlaybackRingReader::new(cons, sample_rate, channels);
 
-        // Large 42.6 ms period (2048 frames = 4096 samples) > 30 ms pre-roll (2880 samples).
+        // Large 42.67 ms period (2048 frames = 4096 samples) > 30 ms pre-roll (2880 samples).
+        // Priming must require `aligned_dst + pre_roll_samples` (4096 + 2880 = 6976 samples) so
+        // releasing priming leaves a full 30 ms cushion instead of draining straight to 0.
         let large_period = vec![0.0_f32; 2048 * channels];
-        // Push only 32 ms (3072 samples) — enough for old 30 ms pre-roll, NOT enough for full period.
         assert_eq!(
-            push_frame_aligned_samples(&mut prod, &vec![0.25_f32; 3072], channels, max_q),
-            3072
+            push_frame_aligned_samples(&mut prod, &vec![0.25_f32; 4512], channels, max_q),
+            4512
         );
         let mut out = large_period.clone();
         assert_eq!(
             reader.fill_output(&mut out),
             0,
-            "must stay priming until full period ready"
+            "must stay priming until full 2048-frame period + 30 ms cushion is queued"
         );
         assert!(reader.priming);
 
-        // Push another 15 ms (1440 samples) -> 4512 >= 4096 -> serves full clean period with zero underrun.
+        // Top up to 6976 samples (2048 + 1440 frames): releases priming and leaves 2880 samples.
+        let needed = (4096 + 2880) - 4512;
         assert_eq!(
-            push_frame_aligned_samples(&mut prod, &vec![0.25_f32; 1440], channels, max_q),
-            1440
+            push_frame_aligned_samples(&mut prod, &vec![0.25_f32; needed], channels, max_q),
+            needed
         );
         assert_eq!(reader.fill_output(&mut out), 4096);
         assert!(!reader.priming);
         assert_eq!(reader.underruns.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            reader.consumer.slots(),
+            2880,
+            "full 30 ms cushion must remain after releasing 2048-frame priming"
+        );
+
+        // Steady-state 2048-frame callbacks paced by 10 ms (480-frame) mixer ticks never underrun.
+        // 4 ticks = 1920 frames (< 2048), absorbed cleanly by the 1440-frame cushion; 5th tick
+        // restores the cushion above 2048.
+        for cycle in 0..4 {
+            let ticks = if cycle % 2 == 0 { 4 } else { 5 };
+            for _ in 0..ticks {
+                assert_eq!(
+                    push_frame_aligned_samples(&mut prod, &vec![0.25_f32; 960], channels, max_q),
+                    960
+                );
+            }
+            assert_eq!(reader.fill_output(&mut out), 4096);
+            assert!(!reader.priming);
+        }
+        assert_eq!(reader.underruns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn post_ring_reverse_bus_respects_output_mute_sums_soundboard_and_handles_2048_bursts() {
+        use super::{
+            pop_reverse_ref_samples, push_reverse_ref_chunk, AecDelayMetrics, PlaybackReverseBus,
+            AEC_REVERSE_RING_CAPACITY_SAMPLES, SOUNDBOARD_TAP_MAX_LAG_SAMPLES,
+        };
+        use std::sync::Arc;
+
+        let sample_rate = 48_000u32;
+        let channels = 2usize;
+        let cap = aligned_ring_samples(sample_rate, channels, RING_CAPACITY_MS);
+        let max_q = aligned_ring_samples(sample_rate, channels, PLAYBACK_MAX_QUEUED_MS);
+        let (mut pb_prod, pb_cons) = rtrb::RingBuffer::<f32>::new(cap);
+        let (rev_prod, mut rev_cons) =
+            rtrb::RingBuffer::<f32>::new(AEC_REVERSE_RING_CAPACITY_SAMPLES);
+        let (mut sb_prod, sb_cons) =
+            rtrb::RingBuffer::<f32>::new(AEC_REVERSE_RING_CAPACITY_SAMPLES);
+        let (ret_prod, mut ret_cons) = rtrb::RingBuffer::<PlaybackReverseBus>::new(2);
+
+        let output_muted = Arc::new(AtomicBool::new(false));
+        let delay_metrics = Arc::new(AecDelayMetrics::default());
+        let mut reader = PlaybackRingReader::with_counters(
+            pb_cons,
+            sample_rate,
+            channels,
+            Arc::clone(&output_muted),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::clone(&delay_metrics),
+            Some(PlaybackReverseBus::new(rev_prod, Some(sb_cons))),
+            Some(ret_prod),
+        );
+
+        // 1. output_muted == true clears queued playback and pushes exact silence into AEC reverse.
+        assert_eq!(
+            push_frame_aligned_samples(&mut pb_prod, &vec![0.6_f32; 8192], channels, max_q),
+            8192
+        );
+        output_muted.store(true, Ordering::Release);
+        let mut out_1024 = vec![0.9_f32; 1024 * channels];
+        assert_eq!(reader.fill_output(&mut out_1024), 0);
+        assert!(out_1024.iter().all(|&s| s == 0.0));
+        let mut rev_1024 = vec![0.5_f32; 1024];
+        assert_eq!(pop_reverse_ref_samples(&mut rev_cons, &mut rev_1024), 1024);
+        assert!(
+            rev_1024.iter().all(|&s| s == 0.0),
+            "muted output must push silence into AEC reverse reference"
+        );
+        let pb_ms_1024 = delay_metrics.playback_period_ms().expect("period recorded");
+        assert!((pb_ms_1024 - (1024.0 * 1000.0 / 48_000.0)).abs() < 0.05);
+
+        // 2. Unmute and render a 1024-frame burst summed with a 1024-sample soundboard burst
+        //    (including NaN sanitization and +1.0 clamping).
+        output_muted.store(false, Ordering::Release);
+        let mut stereo_pb = Vec::with_capacity(8192 * channels);
+        for _ in 0..8192 {
+            stereo_pb.push(0.5);
+            stereo_pb.push(0.3); // mono fold = 0.4
+        }
+        assert_eq!(
+            push_frame_aligned_samples(&mut pb_prod, &stereo_pb, channels, max_q),
+            stereo_pb.len().min(max_q)
+        );
+        let mut sb_1024 = vec![0.3_f32; 1024];
+        sb_1024[10] = f32::NAN;
+        sb_1024[20] = 0.9;
+        assert_eq!(push_reverse_ref_chunk(&mut sb_prod, &sb_1024), 1024);
+
+        assert_eq!(reader.fill_output(&mut out_1024), 1024 * channels);
+        assert_eq!(pop_reverse_ref_samples(&mut rev_cons, &mut rev_1024), 1024);
+        assert!((rev_1024[0] - 0.7).abs() < 1e-6);
+        assert!((rev_1024[10] - 0.4).abs() < 1e-6);
+        assert_eq!(rev_1024[20], 1.0);
+        assert!((rev_1024[1023] - 0.7).abs() < 1e-6);
+
+        // 3. 2048-frame burst with excess soundboard backlog (> 80 ms) drains stale soundboard
+        //    lag first and sums the newest 2048 samples cleanly at exact DAC-callback length.
+        let stale_sb = vec![0.1_f32; SOUNDBOARD_TAP_MAX_LAG_SAMPLES];
+        let fresh_sb = vec![0.25_f32; 2048];
+        assert_eq!(
+            push_reverse_ref_chunk(&mut sb_prod, &stale_sb),
+            stale_sb.len()
+        );
+        assert_eq!(
+            push_reverse_ref_chunk(&mut sb_prod, &fresh_sb),
+            fresh_sb.len()
+        );
+
+        let mut out_2048 = vec![0.0_f32; 2048 * channels];
+        assert_eq!(reader.fill_output(&mut out_2048), 2048 * channels);
+        let mut rev_2048 = vec![0.0_f32; 2048];
+        assert_eq!(pop_reverse_ref_samples(&mut rev_cons, &mut rev_2048), 2048);
+        assert!(
+            (rev_2048[0] - 0.65).abs() < 1e-5 && (rev_2048[2047] - 0.65).abs() < 1e-5,
+            "expected newest 2048 soundboard burst (0.4 + 0.25 = 0.65), got first={} last={}",
+            rev_2048[0],
+            rev_2048[2047]
+        );
+        let pb_ms_2048 = delay_metrics.playback_period_ms().expect("period recorded");
+        assert!((pb_ms_2048 - (2048.0 * 1000.0 / 48_000.0)).abs() < 0.05);
+
+        // Dropping reader returns the reverse bus wait-free for stream reopen recovery.
+        drop(reader);
+        assert!(ret_cons.pop().is_ok());
+    }
+
+    #[test]
+    fn aec_delay_estimator_falls_back_tracks_smoothly_and_clamps() {
+        use super::{AecDelayEstimator, DEFAULT_AEC_STREAM_DELAY_MS, MAX_AEC_STREAM_DELAY_MS};
+
+        let mut est = AecDelayEstimator::default();
+        // Before any callback reports, gracefully fall back to 60 ms.
+        assert_eq!(est.current_delay_ms(), DEFAULT_AEC_STREAM_DELAY_MS);
+        assert_eq!(est.update(None, None, 15.0), DEFAULT_AEC_STREAM_DELAY_MS);
+
+        // First real measurement (480-frame 10 ms periods + 10 ms queue + 20 ms base = 50 ms).
+        let d0 = est.update(Some(10.0), Some(10.0), 10.0);
+        assert_eq!(d0, 50);
+
+        // Jump to 2048-frame (~42.67 ms) periods + 20 ms queue (target ~125.3 ms): EMA tracks
+        // smoothly rather than jumping instantaneously on a single frame.
+        let d1 = est.update(Some(42.67), Some(42.67), 20.0);
+        assert!(d1 > d0 && d1 < 125, "expected smooth EMA step, got {d1}");
+        let mut converged = d1;
+        for _ in 0..80 {
+            converged = est.update(Some(42.67), Some(42.67), 20.0);
+        }
+        assert!(
+            (124..=126).contains(&converged),
+            "expected convergence near 125 ms, got {converged}"
+        );
+
+        // Extreme values clamp cleanly to [0, 500] ms; NaN/negative inputs sanitize safely.
+        let mut clamped = converged;
+        for _ in 0..100 {
+            clamped = est.update(Some(800.0), Some(800.0), 400.0);
+        }
+        assert_eq!(clamped, MAX_AEC_STREAM_DELAY_MS);
+
+        let mut zero_est = AecDelayEstimator::new(1.0, 0.0);
+        assert_eq!(zero_est.update(Some(-50.0), Some(f32::NAN), -10.0), 0);
+
+        // Reset restores the 60 ms fallback until callbacks report again.
+        est.reset();
+        assert_eq!(est.current_delay_ms(), DEFAULT_AEC_STREAM_DELAY_MS);
+    }
+
+    #[test]
+    fn pipewire_smart_stereo_to_mono_preserves_0db_for_left_right_and_duplicated_mono() {
+        use super::{
+            append_pipewire_mic_capture_samples, pipewire_mic_capture_channels, MicDspProcessor,
+        };
+        use ratrix_media::AudioChannels;
+
+        assert_eq!(
+            pipewire_mic_capture_channels(AudioChannels::Mono),
+            AudioChannels::Stereo
+        );
+
+        fn run_case(make_pair: impl Fn(usize) -> (f32, f32)) -> f32 {
+            let mut dsp = MicDspProcessor::new();
+            let mut accum = Vec::new();
+            let mut last_rms = 0.0_f32;
+            for chunk_idx in 0..16 {
+                let mut stereo = Vec::with_capacity(480 * 2);
+                for i in 0..480 {
+                    let (l, r) = make_pair(chunk_idx * 480 + i);
+                    stereo.push(l);
+                    stereo.push(r);
+                }
+                accum.clear();
+                append_pipewire_mic_capture_samples(
+                    &mut dsp,
+                    &stereo,
+                    AudioChannels::Stereo,
+                    AudioChannels::Mono,
+                    &mut accum,
+                );
+                assert_eq!(accum.len(), 480);
+                last_rms = ratrix_media::compute_audio_level(&accum).rms;
+            }
+            last_rms
+        }
+
+        let sine = |n: usize| -> f32 {
+            0.5 * (2.0 * std::f32::consts::PI * 1_000.0 * (n as f32) / 48_000.0).sin()
+        };
+        let expected_rms = 0.5 / std::f32::consts::SQRT_2; // ~0.35355 (0 dB reference)
+
+        let left_only_rms = run_case(|n| (sine(n), 0.0));
+        let right_only_rms = run_case(|n| (0.0, sine(n)));
+        let dup_mono_rms = run_case(|n| {
+            let s = sine(n);
+            (s, s)
+        });
+
+        assert!(
+            (left_only_rms - expected_rms).abs() < 0.01,
+            "L-only USB interface must yield 0 dB (~{expected_rms:.4}), got {left_only_rms:.4}"
+        );
+        assert!(
+            (right_only_rms - expected_rms).abs() < 0.01,
+            "R-only USB interface must yield 0 dB (~{expected_rms:.4}), got {right_only_rms:.4}"
+        );
+        assert!(
+            (dup_mono_rms - expected_rms).abs() < 0.01,
+            "Duplicated mono mic must yield 0 dB (~{expected_rms:.4}), got {dup_mono_rms:.4}"
+        );
     }
 
     #[test]

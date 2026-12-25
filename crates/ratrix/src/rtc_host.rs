@@ -353,6 +353,7 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
             match self.start_audio_capture_inner().await {
                 Ok((arx, mut handle)) => {
                     let ended_rx = handle.take_ended_receiver();
+                    let startup_warning = handle.startup_warning().map(str::to_owned);
                     (
                         Some(arx),
                         Some(Box::new(PlatformScreenshareAudioStopper {
@@ -360,7 +361,7 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
                         })
                             as Box<dyn ScreenshareCaptureStopper>),
                         ended_rx,
-                        None,
+                        startup_warning,
                     )
                 }
                 Err(err) => {
@@ -399,12 +400,14 @@ impl ScreenshareCaptureProvider for PlatformScreenshareProvider {
         match self.start_audio_capture_inner().await {
             Ok((frames, mut handle)) => {
                 let ended = handle.take_ended_receiver();
+                let warning = handle.startup_warning().map(str::to_owned);
                 Ok(CapturedScreenshareAudio {
                     frames,
                     stopper: Some(Box::new(PlatformScreenshareAudioStopper {
                         audio_handle: Some(handle),
                     })),
                     ended,
+                    warning,
                 })
             }
             Err(err) => {

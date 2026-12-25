@@ -45,13 +45,10 @@ use pw::{
 };
 
 use crate::{
-    audio::{
-        convert_interleaved_channels, AudioChannels, LinearResampler,
-        CANONICAL_AUDIO_SAMPLE_RATE_HZ,
-    },
+    audio::{AudioChannels, LinearResampler, CANONICAL_AUDIO_SAMPLE_RATE_HZ},
     audio_watch::next_reconnect_attempt,
     hardware::AudioDeviceInfo,
-    linux::pipewire_capture::{decode_pipewire_audio_bytes, ensure_pipewire_init},
+    linux::pipewire_capture::ensure_pipewire_init,
 };
 
 /// PipeWire `node.name` for Ratrix voice microphone capture.
@@ -64,8 +61,11 @@ pub const PW_SOUNDBOARD_OUT_NODE_NAME: &str = "ratrix-soundboard-out";
 pub const PW_CALL_NODE_LATENCY: &str = "480/48000";
 
 const PW_STARTUP_TIMEOUT: Duration = Duration::from_secs(3);
-/// Bounded per-callback output frame cap (20 ms @ 48 kHz, safely under the 30 ms pre-roll).
-const PW_PLAYBACK_MAX_CHUNK_FRAMES: usize = 960;
+/// Bounded per-callback output/capture frame cap (4096 frames ≈ 85.3 ms @ 48 kHz) so 1024/2048/4096
+/// PipeWire quantums never truncate buffers or allocate on the RT thread.
+pub const PW_PLAYBACK_MAX_CHUNK_FRAMES: usize = 4096;
+/// Maximum capture source channels accommodated in the pre-allocated RT decode scratch buffer.
+const PW_CAPTURE_MAX_SRC_CHANNELS: usize = 8;
 const PW_REOPEN_POLL_MS: u64 = 25;
 /// A connected (at least `Paused`) stream surviving this long restores the reconnect budget even
 /// if it never reached `Streaming`.
@@ -461,7 +461,119 @@ struct PwCaptureState {
     negotiated: bool,
     resampler: Option<LinearResampler>,
     last_rate: u32,
+    decode_scratch: Vec<f32>,
+    convert_scratch: Vec<f32>,
+    resample_scratch: Vec<f32>,
     on_pcm: PwCaptureCallback,
+}
+
+/// Zero-allocation PipeWire PCM byte decoder writing into a pre-allocated `out` buffer capped to
+/// `out.capacity()`.
+fn decode_pw_audio_bytes_into_bounded(
+    format: AudioFormat,
+    bytes: &[u8],
+    out: &mut Vec<f32>,
+) -> bool {
+    out.clear();
+    let cap = out.capacity();
+    if cap == 0 || bytes.is_empty() {
+        return false;
+    }
+    match format {
+        AudioFormat::S16LE => {
+            if !bytes.len().is_multiple_of(2) {
+                return false;
+            }
+            let (chunks, _) = bytes.as_chunks::<2>();
+            let n = chunks.len().min(cap);
+            for &c in &chunks[..n] {
+                let s = i16::from_le_bytes(c);
+                out.push((f32::from(s) / 32_768.0).clamp(-1.0, 1.0));
+            }
+            true
+        }
+        AudioFormat::S32LE => {
+            if !bytes.len().is_multiple_of(4) {
+                return false;
+            }
+            let (chunks, _) = bytes.as_chunks::<4>();
+            let n = chunks.len().min(cap);
+            for &c in &chunks[..n] {
+                let s = i32::from_le_bytes(c);
+                out.push((s as f64 / 2_147_483_648.0).clamp(-1.0, 1.0) as f32);
+            }
+            true
+        }
+        // Default / `AudioFormat::F32LE`
+        _ => {
+            if !bytes.len().is_multiple_of(4) {
+                return false;
+            }
+            let (chunks, _) = bytes.as_chunks::<4>();
+            let n = chunks.len().min(cap);
+            for &c in &chunks[..n] {
+                out.push(f32::from_le_bytes(c));
+            }
+            true
+        }
+    }
+}
+
+/// Zero-allocation channel converter writing into pre-allocated `out` capped to `out.capacity()`.
+///
+/// Preserves 2-channel Stereo PCM completely intact without downmixing when `AudioChannels::Stereo`
+/// is requested, and duplicates 1-channel mono inputs identically onto `[L, R]` (`x -> [x, x]`).
+pub(crate) fn convert_pw_channels_into_bounded(
+    samples: &[f32],
+    src_channels: usize,
+    dst_channels: AudioChannels,
+    out: &mut Vec<f32>,
+) -> bool {
+    out.clear();
+    if src_channels == 0 || !samples.len().is_multiple_of(src_channels) {
+        return false;
+    }
+    let dst_ch = dst_channels.count();
+    let max_frames = out.capacity() / dst_ch;
+    let frames = (samples.len() / src_channels).min(max_frames);
+    if frames == 0 {
+        return false;
+    }
+    match dst_channels {
+        AudioChannels::Stereo => match src_channels {
+            2 => {
+                out.extend_from_slice(&samples[..frames * 2]);
+            }
+            1 => {
+                for &s in &samples[..frames] {
+                    out.push(s);
+                    out.push(s);
+                }
+            }
+            _ => {
+                for frame in samples[..frames * src_channels].chunks_exact(src_channels) {
+                    out.push(frame[0]);
+                    out.push(frame[1]);
+                }
+            }
+        },
+        AudioChannels::Mono => match src_channels {
+            1 => {
+                out.extend_from_slice(&samples[..frames]);
+            }
+            2 => {
+                for pair in samples[..frames * 2].as_chunks::<2>().0 {
+                    out.push(0.5 * (pair[0] + pair[1]));
+                }
+            }
+            _ => {
+                for frame in samples[..frames * src_channels].chunks_exact(src_channels) {
+                    out.push(0.5 * (frame[0] + frame[1]));
+                }
+            }
+        },
+    }
+    true
 }
 
 struct PwPlaybackState {
@@ -699,11 +811,17 @@ fn run_single_pw_stream_attempt(
     match mode {
         PwStreamMode::Capture(on_pcm_slot) => {
             let on_pcm = std::mem::replace(on_pcm_slot, Box::new(|_| {}));
+            let dst_ch = channels.count();
             let state = Rc::new(RefCell::new(PwCaptureState {
                 info: AudioInfoRaw::new(),
                 negotiated: false,
                 resampler: None,
                 last_rate: 0,
+                decode_scratch: Vec::with_capacity(
+                    PW_PLAYBACK_MAX_CHUNK_FRAMES * PW_CAPTURE_MAX_SRC_CHANNELS,
+                ),
+                convert_scratch: Vec::with_capacity(PW_PLAYBACK_MAX_CHUNK_FRAMES * dst_ch),
+                resample_scratch: Vec::with_capacity(PW_PLAYBACK_MAX_CHUNK_FRAMES * dst_ch * 2),
                 on_pcm,
             }));
             let state_out = Rc::clone(&state);
@@ -789,26 +907,41 @@ fn run_single_pw_stream_attempt(
                     let Some(bytes) = raw.get(offset..end) else {
                         return;
                     };
-                    let Ok(samples) = decode_pipewire_audio_bytes(st.info.format(), bytes) else {
+                    let fmt = st.info.format();
+                    let PwCaptureState {
+                        decode_scratch,
+                        convert_scratch,
+                        resample_scratch,
+                        resampler,
+                        on_pcm,
+                        ..
+                    } = &mut *st;
+                    if !decode_pw_audio_bytes_into_bounded(fmt, bytes, decode_scratch) {
                         return;
-                    };
-                    let Ok(converted) =
-                        convert_interleaved_channels(&samples, src_channels, channels)
-                    else {
+                    }
+                    if !convert_pw_channels_into_bounded(
+                        decode_scratch,
+                        src_channels,
+                        channels,
+                        convert_scratch,
+                    ) {
                         return;
-                    };
-                    let canonical = if src_rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ {
-                        converted
-                    } else if let Some(ref mut rs) = st.resampler {
-                        match rs.process(&converted) {
-                            Ok(r) => r,
-                            Err(_) => return,
+                    }
+                    let canonical: &[f32] = if src_rate == CANONICAL_AUDIO_SAMPLE_RATE_HZ {
+                        convert_scratch.as_slice()
+                    } else if let Some(rs) = resampler.as_mut() {
+                        if rs
+                            .process_into_bounded(convert_scratch, resample_scratch)
+                            .is_err()
+                        {
+                            return;
                         }
+                        resample_scratch.as_slice()
                     } else {
                         return;
                     };
                     if !canonical.is_empty() {
-                        (st.on_pcm)(&canonical);
+                        (on_pcm)(canonical);
                     }
                 })
                 .register();
@@ -885,12 +1018,12 @@ fn run_single_pw_stream_attempt(
                         return;
                     };
                     let n_frames = if let Some(slice) = data.data() {
-                        let max_frames = (slice.len() / stride).min(PW_PLAYBACK_MAX_CHUNK_FRAMES);
-                        let n_samples = max_frames * ch_count;
                         let mut st = user_data.borrow_mut();
-                        if st.scratch.len() < n_samples {
-                            st.scratch.resize(n_samples, 0.0);
-                        }
+                        let scratch_max_frames = st.scratch.len() / ch_count;
+                        let max_frames = (slice.len() / stride)
+                            .min(PW_PLAYBACK_MAX_CHUNK_FRAMES)
+                            .min(scratch_max_frames);
+                        let n_samples = max_frames * ch_count;
                         let PwPlaybackState { scratch, fill_pcm } = &mut *st;
                         fill_pcm(&mut scratch[..n_samples]);
                         for (dst, &sample) in slice[..n_frames_bytes(max_frames, stride)]
@@ -1171,5 +1304,39 @@ mod tests {
             pw_reopen_backoff_ms(99),
             *PW_REOPEN_SCHEDULE_MS.last().unwrap()
         );
+    }
+
+    #[test]
+    fn pw_playback_max_chunk_frames_covers_2048_and_stereo_passthrough_avoids_downmix() {
+        const {
+            assert!(
+                PW_PLAYBACK_MAX_CHUNK_FRAMES >= 2048,
+                "PipeWire playback chunk cap must accommodate 2048+ frame quantums"
+            );
+        }
+
+        let mut out = Vec::with_capacity(2048 * 2);
+        let cap_before = out.capacity();
+        // L-only 2-channel stereo stays intact (zero naive 0.5*(L+R) downmix).
+        let l_only = [0.8_f32, 0.0, -0.6, 0.0];
+        assert!(convert_pw_channels_into_bounded(
+            &l_only,
+            2,
+            AudioChannels::Stereo,
+            &mut out
+        ));
+        assert_eq!(out, l_only);
+        assert_eq!(out.capacity(), cap_before);
+
+        // True 1-channel mono duplicates cleanly onto [L, R] at 0 dB.
+        let mono = [0.5_f32, -0.25];
+        assert!(convert_pw_channels_into_bounded(
+            &mono,
+            1,
+            AudioChannels::Stereo,
+            &mut out
+        ));
+        assert_eq!(out, [0.5_f32, 0.5, -0.25, -0.25]);
+        assert_eq!(out.capacity(), cap_before);
     }
 }

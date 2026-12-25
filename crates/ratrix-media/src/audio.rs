@@ -1238,11 +1238,41 @@ impl LinearResampler {
         }
 
         let in_frames = input.len() / ch;
-        let step = f64::from(self.from_hz) / f64::from(self.to_hz);
         let mut out = Vec::with_capacity(
             ((in_frames as u128 * u128::from(self.to_hz)) / u128::from(self.from_hz) + 2) as usize
                 * ch,
         );
+        self.process_into_bounded(input, &mut out)?;
+        Ok(out)
+    }
+
+    /// Resamples the next contiguous interleaved chunk into a pre-allocated `out` buffer without
+    /// reallocating past `out.capacity()`.
+    pub fn process_into_bounded(
+        &mut self,
+        input: &[f32],
+        out: &mut Vec<f32>,
+    ) -> Result<(), MediaValidationError> {
+        out.clear();
+        let ch = self.channels.count();
+        if !input.len().is_multiple_of(ch) {
+            return Err(MediaValidationError::UnalignedAudioSamples {
+                len: input.len(),
+                channels: ch,
+            });
+        }
+        if input.is_empty() {
+            return Ok(());
+        }
+        if self.from_hz == self.to_hz {
+            let max_samples = ((out.capacity() / ch) * ch).min(input.len());
+            out.extend_from_slice(&input[..max_samples]);
+            return Ok(());
+        }
+
+        let in_frames = input.len() / ch;
+        let step = f64::from(self.from_hz) / f64::from(self.to_hz);
+        let max_out_samples = (out.capacity() / ch) * ch;
 
         // Index space: if `has_prev`, index -1 refers to `self.prev_frame`, 0..in_frames refers to `input`.
         while self.phase < (in_frames as f64 - 1.0) {
@@ -1251,26 +1281,28 @@ impl LinearResampler {
             let idx1 = idx0 + 1;
             let frac = (self.phase - idx0_f) as f32;
 
-            for c in 0..ch {
-                let s0 = if idx0 < 0 {
-                    if self.has_prev {
-                        self.prev_frame[c]
+            if out.len() + ch <= max_out_samples {
+                for c in 0..ch {
+                    let s0 = if idx0 < 0 {
+                        if self.has_prev {
+                            self.prev_frame[c]
+                        } else {
+                            input[c]
+                        }
                     } else {
-                        input[c]
-                    }
-                } else {
-                    input[idx0 as usize * ch + c]
-                };
-                let s1 = if idx1 < 0 {
-                    if self.has_prev {
-                        self.prev_frame[c]
+                        input[idx0 as usize * ch + c]
+                    };
+                    let s1 = if idx1 < 0 {
+                        if self.has_prev {
+                            self.prev_frame[c]
+                        } else {
+                            input[c]
+                        }
                     } else {
-                        input[c]
-                    }
-                } else {
-                    input[idx1 as usize * ch + c]
-                };
-                out.push(s0 + (s1 - s0) * frac);
+                        input[idx1 as usize * ch + c]
+                    };
+                    out.push(s0 + (s1 - s0) * frac);
+                }
             }
 
             self.phase += step;
@@ -1280,7 +1312,7 @@ impl LinearResampler {
         self.prev_frame
             .copy_from_slice(&input[(in_frames - 1) * ch..]);
         self.has_prev = true;
-        Ok(out)
+        Ok(())
     }
 }
 

@@ -184,6 +184,7 @@ pub fn format_stage_waiting_label(
 }
 
 pub const SCREENSHARE_AUDIO_ERROR_SCOPE: &str = "screenshare_audio";
+pub const SCREENSHARE_AUDIO_DEGRADED_SCOPE: &str = "screenshare_audio_degraded";
 
 /// Returns the inline Call Stage / bar toggle label for live mid-share system audio.
 #[inline]
@@ -289,10 +290,13 @@ pub fn should_show_generic_rtc_error<'a>(
     }
 }
 
-/// Non-fatal inline warning state for `RtcViewEvent::ErrorOccurred { scope: "screenshare_audio", .. }`.
+/// Non-fatal inline warning state for `RtcViewEvent::ErrorOccurred` on
+/// `"screenshare_audio"` (failed-to-start / video-only fallback) and
+/// `"screenshare_audio_degraded"` (active degraded loopback such as Windows `< 20348`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScreenshareAudioWarningState {
     message: Option<String>,
+    active_degraded: bool,
 }
 
 impl ScreenshareAudioWarningState {
@@ -301,24 +305,39 @@ impl ScreenshareAudioWarningState {
         self.message.as_deref()
     }
 
+    #[inline]
+    pub fn is_active_degraded(&self) -> bool {
+        self.message.is_some() && self.active_degraded
+    }
+
     pub fn on_rtc_error(&mut self, scope: &str, message: &str) -> bool {
-        if scope != SCREENSHARE_AUDIO_ERROR_SCOPE {
-            return false;
-        }
+        let active_degraded = match scope {
+            SCREENSHARE_AUDIO_ERROR_SCOPE => false,
+            SCREENSHARE_AUDIO_DEGRADED_SCOPE => true,
+            _ => return false,
+        };
         let trimmed = message.trim();
         let next = if trimmed.is_empty() {
-            "System audio capture is unavailable; continuing video-only screenshare.".to_owned()
+            if active_degraded {
+                "System audio loopback is running in degraded mode; call voices may echo."
+                    .to_owned()
+            } else {
+                "System audio capture is unavailable; continuing video-only screenshare.".to_owned()
+            }
         } else {
             trimmed.to_owned()
         };
-        if self.message.as_deref() == Some(next.as_str()) {
+        if self.message.as_deref() == Some(next.as_str()) && self.active_degraded == active_degraded
+        {
             return false;
         }
         self.message = Some(next);
+        self.active_degraded = active_degraded;
         true
     }
 
     pub fn dismiss(&mut self) -> bool {
+        self.active_degraded = false;
         self.message.take().is_some()
     }
 
@@ -326,11 +345,18 @@ impl ScreenshareAudioWarningState {
         if self.message.is_none() {
             return false;
         }
-        if !rtc.connection.is_active()
-            || rtc.active_screenshare.is_none()
-            || rtc.local_screenshare_audio_active
-        {
+        let should_clear = if self.active_degraded {
+            !rtc.connection.is_active()
+                || rtc.active_screenshare.is_none()
+                || !rtc.local_screenshare_audio_active
+        } else {
+            !rtc.connection.is_active()
+                || rtc.active_screenshare.is_none()
+                || rtc.local_screenshare_audio_active
+        };
+        if should_clear {
             self.message = None;
+            self.active_degraded = false;
             return true;
         }
         false
@@ -2020,7 +2046,13 @@ pub fn render_call_stage(
             )
     });
 
+    let audio_warning_degraded = shell.screenshare_audio_warning.is_active_degraded();
     let audio_warning_banner = audio_warning_msg.map(|msg| {
+        let banner_tag = if audio_warning_degraded {
+            "[AUDIO LOOPBACK DEGRADED]"
+        } else {
+            "[AUDIO CAPTURE UNAVAILABLE]"
+        };
         div()
             .id("stage-fs-audio-warn")
             .when(in_stage_fullscreen, |bar| {
@@ -2063,7 +2095,7 @@ pub fn render_call_stage(
                                     .text_size(px(typography::TEXT_XS))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(semantic_rgb(semantic::WARN_FG))
-                                    .child("[AUDIO CAPTURE UNAVAILABLE]"),
+                                    .child(banner_tag),
                             )
                             .child(
                                 div()
@@ -3255,11 +3287,12 @@ mod tests {
     fn screenshare_audio_warning_displays_dismisses_and_autoclears() {
         use super::{
             should_show_generic_rtc_error, ScreenshareAudioWarningState,
-            SCREENSHARE_AUDIO_ERROR_SCOPE,
+            SCREENSHARE_AUDIO_DEGRADED_SCOPE, SCREENSHARE_AUDIO_ERROR_SCOPE,
         };
 
         let mut warn = ScreenshareAudioWarningState::default();
         assert_eq!(warn.active_message(), None);
+        assert!(!warn.is_active_degraded());
 
         // Unrelated scopes are ignored.
         assert!(!warn.on_rtc_error("voice_input_mode", "bad threshold"));
@@ -3268,6 +3301,7 @@ mod tests {
         // Non-fatal screenshare_audio warning surfaces and deduplicates generic rtc.last_error.
         assert!(warn.on_rtc_error(SCREENSHARE_AUDIO_ERROR_SCOPE, "PipeWire loopback denied"));
         assert_eq!(warn.active_message(), Some("PipeWire loopback denied"));
+        assert!(!warn.is_active_degraded());
         assert_eq!(
             should_show_generic_rtc_error(Some("PipeWire loopback denied"), warn.active_message()),
             None
@@ -3282,7 +3316,7 @@ mod tests {
         assert_eq!(warn.active_message(), None);
         assert!(!warn.dismiss());
 
-        // Stays visible while sharing video-only, then auto-clears on audio active.
+        // Failed-to-start warning stays visible while sharing video-only, then auto-clears on audio active.
         assert!(warn.on_rtc_error(SCREENSHARE_AUDIO_ERROR_SCOPE, "Loopback unavailable"));
         let mut rtc = UiRtcState {
             connection: UiCallConnectionState::Connected,
@@ -3305,14 +3339,58 @@ mod tests {
         assert!(warn.sync_with_rtc_state(&rtc));
         assert_eq!(warn.active_message(), None);
 
-        // Auto-clears on StopScreenshare.
-        assert!(warn.on_rtc_error(SCREENSHARE_AUDIO_ERROR_SCOPE, "Loopback unavailable"));
+        // Degraded-active Windows < 20348 loopback banner stays visible while audio IS active.
+        let win_msg = "Windows 10 build < 20348 detected: using full system audio loopback — call voices may echo.";
+        assert!(warn.on_rtc_error(SCREENSHARE_AUDIO_DEGRADED_SCOPE, win_msg));
+        assert_eq!(warn.active_message(), Some(win_msg));
+        assert!(warn.is_active_degraded());
+        assert!(
+            !warn.sync_with_rtc_state(&rtc),
+            "degraded loopback banner must persist while local_screenshare_audio_active == true"
+        );
+        assert_eq!(warn.active_message(), Some(win_msg));
+
+        // Clears on manual dismiss.
+        assert!(warn.dismiss());
+        assert_eq!(warn.active_message(), None);
+        assert!(!warn.is_active_degraded());
+
+        // Clears when local screenshare audio is toggled off.
+        assert!(warn.on_rtc_error(SCREENSHARE_AUDIO_DEGRADED_SCOPE, win_msg));
         rtc.local_screenshare_audio_active = false;
+        assert!(warn.sync_with_rtc_state(&rtc));
+        assert_eq!(warn.active_message(), None);
+
+        // Clears on StopScreenshare.
+        rtc.local_screenshare_audio_active = true;
+        assert!(warn.on_rtc_error(SCREENSHARE_AUDIO_DEGRADED_SCOPE, win_msg));
         rtc.active_screenshare = None;
         assert!(warn.sync_with_rtc_state(&rtc));
         assert_eq!(warn.active_message(), None);
 
-        // Auto-clears on LeaveCall (connection Idle).
+        // Clears on LeaveCall (connection Idle).
+        rtc.active_screenshare = Some(UiResolvedScreensharePlan {
+            config: UiScreenshareConfig {
+                include_system_audio: true,
+                ..Default::default()
+            },
+            selected_encoder_backend: UiEncoderBackend::Software,
+            selected_encoder_name: "SW".to_owned(),
+            fallback_reason: None,
+        });
+        assert!(warn.on_rtc_error(SCREENSHARE_AUDIO_DEGRADED_SCOPE, win_msg));
+        rtc.connection = UiCallConnectionState::Idle;
+        assert!(warn.sync_with_rtc_state(&rtc));
+        assert_eq!(warn.active_message(), None);
+
+        // Auto-clears failed-to-start warning on StopScreenshare and LeaveCall as before.
+        rtc.connection = UiCallConnectionState::Connected;
+        rtc.local_screenshare_audio_active = false;
+        assert!(warn.on_rtc_error(SCREENSHARE_AUDIO_ERROR_SCOPE, "Loopback unavailable"));
+        rtc.active_screenshare = None;
+        assert!(warn.sync_with_rtc_state(&rtc));
+        assert_eq!(warn.active_message(), None);
+
         assert!(warn.on_rtc_error(SCREENSHARE_AUDIO_ERROR_SCOPE, "Loopback unavailable"));
         rtc.connection = UiCallConnectionState::Idle;
         assert!(warn.sync_with_rtc_state(&rtc));

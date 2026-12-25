@@ -41,6 +41,9 @@ pub struct WindowsAppAudioCapture;
 
 const WASAPI_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const WASAPI_START_TIMEOUT: Duration = Duration::from_secs(5);
+/// Non-fatal startup warning surfaced when Windows `< 20348` lacks process-tree loopback exclusion.
+pub const WINDOWS_LEGACY_LOOPBACK_WARNING: &str =
+    "Windows 10 build < 20348 detected: using full system audio loopback — call voices may echo.";
 
 struct WasapiController {
     stop_flag: Arc<AtomicBool>,
@@ -125,11 +128,12 @@ struct WasapiStartFailure {
     stalled: bool,
 }
 
-/// Waits for the capture thread to report that the loopback stream started.
+/// Waits for the capture thread to report that the loopback stream started, returning any
+/// non-fatal degraded-mode startup warning.
 async fn await_wasapi_ready(
-    ready_rx: tokio::sync::oneshot::Receiver<Result<(), String>>,
+    ready_rx: tokio::sync::oneshot::Receiver<Result<Option<String>, String>>,
     timeout: Duration,
-) -> Result<(), WasapiStartFailure> {
+) -> Result<Option<String>, WasapiStartFailure> {
     let failed = |reason: String| WasapiStartFailure {
         reason,
         stalled: false,
@@ -161,7 +165,8 @@ impl AppAudioCaptureSource for WindowsAppAudioCapture {
         let (ended_tx, ended_rx) = flume::bounded(1);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_thread = Arc::clone(&stop_flag);
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let (ready_tx, ready_rx) =
+            tokio::sync::oneshot::channel::<Result<Option<String>, String>>();
 
         let target_clone = req.target.clone();
         let dst_channels = req.channels;
@@ -182,20 +187,23 @@ impl AppAudioCaptureSource for WindowsAppAudioCapture {
                 MediaError::Backend(format!("failed to spawn WASAPI capture thread: {err}"))
             })?;
 
-        if let Err(failure) = await_wasapi_ready(ready_rx, WASAPI_START_TIMEOUT).await {
-            stop_flag.store(true, Ordering::Release);
-            // A stalled thread is left detached; `stop_flag` ends it if activation ever returns.
-            if !failure.stalled {
-                let _ = tokio::time::timeout(
-                    WASAPI_STOP_TIMEOUT,
-                    tokio::task::spawn_blocking(move || {
-                        let _ = join_handle.join();
-                    }),
-                )
-                .await;
+        let startup_warning = match await_wasapi_ready(ready_rx, WASAPI_START_TIMEOUT).await {
+            Ok(warning) => warning,
+            Err(failure) => {
+                stop_flag.store(true, Ordering::Release);
+                // A stalled thread is left detached; `stop_flag` ends it if activation ever returns.
+                if !failure.stalled {
+                    let _ = tokio::time::timeout(
+                        WASAPI_STOP_TIMEOUT,
+                        tokio::task::spawn_blocking(move || {
+                            let _ = join_handle.join();
+                        }),
+                    )
+                    .await;
+                }
+                return Err(MediaError::Backend(failure.reason));
             }
-            return Err(MediaError::Backend(failure.reason));
-        }
+        };
 
         Ok(AudioCaptureSession::new(
             frame_rx,
@@ -205,7 +213,8 @@ impl AppAudioCaptureSource for WindowsAppAudioCapture {
                 join_handle: Mutex::new(Some(join_handle)),
             }),
         )
-        .with_ended_receiver(ended_rx))
+        .with_ended_receiver(ended_rx)
+        .with_startup_warning(startup_warning))
     }
 }
 
@@ -257,14 +266,14 @@ fn run_wasapi_loop(
     frame_tx: FrameSender<RawAudioFrame>,
     ended_tx: flume::Sender<Option<String>>,
     stop_flag: Arc<AtomicBool>,
-    ready_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
+    ready_tx: tokio::sync::oneshot::Sender<Result<Option<String>, String>>,
 ) {
     if let Err(err) = initialize_mta().ok() {
         let _ = ready_tx.send(Err(format!("WASAPI COM MTA init failed: {err}")));
         return;
     }
 
-    let setup = match target {
+    let (audio_client, src_rate, src_channels, startup_warning) = match target {
         AppAudioTarget::Application {
             process_id: Some(pid),
             include_child_processes,
@@ -298,7 +307,12 @@ fn run_wasapi_loop(
                 )));
                 return;
             }
-            (client, CANONICAL_AUDIO_SAMPLE_RATE_HZ, dst_channels.count())
+            (
+                client,
+                CANONICAL_AUDIO_SAMPLE_RATE_HZ,
+                dst_channels.count(),
+                None,
+            )
         }
         AppAudioTarget::Application {
             process_id: None, ..
@@ -333,12 +347,12 @@ fn run_wasapi_loop(
                 });
 
             match excluded_setup {
-                Ok(pair) => {
+                Ok((client, rate, ch)) => {
                     tracing::info!(
                         self_pid,
                         "WASAPI echo-free SystemLoopback initialized (PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE)"
                     );
-                    pair
+                    (client, rate, ch, None)
                 }
                 Err(exclude_err) => {
                     tracing::warn!(
@@ -404,13 +418,17 @@ fn run_wasapi_loop(
                         )));
                         return;
                     }
-                    (client, src_rate, src_channels)
+                    (
+                        client,
+                        src_rate,
+                        src_channels,
+                        Some(WINDOWS_LEGACY_LOOPBACK_WARNING.to_owned()),
+                    )
                 }
             }
         }
     };
 
-    let (audio_client, src_rate, src_channels) = setup;
     let event_handle = match audio_client.set_get_eventhandle() {
         Ok(h) => h,
         Err(err) => {
@@ -436,7 +454,7 @@ fn run_wasapi_loop(
         None
     };
 
-    let _ = ready_tx.send(Ok(()));
+    let _ = ready_tx.send(Ok(startup_warning));
 
     let mut deque: VecDeque<u8> = VecDeque::with_capacity(16_384);
     let mut consecutive_errors = 0u32;
@@ -507,7 +525,8 @@ mod tests {
     #[tokio::test]
     async fn stalled_loopback_startup_times_out_with_an_error() {
         // The sender stays alive and silent, like a hung `ActivateAudioInterfaceAsync`.
-        let (_ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let (_ready_tx, ready_rx) =
+            tokio::sync::oneshot::channel::<Result<Option<String>, String>>();
         let outcome = tokio::time::timeout(
             Duration::from_secs(2),
             await_wasapi_ready(ready_rx, Duration::from_millis(20)),

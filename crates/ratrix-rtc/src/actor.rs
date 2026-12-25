@@ -90,16 +90,29 @@ pub trait ScreenshareCaptureStopper: Send + Sync {
     fn stop_async(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
+/// Scope emitted on `RtcEvent::ErrorOccurred` when screenshare audio fails to start or ends
+/// unexpectedly (video-only fallback).
+pub const SCREENSHARE_AUDIO_ERROR_SCOPE: &str = "screenshare_audio";
+/// Scope emitted on `RtcEvent::ErrorOccurred` when screenshare audio started in degraded mode
+/// (e.g. Windows 10 build `< 20348` full system loopback fallback while audio is actively streaming).
+pub const SCREENSHARE_AUDIO_DEGRADED_SCOPE: &str = "screenshare_audio_degraded";
+
 /// Active isolated screenshare audio capture stream + independent stopper.
 pub struct CapturedScreenshareAudio {
     pub frames: FrameReceiver<RawAudioFrame>,
     pub stopper: Option<Box<dyn ScreenshareCaptureStopper>>,
     pub ended: Option<flume::Receiver<Option<String>>>,
+    pub warning: Option<String>,
 }
 
 impl CapturedScreenshareAudio {
     pub fn with_ended(mut self, ended: Option<flume::Receiver<Option<String>>>) -> Self {
         self.ended = ended;
+        self
+    }
+
+    pub fn with_warning(mut self, warning: Option<String>) -> Self {
+        self.warning = warning;
         self
     }
 }
@@ -244,6 +257,7 @@ impl ScreenshareCaptureProvider for ChannelScreenshareProvider {
             frames,
             stopper: None,
             ended: None,
+            warning: None,
         })
     }
 }
@@ -850,10 +864,15 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                                 )
                                                 .await;
                                                 if let Some(warn_msg) = start_out.audio_warning {
+                                                    let scope = if start_out.audio_active {
+                                                        SCREENSHARE_AUDIO_DEGRADED_SCOPE
+                                                    } else {
+                                                        SCREENSHARE_AUDIO_ERROR_SCOPE
+                                                    };
                                                     let _ = endpoints
                                                         .evt_tx
                                                         .send_async(RtcEvent::ErrorOccurred {
-                                                            scope: "screenshare_audio".to_owned(),
+                                                            scope: scope.to_owned(),
                                                             message: warn_msg,
                                                         })
                                                         .await;
@@ -898,7 +917,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                             )
                                             .await
                                             {
-                                                Ok(()) => {
+                                                Ok(startup_warning) => {
                                                     let out = state.reduce_internal_event(
                                                         RtcInternalEvent::LocalScreenshareAudioState {
                                                             active: true,
@@ -911,6 +930,16 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                                         &out.edge_events,
                                                     )
                                                     .await;
+                                                    if let Some(warn_msg) = startup_warning {
+                                                        let _ = endpoints
+                                                            .evt_tx
+                                                            .send_async(RtcEvent::ErrorOccurred {
+                                                                scope: SCREENSHARE_AUDIO_DEGRADED_SCOPE
+                                                                    .to_owned(),
+                                                                message: warn_msg,
+                                                            })
+                                                            .await;
+                                                    }
                                                 }
                                                 Err(err) => {
                                                     tracing::warn!(
@@ -1647,6 +1676,33 @@ where
         audio_device.set_aec_enabled(voice_profile.params().echo_cancellation);
         audio_device.set_mic_testing_active(mic_testing_active.load(Ordering::Acquire));
 
+        #[cfg(feature = "audio-io")]
+        let aec_cleanup = {
+            let (rev_prod, rev_cons) = rtrb::RingBuffer::<f32>::new(
+                crate::audio_io::AEC_REVERSE_RING_CAPACITY_SAMPLES,
+            );
+            audio_device.set_aec_reverse_ref(Some(rev_cons));
+            let sb_tap_rx = soundboard_reverse_tap.map(|tap| {
+                let (sb_prod, sb_cons) = rtrb::RingBuffer::<f32>::new(
+                    crate::audio_io::AEC_REVERSE_RING_CAPACITY_SAMPLES,
+                );
+                tap.attach(sb_prod);
+                sb_cons
+            });
+            audio_device.set_aec_playback_reverse_bus(Some(rev_prod), sb_tap_rx);
+            let dev_cleanup = Arc::clone(audio_device);
+            let sb_cleanup = soundboard_reverse_tap.cloned();
+            let cleanup: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+                dev_cleanup.set_aec_reverse_ref(None);
+                dev_cleanup.set_aec_playback_reverse_bus(None, None);
+                dev_cleanup.set_mic_testing_active(false);
+                if let Some(tap) = sb_cleanup {
+                    tap.clear();
+                }
+            });
+            Some(cleanup)
+        };
+
         let playback_session = audio_device
             .start_playback_output()
             .await
@@ -1661,31 +1717,6 @@ where
         let playback_tx_slot = Arc::new(StdMutex::new(Some(playback_session.frames.clone())));
         cleanup_playback = Some(playback_session);
 
-        #[cfg(feature = "audio-io")]
-        let (aec_reverse_prod, aec_sb_tap_rx, aec_cleanup) = {
-            let (rev_prod, rev_cons) = rtrb::RingBuffer::<f32>::new(
-                crate::audio_io::AEC_REVERSE_RING_CAPACITY_SAMPLES,
-            );
-            audio_device.set_aec_reverse_ref(Some(rev_cons));
-            let sb_tap_rx = soundboard_reverse_tap.map(|tap| {
-                let (sb_prod, sb_cons) = rtrb::RingBuffer::<f32>::new(
-                    crate::audio_io::AEC_REVERSE_RING_CAPACITY_SAMPLES,
-                );
-                tap.attach(sb_prod);
-                sb_cons
-            });
-            let dev_cleanup = Arc::clone(audio_device);
-            let sb_cleanup = soundboard_reverse_tap.cloned();
-            let cleanup: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
-                dev_cleanup.set_aec_reverse_ref(None);
-                dev_cleanup.set_mic_testing_active(false);
-                if let Some(tap) = sb_cleanup {
-                    tap.clear();
-                }
-            });
-            (Some(rev_prod), sb_tap_rx, Some(cleanup))
-        };
-
         let (mixer_cmd_tx, mixer_cmd_rx) = flume::bounded::<MixerTrackCmd>(64);
         let mixer_task = spawn_playback_mixer_task(
             Arc::clone(shared_mixer),
@@ -1693,10 +1724,6 @@ where
             Arc::clone(&playback_tx_slot),
             evt_tx.clone(),
             audio_device.reports_device_loss(),
-            #[cfg(feature = "audio-io")]
-            aec_reverse_prod,
-            #[cfg(feature = "audio-io")]
-            aec_sb_tap_rx,
         );
         cleanup_mixer = Some(mixer_task);
 
@@ -1811,6 +1838,7 @@ where
             #[cfg(feature = "audio-io")]
             {
                 audio_device.set_aec_reverse_ref(None);
+                audio_device.set_aec_playback_reverse_bus(None, None);
                 audio_device.set_mic_testing_active(false);
                 if let Some(tap) = soundboard_reverse_tap {
                     tap.clear();
@@ -3552,7 +3580,7 @@ async fn enable_screenshare_audio<C: ScreenshareCaptureProvider>(
     rt: &mut ActiveCallRuntime,
     provider: &Arc<C>,
     screenshare_audio_ended_tx: &flume::Sender<(u64, Option<String>)>,
-) -> Result<(), RtcError> {
+) -> Result<Option<String>, RtcError> {
     stop_screenshare_audio_only(rt, "restart").await;
 
     let mut captured = provider.start_audio_capture().await?;
@@ -3590,7 +3618,7 @@ async fn enable_screenshare_audio<C: ScreenshareCaptureProvider>(
         channels = 2u32,
         "screenshare_audio_started"
     );
-    Ok(())
+    Ok(captured.warning)
 }
 
 async fn stop_screenshare_audio_only(rt: &mut ActiveCallRuntime, reason: &'static str) {
@@ -4024,42 +4052,12 @@ fn spawn_mic_gate_pump(
     })
 }
 
-#[cfg(feature = "audio-io")]
-pub(crate) fn mix_reverse_ref_frame(
-    mixed_stereo_48k: &[f32],
-    soundboard_tap_rx: Option<&mut rtrb::Consumer<f32>>,
-    reverse_mono: &mut [f32; STEREO_10MS_SAMPLES / 2],
-    sb_scratch: &mut [f32; STEREO_10MS_SAMPLES / 2],
-) {
-    let n =
-        crate::audio_io::fold_stereo_to_mono_clamped_into(mixed_stereo_48k, &mut reverse_mono[..]);
-    if n < reverse_mono.len() {
-        reverse_mono[n..].fill(0.0);
-    }
-    if let Some(sb_rx) = soundboard_tap_rx {
-        let _ = crate::audio_io::drain_reverse_ref_stall(sb_rx);
-        // Whole frames only: a partial pop would shift every later frame boundary.
-        if sb_rx.slots() >= sb_scratch.len() {
-            let sb_len = crate::audio_io::pop_reverse_ref_samples(sb_rx, &mut sb_scratch[..]);
-            for (dst, &src) in reverse_mono[..sb_len]
-                .iter_mut()
-                .zip(sb_scratch[..sb_len].iter())
-            {
-                let clean = if src.is_finite() { src } else { 0.0 };
-                *dst = (*dst + clean).clamp(-1.0, 1.0);
-            }
-        }
-    }
-}
-
 fn spawn_playback_mixer_task(
     shared_mixer: Arc<SharedMixerGains>,
     cmd_rx: flume::Receiver<MixerTrackCmd>,
     playback_tx_slot: Arc<StdMutex<Option<FrameSender<RawAudioFrame>>>>,
     evt_tx: flume::Sender<RtcEvent>,
     report_device_loss: bool,
-    #[cfg(feature = "audio-io")] mut aec_reverse_prod: Option<rtrb::Producer<f32>>,
-    #[cfg(feature = "audio-io")] mut soundboard_tap_rx: Option<rtrb::Consumer<f32>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         struct VoiceTrackSlot {
@@ -4096,10 +4094,6 @@ fn spawn_playback_mixer_task(
         let mut screen_rms_dbfs = ratrix_media::SILENCE_DBFS;
         let mut post_mix_peak_dbfs = ratrix_media::SILENCE_DBFS;
         let mut post_mix_rms_dbfs = ratrix_media::SILENCE_DBFS;
-        #[cfg(feature = "audio-io")]
-        let mut reverse_mono_scratch = [0.0_f32; STEREO_10MS_SAMPLES / 2];
-        #[cfg(feature = "audio-io")]
-        let mut soundboard_tap_scratch = [0.0_f32; STEREO_10MS_SAMPLES / 2];
 
         loop {
             interval.tick().await;
@@ -4292,16 +4286,6 @@ fn spawn_playback_mixer_task(
 
             // Deafen is already applied per-role above so ScreenShareAudio stays audible.
             let mixed = mixer.mix_gains_into(STEREO_10MS_SAMPLES, false, inputs);
-            #[cfg(feature = "audio-io")]
-            if let Some(rev_prod) = aec_reverse_prod.as_mut() {
-                mix_reverse_ref_frame(
-                    mixed,
-                    soundboard_tap_rx.as_mut(),
-                    &mut reverse_mono_scratch,
-                    &mut soundboard_tap_scratch,
-                );
-                let _ = crate::audio_io::push_reverse_ref_chunk(rev_prod, &reverse_mono_scratch);
-            }
             let mix_lvl = ratrix_media::compute_audio_level(mixed);
             if mix_lvl.peak_dbfs >= post_mix_peak_dbfs {
                 post_mix_peak_dbfs = mix_lvl.peak_dbfs;
@@ -7703,6 +7687,7 @@ mod tests {
                         is_audio: true,
                     })),
                     ended: None,
+                    warning: None,
                 })
             }
         }
@@ -12304,10 +12289,6 @@ mod tests {
             playback_tx_slot,
             evt_tx,
             false,
-            #[cfg(feature = "audio-io")]
-            None,
-            #[cfg(feature = "audio-io")]
-            None,
         );
 
         let (voice_tx, voice_rx) = frame_channel(8);
@@ -12406,10 +12387,6 @@ mod tests {
             playback_tx_slot,
             evt_tx,
             false,
-            #[cfg(feature = "audio-io")]
-            None,
-            #[cfg(feature = "audio-io")]
-            None,
         );
 
         let (voice_tx, voice_rx) = frame_channel(32);
@@ -12491,10 +12468,6 @@ mod tests {
             playback_tx_slot2,
             evt_tx2,
             false,
-            #[cfg(feature = "audio-io")]
-            None,
-            #[cfg(feature = "audio-io")]
-            None,
         );
 
         let (ss_tx, ss_rx) = frame_channel(32);
@@ -13113,54 +13086,6 @@ mod tests {
         bridge.send(RtcCommand::LeaveCall);
         bridge.send(RtcCommand::Shutdown);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
-    }
-
-    #[cfg(feature = "audio-io")]
-    #[test]
-    fn mix_reverse_ref_frame_sums_soundboard_tap_and_clamps_without_mutating_playback() {
-        use crate::audio_io::{push_reverse_ref_chunk, AEC_REVERSE_RING_CAPACITY_SAMPLES};
-
-        let mixed_stereo = vec![0.4_f32; STEREO_10MS_SAMPLES];
-        let mixed_snapshot = mixed_stereo.clone();
-        let (mut sb_prod, mut sb_cons) =
-            rtrb::RingBuffer::<f32>::new(AEC_REVERSE_RING_CAPACITY_SAMPLES);
-        // Partial soundboard chunk (256 mono samples) + NaN check + overflow clamp check.
-        let mut sb_chunk = vec![0.3_f32; 256];
-        sb_chunk[10] = f32::NAN;
-        sb_chunk[20] = 0.9;
-        assert_eq!(push_reverse_ref_chunk(&mut sb_prod, &sb_chunk), 256);
-
-        let mut reverse_mono = [0.0_f32; STEREO_10MS_SAMPLES / 2];
-        let mut sb_scratch = [0.0_f32; STEREO_10MS_SAMPLES / 2];
-        mix_reverse_ref_frame(
-            &mixed_stereo,
-            Some(&mut sb_cons),
-            &mut reverse_mono,
-            &mut sb_scratch,
-        );
-
-        // A fragment shorter than one frame stays queued instead of misaligning the boundary.
-        assert_eq!(sb_cons.slots(), 256);
-        assert!(reverse_mono.iter().all(|&s| (s - 0.4).abs() < 1e-6));
-
-        // Once a full frame is available it is mixed whole.
-        assert_eq!(push_reverse_ref_chunk(&mut sb_prod, &[0.3_f32; 224]), 224);
-        mix_reverse_ref_frame(
-            &mixed_stereo,
-            Some(&mut sb_cons),
-            &mut reverse_mono,
-            &mut sb_scratch,
-        );
-
-        // Original playback slice untouched.
-        assert_eq!(mixed_stereo, mixed_snapshot);
-        // Soundboard tap summed (0.4 + 0.3 = 0.7), NaN sanitized to 0.0 (0.4), and overflow
-        // clamped to 1.0 (0.4 + 0.9 -> 1.0).
-        assert!((reverse_mono[0] - 0.7).abs() < 1e-6);
-        assert!((reverse_mono[10] - 0.4).abs() < 1e-6);
-        assert_eq!(reverse_mono[20], 1.0);
-        assert!((reverse_mono[479] - 0.7).abs() < 1e-6);
-        assert_eq!(sb_cons.slots(), 0);
     }
 
     #[test]

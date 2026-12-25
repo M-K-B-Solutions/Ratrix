@@ -1729,16 +1729,88 @@ pub(crate) fn is_ratrix_own_audio_node_name(raw: Option<&str>) -> bool {
 }
 
 /// Captured identity of a selected per-app audio stream so recreated streams (new
-/// `object.serial`) can be re-acquired strictly without falling back to any other app or mic.
+/// `object.serial` or child/worker PIDs in Wine/Proton/Electron) can be re-acquired strictly
+/// without falling back to any other app or mic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AppAudioIdentity {
     pub initial_target_id: String,
     pub node_name: Option<String>,
     pub app_name: Option<String>,
+    pub binary_name: Option<String>,
     pub process_id: Option<u32>,
 }
 
+impl AppAudioIdentity {
+    /// Seeds a fallback [`AppAudioIdentity`] from [`AppAudioTarget::Application`] metadata so
+    /// re-acquisition still works if the transient stream disappeared between `list_targets` and
+    /// `start_capture`.
+    pub(crate) fn from_target_fallback(target: &AppAudioTarget) -> Option<Self> {
+        let AppAudioTarget::Application { id, process_id, .. } = target else {
+            return None;
+        };
+        let trimmed = id.trim();
+        let node_name = if !trimmed.is_empty()
+            && trimmed.parse::<u64>().is_err()
+            && !trimmed.starts_with("pid:")
+        {
+            Some(trimmed.to_owned())
+        } else {
+            None
+        };
+        if process_id.is_none() && node_name.is_none() {
+            return None;
+        }
+        Some(Self {
+            initial_target_id: trimmed.to_owned(),
+            node_name,
+            app_name: None,
+            binary_name: None,
+            process_id: *process_id,
+        })
+    }
+}
+
+fn normalize_app_binary_name(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+    if base.is_empty() {
+        None
+    } else {
+        Some(base.to_ascii_lowercase())
+    }
+}
+
+fn is_generic_wrapper_binary(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "wine-preloader"
+            | "wine64-preloader"
+            | "wine"
+            | "wine64"
+            | "wineserver"
+            | "java"
+            | "javaw"
+            | "python"
+            | "python3"
+    ) || normalized.starts_with("python3.")
+        || normalized.starts_with("python2")
+}
+
 /// Returns `true` only when a PipeWire node strictly matches the originally selected application.
+///
+/// Self-exclusion (`self_pid` and Ratrix's own audio node/app/binary names) is always enforced
+/// first. Matching order:
+/// 1. Exact `process_id` match when present and equal.
+/// 2. Cross-PID fallback (never hard-reject solely on PID change, supporting Wine/Proton `.exe`
+///    and Electron/Chromium multi-process audio streams):
+///    - Normalized `binary_name` match (requiring an `app_name` or `node_name` tie-break when the
+///      binary is a generic runtime wrapper such as `wine64-preloader`, `wineserver`, `python*`,
+///      or `java`), OR
+///    - Non-empty `app_name` match, OR
+///    - Non-empty `node_name` match when both `binary_name` and `app_name` are absent.
 pub(crate) fn matches_recreated_app_target(
     identity: &AppAudioIdentity,
     media_class: Option<&str>,
@@ -1758,31 +1830,50 @@ pub(crate) fn matches_recreated_app_target(
     {
         return false;
     }
-    let eq_opt = |expected: Option<&str>, actual: Option<&str>| match (expected, actual) {
+    fn clean_opt(raw: Option<&str>) -> Option<&str> {
+        raw.map(str::trim).filter(|s| !s.is_empty())
+    }
+    let eq_opt = |expected: Option<&str>, actual: Option<&str>| match (
+        clean_opt(expected),
+        clean_opt(actual),
+    ) {
         (Some(e), Some(a)) => e.eq_ignore_ascii_case(a),
         _ => false,
     };
+
+    // 1. Exact process_id match when present and equal.
     if let Some(expected_pid) = identity.process_id {
-        if pid != Some(expected_pid) {
-            return false;
+        if pid == Some(expected_pid) {
+            return true;
         }
-        // Require matching stream identity when known so sibling streams don't swap unexpectedly.
-        if identity.node_name.is_some() || identity.app_name.is_some() {
-            return eq_opt(identity.node_name.as_deref(), node_name)
-                || eq_opt(identity.app_name.as_deref(), app_name);
+    }
+
+    // 2a. Normalized binary_name match (with tie-break required for generic wrappers).
+    let expected_bin = normalize_app_binary_name(identity.binary_name.as_deref());
+    let actual_bin = normalize_app_binary_name(binary_name);
+    if let (Some(exp_b), Some(act_b)) = (expected_bin.as_deref(), actual_bin.as_deref()) {
+        if exp_b == act_b {
+            if is_generic_wrapper_binary(exp_b) {
+                let exp_app = clean_opt(identity.app_name.as_deref());
+                let act_app = clean_opt(app_name);
+                if let (Some(ea), Some(aa)) = (exp_app, act_app) {
+                    return ea.eq_ignore_ascii_case(aa);
+                }
+                return eq_opt(identity.node_name.as_deref(), node_name);
+            }
+            return true;
         }
+    }
+
+    // 2b. Matching non-empty app_name (supports multi-process / wrapper->child `.exe` transitions).
+    if eq_opt(identity.app_name.as_deref(), app_name) {
         return true;
     }
-    // Without PID, require exact node.name match (and matching app_name when originally recorded).
-    let node_matches =
-        identity.node_name.is_some() && eq_opt(identity.node_name.as_deref(), node_name);
-    if !node_matches {
-        return false;
-    }
-    match identity.app_name.as_deref() {
-        Some(expected_app) => eq_opt(Some(expected_app), app_name),
-        None => true,
-    }
+
+    // 2c. Matching node_name when binary_name and app_name are both absent on identity.
+    let has_binary_or_app =
+        expected_bin.is_some() || clean_opt(identity.app_name.as_deref()).is_some();
+    !has_binary_or_app && eq_opt(identity.node_name.as_deref(), node_name)
 }
 
 /// Returns `true` when a PipeWire `Stream/Output/Audio` node belongs to another app and should be
@@ -1919,6 +2010,7 @@ fn probe_app_audio_identity(
                     initial_target_id: target_owned.clone(),
                     node_name: node_name.map(str::to_owned),
                     app_name: app_name.map(str::to_owned),
+                    binary_name: binary_name.map(str::to_owned),
                     process_id: pid.or(fallback_pid),
                 });
             }
@@ -2115,7 +2207,8 @@ fn run_audio_loop(
         AppAudioTarget::SystemLoopback => unreachable!("handled above"),
     };
     let app_identity =
-        probe_app_audio_identity(&mainloop, &core, &current_target_id, fallback_pid, self_pid);
+        probe_app_audio_identity(&mainloop, &core, &current_target_id, fallback_pid, self_pid)
+            .or_else(|| AppAudioIdentity::from_target_fallback(&target));
     if stop_flag.load(Ordering::Acquire) {
         return;
     }
@@ -2634,7 +2727,7 @@ fn run_system_echo_free_audio_loop(
                 return;
             };
             let queue = Rc::new(RefCell::new(std::collections::VecDeque::with_capacity(
-                chunk_samples * 4,
+                (SYS_AUDIO_MAX_QUEUE_FRAMES * 2).max(max_queue_samples) + 4096 * ch_count,
             )));
             let child_state = Rc::new(RefCell::new(AudioStreamState {
                 info: AudioInfoRaw::new(),
@@ -3341,11 +3434,13 @@ mod tests {
             Some("discord")
         ));
 
-        // Recreated per-app stream identity matching stays strictly scoped to the chosen app.
+        // Recreated per-app stream identity matching stays strictly scoped to the chosen app while
+        // supporting PID changes (Wine/Proton `.exe` and Electron/Chromium multi-process streams).
         let id = AppAudioIdentity {
             initial_target_id: "100".to_owned(),
             node_name: Some("Firefox".to_owned()),
             app_name: Some("Firefox".to_owned()),
+            binary_name: Some("firefox".to_owned()),
             process_id: Some(1111),
         };
         assert!(matches_recreated_app_target(
@@ -3357,15 +3452,106 @@ mod tests {
             Some("Firefox"),
             Some("firefox")
         ));
-        assert!(!matches_recreated_app_target(
+        // PID changed (e.g. content/audio worker process) still re-acquires same app.
+        assert!(matches_recreated_app_target(
             &id,
             Some("Stream/Output/Audio"),
             self_pid,
             Some(2222),
             Some("Firefox"),
             Some("Firefox"),
-            Some("firefox")
+            Some("/usr/lib/firefox/firefox")
         ));
+        // Different app on different PID is rejected.
+        assert!(!matches_recreated_app_target(
+            &id,
+            Some("Stream/Output/Audio"),
+            self_pid,
+            Some(2222),
+            Some("mpv"),
+            Some("mpv"),
+            Some("mpv")
+        ));
+        // Wine/Proton `.exe` re-acquires across PID change via normalized `binary_name`.
+        let wine_exe = AppAudioIdentity {
+            initial_target_id: "200".to_owned(),
+            node_name: Some("FMOD Audio".to_owned()),
+            app_name: Some("Elden Ring".to_owned()),
+            binary_name: Some("C:\\Games\\eldenring.exe".to_owned()),
+            process_id: Some(3001),
+        };
+        assert!(matches_recreated_app_target(
+            &wine_exe,
+            Some("Stream/Output/Audio"),
+            self_pid,
+            Some(3099),
+            Some("FMOD Audio #2"),
+            Some("Different Title"),
+            Some("eldenring.exe")
+        ));
+        // Generic wrappers (`wine64-preloader`) require an `app_name` or `node_name` tie-break.
+        let wine_wrapper = AppAudioIdentity {
+            initial_target_id: "201".to_owned(),
+            node_name: Some("FMOD".to_owned()),
+            app_name: Some("GameAlpha".to_owned()),
+            binary_name: Some("wine64-preloader".to_owned()),
+            process_id: Some(4001),
+        };
+        assert!(matches_recreated_app_target(
+            &wine_wrapper,
+            Some("Stream/Output/Audio"),
+            self_pid,
+            Some(4002),
+            Some("OpenAL"),
+            Some("GameAlpha"),
+            Some("wine64-preloader")
+        ));
+        assert!(!matches_recreated_app_target(
+            &wine_wrapper,
+            Some("Stream/Output/Audio"),
+            self_pid,
+            Some(4003),
+            Some("FMOD"),
+            Some("GameBeta"),
+            Some("wine64-preloader")
+        ));
+        // Fallback seeding from `AppAudioTarget::Application` works even if transient stream vanished.
+        let seeded_pid = AppAudioIdentity::from_target_fallback(&AppAudioTarget::Application {
+            id: "12345".to_owned(),
+            process_id: Some(5555),
+            include_child_processes: true,
+        })
+        .expect("numeric serial with PID seeds fallback");
+        assert_eq!(seeded_pid.process_id, Some(5555));
+        assert_eq!(seeded_pid.node_name, None);
+        assert!(matches_recreated_app_target(
+            &seeded_pid,
+            Some("Stream/Output/Audio"),
+            self_pid,
+            Some(5555),
+            Some("Spotify"),
+            Some("Spotify"),
+            Some("spotify")
+        ));
+        let seeded_node = AppAudioIdentity::from_target_fallback(&AppAudioTarget::Application {
+            id: "mpv".to_owned(),
+            process_id: None,
+            include_child_processes: true,
+        })
+        .expect("non-numeric node name seeds fallback");
+        assert_eq!(seeded_node.node_name.as_deref(), Some("mpv"));
+        assert!(matches_recreated_app_target(
+            &seeded_node,
+            Some("Stream/Output/Audio"),
+            self_pid,
+            Some(6666),
+            Some("mpv"),
+            None,
+            None
+        ));
+        assert!(AppAudioIdentity::from_target_fallback(&AppAudioTarget::SystemLoopback).is_none());
+
+        // Self-exclusion always wins even if PID or names match.
         assert!(!matches_recreated_app_target(
             &id,
             Some("Stream/Output/Audio"),

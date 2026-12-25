@@ -243,6 +243,7 @@ impl Default for AppAudioCaptureRequest {
 pub struct AudioCaptureSession {
     receiver: Option<FrameReceiver<RawAudioFrame>>,
     ended_rx: Option<flume::Receiver<Option<String>>>,
+    startup_warning: Option<String>,
     target: AppAudioTarget,
     controller: Option<Box<dyn SessionController>>,
 }
@@ -256,6 +257,7 @@ impl AudioCaptureSession {
         Self {
             receiver: Some(receiver),
             ended_rx: None,
+            startup_warning: None,
             target,
             controller: Some(controller),
         }
@@ -264,6 +266,17 @@ impl AudioCaptureSession {
     pub(crate) fn with_ended_receiver(mut self, ended_rx: flume::Receiver<Option<String>>) -> Self {
         self.ended_rx = Some(ended_rx);
         self
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn with_startup_warning(mut self, warning: Option<String>) -> Self {
+        self.startup_warning = warning;
+        self
+    }
+
+    #[inline]
+    pub fn startup_warning(&self) -> Option<&str> {
+        self.startup_warning.as_deref()
     }
 
     #[inline]

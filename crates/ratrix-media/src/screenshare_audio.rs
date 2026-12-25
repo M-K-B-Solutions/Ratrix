@@ -430,6 +430,12 @@ impl ScreenshareAudioHandle {
         self.session.take_ended_receiver()
     }
 
+    /// Returns any non-fatal degraded-mode startup warning (e.g. Windows `< 20348` full loopback).
+    #[inline]
+    pub fn startup_warning(&self) -> Option<&str> {
+        self.session.startup_warning()
+    }
+
     #[inline]
     pub fn target(&self) -> &AppAudioTarget {
         self.session.target()

@@ -73,7 +73,8 @@ struct SoundboardReverseTapInner {
 }
 
 /// Shared, opaque handle carrying an optional wait-free mono 48 kHz AEC3 reverse-reference tap
-/// from the lazy `SoundboardPlaybackHandle` thread into `spawn_playback_mixer_task`.
+/// from the lazy `SoundboardPlaybackHandle` thread into the post-ring playback callback
+/// (`PlaybackRingReader` in `audio_io.rs`).
 ///
 /// Wrapping `rtrb::Producer<f32>` here keeps `ratrix` free of any direct `rtrb` dependency while
 /// preserving zero locks and zero deallocations on the real-time soundboard audio callback.

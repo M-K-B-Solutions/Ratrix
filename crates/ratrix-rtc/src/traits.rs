@@ -704,6 +704,16 @@ pub trait LocalAudioDevice: Send + Sync + 'static {
     #[cfg(feature = "audio-io")]
     fn set_aec_reverse_ref(&self, _consumer: Option<rtrb::Consumer<f32>>) {}
 
+    /// Attaches or clears the post-ring AEC3 reverse-reference producer and optional soundboard tap
+    /// consumer driven directly from the hardware playback callback.
+    #[cfg(feature = "audio-io")]
+    fn set_aec_playback_reverse_bus(
+        &self,
+        _reverse_prod: Option<rtrb::Producer<f32>>,
+        _soundboard_tap_rx: Option<rtrb::Consumer<f32>>,
+    ) {
+    }
+
     fn start_mic_capture(
         &self,
         channels: AudioChannels,
