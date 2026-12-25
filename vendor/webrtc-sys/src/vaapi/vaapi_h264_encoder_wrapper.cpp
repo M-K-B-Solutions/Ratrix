@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <map>
 
 #include "rtc_base/checks.h"
@@ -1189,50 +1190,6 @@ static int update_RefPicList(VA264Context* context) {
   return 0;
 }
 
-template <typename VAEncMiscParam>
-VAEncMiscParam& AllocateMiscParameterBuffer(
-    std::vector<uint8_t>& misc_buffer,
-    VAEncMiscParameterType misc_param_type) {
-  constexpr size_t buffer_size =
-      sizeof(VAEncMiscParameterBuffer) + sizeof(VAEncMiscParam);
-  misc_buffer.resize(buffer_size);
-  auto* va_buffer =
-      reinterpret_cast<VAEncMiscParameterBuffer*>(misc_buffer.data());
-  va_buffer->type = misc_param_type;
-  return *reinterpret_cast<VAEncMiscParam*>(va_buffer->data);
-}
-
-void CreateVAEncRateControlParams(uint32_t bps,
-                                  uint32_t target_percentage,
-                                  uint32_t window_size,
-                                  uint32_t initial_qp,
-                                  uint32_t min_qp,
-                                  uint32_t max_qp,
-                                  uint32_t framerate,
-                                  uint32_t buffer_size,
-                                  std::vector<uint8_t> misc_buffers[3]) {
-  auto& rate_control_param =
-      AllocateMiscParameterBuffer<VAEncMiscParameterRateControl>(
-          misc_buffers[0], VAEncMiscParameterTypeRateControl);
-  rate_control_param.bits_per_second = bps;
-  rate_control_param.target_percentage = target_percentage;
-  rate_control_param.window_size = window_size;
-  rate_control_param.initial_qp = initial_qp;
-  rate_control_param.min_qp = min_qp;
-  rate_control_param.max_qp = max_qp;
-  rate_control_param.rc_flags.bits.disable_frame_skip = true;
-
-  auto& framerate_param =
-      AllocateMiscParameterBuffer<VAEncMiscParameterFrameRate>(
-          misc_buffers[1], VAEncMiscParameterTypeFrameRate);
-  framerate_param.framerate = framerate;
-
-  auto& hrd_param = AllocateMiscParameterBuffer<VAEncMiscParameterHRD>(
-      misc_buffers[2], VAEncMiscParameterTypeHRD);
-  hrd_param.buffer_size = buffer_size;
-  hrd_param.initial_buffer_fullness = buffer_size / 2;
-}
-
 // Records a parameter buffer created for the current picture so it can be
 // destroyed once the picture has been submitted.
 static void track_frame_param_buf(VA264Context* context, VABufferID buf_id) {
@@ -1255,11 +1212,131 @@ static void release_frame_param_bufs(VA264Context* context) {
   context->num_frame_param_bufs = 0;
 }
 
-static int render_sequence(VA264Context* context) {
-  VABufferID seq_param_buf, rc_param_buf, misc_param_tmpbuf, render_id[2];
+// RATRIX PATCH (v0.4.11): submit VA-API rate-control and framerate misc
+// parameter buffers on IDR frames and mid-GOP P-frames whenever UpdateRates()
+// dirties the rate parameters. Never sets rc_flags.bits.reset = 1 mid-GOP so
+// Intel iHD / AMD Mesa drivers never stall on P-frames.
+static int render_rate_control_misc(VA264Context* context) {
+  const bool is_idr = (context->current_frame_type == FRAME_IDR);
+  VABufferID render_ids[3];
+  int num_render_ids = 0;
   VAStatus va_status;
-  VAEncMiscParameterBuffer *misc_param, *misc_param_tmp;
-  VAEncMiscParameterRateControl* misc_rate_ctrl;
+
+  // 1. VAEncMiscParameterRateControl
+  VABufferID rc_param_buf = VA_INVALID_ID;
+  va_status = vaCreateBuffer(
+      context->va_dpy, context->context_id, VAEncMiscParameterBufferType,
+      sizeof(VAEncMiscParameterBuffer) + sizeof(VAEncMiscParameterRateControl),
+      1, NULL, &rc_param_buf);
+  if (va_status != VA_STATUS_SUCCESS) {
+    RTC_LOG(LS_ERROR) << "vaCreateBuffer(RateControl) failed va_status = "
+                      << va_status;
+    return -1;
+  }
+  track_frame_param_buf(context, rc_param_buf);
+
+  VAEncMiscParameterBuffer* misc_param = NULL;
+  va_status = vaMapBuffer(context->va_dpy, rc_param_buf, (void**)&misc_param);
+  if (va_status != VA_STATUS_SUCCESS || !misc_param) {
+    RTC_LOG(LS_ERROR) << "vaMapBuffer(RateControl) failed va_status = "
+                      << va_status;
+    return -1;
+  }
+  misc_param->type = VAEncMiscParameterTypeRateControl;
+  auto* rc =
+      reinterpret_cast<VAEncMiscParameterRateControl*>(misc_param->data);
+  memset(rc, 0, sizeof(*rc));
+  const uint32_t bitrate = std::max<uint32_t>(1u, context->config.bitrate);
+  rc->bits_per_second = bitrate;
+  rc->target_percentage = livekit_ffi::ComputeVaapiTargetPercentage(
+      context->config.rc_mode, VA_RC_CBR);
+  rc->window_size = livekit_ffi::kVaapiRcWindowSizeMs;
+  rc->initial_qp = context->config.initial_qp;
+  rc->min_qp = context->config.minimal_qp;
+  rc->max_qp = livekit_ffi::kVaapiMaxQp;
+  rc->basic_unit_size = 0;
+  rc->rc_flags.bits.disable_frame_skip = 1;
+  // Keep reset = 0 mid-GOP so Intel iHD / AMD Mesa do not stall on P-frames.
+  rc->rc_flags.bits.reset = 0;
+  vaUnmapBuffer(context->va_dpy, rc_param_buf);
+  render_ids[num_render_ids++] = rc_param_buf;
+
+  // 2. VAEncMiscParameterFrameRate
+  VABufferID fr_param_buf = VA_INVALID_ID;
+  va_status = vaCreateBuffer(
+      context->va_dpy, context->context_id, VAEncMiscParameterBufferType,
+      sizeof(VAEncMiscParameterBuffer) + sizeof(VAEncMiscParameterFrameRate), 1,
+      NULL, &fr_param_buf);
+  if (va_status != VA_STATUS_SUCCESS) {
+    RTC_LOG(LS_ERROR) << "vaCreateBuffer(FrameRate) failed va_status = "
+                      << va_status;
+    return -1;
+  }
+  track_frame_param_buf(context, fr_param_buf);
+
+  misc_param = NULL;
+  va_status = vaMapBuffer(context->va_dpy, fr_param_buf, (void**)&misc_param);
+  if (va_status != VA_STATUS_SUCCESS || !misc_param) {
+    RTC_LOG(LS_ERROR) << "vaMapBuffer(FrameRate) failed va_status = "
+                      << va_status;
+    return -1;
+  }
+  misc_param->type = VAEncMiscParameterTypeFrameRate;
+  auto* fr = reinterpret_cast<VAEncMiscParameterFrameRate*>(misc_param->data);
+  memset(fr, 0, sizeof(*fr));
+  fr->framerate = static_cast<uint32_t>(
+      livekit_ffi::ClampVaapiFrameRate(context->config.frame_rate));
+  vaUnmapBuffer(context->va_dpy, fr_param_buf);
+  render_ids[num_render_ids++] = fr_param_buf;
+
+  // 3. VAEncMiscParameterHRD (IDR only: 1s CPB, initial_buffer_fullness = 50%).
+  if (is_idr) {
+    VABufferID hrd_param_buf = VA_INVALID_ID;
+    va_status = vaCreateBuffer(
+        context->va_dpy, context->context_id, VAEncMiscParameterBufferType,
+        sizeof(VAEncMiscParameterBuffer) + sizeof(VAEncMiscParameterHRD), 1,
+        NULL, &hrd_param_buf);
+    if (va_status != VA_STATUS_SUCCESS) {
+      RTC_LOG(LS_ERROR) << "vaCreateBuffer(HRD) failed va_status = "
+                        << va_status;
+      return -1;
+    }
+    track_frame_param_buf(context, hrd_param_buf);
+
+    misc_param = NULL;
+    va_status =
+        vaMapBuffer(context->va_dpy, hrd_param_buf, (void**)&misc_param);
+    if (va_status != VA_STATUS_SUCCESS || !misc_param) {
+      RTC_LOG(LS_ERROR) << "vaMapBuffer(HRD) failed va_status = " << va_status;
+      return -1;
+    }
+    misc_param->type = VAEncMiscParameterTypeHRD;
+    auto* hrd = reinterpret_cast<VAEncMiscParameterHRD*>(misc_param->data);
+    memset(hrd, 0, sizeof(*hrd));
+    const uint32_t buffer_size =
+        livekit_ffi::ComputeVaapiHrdBufferSize(bitrate);
+    hrd->buffer_size = buffer_size;
+    hrd->initial_buffer_fullness =
+        livekit_ffi::ComputeVaapiHrdInitialFullness(buffer_size);
+    vaUnmapBuffer(context->va_dpy, hrd_param_buf);
+    render_ids[num_render_ids++] = hrd_param_buf;
+  }
+
+  va_status = vaRenderPicture(context->va_dpy, context->context_id, render_ids,
+                              num_render_ids);
+  if (va_status != VA_STATUS_SUCCESS) {
+    RTC_LOG(LS_ERROR) << "vaRenderPicture(RateControlMisc) failed va_status = "
+                      << va_status;
+    return -1;
+  }
+
+  context->rc_params_dirty = false;
+  return 0;
+}
+
+static int render_sequence(VA264Context* context) {
+  VABufferID seq_param_buf;
+  VAStatus va_status;
 
   context->seq_param.level_idc = 41 /*SH_LEVEL_3*/;
   context->seq_param.picture_width_in_mbs = context->frame_width_mbaligned / 16;
@@ -1273,9 +1350,9 @@ static int render_sequence(VA264Context* context) {
 
   context->seq_param.max_num_ref_frames = num_ref_frames;
   context->seq_param.seq_fields.bits.frame_mbs_only_flag = 1;
-  context->seq_param.time_scale = 900;
-  context->seq_param.num_units_in_tick =
-      15; /* Tc = num_units_in_tick / time_sacle */
+  context->seq_param.time_scale =
+      livekit_ffi::ComputeVaapiTimeScale(context->config.frame_rate);
+  context->seq_param.num_units_in_tick = livekit_ffi::kVaapiNumUnitsInTick;
   context->seq_param.seq_fields.bits.log2_max_pic_order_cnt_lsb_minus4 =
       Log2MaxPicOrderCntLsb - 4;
   context->seq_param.seq_fields.bits.log2_max_frame_num_minus4 =
@@ -1305,33 +1382,8 @@ static int render_sequence(VA264Context* context) {
   }
   track_frame_param_buf(context, seq_param_buf);
 
-  va_status = vaCreateBuffer(
-      context->va_dpy, context->context_id, VAEncMiscParameterBufferType,
-      sizeof(VAEncMiscParameterBuffer) + sizeof(VAEncMiscParameterRateControl),
-      1, NULL, &rc_param_buf);
-  if (va_status != VA_STATUS_SUCCESS) {
-    RTC_LOG(LS_ERROR) << "vaCreateBuffer failed va_status = " << va_status;
-    return -1;
-  }
-  track_frame_param_buf(context, rc_param_buf);
-
-  vaMapBuffer(context->va_dpy, rc_param_buf, (void**)&misc_param);
-  misc_param->type = VAEncMiscParameterTypeRateControl;
-  misc_rate_ctrl = (VAEncMiscParameterRateControl*)misc_param->data;
-  memset(misc_rate_ctrl, 0, sizeof(*misc_rate_ctrl));
-  misc_rate_ctrl->bits_per_second = context->config.bitrate;
-  misc_rate_ctrl->target_percentage = 66;
-  misc_rate_ctrl->window_size = 1000;
-  misc_rate_ctrl->initial_qp = context->config.initial_qp;
-  misc_rate_ctrl->min_qp = context->config.minimal_qp;
-  misc_rate_ctrl->basic_unit_size = 0;
-  vaUnmapBuffer(context->va_dpy, rc_param_buf);
-
-  render_id[0] = seq_param_buf;
-  render_id[1] = rc_param_buf;
-
   va_status =
-      vaRenderPicture(context->va_dpy, context->context_id, &render_id[0], 2);
+      vaRenderPicture(context->va_dpy, context->context_id, &seq_param_buf, 1);
 
   if (va_status != VA_STATUS_SUCCESS) {
     RTC_LOG(LS_ERROR) << "vaRenderPicture failed va_status = " << va_status;
@@ -1744,8 +1796,8 @@ bool VaapiH264EncoderWrapper::Initialize(int width,
   context_->config.h264_entropy_mode = 1;  // cabac
   context_->config.frame_width = width;
   context_->config.frame_height = height;
-  context_->config.frame_rate = frame_rate;
-  context_->config.bitrate = bitrate;
+  context_->config.frame_rate = ClampVaapiFrameRate(frame_rate);
+  context_->config.bitrate = bitrate > 0 ? static_cast<uint32_t>(bitrate) : 0u;
   context_->config.initial_qp = 26;
   context_->config.minimal_qp = 0;
   context_->config.intra_period = intra_period;
@@ -1754,6 +1806,7 @@ bool VaapiH264EncoderWrapper::Initialize(int width,
   context_->config.rc_mode = rc_mode;
   context_->h264_maxref = (1 << 16 | 1);
   context_->requested_entrypoint = context_->selected_entrypoint = -1;
+  context_->rc_params_dirty = true;
 
   if (context_->config.ip_period < 1) {
     RTC_LOG(LS_WARNING) << "ip_period must be greater than 0";
@@ -1772,9 +1825,12 @@ bool VaapiH264EncoderWrapper::Initialize(int width,
   }
 
   if (context_->config.bitrate == 0) {
-    context_->config.bitrate = context_->config.frame_width *
-                               context_->config.frame_height * 12 *
-                               context_->config.frame_rate / 50;
+    const uint64_t default_bps =
+        static_cast<uint64_t>(std::max(1, context_->config.frame_width)) *
+        static_cast<uint64_t>(std::max(1, context_->config.frame_height)) * 12 *
+        static_cast<uint64_t>(context_->config.frame_rate) / 50;
+    context_->config.bitrate = static_cast<uint32_t>(
+        std::max<uint64_t>(1u, default_bps));
   }
 
   context_->config.h264_profile = profile;
@@ -1867,15 +1923,19 @@ bool VaapiH264EncoderWrapper::Encode(int fourcc,
     return false;
   }
 
-  // render sequence and picture parameters
+  // render sequence, rate-control misc, and picture parameters
   if (context_->current_frame_type == FRAME_IDR) {
     render_sequence(context_.get());
+    render_rate_control_misc(context_.get());
     render_picture(context_.get());
     if (context_->h264_packedheader) {
       render_packedsequence(context_.get());
       render_packedpicture(context_.get());
     }
   } else {
+    if (context_->rc_params_dirty) {
+      render_rate_control_misc(context_.get());
+    }
     render_picture(context_.get());
   }
   render_slice(context_.get());

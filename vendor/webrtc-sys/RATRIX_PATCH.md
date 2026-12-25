@@ -302,9 +302,100 @@ hardware H.264 decoder failures on both Linux and Windows:
     `CreateVideoDecoderSoftwareFallbackWrapper` recovering to FFmpeg when hardware `Configure()`
     or `Decode()` fails.
 
+## v0.4.11 Slice 1: Windows MFT H.264 HW Encoder, Encoder SW Fallback, VA-API Mid-GOP RC & APM 48 kHz
+
+### Windows Media Foundation (MFT) H.264 hardware encoder
+
+- `build.rs`
+  - Under `target_os == "windows"`, unconditionally compiles `src/mft/mft_encoder_factory.cpp` and
+    `src/mft/h264_encoder_impl.cpp` with `-DUSE_MFT_VIDEO_CODEC=1` (works both with and without
+    `CUDA_HOME`, with zero new `.lib` links — never links `mfplat.lib`, `mfuuid.lib`, or `mf.lib`).
+- `src/mft/mft_dynload.h` and `src/mft/mft_annexb_helper.h` (new)
+  - Lazily loads `mfplat.dll` via `LoadLibraryA` + `GetProcAddress` (`MFStartup`, `MFShutdown`,
+    `MFTEnumEx`, `MFCreateMediaType`, `MFCreateSample`, `MFCreateMemoryBuffer`, and optional
+    `MFCreateDXGIDeviceManager`) with inline SDK GUIDs so Windows N/KN editions without the Media
+    Feature Pack never crash at process startup.
+  - Provides per-entry `ScopedComInit` RAII (`COINIT_MULTITHREADED`, tolerating
+    `RPC_E_CHANGED_MODE`, calling `CoUninitialize()` only if `SUCCEEDED(hr)` on that thread) and
+    portable `MftAnnexBSpsPpsCache` (extracts/caches SPS/PPS Annex-B NALUs and injects missing
+    parameter sets onto subsequent IDR frames in `SPS -> PPS -> IDR` order).
+- `src/mft/mft_encoder_factory.{h,cpp}` (new)
+  - P08-safe `IsRuntimeAvailable()`: checks `SearchPathW(L"mfplat.dll")` and at least one
+    non-software DXGI adapter with zero `MFStartup` / `MFTEnumEx` / `ActivateObject` /
+    `D3D11CreateDevice` calls.
+  - Statically advertises H.264 Constrained Baseline (`42e01f`, `level-asymmetry-allowed=1`,
+    `packetization-mode=1`) in the constructor.
+  - `IsSupported()`: `std::call_once`-cached probe running `MFStartup(MF_VERSION, MFSTARTUP_LITE)`
+    -> `MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER)`
+    for H.264, verifying a non-empty `MFT_ENUM_HARDWARE_URL_Attribute` (excluding software
+    `CMSH264EncoderMFT`), releasing all activates, and calling `MFShutdown()` immediately.
+- `src/mft/h264_encoder_impl.{h,cpp}` (new)
+  - Encode-only hardware MFT H.264 implementation: unlocks async MFTs (`MF_TRANSFORM_ASYNC_UNLOCK`
+    + `IMFMediaEventGenerator`), lazily attaches an optional headless D3D11 device +
+    `IMFDXGIDeviceManager` when `MF_SA_D3D11_AWARE != 0`, configures output `MFVideoFormat_H264`
+    before input `MFVideoFormat_NV12`, applies best-effort `ICodecAPI` controls (CBR, low latency,
+    zero B-frames, 5s GOP, CABAC per profile, `QualityVsSpeed = 33`, live bitrate updates in
+    `SetRates()`, keyframe forcing via `AVEncVideoForceKeyFrame`), converts `I420 -> NV12` via
+    `libyuv::I420ToNV12`, pumps async/sync outputs with bounded non-blocking waits returning
+    `WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE` on driver stalls, handles `MF_E_TRANSFORM_STREAM_CHANGE`
+    and `MFT_OUTPUT_STREAM_PROVIDES_SAMPLES`, caches/prepends Annex-B SPS/PPS, and parses QP via
+    `H264BitstreamParser` (`ScalingSettings(24, 37)`).
+
+### Factory priority, `Hardware` disambiguation & encoder HW -> SW fallback wrapper
+
+- `include/livekit/video_encoder_factory.h` and `src/video_encoder_factory.cpp`
+  - Registers `NvidiaVideoEncoderFactory` first, then `MftVideoEncoderFactory`
+    (`VideoEncoderBackend::Hardware`, P08-gated on `IsRuntimeAvailable()`) under
+    `USE_MFT_VIDEO_CODEC`.
+  - On `_WIN32`, `video_encoder_backend_list()` emits `VideoEncoderBackend::Hardware` only when
+    `MftVideoEncoderFactory::IsSupported()` is true (never purely because NVENC is supported).
+  - `InternalFactory::Create()`, `QueryCodecSupport()`, and `BackendCodecs()` prefer an exact
+    `requested == backend_factory.backend` match before falling back to `BackendMatches()`, so
+    explicitly selecting `MediaFoundation` (`Hardware`) on dual-GPU laptops chooses MFT over NVENC
+    while `Auto` tries `Nvenc -> Mft -> Software`.
+  - Wraps every returned hardware H.264 / VP8 / VP9 encoder (both explicit and automatic loops;
+    strictly excluding `PreEncoded` and AV1) with
+    `webrtc::CreateVideoEncoderSoftwareFallbackWrapper(env, sw, hw, /*prefer_temporal_support=*/false)`,
+    allowing runtime `InitEncode()`/`Encode()` failures on NVENC, VA-API, or MFT to recover to
+    software without triggering `FixedVideoEncoderSelector::OnEncoderBroken()` loops.
+
+### VA-API mid-GOP rate control & `time_scale` fix
+
+- `src/vaapi/vaapi_rc_helper.h` (new), `src/vaapi/vaapi_h264_encoder_wrapper.{h,cpp}`, and
+  `src/vaapi/h264_encoder_impl.cpp`
+  - Added `VA264Context::rc_params_dirty`, set on `Initialize()` and whenever `UpdateRates()`
+    changes clamped `frame_rate >= 1` or `bitrate >= 1`.
+  - Added `render_rate_control_misc()` submitted on IDR frames and on mid-GOP P-frames when
+    `rc_params_dirty` is true (tracked via `track_frame_param_buf()`): submits zero-initialized
+    `VAEncMiscParameterRateControl` (`target_percentage = 100` for CBR / `80` otherwise,
+    `window_size = 1000`, `max_qp = 51`, `disable_frame_skip = 1`, `reset = 0` mid-GOP to avoid
+    Intel iHD / AMD Mesa stalls), `VAEncMiscParameterFrameRate`, and IDR-only 1s CPB
+    `VAEncMiscParameterHRD`, then clears `rc_params_dirty`. Removed the duplicate inline RC block
+    and dead `CreateVAEncRateControlParams()`.
+  - Fixed `seq_param.time_scale = frame_rate * 2; num_units_in_tick = 1;` (replacing hardcoded
+    `900 / 15`), and guarded `frame_types && !frame_types->empty()` in `vaapi/h264_encoder_impl.cpp`.
+
+### WebRTC APM 48 kHz internal processing & buffer bounds guards
+
+- `include/livekit/apm.h` and `src/apm.cpp`
+  - Set `config.pipeline.maximum_internal_processing_rate = webrtc::AudioProcessing::kSampleRate48kHz`
+    (`48000`) in `AudioProcessingConfig::ToWebrtcConfig()`.
+  - Added `ValidateApmStreamArgs()` for `process_stream()` and `process_reverse_stream()` (null
+    APM/pointer checks, `8000 <= sample_rate <= 384000`, `1 <= num_channels <= 8`, and
+    `src_len >= required && dst_len >= required`) and guarded `set_stream_delay_ms()` against `!apm_`.
+
+### Regression tests
+
+- `src/tests/slice1_media_regression_test.cpp` (with test shims under `src/tests/shims/`)
+  - Verifies `VideoEncoderFactory` HW -> OpenH264 software fallback recovery (both `InitEncode()`
+    and runtime `Encode()` failures), `prefer_temporal_support = false`, dual-GPU exact-match
+    routing (`Hardware` -> MFT, `Auto` -> NVENC -> MFT), AV1/`PreEncoded` non-wrapping, `apm.cpp`
+    48 kHz processing and error-code guards, `MftAnnexBSpsPpsCache`, and VA-API RC helper math.
+
 ## Windows / non-CUDA builds
 
 All modified `src/nvidia/*` files are compiled only under `USE_NVIDIA_VIDEO_CODEC` (Linux and
 Windows `x86_64` when `cuda.h` is present; NVIDIA DLLs/`.so` are never linked at link time).
-The `video_decoder_factory.cpp` fallback wrapper and null-check fallback logic compile cleanly
-in both CUDA and `env -u CUDA_HOME` builds.
+`src/mft/*` compiles unconditionally on Windows (`USE_MFT_VIDEO_CODEC=1`) with dynamic `mfplat.dll`
+loading and zero new `.lib` links. The `video_encoder_factory.cpp` / `video_decoder_factory.cpp`
+fallback wrappers and `apm.cpp` guards compile cleanly in both CUDA and `env -u CUDA_HOME` builds.

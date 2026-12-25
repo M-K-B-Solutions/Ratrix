@@ -20,8 +20,9 @@ use windows::{
             },
             MediaFoundation::{
                 IMFActivate, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx,
-                MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_VP90, MFSTARTUP_NOSOCKET,
-                MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_REGISTER_TYPE_INFO,
+                MFT_ENUM_HARDWARE_URL_Attribute, MFVideoFormat_AV1, MFVideoFormat_H264,
+                MFVideoFormat_VP90, MFSTARTUP_NOSOCKET, MFT_CATEGORY_VIDEO_ENCODER,
+                MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_REGISTER_TYPE_INFO,
                 MF_VERSION,
             },
         },
@@ -359,7 +360,7 @@ fn probe_media_foundation_encoders(gpus: &[GpuInfo]) -> Option<EncoderCapability
             let mut count: u32 = 0;
             let enumerated = MFTEnumEx(
                 MFT_CATEGORY_VIDEO_ENCODER,
-                MFT_ENUM_FLAG_HARDWARE,
+                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
                 None,
                 Some(&output_type),
                 &mut activates,
@@ -368,10 +369,23 @@ fn probe_media_foundation_encoders(gpus: &[GpuInfo]) -> Option<EncoderCapability
             .is_ok();
             if enumerated && !activates.is_null() {
                 if count > 0 {
-                    supported.push(codec);
+                    let mut has_hardware_mft = false;
                     let slice = std::slice::from_raw_parts_mut(activates, count as usize);
                     for slot in slice {
-                        drop(slot.take());
+                        if let Some(activate) = slot.take() {
+                            // Require a non-empty hardware URL to exclude software MFTs
+                            // (e.g. CMSH264EncoderMFT), matching MftVideoEncoderFactory::IsSupported().
+                            if !has_hardware_mft
+                                && activate
+                                    .GetStringLength(&MFT_ENUM_HARDWARE_URL_Attribute)
+                                    .is_ok_and(|len| len > 0)
+                            {
+                                has_hardware_mft = true;
+                            }
+                        }
+                    }
+                    if has_hardware_mft {
+                        supported.push(codec);
                     }
                 }
                 CoTaskMemFree(Some(activates.cast()));

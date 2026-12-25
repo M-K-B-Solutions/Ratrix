@@ -30,6 +30,7 @@
 #include "api/video_codecs/sdp_video_format.h"
 #include "api/video_codecs/video_encoder.h"
 #include "api/video_codecs/video_encoder_factory_template.h"
+#include "api/video_codecs/video_encoder_software_fallback_wrapper.h"
 #include "livekit/encoded_video_frame_buffer.h"
 #include "livekit/objc_video_factory.h"
 #include "livekit/passthrough_video_encoder.h"
@@ -64,6 +65,10 @@
 
 #if defined(USE_JETSON_VIDEO_CODEC)
 #include "jetson/jetson_encoder_factory.h"
+#endif
+
+#if defined(USE_MFT_VIDEO_CODEC)
+#include "mft/mft_encoder_factory.h"
 #endif
 
 namespace livekit_ffi {
@@ -299,6 +304,37 @@ void AddVaapiFactory(
 #endif
 }
 
+void AddMftFactory(std::vector<VideoEncoderBackendFactory>& factories) {
+#if defined(USE_MFT_VIDEO_CODEC)
+  // RATRIX PATCH (P08 / v0.4.11): do not run MFStartup / MFTEnumEx while
+  // constructing PeerConnectionFactory. Only attach MFT when mfplat.dll and a
+  // non-software DXGI adapter are present and a previously completed probe has
+  // not proved MFT unsupported.
+  const bool probe_completed =
+      webrtc::MftVideoEncoderFactory::IsProbeCompleted();
+  if (webrtc::MftVideoEncoderFactory::IsRuntimeAvailable() &&
+      (!probe_completed || webrtc::MftVideoEncoderFactory::IsSupported())) {
+    AddBackendFactory(
+        factories,
+        VideoEncoderBackend::Hardware,
+        std::make_unique<webrtc::MftVideoEncoderFactory>());
+  }
+#else
+  (void)factories;
+#endif
+}
+
+bool ShouldWrapWithSoftwareFallback(VideoEncoderBackend backend,
+                                    const webrtc::SdpVideoFormat& format) {
+  if (backend == VideoEncoderBackend::PreEncoded ||
+      backend == VideoEncoderBackend::Software) {
+    return false;
+  }
+  return IsSameCodecName(format.name, webrtc::kH264CodecName) ||
+         IsSameCodecName(format.name, webrtc::kVp8CodecName) ||
+         IsSameCodecName(format.name, webrtc::kVp9CodecName);
+}
+
 }  // namespace
 
 using Factory = webrtc::VideoEncoderFactoryTemplate<
@@ -340,6 +376,16 @@ rust::Vec<VideoEncoderBackend> video_encoder_backend_list() {
 #if defined(USE_NVIDIA_VIDEO_CODEC)
   if (webrtc::NvidiaVideoEncoderFactory::IsSupported()) {
     backends.push_back(VideoEncoderBackend::Nvenc);
+    // RATRIX PATCH (v0.4.11): on Windows, VideoEncoderBackend::Hardware maps to
+    // MediaFoundation; never emit Hardware purely because NVENC is supported.
+#if !defined(_WIN32)
+    has_hardware_backend = true;
+#endif
+  }
+#endif
+
+#if defined(USE_MFT_VIDEO_CODEC)
+  if (webrtc::MftVideoEncoderFactory::IsSupported()) {
     has_hardware_backend = true;
   }
 #endif
@@ -389,7 +435,12 @@ VideoEncoderFactory::InternalFactory::InternalFactory() {
     AddNvencFactory(factories_, preferred_hw_encoder.explicitly_set);
     AddVaapiFactory(factories_, false);
   }
+  AddMftFactory(factories_);
 }
+
+VideoEncoderFactory::InternalFactory::InternalFactory(
+    std::vector<VideoEncoderBackendFactory> factories)
+    : factories_(std::move(factories)) {}
 
 std::vector<webrtc::SdpVideoFormat>
 VideoEncoderFactory::InternalFactory::GetSupportedFormats() const {
@@ -472,13 +523,26 @@ std::vector<std::string> VideoEncoderFactory::InternalFactory::BackendCodecs(
       }
       add_formats(Factory().GetSupportedFormats());
       break;
-    default:
+    default: {
+      // RATRIX PATCH (v0.4.11): prefer exact backend matches (e.g. MFT
+      // registered under VideoEncoderBackend::Hardware) before falling back to
+      // generic Hardware matching against specific backends like NVENC.
+      bool matched_exact = false;
       for (const auto& backend_factory : factories_) {
-        if (BackendMatches(backend, backend_factory.backend)) {
+        if (backend_factory.backend == backend) {
+          matched_exact = true;
           add_formats(backend_factory.factory->GetSupportedFormats());
         }
       }
+      if (!matched_exact) {
+        for (const auto& backend_factory : factories_) {
+          if (BackendMatches(backend, backend_factory.backend)) {
+            add_formats(backend_factory.factory->GetSupportedFormats());
+          }
+        }
+      }
       break;
+    }
   }
   return codecs;
 }
@@ -550,22 +614,38 @@ VideoEncoderFactory::InternalFactory::QueryCodecSupport(
   } else if (requested_backend &&
              *requested_backend != VideoEncoderBackend::Software &&
              *requested_backend != VideoEncoderBackend::Auto) {
-    for (const auto& backend_factory : factories_) {
-      if (!BackendMatches(*requested_backend, backend_factory.backend)) {
-        continue;
-      }
+    auto query_matching = [&](bool exact_only)
+        -> std::optional<webrtc::VideoEncoderFactory::CodecSupport> {
+      for (const auto& backend_factory : factories_) {
+        const bool match =
+            exact_only
+                ? (backend_factory.backend == *requested_backend)
+                : (backend_factory.backend != *requested_backend &&
+                   BackendMatches(*requested_backend, backend_factory.backend));
+        if (!match) {
+          continue;
+        }
 
-      for (const auto& supported_format :
-           backend_factory.factory->GetSupportedFormats()) {
-        if (FormatSupportedByBackendFactory(backend_factory.backend,
-                                            supported_format,
-                                            stripped_format)) {
-          return webrtc::VideoEncoderFactory::CodecSupport{
-              .is_supported = true,
-              .is_power_efficient = true,
-          };
+        for (const auto& supported_format :
+             backend_factory.factory->GetSupportedFormats()) {
+          if (FormatSupportedByBackendFactory(backend_factory.backend,
+                                              supported_format,
+                                              stripped_format)) {
+            return webrtc::VideoEncoderFactory::CodecSupport{
+                .is_supported = true,
+                .is_power_efficient = true,
+            };
+          }
         }
       }
+      return std::nullopt;
+    };
+
+    if (auto exact_support = query_matching(/*exact_only=*/true)) {
+      return *exact_support;
+    }
+    if (auto fallback_support = query_matching(/*exact_only=*/false)) {
+      return *fallback_support;
     }
   }
 
@@ -606,6 +686,32 @@ VideoEncoderFactory::InternalFactory::Create(
   auto stripped_format = StripBackendParameter(format);
   bool requested_backend_unavailable = false;
 
+  // RATRIX PATCH (v0.4.11): wrap hardware H.264 / VP8 / VP9 encoders with
+  // WebRTC's software fallback wrapper (never PreEncoded and never AV1) so
+  // runtime InitEncode()/Encode() failures recover transparently to software
+  // without triggering FixedVideoEncoderSelector::OnEncoderBroken() loops.
+  auto wrap_hw_encoder =
+      [&](VideoEncoderBackend backend,
+          std::unique_ptr<webrtc::VideoEncoder> hw_encoder)
+          -> std::unique_ptr<webrtc::VideoEncoder> {
+    if (!hw_encoder ||
+        !ShouldWrapWithSoftwareFallback(backend, stripped_format)) {
+      return hw_encoder;
+    }
+    auto sw_format = webrtc::FuzzyMatchSdpVideoFormat(
+        Factory().GetSupportedFormats(), stripped_format);
+    if (!sw_format) {
+      return hw_encoder;
+    }
+    auto sw_encoder = Factory().Create(env, *sw_format);
+    if (!sw_encoder) {
+      return hw_encoder;
+    }
+    return webrtc::CreateVideoEncoderSoftwareFallbackWrapper(
+        env, std::move(sw_encoder), std::move(hw_encoder),
+        /*prefer_temporal_support=*/false);
+  };
+
   if (requested_backend == VideoEncoderBackend::Software) {
     auto original_format =
         webrtc::FuzzyMatchSdpVideoFormat(Factory().GetSupportedFormats(),
@@ -619,22 +725,39 @@ VideoEncoderFactory::InternalFactory::Create(
     requested_backend_unavailable = true;
   } else if (requested_backend &&
              *requested_backend != VideoEncoderBackend::Auto) {
-    for (const auto& backend_factory : factories_) {
-      if (!BackendMatches(*requested_backend, backend_factory.backend)) {
-        continue;
-      }
+    auto try_create_matching =
+        [&](bool exact_only) -> std::unique_ptr<webrtc::VideoEncoder> {
+      for (const auto& backend_factory : factories_) {
+        const bool match =
+            exact_only
+                ? (backend_factory.backend == *requested_backend)
+                : (backend_factory.backend != *requested_backend &&
+                   BackendMatches(*requested_backend, backend_factory.backend));
+        if (!match) {
+          continue;
+        }
 
-      for (const auto& supported_format :
-           backend_factory.factory->GetSupportedFormats()) {
-        if (FormatSupportedByBackendFactory(backend_factory.backend,
-                                            supported_format,
-                                            stripped_format)) {
-          auto encoder = backend_factory.factory->Create(env, stripped_format);
-          if (encoder) {
-            return encoder;
+        for (const auto& supported_format :
+             backend_factory.factory->GetSupportedFormats()) {
+          if (FormatSupportedByBackendFactory(backend_factory.backend,
+                                              supported_format,
+                                              stripped_format)) {
+            auto encoder = backend_factory.factory->Create(env, stripped_format);
+            if (encoder) {
+              return wrap_hw_encoder(backend_factory.backend,
+                                     std::move(encoder));
+            }
           }
         }
       }
+      return nullptr;
+    };
+
+    if (auto encoder = try_create_matching(/*exact_only=*/true)) {
+      return encoder;
+    }
+    if (auto encoder = try_create_matching(/*exact_only=*/false)) {
+      return encoder;
     }
 
     // A real encoder cannot consume the pre-encoded native frame buffers
@@ -670,7 +793,7 @@ VideoEncoderFactory::InternalFactory::Create(
         // of returning a null encoder.
         auto encoder = backend_factory.factory->Create(env, stripped_format);
         if (encoder) {
-          return encoder;
+          return wrap_hw_encoder(backend_factory.backend, std::move(encoder));
         }
       }
     }
@@ -690,6 +813,11 @@ VideoEncoderFactory::InternalFactory::Create(
 
 VideoEncoderFactory::VideoEncoderFactory() {
   internal_factory_ = std::make_unique<InternalFactory>();
+}
+
+VideoEncoderFactory::VideoEncoderFactory(
+    std::vector<VideoEncoderBackendFactory> factories) {
+  internal_factory_ = std::make_unique<InternalFactory>(std::move(factories));
 }
 
 std::vector<webrtc::SdpVideoFormat> VideoEncoderFactory::GetSupportedFormats()

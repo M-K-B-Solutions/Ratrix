@@ -24,13 +24,54 @@
 
 namespace livekit_ffi {
 
+namespace {
+
+// RATRIX PATCH (v0.4.11): validate APM handle, pointers, stream geometry, and
+// caller buffer lengths before forwarding to WebRTC AudioProcessing.
+int ValidateApmStreamArgs(
+    const webrtc::scoped_refptr<webrtc::AudioProcessing>& apm,
+    const int16_t* src,
+    size_t src_len,
+    int16_t* dst,
+    size_t dst_len,
+    int sample_rate,
+    int num_channels,
+    webrtc::StreamConfig* stream_cfg) {
+  if (!apm) {
+    return webrtc::AudioProcessing::kCreationFailedError;
+  }
+  if (!src || !dst) {
+    return webrtc::AudioProcessing::kNullPointerError;
+  }
+  if (sample_rate < 8000 || sample_rate > 384000) {
+    return webrtc::AudioProcessing::kBadSampleRateError;
+  }
+  if (num_channels < 1 || num_channels > 8) {
+    return webrtc::AudioProcessing::kBadNumberChannelsError;
+  }
+  const webrtc::StreamConfig cfg(sample_rate,
+                                 static_cast<size_t>(num_channels));
+  const size_t required = cfg.num_samples();
+  if (required == 0 || src_len < required || dst_len < required) {
+    return webrtc::AudioProcessing::kBadDataLengthError;
+  }
+  if (stream_cfg) {
+    *stream_cfg = cfg;
+  }
+  return webrtc::AudioProcessing::kNoError;
+}
+
+}  // namespace
+
 AudioProcessingModule::AudioProcessingModule(
     const AudioProcessingConfig& config) {
   apm_ = webrtc::BuiltinAudioProcessingBuilder()
              .Build(webrtc::CreateEnvironment());
 
-  apm_->ApplyConfig(config.ToWebrtcConfig());
-  apm_->Initialize();
+  if (apm_) {
+    apm_->ApplyConfig(config.ToWebrtcConfig());
+    apm_->Initialize();
+  }
 }
 
 int AudioProcessingModule::process_stream(const int16_t* src,
@@ -39,7 +80,12 @@ int AudioProcessingModule::process_stream(const int16_t* src,
                                           size_t dst_len,
                                           int sample_rate,
                                           int num_channels) {
-  webrtc::StreamConfig stream_cfg(sample_rate, num_channels);
+  webrtc::StreamConfig stream_cfg;
+  const int err = ValidateApmStreamArgs(
+      apm_, src, src_len, dst, dst_len, sample_rate, num_channels, &stream_cfg);
+  if (err != webrtc::AudioProcessing::kNoError) {
+    return err;
+  }
   return apm_->ProcessStream(src, stream_cfg, stream_cfg, dst);
 }
 
@@ -49,11 +95,19 @@ int AudioProcessingModule::process_reverse_stream(const int16_t* src,
                                                   size_t dst_len,
                                                   int sample_rate,
                                                   int num_channels) {
-  webrtc::StreamConfig stream_cfg(sample_rate, num_channels);
+  webrtc::StreamConfig stream_cfg;
+  const int err = ValidateApmStreamArgs(
+      apm_, src, src_len, dst, dst_len, sample_rate, num_channels, &stream_cfg);
+  if (err != webrtc::AudioProcessing::kNoError) {
+    return err;
+  }
   return apm_->ProcessReverseStream(src, stream_cfg, stream_cfg, dst);
 }
 
 int AudioProcessingModule::set_stream_delay_ms(int delay_ms) {
+  if (!apm_) {
+    return webrtc::AudioProcessing::kCreationFailedError;
+  }
   return apm_->set_stream_delay_ms(delay_ms);
 }
 

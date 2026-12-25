@@ -9,6 +9,8 @@
 #include <memory>
 #include <vector>
 
+#include "vaapi_rc_helper.h"
+
 #if defined(WIN32)
 #include "vaapi_display_win32.h"
 using VaapiDisplay = livekit_ffi::VaapiDisplayWin32;
@@ -17,9 +19,10 @@ using VaapiDisplay = livekit_ffi::VaapiDisplayWin32;
 using VaapiDisplay = livekit_ffi::VaapiDisplayDrm ;
 #endif
 #define SURFACE_NUM 16 /* 16 surfaces for reference */
-/* Per-frame parameter buffers: at most 10 on an IDR frame (sequence + rate
- * control, picture, packed sequence/picture/slice headers, slice). Update this
- * bound when adding parameter buffers or multiple slices. */
+/* Per-frame parameter buffers: at most 12 on an IDR frame (sequence + rate
+ * control/framerate/HRD misc, picture, packed sequence/picture/slice headers,
+ * slice). Update this bound when adding parameter buffers or multiple slices.
+ */
 #define MAX_FRAME_PARAM_BUFS 16
 
 typedef struct {
@@ -83,6 +86,7 @@ typedef struct {
 
   uint8_t* encoded_buffer;
   VA264Config config;
+  bool rc_params_dirty;
 } VA264Context;
 
 namespace livekit_ffi {
@@ -113,8 +117,9 @@ class VaapiH264EncoderWrapper {
 
   void UpdateRates(int frame_rate, int bitrate) {
     if (context_) {
-      context_->config.frame_rate = frame_rate;
-      context_->config.bitrate = bitrate;
+      ApplyVaapiRateUpdate(context_->config.frame_rate,
+                           context_->config.bitrate, context_->rc_params_dirty,
+                           frame_rate, bitrate);
     }
   }
 

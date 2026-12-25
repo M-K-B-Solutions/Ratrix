@@ -37,6 +37,7 @@ class VideoEncoderFactory : public webrtc::VideoEncoderFactory {
   class InternalFactory : public webrtc::VideoEncoderFactory {
    public:
     InternalFactory();
+    explicit InternalFactory(std::vector<VideoEncoderBackendFactory> factories);
 
     std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override;
 
@@ -57,6 +58,8 @@ class VideoEncoderFactory : public webrtc::VideoEncoderFactory {
 
  public:
   VideoEncoderFactory();
+  explicit VideoEncoderFactory(
+      std::vector<VideoEncoderBackendFactory> factories);
 
   std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override;
 

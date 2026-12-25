@@ -34,6 +34,10 @@ struct AudioProcessingConfig {
 
   webrtc::AudioProcessing::Config ToWebrtcConfig() const {
     webrtc::AudioProcessing::Config config;
+    // RATRIX PATCH (v0.4.11): preserve fullband 48 kHz internal processing
+    // (upstream defaults to 32 kHz, truncating 16-24 kHz voice harmonics).
+    config.pipeline.maximum_internal_processing_rate =
+        webrtc::AudioProcessing::kSampleRate48kHz;
     config.echo_canceller.enabled = echo_canceller_enabled;
     config.gain_controller2.enabled = gain_controller_enabled;
     config.gain_controller2.adaptive_digital.enabled = gain_controller_enabled;

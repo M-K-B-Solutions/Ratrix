@@ -171,7 +171,8 @@ pub fn compatible_backends_for_codec(
 
 /// Reconciles OS hardware probe output against the active RTC runtime's compiled/available
 /// encoder backends (for example, marking NVENC unavailable when `libwebrtc` was built without
-/// CUDA headers, and intersecting Linux VA-API codecs to `H.264` only).
+/// CUDA headers, and intersecting Linux VA-API and Windows Media Foundation codecs to `H.264`
+/// only).
 pub fn reconcile_hardware_with_runtime_encoders(
     mut caps: HardwareCapabilities,
     runtime_backends: &[EncoderBackend],
@@ -180,7 +181,10 @@ pub fn reconcile_hardware_with_runtime_encoders(
         if enc.is_hardware {
             if !runtime_backends.contains(&enc.backend) {
                 enc.available = false;
-            } else if enc.backend == EncoderBackend::Vaapi {
+            } else if matches!(
+                enc.backend,
+                EncoderBackend::Vaapi | EncoderBackend::MediaFoundation
+            ) {
                 enc.supported_codecs.retain(|c| *c == VideoCodec::H264);
                 if enc.supported_codecs.is_empty() {
                     enc.available = false;
@@ -607,5 +611,144 @@ mod tests {
             fallback_reason: None,
         };
         assert!(build_software_fallback_plan(&av1_hw_plan, "hw av1 init failed").is_none());
+    }
+
+    #[test]
+    fn media_foundation_reconciles_to_h264_only_ranks_between_nvenc_and_software() {
+        let dual_gpu_windows_caps = HardwareCapabilities {
+            gpus: vec![
+                GpuInfo {
+                    id: "igpu".to_owned(),
+                    name: "AMD Radeon Graphics".to_owned(),
+                    vendor: GpuVendor::Amd,
+                    vendor_id: 0x1002,
+                    device_id: 1,
+                    class: GpuClass::Integrated,
+                    dedicated_vram_mb: Some(512),
+                    driver_name: None,
+                    render_node: None,
+                },
+                GpuInfo {
+                    id: "dgpu".to_owned(),
+                    name: "NVIDIA GeForce RTX 4060".to_owned(),
+                    vendor: GpuVendor::Nvidia,
+                    vendor_id: 0x10de,
+                    device_id: 2,
+                    class: GpuClass::Discrete,
+                    dedicated_vram_mb: Some(8192),
+                    driver_name: None,
+                    render_node: None,
+                },
+            ],
+            encoders: vec![
+                EncoderCapability {
+                    backend: EncoderBackend::MediaFoundation,
+                    display_name: EncoderBackend::MediaFoundation.display_label().to_owned(),
+                    gpu_id: Some("igpu".to_owned()),
+                    gpu_class: Some(GpuClass::Integrated),
+                    supported_codecs: vec![VideoCodec::H264, VideoCodec::Vp9, VideoCodec::Av1],
+                    vram_fps_tradeoff: encoder_tradeoff_description(
+                        EncoderBackend::MediaFoundation,
+                        Some(GpuClass::Integrated),
+                    )
+                    .to_owned(),
+                    is_hardware: true,
+                    available: true,
+                },
+                EncoderCapability {
+                    backend: EncoderBackend::Nvenc,
+                    display_name: "NVIDIA NVENC (GeForce RTX 4060)".to_owned(),
+                    gpu_id: Some("dgpu".to_owned()),
+                    gpu_class: Some(GpuClass::Discrete),
+                    supported_codecs: vec![VideoCodec::H264],
+                    vram_fps_tradeoff: encoder_tradeoff_description(
+                        EncoderBackend::Nvenc,
+                        Some(GpuClass::Discrete),
+                    )
+                    .to_owned(),
+                    is_hardware: true,
+                    available: true,
+                },
+                software_fallback_encoder(),
+            ],
+            ..Default::default()
+        };
+
+        // 1. When runtime reports both NVENC and MediaFoundation, MediaFoundation is filtered
+        //    strictly to H.264 (never advertising unimplemented MF VP9/AV1) and ranks below
+        //    NVENC and above Software.
+        let both = reconcile_hardware_with_runtime_encoders(
+            dual_gpu_windows_caps.clone(),
+            &[
+                EncoderBackend::Nvenc,
+                EncoderBackend::MediaFoundation,
+                EncoderBackend::Software,
+            ],
+        );
+        let ordered_backends: Vec<EncoderBackend> = both
+            .available_encoders()
+            .into_iter()
+            .map(|e| e.backend)
+            .collect();
+        assert_eq!(
+            ordered_backends,
+            vec![
+                EncoderBackend::Nvenc,
+                EncoderBackend::MediaFoundation,
+                EncoderBackend::Software,
+            ]
+        );
+        let mf_enc = both
+            .available_encoders()
+            .into_iter()
+            .find(|e| e.backend == EncoderBackend::MediaFoundation)
+            .expect("MediaFoundation should remain available for H.264");
+        assert_eq!(mf_enc.supported_codecs, vec![VideoCodec::H264]);
+        assert!(!both.is_codec_selectable(VideoCodec::Av1));
+        assert_eq!(
+            both.select_encoder(None, VideoCodec::H264).backend,
+            EncoderBackend::Nvenc
+        );
+        assert_eq!(
+            both.select_encoder(Some(EncoderBackend::MediaFoundation), VideoCodec::H264)
+                .backend,
+            EncoderBackend::MediaFoundation
+        );
+
+        // 2. On an AMD/Intel Windows host (MediaFoundation + Software only), MediaFoundation
+        //    outranks Software for H.264 while VP9 falls back to Software and AV1 is rejected.
+        let mf_only = reconcile_hardware_with_runtime_encoders(
+            dual_gpu_windows_caps.clone(),
+            &[EncoderBackend::MediaFoundation, EncoderBackend::Software],
+        );
+        assert_eq!(
+            mf_only.select_encoder(None, VideoCodec::H264).backend,
+            EncoderBackend::MediaFoundation
+        );
+        assert_eq!(
+            mf_only.select_encoder(None, VideoCodec::Vp9).backend,
+            EncoderBackend::Software
+        );
+        assert!(!mf_only.is_codec_selectable(VideoCodec::Av1));
+
+        // 3. On an NVIDIA-only runtime (no MediaFoundation emitted by video_encoder_backend_list),
+        //    MediaFoundation MUST NOT false-activate.
+        let nvenc_only = reconcile_hardware_with_runtime_encoders(
+            dual_gpu_windows_caps,
+            &[EncoderBackend::Nvenc, EncoderBackend::Software],
+        );
+        let nvenc_only_backends: Vec<EncoderBackend> = nvenc_only
+            .available_encoders()
+            .into_iter()
+            .map(|e| e.backend)
+            .collect();
+        assert_eq!(
+            nvenc_only_backends,
+            vec![EncoderBackend::Nvenc, EncoderBackend::Software]
+        );
+        assert!(nvenc_only
+            .available_encoders()
+            .into_iter()
+            .all(|e| e.backend != EncoderBackend::MediaFoundation));
     }
 }

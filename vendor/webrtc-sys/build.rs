@@ -193,6 +193,9 @@ fn main() {
             }
 
             builder
+                .file("src/mft/mft_encoder_factory.cpp")
+                .file("src/mft/h264_encoder_impl.cpp")
+                .define("USE_MFT_VIDEO_CODEC", "1")
                 //.include("./vaapi-windows/DirectX-Headers-1.0/include")
                 //.include(path::PathBuf::from("./vaapi-windows/x64/include"))
                 //.file("vaapi-windows/DirectX-Headers-1.0/src/dxguids.cpp")

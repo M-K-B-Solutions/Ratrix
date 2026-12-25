@@ -210,9 +210,10 @@ int32_t VAAPIH264EncoderWrapper::Encode(
     is_keyframe_needed = true;
   }
 
+  const bool has_frame_types = frame_types != nullptr && !frame_types->empty();
   bool send_key_frame =
       is_keyframe_needed ||
-      (frame_types && (*frame_types)[0] == VideoFrameType::kVideoFrameKey);
+      (has_frame_types && (*frame_types)[0] == VideoFrameType::kVideoFrameKey);
   if (send_key_frame) {
     is_keyframe_needed = true;
     configuration_.key_frame_request = false;
@@ -225,7 +226,7 @@ int32_t VAAPIH264EncoderWrapper::Encode(
     return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
   }
 
-  if (frame_types != nullptr) {
+  if (has_frame_types) {
     // Skip frame?
     if ((*frame_types)[0] == VideoFrameType::kEmptyFrame) {
       return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
