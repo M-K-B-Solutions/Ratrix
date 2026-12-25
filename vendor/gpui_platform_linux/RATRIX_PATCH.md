@@ -36,6 +36,20 @@ Files:
 - `src/linux/x11.rs` (modified)
 - `src/linux/x11/window.rs` (modified)
 
+## Release shared `WgpuContext` when last window closes (tray idle VRAM/FD reclamation)
+
+When the user closes the last window to the system tray, `WaylandWindow::drop` / `X11Window::drop`
+drops `state.renderer`, yet `drop_window()` left `state.gpu_context` (`Rc<RefCell<Option<WgpuContext>>>`)
+alive — pinning the Vulkan device/queue/instance (~62–74 MiB VRAM, ~30 `/dev/nvidia*` FDs, and Vulkan
+threads) while hidden in the tray.
+
+- Added dependency-free `src/linux/gpu_lifecycle.rs` (`should_release_gpu_context_on_window_drop`)
+  and wired it into `tests/gpui_vendor_patches.rs`.
+- `WaylandClientStatePtr::drop_window` and `X11ClientStatePtr::drop_window` now call
+  `state.gpu_context.borrow_mut().take()` when `state.windows.is_empty()` and drop the `WgpuContext`
+  strictly after releasing the `RefCell` borrow.
+- `WgpuRenderer::new` already lazily recreates `WgpuContext` from `None` when the window reopens.
+
 ## Tests
 
 This crate is excluded from the workspace and upstream's own test modules need Zed's GPUI `test-support`

@@ -584,6 +584,12 @@ pub trait MatrixBackend: Send + Sync + 'static {
         pack: Option<SoundboardPack>,
     ) -> impl Future<Output = Result<(), BackendError>> + Send;
 
+    /// Releases safely reconstructible in-memory lookup caches (e.g., when closing to tray)
+    /// without disturbing sync state, rooms, or E2EE keys.
+    fn trim_transient_caches(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
     fn set_typing(
         &self,
         _room_id: &str,

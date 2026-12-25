@@ -51,10 +51,10 @@ use audio_and_ptt::{
     sync_audio_selection_voice_profile, sync_host_ptt_session, AudioDeviceWatchState,
 };
 use capture_host::{
-    apply_selection_from_config, clear_portal_restore_token, ensure_runtime_encoders_reconciled,
-    needs_lazy_target_discovery, refresh_targets, view_command_needs_runtime_encoders,
-    CaptureSelectionState, LazyRuntimeEncoders, PlatformScreenshareProvider,
-    RuntimeEncoderReconcileCtx,
+    apply_selection_from_config, clear_discovered_targets, clear_portal_restore_token,
+    ensure_runtime_encoders_reconciled, needs_lazy_target_discovery, refresh_targets,
+    view_command_needs_runtime_encoders, CaptureSelectionState, LazyRuntimeEncoders,
+    PlatformScreenshareProvider, RuntimeEncoderReconcileCtx,
 };
 use soundboard::{
     spawn_soundboard_open, DecodedClipLru, DecodedPlayJob, LazySoundboardSlot,
@@ -457,6 +457,7 @@ async fn run_rtc_host_loop(
                             volume_prefs_flush_deadline = None;
                         }
                         clear_portal_restore_token(&selection);
+                        clear_discovered_targets(&selection);
                         soundboard_slot.reset().await;
                         soundboard_lru.clear();
                         abort_all_video_forwarders(&mut video_forwarders);
@@ -811,6 +812,16 @@ async fn run_rtc_host_loop(
                         }
                         rtc_bridge.send(RtcCommand::SetLocalScreensharePreviewEnabled(enabled));
                     }
+                    RtcViewCommand::SetTrayVideoPaused(paused) => {
+                        rtc_bridge.send(RtcCommand::SetTrayVideoPaused(paused));
+                    }
+                    RtcViewCommand::TrimForTray => {
+                        soundboard_lru.clear();
+                        if ui_state.active_screenshare.is_none() {
+                            clear_discovered_targets(&selection);
+                        }
+                        rtc_bridge.send(RtcCommand::TrimForTray);
+                    }
                     RtcViewCommand::SetRemoteScreenshareWatching {
                         participant_id,
                         video_track_id,
@@ -1061,6 +1072,7 @@ async fn run_rtc_host_loop(
                             idle_mic_loopback_enabled.store(false, Ordering::Release);
                             ui_state.mic_test_loopback = false;
                             ui_state.local_testing_mic = false;
+                            clear_discovered_targets(&selection);
                             soundboard_lru.clear();
                             abort_all_video_forwarders(&mut video_forwarders);
                             abort_local_preview_forwarder(

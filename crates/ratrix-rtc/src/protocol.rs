@@ -87,6 +87,11 @@ pub enum RtcCommand {
     },
     /// Toggles zero-copy/zero-overhead cloning of local screenshare frames for UI preview.
     SetLocalScreensharePreviewEnabled(bool),
+    /// Pauses or resumes ONLY remote screenshare video subscriptions while hidden in the tray.
+    /// Voice audio, remote screenshare audio, and local screenshares remain uninterrupted.
+    SetTrayVideoPaused(bool),
+    /// Reclaims OS heap memory after closing to the system tray.
+    TrimForTray,
     /// Subscribes or unsubscribes a remote participant's screenshare video AND screenshare audio
     /// publications without disconnecting from the call or affecting normal microphone voice audio.
     SetRemoteScreenshareWatching {
@@ -312,6 +317,8 @@ pub enum RtcEffect {
         enabled: bool,
     },
     SetLocalScreensharePreviewEnabled(bool),
+    SetTrayVideoPaused(bool),
+    TrimForTray,
     SetRemoteScreenshareWatching {
         participant_id: String,
         video_track_id: String,

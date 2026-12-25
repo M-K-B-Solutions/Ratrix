@@ -987,6 +987,11 @@ pub(super) fn open_or_focus_main_window(cx: &mut App, mut activation_token: Opti
             }
         });
         if updated.is_ok() {
+            if let Some(coord) = cx.try_global::<ForegroundCoordinator>() {
+                coord
+                    .rtc_bridge
+                    .send(RtcViewCommand::SetTrayVideoPaused(false));
+            }
             return;
         }
         // Existing handle is stale/dead: clear it and recreate the main window below.
@@ -1220,6 +1225,9 @@ pub(super) fn open_or_focus_main_window(cx: &mut App, mut activation_token: Opti
             match result {
                 Ok(window_handle) => {
                     coord.active_window = Some(window_handle);
+                    coord
+                        .rtc_bridge
+                        .send(RtcViewCommand::SetTrayVideoPaused(false));
                     coord.main_window_visible = true;
                     coord.publish_tray_state();
                     coord.maybe_emit_perf_state();
@@ -2415,7 +2423,7 @@ pub fn run_app_with_updater(
             }
 
             if plan.wipe_private_ram_cache {
-                ui_bridge.send(CoreCommand::WipePrivateRamCache);
+                ui_bridge.send(CoreCommand::TrimForTray);
             }
 
             let should_quit = plan.quit_app
@@ -2432,6 +2440,17 @@ pub fn run_app_with_updater(
                 });
             if should_quit {
                 dispatch_app_quit_shutdown(cx);
+            } else if plan.clear_active_window || plan.clear_popout_window {
+                // Only pause remote video and trim RTC resources when NO window (neither main
+                // nor popout) remains open, so detached popout streams stay live.
+                if let Some(coord) = cx.try_global::<ForegroundCoordinator>() {
+                    if coord.active_window.is_none() && coord.popout_window.is_none() {
+                        coord
+                            .rtc_bridge
+                            .send(RtcViewCommand::SetTrayVideoPaused(true));
+                        coord.rtc_bridge.send(RtcViewCommand::TrimForTray);
+                    }
+                }
             }
         })
         .detach();

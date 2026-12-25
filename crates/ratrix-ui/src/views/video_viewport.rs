@@ -151,7 +151,7 @@ pub fn convert_frame_to_render_image(frame: &UiVideoFrame) -> Result<ConvertedVi
                 dst_stride,
                 YuvRange::Limited,
                 YuvStandardMatrix::Bt709,
-                YuvConversionMode::Balanced,
+                YuvConversionMode::Fast,
             )
             .map_err(|e| format!("NV12 -> BGRA SIMD conversion failed: {e:?}"))?;
         }

@@ -1383,6 +1383,9 @@ impl AppState {
             CoreCommand::WipePrivateRamCache => {
                 ReduceOutcome::with_effect(false, BackendEffect::WipePrivateRamCache)
             }
+            CoreCommand::TrimForTray => {
+                ReduceOutcome::with_effect(false, BackendEffect::TrimForTray)
+            }
             CoreCommand::SelectSpace(space_id) => {
                 if self.active_space_id == space_id || !self.spaces.iter().any(|s| s.id == space_id)
                 {
@@ -7550,6 +7553,10 @@ mod tests {
 
         let wipe_out = state.reduce_command(CoreCommand::WipePrivateRamCache);
         assert_eq!(wipe_out.effects, vec![BackendEffect::WipePrivateRamCache]);
+
+        let tray_trim_out = state.reduce_command(CoreCommand::TrimForTray);
+        assert_eq!(tray_trim_out.effects, vec![BackendEffect::TrimForTray]);
+        assert!(!tray_trim_out.state_changed);
 
         state.spaces = Arc::new(vec![SpaceItem {
             id: "sp1".to_owned(),

@@ -438,6 +438,10 @@ impl RtcState {
                     RtcEffect::SetLocalScreensharePreviewEnabled(enabled),
                 )
             }
+            RtcCommand::SetTrayVideoPaused(paused) => {
+                RtcReduceOutcome::with_effect(false, RtcEffect::SetTrayVideoPaused(paused))
+            }
+            RtcCommand::TrimForTray => RtcReduceOutcome::with_effect(false, RtcEffect::TrimForTray),
             RtcCommand::SetRemoteScreenshareWatching {
                 participant_id,
                 video_track_id,

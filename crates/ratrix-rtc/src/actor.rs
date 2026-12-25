@@ -69,6 +69,16 @@ const MIC_METER_THROTTLE_MS: u64 = 50;
 const RTC_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const TASK_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const LOCAL_PREVIEW_MIN_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 15);
+/// Delay before a follow-up OS heap trim after stopping shares, detaching remote video, or
+/// leaving a call so async WebRTC SDP/codec teardown and `wgpu_atlas`'s 2 s recycle sweep finish.
+const DELAYED_HEAP_TRIM_DELAY: Duration = Duration::from_millis(2_500);
+/// Shorter follow-up delay after close-to-tray so async `WgpuContext` and core cache drops finish.
+const TRAY_FOLLOWUP_HEAP_TRIM_DELAY: Duration = Duration::from_millis(500);
+
+#[inline]
+fn schedule_delayed_heap_trim(slot: &mut Option<Pin<Box<tokio::time::Sleep>>>, delay: Duration) {
+    *slot = Some(Box::pin(tokio::time::sleep(delay)));
+}
 /// Maximum number of Olm-verified incoming call keys held temporarily while awaiting `m.call.member`
 /// or LiveKit `ParticipantConnected` confirmation.
 const MAX_PENDING_UNCONFIRMED_CALL_KEYS: usize = 32;
@@ -383,7 +393,9 @@ impl SharedMixerGains {
     }
 
     fn clear_slots(&self) {
-        lock_unpoisoned(&self.slots_by_user).clear();
+        let mut guard = lock_unpoisoned(&self.slots_by_user);
+        guard.clear();
+        guard.shrink_to_fit();
     }
 }
 
@@ -427,6 +439,7 @@ struct ActiveCallRuntime {
     unsubscribed_remote_screenshare_audio_tracks: BTreeSet<(String, String)>,
     requested_watch_video_tracks: BTreeSet<(String, String)>,
     requested_watch_audio_tracks: BTreeSet<(String, String)>,
+    tray_paused_video_tracks: BTreeSet<(String, String)>,
     signalling_sub: Option<SignallingSubscription>,
     transport_rx: Option<flume::Receiver<TransportEvent>>,
     session: Option<Box<dyn RtcTransportSession>>,
@@ -483,6 +496,8 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
         flume::bounded::<(u64, Option<String>)>(4);
     // Only create a 1 Hz telemetry interval while a call is active so idle CPU wakeups are zero.
     let mut telemetry_tick: Option<tokio::time::Interval> = None;
+    let mut delayed_heap_trim: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut tray_video_paused = false;
     let mut telemetry_log_tick: u64 = 0;
     let mut local_key_retry_counter: u64 = 0;
 
@@ -634,6 +649,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                     telemetry_log_tick = 0;
                                     soundboard_limiter.clear();
                                     stop_ptt(&mut ptt_session).await;
+                                    schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY);
                                 }
                                 RtcEffect::ApplyLocalMuteDeafen { mic_muted, deafened } => {
                                     *lock_unpoisoned(&mute_deafen) = (mic_muted, deafened);
@@ -905,6 +921,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                     if let Some(rt) = active.as_mut() {
                                         stop_screenshare_streams(rt, &endpoints.evt_tx, &mut telemetry_agg, true, "stop_screenshare").await;
                                         let _ = endpoints.evt_tx.send_async(RtcEvent::TelemetryTick(state.telemetry.clone())).await;
+                                        schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY);
                                     }
                                 }
                                 RtcEffect::SetScreenshareAudioEnabled { enabled } => {
@@ -975,6 +992,21 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                 }
                                 RtcEffect::SetLocalScreensharePreviewEnabled(enabled) => {
                                     local_preview_enabled.store(enabled, Ordering::Release);
+                                }
+                                RtcEffect::SetTrayVideoPaused(paused) => {
+                                    tray_video_paused = paused;
+                                    if let Some(rt) = active.as_mut() {
+                                        if paused {
+                                            pause_remote_video_for_tray(rt).await;
+                                            schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY);
+                                        } else {
+                                            resume_remote_video_from_tray(rt).await;
+                                        }
+                                    }
+                                }
+                                RtcEffect::TrimForTray => {
+                                    let _ = tokio::task::spawn_blocking(trim_allocator_after_call).await;
+                                    schedule_delayed_heap_trim(&mut delayed_heap_trim, TRAY_FOLLOWUP_HEAP_TRIM_DELAY);
                                 }
                                 RtcEffect::SetRemoteScreenshareWatching {
                                     participant_id,
@@ -1237,6 +1269,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                             let _ = emit_state_and_errors(&endpoints.evt_tx, &state, out.state_changed, &out.edge_events).await;
                             stop_screenshare_streams(rt, &endpoints.evt_tx, &mut telemetry_agg, true, "external_stop").await;
                             let _ = endpoints.evt_tx.send_async(RtcEvent::TelemetryTick(state.telemetry.clone())).await;
+                            schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY);
                         }
                     }
                 }
@@ -1277,17 +1310,26 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                             &mut ptt_session,
                         )
                         .await;
+                        schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY);
                     }
                 }
             }
             tr_res = recv_opt_flume(active.as_ref().and_then(|rt| rt.transport_rx.as_ref())) => {
                 if let Some(tr_ev) = tr_res {
-                    let disconnected = handle_transport_event(tr_ev, &mut state, &mut active, &signalling, &shared_mixer, &mut soundboard_limiter, &endpoints.evt_tx).await;
+                    let needs_delayed_trim = matches!(
+                        &tr_ev,
+                        TransportEvent::RemoteVideoTrackUnsubscribed { .. }
+                            | TransportEvent::RemoteVideoTrackUnpublished { .. }
+                    );
+                    let disconnected = handle_transport_event(tr_ev, &mut state, &mut active, &signalling, &shared_mixer, &mut soundboard_limiter, &endpoints.evt_tx, tray_video_paused).await;
                     if disconnected {
                         teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg).await;
                         telemetry_tick = None;
                         soundboard_limiter.clear();
                         stop_ptt(&mut ptt_session).await;
+                        schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY);
+                    } else if needs_delayed_trim {
+                        schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY);
                     }
                 }
             }
@@ -1305,6 +1347,14 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                         let _ = emit_state_and_errors(&endpoints.evt_tx, &state, out.state_changed, &out.edge_events).await;
                     }
                 }
+            }
+            _ = async {
+                if let Some(sleep) = delayed_heap_trim.as_mut() {
+                    sleep.as_mut().await;
+                }
+            }, if delayed_heap_trim.is_some() => {
+                delayed_heap_trim = None;
+                let _ = tokio::task::spawn_blocking(trim_allocator_after_call).await;
             }
             _ = next_opt_interval(&mut telemetry_tick) => {
                 if let Some(rt) = active.as_mut() {
@@ -1818,6 +1868,7 @@ where
             unsubscribed_remote_screenshare_audio_tracks: BTreeSet::new(),
             requested_watch_video_tracks: BTreeSet::new(),
             requested_watch_audio_tracks: BTreeSet::new(),
+            tray_paused_video_tracks: BTreeSet::new(),
             signalling_sub: cleanup_sub.take(),
             transport_rx: Some(transport_rx),
             session: cleanup_session.take(),
@@ -1920,6 +1971,7 @@ where
             shared_mixer,
             soundboard_limiter,
             evt_tx,
+            false,
         )
         .await;
         if disconnected {
@@ -2408,6 +2460,76 @@ fn sync_remote_video_publication_state(
     })
 }
 
+async fn pause_remote_video_for_tray(rt: &mut ActiveCallRuntime) {
+    let mut to_pause: BTreeSet<(String, String)> = BTreeSet::new();
+    for (pid, tids) in &rt.remote_video_tracks {
+        for tid in tids {
+            to_pause.insert((pid.clone(), tid.clone()));
+        }
+    }
+    for key in &rt.requested_watch_video_tracks {
+        if rt.unsubscribed_remote_video_tracks.contains(key) {
+            continue;
+        }
+        let is_published = rt
+            .published_remote_video_tracks
+            .get(&key.0)
+            .is_some_and(|set| set.contains(&key.1));
+        if is_published {
+            to_pause.insert(key.clone());
+        }
+    }
+    if to_pause.is_empty() {
+        return;
+    }
+    rt.tray_paused_video_tracks.extend(to_pause.iter().cloned());
+    if let Some(session) = rt.session.as_ref() {
+        for (pid, tid) in &to_pause {
+            if let Err(err) = session.set_remote_track_subscribed(pid, tid, false).await {
+                tracing::warn!(
+                    participant_id = %pid,
+                    track_id = %tid,
+                    %err,
+                    "Failed pausing remote video track for tray"
+                );
+            }
+        }
+    }
+}
+
+async fn resume_remote_video_from_tray(rt: &mut ActiveCallRuntime) {
+    let to_resume = std::mem::take(&mut rt.tray_paused_video_tracks);
+    if to_resume.is_empty() {
+        return;
+    }
+    if let Some(session) = rt.session.as_ref() {
+        for (pid, tid) in to_resume {
+            let still_published = rt
+                .published_remote_video_tracks
+                .get(&pid)
+                .is_some_and(|set| set.contains(&tid));
+            let user_unsubscribed = rt
+                .unsubscribed_remote_video_tracks
+                .contains(&(pid.clone(), tid.clone()));
+            let already_subscribed = rt
+                .remote_video_tracks
+                .get(&pid)
+                .is_some_and(|set| set.contains(&tid));
+            if still_published && !user_unsubscribed && !already_subscribed {
+                if let Err(err) = session.set_remote_track_subscribed(&pid, &tid, true).await {
+                    tracing::warn!(
+                        participant_id = %pid,
+                        track_id = %tid,
+                        %err,
+                        "Failed resuming remote video track after tray restore"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_transport_event<S: MatrixRtcSignalling>(
     ev: TransportEvent,
     state: &mut RtcState,
@@ -2416,6 +2538,7 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
     shared_mixer: &Arc<SharedMixerGains>,
     soundboard_limiter: &mut SoundboardRateLimiter,
     evt_tx: &flume::Sender<RtcEvent>,
+    tray_video_paused: bool,
 ) -> bool {
     let Some(rt) = active.as_mut() else {
         return false;
@@ -2556,6 +2679,8 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
             rt.requested_watch_video_tracks
                 .retain(|(pid, _)| pid != &participant_id);
             rt.requested_watch_audio_tracks
+                .retain(|(pid, _)| pid != &participant_id);
+            rt.tray_paused_video_tracks
                 .retain(|(pid, _)| pid != &participant_id);
             let orphaned_video_tracks = rt
                 .remote_video_tracks
@@ -2782,7 +2907,9 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
             let should_subscribe = state.auto_watch_screenshares
                 && !rt.unsubscribed_remote_video_tracks.contains(&key);
             if should_subscribe {
-                if let Some(session) = rt.session.as_ref() {
+                if tray_video_paused {
+                    rt.tray_paused_video_tracks.insert(key);
+                } else if let Some(session) = rt.session.as_ref() {
                     if let Err(err) = session
                         .set_remote_track_subscribed(&participant_id, &track_id, true)
                         .await
@@ -2815,6 +2942,8 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
             rt.unsubscribed_remote_video_tracks
                 .remove(&(participant_id.clone(), track_id.clone()));
             rt.requested_watch_video_tracks
+                .remove(&(participant_id.clone(), track_id.clone()));
+            rt.tray_paused_video_tracks
                 .remove(&(participant_id.clone(), track_id.clone()));
             let removed_subscribed = match rt.remote_video_tracks.get_mut(&participant_id) {
                 Some(set) => {
@@ -2854,12 +2983,16 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
                 .remote_video_tracks
                 .get(&participant_id)
                 .is_some_and(|set| set.contains(&track_id));
-            let blocked = rt.unsubscribed_remote_video_tracks.contains(&key)
+            let user_blocked = rt.unsubscribed_remote_video_tracks.contains(&key)
                 || (!state.auto_watch_screenshares
                     && !rt.requested_watch_video_tracks.contains(&key)
                     && !already_active);
-            if blocked {
+            let paused_by_tray = tray_video_paused && !user_blocked;
+            if user_blocked || paused_by_tray {
                 drop(frames);
+                if paused_by_tray {
+                    rt.tray_paused_video_tracks.insert(key);
+                }
                 if let Some(session) = rt.session.as_ref() {
                     let _ = session
                         .set_remote_track_subscribed(&participant_id, &track_id, false)
@@ -2906,13 +3039,15 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
                 .await;
             // Late unsubscribe from an earlier Stop Watching racing a newer Watch Stream: the
             // SFU-side subscription is now off although the user wants it on, so re-request it.
-            if should_resubscribe_after_late_video_unsubscribe(
-                &rt.requested_watch_video_tracks,
-                &rt.unsubscribed_remote_video_tracks,
-                &rt.published_remote_video_tracks,
-                &participant_id,
-                &track_id,
-            ) {
+            if !tray_video_paused
+                && should_resubscribe_after_late_video_unsubscribe(
+                    &rt.requested_watch_video_tracks,
+                    &rt.unsubscribed_remote_video_tracks,
+                    &rt.published_remote_video_tracks,
+                    &participant_id,
+                    &track_id,
+                )
+            {
                 tracing::info!(
                     participant_id = %participant_id,
                     track_id = %track_id,
@@ -12001,6 +12136,7 @@ mod tests {
             unsubscribed_remote_screenshare_audio_tracks: BTreeSet::new(),
             requested_watch_video_tracks: BTreeSet::new(),
             requested_watch_audio_tracks: BTreeSet::new(),
+            tray_paused_video_tracks: BTreeSet::new(),
             signalling_sub: None,
             transport_rx: None,
             session: None,
@@ -12201,6 +12337,7 @@ mod tests {
             &shared_mixer,
             &mut limiter,
             &evt_tx,
+            false,
         )
         .await;
         assert!(!disconnected);
@@ -12914,6 +13051,7 @@ mod tests {
             &shared_mixer,
             &mut limiter,
             &evt_tx,
+            false,
         )
         .await;
         assert!(
@@ -13502,6 +13640,151 @@ mod tests {
         .await;
         assert_eq!(count_calls(&calls.lock().unwrap(), "TR_SAUD_1", true), 1);
         assert_eq!(count_calls(&calls.lock().unwrap(), "TR_SAUD_1", false), 0);
+
+        bridge.send(RtcCommand::LeaveCall);
+        bridge.send(RtcCommand::Shutdown);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn actor_tray_video_pause_unsubscribes_video_only_and_resumes_on_restore() {
+        let (bridge, task, tr_tx, calls, bob) = start_manual_watch_call_with_bob_share().await;
+        // Bob also publishes screenshare audio while user watches the stream.
+        tr_tx
+            .send_async(TransportEvent::RemoteAudioTrackPublished {
+                participant_id: bob.clone(),
+                track_id: "TR_SAUD_1".to_owned(),
+                role: AudioTrackRole::ScreenShareAudio,
+            })
+            .await
+            .unwrap();
+        bridge.send(RtcCommand::SetRemoteScreenshareWatching {
+            participant_id: bob.clone(),
+            video_track_id: "TR_VID_1".to_owned(),
+            subscribed: true,
+        });
+        wait_for_rtc_state(&bridge.evt_rx, "watching video and audio", |st| {
+            st.participants
+                .get(&bob)
+                .is_some_and(|p| p.screenshare_video_subscribed && p.screenshare_audio_subscribed)
+        })
+        .await;
+        let vid_sub_before = count_calls(&calls.lock().unwrap(), "TR_VID_1", true);
+        let aud_unsub_before = count_calls(&calls.lock().unwrap(), "TR_SAUD_1", false);
+
+        // Close to tray -> unsubscribes ONLY remote video; screenshare audio stays subscribed.
+        bridge.send(RtcCommand::SetTrayVideoPaused(true));
+        wait_for_calls(&calls, "TR_VID_1 unsubscribed for tray", |c| {
+            count_calls(c, "TR_VID_1", false) == 1
+        })
+        .await;
+        assert_eq!(
+            count_calls(&calls.lock().unwrap(), "TR_SAUD_1", false),
+            aud_unsub_before,
+            "closing to tray must never unsubscribe screenshare audio"
+        );
+        // Simulate SFU confirming the unsubscribe; `!tray_video_paused` guard prevents resubscribe.
+        tr_tx
+            .send_async(TransportEvent::RemoteVideoTrackUnsubscribed {
+                participant_id: bob.clone(),
+                track_id: "TR_VID_1".to_owned(),
+            })
+            .await
+            .unwrap();
+        wait_for_rtc_state(&bridge.evt_rx, "video paused for tray", |st| {
+            st.participants
+                .get(&bob)
+                .is_some_and(|p| !p.screenshare_video_subscribed && p.screenshare_audio_subscribed)
+        })
+        .await;
+        assert_eq!(
+            count_calls(&calls.lock().unwrap(), "TR_VID_1", true),
+            vid_sub_before,
+            "late unsubscribe guard must not resubscribe video while hidden in tray"
+        );
+
+        // Restore from tray -> auto-resubscribes still-published video.
+        bridge.send(RtcCommand::SetTrayVideoPaused(false));
+        wait_for_rtc_state(&bridge.evt_rx, "video resumed after tray", |st| {
+            st.participants
+                .get(&bob)
+                .is_some_and(|p| p.screenshare_video_subscribed && p.screenshare_audio_subscribed)
+        })
+        .await;
+        assert_eq!(
+            count_calls(&calls.lock().unwrap(), "TR_VID_1", true),
+            vid_sub_before + 1
+        );
+
+        bridge.send(RtcCommand::LeaveCall);
+        bridge.send(RtcCommand::Shutdown);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn actor_tray_video_pause_defers_new_auto_watch_and_drops_unpublished() {
+        let (bridge, task, tr_tx, calls, bob) = start_manual_watch_call_with_bob_share().await;
+        // Switch auto_watch_screenshares ON, then hide to tray before new video tracks publish.
+        bridge.send(RtcCommand::SetAutoWatchScreenshares(true));
+        wait_for_rtc_state(&bridge.evt_rx, "auto_watch=true", |st| {
+            st.auto_watch_screenshares
+        })
+        .await;
+
+        bridge.send(RtcCommand::SetTrayVideoPaused(true));
+        bridge.send(RtcCommand::TrimForTray);
+        tr_tx
+            .send_async(TransportEvent::RemoteVideoTrackPublished {
+                participant_id: bob.clone(),
+                track_id: "TR_STALE".to_owned(),
+            })
+            .await
+            .unwrap();
+        tr_tx
+            .send_async(TransportEvent::RemoteVideoTrackPublished {
+                participant_id: bob.clone(),
+                track_id: "TR_LIVE".to_owned(),
+            })
+            .await
+            .unwrap();
+        wait_for_rtc_state(&bridge.evt_rx, "bob published new tracks", |st| {
+            st.participants.get(&bob).is_some_and(|p| {
+                p.screenshare_video_track_ids
+                    .contains(&"TR_STALE".to_owned())
+                    && p.screenshare_video_track_ids
+                        .contains(&"TR_LIVE".to_owned())
+            })
+        })
+        .await;
+        assert_eq!(count_calls(&calls.lock().unwrap(), "TR_STALE", true), 0);
+        assert_eq!(count_calls(&calls.lock().unwrap(), "TR_LIVE", true), 0);
+
+        // Bob unpublishes TR_STALE while Ratrix is still hidden in tray.
+        tr_tx
+            .send_async(TransportEvent::RemoteVideoTrackUnpublished {
+                participant_id: bob.clone(),
+                track_id: "TR_STALE".to_owned(),
+            })
+            .await
+            .unwrap();
+        wait_for_rtc_state(&bridge.evt_rx, "stale unpublished", |st| {
+            st.participants.get(&bob).is_some_and(|p| {
+                !p.screenshare_video_track_ids
+                    .contains(&"TR_STALE".to_owned())
+                    && p.screenshare_video_track_ids
+                        .contains(&"TR_LIVE".to_owned())
+            })
+        })
+        .await;
+
+        // Restoring from tray must subscribe TR_LIVE and never attempt TR_STALE.
+        bridge.send(RtcCommand::SetTrayVideoPaused(false));
+        wait_for_calls(&calls, "TR_LIVE subscribed on restore", |c| {
+            count_calls(c, "TR_LIVE", true) == 1
+        })
+        .await;
+        assert_eq!(count_calls(&calls.lock().unwrap(), "TR_STALE", true), 0);
+        assert_eq!(count_calls(&calls.lock().unwrap(), "TR_LIVE", true), 1);
 
         bridge.send(RtcCommand::LeaveCall);
         bridge.send(RtcCommand::Shutdown);

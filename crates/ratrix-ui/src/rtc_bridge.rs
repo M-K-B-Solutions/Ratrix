@@ -1591,6 +1591,10 @@ pub enum RtcViewCommand {
         enabled: bool,
     },
     SetLocalScreensharePreviewEnabled(bool),
+    /// Pauses or resumes ONLY remote screenshare video subscriptions while hidden in the tray.
+    SetTrayVideoPaused(bool),
+    /// Trims host-side caches and requests OS heap reclamation on close-to-tray.
+    TrimForTray,
     SetRemoteScreenshareWatching {
         participant_id: String,
         video_track_id: String,

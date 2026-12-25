@@ -2,6 +2,7 @@
 //! WASAPI process/system loopback (`wasapi`), Win32 Raw Input global PTT, and DXGI/MFT/NVENC probe.
 
 pub mod audio_watch;
+pub mod memory;
 pub mod probe;
 pub mod ptt;
 pub mod wasapi_capture;
@@ -10,6 +11,7 @@ pub mod wgc;
 pub mod window_ops;
 
 pub use audio_watch::start_audio_device_watcher;
+pub use memory::reclaim_os_heap_memory;
 pub use probe::{
     get_default_communications_endpoint_name, probe_windows_audio_devices, WindowsHardwareProbe,
 };

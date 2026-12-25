@@ -5312,4 +5312,29 @@ mod tests {
             "expected bounded ~250ms timeout on stuck task, elapsed={elapsed:?}"
         );
     }
+
+    #[test]
+    fn livekit_nv12_buffer_type_and_conversion_succeed_without_panic() {
+        use livekit::webrtc::video_frame::{
+            NV12Buffer, VideoBuffer, VideoBufferType, VideoRotation,
+        };
+
+        let mut nv12 = NV12Buffer::new(16, 16);
+        let (y, uv) = nv12.data_mut();
+        y.fill(80);
+        uv.fill(128);
+        assert_eq!(nv12.buffer_type(), VideoBufferType::NV12);
+
+        let boxed: BoxVideoBuffer = Box::new(nv12);
+        let frame = VideoFrame {
+            rotation: VideoRotation::VideoRotation0,
+            timestamp_us: 42_000,
+            frame_metadata: None,
+            buffer: boxed,
+        };
+        let raw = convert_livekit_video_to_raw_with_pool(&frame, None).expect("nv12 raw frame");
+        assert_eq!(raw.format(), PixelFormat::Nv12);
+        assert_eq!((raw.width(), raw.height()), (16, 16));
+        assert_eq!(raw.timestamp_us(), 42_000);
+    }
 }

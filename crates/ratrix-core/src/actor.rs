@@ -2665,6 +2665,16 @@ fn spawn_backend_effect<B: MatrixBackend>(
                         .await;
                 }
             }
+            BackendEffect::TrimForTray => {
+                if let Ok(stats) =
+                    tokio::task::spawn_blocking(move || media_cache.wipe_private_ram_only()).await
+                {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::CacheStatsUpdated(stats))
+                        .await;
+                }
+                backend.trim_transient_caches().await;
+            }
             BackendEffect::SetTyping { room_id, typing } => {
                 if let Err(err) = backend.set_typing(&room_id, typing).await {
                     tracing::debug!(room_id = %room_id, typing, %err, "Ignoring best-effort typing notice failure");

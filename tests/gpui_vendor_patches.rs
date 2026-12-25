@@ -13,6 +13,9 @@ mod worker_pool;
 #[path = "../vendor/gpui_platform_linux/src/linux/activation_token.rs"]
 mod activation_token;
 
+#[path = "../vendor/gpui_platform_linux/src/linux/gpu_lifecycle.rs"]
+mod gpu_lifecycle;
+
 #[path = "../vendor/gpui_platform_linux/src/linux/x11/wm_class.rs"]
 mod x11_wm_class;
 

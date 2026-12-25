@@ -274,6 +274,15 @@ impl X11ClientStatePtr {
             state.cursor_hidden_window = None;
         }
         state.cursor_styles.remove(&x_window);
+        // RATRIX PATCH (v0.4.9): drop the shared Vulkan WgpuContext when hidden in tray
+        // (no open windows remain) and drop it strictly after releasing the RefCell borrow.
+        let dropped_gpu = crate::linux::gpu_lifecycle::should_release_gpu_context_on_window_drop(
+            state.windows.len(),
+        )
+        .then(|| state.gpu_context.borrow_mut().take())
+        .flatten();
+        drop(state);
+        drop(dropped_gpu);
     }
 
     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
