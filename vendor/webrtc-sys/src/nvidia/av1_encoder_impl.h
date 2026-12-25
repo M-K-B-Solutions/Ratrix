@@ -67,6 +67,12 @@ class NvidiaAV1EncoderImpl : public VideoEncoder {
   int32_t ProcessEncodedFrame(const std::vector<uint8_t>& packet,
                               const ::webrtc::VideoFrame& input_frame,
                               bool is_keyframe);
+  // RATRIX PATCH (v0.4.9): release NVENC/CUDA resources when WebRTC keeps
+  // the encoder alive at target_bps == 0 after remove_track(), and lazily
+  // recreate them if bitrate becomes non-zero again.
+  int32_t CreateAndConfigureEncoder();
+  void SuspendGpuResources();
+  bool ResumeGpuResources();
 
   const webrtc::Environment& env_;
   EncodedImageCallback* encoded_image_callback_ = nullptr;
@@ -87,6 +93,7 @@ class NvidiaAV1EncoderImpl : public VideoEncoder {
   void ReportError();
   bool has_reported_init_ = false;
   bool has_reported_error_ = false;
+  bool suspended_ = false;
   bool sent_decodable_keyframe_ = false;
   std::vector<uint8_t> cached_sequence_header_obu_;
   ScalableVideoControllerNoLayering svc_controller_;

@@ -1,9 +1,9 @@
 #include "h265_decoder_impl.h"
 
-#include <api/video/i420_buffer.h>
+#include <api/video/nv12_buffer.h>
 #include <api/video/video_codec_type.h>
 #include <modules/video_coding/include/video_error_codes.h>
-#include <third_party/libyuv/include/libyuv/convert.h>
+#include <third_party/libyuv/include/libyuv/planar_functions.h>
 
 #include "NvDecoder/NvDecoder.h"
 #include "Utils/NvCodecUtils.h"
@@ -235,25 +235,30 @@ int32_t NvidiaH265DecoderImpl::Decode(const EncodedImage& input_image,
   for (int i = 0; i < nFrameReturned; i++) {
     int64_t timeStamp;
     uint8_t* pFrame = decoder_->GetFrame(&timeStamp);
+    const int width = decoder_->GetWidth();
+    const int height = decoder_->GetHeight();
+    const int pitch = decoder_->GetDeviceFramePitch();
 
-    webrtc::scoped_refptr<webrtc::I420Buffer> i420_buffer =
-        buffer_pool_.CreateI420Buffer(decoder_->GetWidth(),
-                                      decoder_->GetHeight());
+    webrtc::scoped_refptr<webrtc::NV12Buffer> nv12_buffer =
+        buffer_pool_.CreateNV12Buffer(width, height);
+    if (!nv12_buffer) {
+      RTC_LOG(LS_WARNING) << "Failed to allocate NV12Buffer from pool ("
+                          << width << "x" << height << "); dropping frame.";
+      continue;
+    }
 
-    int result = libyuv::NV12ToI420(
-        pFrame, decoder_->GetDeviceFramePitch(),
-        pFrame + decoder_->GetHeight() * decoder_->GetDeviceFramePitch(),
-        decoder_->GetDeviceFramePitch(), i420_buffer->MutableDataY(),
-        i420_buffer->StrideY(), i420_buffer->MutableDataU(),
-        i420_buffer->StrideU(), i420_buffer->MutableDataV(),
-        i420_buffer->StrideV(), decoder_->GetWidth(), decoder_->GetHeight());
-
-    if (result) {
-      RTC_LOG(LS_INFO) << "libyuv::NV12ToI420 failed. error:" << result;
+    const int copy_result = libyuv::NV12Copy(
+        pFrame, pitch, pFrame + height * pitch, pitch,
+        nv12_buffer->MutableDataY(), nv12_buffer->StrideY(),
+        nv12_buffer->MutableDataUV(), nv12_buffer->StrideUV(),
+        width, height);
+    if (copy_result != 0) {
+      RTC_LOG(LS_WARNING) << "libyuv::NV12Copy failed. error:" << copy_result;
+      continue;
     }
 
     VideoFrame decoded_frame = VideoFrame::Builder()
-                                   .set_video_frame_buffer(i420_buffer)
+                                   .set_video_frame_buffer(nv12_buffer)
                                    .set_timestamp_rtp(static_cast<uint32_t>(
                                        timeStamp))
                                    .set_color_space(color_space)

@@ -72,8 +72,14 @@ class NvidiaH264EncoderImpl : public VideoEncoder {
   // RATRIX PATCH (v0.4.6): SetRates() body. Returns false only when the live
   // NVENC session could not be reconfigured (uninitialized encoder, CUDA
   // context failure or NVENCException); a zero target bitrate pauses the
-  // stream and still returns true.
+  // stream, suspends GPU/NVENC resources, and still returns true.
   bool ApplyRates(const RateControlParameters& parameters);
+  // RATRIX PATCH (v0.4.9): release NVENC/CUDA resources when WebRTC keeps
+  // the encoder alive at target_bps == 0 after remove_track(), and lazily
+  // recreate them if bitrate becomes non-zero again.
+  int32_t CreateAndConfigureEncoder();
+  void SuspendGpuResources();
+  bool ResumeGpuResources();
  private:
   const webrtc::Environment& env_;
   EncodedImageCallback* encoded_image_callback_ = nullptr;
@@ -99,6 +105,7 @@ class NvidiaH264EncoderImpl : public VideoEncoder {
   void ReportError();
   bool has_reported_init_ = false;
   bool has_reported_error_ = false;
+  bool suspended_ = false;
   webrtc::H264BitstreamParser h264_bitstream_parser_;
   const SdpVideoFormat format_;
   H264Profile profile_ = H264Profile::kProfileConstrainedBaseline;
