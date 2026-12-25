@@ -1551,7 +1551,7 @@ impl UiVideoFrameReceiver {
     }
 }
 
-/// Commands sent non-blockingly from `ratrix-ui` to `crates/ratrix/src/rtc_host.rs`.
+/// Commands sent non-blockingly from `ratrix-ui` to `crates/ratrix/src/rtc_host/mod.rs`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RtcViewCommand {
     JoinCall {
@@ -1734,7 +1734,7 @@ pub enum UiAudioDeviceNotice {
     },
 }
 
-/// Events emitted from `crates/ratrix/src/rtc_host.rs` back into GPUI's foreground coordinator.
+/// Events emitted from `crates/ratrix/src/rtc_host/mod.rs` back into GPUI's foreground coordinator.
 pub enum RtcViewEvent {
     StateChanged(Arc<UiRtcState>),
     TelemetryTick(UiCallTelemetry),
@@ -1791,7 +1791,7 @@ impl RtcViewBridge {
     }
 }
 
-/// Background worker endpoints consumed by `crates/ratrix/src/rtc_host.rs`.
+/// Background worker endpoints consumed by `crates/ratrix/src/rtc_host/mod.rs`.
 pub struct RtcViewWorkerEndpoints {
     pub cmd_rx: flume::Receiver<RtcViewCommand>,
     pub evt_tx: flume::Sender<RtcViewEvent>,
