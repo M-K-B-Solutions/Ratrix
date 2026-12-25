@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.9] - 2026-12-25
+
+Windows and Linux video decoding reliability fixes, DM live-refresh and acceptance gate fixes, pop-out screenshare and close-to-tray decoupling with KDE Plasma Wayland activation handoff, and AppImage packaging improvements.
+
+### Fixed
+- **Windows & Linux Video Decoding:** Fixed `CUCTX_CUDA_CALL_ERROR` bool-return bug, gated Windows NVDEC/NVENC on actual NVIDIA DXGI GPU presence (preventing stale `nvcuda.dll`/`nvcuvid.dll` black screens on AMD/Intel hosts), gated `NvidiaVideoDecoderFactory::Create()` on runtime CUDA/NVDEC availability, and wrapped hardware H.264 decoders in `VideoDecoderSoftwareFallbackWrapper` (FFmpeg fallback).
+- **DM Live-Refresh & Acceptance Gate:** Fixed new DMs failing to appear until restart and composers staying stuck on "Waiting to accept" after peer acceptance; removed stale-cache `m.direct` overwrite, added optimistic direct-room tracking, `$LAZY`/`$ME` Sliding Sync member state, and reactive `m.direct`/`m.room.member` + peer-message self-healing.
+- **Pop-Out Screenshare, Close-to-Tray & System Tray:** Decoupled pop-out screenshare lifetime from main-window close-to-tray (tracked by `WindowId`, preserving geometry and preventing double-decode on reopen), made tray left-click always show/focus (never hide), synced dynamic `Show Ratrix` / `Hide to Tray` menu labels on Linux and Windows, and added KDE Plasma Wayland `xdg_activation_v1` token handoff from `ksni`.
+
+### Changed
+- **AppImage Packaging:** Bundled `libpipewire-0.3.so.0` and `libasound.so.2` as host-first AppImage fallbacks via `AppRun` and added top-level `# Ratrix` README heading for AppImageHub.
+
 ## [0.4.8] - 2026-12-24
 
 Windows runtime-loaded NVIDIA NVENC/NVDEC hardware video support and Linux/Windows build and CI reliability guards.
