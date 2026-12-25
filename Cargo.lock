@@ -7157,6 +7157,7 @@ dependencies = [
  "embed-resource",
  "flume",
  "getrandom 0.3.4",
+ "gpui_platform_linux",
  "keyring",
  "ksni",
  "notify-rust",

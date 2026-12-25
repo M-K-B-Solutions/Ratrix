@@ -10,8 +10,8 @@ use std::{
 use gpui::{
     actions, div, prelude::*, px, size, App, AsyncApp, Bounds, ClipboardItem, Context, Entity,
     FocusHandle, Focusable, FontWeight, Global, KeyBinding, ListAlignment, ListState, MouseButton,
-    MouseMoveEvent, PathPromptOptions, QuitMode, SharedString, Subscription, TitlebarOptions,
-    Window, WindowBounds, WindowHandle, WindowId, WindowOptions, WindowVisibility,
+    MouseMoveEvent, PathPromptOptions, Pixels, QuitMode, SharedString, Subscription,
+    TitlebarOptions, Window, WindowBounds, WindowHandle, WindowId, WindowOptions, WindowVisibility,
 };
 use ratrix_core::{
     format_typing_summary, mxid_localpart, sniff_audio_mime,
@@ -31,8 +31,8 @@ use crate::{
     },
     desktop_bridge::{
         resolve_window_close_action, should_emit_desktop_notification,
-        should_keep_alive_on_window_close, DesktopBridge, DesktopCommand, DesktopEvent,
-        ForegroundTrayInit, RingtoneKind, StagedAttachment, WindowCloseAction,
+        should_keep_alive_on_window_close, ActivationTokenSinkFn, DesktopBridge, DesktopCommand,
+        DesktopEvent, ForegroundTrayInit, RingtoneKind, StagedAttachment, WindowCloseAction,
     },
     foreground_tray::{ForegroundTraySlot, TrayUpdate},
     fullscreen_chrome::{
@@ -146,9 +146,10 @@ use crate::{
             sanitize_stem_to_shortcode, ActivePadFlash, SoundboardPanelState, StagedSoundboardAudio,
         },
         stream_popout::{
-            format_popout_window_title, resolve_always_on_top_support, StreamPopoutView,
-            WindowAlwaysOnTopFn, POPOUT_DEFAULT_HEIGHT, POPOUT_DEFAULT_WIDTH, POPOUT_MIN_HEIGHT,
-            POPOUT_MIN_WIDTH, POPOUT_WINDOW_APP_ID,
+            format_popout_window_title, resolve_always_on_top_support,
+            should_show_popout_placeholder, StreamPopoutView, WindowAlwaysOnTopFn,
+            POPOUT_DEFAULT_HEIGHT, POPOUT_DEFAULT_WIDTH, POPOUT_MIN_HEIGHT, POPOUT_MIN_WIDTH,
+            POPOUT_WINDOW_APP_ID,
         },
         video_viewport::VideoViewport,
     },
@@ -1108,6 +1109,261 @@ pub struct UpdateUiBridge {
     pub evt_rx: flume::Receiver<UpdateUiEvent>,
 }
 
+const MIN_SAVED_WINDOW_WIDTH: f32 = 320.0;
+const MIN_SAVED_WINDOW_HEIGHT: f32 = 240.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SavedMainWindowGeometry {
+    bounds: Option<Bounds<Pixels>>,
+    size: (f32, f32),
+    maximized: bool,
+}
+
+impl SavedMainWindowGeometry {
+    fn from_default_size(width: f32, height: f32) -> Self {
+        Self {
+            bounds: None,
+            size: (width, height),
+            maximized: false,
+        }
+    }
+
+    fn capture(window_bounds: WindowBounds, fallback_size: (f32, f32)) -> Self {
+        let inner = window_bounds.get_bounds();
+        let valid = is_valid_saved_bounds(inner);
+        let size = if valid {
+            (f32::from(inner.size.width), f32::from(inner.size.height))
+        } else {
+            fallback_size
+        };
+        Self {
+            bounds: valid.then_some(inner),
+            size,
+            maximized: matches!(window_bounds, WindowBounds::Maximized(_)),
+        }
+    }
+
+    fn to_window_bounds(self, cx: &App) -> WindowBounds {
+        let bounds = self
+            .bounds
+            .unwrap_or_else(|| Bounds::centered(None, size(px(self.size.0), px(self.size.1)), cx));
+        if self.maximized {
+            WindowBounds::Maximized(bounds)
+        } else {
+            WindowBounds::Windowed(bounds)
+        }
+    }
+}
+
+fn is_valid_saved_bounds(bounds: Bounds<Pixels>) -> bool {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    let x = f32::from(bounds.origin.x);
+    let y = f32::from(bounds.origin.y);
+    w.is_finite()
+        && h.is_finite()
+        && x.is_finite()
+        && y.is_finite()
+        && w >= MIN_SAVED_WINDOW_WIDTH
+        && h >= MIN_SAVED_WINDOW_HEIGHT
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShowWindowAction {
+    OpenNew,
+    ActivateExisting,
+    NoopAlreadyFocused,
+}
+
+#[inline]
+const fn resolve_show_window_action(
+    main_window_exists: bool,
+    is_visible: bool,
+    is_focused: bool,
+) -> ShowWindowAction {
+    if !main_window_exists {
+        ShowWindowAction::OpenNew
+    } else if is_visible && is_focused {
+        ShowWindowAction::NoopAlreadyFocused
+    } else {
+        ShowWindowAction::ActivateExisting
+    }
+}
+
+#[inline]
+const fn should_close_popout_on_main_window_close(action: WindowCloseAction) -> bool {
+    matches!(action, WindowCloseAction::Quit)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PopoutDockBackAction {
+    DockIntoExistingMain,
+    ReopenMainWindow,
+}
+
+#[inline]
+const fn resolve_popout_dock_back_action(main_window_updated: bool) -> PopoutDockBackAction {
+    if main_window_updated {
+        PopoutDockBackAction::DockIntoExistingMain
+    } else {
+        PopoutDockBackAction::ReopenMainWindow
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PopoutStopWatchingAction {
+    HandledByMain,
+    UnsubscribeDirectlyAndClearStaleMain,
+}
+
+#[inline]
+const fn resolve_popout_stop_watching_action(
+    main_window_updated: bool,
+) -> PopoutStopWatchingAction {
+    if main_window_updated {
+        PopoutStopWatchingAction::HandledByMain
+    } else {
+        PopoutStopWatchingAction::UnsubscribeDirectlyAndClearStaleMain
+    }
+}
+
+fn select_initial_active_video_stream(
+    initial_video_streams: &BTreeMap<(String, String), UiVideoFrameReceiver>,
+    preferred: Option<&(String, String)>,
+    popped_out: Option<&(String, String)>,
+) -> Option<(String, String)> {
+    if let Some(pref) = preferred {
+        if initial_video_streams.contains_key(pref) {
+            return Some(pref.clone());
+        }
+    }
+    if let Some(popped) = popped_out {
+        if initial_video_streams.contains_key(popped) {
+            return Some(popped.clone());
+        }
+    }
+    initial_video_streams
+        .keys()
+        .find(|k| !is_local_preview_stream_key(k))
+        .or_else(|| initial_video_streams.keys().next())
+        .cloned()
+}
+
+fn should_mount_initial_main_viewport(
+    stage_visible: bool,
+    active_video_stream: Option<&(String, String)>,
+    popped_out_stream_key: Option<&(String, String)>,
+) -> bool {
+    if !stage_visible {
+        return false;
+    }
+    let Some(key) = active_video_stream else {
+        return false;
+    };
+    !is_local_preview_stream_key(key)
+        && !should_show_popout_placeholder(Some(key), popped_out_stream_key)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PopoutCloseDisposition {
+    NotPopout,
+    Internal,
+    DockBackIntoMain { key: Option<(String, String)> },
+    StopWatchingOrphaned { key: Option<(String, String)> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowClosedPlan {
+    clear_active_window: bool,
+    clear_popout_window: bool,
+    clear_popped_out_stream_key: bool,
+    close_popout_for_quit: bool,
+    popout_disposition: PopoutCloseDisposition,
+    publish_tray_hidden: bool,
+    wipe_private_ram_cache: bool,
+    quit_app: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_window_closed_by_id(
+    closed_window_id: WindowId,
+    active_window_id: Option<WindowId>,
+    popout_window_id: Option<WindowId>,
+    popped_out_stream_key: Option<(String, String)>,
+    internally_closing_popouts: &mut HashSet<WindowId>,
+    opening_main_window: bool,
+    minimize_to_tray_on_close: bool,
+    tray_available: bool,
+    quitting: bool,
+) -> WindowClosedPlan {
+    let keep_alive =
+        should_keep_alive_on_window_close(minimize_to_tray_on_close, tray_available, quitting);
+
+    if active_window_id == Some(closed_window_id) {
+        return WindowClosedPlan {
+            clear_active_window: true,
+            clear_popout_window: false,
+            clear_popped_out_stream_key: false,
+            close_popout_for_quit: !keep_alive && popout_window_id.is_some(),
+            popout_disposition: PopoutCloseDisposition::NotPopout,
+            publish_tray_hidden: keep_alive,
+            wipe_private_ram_cache: keep_alive,
+            quit_app: !keep_alive,
+        };
+    }
+
+    let is_internal_popout = internally_closing_popouts.remove(&closed_window_id);
+    let matches_popout = popout_window_id == Some(closed_window_id);
+    if is_internal_popout || matches_popout {
+        let clear_popout_window = matches_popout;
+        let popout_still_open = popout_window_id.is_some() && !clear_popout_window;
+        let main_still_open = active_window_id.is_some() || opening_main_window;
+        let zero_windows_left = !main_still_open && !popout_still_open;
+
+        let (clear_popped_out_stream_key, popout_disposition) = if is_internal_popout {
+            (false, PopoutCloseDisposition::Internal)
+        } else if active_window_id.is_some() {
+            (
+                true,
+                PopoutCloseDisposition::DockBackIntoMain {
+                    key: popped_out_stream_key,
+                },
+            )
+        } else {
+            (
+                true,
+                PopoutCloseDisposition::StopWatchingOrphaned {
+                    key: popped_out_stream_key,
+                },
+            )
+        };
+
+        return WindowClosedPlan {
+            clear_active_window: false,
+            clear_popout_window,
+            clear_popped_out_stream_key,
+            close_popout_for_quit: false,
+            popout_disposition,
+            publish_tray_hidden: zero_windows_left && keep_alive,
+            wipe_private_ram_cache: false,
+            quit_app: zero_windows_left && !keep_alive,
+        };
+    }
+
+    let zero_windows_left =
+        active_window_id.is_none() && popout_window_id.is_none() && !opening_main_window;
+    WindowClosedPlan {
+        clear_active_window: false,
+        clear_popout_window: false,
+        clear_popped_out_stream_key: false,
+        close_popout_for_quit: false,
+        popout_disposition: PopoutCloseDisposition::NotPopout,
+        publish_tray_hidden: zero_windows_left && keep_alive,
+        wipe_private_ram_cache: false,
+        quit_app: zero_windows_left && !keep_alive,
+    }
+}
+
 struct ForegroundCoordinator {
     latest_state: Arc<AppState>,
     latest_rtc_state: Arc<UiRtcState>,
@@ -1119,18 +1375,22 @@ struct ForegroundCoordinator {
     outgoing_ringing_room_id: Option<String>,
     active_ringtone: Option<RingtoneKind>,
     active_window: Option<WindowHandle<RatrixShell>>,
+    main_window_visible: bool,
     popout_window: Option<WindowHandle<StreamPopoutView>>,
     popped_out_stream_key: Option<(String, String)>,
+    preferred_active_video_stream: Option<(String, String)>,
     internally_closing_popouts: HashSet<WindowId>,
     always_on_top_fn: Option<WindowAlwaysOnTopFn>,
+    activation_token_sink: Option<ActivationTokenSinkFn>,
     perf_state_emitter: PerfStateEmitter,
     stage_fullscreen: bool,
     opening_window: bool,
-    window_size: (f32, f32),
+    saved_window_geometry: SavedMainWindowGeometry,
     initial_settings_tab: Option<SettingsTab>,
     initial_telemetry_hud_expanded: bool,
     diagnostic_log_path: Option<PathBuf>,
     quitting: bool,
+    quit_dispatched: bool,
     ui_bridge: UiBridge,
     desktop_bridge: DesktopBridge,
     rtc_bridge: RtcViewBridge,
@@ -1152,6 +1412,7 @@ pub struct ShellLaunchOptions {
     pub initial_video_streams: BTreeMap<(String, String), UiVideoFrameReceiver>,
     pub diagnostic_log_path: Option<PathBuf>,
     pub window_always_on_top_fn: Option<WindowAlwaysOnTopFn>,
+    pub activation_token_sink: Option<ActivationTokenSinkFn>,
     pub perf_state_sink: Option<PerfStateSinkFn>,
 }
 
@@ -1166,12 +1427,33 @@ impl Default for ShellLaunchOptions {
             initial_video_streams: BTreeMap::new(),
             diagnostic_log_path: None,
             window_always_on_top_fn: None,
+            activation_token_sink: None,
             perf_state_sink: None,
         }
     }
 }
 
 impl ForegroundCoordinator {
+    #[inline]
+    fn can_hide_to_tray(&self) -> bool {
+        self.latest_state.system.minimize_to_tray_on_close && self.desktop_bridge.tray_available
+    }
+
+    fn publish_tray_state(&mut self) {
+        let update = build_tray_update(
+            &self.latest_state,
+            self.main_window_visible,
+            self.can_hide_to_tray(),
+        );
+        self.tray.publish(update, &self.desktop_bridge);
+    }
+
+    fn stage_activation_token(&self, token: Option<String>) {
+        if let Some(sink) = &self.activation_token_sink {
+            sink(token);
+        }
+    }
+
     fn maybe_emit_perf_state(&mut self) {
         if !self.perf_state_emitter.is_enabled() {
             return;
@@ -1508,6 +1790,8 @@ impl RatrixShell {
         initial_rtc_state: Arc<UiRtcState>,
         initial_mic_meter: UiMicMeter,
         initial_video_streams: &BTreeMap<(String, String), UiVideoFrameReceiver>,
+        initial_popped_out_stream_key: Option<(String, String)>,
+        preferred_active_video_stream: Option<(String, String)>,
         bridge: UiBridge,
         rtc_bridge: RtcViewBridge,
         desktop_bridge: DesktopBridge,
@@ -2217,14 +2501,15 @@ impl RatrixShell {
             },
         ));
 
-        // Re-attach any active remote video stream ONLY when the Call Stage is actually visible.
+        // Re-attach any active remote video stream ONLY when the Call Stage is actually visible
+        // and the stream is not currently popped out (prevents double-decode on main-window reopen).
         let available_video_streams: Vec<(String, String)> =
             initial_video_streams.keys().cloned().collect();
-        let active_video_stream = initial_video_streams
-            .keys()
-            .find(|k| !is_local_preview_stream_key(k))
-            .or_else(|| initial_video_streams.keys().next())
-            .cloned();
+        let active_video_stream = select_initial_active_video_stream(
+            initial_video_streams,
+            preferred_active_video_stream.as_ref(),
+            initial_popped_out_stream_key.as_ref(),
+        );
         let initial_call_stage_override = CallStageOverride::Auto;
         let initial_has_active_video = crate::views::call_stage::has_active_call_video(
             &initial_rtc_state,
@@ -2244,14 +2529,16 @@ impl RatrixShell {
             initial_is_voice_room,
         )
         .call_stage_visible;
-        if initial_stage_visible {
+        if should_mount_initial_main_viewport(
+            initial_stage_visible,
+            active_video_stream.as_ref(),
+            initial_popped_out_stream_key.as_ref(),
+        ) {
             if let Some(key) = active_video_stream.as_ref() {
-                if !is_local_preview_stream_key(key) {
-                    if let Some(rx) = initial_video_streams.get(key) {
-                        video_viewport.update(cx, |vp, cx| {
-                            vp.attach_stream(key.clone(), rx.clone(), Some(window), cx);
-                        });
-                    }
+                if let Some(rx) = initial_video_streams.get(key) {
+                    video_viewport.update(cx, |vp, cx| {
+                        vp.attach_stream(key.clone(), rx.clone(), Some(window), cx);
+                    });
                 }
             }
         }
@@ -2382,7 +2669,7 @@ impl RatrixShell {
             video_viewport,
             active_video_stream,
             available_video_streams,
-            popped_out_stream_key: None,
+            popped_out_stream_key: initial_popped_out_stream_key,
             local_preview,
             remote_stream_context_menu: None,
             main_window_hidden: false,
@@ -6835,19 +7122,12 @@ impl RatrixShell {
         if self.active_ringtone.take().is_some() {
             self.dispatch_desktop(DesktopCommand::StopRingtone);
         }
-        if let Some(coord) = cx.try_global::<ForegroundCoordinator>() {
-            coord.rtc_bridge.send(RtcViewCommand::Shutdown);
-            coord.desktop_bridge.send(DesktopCommand::StopRingtone);
-            coord.desktop_bridge.send(DesktopCommand::Shutdown);
+        if cx.has_global::<ForegroundCoordinator>() {
+            dispatch_app_quit_shutdown(cx);
         } else {
             self.dispatch_rtc(RtcViewCommand::Shutdown);
+            cx.quit();
         }
-        if cx.has_global::<ForegroundCoordinator>() {
-            let coord = cx.global_mut::<ForegroundCoordinator>();
-            coord.quitting = true;
-            coord.maybe_emit_perf_state();
-        }
-        cx.quit();
     }
 
     fn dismiss_active_autocomplete(
@@ -10214,51 +10494,177 @@ pub(crate) fn close_popout_window_internally(cx: &mut App) -> Option<(String, St
     key
 }
 
+/// Dispatches shutdown commands and `cx.quit()` at most once across app-quit paths.
+fn dispatch_app_quit_shutdown(cx: &mut App) {
+    if !cx.has_global::<ForegroundCoordinator>() {
+        cx.quit();
+        return;
+    }
+    let to_dispatch = {
+        let coord = cx.global_mut::<ForegroundCoordinator>();
+        coord.quitting = true;
+        coord.active_ringtone = None;
+        coord.maybe_emit_perf_state();
+        if coord.quit_dispatched {
+            None
+        } else {
+            coord.quit_dispatched = true;
+            Some((coord.rtc_bridge.clone(), coord.desktop_bridge.clone()))
+        }
+    };
+    if let Some((rtc_bridge, desktop_bridge)) = to_dispatch {
+        rtc_bridge.send(RtcViewCommand::Shutdown);
+        desktop_bridge.send(DesktopCommand::StopRingtone);
+        desktop_bridge.send(DesktopCommand::Shutdown);
+        cx.quit();
+    }
+}
+
+/// Unsubscribes from a remote screenshare directly through `ForegroundCoordinator` when the
+/// main window is hidden in tray or its handle is stale/dead.
+fn unsubscribe_remote_stream_without_main(
+    pid: String,
+    tid: String,
+    clear_stale_main: bool,
+    cx: &mut App,
+) {
+    if !cx.has_global::<ForegroundCoordinator>() {
+        return;
+    }
+    let coord = cx.global_mut::<ForegroundCoordinator>();
+    if clear_stale_main {
+        coord.active_window = None;
+        coord.main_window_visible = false;
+        coord.publish_tray_state();
+    }
+    coord
+        .attached_video_streams
+        .remove(&(pid.clone(), tid.clone()));
+    coord
+        .rtc_bridge
+        .send(RtcViewCommand::SetRemoteScreenshareWatching {
+            participant_id: pid,
+            video_track_id: tid,
+            subscribed: false,
+        });
+    coord.maybe_emit_perf_state();
+}
+
+/// Unified pre-close preparation for hiding the main window to the system tray (used by both
+/// main-window `X` when `minimize_to_tray_on_close && tray_available` and tray `"Hide to Tray"`).
+///
+/// Intentionally preserves any live pop-out screenshare window and `coord.popped_out_stream_key`.
+fn prepare_main_window_hide_to_tray(
+    shell: &mut RatrixShell,
+    window: &mut Window,
+    cx: &mut Context<RatrixShell>,
+) {
+    let captured_bounds = window.window_bounds();
+    if cx.has_global::<ForegroundCoordinator>() {
+        let coord = cx.global_mut::<ForegroundCoordinator>();
+        coord.saved_window_geometry =
+            SavedMainWindowGeometry::capture(captured_bounds, coord.saved_window_geometry.size);
+        coord.stage_fullscreen = false;
+    }
+    shell.flush_main_room_draft();
+    // Clears ONLY main-window GPU resources (`media_assets`, `private_image_assets`, and main
+    // `video_viewport`); live pop-out `StreamPopoutView` textures and frame pump stay untouched.
+    shell.clear_gpu_resources(Some(window), cx);
+}
+
+/// Hides the main window to the system tray when hide-to-tray is enabled and available, keeping
+/// any active pop-out screenshare window alive.
+fn hide_main_window_to_tray(cx: &mut App) {
+    let Some((active_window, can_hide)) = cx
+        .try_global::<ForegroundCoordinator>()
+        .map(|coord| (coord.active_window, coord.can_hide_to_tray()))
+    else {
+        return;
+    };
+    if !can_hide {
+        return;
+    }
+    let Some(handle) = active_window else {
+        return;
+    };
+    let updated = handle.update(cx, |shell, window, cx| {
+        prepare_main_window_hide_to_tray(shell, window, cx);
+        window.remove_window();
+    });
+    if updated.is_err() && cx.has_global::<ForegroundCoordinator>() {
+        let coord = cx.global_mut::<ForegroundCoordinator>();
+        coord.active_window = None;
+        coord.main_window_visible = false;
+        coord.publish_tray_state();
+        coord.maybe_emit_perf_state();
+    }
+}
+
 /// Docks the active pop-out screenshare stream back into the main Call Stage.
+/// If the main window is hidden in tray or dead, reopens & focuses it with that stream docked.
 pub(crate) fn dock_back_popout_window(cx: &mut App) {
     let key = close_popout_window_internally(cx);
     let main_window = cx
         .try_global::<ForegroundCoordinator>()
         .and_then(|c| c.active_window);
-    if let Some(main_handle) = main_window {
-        let _ = main_handle.update(cx, |shell, window, cx| {
-            shell.popped_out_stream_key = None;
-            if let Some(k) = key.as_ref() {
-                if shell.available_video_streams.contains(k) {
-                    shell.active_video_stream = Some(k.clone());
+    let updated_main = main_window.is_some_and(|main_handle| {
+        main_handle
+            .update(cx, |shell, window, cx| {
+                shell.popped_out_stream_key = None;
+                if let Some(k) = key.as_ref() {
+                    if shell.available_video_streams.contains(k) {
+                        shell.active_video_stream = Some(k.clone());
+                    }
                 }
+                shell.sync_video_viewport_visibility(window, cx);
+                window.activate_window();
+                cx.notify();
+            })
+            .is_ok()
+    });
+    if resolve_popout_dock_back_action(updated_main) == PopoutDockBackAction::ReopenMainWindow {
+        if cx.has_global::<ForegroundCoordinator>() {
+            let coord = cx.global_mut::<ForegroundCoordinator>();
+            if main_window.is_some() {
+                coord.active_window = None;
+                coord.main_window_visible = false;
             }
-            shell.sync_video_viewport_visibility(window, cx);
-            cx.notify();
-        });
+            coord.preferred_active_video_stream = key;
+        }
+        open_or_focus_main_window(cx, None);
     }
 }
 
 /// Closes the pop-out screenshare window and unsubscribes from its remote video track.
+#[allow(dead_code)]
 pub(crate) fn stop_watching_popout_window(cx: &mut App) {
-    let Some((pid, tid)) = close_popout_window_internally(cx) else {
+    stop_watching_popout_stream(None, cx);
+}
+
+/// Closes the pop-out screenshare window and always sends
+/// `SetRemoteScreenshareWatching { subscribed: false }`, even when `active_window` is `None` or
+/// `main_handle.update(...)` returns `Err`.
+pub(crate) fn stop_watching_popout_stream(fallback_key: Option<(String, String)>, cx: &mut App) {
+    let Some((pid, tid)) = close_popout_window_internally(cx).or(fallback_key) else {
         return;
     };
     let main_window = cx
         .try_global::<ForegroundCoordinator>()
         .and_then(|c| c.active_window);
-    if let Some(main_handle) = main_window {
-        let _ = main_handle.update(cx, |shell, window, cx| {
-            shell.popped_out_stream_key = None;
-            shell.set_remote_video_watching(pid, tid, false, window, cx);
-        });
-    } else if cx.has_global::<ForegroundCoordinator>() {
-        let coord = cx.global_mut::<ForegroundCoordinator>();
-        coord
-            .attached_video_streams
-            .remove(&(pid.clone(), tid.clone()));
-        coord
-            .rtc_bridge
-            .send(RtcViewCommand::SetRemoteScreenshareWatching {
-                participant_id: pid,
-                video_track_id: tid,
-                subscribed: false,
-            });
+    let updated_main = main_window.is_some_and(|main_handle| {
+        let pid_clone = pid.clone();
+        let tid_clone = tid.clone();
+        main_handle
+            .update(cx, |shell, window, cx| {
+                shell.popped_out_stream_key = None;
+                shell.set_remote_video_watching(pid_clone, tid_clone, false, window, cx);
+            })
+            .is_ok()
+    });
+    if resolve_popout_stop_watching_action(updated_main)
+        == PopoutStopWatchingAction::UnsubscribeDirectlyAndClearStaleMain
+    {
+        unsubscribe_remote_stream_without_main(pid, tid, main_window.is_some(), cx);
     }
 }
 
@@ -10388,34 +10794,72 @@ fn open_or_replace_stream_popout(key: (String, String), display_name: String, cx
     .detach();
 }
 
-fn open_or_focus_main_window(cx: &mut App) {
-    let (existing, already_opening, window_size) = {
+fn open_or_focus_main_window(cx: &mut App, mut activation_token: Option<String>) {
+    let (existing, already_opening, saved_geometry) = {
         let Some(coord) = cx.try_global::<ForegroundCoordinator>() else {
             return;
         };
-        (coord.active_window, coord.opening_window, coord.window_size)
+        (
+            coord.active_window,
+            coord.opening_window,
+            coord.saved_window_geometry,
+        )
     };
 
     if let Some(handle) = existing {
-        if handle
-            .update(cx, |_, window, _| {
-                window.activate_window();
-            })
-            .is_ok()
-        {
+        let mut token_for_activate = activation_token.take();
+        let updated = handle.update(cx, |_, window, cx| {
+            let is_visible = window.visibility() == WindowVisibility::Visible;
+            let is_focused = window.is_window_active();
+            match resolve_show_window_action(true, is_visible, is_focused) {
+                ShowWindowAction::NoopAlreadyFocused => {
+                    if let Some(coord) = cx.try_global::<ForegroundCoordinator>() {
+                        coord.stage_activation_token(None);
+                    }
+                }
+                ShowWindowAction::ActivateExisting => {
+                    if let Some(coord) = cx.try_global::<ForegroundCoordinator>() {
+                        coord.stage_activation_token(token_for_activate.take());
+                    }
+                    window.activate_window();
+                    if let Some(coord) = cx.try_global::<ForegroundCoordinator>() {
+                        coord.stage_activation_token(None);
+                    }
+                }
+                ShowWindowAction::OpenNew => {}
+            }
+        });
+        if updated.is_ok() {
             return;
         }
+        // Existing handle is stale/dead: clear it and recreate the main window below.
+        if cx.has_global::<ForegroundCoordinator>() {
+            let coord = cx.global_mut::<ForegroundCoordinator>();
+            coord.active_window = None;
+            coord.main_window_visible = false;
+            coord.publish_tray_state();
+        }
+        activation_token = token_for_activate;
     }
 
     if already_opening {
+        if activation_token.is_some() {
+            if let Some(coord) = cx.try_global::<ForegroundCoordinator>() {
+                coord.stage_activation_token(activation_token);
+            }
+        }
         return;
     }
 
-    cx.global_mut::<ForegroundCoordinator>().opening_window = true;
+    {
+        let coord = cx.global_mut::<ForegroundCoordinator>();
+        coord.opening_window = true;
+        coord.stage_activation_token(activation_token);
+    }
 
-    let bounds = Bounds::centered(None, size(px(window_size.0), px(window_size.1)), cx);
+    let window_bounds = saved_geometry.to_window_bounds(cx);
     let window_options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(window_bounds),
         titlebar: Some(TitlebarOptions {
             title: Some("Ratrix".into()),
             ..Default::default()
@@ -10434,6 +10878,8 @@ fn open_or_focus_main_window(cx: &mut App) {
             initial_rtc_state,
             initial_mic_meter,
             initial_video_streams,
+            initial_popped_out_stream_key,
+            preferred_active_video_stream,
             initial_settings_tab,
             initial_telemetry_hud_expanded,
             diagnostic_log_path,
@@ -10459,6 +10905,8 @@ fn open_or_focus_main_window(cx: &mut App) {
                 },
                 coord.latest_mic_meter,
                 coord.attached_video_streams.clone(),
+                coord.popped_out_stream_key.clone(),
+                coord.preferred_active_video_stream.take(),
                 coord.initial_settings_tab.take(),
                 std::mem::take(&mut coord.initial_telemetry_hud_expanded),
                 coord.diagnostic_log_path.clone(),
@@ -10482,6 +10930,8 @@ fn open_or_focus_main_window(cx: &mut App) {
                 initial_rtc_state,
                 initial_mic_meter,
                 &initial_video_streams,
+                initial_popped_out_stream_key,
+                preferred_active_video_stream,
                 ui_bridge,
                 rtc_bridge,
                 desktop_bridge,
@@ -10514,6 +10964,7 @@ fn open_or_focus_main_window(cx: &mut App) {
         });
         let weak_shell = shell.downgrade();
         let visibility_weak = shell.downgrade();
+        let this_window_id = window.window_handle().window_id();
         let visibility_sub = window.observe_window_visibility(move |visibility, window, cx| {
             let hidden = visibility == WindowVisibility::Hidden;
             if let Some(shell_ent) = visibility_weak.upgrade() {
@@ -10523,6 +10974,16 @@ fn open_or_focus_main_window(cx: &mut App) {
                     }
                     shell.set_main_window_hidden(hidden, window, cx);
                 });
+            }
+            if cx.has_global::<ForegroundCoordinator>() {
+                let coord = cx.global_mut::<ForegroundCoordinator>();
+                if coord
+                    .active_window
+                    .is_some_and(|h| h.window_id() == this_window_id)
+                {
+                    coord.main_window_visible = !hidden;
+                    coord.publish_tray_state();
+                }
             }
         });
         shell.update(cx, |shell, _| {
@@ -10535,35 +10996,61 @@ fn open_or_focus_main_window(cx: &mut App) {
             let minimize_to_tray = coord.latest_state.system.minimize_to_tray_on_close;
             let tray_available = coord.desktop_bridge.tray_available;
             let quitting = coord.quitting;
-            let windows_remaining = cx.windows().len();
             let action = resolve_window_close_action(minimize_to_tray, tray_available, quitting);
             tracing::info!(
                 minimize_to_tray,
                 tray_available,
                 quitting,
-                windows_remaining,
+                popout_open = coord.popout_window.is_some(),
                 action = action.as_str(),
                 "Main window close requested"
             );
-            if action == WindowCloseAction::Minimize {
-                // Suspend main-window viewport uploads while minimized/hidden to tray;
-                // any active pop-out window keeps its own VideoViewport live.
-                if let Some(shell_ent) = weak_shell.upgrade() {
-                    shell_ent.update(cx, |shell, cx| {
-                        shell.set_main_window_hidden(true, window, cx);
-                    });
+            match action {
+                WindowCloseAction::Minimize => {
+                    // Suspend main-window viewport uploads while minimized;
+                    // any active pop-out window keeps its own VideoViewport live.
+                    if let Some(shell_ent) = weak_shell.upgrade() {
+                        shell_ent.update(cx, |shell, cx| {
+                            shell.set_main_window_hidden(true, window, cx);
+                        });
+                    }
+                    if cx.has_global::<ForegroundCoordinator>() {
+                        let coord = cx.global_mut::<ForegroundCoordinator>();
+                        coord.main_window_visible = false;
+                        coord.publish_tray_state();
+                    }
+                    window.minimize_window();
+                    false
                 }
-                window.minimize_window();
-                return false;
+                WindowCloseAction::HideToTray => {
+                    // Unified hide-to-tray path: preserves live pop-out window and stream key.
+                    if let Some(shell_ent) = weak_shell.upgrade() {
+                        shell_ent.update(cx, |shell, cx| {
+                            prepare_main_window_hide_to_tray(shell, window, cx);
+                        });
+                    }
+                    true
+                }
+                WindowCloseAction::Quit => {
+                    if let Some(shell_ent) = weak_shell.upgrade() {
+                        shell_ent.update(cx, |shell, cx| {
+                            shell.flush_main_room_draft();
+                            shell.cancel_main_room_draft();
+                            shell.popped_out_stream_key = None;
+                            shell.clear_gpu_resources(Some(window), cx);
+                        });
+                    }
+                    if should_close_popout_on_main_window_close(action) {
+                        let _ = close_popout_window_internally(cx);
+                    }
+                    if cx.has_global::<ForegroundCoordinator>() {
+                        let coord = cx.global_mut::<ForegroundCoordinator>();
+                        coord.quitting = true;
+                        coord.maybe_emit_perf_state();
+                    }
+                    true
+                }
             }
-            if let Some(shell_ent) = weak_shell.upgrade() {
-                shell_ent.update(cx, |shell, cx| {
-                    shell.popped_out_stream_key = None;
-                    shell.clear_gpu_resources(Some(window), cx);
-                });
-            }
-            let _ = close_popout_window_internally(cx);
-            true
         });
 
         shell
@@ -10577,15 +11064,18 @@ fn open_or_focus_main_window(cx: &mut App) {
             }
             let coord = cx.global_mut::<ForegroundCoordinator>();
             coord.opening_window = false;
+            coord.stage_activation_token(None);
             match result {
                 Ok(window_handle) => {
                     coord.active_window = Some(window_handle);
-                    let update = build_tray_update(&coord.latest_state, true);
-                    coord.tray.publish(update, &coord.desktop_bridge);
+                    coord.main_window_visible = true;
+                    coord.publish_tray_state();
                     coord.maybe_emit_perf_state();
                 }
                 Err(err) => {
                     tracing::error!(?err, "Failed to open primary Ratrix GPUI window");
+                    coord.main_window_visible = false;
+                    coord.publish_tray_state();
                 }
             }
         });
@@ -10642,11 +11132,12 @@ fn build_tray_tooltip(state: &AppState) -> String {
     format!("Ratrix ({user}) {}", state.e2ee.tag())
 }
 
-fn build_tray_update(state: &AppState, window_visible: bool) -> TrayUpdate {
+fn build_tray_update(state: &AppState, window_visible: bool, can_hide_to_tray: bool) -> TrayUpdate {
     TrayUpdate {
         tooltip: build_tray_tooltip(state),
         unread_count: compute_unmuted_unread_total(state),
         window_visible,
+        can_hide_to_tray,
         logged_in: matches!(state.auth, AuthState::LoggedIn(_)),
     }
 }
@@ -10752,18 +11243,25 @@ pub fn run_app_with_updater(
             outgoing_ringing_room_id: None,
             active_ringtone: None,
             active_window: None,
+            main_window_visible: false,
             popout_window: None,
             popped_out_stream_key: None,
+            preferred_active_video_stream: None,
             internally_closing_popouts: HashSet::new(),
             always_on_top_fn: options.window_always_on_top_fn,
+            activation_token_sink: options.activation_token_sink,
             perf_state_emitter: PerfStateEmitter::new(options.perf_state_sink),
             stage_fullscreen: false,
             opening_window: false,
-            window_size: (options.window_width, options.window_height),
+            saved_window_geometry: SavedMainWindowGeometry::from_default_size(
+                options.window_width,
+                options.window_height,
+            ),
             initial_settings_tab: options.initial_settings_tab,
             initial_telemetry_hud_expanded: options.initial_telemetry_hud_expanded,
             diagnostic_log_path: options.diagnostic_log_path,
             quitting: false,
+            quit_dispatched: false,
             ui_bridge,
             desktop_bridge,
             rtc_bridge,
@@ -10844,25 +11342,15 @@ pub fn run_app_with_updater(
                 .try_global::<ForegroundCoordinator>()
                 .and_then(|c| c.active_window);
             if let Some(handle) = active_window {
-                let _ = handle.update(cx, |shell, window, cx| {
+                let updated = handle.update(cx, |shell, window, cx| {
                     shell.quit_application(window, cx);
                 });
-            } else if cx.has_global::<ForegroundCoordinator>() {
-                let _ = close_popout_window_internally(cx);
-                let (rtc_bridge, desktop_bridge) = {
-                    let coord = cx.global_mut::<ForegroundCoordinator>();
-                    coord.quitting = true;
-                    coord.active_ringtone = None;
-                    coord.maybe_emit_perf_state();
-                    (coord.rtc_bridge.clone(), coord.desktop_bridge.clone())
-                };
-                rtc_bridge.send(RtcViewCommand::Shutdown);
-                desktop_bridge.send(DesktopCommand::StopRingtone);
-                desktop_bridge.send(DesktopCommand::Shutdown);
-                cx.quit();
-            } else {
-                cx.quit();
+                if updated.is_ok() {
+                    return;
+                }
             }
+            let _ = close_popout_window_internally(cx);
+            dispatch_app_quit_shutdown(cx);
         });
 
         // App-level CoreEvent pump: stays alive even with zero open GPUI windows when hidden in tray.
@@ -10871,22 +11359,22 @@ pub fn run_app_with_updater(
                 match event {
                     CoreEvent::StateChanged(next_state) => {
                         cx.update(|cx| {
+                            if matches!(next_state.auth, AuthState::LoggedOut) {
+                                let _ = close_popout_window_internally(cx);
+                            }
                             let active_window = {
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
                                 if matches!(next_state.auth, AuthState::LoggedOut) {
                                     coord.attached_video_streams.clear();
                                     coord.outgoing_ringing_room_id = None;
                                     coord.popped_out_stream_key = None;
+                                    coord.preferred_active_video_stream = None;
                                 }
                                 coord.latest_state = Arc::clone(&next_state);
                                 if coord.active_window.is_none() {
                                     sync_coordinator_ringtone(coord);
                                 }
-                                let update = build_tray_update(
-                                    &next_state,
-                                    coord.active_window.is_some(),
-                                );
-                                coord.tray.publish(update, &coord.desktop_bridge);
+                                coord.publish_tray_state();
                                 coord.maybe_emit_perf_state();
                                 coord.active_window
                             };
@@ -11349,16 +11837,9 @@ pub fn run_app_with_updater(
                         }
                         UpdateUiEvent::RequestAppQuit => {
                             let _ = close_popout_window_internally(cx);
-                            let (active_window, rtc_bridge, desktop_bridge) = {
-                                let coord = cx.global_mut::<ForegroundCoordinator>();
-                                coord.quitting = true;
-                                coord.maybe_emit_perf_state();
-                                (
-                                    coord.active_window,
-                                    coord.rtc_bridge.clone(),
-                                    coord.desktop_bridge.clone(),
-                                )
-                            };
+                            let active_window = cx
+                                .try_global::<ForegroundCoordinator>()
+                                .and_then(|coord| coord.active_window);
                             if let Some(handle) = active_window {
                                 let _ = handle.update(cx, |shell, window, cx| {
                                     shell.flush_main_room_draft();
@@ -11366,10 +11847,7 @@ pub fn run_app_with_updater(
                                     shell.clear_gpu_resources(Some(window), cx);
                                 });
                             }
-                            rtc_bridge.send(RtcViewCommand::Shutdown);
-                            desktop_bridge.send(DesktopCommand::StopRingtone);
-                            desktop_bridge.send(DesktopCommand::Shutdown);
-                            cx.quit();
+                            dispatch_app_quit_shutdown(cx);
                         }
                     });
                 }
@@ -11377,45 +11855,21 @@ pub fn run_app_with_updater(
             .detach();
         }
 
-        // App-level DesktopEvent pump: restores or toggles window from system tray or quits cleanly.
+        // App-level DesktopEvent pump: restores or hides window from system tray or quits cleanly.
         cx.spawn(async move |cx: &mut AsyncApp| {
             while let Ok(event) = desktop_evt_rx.recv_async().await {
                 cx.update(|cx| match event {
-                    DesktopEvent::ShowWindow => {
-                        open_or_focus_main_window(cx);
+                    DesktopEvent::ShowWindow { activation_token } => {
+                        open_or_focus_main_window(cx, activation_token);
                     }
-                    DesktopEvent::ToggleWindow => {
-                        let coord = cx.global::<ForegroundCoordinator>();
-                        let active = coord.active_window;
-                        let can_hide = coord.latest_state.system.minimize_to_tray_on_close
-                            && coord.desktop_bridge.tray_available;
-                        if let Some(handle) = active {
-                            if can_hide {
-                                let _ = handle.update(cx, |shell, window, cx| {
-                                    shell.clear_gpu_resources(Some(window), cx);
-                                    window.remove_window();
-                                });
-                            } else {
-                                let _ = handle.update(cx, |_, window, _| {
-                                    window.activate_window();
-                                });
-                            }
-                        } else {
-                            open_or_focus_main_window(cx);
-                        }
+                    DesktopEvent::HideWindow => {
+                        hide_main_window_to_tray(cx);
                     }
                     DesktopEvent::QuitRequested => {
                         let _ = close_popout_window_internally(cx);
-                        let (active_window, rtc_bridge, desktop_bridge) = {
-                            let coord = cx.global_mut::<ForegroundCoordinator>();
-                            coord.quitting = true;
-                            coord.maybe_emit_perf_state();
-                            (
-                                coord.active_window,
-                                coord.rtc_bridge.clone(),
-                                coord.desktop_bridge.clone(),
-                            )
-                        };
+                        let active_window = cx
+                            .try_global::<ForegroundCoordinator>()
+                            .and_then(|coord| coord.active_window);
                         if let Some(handle) = active_window {
                             let _ = handle.update(cx, |shell, window, cx| {
                                 shell.flush_main_room_draft();
@@ -11423,10 +11877,7 @@ pub fn run_app_with_updater(
                                 shell.clear_gpu_resources(Some(window), cx);
                             });
                         }
-                        rtc_bridge.send(RtcViewCommand::Shutdown);
-                        desktop_bridge.send(DesktopCommand::StopRingtone);
-                        desktop_bridge.send(DesktopCommand::Shutdown);
-                        cx.quit();
+                        dispatch_app_quit_shutdown(cx);
                     }
                     DesktopEvent::AttachmentSaved { filename, .. } => {
                         let active_window = cx
@@ -11666,93 +12117,136 @@ pub fn run_app_with_updater(
         .detach();
 
         cx.on_window_closed(|cx, closed_window_id| {
-            if cx.has_global::<ForegroundCoordinator>() {
-                let popout_outcome = {
-                    let coord = cx.global_mut::<ForegroundCoordinator>();
-                    if coord.internally_closing_popouts.remove(&closed_window_id) {
-                        Some(None)
-                    } else if coord
-                        .popout_window
-                        .is_some_and(|h| h.window_id() == closed_window_id)
-                    {
-                        coord.popout_window = None;
-                        let _ = coord.popped_out_stream_key.take();
-                        coord.maybe_emit_perf_state();
-                        Some(Some(coord.active_window))
-                    } else {
-                        None
-                    }
-                };
-                if let Some(outcome) = popout_outcome {
-                    if let Some(Some(main_handle)) = outcome {
-                        let _ = main_handle.update(cx, |shell, window, cx| {
-                            shell.popped_out_stream_key = None;
-                            shell.sync_video_viewport_visibility(window, cx);
-                            cx.notify();
-                        });
-                    }
-                    return;
-                }
+            if !cx.has_global::<ForegroundCoordinator>() {
+                return;
             }
-            let windows_remaining = cx.windows().len();
-            if windows_remaining == 0 {
-                let (
+            let (plan, main_handle, ui_bridge, minimize_to_tray, tray_available, quitting) = {
+                let coord = cx.global_mut::<ForegroundCoordinator>();
+                let active_window_id = coord.active_window.map(|h| h.window_id());
+                let popout_window_id = coord.popout_window.map(|h| h.window_id());
+                let minimize_to_tray = coord.latest_state.system.minimize_to_tray_on_close;
+                let tray_available = coord.desktop_bridge.tray_available;
+                let quitting = coord.quitting;
+                let plan = resolve_window_closed_by_id(
+                    closed_window_id,
+                    active_window_id,
+                    popout_window_id,
+                    coord.popped_out_stream_key.clone(),
+                    &mut coord.internally_closing_popouts,
+                    coord.opening_window,
                     minimize_to_tray,
                     tray_available,
                     quitting,
-                    keep_alive,
-                    ui_bridge,
-                    rtc_bridge,
-                    desktop_bridge,
-                ) = {
-                    let coord = cx.global_mut::<ForegroundCoordinator>();
+                );
+                if plan.clear_active_window {
                     coord.active_window = None;
-                    let minimize_to_tray = coord.latest_state.system.minimize_to_tray_on_close;
-                    let tray_available = coord.desktop_bridge.tray_available;
-                    let quitting = coord.quitting;
-                    let keep_alive = should_keep_alive_on_window_close(
-                        minimize_to_tray,
-                        tray_available,
-                        quitting,
-                    );
-                    if keep_alive {
-                        let update = build_tray_update(&coord.latest_state, false);
-                        coord.tray.publish(update, &coord.desktop_bridge);
-                    } else {
-                        coord.quitting = true;
-                        coord.maybe_emit_perf_state();
+                    coord.main_window_visible = false;
+                    coord.stage_fullscreen = false;
+                }
+                if plan.clear_popout_window {
+                    coord.popout_window = None;
+                }
+                if plan.clear_popped_out_stream_key {
+                    coord.popped_out_stream_key = None;
+                }
+                if plan.publish_tray_hidden {
+                    coord.main_window_visible = false;
+                    coord.publish_tray_state();
+                }
+                if plan.clear_active_window || plan.clear_popped_out_stream_key {
+                    coord.maybe_emit_perf_state();
+                }
+                (
+                    plan,
+                    coord.active_window,
+                    coord.ui_bridge.clone(),
+                    minimize_to_tray,
+                    tray_available,
+                    quitting,
+                )
+            };
+
+            let mut need_post_stale_main_cleanup = false;
+            match plan.popout_disposition {
+                PopoutCloseDisposition::NotPopout | PopoutCloseDisposition::Internal => {}
+                PopoutCloseDisposition::DockBackIntoMain { key } => {
+                    let docked = main_handle.is_some_and(|handle| {
+                        let key_for_dock = key.clone();
+                        handle
+                            .update(cx, |shell, window, cx| {
+                                shell.popped_out_stream_key = None;
+                                if let Some(ref k) = key_for_dock {
+                                    if shell.available_video_streams.contains(k) {
+                                        shell.active_video_stream = Some(k.clone());
+                                    }
+                                }
+                                shell.sync_video_viewport_visibility(window, cx);
+                                cx.notify();
+                            })
+                            .is_ok()
+                    });
+                    if !docked {
+                        // Main window died concurrently: stop watching instead of leaking decode.
+                        if let Some((pid, tid)) = key {
+                            unsubscribe_remote_stream_without_main(
+                                pid,
+                                tid,
+                                main_handle.is_some(),
+                                cx,
+                            );
+                        } else if main_handle.is_some() {
+                            let coord = cx.global_mut::<ForegroundCoordinator>();
+                            coord.active_window = None;
+                            coord.main_window_visible = false;
+                            coord.publish_tray_state();
+                        }
+                        need_post_stale_main_cleanup = true;
                     }
-                    (
-                        minimize_to_tray,
-                        tray_available,
-                        quitting,
-                        keep_alive,
-                        coord.ui_bridge.clone(),
-                        coord.rtc_bridge.clone(),
-                        coord.desktop_bridge.clone(),
-                    )
-                };
+                }
+                PopoutCloseDisposition::StopWatchingOrphaned { key } => {
+                    if let Some((pid, tid)) = key {
+                        unsubscribe_remote_stream_without_main(pid, tid, false, cx);
+                    }
+                }
+            }
+
+            if plan.close_popout_for_quit {
+                let _ = close_popout_window_internally(cx);
+            }
+
+            if plan.clear_active_window {
                 tracing::info!(
                     minimize_to_tray,
                     tray_available,
                     quitting,
-                    windows_remaining,
-                    action = if keep_alive { "hide_to_tray" } else { "quit" },
-                    "Last window closed"
+                    action = if plan.quit_app { "quit" } else { "hide_to_tray" },
+                    "Main window closed"
                 );
+            }
 
-                if keep_alive {
-                    ui_bridge.send(CoreCommand::WipePrivateRamCache);
-                } else {
-                    rtc_bridge.send(RtcViewCommand::Shutdown);
-                    desktop_bridge.send(DesktopCommand::Shutdown);
-                    cx.quit();
-                }
+            if plan.wipe_private_ram_cache {
+                ui_bridge.send(CoreCommand::WipePrivateRamCache);
+            }
+
+            let should_quit = plan.quit_app
+                || (need_post_stale_main_cleanup && {
+                    let coord = cx.global::<ForegroundCoordinator>();
+                    coord.active_window.is_none()
+                        && coord.popout_window.is_none()
+                        && !coord.opening_window
+                        && !should_keep_alive_on_window_close(
+                            coord.latest_state.system.minimize_to_tray_on_close,
+                            coord.desktop_bridge.tray_available,
+                            coord.quitting,
+                        )
+                });
+            if should_quit {
+                dispatch_app_quit_shutdown(cx);
             }
         })
         .detach();
 
-        open_or_focus_main_window(cx);
+        open_or_focus_main_window(cx, None);
     });
 }
 
@@ -12987,5 +13481,345 @@ mod tests {
         assert!(compute_loading_toast_bottom_offset(true, false, LayoutMode::LayoutA, false) > 0.0);
         assert!(compute_loading_toast_bottom_offset(true, false, LayoutMode::LayoutB, false) > 0.0);
         assert!(compute_loading_toast_bottom_offset(true, false, LayoutMode::LayoutC, false) > 0.0);
+    }
+
+    #[test]
+    fn main_close_to_tray_keeps_popout_alive_clears_active_window_by_id_and_marks_tray_hidden() {
+        use std::collections::HashSet;
+
+        use gpui::WindowId;
+
+        use super::{
+            resolve_window_close_action, resolve_window_closed_by_id,
+            should_close_popout_on_main_window_close, PopoutCloseDisposition, WindowCloseAction,
+        };
+
+        let main_id = WindowId::from(10);
+        let popout_id = WindowId::from(20);
+        let stream_key = ("@bob:hs".to_owned(), "TR_VIDEO".to_owned());
+
+        // minimize_to_tray=true with tray available: HideToTray preserves live pop-out,
+        // clears active_window immediately by WindowId, wipes private RAM cache, and marks tray hidden.
+        let close_action = resolve_window_close_action(true, true, false);
+        assert_eq!(close_action, WindowCloseAction::HideToTray);
+        assert!(!should_close_popout_on_main_window_close(close_action));
+
+        let mut internal_popouts = HashSet::new();
+        let hide_plan = resolve_window_closed_by_id(
+            main_id,
+            Some(main_id),
+            Some(popout_id),
+            Some(stream_key.clone()),
+            &mut internal_popouts,
+            false,
+            true,
+            true,
+            false,
+        );
+        assert!(hide_plan.clear_active_window);
+        assert!(!hide_plan.clear_popout_window);
+        assert!(!hide_plan.clear_popped_out_stream_key);
+        assert!(!hide_plan.close_popout_for_quit);
+        assert_eq!(
+            hide_plan.popout_disposition,
+            PopoutCloseDisposition::NotPopout
+        );
+        assert!(hide_plan.publish_tray_hidden);
+        assert!(hide_plan.wipe_private_ram_cache);
+        assert!(!hide_plan.quit_app);
+
+        // minimize_to_tray=false: Quit closes pop-out and exits cleanly.
+        let quit_action = resolve_window_close_action(false, true, false);
+        assert_eq!(quit_action, WindowCloseAction::Quit);
+        assert!(should_close_popout_on_main_window_close(quit_action));
+
+        let quit_plan = resolve_window_closed_by_id(
+            main_id,
+            Some(main_id),
+            Some(popout_id),
+            Some(stream_key),
+            &mut internal_popouts,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(quit_plan.clear_active_window);
+        assert!(quit_plan.close_popout_for_quit);
+        assert!(quit_plan.quit_app);
+        assert!(!quit_plan.publish_tray_hidden);
+        assert!(!quit_plan.wipe_private_ram_cache);
+    }
+
+    #[test]
+    fn saved_main_window_geometry_preserves_size_bounds_and_maximized_state() {
+        use gpui::{point, px, size, Bounds, WindowBounds};
+
+        use super::SavedMainWindowGeometry;
+
+        let custom = Bounds::new(point(px(120.0), px(80.0)), size(px(1600.0), px(960.0)));
+        let windowed =
+            SavedMainWindowGeometry::capture(WindowBounds::Windowed(custom), (1280.0, 800.0));
+        assert_eq!(windowed.bounds, Some(custom));
+        assert_eq!(windowed.size, (1600.0, 960.0));
+        assert!(!windowed.maximized);
+
+        let maximized =
+            SavedMainWindowGeometry::capture(WindowBounds::Maximized(custom), (1280.0, 800.0));
+        assert_eq!(maximized.bounds, Some(custom));
+        assert_eq!(maximized.size, (1600.0, 960.0));
+        assert!(maximized.maximized);
+
+        // Fullscreen normalizes back to windowed restore bounds so reopen is not trapped.
+        let fullscreen =
+            SavedMainWindowGeometry::capture(WindowBounds::Fullscreen(custom), (1280.0, 800.0));
+        assert_eq!(fullscreen.bounds, Some(custom));
+        assert!(!fullscreen.maximized);
+
+        // Degenerate/tiny bounds (e.g. minimized window metrics) fall back to last known size.
+        let tiny = Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(0.0)));
+        let fallback =
+            SavedMainWindowGeometry::capture(WindowBounds::Maximized(tiny), (1440.0, 900.0));
+        assert_eq!(fallback.bounds, None);
+        assert_eq!(fallback.size, (1440.0, 900.0));
+        assert!(fallback.maximized);
+    }
+
+    #[test]
+    fn reopening_main_window_with_active_popout_preserves_popout_key_without_double_mount() {
+        use std::collections::BTreeMap;
+
+        use crate::rtc_bridge::create_ui_video_slot;
+        use crate::views::stream_popout::should_show_popout_placeholder;
+
+        use super::{select_initial_active_video_stream, should_mount_initial_main_viewport};
+
+        let popped_key = ("@bob:hs".to_owned(), "TR_1".to_owned());
+        let other_key = ("@carol:hs".to_owned(), "TR_2".to_owned());
+        let (_tx1, rx1) = create_ui_video_slot();
+        let (_tx2, rx2) = create_ui_video_slot();
+        let mut streams = BTreeMap::new();
+        streams.insert(popped_key.clone(), rx1);
+        streams.insert(other_key.clone(), rx2);
+
+        // Hydrating main window while pop-out is live keeps popped_out_stream_key selected and
+        // suppresses VideoViewport mounting so Call Stage renders the docked placeholder.
+        let selected = select_initial_active_video_stream(&streams, None, Some(&popped_key));
+        assert_eq!(selected.as_ref(), Some(&popped_key));
+        assert!(should_show_popout_placeholder(
+            selected.as_ref(),
+            Some(&popped_key)
+        ));
+        assert!(!should_mount_initial_main_viewport(
+            true,
+            selected.as_ref(),
+            Some(&popped_key)
+        ));
+
+        // Selecting a different non-popped stream or docking back mounts the viewport normally.
+        assert!(should_mount_initial_main_viewport(
+            true,
+            Some(&other_key),
+            Some(&popped_key)
+        ));
+        let docked = select_initial_active_video_stream(&streams, Some(&other_key), None);
+        assert_eq!(docked.as_ref(), Some(&other_key));
+        assert!(should_mount_initial_main_viewport(
+            true,
+            docked.as_ref(),
+            None
+        ));
+    }
+
+    #[test]
+    fn popout_close_docks_back_when_main_open_and_unsubscribes_when_main_hidden() {
+        use std::collections::HashSet;
+
+        use gpui::WindowId;
+
+        use super::{resolve_window_closed_by_id, PopoutCloseDisposition};
+
+        let main_id = WindowId::from(1);
+        let popout_id = WindowId::from(2);
+        let stream_key = ("@bob:hs".to_owned(), "TR_1".to_owned());
+        let mut internal_popouts = HashSet::new();
+
+        // Main window open -> pop-out X docks back into Call Stage (keep watching).
+        let dock_plan = resolve_window_closed_by_id(
+            popout_id,
+            Some(main_id),
+            Some(popout_id),
+            Some(stream_key.clone()),
+            &mut internal_popouts,
+            false,
+            true,
+            true,
+            false,
+        );
+        assert!(!dock_plan.clear_active_window);
+        assert!(dock_plan.clear_popout_window);
+        assert!(dock_plan.clear_popped_out_stream_key);
+        assert_eq!(
+            dock_plan.popout_disposition,
+            PopoutCloseDisposition::DockBackIntoMain {
+                key: Some(stream_key.clone()),
+            }
+        );
+        assert!(!dock_plan.publish_tray_hidden);
+        assert!(!dock_plan.quit_app);
+
+        // Main window hidden in tray -> pop-out X closes and unsubscribes, keeping voice call & tray alive.
+        let orphan_plan = resolve_window_closed_by_id(
+            popout_id,
+            None,
+            Some(popout_id),
+            Some(stream_key.clone()),
+            &mut internal_popouts,
+            false,
+            true,
+            true,
+            false,
+        );
+        assert!(!orphan_plan.clear_active_window);
+        assert!(orphan_plan.clear_popout_window);
+        assert!(orphan_plan.clear_popped_out_stream_key);
+        assert_eq!(
+            orphan_plan.popout_disposition,
+            PopoutCloseDisposition::StopWatchingOrphaned {
+                key: Some(stream_key.clone()),
+            }
+        );
+        assert!(orphan_plan.publish_tray_hidden);
+        assert!(!orphan_plan.quit_app);
+
+        // Zero-window cleanup must NOT be skipped when main is already closed and keep_alive is false.
+        let quit_plan = resolve_window_closed_by_id(
+            popout_id,
+            None,
+            Some(popout_id),
+            Some(stream_key),
+            &mut internal_popouts,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(quit_plan.quit_app);
+    }
+
+    #[test]
+    fn popout_dock_back_and_stop_watching_handle_hidden_or_stale_main_window() {
+        use std::collections::HashSet;
+
+        use gpui::WindowId;
+
+        use super::{
+            resolve_popout_dock_back_action, resolve_popout_stop_watching_action,
+            resolve_window_closed_by_id, PopoutCloseDisposition, PopoutDockBackAction,
+            PopoutStopWatchingAction,
+        };
+
+        assert_eq!(
+            resolve_popout_dock_back_action(true),
+            PopoutDockBackAction::DockIntoExistingMain
+        );
+        assert_eq!(
+            resolve_popout_dock_back_action(false),
+            PopoutDockBackAction::ReopenMainWindow
+        );
+
+        assert_eq!(
+            resolve_popout_stop_watching_action(true),
+            PopoutStopWatchingAction::HandledByMain
+        );
+        assert_eq!(
+            resolve_popout_stop_watching_action(false),
+            PopoutStopWatchingAction::UnsubscribeDirectlyAndClearStaleMain
+        );
+
+        // When Dock Back starts reopening the main window (`opening_main_window = true`), closing
+        // the pop-out internally must not trigger quit or publish a stale hidden tray state.
+        let popout_id = WindowId::from(99);
+        let mut internal_popouts = HashSet::from([popout_id]);
+        let reopening_plan = resolve_window_closed_by_id(
+            popout_id,
+            None,
+            None,
+            None,
+            &mut internal_popouts,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            reopening_plan.popout_disposition,
+            PopoutCloseDisposition::Internal
+        );
+        assert!(!reopening_plan.quit_app);
+        assert!(!reopening_plan.publish_tray_hidden);
+        assert!(internal_popouts.is_empty());
+    }
+
+    #[test]
+    fn remote_screenshare_end_while_main_hidden_closes_popout_cleanly_preserving_tray_state() {
+        use std::collections::HashSet;
+
+        use gpui::WindowId;
+
+        use super::{resolve_window_closed_by_id, PopoutCloseDisposition};
+
+        let popout_id = WindowId::from(42);
+        let mut internal_popouts = HashSet::from([popout_id]);
+
+        // Remote sharer stops or call drops -> close_popout_window_internally already cleared
+        // popout_window/popped_out_stream_key and registered popout_id in internal_popouts.
+        let plan = resolve_window_closed_by_id(
+            popout_id,
+            None,
+            None,
+            None,
+            &mut internal_popouts,
+            false,
+            true,
+            true,
+            false,
+        );
+        assert!(internal_popouts.is_empty());
+        assert_eq!(plan.popout_disposition, PopoutCloseDisposition::Internal);
+        assert!(!plan.clear_active_window);
+        assert!(!plan.clear_popout_window);
+        assert!(plan.publish_tray_hidden);
+        assert!(!plan.quit_app);
+    }
+
+    #[test]
+    fn show_window_action_is_idempotent_when_visible_and_focused_and_restores_otherwise() {
+        use super::{resolve_show_window_action, ShowWindowAction};
+
+        // Hidden in tray (no window) -> recreate & focus.
+        assert_eq!(
+            resolve_show_window_action(false, false, false),
+            ShowWindowAction::OpenNew
+        );
+        // Visible and focused -> idempotent no-op (never hides or flickers).
+        assert_eq!(
+            resolve_show_window_action(true, true, true),
+            ShowWindowAction::NoopAlreadyFocused
+        );
+        // Visible but unfocused / behind another window / on another workspace -> raise & focus.
+        assert_eq!(
+            resolve_show_window_action(true, true, false),
+            ShowWindowAction::ActivateExisting
+        );
+        // Minimized or Wayland Suspended -> restore & focus.
+        assert_eq!(
+            resolve_show_window_action(true, false, false),
+            ShowWindowAction::ActivateExisting
+        );
+        assert_eq!(
+            resolve_show_window_action(true, false, true),
+            ShowWindowAction::ActivateExisting
+        );
     }
 }

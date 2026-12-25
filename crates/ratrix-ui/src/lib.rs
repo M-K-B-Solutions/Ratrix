@@ -30,12 +30,13 @@ mod typing_idle;
 pub mod views;
 
 pub use desktop_bridge::{
-    create_desktop_bridge, DesktopBridge, DesktopCommand, DesktopEvent, DesktopWorkerEndpoints,
-    ForegroundTrayInit, StagedAttachment, MAX_DROPPED_ATTACHMENTS_PER_BATCH,
-    MAX_STAGED_ATTACHMENT_BYTES,
+    create_desktop_bridge, ActivationTokenSinkFn, DesktopBridge, DesktopCommand, DesktopEvent,
+    DesktopWorkerEndpoints, ForegroundTrayInit, StagedAttachment,
+    MAX_DROPPED_ATTACHMENTS_PER_BATCH, MAX_STAGED_ATTACHMENT_BYTES,
 };
 pub use foreground_tray::{
-    ForegroundTray, ForegroundTraySlot, TrayPublishOutcome, TrayUpdate, TrayVisual, TrayVisualDelta,
+    ForegroundTray, ForegroundTraySlot, TrayPrimaryAction, TrayPublishOutcome, TrayUpdate,
+    TrayVisual, TrayVisualDelta,
 };
 pub use modals::settings_modal::SettingsTab;
 pub use perf_state::{PerfStateSinkFn, PerfStateSnapshot, PERF_STATE_SCHEMA_V};

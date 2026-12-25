@@ -68,6 +68,11 @@ pub struct NormalizedClipboardImage {
 /// GPUI's Win32 message pump without `tokio` or `unsafe` in workspace crates).
 pub use crate::foreground_tray::ForegroundTrayInit;
 
+/// Host-injected callback staging an external desktop activation token (e.g. Wayland
+/// `xdg_activation_v1` token captured from SNI tray clicks) without pulling OS crates into
+/// `ratrix-ui`.
+pub type ActivationTokenSinkFn = Arc<dyn Fn(Option<String>) + Send + Sync>;
+
 /// Kind of synthesized desktop call ringtone played via [`DesktopMediaHost`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RingtoneKind {
@@ -82,6 +87,7 @@ pub enum DesktopCommand {
         tooltip: String,
         unread_count: u32,
         window_visible: bool,
+        can_hide_to_tray: bool,
         logged_in: bool,
     },
     SendNotification {
@@ -132,8 +138,10 @@ pub enum DesktopCommand {
 /// Events emitted by the OS tray & desktop media host back into GPUI's foreground coordinator.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DesktopEvent {
-    ShowWindow,
-    ToggleWindow,
+    ShowWindow {
+        activation_token: Option<String>,
+    },
+    HideWindow,
     QuitRequested,
     AttachmentSaved {
         filename: String,

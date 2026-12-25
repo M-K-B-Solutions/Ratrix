@@ -1073,6 +1073,7 @@ fn main() {
         initial_video_streams,
         diagnostic_log_path: None,
         window_always_on_top_fn: None,
+        activation_token_sink: None,
         perf_state_sink: None,
     };
 

@@ -10,8 +10,71 @@
 #[path = "../vendor/gpui_platform_linux/src/linux/worker_pool.rs"]
 mod worker_pool;
 
+#[path = "../vendor/gpui_platform_linux/src/linux/activation_token.rs"]
+mod activation_token;
+
 #[path = "../vendor/gpui_renderer_wgpu/src/backend_policy.rs"]
 mod backend_policy;
 
 #[path = "../vendor/gpui_renderer_wgpu/src/atlas_reclaim.rs"]
 mod atlas_reclaim;
+
+#[test]
+fn wayland_external_activation_token_patch_is_wired_without_set_var() {
+    let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .join("vendor/gpui_platform_linux");
+
+    let root_src = std::fs::read_to_string(crate_root.join("src/gpui_platform_linux.rs"))
+        .expect("read gpui_platform_linux.rs");
+    assert!(
+        root_src.contains("set_pending_activation_token"),
+        "gpui_platform_linux must re-export set_pending_activation_token"
+    );
+
+    let token_src = std::fs::read_to_string(crate_root.join("src/linux/activation_token.rs"))
+        .expect("read activation_token.rs");
+    assert!(
+        token_src.contains("Mutex<Option<String>>"),
+        "activation_token.rs must store the staged token in a thread-safe Mutex"
+    );
+    let has_set_var_call = token_src
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//"))
+        .any(|line| line.contains("set_var"));
+    assert!(
+        !has_set_var_call,
+        "activation_token.rs must never call std::env::set_var"
+    );
+
+    let client_src = std::fs::read_to_string(crate_root.join("src/linux/wayland/client.rs"))
+        .expect("read wayland/client.rs");
+    assert!(
+        client_src.contains("crate::linux::take_pending_activation_token()"),
+        "WaylandClient::open_window / consume_startup_activation_token must consume pending external activation tokens"
+    );
+    assert!(
+        client_src.contains("consume_startup_activation_token(&window.0.surface())"),
+        "WaylandClient::open_window must invoke consume_startup_activation_token for toplevels"
+    );
+
+    let window_src = std::fs::read_to_string(crate_root.join("src/linux/wayland/window.rs"))
+        .expect("read wayland/window.rs");
+    assert!(
+        window_src.contains("crate::linux::take_pending_activation_token()"),
+        "WaylandWindow::activate() must consume pending external activation tokens"
+    );
+    assert!(
+        window_src.contains("activation.activate(external_token, &state.surface)"),
+        "WaylandWindow::activate() must activate directly with the staged external token"
+    );
+
+    let patch_doc =
+        std::fs::read_to_string(crate_root.join("RATRIX_PATCH.md")).expect("read RATRIX_PATCH.md");
+    assert!(
+        patch_doc.contains("set_pending_activation_token"),
+        "RATRIX_PATCH.md must document the external activation token patch"
+    );
+}

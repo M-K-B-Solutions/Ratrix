@@ -379,6 +379,12 @@ fn main() {
                     Err("Win32 always-on-top is unavailable on this OS".to_owned())
                 }
             })),
+            #[cfg(target_os = "linux")]
+            activation_token_sink: Some(Arc::new(|token| {
+                gpui_platform_linux::set_pending_activation_token(token);
+            })),
+            #[cfg(not(target_os = "linux"))]
+            activation_token_sink: None,
             perf_state_sink: build_perf_state_sink_from_env(),
             ..Default::default()
         },

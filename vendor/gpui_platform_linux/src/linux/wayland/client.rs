@@ -562,13 +562,17 @@ pub(crate) enum PendingActivation {
 
 impl WaylandClientState {
     fn consume_startup_activation_token(&mut self, surface: &wl_surface::WlSurface) {
-        let Some(startup_activation_token) = self.startup_activation_token.take() else {
+        // RATRIX PATCH: consume a freshly staged external xdg_activation_v1 token (e.g. from
+        // SNI tray activation) ahead of any startup token so KWin focuses reopened windows.
+        let activation_token = crate::linux::take_pending_activation_token()
+            .or_else(|| self.startup_activation_token.take());
+        let Some(activation_token) = activation_token else {
             return;
         };
         let Some(activation) = self.globals.activation.as_ref() else {
             return;
         };
-        activation.activate(startup_activation_token, surface);
+        activation.activate(activation_token, surface);
     }
 }
 

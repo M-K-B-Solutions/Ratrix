@@ -478,17 +478,21 @@ impl StreamPopoutView {
                                             cx.defer(crate::shell::dock_back_popout_window);
                                         }),
                                 )
-                                .child(
-                                    mono_ghost_button(
-                                        "popout-ctx-stop-watching",
-                                        "[STOP WATCHING]",
-                                    )
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .on_click(|_, _, cx| {
-                                        cx.defer(crate::shell::stop_watching_popout_window);
-                                    }),
-                                ),
+                                .child({
+                                    let stop_key = self.stream_key.clone();
+                                    mono_ghost_button("popout-ctx-stop-watching", "[STOP WATCHING]")
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .on_click(move |_, _, cx| {
+                                            let key = stop_key.clone();
+                                            cx.defer(move |cx| {
+                                                crate::shell::stop_watching_popout_stream(
+                                                    Some(key),
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                }),
                         ),
                 )
                 .into_any_element(),

@@ -36,6 +36,7 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform_linux = { version = "=0.3.0", default-features = false, features = ["wayland", "x11"] }
 keyring = { version = "3.6", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
 ksni = { version = "0.3", default-features = false, features = ["async-io"] }
 notify-rust = { version = "4.11", default-features = false, features = ["z-with-tokio"] }

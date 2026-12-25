@@ -33,12 +33,44 @@ pub trait ForegroundTray {
 /// Returns `None` when the tray could not be created.
 pub type ForegroundTrayInit = Box<dyn FnOnce() -> Option<Box<dyn ForegroundTray>>>;
 
+/// Action bound to the tray context menu's dynamic primary item (Linux `ksni` & Windows `tray-icon`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayPrimaryAction {
+    /// Restore, reopen, or focus the main window (`DesktopEvent::ShowWindow`).
+    Show,
+    /// Hide the main window to the system tray (`DesktopEvent::HideWindow`).
+    HideToTray,
+}
+
+impl TrayPrimaryAction {
+    /// Resolves the dynamic primary tray menu action from real main-window visibility and whether
+    /// hiding to tray is enabled (`minimize_to_tray_on_close && tray_available`).
+    #[inline]
+    pub const fn from_state(window_visible: bool, can_hide_to_tray: bool) -> Self {
+        if window_visible && can_hide_to_tray {
+            Self::HideToTray
+        } else {
+            Self::Show
+        }
+    }
+
+    /// Canonical label shared across Linux `ksni` and Windows `tray-icon` menus.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Show => "Show Ratrix",
+            Self::HideToTray => "Hide to Tray",
+        }
+    }
+}
+
 /// Tray state the foreground coordinator publishes whenever auth, unread, or window state moves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayUpdate {
     pub tooltip: String,
     pub unread_count: u32,
     pub window_visible: bool,
+    pub can_hide_to_tray: bool,
     pub logged_in: bool,
 }
 
@@ -49,16 +81,19 @@ impl TrayUpdate {
             tooltip: self.tooltip,
             unread_count: self.unread_count,
             window_visible: self.window_visible,
+            can_hide_to_tray: self.can_hide_to_tray,
             logged_in: self.logged_in,
         }
     }
 }
 
-/// The only tray state a foreground tray renders: tooltip text and the unread-dot icon variant.
+/// Rendered foreground tray state: tooltip text, unread-dot icon variant, and dynamic menu state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayVisual {
     pub tooltip: String,
     pub has_unread: bool,
+    pub window_visible: bool,
+    pub can_hide_to_tray: bool,
 }
 
 impl TrayVisual {
@@ -67,7 +102,15 @@ impl TrayVisual {
         Self {
             tooltip: INITIAL_TRAY_TOOLTIP.to_owned(),
             has_unread: false,
+            window_visible: true,
+            can_hide_to_tray: false,
         }
+    }
+
+    /// Resolves the dynamic primary menu item action for this tray visual.
+    #[inline]
+    pub const fn primary_action(&self) -> TrayPrimaryAction {
+        TrayPrimaryAction::from_state(self.window_visible, self.can_hide_to_tray)
     }
 
     /// Derives the rendered visual, mirroring the Linux tray's status label wording.
@@ -82,6 +125,8 @@ impl TrayVisual {
         Self {
             tooltip: clamp_utf16_units(&tooltip, MAX_TRAY_TOOLTIP_UTF16_UNITS).to_owned(),
             has_unread: update.unread_count > 0,
+            window_visible: update.window_visible,
+            can_hide_to_tray: update.can_hide_to_tray,
         }
     }
 
@@ -90,6 +135,10 @@ impl TrayVisual {
         TrayVisualDelta {
             tooltip: (self.tooltip != next.tooltip).then_some(next.tooltip.as_str()),
             has_unread: (self.has_unread != next.has_unread).then_some(next.has_unread),
+            window_visible: (self.window_visible != next.window_visible)
+                .then_some(next.window_visible),
+            can_hide_to_tray: (self.can_hide_to_tray != next.can_hide_to_tray)
+                .then_some(next.can_hide_to_tray),
         }
     }
 }
@@ -99,11 +148,16 @@ impl TrayVisual {
 pub struct TrayVisualDelta<'a> {
     pub tooltip: Option<&'a str>,
     pub has_unread: Option<bool>,
+    pub window_visible: Option<bool>,
+    pub can_hide_to_tray: Option<bool>,
 }
 
 impl TrayVisualDelta<'_> {
     pub fn is_empty(&self) -> bool {
-        self.tooltip.is_none() && self.has_unread.is_none()
+        self.tooltip.is_none()
+            && self.has_unread.is_none()
+            && self.window_visible.is_none()
+            && self.can_hide_to_tray.is_none()
     }
 }
 
@@ -226,7 +280,15 @@ mod tests {
     use super::*;
     use crate::desktop_bridge::create_desktop_bridge;
 
-    type AppliedLog = Rc<RefCell<Vec<(Option<String>, Option<bool>)>>>;
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RecordedDelta {
+        tooltip: Option<String>,
+        has_unread: Option<bool>,
+        window_visible: Option<bool>,
+        can_hide_to_tray: Option<bool>,
+    }
+
+    type AppliedLog = Rc<RefCell<Vec<RecordedDelta>>>;
 
     struct RecordingTray {
         applied: AppliedLog,
@@ -236,9 +298,12 @@ mod tests {
     impl ForegroundTray for RecordingTray {
         fn apply(&mut self, delta: TrayVisualDelta<'_>) {
             assert!(!delta.is_empty(), "slot must never apply an empty delta");
-            self.applied
-                .borrow_mut()
-                .push((delta.tooltip.map(str::to_owned), delta.has_unread));
+            self.applied.borrow_mut().push(RecordedDelta {
+                tooltip: delta.tooltip.map(str::to_owned),
+                has_unread: delta.has_unread,
+                window_visible: delta.window_visible,
+                can_hide_to_tray: delta.can_hide_to_tray,
+            });
         }
     }
 
@@ -268,6 +333,7 @@ mod tests {
             tooltip: tooltip.to_owned(),
             unread_count,
             window_visible,
+            can_hide_to_tray: true,
             logged_in: true,
         }
     }
@@ -283,6 +349,8 @@ mod tests {
             TrayVisual {
                 tooltip: SIGNED_OUT_TRAY_TOOLTIP.to_owned(),
                 has_unread: true,
+                window_visible: true,
+                can_hide_to_tray: true,
             }
         );
         assert_eq!(
@@ -292,6 +360,36 @@ mod tests {
         let unread = TrayVisual::from_update(&update("Ratrix (@a:hs) E2EE", 4, true));
         assert_eq!(unread.tooltip, "Ratrix (@a:hs) E2EE (4 unread)");
         assert!(unread.has_unread);
+        assert_eq!(unread.primary_action(), TrayPrimaryAction::HideToTray);
+        assert_eq!(unread.primary_action().label(), "Hide to Tray");
+    }
+
+    #[test]
+    fn primary_action_syncs_with_visibility_and_hide_capability() {
+        assert_eq!(
+            TrayPrimaryAction::from_state(true, true),
+            TrayPrimaryAction::HideToTray
+        );
+        assert_eq!(
+            TrayPrimaryAction::from_state(true, true).label(),
+            "Hide to Tray"
+        );
+        assert_eq!(
+            TrayPrimaryAction::from_state(false, true),
+            TrayPrimaryAction::Show
+        );
+        assert_eq!(
+            TrayPrimaryAction::from_state(false, true).label(),
+            "Show Ratrix"
+        );
+        assert_eq!(
+            TrayPrimaryAction::from_state(true, false),
+            TrayPrimaryAction::Show
+        );
+        assert_eq!(
+            TrayPrimaryAction::from_state(false, false),
+            TrayPrimaryAction::Show
+        );
     }
 
     #[test]
@@ -311,13 +409,13 @@ mod tests {
     }
 
     #[test]
-    fn active_slot_applies_only_changed_fields_in_publish_order() {
+    fn active_slot_applies_only_changed_fields_including_visibility_and_hide_capability() {
         let (bridge, endpoints) = create_desktop_bridge(true);
         let (mut slot, applied, _) = recording_slot();
 
         // Same visual as the construction-time tray: nothing to apply.
         let initial_equivalent = TrayUpdate {
-            logged_in: true,
+            can_hide_to_tray: false,
             ..update(INITIAL_TRAY_TOOLTIP, 0, true)
         };
         assert_eq!(
@@ -326,11 +424,12 @@ mod tests {
         );
 
         let steps = [
-            update("Ratrix (@a:hs) E2EE", 0, true),
-            update("Ratrix (@a:hs) E2EE", 0, false), // window visibility alone: no-op
-            update("Ratrix (@a:hs) E2EE", 2, false),
-            update("Ratrix (@a:hs) E2EE", 2, true),
-            update("Ratrix (@a:hs) E2EE", 0, true),
+            update("Ratrix (@a:hs) E2EE", 0, true), // tooltip + can_hide_to_tray -> true
+            update("Ratrix (@a:hs) E2EE", 0, false), // window visibility changes -> applied!
+            update("Ratrix (@a:hs) E2EE", 0, false), // duplicate -> unchanged
+            update("Ratrix (@a:hs) E2EE", 2, false), // unread changes
+            update("Ratrix (@a:hs) E2EE", 2, true), // window restored -> applied!
+            update("Ratrix (@a:hs) E2EE", 0, true), // unread cleared
         ];
         let outcomes: Vec<_> = steps
             .into_iter()
@@ -340,21 +439,46 @@ mod tests {
             outcomes,
             [
                 TrayPublishOutcome::Applied,
-                TrayPublishOutcome::Unchanged,
                 TrayPublishOutcome::Applied,
                 TrayPublishOutcome::Unchanged,
+                TrayPublishOutcome::Applied,
+                TrayPublishOutcome::Applied,
                 TrayPublishOutcome::Applied,
             ]
         );
         assert_eq!(
             *applied.borrow(),
             [
-                (Some("Ratrix (@a:hs) E2EE".to_owned()), None),
-                (
-                    Some("Ratrix (@a:hs) E2EE (2 unread)".to_owned()),
-                    Some(true)
-                ),
-                (Some("Ratrix (@a:hs) E2EE".to_owned()), Some(false)),
+                RecordedDelta {
+                    tooltip: Some("Ratrix (@a:hs) E2EE".to_owned()),
+                    has_unread: None,
+                    window_visible: None,
+                    can_hide_to_tray: Some(true),
+                },
+                RecordedDelta {
+                    tooltip: None,
+                    has_unread: None,
+                    window_visible: Some(false),
+                    can_hide_to_tray: None,
+                },
+                RecordedDelta {
+                    tooltip: Some("Ratrix (@a:hs) E2EE (2 unread)".to_owned()),
+                    has_unread: Some(true),
+                    window_visible: None,
+                    can_hide_to_tray: None,
+                },
+                RecordedDelta {
+                    tooltip: None,
+                    has_unread: None,
+                    window_visible: Some(true),
+                    can_hide_to_tray: None,
+                },
+                RecordedDelta {
+                    tooltip: Some("Ratrix (@a:hs) E2EE".to_owned()),
+                    has_unread: Some(false),
+                    window_visible: None,
+                    can_hide_to_tray: None,
+                },
             ]
         );
         // The foreground tray consumed every update: nothing reached the background host.
@@ -370,8 +494,18 @@ mod tests {
         assert_eq!(
             *applied.borrow(),
             [
-                (Some("T (1 unread)".to_owned()), Some(true)),
-                (Some("T (5 unread)".to_owned()), None),
+                RecordedDelta {
+                    tooltip: Some("T (1 unread)".to_owned()),
+                    has_unread: Some(true),
+                    window_visible: None,
+                    can_hide_to_tray: Some(true),
+                },
+                RecordedDelta {
+                    tooltip: Some("T (5 unread)".to_owned()),
+                    has_unread: None,
+                    window_visible: None,
+                    can_hide_to_tray: None,
+                },
             ]
         );
     }

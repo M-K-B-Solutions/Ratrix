@@ -1,3 +1,4 @@
+mod activation_token; // RATRIX PATCH: thread-safe external xdg_activation_v1 token handoff.
 mod dispatcher;
 mod display_connection;
 mod headless;
@@ -17,6 +18,7 @@ mod x11;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod xdg_desktop_portal;
 
+pub use activation_token::{set_pending_activation_token, take_pending_activation_token};
 pub use dispatcher::*;
 pub(crate) use display_connection::{Backend, DisplayConnection, select_backend};
 pub(crate) use headless::*;

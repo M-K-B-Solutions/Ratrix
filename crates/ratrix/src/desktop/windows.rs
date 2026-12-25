@@ -11,7 +11,7 @@ use std::sync::{
 
 use ratrix_ui::{
     create_desktop_bridge, DesktopBridge, DesktopCommand, DesktopEvent, ForegroundTray,
-    ForegroundTrayInit, TrayVisual, TrayVisualDelta,
+    ForegroundTrayInit, TrayPrimaryAction, TrayVisual, TrayVisualDelta,
 };
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
@@ -26,6 +26,10 @@ use crate::desktop::{
 /// Main-thread owner of the `Shell_NotifyIconW` entry. Dropping it removes the icon.
 struct WindowsForegroundTray {
     tray_icon: TrayIcon,
+    primary_item: MenuItem,
+    primary_action_is_hide: Arc<AtomicBool>,
+    window_visible: bool,
+    can_hide_to_tray: bool,
     active: Arc<AtomicBool>,
 }
 
@@ -45,6 +49,18 @@ impl ForegroundTray for WindowsForegroundTray {
                 }
                 Err(err) => tracing::warn!(?err, "Failed to build Windows tray icon"),
             }
+        }
+        if delta.window_visible.is_some() || delta.can_hide_to_tray.is_some() {
+            if let Some(visible) = delta.window_visible {
+                self.window_visible = visible;
+            }
+            if let Some(can_hide) = delta.can_hide_to_tray {
+                self.can_hide_to_tray = can_hide;
+            }
+            let action = TrayPrimaryAction::from_state(self.window_visible, self.can_hide_to_tray);
+            self.primary_item.set_text(action.label());
+            self.primary_action_is_hide
+                .store(action == TrayPrimaryAction::HideToTray, Ordering::Release);
         }
     }
 }
@@ -81,18 +97,23 @@ pub fn start_windows_host(
     let evt_tx = endpoints.evt_tx.clone();
 
     let init_fn: ForegroundTrayInit = Box::new(move || {
+        // Must match `TrayVisual::initial()`: the slot diffs every later update against it.
+        let initial = TrayVisual::initial();
+        let initial_action = initial.primary_action();
+        let primary_action_is_hide = Arc::new(AtomicBool::new(
+            initial_action == TrayPrimaryAction::HideToTray,
+        ));
+
         let menu = Menu::new();
-        let toggle_item = MenuItem::new("Show / Hide Ratrix", true, None);
+        let primary_item = MenuItem::new(initial_action.label(), true, None);
         let quit_item = MenuItem::new("Quit Ratrix", true, None);
-        let toggle_id = toggle_item.id().clone();
+        let primary_id = primary_item.id().clone();
         let quit_id = quit_item.id().clone();
 
-        let _ = menu.append(&toggle_item);
+        let _ = menu.append(&primary_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&quit_item);
 
-        // Must match `TrayVisual::initial()`: the slot diffs every later update against it.
-        let initial = TrayVisual::initial();
         let icon = match build_tray_icon(initial.has_unread) {
             Ok(i) => i,
             Err(err) => {
@@ -130,18 +151,23 @@ pub fn start_windows_host(
                     ..
                 }
             ) {
-                let _ = evt_tx_icon.try_send(DesktopEvent::ToggleWindow);
+                let _ = evt_tx_icon.try_send(DesktopEvent::ShowWindow {
+                    activation_token: None,
+                });
             }
         }));
 
         let evt_tx_menu = evt_tx.clone();
         let active_for_menu = Arc::clone(&active_for_init);
+        let primary_action_for_menu = Arc::clone(&primary_action_is_hide);
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             if !active_for_menu.load(Ordering::Acquire) {
                 return;
             }
-            if event.id == toggle_id {
-                let _ = evt_tx_menu.try_send(DesktopEvent::ToggleWindow);
+            if event.id == primary_id {
+                let evt =
+                    windows_primary_menu_event(primary_action_for_menu.load(Ordering::Acquire));
+                let _ = evt_tx_menu.try_send(evt);
             } else if event.id == quit_id {
                 let _ = evt_tx_menu.try_send(DesktopEvent::QuitRequested);
             }
@@ -149,6 +175,10 @@ pub fn start_windows_host(
 
         Some(Box::new(WindowsForegroundTray {
             tray_icon,
+            primary_item,
+            primary_action_is_hide,
+            window_visible: initial.window_visible,
+            can_hide_to_tray: initial.can_hide_to_tray,
             active: active_for_init,
         }) as Box<dyn ForegroundTray>)
     });
@@ -158,9 +188,10 @@ pub fn start_windows_host(
         let mut media_host = DesktopMediaHost::new(evt_tx_media);
         while let Ok(cmd) = endpoints.cmd_rx.recv_async().await {
             match cmd {
-                // Tooltip & unread-dot updates are applied synchronously on GPUI's foreground
-                // thread by `ForegroundTraySlot` (the `TrayIcon` is `!Send`), which never forwards
-                // them here while a foreground tray is installed.
+                // Tooltip, unread-dot, and dynamic primary menu item updates are applied
+                // synchronously on GPUI's foreground thread by `ForegroundTraySlot` (the
+                // `TrayIcon` is `!Send`), which never forwards them here while a foreground tray
+                // is installed.
                 DesktopCommand::UpdateTray { .. } => {}
                 DesktopCommand::SendNotification {
                     room_name,
@@ -252,6 +283,16 @@ pub fn start_windows_host(
     (bridge, Some(init_fn), cmd_handle)
 }
 
+fn windows_primary_menu_event(primary_action_is_hide: bool) -> DesktopEvent {
+    if primary_action_is_hide {
+        DesktopEvent::HideWindow
+    } else {
+        DesktopEvent::ShowWindow {
+            activation_token: None,
+        }
+    }
+}
+
 fn format_notification_title(sender: &str, room_name: &str) -> String {
     let trimmed_sender = sender.trim();
     let display_sender = if let Some(rest) = trimmed_sender.strip_prefix('@') {
@@ -264,5 +305,31 @@ fn format_notification_title(sender: &str, room_name: &str) -> String {
         display_sender.to_owned()
     } else {
         format!("{display_sender} in #{clean_room}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratrix_ui::{DesktopEvent, TrayPrimaryAction};
+
+    use super::windows_primary_menu_event;
+
+    #[test]
+    fn windows_primary_menu_event_matches_dynamic_hide_flag() {
+        assert_eq!(
+            TrayPrimaryAction::from_state(true, true).label(),
+            "Hide to Tray"
+        );
+        assert_eq!(windows_primary_menu_event(true), DesktopEvent::HideWindow);
+        assert_eq!(
+            TrayPrimaryAction::from_state(false, true).label(),
+            "Show Ratrix"
+        );
+        assert_eq!(
+            windows_primary_menu_event(false),
+            DesktopEvent::ShowWindow {
+                activation_token: None
+            }
+        );
     }
 }

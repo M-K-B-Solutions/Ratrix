@@ -1,6 +1,6 @@
-# RATRIX PATCH: gpui_platform_linux — Cap the background `Worker` pool at 4 threads
+# RATRIX PATCH: gpui_platform_linux — Worker Pool Cap & External Wayland Activation Token
 
-Vendored for Ratrix P02 Step D-2 (idle footprint). Wired in the workspace `Cargo.toml` via `[patch.crates-io]`.
+Vendored for Ratrix P02 Step D-2 (idle footprint) and KDE Plasma Wayland tray activation. Wired in the workspace `Cargo.toml` via `[patch.crates-io]`.
 
 | | |
 |---|---|
@@ -14,39 +14,56 @@ Everything else is byte-identical to the published crate, including the normaliz
 
 ## Why
 
-Upstream `LinuxDispatcher` spawns one `Worker-N` thread per logical CPU (12 on the dev machine). GPUI's
-background executor is mostly idle in Ratrix; each extra worker only costs a stack and scheduler bookkeeping.
+1. **Worker pool cap (P02 D-2):** Upstream `LinuxDispatcher` spawns one `Worker-N` thread per logical CPU (12 on the dev machine). GPUI's background executor is mostly idle in Ratrix; each extra worker only costs a stack and scheduler bookkeeping.
+2. **External `xdg_activation_v1` token handoff (KDE Plasma Wayland):** Upstream `WaylandClient` only reads `XDG_ACTIVATION_TOKEN` once at process startup, and `WaylandWindow::activate()` self-mints a token without a fresh compositor serial when no GPUI window has focus—causing KWin to flash "demands attention" instead of raising/focusing a tray-restored window. Passing the compositor-issued token from `ksni::current_xdg_activation_token()` through a thread-safe `Mutex<Option<String>>` avoids `std::env::set_var` and lets KWin focus both newly reopened and existing minimized/unfocused windows.
 
 ## What changed
 
-- Worker count is `available_parallelism.clamp(2, 4)` (`unknown -> 2`). Upstream's floor of 2
-  (`MIN_THREADS`) is kept so one long-running task cannot stall all background work on a one-CPU machine.
-- The `Timer` thread and main-thread dispatch are unchanged.
+- **Worker pool cap:** Worker count is `available_parallelism.clamp(2, 4)` (`unknown -> 2`). Upstream's floor of 2 (`MIN_THREADS`) is kept so one long-running task cannot stall all background work on a one-CPU machine. The `Timer` thread and main-thread dispatch are unchanged.
+- **External Wayland activation token:** `set_pending_activation_token(Option<String>)` stores a one-shot external `xdg_activation_v1` token in a `Mutex<Option<String>>`. Both `WaylandClientState::consume_startup_activation_token()` (called by `WaylandClient::open_window()`) and `WaylandWindow::activate()` consume it first and call `xdg_activation_v1::activate(token, &surface)` directly.
 
 Files:
 - `src/linux/worker_pool.rs` (new, Ratrix-authored, dependency-free; its unit tests run via `tests/gpui_vendor_patches.rs`)
+- `src/linux/activation_token.rs` (new, Ratrix-authored, dependency-free; its unit tests run via `tests/gpui_vendor_patches.rs`)
+- `src/gpui_platform_linux.rs` (modified — re-exports `set_pending_activation_token`)
 - `src/linux.rs` (modified)
 - `src/linux/dispatcher.rs` (modified)
+- `src/linux/wayland/client.rs` (modified)
+- `src/linux/wayland/window.rs` (modified)
 
 ## Tests
 
 This crate is excluded from the workspace and upstream's own test modules need Zed's GPUI `test-support`
-setup, so `cargo test -p gpui_platform_linux` cannot run here. The patch logic lives in the dependency-free file listed
-above, which `tests/gpui_vendor_patches.rs` compiles unchanged; it runs in `cargo test --workspace`.
+setup, so `cargo test -p gpui_platform_linux` cannot run here. The patch logic lives in the dependency-free files listed
+above, which `tests/gpui_vendor_patches.rs` compiles unchanged alongside source-guard tests; it runs in `cargo test --workspace`.
 
 ## Upgrading GPUI
 
 1. Copy the new release from `~/.cargo/registry/src/*/gpui_platform_linux-<ver>/`, remove the four files above.
 2. Re-add the new file(s) unchanged and re-apply the diff below (all hunks are marked `RATRIX PATCH`).
-3. If upstream gained an equivalent option, drop this patch and the `[patch.crates-io]` entry instead.
+3. If upstream gained an equivalent option, drop that hunk (or the whole patch + `[patch.crates-io]` entry).
 4. Verify with `cargo test -p ratrix-integration-tests --test gpui_vendor_patches --locked`.
 
 ## Diff against upstream (modified files)
 
 ```diff
+--- a/src/gpui_platform_linux.rs
++++ b/src/gpui_platform_linux.rs
+@@ -1,4 +1,5 @@
+ #![cfg(any(target_os = "linux", target_os = "freebsd"))]
+ mod linux;
+ 
+-pub use linux::{current_platform, linux_platform};
++// RATRIX PATCH: re-export thread-safe external xdg_activation_v1 token handoff.
++pub use linux::{current_platform, linux_platform, set_pending_activation_token};
 --- a/src/linux.rs
 +++ b/src/linux.rs
-@@ -10,6 +10,7 @@
+@@ -1,3 +1,4 @@
++mod activation_token; // RATRIX PATCH: thread-safe external xdg_activation_v1 token handoff.
+ mod dispatcher;
+ mod display_connection;
+ mod headless;
+@@ -10,12 +11,14 @@
  mod text_system;
  #[cfg(feature = "wayland")]
  mod wayland;
@@ -54,6 +71,11 @@ above, which `tests/gpui_vendor_patches.rs` compiles unchanged; it runs in `carg
  #[cfg(feature = "x11")]
  mod x11;
  
+ #[cfg(any(feature = "wayland", feature = "x11"))]
+ mod xdg_desktop_portal;
+ 
++pub use activation_token::{set_pending_activation_token, take_pending_activation_token};
+ pub use dispatcher::*;
 --- a/src/linux/dispatcher.rs
 +++ b/src/linux/dispatcher.rs
 @@ -25,13 +25,13 @@
@@ -74,4 +96,44 @@ above, which `tests/gpui_vendor_patches.rs` compiles unchanged; it runs in `carg
  
          let mut background_threads = (0..thread_count)
              .map(|i| {
+--- a/src/linux/wayland/client.rs
++++ b/src/linux/wayland/client.rs
+@@ -561,8 +561,12 @@
+ 
+ impl WaylandClientState {
+     fn consume_startup_activation_token(&mut self, surface: &wl_surface::WlSurface) {
+-        let Some(startup_activation_token) = self.startup_activation_token.take() else {
++        // RATRIX PATCH: consume a freshly staged external xdg_activation_v1 token (e.g. from
++        // SNI tray activation) ahead of any startup token so KWin focuses reopened windows.
++        let activation_token = crate::linux::take_pending_activation_token()
++            .or_else(|| self.startup_activation_token.take());
++        let Some(activation_token) = activation_token else {
+             return;
+         };
+         let Some(activation) = self.globals.activation.as_ref() else {
+             return;
+         };
+-        activation.activate(startup_activation_token, surface);
++        activation.activate(activation_token, surface);
+     }
+ }
+--- a/src/linux/wayland/window.rs
++++ b/src/linux/wayland/window.rs
+@@ -1910,9 +1910,16 @@
+     fn activate(&self) {
+         let state = self.borrow();
+-        if let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
+-        {
+-            let token = activation.get_activation_token(
++        if let Some(activation) = &state.globals.activation {
++            // RATRIX PATCH: if an external xdg_activation_v1 token (e.g. from SNI tray
++            // activation) was staged, activate directly with it so KWin raises/focuses the
++            // window instead of flashing demands-attention.
++            if let Some(external_token) = crate::linux::take_pending_activation_token() {
++                activation.activate(external_token, &state.surface);
++                return;
++            }
++            if let Some(app_id) = state.app_id.clone() {
++                let token = activation.get_activation_token(
+                 ...
 ```

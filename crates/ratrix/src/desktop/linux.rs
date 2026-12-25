@@ -5,6 +5,7 @@ use std::time::Duration;
 use ksni::{menu::StandardItem, Icon, MenuItem, Tray, TrayMethods};
 use ratrix_ui::{
     create_desktop_bridge, DesktopBridge, DesktopCommand, DesktopEvent, ForegroundTrayInit,
+    TrayPrimaryAction,
 };
 
 use crate::desktop::{
@@ -20,7 +21,14 @@ struct RatrixLinuxTray {
     tooltip: String,
     unread_count: u32,
     window_visible: bool,
+    can_hide_to_tray: bool,
     logged_in: bool,
+}
+
+impl RatrixLinuxTray {
+    fn primary_action(&self) -> TrayPrimaryAction {
+        TrayPrimaryAction::from_state(self.window_visible, self.can_hide_to_tray)
+    }
 }
 
 impl Tray for RatrixLinuxTray {
@@ -41,15 +49,14 @@ impl Tray for RatrixLinuxTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        let _ = self.evt_tx.try_send(DesktopEvent::ToggleWindow);
+        let activation_token = ksni::current_xdg_activation_token();
+        let _ = self
+            .evt_tx
+            .try_send(DesktopEvent::ShowWindow { activation_token });
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let toggle_label = if self.window_visible {
-            "Hide Ratrix"
-        } else {
-            "Show Ratrix"
-        };
+        let primary_label = self.primary_action().label();
         let status_label = if self.logged_in {
             if self.unread_count > 0 {
                 format!("{} ({} unread)", self.tooltip, self.unread_count)
@@ -68,9 +75,15 @@ impl Tray for RatrixLinuxTray {
             }
             .into(),
             StandardItem {
-                label: toggle_label.to_owned(),
+                label: primary_label.to_owned(),
                 activate: Box::new(|this: &mut Self| {
-                    let _ = this.evt_tx.try_send(DesktopEvent::ToggleWindow);
+                    let event = match this.primary_action() {
+                        TrayPrimaryAction::Show => DesktopEvent::ShowWindow {
+                            activation_token: ksni::current_xdg_activation_token(),
+                        },
+                        TrayPrimaryAction::HideToTray => DesktopEvent::HideWindow,
+                    };
+                    let _ = this.evt_tx.try_send(event);
                 }),
                 ..Default::default()
             }
@@ -102,6 +115,7 @@ pub fn start_linux_host(
             tooltip: "Ratrix".to_owned(),
             unread_count: 0,
             window_visible: true,
+            can_hide_to_tray: false,
             logged_in: false,
         };
         match tokio::time::timeout(Duration::from_secs(2), probe_tray.spawn()).await {
@@ -138,6 +152,7 @@ pub fn start_linux_host(
                 tooltip: "Ratrix".to_owned(),
                 unread_count: 0,
                 window_visible: true,
+                can_hide_to_tray: false,
                 logged_in: false,
             };
             match tokio::time::timeout(Duration::from_secs(2), tray.spawn()).await {
@@ -166,6 +181,7 @@ pub fn start_linux_host(
                     tooltip,
                     unread_count,
                     window_visible,
+                    can_hide_to_tray,
                     logged_in,
                 } => {
                     if let Some(ref h) = tray_handle {
@@ -175,6 +191,7 @@ pub fn start_linux_host(
                                 t.tooltip = tooltip;
                                 t.unread_count = unread_count;
                                 t.window_visible = window_visible;
+                                t.can_hide_to_tray = can_hide_to_tray;
                                 t.logged_in = logged_in;
                             }),
                         )
@@ -302,7 +319,10 @@ fn format_notification_title(sender: &str, room_name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_notification_title;
+    use ksni::{MenuItem, Tray};
+    use ratrix_ui::DesktopEvent;
+
+    use super::{format_notification_title, RatrixLinuxTray};
 
     #[test]
     fn dm_notification_omits_hash_prefix_and_raw_mxid() {
@@ -313,5 +333,83 @@ mod tests {
             "Alice in #general"
         );
         assert_eq!(format_notification_title("@bob:hs", "#dev"), "bob in #dev");
+    }
+
+    #[test]
+    fn linux_tray_left_click_emits_show_window_and_menu_syncs_with_visibility() {
+        let (evt_tx, evt_rx) = flume::bounded(8);
+        let mut tray = RatrixLinuxTray {
+            evt_tx,
+            tooltip: "Ratrix (@alice:hs) E2EE".to_owned(),
+            unread_count: 0,
+            window_visible: true,
+            can_hide_to_tray: true,
+            logged_in: true,
+        };
+
+        // Left-click always emits ShowWindow (never hides even when visible & can_hide_to_tray).
+        tray.activate(0, 0);
+        assert_eq!(
+            evt_rx.try_recv(),
+            Ok(DesktopEvent::ShowWindow {
+                activation_token: None
+            })
+        );
+
+        // Visible + hide-to-tray enabled -> primary menu item is "Hide to Tray" -> HideWindow.
+        let menu = tray.menu();
+        match &menu[1] {
+            MenuItem::Standard(item) => {
+                assert_eq!(item.label, "Hide to Tray");
+                (item.activate)(&mut tray);
+            }
+            _ => panic!("expected primary StandardItem"),
+        }
+        assert_eq!(evt_rx.try_recv(), Ok(DesktopEvent::HideWindow));
+
+        // Hidden in tray -> primary menu item switches to "Show Ratrix" -> ShowWindow.
+        tray.window_visible = false;
+        let menu = tray.menu();
+        match &menu[1] {
+            MenuItem::Standard(item) => {
+                assert_eq!(item.label, "Show Ratrix");
+                (item.activate)(&mut tray);
+            }
+            _ => panic!("expected primary StandardItem"),
+        }
+        assert_eq!(
+            evt_rx.try_recv(),
+            Ok(DesktopEvent::ShowWindow {
+                activation_token: None
+            })
+        );
+
+        // Visible with minimize_to_tray disabled -> primary item is "Show Ratrix" (never hides).
+        tray.window_visible = true;
+        tray.can_hide_to_tray = false;
+        let menu = tray.menu();
+        match &menu[1] {
+            MenuItem::Standard(item) => {
+                assert_eq!(item.label, "Show Ratrix");
+                (item.activate)(&mut tray);
+            }
+            _ => panic!("expected primary StandardItem"),
+        }
+        assert_eq!(
+            evt_rx.try_recv(),
+            Ok(DesktopEvent::ShowWindow {
+                activation_token: None
+            })
+        );
+
+        // Quit Ratrix item emits QuitRequested.
+        match &menu[3] {
+            MenuItem::Standard(item) => {
+                assert_eq!(item.label, "Quit Ratrix");
+                (item.activate)(&mut tray);
+            }
+            _ => panic!("expected quit StandardItem"),
+        }
+        assert_eq!(evt_rx.try_recv(), Ok(DesktopEvent::QuitRequested));
     }
 }
