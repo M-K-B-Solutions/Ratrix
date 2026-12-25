@@ -1,12 +1,13 @@
 use std::{future::Future, pin::Pin};
 
 use ratrix_media::{
-    encoder_tradeoff_description, software_fallback_encoder, AppAudioCaptureSource, AppAudioTarget,
-    AudioDeviceChangeEvent, AudioDeviceChangeKind, AudioDeviceDirection, AudioDeviceInfo,
-    DecodedSoundClip, EncoderBackend, EncoderCapability, GpuClass, GpuInfo, GpuVendor,
-    HardwareCapabilities, MediaError, PixelFormat, PlatformAppAudioCapture, PttShortcutSpec,
-    RawVideoFrame, VideoCodec,
+    encoder_tradeoff_description, software_fallback_encoder, AudioDeviceChangeEvent,
+    AudioDeviceChangeKind, AudioDeviceDirection, AudioDeviceInfo, DecodedSoundClip, EncoderBackend,
+    EncoderCapability, GpuClass, GpuInfo, GpuVendor, HardwareCapabilities, MediaError, PixelFormat,
+    PttShortcutSpec, RawVideoFrame, VideoCodec,
 };
+#[cfg(target_os = "linux")]
+use ratrix_media::{AppAudioCaptureSource, AppAudioTarget, PlatformAppAudioCapture};
 use ratrix_rtc::{
     reconcile_hardware_with_runtime_encoders, CallE2eeStatus, CallTelemetry, ParticipantAudioState,
     ParticipantState, RtcState, VoiceProfile,
@@ -23,6 +24,8 @@ use super::*;
 #[cfg(target_os = "windows")]
 #[test]
 fn audio_device_merge_marks_only_the_probed_default_on_windows() {
+    use super::audio_and_ptt::merge_audio_device_lists;
+
     let dev = |name: &str, is_default: bool| AudioDeviceInfo {
         name: name.to_owned(),
         direction: AudioDeviceDirection::Output,

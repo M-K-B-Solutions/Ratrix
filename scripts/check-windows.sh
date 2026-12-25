@@ -69,7 +69,7 @@ fi
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 run_xwin() {
-    cargo xwin "${subcommand}" --target "${TARGET}" --locked "$@" "${lint_args[@]}"
+    cargo xwin "${subcommand}" --target "${TARGET}" --all-targets --locked "$@" "${lint_args[@]}"
 }
 
 echo "==> Stage 1/2: library crates (cargo xwin ${subcommand}, ${TARGET})"
@@ -77,12 +77,12 @@ echo "==> Stage 1/2: library crates (cargo xwin ${subcommand}, ${TARGET})"
 run_xwin -p ratrix-core -p ratrix-media -p ratrix-rtc -p ratrix-theme -p ratrix-ui
 echo "==> Stage 1/2 passed"
 
-echo "==> Stage 2/2: ratrix binary crate (cargo xwin ${subcommand}, ${TARGET})"
+echo "==> Stage 2/2: ratrix binary crate and integration tests (cargo xwin ${subcommand}, ${TARGET})"
 log="$(mktemp)"
 trap 'rm -f "${log}"' EXIT
 
 status=0
-run_xwin -p ratrix 2>&1 | tee "${log}" || status=$?
+run_xwin -p ratrix -p ratrix-integration-tests 2>&1 | tee "${log}" || status=$?
 
 if ((status == 0)); then
     echo "==> Stage 2/2 passed"
