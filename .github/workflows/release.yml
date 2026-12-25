@@ -198,14 +198,16 @@ jobs:
             dist \
             "${APPDIR}/usr/bin" \
             "${APPDIR}/usr/lib" \
+            "${APPDIR}/usr/lib/fallback/pipewire" \
+            "${APPDIR}/usr/lib/fallback/asound" \
             "${APPDIR}/usr/share/applications" \
             "${APPDIR}/usr/share/icons/hicolor/scalable/apps"
 
           install -m 0755 target/release/ratrix "${APPDIR}/usr/bin/ratrix"
 
           # Bundle XKB keymap/X11 shared libraries that minimal AppImage hosts may omit,
-          # while leaving glibc, C++ runtime, Vulkan/Mesa/NVIDIA, PipeWire, DBus, and ALSA
-          # to the host so GPU drivers and audio/IPC ABIs continue to work.
+          # while leaving glibc, C++ runtime, Vulkan/Mesa/NVIDIA, and DBus to the host so GPU
+          # drivers and IPC ABIs continue to work.
           for soname in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
             libpath="$(ldd target/release/ratrix | awk -v name="${soname}" '$1 == name && $2 == "=>" && $3 != "not" { print $3; exit }')"
             if [[ -z "${libpath}" || ! -f "${libpath}" ]]; then
@@ -215,6 +217,25 @@ jobs:
             fi
             cp -L "${libpath}" "${APPDIR}/usr/lib/${soname}"
             chmod 0644 "${APPDIR}/usr/lib/${soname}"
+          done
+
+          # Bundle PipeWire and ALSA into isolated fallback directories (NEVER ${APPDIR}/usr/lib)
+          # so AppRun appends them only when the host lacks them, avoiding shadowing host
+          # PipeWire 1.x or ALSA/pipewire-alsa plugins on real desktops.
+          for entry in \
+            "libpipewire-0.3.so.0:fallback/pipewire" \
+            "libasound.so.2:fallback/asound"
+          do
+            soname="${entry%%:*}"
+            subdir="${entry#*:}"
+            libpath="$(ldd target/release/ratrix | awk -v name="${soname}" '$1 == name && $2 == "=>" && $3 != "not" { print $3; exit }')"
+            if [[ -z "${libpath}" || ! -f "${libpath}" ]]; then
+              echo "ERROR: Required fallback shared library ${soname} not resolved by ldd" >&2
+              ldd target/release/ratrix >&2
+              exit 1
+            fi
+            cp -L "${libpath}" "${APPDIR}/usr/lib/${subdir}/${soname}"
+            chmod 0644 "${APPDIR}/usr/lib/${subdir}/${soname}"
           done
 
           install -m 0644 assets/linux/dev.ratrix.Ratrix.desktop "${APPDIR}/dev.ratrix.Ratrix.desktop"
@@ -231,7 +252,45 @@ jobs:
           #!/bin/sh
           set -eu
           APPDIR="${APPDIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}"
-          export LD_LIBRARY_PATH="${APPDIR}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+
+          has_host_lib() {
+            libname="$1"
+            for dir in \
+              /usr/lib/x86_64-linux-gnu \
+              /lib/x86_64-linux-gnu \
+              /usr/lib64 \
+              /lib64 \
+              /usr/lib \
+              /lib
+            do
+              if [ -e "${dir}/${libname}" ]; then
+                return 0
+              fi
+            done
+
+            for ldcfg in ldconfig /sbin/ldconfig /usr/sbin/ldconfig; do
+              if [ "${ldcfg}" = "ldconfig" ]; then
+                command -v ldconfig >/dev/null 2>&1 || continue
+              else
+                [ -x "${ldcfg}" ] || continue
+              fi
+              if "${ldcfg}" -p 2>/dev/null | awk -v name="${libname}" '$1 == name && $2 ~ /x86-64/ { found = 1 } END { exit !found }'; then
+                return 0
+              fi
+            done
+
+            return 1
+          }
+
+          LD_LIBRARY_PATH="${APPDIR}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+          if ! has_host_lib libpipewire-0.3.so.0; then
+            LD_LIBRARY_PATH="${LD_LIBRARY_PATH}:${APPDIR}/usr/lib/fallback/pipewire"
+          fi
+          if ! has_host_lib libasound.so.2; then
+            LD_LIBRARY_PATH="${LD_LIBRARY_PATH}:${APPDIR}/usr/lib/fallback/asound"
+          fi
+          export LD_LIBRARY_PATH
+
           exec "$APPDIR/usr/bin/ratrix" "$@"
           EOF
           chmod +x "${APPDIR}/AppRun"
@@ -261,6 +320,29 @@ jobs:
             test -f squashfs-root/usr/lib/libxkbcommon-x11.so.0
             test -f squashfs-root/usr/lib/libxkbcommon.so.0
             test -f squashfs-root/usr/lib/libxcb-xkb.so.1
+            test -f squashfs-root/usr/lib/fallback/pipewire/libpipewire-0.3.so.0
+            test -f squashfs-root/usr/lib/fallback/asound/libasound.so.2
+            test ! -e squashfs-root/usr/lib/libpipewire-0.3.so.0
+            test ! -e squashfs-root/usr/lib/libasound.so.2
+            sh -n squashfs-root/AppRun
+            for fallback_so in \
+              squashfs-root/usr/lib/fallback/pipewire/libpipewire-0.3.so.0 \
+              squashfs-root/usr/lib/fallback/asound/libasound.so.2
+            do
+              FB_LDD="$(ldd "${fallback_so}")"
+              echo "=== ldd ${fallback_so} ==="
+              echo "${FB_LDD}"
+              if printf '%s\n' "${FB_LDD}" | grep -q 'not found'; then
+                echo "ERROR: Fallback library ${fallback_so} has unresolved dependencies" >&2
+                exit 1
+              fi
+              UNEXPECTED_DEPS="$(printf '%s\n' "${FB_LDD}" | awk '{ print $1 }' | grep -Ev '^(linux-vdso\.so\.1|libc\.so\.6|libm\.so\.6|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|libgcc_s\.so\.1|libstdc\+\+\.so\.6|(.*/)?ld-linux-x86-64\.so\.2)$' || true)"
+              if [[ -n "${UNEXPECTED_DEPS}" ]]; then
+                echo "ERROR: Fallback library ${fallback_so} pulls unexpected non-base dependencies:" >&2
+                echo "${UNEXPECTED_DEPS}" >&2
+                exit 1
+              fi
+            done
             LDD_OUT="$(LD_LIBRARY_PATH="${CHECK_DIR}/squashfs-root/usr/lib" ldd squashfs-root/usr/bin/ratrix)"
             echo "${LDD_OUT}"
             if printf '%s\n' "${LDD_OUT}" | grep -q 'not found'; then
