@@ -1,15 +1,16 @@
 //! Sharp `0px` monochrome Invite People modal for Spaces with in-memory friend/contact search
 //! and direct manual `@user:server` MXID fallback.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{
     div, prelude::*, px, AnyElement, App, Context, Entity, Focusable, FontWeight, MouseButton,
     SharedString, Window,
 };
 use ratrix_core::{
-    validate_matrix_user_id, AppState, CoreCommand, RoomMemberMembership, RoomMembersSnapshot,
-    SpaceInviteCandidate, SpaceInviteCandidateSource,
+    validate_matrix_user_id, AppState, CoreCommand, RoomItem, RoomJoinRuleMode, RoomKind,
+    RoomMemberMembership, RoomMembersSnapshot, SpaceCascadeReport, SpaceInviteCandidate,
+    SpaceInviteCandidateSource,
 };
 use ratrix_theme::{palette, spacing, typography, SemanticHue};
 
@@ -17,8 +18,8 @@ use crate::{
     components::text_input::MonoTextInput,
     shell::RatrixShell,
     style::{
-        modal_scrim_bg, mono_avatar_tile, mono_cta_button, mono_hairline_h, mono_modal_header,
-        mono_rgb, mono_section_overline, semantic_badge,
+        modal_scrim_bg, mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_hairline_h,
+        mono_modal_header, mono_rgb, mono_section_overline, mono_toggle_button, semantic_badge,
     },
     timeline_state::derive_monogram_initials,
 };
@@ -91,13 +92,96 @@ pub fn resolve_space_invite_manual_mxid(
     Some(normalized)
 }
 
+/// Explicit feedback explaining why a manual `@user:server` query in the Space Invite modal
+/// cannot be invited directly (self-invite, already joined/invited, ignored, or malformed).
+pub fn diagnose_space_invite_manual_query(
+    state: &AppState,
+    space_id: &str,
+    query: &str,
+) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match validate_matrix_user_id(trimmed) {
+        Ok(normalized) => {
+            if state
+                .auth
+                .user_id()
+                .is_some_and(|uid| uid.trim().eq_ignore_ascii_case(&normalized))
+            {
+                return Some("You cannot invite yourself to this Space.".to_owned());
+            }
+            if state
+                .ignored_users
+                .iter()
+                .any(|uid| uid.trim().eq_ignore_ascii_case(&normalized))
+            {
+                return Some("This user is currently ignored.".to_owned());
+            }
+            if let Some(snap) = state.room_members_for(space_id) {
+                if let Some(member) = snap
+                    .members
+                    .iter()
+                    .find(|m| m.user_id.trim().eq_ignore_ascii_case(&normalized))
+                {
+                    return Some(match member.membership {
+                        RoomMemberMembership::Joined => {
+                            format!("{} is already a member of this Space.", member.user_id)
+                        }
+                        RoomMemberMembership::Invited => {
+                            format!("{} is already invited to this Space.", member.user_id)
+                        }
+                    });
+                }
+            }
+            None
+        }
+        Err(err) => {
+            if trimmed.starts_with('@') || trimmed.contains(':') {
+                Some(err)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Collects joined non-DM child channels belonging to `space_id` that can optionally be included
+/// when inviting someone to the Space (especially invite-only / encrypted channels).
+pub fn collect_space_invite_child_channels<'a>(
+    state: &'a AppState,
+    space_id: &str,
+) -> Vec<&'a RoomItem> {
+    let space = state.spaces.iter().find(|s| s.id == space_id);
+    let mut rooms: Vec<&'a RoomItem> = state
+        .rooms
+        .iter()
+        .filter(|r| {
+            !r.is_direct
+                && !r.is_invited
+                && (r.space_id == space_id
+                    || space.is_some_and(|s| s.child_room_ids.iter().any(|id| id == &r.id)))
+        })
+        .collect();
+    rooms.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    rooms
+}
+
 /// Pure, GPUI-free state transitions for the Space Invite modal.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SpaceInviteModalState {
     pub space_id: String,
     pub space_name: String,
+    pub selected_child_room_ids: BTreeSet<String>,
     pub tracked_invites: BTreeMap<String, SpaceInviteFeedback>,
     pub error: Option<String>,
+    pub cascade_report: Option<SpaceCascadeReport>,
     awaiting_error_clear: bool,
 }
 
@@ -106,8 +190,10 @@ impl SpaceInviteModalState {
     pub fn reset(&mut self) {
         self.space_id.clear();
         self.space_name.clear();
+        self.selected_child_room_ids.clear();
         self.tracked_invites.clear();
         self.error = None;
+        self.cascade_report = None;
         self.awaiting_error_clear = false;
     }
 
@@ -121,10 +207,39 @@ impl SpaceInviteModalState {
     ) -> bool {
         self.space_id = space_id;
         self.space_name = space_name;
+        self.selected_child_room_ids.clear();
         self.tracked_invites.clear();
         self.error = None;
+        self.cascade_report = None;
         self.awaiting_error_clear = false;
         !has_cached_members
+    }
+
+    /// Toggles inclusion of `child_room_id` when sending Space invites.
+    pub fn toggle_child_room(&mut self, child_room_id: &str) {
+        let trimmed = child_room_id.trim();
+        if trimmed.is_empty() || trimmed == self.space_id {
+            return;
+        }
+        if !self.selected_child_room_ids.remove(trimmed) {
+            self.selected_child_room_ids.insert(trimmed.to_owned());
+        }
+    }
+
+    /// Selects all provided child room IDs for simultaneous invite.
+    pub fn select_all_child_rooms(&mut self, room_ids: impl IntoIterator<Item = String>) {
+        self.selected_child_room_ids.clear();
+        for id in room_ids {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && trimmed != self.space_id {
+                self.selected_child_room_ids.insert(trimmed.to_owned());
+            }
+        }
+    }
+
+    /// Clears all selected child rooms (Space-only invite mode).
+    pub fn clear_child_rooms(&mut self) {
+        self.selected_child_room_ids.clear();
     }
 
     /// Returns the tracked invite feedback status for `user_id`, if any.
@@ -134,7 +249,7 @@ impl SpaceInviteModalState {
             .map(|entry| entry.status)
     }
 
-    /// Validates and records a one-click invite attempt, returning `CoreCommand::InviteUserToRoom`
+    /// Validates and records a one-click invite attempt, returning `CoreCommand::InviteUserToSpace`
     /// unless the user is already pending/invited in this modal session or the Space is read-only.
     pub fn prepare_invite(
         &mut self,
@@ -177,17 +292,30 @@ impl SpaceInviteModalState {
             },
         );
         self.error = None;
+        self.cascade_report = None;
         self.awaiting_error_clear = true;
-        Ok(CoreCommand::InviteUserToRoom {
-            room_id: self.space_id.clone(),
+        Ok(CoreCommand::InviteUserToSpace {
+            space_id: self.space_id.clone(),
             user_id,
+            child_room_ids: self.selected_child_room_ids.iter().cloned().collect(),
         })
     }
 
-    /// Reconciles pending invites against updated `AppState` member snapshots and errors.
+    /// Reconciles pending invites against updated `AppState` member snapshots, cascade reports, and errors.
     pub fn reconcile_with_state(&mut self, state: &AppState) {
         if self.space_id.is_empty() {
             return;
+        }
+        if let Some(ref report) = state.last_space_cascade_report {
+            if report.space_id == self.space_id && report.scope == "invite_user_to_space" {
+                let key = report.target_user_id.trim().to_ascii_lowercase();
+                if let Some(entry) = self.tracked_invites.get_mut(&key) {
+                    if entry.status == SpaceInviteUserStatus::Pending {
+                        entry.status = SpaceInviteUserStatus::Invited;
+                    }
+                }
+                self.cascade_report = Some(report.clone());
+            }
         }
         if let Some(snap) = state.room_members_for(&self.space_id) {
             for entry in self.tracked_invites.values_mut() {
@@ -221,7 +349,7 @@ impl SpaceInviteModalState {
         }
     }
 
-    /// Returns feedback rows for users who are `Pending` or `Invited` in this modal session.
+    /// Returns feedback rows for users who are `Invited` in this modal session.
     pub fn invited_feedback_rows(&self) -> Vec<&SpaceInviteFeedback> {
         self.tracked_invites
             .values()
@@ -277,6 +405,16 @@ pub fn render_space_invite_modal(shell: &RatrixShell, cx: &mut Context<RatrixShe
     let members_loading = state.loading_members_room_id.as_deref() == Some(space_id.as_str());
     let candidates = state.known_space_invite_candidates(&space_id, &query);
     let manual_mxid = resolve_space_invite_manual_mxid(state, &space_id, &query, &candidates);
+    let manual_hint = if manual_mxid.is_none() {
+        diagnose_space_invite_manual_query(state, &space_id, &query)
+    } else {
+        None
+    };
+    let child_channels = collect_space_invite_child_channels(state, &space_id);
+    let selected_children = &shell.space_invite_form.logic.selected_child_room_ids;
+    let selected_child_count = selected_children.len();
+    let all_child_ids: Vec<String> = child_channels.iter().map(|r| r.id.clone()).collect();
+    let cascade_report = shell.space_invite_form.logic.cascade_report.clone();
     let invited_rows = shell
         .space_invite_form
         .logic
@@ -372,6 +510,161 @@ pub fn render_space_invite_modal(shell: &RatrixShell, cx: &mut Context<RatrixShe
                         .when_some(manual_mxid, |col, mxid| {
                             let status = shell.space_invite_form.logic.status_for(&mxid);
                             col.child(render_manual_mxid_row(mxid, status, can_invite, cx))
+                        })
+                        .when_some(manual_hint, |col, hint| {
+                            col.child(
+                                div()
+                                    .id("space-invite-manual-hint")
+                                    .pl(px(spacing::SPACE_3))
+                                    .pr(px(spacing::SPACE_2))
+                                    .py(px(spacing::SPACE_1))
+                                    .bg(mono_rgb(palette::BG_BASE))
+                                    .border_l_2()
+                                    .border_color(mono_rgb(palette::BORDER_STRONG))
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                    .child(SharedString::from(hint)),
+                            )
+                        })
+                        .when(can_invite && !child_channels.is_empty(), |col| {
+                            let all_ids_for_select = all_child_ids.clone();
+                            let channel_chips: Vec<AnyElement> = child_channels
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, room)| {
+                                    let is_selected = selected_children.contains(&room.id);
+                                    let rid = room.id.clone();
+                                    let prefix = if room.kind == RoomKind::Voice {
+                                        "◈"
+                                    } else {
+                                        "#"
+                                    };
+                                    let rule_tag = match state
+                                        .room_settings_for(&room.id)
+                                        .map(|s| &s.join_rule)
+                                    {
+                                        Some(RoomJoinRuleMode::Invite) => " [INVITE-ONLY]",
+                                        Some(RoomJoinRuleMode::Restricted { .. }) => "",
+                                        _ if room.is_encrypted => " [E2EE]",
+                                        _ => "",
+                                    };
+                                    let label = format!("{prefix} {}{rule_tag}", room.name);
+                                    mono_toggle_button(
+                                        SharedString::from(format!(
+                                            "space-invite-child-toggle-{idx}"
+                                        )),
+                                        SharedString::from(label),
+                                        is_selected,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.space_invite_form.logic.toggle_child_room(&rid);
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
+                                })
+                                .collect();
+                            col.child(mono_hairline_h()).child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(spacing::SPACE_1))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(spacing::SPACE_2))
+                                            .child(mono_section_overline(if selected_child_count == 0 {
+                                                "INVITE SCOPE · SPACE ONLY"
+                                            } else {
+                                                "INVITE SCOPE · SPACE + SELECTED CHANNELS"
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(spacing::SPACE_1))
+                                                    .child(
+                                                        mono_ghost_button(
+                                                            "space-invite-scope-none",
+                                                            "[SPACE ONLY]",
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.space_invite_form
+                                                                .logic
+                                                                .clear_child_rooms();
+                                                            cx.notify();
+                                                        })),
+                                                    )
+                                                    .child(
+                                                        mono_ghost_button(
+                                                            "space-invite-scope-all",
+                                                            "[+ ALL CHANNELS]",
+                                                        )
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.space_invite_form
+                                                                .logic
+                                                                .select_all_child_rooms(
+                                                                    all_ids_for_select.clone(),
+                                                                );
+                                                            cx.notify();
+                                                        })),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(typography::FONT_UI_SANS)
+                                            .text_size(px(typography::TEXT_2XS))
+                                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                                            .child("Optionally also invite to private/invite-only child channels."),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(spacing::SPACE_1))
+                                            .children(channel_chips),
+                                    ),
+                            )
+                        })
+                        .when_some(cascade_report, |col, report| {
+                            let border_col = if report.has_failures() {
+                                mono_rgb(palette::BORDER_BRIGHT)
+                            } else {
+                                mono_rgb(palette::BORDER_STRONG)
+                            };
+                            col.child(
+                                div()
+                                    .id("space-invite-cascade-report")
+                                    .pl(px(spacing::SPACE_3))
+                                    .pr(px(spacing::SPACE_2))
+                                    .py(px(spacing::SPACE_2))
+                                    .bg(mono_rgb(palette::BG_BASE))
+                                    .border_l_2()
+                                    .border_color(border_col)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(spacing::SPACE_MICRO))
+                                    .child(
+                                        div()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .text_color(mono_rgb(palette::PURE_WHITE))
+                                            .child(SharedString::from(report.summary)),
+                                    )
+                                    .children(report.failed_rooms.into_iter().map(|fail| {
+                                        div()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_2XS))
+                                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                            .child(SharedString::from(format!(
+                                                "Failed in {}: {}",
+                                                fail.room_name, fail.error
+                                            )))
+                                    })),
+                            )
                         })
                         .child(mono_hairline_h())
                         .child(
@@ -715,6 +1008,7 @@ mod tests {
                 invite_level: 0,
                 kick_level: 50,
                 ban_level: 50,
+                ..Default::default()
             }),
         );
 
@@ -763,9 +1057,10 @@ mod tests {
             .expect("invite command");
         assert_eq!(
             cmd,
-            CoreCommand::InviteUserToRoom {
-                room_id: "!space:matrix.org".to_owned(),
+            CoreCommand::InviteUserToSpace {
+                space_id: "!space:matrix.org".to_owned(),
                 user_id: "@alice:matrix.org".to_owned(),
+                child_room_ids: Vec::new(),
             }
         );
         assert_eq!(
@@ -794,6 +1089,7 @@ mod tests {
                 invite_level: 0,
                 kick_level: 50,
                 ban_level: 50,
+                ..Default::default()
             }),
         );
         modal.reconcile_with_state(&state);
@@ -837,5 +1133,91 @@ mod tests {
         };
         assert!(can_invite_to_space(Some(&allowed)));
         assert!(!can_invite_to_space(Some(&denied)));
+    }
+
+    #[test]
+    fn space_invite_diagnostics_child_selection_and_reset_across_spaces() {
+        let mut state = logged_in_state("@me:matrix.org");
+        state.ignored_users = vec!["@ignored:matrix.org".to_owned()];
+        Arc::make_mut(&mut state.room_members).insert(
+            "!sp1:matrix.org".to_owned(),
+            Arc::new(RoomMembersSnapshot {
+                members: vec![
+                    RoomMemberItem {
+                        user_id: "@joined:matrix.org".to_owned(),
+                        display_name: "Joined".to_owned(),
+                        avatar_url: None,
+                        membership: RoomMemberMembership::Joined,
+                        power_level: 0,
+                        role: classify_member_role(0),
+                    },
+                    RoomMemberItem {
+                        user_id: "@invited:matrix.org".to_owned(),
+                        display_name: "Invited".to_owned(),
+                        avatar_url: None,
+                        membership: RoomMemberMembership::Invited,
+                        power_level: 0,
+                        role: classify_member_role(0),
+                    },
+                ],
+                local_power_level: 100,
+                ..Default::default()
+            }),
+        );
+
+        assert!(
+            diagnose_space_invite_manual_query(&state, "!sp1:matrix.org", "@me:matrix.org")
+                .is_some_and(|m| m.contains("yourself"))
+        );
+        assert!(diagnose_space_invite_manual_query(
+            &state,
+            "!sp1:matrix.org",
+            "@joined:matrix.org"
+        )
+        .is_some_and(|m| m.contains("already a member")));
+        assert!(diagnose_space_invite_manual_query(
+            &state,
+            "!sp1:matrix.org",
+            "@invited:matrix.org"
+        )
+        .is_some_and(|m| m.contains("already invited")));
+        assert!(diagnose_space_invite_manual_query(
+            &state,
+            "!sp1:matrix.org",
+            "@ignored:matrix.org"
+        )
+        .is_some_and(|m| m.contains("ignored")));
+        assert!(
+            diagnose_space_invite_manual_query(&state, "!sp1:matrix.org", "@malformed").is_some()
+        );
+        assert!(
+            diagnose_space_invite_manual_query(&state, "!sp1:matrix.org", "@fresh:matrix.org")
+                .is_none()
+        );
+
+        // Child room selection flows into InviteUserToSpace and resets when switching to Space B
+        let mut modal = SpaceInviteModalState::default();
+        modal.open_for_space("!sp1:matrix.org".to_owned(), "Space A".to_owned(), true);
+        modal.toggle_child_room("!c1:matrix.org");
+        modal.toggle_child_room("!c2:matrix.org");
+        let cmd = modal
+            .prepare_invite("@fresh:matrix.org", "Fresh", true)
+            .expect("invite with children");
+        assert_eq!(
+            cmd,
+            CoreCommand::InviteUserToSpace {
+                space_id: "!sp1:matrix.org".to_owned(),
+                user_id: "@fresh:matrix.org".to_owned(),
+                child_room_ids: vec!["!c1:matrix.org".to_owned(), "!c2:matrix.org".to_owned()],
+            }
+        );
+
+        // Switching to Space B clears selected child rooms, tracked invites, and errors
+        modal.error = Some("stale".to_owned());
+        modal.open_for_space("!sp2:matrix.org".to_owned(), "Space B".to_owned(), true);
+        assert!(modal.selected_child_room_ids.is_empty());
+        assert!(modal.tracked_invites.is_empty());
+        assert!(modal.error.is_none());
+        assert!(modal.cascade_report.is_none());
     }
 }

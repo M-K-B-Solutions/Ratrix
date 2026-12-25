@@ -329,6 +329,7 @@ impl MatrixBackend for V030MockBackend {
             invite_level: 50,
             kick_level: 50,
             ban_level: 50,
+            ..Default::default()
         })
     }
 
@@ -1074,6 +1075,7 @@ async fn slice2_space_ordering_7d_fix_retention_and_unified_sidebar() {
             kind: SpaceChannelKind::Text,
             encrypted: true,
             suggested: false,
+            access: ratrix_core::SpaceChannelAccess::SpaceMembers,
         })
         .await
         .unwrap();
@@ -1095,6 +1097,7 @@ async fn slice2_space_ordering_7d_fix_retention_and_unified_sidebar() {
             kind: SpaceChannelKind::Voice,
             encrypted: true,
             suggested: false,
+            access: ratrix_core::SpaceChannelAccess::SpaceMembers,
         })
         .await
         .unwrap();

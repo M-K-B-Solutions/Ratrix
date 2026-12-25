@@ -39,6 +39,16 @@ pub fn validate_create_space_form(
     topic_raw: &str,
     invites_raw: &str,
 ) -> Result<CoreCommand, String> {
+    validate_create_space_form_for_user(name_raw, topic_raw, invites_raw, None)
+}
+
+/// Pure validation for the Create Space form with optional own MXID self-invite guard.
+pub fn validate_create_space_form_for_user(
+    name_raw: &str,
+    topic_raw: &str,
+    invites_raw: &str,
+    own_user_id: Option<&str>,
+) -> Result<CoreCommand, String> {
     let name = name_raw.trim();
     if name.is_empty() {
         return Err("Enter a Space name before creating.".to_owned());
@@ -51,6 +61,14 @@ pub fn validate_create_space_form(
     let topic_trimmed = topic_raw.trim();
     let topic = (!topic_trimmed.is_empty()).then(|| topic_trimmed.to_owned());
     let invite_user_ids = parse_space_invite_input_flexible(invites_raw)?;
+    if let Some(me) = own_user_id {
+        if invite_user_ids
+            .iter()
+            .any(|uid| uid.eq_ignore_ascii_case(me))
+        {
+            return Err("You cannot invite yourself to a Space you are creating.".to_owned());
+        }
+    }
 
     Ok(CoreCommand::CreateSpace {
         name: name.to_owned(),
@@ -1041,5 +1059,17 @@ mod tests {
         assert_eq!(state.tab, AddSpaceModalTab::Create);
         assert!(state.create_error.is_none());
         assert!(state.join_error.is_none());
+    }
+
+    #[test]
+    fn create_space_form_rejects_self_invite() {
+        let err = validate_create_space_form_for_user(
+            "Ops",
+            "",
+            "@alice:matrix.org, @ME:matrix.org",
+            Some("@me:matrix.org"),
+        )
+        .expect_err("self-invite must be rejected");
+        assert!(err.contains("yourself"));
     }
 }

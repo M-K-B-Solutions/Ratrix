@@ -12,8 +12,9 @@ use crate::{
         AccountDeviceItem, AccountProfileSnapshot, HomeserverAuthDiscovery, RecoveryStatusSnapshot,
         RedactedSecret, RoomAliasAction, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot,
         RoomNotificationMode, RoomPinnedSnapshot, RoomSearchResult, RoomSettingsSnapshot,
-        SecretString, SessionMeta, SpaceChannelKind, SpaceChildPreview, SpaceSettingsSnapshot,
-        TimelineEventItem, UserSearchResult,
+        SecretString, SessionMeta, SpaceCascadeReport, SpaceChannelAccess, SpaceChannelKind,
+        SpaceChildPreview, SpaceModerationAction, SpaceSettingsSnapshot, TimelineEventItem,
+        UserSearchResult,
     },
     image_pack::ImagePack,
     protocol::BackendEvent,
@@ -126,6 +127,7 @@ pub struct CreateSpaceChannelRequest {
     pub kind: SpaceChannelKind,
     pub encrypted: bool,
     pub suggested: bool,
+    pub access: SpaceChannelAccess,
 }
 
 #[derive(Debug, Clone)]
@@ -378,6 +380,46 @@ pub trait MatrixBackend: Send + Sync + 'static {
         user_id: &str,
     ) -> impl Future<Output = Result<(), BackendError>> + Send;
 
+    fn invite_user_to_space(
+        &self,
+        space_id: &str,
+        user_id: &str,
+        child_room_ids: &[String],
+    ) -> impl Future<Output = Result<SpaceCascadeReport, BackendError>> + Send {
+        let space_id_owned = space_id.to_owned();
+        let user_id_owned = user_id.to_owned();
+        let children = child_room_ids.to_vec();
+        async move {
+            self.invite_user_to_room(&space_id_owned, &user_id_owned)
+                .await?;
+            let mut succeeded_rooms = Vec::new();
+            let mut failed_rooms = Vec::new();
+            for child_id in children {
+                match self.invite_user_to_room(&child_id, &user_id_owned).await {
+                    Ok(()) => succeeded_rooms.push(child_id),
+                    Err(err) => failed_rooms.push(crate::domain::SpaceCascadeFailure {
+                        room_id: child_id.clone(),
+                        room_name: child_id,
+                        error: err.to_string(),
+                    }),
+                }
+            }
+            Ok(SpaceCascadeReport {
+                scope: "invite_user_to_space".to_owned(),
+                space_id: space_id_owned,
+                target_user_id: user_id_owned,
+                summary: format!(
+                    "Invited to Space ({} child channel(s) invited, {} failed).",
+                    succeeded_rooms.len(),
+                    failed_rooms.len()
+                ),
+                succeeded_rooms,
+                skipped_rooms: Vec::new(),
+                failed_rooms,
+            })
+        }
+    }
+
     fn kick_user(
         &self,
         room_id: &str,
@@ -391,6 +433,94 @@ pub trait MatrixBackend: Send + Sync + 'static {
         user_id: &str,
         reason: Option<String>,
     ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn unban_user(
+        &self,
+        _room_id: &str,
+        _user_id: &str,
+        _reason: Option<String>,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn set_user_power_level(
+        &self,
+        _room_id: &str,
+        _user_id: &str,
+        _power_level: i64,
+        _cascade_child_room_ids: &[String],
+    ) -> impl Future<Output = Result<Option<SpaceCascadeReport>, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn space_moderate_user(
+        &self,
+        space_id: &str,
+        user_id: &str,
+        action: SpaceModerationAction,
+        reason: Option<String>,
+        cascade_child_room_ids: &[String],
+    ) -> impl Future<Output = Result<SpaceCascadeReport, BackendError>> + Send {
+        let space_id_owned = space_id.to_owned();
+        let user_id_owned = user_id.to_owned();
+        let children = cascade_child_room_ids.to_vec();
+        async move {
+            match action {
+                SpaceModerationAction::Kick => {
+                    self.kick_user(&space_id_owned, &user_id_owned, reason.clone())
+                        .await?;
+                }
+                SpaceModerationAction::Ban => {
+                    self.ban_user(&space_id_owned, &user_id_owned, reason.clone())
+                        .await?;
+                }
+                SpaceModerationAction::Unban => {
+                    self.unban_user(&space_id_owned, &user_id_owned, reason.clone())
+                        .await?;
+                }
+            }
+            let mut succeeded_rooms = Vec::new();
+            let mut failed_rooms = Vec::new();
+            for child_id in children {
+                let res = match action {
+                    SpaceModerationAction::Kick => {
+                        self.kick_user(&child_id, &user_id_owned, reason.clone())
+                            .await
+                    }
+                    SpaceModerationAction::Ban => {
+                        self.ban_user(&child_id, &user_id_owned, reason.clone())
+                            .await
+                    }
+                    SpaceModerationAction::Unban => {
+                        self.unban_user(&child_id, &user_id_owned, reason.clone())
+                            .await
+                    }
+                };
+                match res {
+                    Ok(()) => succeeded_rooms.push(child_id),
+                    Err(err) => failed_rooms.push(crate::domain::SpaceCascadeFailure {
+                        room_id: child_id.clone(),
+                        room_name: child_id,
+                        error: err.to_string(),
+                    }),
+                }
+            }
+            Ok(SpaceCascadeReport {
+                scope: "space_moderate_user".to_owned(),
+                space_id: space_id_owned,
+                target_user_id: user_id_owned,
+                summary: format!(
+                    "Applied {:?} to Space ({} child channel(s) updated, {} failed).",
+                    action,
+                    succeeded_rooms.len(),
+                    failed_rooms.len()
+                ),
+                succeeded_rooms,
+                skipped_rooms: Vec::new(),
+                failed_rooms,
+            })
+        }
+    }
 
     fn fetch_room_settings(
         &self,

@@ -18,18 +18,19 @@ use crate::{
         format_user_facing_error, merge_room_search_results, mxid_localpart,
         normalize_user_search_query, parse_matrix_join_target, sanitize_room_drafts,
         search_timeline_messages, should_emit_desktop_notification, sort_account_devices,
-        validate_matrix_user_id, validate_room_alias, validate_room_id,
-        validate_space_avatar_bytes, validate_space_invite_list, AccountDeviceItem,
-        AccountProfileSnapshot, ActiveVerificationState, AuthState, DeliveryState, DmPeerStatus,
-        E2eeBannerState, HomeserverAuthDiscovery, LayoutMode, PendingEdit, PendingInvite,
-        ReactionGroup, RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, ReplyPreview,
-        RoomAliasAction, RoomDraft, RoomItem, RoomJoinRuleMode, RoomKind, RoomMemberMembership,
-        RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomReadState,
-        RoomSearchState, RoomSettingsSnapshot, RoomTimelineState, SecretString, SpaceChildPreview,
-        SpaceItem, SpaceSettingsSnapshot, StickerMeta, SyncLifecycle, SystemSettings,
-        ThreadSummary, TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult,
-        VerificationPhase, VerificationSession, VerificationStage, DEFAULT_USER_SEARCH_LIMIT,
-        MAX_ROOM_DRAFTS, MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
+        validate_assignable_power_level, validate_matrix_user_id, validate_room_alias,
+        validate_room_id, validate_space_avatar_bytes, validate_space_invite_list,
+        AccountDeviceItem, AccountProfileSnapshot, ActiveVerificationState, AuthState,
+        DeliveryState, DmPeerStatus, E2eeBannerState, HomeserverAuthDiscovery, LayoutMode,
+        PendingEdit, PendingInvite, ReactionGroup, RecoveryState, RecoveryStateKind,
+        RecoveryStatusSnapshot, ReplyPreview, RoomAliasAction, RoomDraft, RoomItem,
+        RoomJoinRuleMode, RoomKind, RoomMemberMembership, RoomMembersSnapshot,
+        RoomNotificationMode, RoomPinnedSnapshot, RoomReadState, RoomSearchState,
+        RoomSettingsSnapshot, RoomTimelineState, SecretString, SpaceCascadeReport,
+        SpaceChildPreview, SpaceItem, SpaceModerationAction, SpaceSettingsSnapshot, StickerMeta,
+        SyncLifecycle, SystemSettings, ThreadSummary, TimelineEventItem, TimelinePayload,
+        TypingUser, UserSearchResult, VerificationPhase, VerificationSession, VerificationStage,
+        DEFAULT_USER_SEARCH_LIMIT, MAX_ROOM_DRAFTS, MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
         resolve_packs_for_room, validate_shortcode, ImagePack, ImagePackUsage, ResolvedRoomPacks,
@@ -237,6 +238,8 @@ pub struct AppState {
     pub space_unjoined_rooms: BTreeMap<String, Vec<SpaceChildPreview>>,
     #[serde(default)]
     pub space_settings: Option<SpaceSettingsSnapshot>,
+    #[serde(default)]
+    pub last_space_cascade_report: Option<SpaceCascadeReport>,
     #[serde(with = "crate::arc_serde")]
     pub rooms: Arc<Vec<RoomItem>>,
     #[serde(default)]
@@ -249,6 +252,8 @@ pub struct AppState {
     pub room_settings: Arc<BTreeMap<String, Arc<RoomSettingsSnapshot>>>,
     #[serde(default)]
     pub loading_room_settings_id: Option<String>,
+    #[serde(default)]
+    pub room_settings_last_error: Option<String>,
     #[serde(default)]
     pub pending_invites: Vec<PendingInvite>,
     #[serde(default)]
@@ -363,12 +368,14 @@ impl AppState {
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
             space_settings: None,
+            last_space_cascade_report: None,
             rooms: Arc::new(Vec::new()),
             dm_peer_statuses: BTreeMap::new(),
             room_members: Arc::new(BTreeMap::new()),
             loading_members_room_id: None,
             room_settings: Arc::new(BTreeMap::new()),
             loading_room_settings_id: None,
+            room_settings_last_error: None,
             pending_invites: Vec::new(),
             user_search_query: String::new(),
             user_search_results: Vec::new(),
@@ -600,12 +607,14 @@ impl AppState {
             space_topics: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
             space_settings: None,
+            last_space_cascade_report: None,
             rooms: Arc::new(rooms),
             dm_peer_statuses: BTreeMap::new(),
             room_members: Arc::new(BTreeMap::new()),
             loading_members_room_id: None,
             room_settings: Arc::new(BTreeMap::new()),
             loading_room_settings_id: None,
+            room_settings_last_error: None,
             pending_invites: Vec::new(),
             user_search_query: String::new(),
             user_search_results: Vec::new(),
@@ -1643,6 +1652,17 @@ impl AppState {
                     Ok(ids) => ids,
                     Err(reason) => return self.reject_invalid_input("create_space", reason),
                 };
+                if let Some(me) = self.auth.user_id() {
+                    if validated_invites
+                        .iter()
+                        .any(|uid| uid.eq_ignore_ascii_case(me))
+                    {
+                        return self.reject_invalid_input(
+                            "create_space",
+                            "You cannot invite yourself to a Space you are creating.",
+                        );
+                    }
+                }
                 let normalized_topic = topic.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
                 self.last_error = None;
                 self.set_pending_action_status("Creating space...");
@@ -1921,6 +1941,7 @@ impl AppState {
                 kind,
                 encrypted,
                 suggested,
+                access,
             } => {
                 let trimmed_space_id = space_id.trim().to_owned();
                 if trimmed_space_id.is_empty() || trimmed_space_id == SYNTHETIC_DM_SPACE_ID {
@@ -1949,6 +1970,7 @@ impl AppState {
                         kind,
                         encrypted,
                         suggested,
+                        access,
                     },
                 )
             }
@@ -2340,6 +2362,16 @@ impl AppState {
                 }
                 match validate_matrix_user_id(&user_id) {
                     Ok(normalized) => {
+                        if self
+                            .auth
+                            .user_id()
+                            .is_some_and(|me| me.eq_ignore_ascii_case(&normalized))
+                        {
+                            return self.reject_invalid_input(
+                                "invite_user",
+                                "You cannot invite yourself.",
+                            );
+                        }
                         self.last_error = None;
                         self.set_pending_action_status("Inviting user...");
                         ReduceOutcome::with_effect(
@@ -2352,6 +2384,54 @@ impl AppState {
                     }
                     Err(reason) => self.reject_invalid_input("invite_user", reason),
                 }
+            }
+            CoreCommand::InviteUserToSpace {
+                space_id,
+                user_id,
+                child_room_ids,
+            } => {
+                let trimmed_space_id = space_id.trim().to_owned();
+                if trimmed_space_id.is_empty() || trimmed_space_id == SYNTHETIC_DM_SPACE_ID {
+                    return self.reject_invalid_input(
+                        "invite_user_to_space",
+                        "Select a valid Matrix Space.",
+                    );
+                }
+                let normalized_user = match validate_matrix_user_id(&user_id) {
+                    Ok(valid) => valid,
+                    Err(reason) => {
+                        return self.reject_invalid_input("invite_user_to_space", reason)
+                    }
+                };
+                if self
+                    .auth
+                    .user_id()
+                    .is_some_and(|me| me.eq_ignore_ascii_case(&normalized_user))
+                {
+                    return self.reject_invalid_input(
+                        "invite_user_to_space",
+                        "You cannot invite yourself.",
+                    );
+                }
+                let mut seen = BTreeSet::new();
+                let mut dedup_children = Vec::with_capacity(child_room_ids.len());
+                for raw_cid in child_room_ids {
+                    let cid = raw_cid.trim().to_owned();
+                    if !cid.is_empty() && cid != trimmed_space_id && seen.insert(cid.clone()) {
+                        dedup_children.push(cid);
+                    }
+                }
+                self.last_error = None;
+                self.last_space_cascade_report = None;
+                self.set_pending_action_status("Inviting user to space...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::InviteUserToSpace {
+                        space_id: trimmed_space_id,
+                        user_id: normalized_user,
+                        child_room_ids: dedup_children,
+                    },
+                )
             }
             CoreCommand::KickUser {
                 room_id,
@@ -2387,12 +2467,170 @@ impl AppState {
                     reason,
                 },
             ),
+            CoreCommand::UnbanUser {
+                room_id,
+                user_id,
+                reason,
+            } => self.reduce_moderation_command(
+                "unban_user",
+                "You cannot unban yourself.",
+                "Unbanning user...",
+                room_id,
+                user_id,
+                reason,
+                |room_id, user_id, reason| BackendEffect::UnbanUser {
+                    room_id,
+                    user_id,
+                    reason,
+                },
+            ),
+            CoreCommand::SetUserPowerLevel {
+                room_id,
+                user_id,
+                power_level,
+                cascade_child_room_ids,
+            } => {
+                let trimmed_room_id = room_id.trim().to_owned();
+                if trimmed_room_id.is_empty() || trimmed_room_id == SYNTHETIC_DM_SPACE_ID {
+                    return self.reject_invalid_input(
+                        "set_user_power_level",
+                        "Room or Space ID cannot be empty.",
+                    );
+                }
+                let normalized_user = match validate_matrix_user_id(&user_id) {
+                    Ok(valid) => valid,
+                    Err(reason) => {
+                        self.set_space_settings_error(&trimmed_room_id, reason.clone());
+                        return self.reject_invalid_input("set_user_power_level", reason);
+                    }
+                };
+                if let Err(reason) = validate_assignable_power_level(power_level) {
+                    self.set_space_settings_error(&trimmed_room_id, reason.clone());
+                    return self.reject_invalid_input("set_user_power_level", reason);
+                }
+                if let Some(snap) = self.room_members.get(&trimmed_room_id) {
+                    if let Some(target) = snap
+                        .members
+                        .iter()
+                        .find(|m| m.user_id.eq_ignore_ascii_case(&normalized_user))
+                    {
+                        if let Err(reason) =
+                            snap.can_set_power_level(self.auth.user_id(), target, power_level)
+                        {
+                            self.set_space_settings_error(&trimmed_room_id, reason.clone());
+                            return self.reject_invalid_input("set_user_power_level", reason);
+                        }
+                    } else if !snap.can_edit_power_levels() {
+                        let reason = format!(
+                            "You need power level {} or higher to manage roles.",
+                            snap.power_levels_event_level
+                        );
+                        self.set_space_settings_error(&trimmed_room_id, reason.clone());
+                        return self.reject_invalid_input("set_user_power_level", reason);
+                    }
+                }
+                let mut seen = BTreeSet::new();
+                let mut dedup_children = Vec::with_capacity(cascade_child_room_ids.len());
+                for raw_cid in cascade_child_room_ids {
+                    let cid = raw_cid.trim().to_owned();
+                    if !cid.is_empty() && cid != trimmed_room_id && seen.insert(cid.clone()) {
+                        dedup_children.push(cid);
+                    }
+                }
+                self.last_error = None;
+                self.last_space_cascade_report = None;
+                self.mark_space_settings_busy(&trimmed_room_id);
+                self.set_pending_action_status("Updating power level...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::SetUserPowerLevel {
+                        room_id: trimmed_room_id,
+                        user_id: normalized_user,
+                        power_level,
+                        cascade_child_room_ids: dedup_children,
+                    },
+                )
+            }
+            CoreCommand::SpaceModerateUser {
+                space_id,
+                user_id,
+                action,
+                reason,
+                cascade_child_room_ids,
+            } => {
+                let trimmed_space_id = space_id.trim().to_owned();
+                if trimmed_space_id.is_empty() || trimmed_space_id == SYNTHETIC_DM_SPACE_ID {
+                    return self.reject_invalid_input(
+                        "space_moderate_user",
+                        "Select a valid Matrix Space.",
+                    );
+                }
+                let normalized_user = match validate_matrix_user_id(&user_id) {
+                    Ok(valid) => valid,
+                    Err(err) => {
+                        self.set_space_settings_error(&trimmed_space_id, err.clone());
+                        return self.reject_invalid_input("space_moderate_user", err);
+                    }
+                };
+                if self
+                    .auth
+                    .user_id()
+                    .is_some_and(|me| me.eq_ignore_ascii_case(&normalized_user))
+                {
+                    let err = match action {
+                        SpaceModerationAction::Kick => "You cannot kick yourself from a Space.",
+                        SpaceModerationAction::Ban => "You cannot ban yourself from a Space.",
+                        SpaceModerationAction::Unban => "You cannot unban yourself.",
+                    };
+                    self.set_space_settings_error(&trimmed_space_id, err.to_owned());
+                    return self.reject_invalid_input("space_moderate_user", err);
+                }
+                let clean_reason = reason.and_then(|r| {
+                    let t = r.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                });
+                let mut seen = BTreeSet::new();
+                let mut dedup_children = Vec::with_capacity(cascade_child_room_ids.len());
+                for raw_cid in cascade_child_room_ids {
+                    let cid = raw_cid.trim().to_owned();
+                    if !cid.is_empty() && cid != trimmed_space_id && seen.insert(cid.clone()) {
+                        dedup_children.push(cid);
+                    }
+                }
+                self.last_error = None;
+                self.last_space_cascade_report = None;
+                self.mark_space_settings_busy(&trimmed_space_id);
+                let pending = match action {
+                    SpaceModerationAction::Kick => "Kicking user from space...",
+                    SpaceModerationAction::Ban => "Banning user from space...",
+                    SpaceModerationAction::Unban => "Unbanning user in space...",
+                };
+                self.set_pending_action_status(pending);
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::SpaceModerateUser {
+                        space_id: trimmed_space_id,
+                        user_id: normalized_user,
+                        action,
+                        reason: clean_reason,
+                        cascade_child_room_ids: dedup_children,
+                    },
+                )
+            }
+            CoreCommand::DismissSpaceCascadeReport => {
+                if self.last_space_cascade_report.take().is_some() {
+                    ReduceOutcome::changed()
+                } else {
+                    ReduceOutcome::noop()
+                }
+            }
             CoreCommand::FetchRoomSettings { room_id } => {
                 let trimmed = room_id.trim().to_owned();
                 if trimmed.is_empty() {
                     return ReduceOutcome::noop();
                 }
                 self.loading_room_settings_id = Some(trimmed.clone());
+                self.room_settings_last_error = None;
                 ReduceOutcome::with_effect(
                     true,
                     BackendEffect::FetchRoomSettings { room_id: trimmed },
@@ -4037,12 +4275,15 @@ impl AppState {
                 Arc::make_mut(&mut self.spaces).clear();
                 self.space_topics.clear();
                 self.space_unjoined_rooms.clear();
+                self.space_settings = None;
+                self.last_space_cascade_report = None;
                 Arc::make_mut(&mut self.rooms).clear();
                 self.dm_peer_statuses.clear();
                 Arc::make_mut(&mut self.room_members).clear();
                 self.loading_members_room_id = None;
                 Arc::make_mut(&mut self.room_settings).clear();
                 self.loading_room_settings_id = None;
+                self.room_settings_last_error = None;
                 self.pending_invites.clear();
                 self.user_search_query.clear();
                 self.user_search_results.clear();
@@ -4155,11 +4396,13 @@ impl AppState {
                 self.leaving_room_ids.clear();
                 self.space_unjoined_rooms.clear();
                 self.space_settings = None;
+                self.last_space_cascade_report = None;
                 self.dm_peer_statuses.clear();
                 Arc::make_mut(&mut self.room_members).clear();
                 self.loading_members_room_id = None;
                 Arc::make_mut(&mut self.room_settings).clear();
                 self.loading_room_settings_id = None;
+                self.room_settings_last_error = None;
                 self.typing_users.clear();
                 Arc::make_mut(&mut self.room_read_states).clear();
                 self.room_search = None;
@@ -4289,13 +4532,15 @@ impl AppState {
                     .collect();
 
                 let prev_members_len = self.room_members.len();
-                Arc::make_mut(&mut self.room_members)
-                    .retain(|room_id, _| active_room_ids.contains(room_id.as_str()));
+                Arc::make_mut(&mut self.room_members).retain(|room_id, _| {
+                    active_room_ids.contains(room_id.as_str())
+                        || known_space_ids.contains(room_id.as_str())
+                });
                 let members_pruned = self.room_members.len() != prev_members_len;
-                let loading_members_cleared = self
-                    .loading_members_room_id
-                    .as_deref()
-                    .is_some_and(|id| !active_room_ids.contains(id));
+                let loading_members_cleared =
+                    self.loading_members_room_id.as_deref().is_some_and(|id| {
+                        !active_room_ids.contains(id) && !known_space_ids.contains(id)
+                    });
                 if loading_members_cleared {
                     self.loading_members_room_id = None;
                 }
@@ -4503,6 +4748,8 @@ impl AppState {
                     changed = true;
                 }
 
+                let mut effects = Vec::new();
+
                 // If SpaceReady (or RoomEntered for a Space) arrived before TopologyUpdated, promote selection once the Space appears.
                 if let Some(pending_space) = self.pending_select_space_id.clone() {
                     if let Some(space) = self
@@ -4534,7 +4781,7 @@ impl AppState {
                             || self.active_room_id != next_room_id
                         {
                             let prev_room_id = self.active_room_id.clone();
-                            self.active_space_id = pending_space;
+                            self.active_space_id = pending_space.clone();
                             self.active_room_id = next_room_id.clone();
                             self.active_thread_root_id = None;
                             self.active_reply_to_id = None;
@@ -4552,9 +4799,12 @@ impl AppState {
                                     room.unread_count = 0;
                                 }
                             }
-                            self.handle_room_switch(&prev_room_id, &next_room_id, &mut Vec::new());
+                            self.handle_room_switch(&prev_room_id, &next_room_id, &mut effects);
                             changed = true;
                         }
+                        effects.push(BackendEffect::FetchSpaceHierarchy {
+                            space_id: pending_space,
+                        });
                     } else if self.rooms.iter().any(|r| r.id == pending_space) {
                         self.pending_select_space_id = None;
                     }
@@ -4562,7 +4812,6 @@ impl AppState {
 
                 // If SpaceChannelCreated (or RoomEntered with parent space) arrived before TopologyUpdated,
                 // select the newly created channel inside its Space once it appears.
-                let mut effects = Vec::new();
                 if let Some((pending_room_id, maybe_space_id)) = self.pending_select_room.clone() {
                     if let Some(room_space_id) = self
                         .rooms
@@ -4718,13 +4967,44 @@ impl AppState {
                 if self.loading_members_room_id.as_deref() == Some(room_id.as_str()) {
                     self.loading_members_room_id = None;
                 }
+                if let Some(ref mut snap) = self.space_settings {
+                    if snap.space_id == room_id {
+                        snap.busy = false;
+                    }
+                }
                 if matches!(
                     self.pending_action_status.as_deref(),
-                    Some("Inviting user..." | "Kicking user..." | "Banning user...")
+                    Some(
+                        "Inviting user..."
+                            | "Inviting user to space..."
+                            | "Kicking user..."
+                            | "Banning user..."
+                            | "Unbanning user..."
+                            | "Updating power level..."
+                            | "Kicking user from space..."
+                            | "Banning user from space..."
+                            | "Unbanning user in space..."
+                    )
                 ) {
                     self.pending_action_status = None;
                     self.reconcile_loading_toast();
                 }
+                ReduceOutcome::changed()
+            }
+            BackendEvent::SpaceCascadeCompleted(report) => {
+                if let Some(ref mut snap) = self.space_settings {
+                    if snap.space_id == report.space_id {
+                        snap.busy = false;
+                        if report.has_failures() {
+                            snap.last_error = Some(report.summary.clone());
+                        } else {
+                            snap.last_error = None;
+                        }
+                    }
+                }
+                self.last_space_cascade_report = Some(report);
+                self.pending_action_status = None;
+                self.reconcile_loading_toast();
                 ReduceOutcome::changed()
             }
             BackendEvent::SpaceSettingsLoaded(mut snapshot) => {
@@ -4741,6 +5021,7 @@ impl AppState {
                 if self.loading_room_settings_id.as_deref() == Some(room_id.as_str()) {
                     self.loading_room_settings_id = None;
                 }
+                self.room_settings_last_error = None;
                 self.pending_action_status = None;
                 self.last_error = None;
                 self.reconcile_loading_toast();
@@ -6177,10 +6458,44 @@ impl AppState {
                     self.recovery_status.last_error = Some(formatted.clone());
                 } else if scope == "search_users" {
                     self.user_search_loading = false;
-                } else if scope == "fetch_room_members" {
+                } else if matches!(
+                    scope.as_str(),
+                    "fetch_room_members"
+                        | "invite_user"
+                        | "invite_user_to_space"
+                        | "kick_user"
+                        | "ban_user"
+                        | "unban_user"
+                        | "set_user_power_level"
+                        | "space_moderate_user"
+                ) {
                     self.loading_members_room_id = None;
-                } else if scope == "fetch_room_settings" {
+                    if let Some(ref mut snap) = self.space_settings {
+                        snap.busy = false;
+                        if matches!(
+                            scope.as_str(),
+                            "set_user_power_level"
+                                | "space_moderate_user"
+                                | "invite_user_to_space"
+                                | "unban_user"
+                        ) {
+                            snap.last_error = Some(formatted.clone());
+                        }
+                    }
+                    if matches!(scope.as_str(), "set_user_power_level" | "unban_user") {
+                        self.room_settings_last_error = Some(formatted.clone());
+                    }
+                } else if matches!(
+                    scope.as_str(),
+                    "fetch_room_settings"
+                        | "update_room_profile"
+                        | "set_room_avatar"
+                        | "update_room_join_rule"
+                        | "manage_room_alias"
+                        | "enable_room_encryption"
+                ) {
                     self.loading_room_settings_id = None;
+                    self.room_settings_last_error = Some(formatted.clone());
                 } else if matches!(
                     scope.as_str(),
                     "fetch_space_settings"
@@ -10081,6 +10396,7 @@ mod tests {
             invite_level: 0,
             kick_level: 50,
             ban_level: 50,
+            ..RoomMembersSnapshot::default()
         };
         state.reduce_backend_event(BackendEvent::RoomMembersUpdated {
             room_id: "!r1:matrix.org".to_owned(),
@@ -11986,6 +12302,7 @@ mod tests {
             kind: SpaceChannelKind::Text,
             encrypted: false,
             suggested: false,
+            access: crate::domain::SpaceChannelAccess::SpaceMembers,
         });
         assert!(bad_chan.effects.is_empty());
 
@@ -11996,6 +12313,7 @@ mod tests {
             kind: SpaceChannelKind::Voice,
             encrypted: false,
             suggested: true,
+            access: crate::domain::SpaceChannelAccess::SpaceMembers,
         });
         assert_eq!(
             ok_chan.effects,
@@ -12006,6 +12324,7 @@ mod tests {
                 kind: SpaceChannelKind::Voice,
                 encrypted: false,
                 suggested: true,
+                access: crate::domain::SpaceChannelAccess::SpaceMembers,
             }]
         );
 
@@ -12155,6 +12474,7 @@ mod tests {
             kind: SpaceChannelKind::Text,
             encrypted: true,
             suggested: false,
+            access: crate::domain::SpaceChannelAccess::SpaceMembers,
         });
         assert_eq!(create_text.effects.len(), 1);
         assert_eq!(state.active_space_id, "!ops:matrix.org");
@@ -12219,6 +12539,7 @@ mod tests {
             kind: SpaceChannelKind::Voice,
             encrypted: false,
             suggested: false,
+            access: crate::domain::SpaceChannelAccess::SpaceMembers,
         });
         state.reduce_backend_event(BackendEvent::SpaceChannelCreated {
             space_id: "!ops:matrix.org".to_owned(),
@@ -13769,6 +14090,7 @@ mod tests {
                 invite_level: 0,
                 kick_level: 50,
                 ban_level: 50,
+                ..crate::domain::RoomMembersSnapshot::default()
             },
         });
         assert_eq!(
@@ -13874,6 +14196,7 @@ mod tests {
                 invite_level: 0,
                 kick_level: 50,
                 ban_level: 50,
+                ..RoomMembersSnapshot::default()
             }),
         );
         members_map.insert(
@@ -13936,6 +14259,7 @@ mod tests {
                 invite_level: 0,
                 kick_level: 50,
                 ban_level: 50,
+                ..RoomMembersSnapshot::default()
             }),
         );
         state.room_members = Arc::new(members_map);
@@ -14105,6 +14429,7 @@ mod tests {
                 invite_level: 0,
                 kick_level: 50,
                 ban_level: 50,
+                ..RoomMembersSnapshot::default()
             }),
         );
         let finn = state_dm_vs_rm.known_space_invite_candidates("!space:matrix.org", "finn");
@@ -14112,5 +14437,205 @@ mod tests {
         assert_eq!(finn[0].display_name, "Finn Real");
         assert_eq!(finn[0].avatar_url.as_deref(), Some("mxc://matrix.org/finn"));
         assert_eq!(finn[0].source, SpaceInviteCandidateSource::DmFriend);
+    }
+
+    #[test]
+    fn topology_updated_preserves_space_members_and_fetches_hierarchy_on_pending_space_join() {
+        use crate::domain::{RoomMemberItem, RoomMemberMembership, RoomMembersSnapshot};
+        let mut state = AppState::empty_logged_out();
+        state.auth = AuthState::LoggedIn(crate::domain::SessionMeta {
+            homeserver_url: "https://matrix.org".to_owned(),
+            user_id: "@alice:matrix.org".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: true,
+        });
+
+        // 1. Accept Space invite -> RoomEntered arrives before TopologyUpdated, staging pending_select_space_id.
+        let entered = state.reduce_backend_event(BackendEvent::RoomEntered {
+            room_id: "!ops:matrix.org".to_owned(),
+        });
+        assert!(entered.state_changed);
+
+        // 2. Cache Space members for !ops:matrix.org.
+        state.reduce_backend_event(BackendEvent::RoomMembersUpdated {
+            room_id: "!ops:matrix.org".to_owned(),
+            snapshot: RoomMembersSnapshot {
+                members: vec![RoomMemberItem {
+                    user_id: "@alice:matrix.org".to_owned(),
+                    display_name: "Alice".to_owned(),
+                    avatar_url: None,
+                    membership: RoomMemberMembership::Joined,
+                    power_level: 100,
+                    role: crate::domain::classify_member_role(100),
+                }],
+                local_power_level: 100,
+                invite_level: 0,
+                kick_level: 50,
+                ban_level: 50,
+                ..RoomMembersSnapshot::default()
+            },
+        });
+        assert!(state.room_members_for("!ops:matrix.org").is_some());
+
+        // 3. TopologyUpdated arrives with !ops:matrix.org in `spaces` (NOT `rooms`).
+        //    Space members MUST be retained, and promoting pending_select_space_id MUST emit FetchSpaceHierarchy!
+        let topo = state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![SpaceItem {
+                id: "!ops:matrix.org".to_owned(),
+                code: "OP".to_owned(),
+                name: "Ops".to_owned(),
+                child_room_ids: Vec::new(),
+                is_synthetic_dm_bucket: false,
+            }],
+            rooms: Vec::new(),
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        assert_eq!(state.active_space_id, "!ops:matrix.org");
+        assert!(
+            state.room_members_for("!ops:matrix.org").is_some(),
+            "TopologyUpdated must NOT prune cached room_members for joined Spaces"
+        );
+        assert!(
+            topo.effects.contains(&BackendEffect::FetchSpaceHierarchy {
+                space_id: "!ops:matrix.org".to_owned(),
+            }),
+            "Promoting newly joined Space must immediately fetch Space hierarchy"
+        );
+    }
+
+    #[test]
+    fn space_invite_power_level_and_moderation_reducers_validate_and_track_cascade_reports() {
+        use crate::domain::{RoomMemberItem, RoomMemberMembership, RoomMembersSnapshot};
+        let mut state = AppState::empty_logged_out();
+        state.auth = AuthState::LoggedIn(crate::domain::SessionMeta {
+            homeserver_url: "https://matrix.org".to_owned(),
+            user_id: "@admin:matrix.org".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: true,
+        });
+
+        // Self-invite rejected across CreateSpace, InviteUserToRoom, InviteUserToSpace
+        let self_create = state.reduce_command(CoreCommand::CreateSpace {
+            name: "Ops".to_owned(),
+            topic: None,
+            invite_user_ids: vec!["@ADMIN:matrix.org".to_owned()],
+        });
+        assert!(self_create.effects.is_empty());
+
+        let self_room_inv = state.reduce_command(CoreCommand::InviteUserToRoom {
+            room_id: "!r:matrix.org".to_owned(),
+            user_id: "@admin:matrix.org".to_owned(),
+        });
+        assert!(self_room_inv.effects.is_empty());
+
+        let self_space_inv = state.reduce_command(CoreCommand::InviteUserToSpace {
+            space_id: "!sp:matrix.org".to_owned(),
+            user_id: "@admin:matrix.org".to_owned(),
+            child_room_ids: vec!["!c1:matrix.org".to_owned()],
+        });
+        assert!(self_space_inv.effects.is_empty());
+
+        // Valid InviteUserToSpace deduplicates children and strips space_id itself
+        let ok_inv = state.reduce_command(CoreCommand::InviteUserToSpace {
+            space_id: "!sp:matrix.org".to_owned(),
+            user_id: " @bob:matrix.org ".to_owned(),
+            child_room_ids: vec![
+                "!sp:matrix.org".to_owned(),
+                "!c1:matrix.org".to_owned(),
+                "!c1:matrix.org".to_owned(),
+                " !c2:matrix.org ".to_owned(),
+            ],
+        });
+        assert_eq!(
+            ok_inv.effects,
+            vec![BackendEffect::InviteUserToSpace {
+                space_id: "!sp:matrix.org".to_owned(),
+                user_id: "@bob:matrix.org".to_owned(),
+                child_room_ids: vec!["!c1:matrix.org".to_owned(), "!c2:matrix.org".to_owned()],
+            }]
+        );
+
+        // SetUserPowerLevel respects Room v12 creator immunity from cached snapshot
+        state.reduce_backend_event(BackendEvent::RoomMembersUpdated {
+            room_id: "!sp:matrix.org".to_owned(),
+            snapshot: RoomMembersSnapshot {
+                members: vec![
+                    RoomMemberItem {
+                        user_id: "@creator:matrix.org".to_owned(),
+                        display_name: "Creator".to_owned(),
+                        avatar_url: None,
+                        membership: RoomMemberMembership::Joined,
+                        power_level: crate::domain::PRIVILEGED_CREATOR_POWER_LEVEL,
+                        role: crate::domain::classify_member_role(
+                            crate::domain::PRIVILEGED_CREATOR_POWER_LEVEL,
+                        ),
+                    },
+                    RoomMemberItem {
+                        user_id: "@bob:matrix.org".to_owned(),
+                        display_name: "Bob".to_owned(),
+                        avatar_url: None,
+                        membership: RoomMemberMembership::Joined,
+                        power_level: 0,
+                        role: crate::domain::classify_member_role(0),
+                    },
+                ],
+                local_power_level: 100,
+                power_levels_event_level: 100,
+                ..RoomMembersSnapshot::default()
+            },
+        });
+        let creator_pl = state.reduce_command(CoreCommand::SetUserPowerLevel {
+            room_id: "!sp:matrix.org".to_owned(),
+            user_id: "@creator:matrix.org".to_owned(),
+            power_level: 50,
+            cascade_child_room_ids: Vec::new(),
+        });
+        assert!(creator_pl.effects.is_empty());
+
+        let promote_bob = state.reduce_command(CoreCommand::SetUserPowerLevel {
+            room_id: "!sp:matrix.org".to_owned(),
+            user_id: "@bob:matrix.org".to_owned(),
+            power_level: 50,
+            cascade_child_room_ids: vec!["!c1:matrix.org".to_owned()],
+        });
+        assert_eq!(
+            promote_bob.effects,
+            vec![BackendEffect::SetUserPowerLevel {
+                room_id: "!sp:matrix.org".to_owned(),
+                user_id: "@bob:matrix.org".to_owned(),
+                power_level: 50,
+                cascade_child_room_ids: vec!["!c1:matrix.org".to_owned()],
+            }]
+        );
+
+        // SpaceCascadeCompleted records report and clears busy
+        let report = crate::domain::SpaceCascadeReport {
+            scope: "set_user_power_level".to_owned(),
+            space_id: "!sp:matrix.org".to_owned(),
+            target_user_id: "@bob:matrix.org".to_owned(),
+            summary: "Set power level to 50 in Space (0 updated, 0 skipped, 1 failed).".to_owned(),
+            succeeded_rooms: Vec::new(),
+            skipped_rooms: Vec::new(),
+            failed_rooms: vec![crate::domain::SpaceCascadeFailure {
+                room_id: "!c1:matrix.org".to_owned(),
+                room_name: "general".to_owned(),
+                error: "M_FORBIDDEN".to_owned(),
+            }],
+        };
+        state.reduce_backend_event(BackendEvent::SpaceCascadeCompleted(report.clone()));
+        assert_eq!(state.last_space_cascade_report.as_ref(), Some(&report));
+        state.reduce_command(CoreCommand::DismissSpaceCascadeReport);
+        assert!(state.last_space_cascade_report.is_none());
+
+        // RoomSettings error sets room_settings_last_error and clears loading_room_settings_id
+        state.loading_room_settings_id = Some("!c1:matrix.org".to_owned());
+        state.reduce_backend_event(BackendEvent::Error {
+            scope: "update_room_profile".to_owned(),
+            message: "M_FORBIDDEN".to_owned(),
+        });
+        assert!(state.loading_room_settings_id.is_none());
+        assert!(state.room_settings_last_error.is_some());
     }
 }

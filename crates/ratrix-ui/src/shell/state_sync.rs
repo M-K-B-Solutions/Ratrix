@@ -482,12 +482,34 @@ impl RatrixShell {
                 self.room_settings_form.reset(cx);
                 self.active_modal = None;
                 self.restore_workspace_focus(window, cx);
-            } else if let Some(snapshot) = self.state.room_settings_for(&target_room_id).cloned() {
-                let room = self.state.rooms.iter().find(|r| r.id == target_room_id);
-                let fallback_space_id =
-                    RoomSettingsFormState::default_parent_space_id(room, &self.state.spaces);
-                self.room_settings_form
-                    .hydrate_from_snapshot(&snapshot, &fallback_space_id, cx);
+            } else {
+                if self.state.room_settings_last_error.is_some() {
+                    self.room_settings_form.logic.on_server_error();
+                }
+                if let Some(snapshot) = self.state.room_settings_for(&target_room_id).cloned() {
+                    let room = self.state.rooms.iter().find(|r| r.id == target_room_id);
+                    let fallback_space_id =
+                        RoomSettingsFormState::default_parent_space_id(room, &self.state.spaces);
+                    self.room_settings_form.hydrate_from_snapshot(
+                        &snapshot,
+                        &fallback_space_id,
+                        cx,
+                    );
+                }
+            }
+        }
+        // Keep open member action popover synchronized with live `m.room.power_levels` / `m.room.member` updates.
+        if let Some(ref mut popover) = self.member_action_popover {
+            if let Some(snap) = self.state.room_members_for(&popover.room_id) {
+                if let Some(updated_member) = snap
+                    .members
+                    .iter()
+                    .find(|m| m.user_id == popover.member.user_id)
+                {
+                    popover.member = updated_member.clone();
+                } else {
+                    self.member_action_popover = None;
+                }
             }
         }
         if self.active_modal == Some(ActiveModal::Settings)

@@ -5,10 +5,12 @@ use gpui::{
     SharedString, Window,
 };
 use ratrix_core::{
-    validate_room_id, CoreCommand, RoomItem, RoomKind, SpaceChannelKind, SpaceChildInfo, SpaceItem,
+    parse_custom_power_level, validate_room_id, BannedMemberItem, CoreCommand, RoomItem, RoomKind,
+    RoomMemberItem, RoomMemberMembership, RoomMemberRole, RoomMembersSnapshot, SpaceCascadeReport,
+    SpaceChannelAccess, SpaceChannelKind, SpaceChildInfo, SpaceItem, SpaceModerationAction,
     SpaceSettingsSnapshot, SYNTHETIC_DM_SPACE_ID,
 };
-use ratrix_theme::{palette, spacing, typography};
+use ratrix_theme::{palette, spacing, typography, SemanticHue};
 
 use crate::{
     components::text_input::{InputEvent, MonoTextInput},
@@ -16,8 +18,9 @@ use crate::{
     style::{
         modal_scrim_bg, mono_avatar_tile, mono_cta_button, mono_framed_action_button,
         mono_ghost_button, mono_hairline_h, mono_modal_header, mono_rgb, mono_section_overline,
-        mono_toggle_button,
+        mono_toggle_button, semantic_badge,
     },
+    views::members_panel::group_room_members,
 };
 
 const SPACE_SETTINGS_MODAL_WIDTH: f32 = 740.0;
@@ -32,18 +35,34 @@ pub enum SpaceSettingsTab {
     #[default]
     Profile,
     Channels,
+    Members,
 }
 
 impl SpaceSettingsTab {
-    pub const ALL: [Self; 2] = [Self::Profile, Self::Channels];
+    pub const ALL: [Self; 3] = [Self::Profile, Self::Channels, Self::Members];
 
     #[inline]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Profile => "Profile & Avatar",
             Self::Channels => "Channels",
+            Self::Members => "Members & Roles",
         }
     }
+}
+
+/// Pending confirmation inside the Space Settings `Members & Roles` tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingSpaceMemberAction {
+    SelfDemote {
+        user_id: String,
+        target_level: i64,
+    },
+    Moderate {
+        user_id: String,
+        display_name: String,
+        action: SpaceModerationAction,
+    },
 }
 
 /// Returns `true` when the cached snapshot has an in-flight Space mutation/fetch.
@@ -152,10 +171,16 @@ pub struct SpaceSettingsFormState {
     pub new_channel_kind: SpaceChannelKind,
     pub new_channel_encrypted: bool,
     pub new_channel_suggested: bool,
+    pub new_channel_access: SpaceChannelAccess,
     pub create_channel_error: Option<String>,
+    pub awaiting_channel_create_clear: bool,
     pub add_existing_suggested: bool,
     pub add_existing_error: Option<String>,
     pub pending_remove_child_id: Option<String>,
+    pub cascade_to_children: bool,
+    pub custom_pl_target_user_id: Option<String>,
+    pub pending_member_action: Option<PendingSpaceMemberAction>,
+    pub members_error: Option<String>,
 }
 
 impl Default for SpaceSettingsFormState {
@@ -174,10 +199,16 @@ impl Default for SpaceSettingsFormState {
             new_channel_kind: SpaceChannelKind::Text,
             new_channel_encrypted: true,
             new_channel_suggested: false,
+            new_channel_access: SpaceChannelAccess::SpaceMembers,
             create_channel_error: None,
+            awaiting_channel_create_clear: false,
             add_existing_suggested: false,
             add_existing_error: None,
             pending_remove_child_id: None,
+            cascade_to_children: false,
+            custom_pl_target_user_id: None,
+            pending_member_action: None,
+            members_error: None,
         }
     }
 }
@@ -233,11 +264,21 @@ impl SpaceSettingsFormState {
             return None;
         }
 
+        if snapshot.last_error.is_some() {
+            // Server rejected a mutation — clear optimistic "sent" notices and keep drafts intact.
+            self.profile_notice = None;
+            self.avatar_notice = None;
+            self.awaiting_channel_create_clear = false;
+            return None;
+        }
+
         let should_hydrate = !self.profile_hydrated_from_snapshot || !self.profile_dirty;
         self.profile_hydrated_from_snapshot = true;
         if should_hydrate {
             self.initial_name = snapshot.name.trim().to_owned();
             self.initial_topic = snapshot.topic.trim().to_owned();
+            self.profile_notice = None;
+            self.avatar_notice = None;
             Some((self.initial_name.clone(), self.initial_topic.clone()))
         } else {
             None
@@ -249,10 +290,13 @@ impl SpaceSettingsFormState {
         self.active_tab = tab;
         self.confirm_leave = false;
         self.pending_remove_child_id = None;
+        self.custom_pl_target_user_id = None;
+        self.pending_member_action = None;
         self.profile_error = None;
         self.profile_notice = None;
         self.create_channel_error = None;
         self.add_existing_error = None;
+        self.members_error = None;
     }
 
     /// Resets all form, confirmation, and validation state.
@@ -322,11 +366,11 @@ impl SpaceSettingsFormState {
         let name = name_changed.then(|| trimmed_name.to_owned());
         let topic = topic_changed.then(|| trimmed_topic.to_owned());
 
-        self.initial_name = trimmed_name.to_owned();
-        self.initial_topic = trimmed_topic.to_owned();
+        // Keep `initial_name`/`initial_topic` anchored to confirmed server values until
+        // `SpaceSettingsLoaded` confirms the update, so retries work after server failures.
         self.profile_dirty = false;
         self.profile_error = None;
-        self.profile_notice = Some("Space profile update sent.".to_owned());
+        self.profile_notice = Some("Saving Space profile...".to_owned());
 
         Ok(CoreCommand::UpdateSpaceProfile {
             space_id: self.space_id.clone(),
@@ -374,6 +418,7 @@ impl SpaceSettingsFormState {
         let topic_trimmed = topic_raw.trim();
         let topic = (!topic_trimmed.is_empty()).then(|| topic_trimmed.to_owned());
         self.create_channel_error = None;
+        self.awaiting_channel_create_clear = true;
 
         Ok(CoreCommand::CreateSpaceChannel {
             space_id: self.space_id.clone(),
@@ -382,6 +427,7 @@ impl SpaceSettingsFormState {
             kind: self.new_channel_kind,
             encrypted: self.new_channel_encrypted,
             suggested: self.new_channel_suggested,
+            access: self.new_channel_access,
         })
     }
 
@@ -508,6 +554,125 @@ impl SpaceSettingsFormState {
             child_room_id,
         })
     }
+
+    /// Validates a Space power-level change for `target`, either staging a self-demotion
+    /// confirmation prompt (`Ok(None)`) or returning the `CoreCommand::SetUserPowerLevel` (`Ok(Some)`).
+    pub fn prepare_set_member_power_level(
+        &mut self,
+        snapshot: &RoomMembersSnapshot,
+        local_user_id: Option<&str>,
+        target: &RoomMemberItem,
+        new_level: i64,
+        joined_child_room_ids: Vec<String>,
+        busy: bool,
+    ) -> Result<Option<CoreCommand>, String> {
+        if busy {
+            let err = "Wait for the current Space operation to finish.".to_owned();
+            self.members_error = Some(err.clone());
+            return Err(err);
+        }
+        if self.space_id.trim().is_empty() || self.space_id == SYNTHETIC_DM_SPACE_ID {
+            let err = "Select a valid Matrix Space.".to_owned();
+            self.members_error = Some(err.clone());
+            return Err(err);
+        }
+        if let Err(err) = snapshot.can_set_power_level(local_user_id, target, new_level) {
+            self.members_error = Some(err.clone());
+            return Err(err);
+        }
+        if target.power_level == new_level {
+            self.members_error = None;
+            self.custom_pl_target_user_id = None;
+            return Ok(None);
+        }
+        self.members_error = None;
+        if snapshot.is_self_demotion(local_user_id, target, new_level) {
+            self.pending_member_action = Some(PendingSpaceMemberAction::SelfDemote {
+                user_id: target.user_id.clone(),
+                target_level: new_level,
+            });
+            return Ok(None);
+        }
+        self.custom_pl_target_user_id = None;
+        self.pending_member_action = None;
+        let cascade_child_room_ids = if self.cascade_to_children {
+            joined_child_room_ids
+        } else {
+            Vec::new()
+        };
+        Ok(Some(CoreCommand::SetUserPowerLevel {
+            room_id: self.space_id.clone(),
+            user_id: target.user_id.clone(),
+            power_level: new_level,
+            cascade_child_room_ids,
+        }))
+    }
+
+    /// Parses custom power level text and delegates to `prepare_set_member_power_level`.
+    pub fn prepare_set_member_custom_power_level(
+        &mut self,
+        snapshot: &RoomMembersSnapshot,
+        local_user_id: Option<&str>,
+        target: &RoomMemberItem,
+        raw_level: &str,
+        joined_child_room_ids: Vec<String>,
+        busy: bool,
+    ) -> Result<Option<CoreCommand>, String> {
+        let level = parse_custom_power_level(raw_level).inspect_err(|err| {
+            self.members_error = Some(err.clone());
+        })?;
+        self.prepare_set_member_power_level(
+            snapshot,
+            local_user_id,
+            target,
+            level,
+            joined_child_room_ids,
+            busy,
+        )
+    }
+
+    /// Confirms a pending self-demotion or Kick/Ban/Unban action inside Space Settings.
+    pub fn confirm_pending_member_action(
+        &mut self,
+        joined_child_room_ids: Vec<String>,
+        busy: bool,
+    ) -> Result<CoreCommand, String> {
+        if busy {
+            let err = "Wait for the current Space operation to finish.".to_owned();
+            self.members_error = Some(err.clone());
+            return Err(err);
+        }
+        let Some(action) = self.pending_member_action.take() else {
+            return Err("No pending member action to confirm.".to_owned());
+        };
+        self.custom_pl_target_user_id = None;
+        self.members_error = None;
+        let cascade_child_room_ids = if self.cascade_to_children {
+            joined_child_room_ids
+        } else {
+            Vec::new()
+        };
+        match action {
+            PendingSpaceMemberAction::SelfDemote {
+                user_id,
+                target_level,
+            } => Ok(CoreCommand::SetUserPowerLevel {
+                room_id: self.space_id.clone(),
+                user_id,
+                power_level: target_level,
+                cascade_child_room_ids,
+            }),
+            PendingSpaceMemberAction::Moderate {
+                user_id, action, ..
+            } => Ok(CoreCommand::SpaceModerateUser {
+                space_id: self.space_id.clone(),
+                user_id,
+                action,
+                reason: None,
+                cascade_child_room_ids,
+            }),
+        }
+    }
 }
 
 /// Interactive GPUI modal state for `SpaceSettingsModal`.
@@ -518,6 +683,7 @@ pub struct SpaceSettingsModalState {
     pub new_channel_name_input: Entity<MonoTextInput>,
     pub new_channel_topic_input: Entity<MonoTextInput>,
     pub add_room_id_input: Entity<MonoTextInput>,
+    pub custom_pl_input: Entity<MonoTextInput>,
 }
 
 impl SpaceSettingsModalState {
@@ -531,6 +697,8 @@ impl SpaceSettingsModalState {
             new_channel_topic_input: cx
                 .new(|cx| MonoTextInput::new("Optional channel topic", false, true, cx)),
             add_room_id_input: cx.new(|cx| MonoTextInput::new("!room_id:server", false, true, cx)),
+            custom_pl_input: cx
+                .new(|cx| MonoTextInput::new("PL (e.g. 25, 50, 100)", false, true, cx)),
         }
     }
 
@@ -554,6 +722,7 @@ impl SpaceSettingsModalState {
         self.new_channel_topic_input
             .update(cx, |inp, cx| inp.clear(cx));
         self.add_room_id_input.update(cx, |inp, cx| inp.clear(cx));
+        self.custom_pl_input.update(cx, |inp, cx| inp.clear(cx));
     }
 
     pub fn hydrate_from_snapshot(
@@ -561,10 +730,20 @@ impl SpaceSettingsModalState {
         snapshot: &SpaceSettingsSnapshot,
         cx: &mut Context<RatrixShell>,
     ) {
+        let clear_new_channel_inputs = self.logic.awaiting_channel_create_clear
+            && !snapshot.busy
+            && snapshot.last_error.is_none();
         if let Some((name, topic)) = self.logic.hydrate_from_snapshot(snapshot) {
             self.name_input.update(cx, |inp, cx| inp.set_text(name, cx));
             self.topic_input
                 .update(cx, |inp, cx| inp.set_text(topic, cx));
+        }
+        if clear_new_channel_inputs {
+            self.logic.awaiting_channel_create_clear = false;
+            self.new_channel_name_input
+                .update(cx, |inp, cx| inp.clear(cx));
+            self.new_channel_topic_input
+                .update(cx, |inp, cx| inp.clear(cx));
         }
     }
 
@@ -587,6 +766,7 @@ impl SpaceSettingsModalState {
         self.new_channel_topic_input
             .update(cx, |inp, cx| inp.clear(cx));
         self.add_room_id_input.update(cx, |inp, cx| inp.clear(cx));
+        self.custom_pl_input.update(cx, |inp, cx| inp.clear(cx));
     }
 
     pub fn handle_profile_field_event(
@@ -672,15 +852,21 @@ pub fn render_space_settings_modal(
         .map(|s| s.code.clone())
         .unwrap_or_else(|| SpaceItem::derive_code(&display_name));
     let children_count = snapshot.map_or(0, |s| s.children.len());
+    let members_snapshot = state.room_members_for(&space_id);
+    let members_count = members_snapshot.map_or(0, |s| s.members.len());
 
     let active_tab = form.logic.active_tab;
     let nav_items: Vec<AnyElement> = SpaceSettingsTab::ALL
         .into_iter()
         .map(|tab| {
-            let label = if tab == SpaceSettingsTab::Channels && snapshot.is_some() {
-                format!("{} ({children_count})", tab.label())
-            } else {
-                tab.label().to_owned()
+            let label = match tab {
+                SpaceSettingsTab::Channels if snapshot.is_some() => {
+                    format!("{} ({children_count})", tab.label())
+                }
+                SpaceSettingsTab::Members if members_snapshot.is_some() => {
+                    format!("{} ({members_count})", tab.label())
+                }
+                _ => tab.label().to_owned(),
             };
             render_nav_tab_item(
                 SharedString::from(format!("space-settings-tab-{tab:?}")),
@@ -688,12 +874,21 @@ pub fn render_space_settings_modal(
                 tab == active_tab,
                 cx.listener(move |this, _, window, cx| {
                     this.space_settings_form.logic.switch_tab(tab);
+                    this.space_settings_form
+                        .custom_pl_input
+                        .update(cx, |inp, cx| inp.clear(cx));
                     match tab {
                         SpaceSettingsTab::Profile => {
                             this.space_settings_form.focus_profile(window, cx);
                         }
                         SpaceSettingsTab::Channels => {
                             this.space_settings_form.focus_create_channel(window, cx);
+                        }
+                        SpaceSettingsTab::Members => {
+                            let sid = this.space_settings_form.logic.space_id.clone();
+                            if !sid.is_empty() {
+                                this.dispatch(CoreCommand::FetchRoomMembers { room_id: sid });
+                            }
                         }
                     }
                     cx.notify();
@@ -717,6 +912,7 @@ pub fn render_space_settings_modal(
         SpaceSettingsTab::Channels => {
             render_channels_tab(shell, form, snapshot, can_manage_children, busy, cx)
         }
+        SpaceSettingsTab::Members => render_members_tab(shell, form, members_snapshot, busy, cx),
     };
 
     let perm_profile_tag = if snapshot.is_none() {
@@ -1480,6 +1676,7 @@ fn render_create_channel_panel(
     let kind = form.logic.new_channel_kind;
     let encrypted = form.logic.new_channel_encrypted;
     let suggested = form.logic.new_channel_suggested;
+    let access = form.logic.new_channel_access;
 
     div()
         .flex()
@@ -1545,6 +1742,50 @@ fn render_create_channel_panel(
                     .on_click(cx.listener(|this, _, _, cx| {
                         let cur = this.space_settings_form.logic.new_channel_suggested;
                         this.space_settings_form.logic.new_channel_suggested = !cur;
+                        cx.notify();
+                    })),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(spacing::SPACE_1))
+                .child(render_field_label("ACCESS:"))
+                .child(
+                    mono_toggle_button(
+                        "space-settings-new-chan-access-space",
+                        "[SPACE MEMBERS]",
+                        access == SpaceChannelAccess::SpaceMembers,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.space_settings_form.logic.new_channel_access =
+                            SpaceChannelAccess::SpaceMembers;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    mono_toggle_button(
+                        "space-settings-new-chan-access-invite",
+                        "[INVITE ONLY]",
+                        access == SpaceChannelAccess::InviteOnly,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.space_settings_form.logic.new_channel_access =
+                            SpaceChannelAccess::InviteOnly;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    mono_toggle_button(
+                        "space-settings-new-chan-access-public",
+                        "[PUBLIC]",
+                        access == SpaceChannelAccess::Public,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.space_settings_form.logic.new_channel_access =
+                            SpaceChannelAccess::Public;
                         cx.notify();
                     })),
                 ),
@@ -1749,6 +1990,726 @@ fn render_add_existing_room_panel(
         .when_some(form.logic.add_existing_error.clone(), |col, err| {
             col.child(render_error_banner(err))
         })
+        .into_any_element()
+}
+
+fn format_space_member_pl_badge(member: &RoomMemberItem) -> String {
+    if member.is_privileged_creator() {
+        "CREATOR".to_owned()
+    } else if member.membership == RoomMemberMembership::Invited {
+        "INVITED".to_owned()
+    } else {
+        match member.role {
+            RoomMemberRole::Admin => format!("ADMIN ({})", member.power_level),
+            RoomMemberRole::Moderator => format!("MOD ({})", member.power_level),
+            RoomMemberRole::Member => format!("PL {}", member.power_level),
+        }
+    }
+}
+
+fn render_members_tab(
+    shell: &RatrixShell,
+    form: &SpaceSettingsModalState,
+    members_snapshot: Option<&RoomMembersSnapshot>,
+    busy: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let state = shell.state();
+    let space_id = form.logic.space_id.clone();
+    let own_user_id = state.auth.user_id();
+    let is_loading = state.loading_members_room_id.as_deref() == Some(space_id.as_str());
+    let joined_child_count = state
+        .rooms
+        .iter()
+        .filter(|r| !r.is_direct && !r.is_invited && r.space_id == space_id)
+        .count();
+    let cascade = form.logic.cascade_to_children;
+    let cascade_report: Option<SpaceCascadeReport> = state
+        .last_space_cascade_report
+        .as_ref()
+        .filter(|r| r.space_id == space_id)
+        .cloned();
+    let pending_action = form.logic.pending_member_action.clone();
+    let custom_pl_target = form.logic.custom_pl_target_user_id.as_deref();
+
+    let scope_label = if cascade {
+        format!("[SCOPE: SPACE + {joined_child_count} CHANNELS]")
+    } else {
+        "[SCOPE: SPACE ONLY]".to_owned()
+    };
+
+    let Some(snap) = members_snapshot else {
+        return div()
+            .flex()
+            .flex_col()
+            .gap(px(spacing::SPACE_3))
+            .child(mono_section_overline("SPACE MEMBERS & POWER LEVELS"))
+            .child(render_status_notice_box(if is_loading {
+                "Loading Space members and power levels...".to_owned()
+            } else {
+                "No member snapshot loaded yet.".to_owned()
+            }))
+            .child(div().flex().items_center().justify_end().child(
+                mono_framed_action_button("space-members-retry-btn", "[REFRESH MEMBERS]").on_click(
+                    cx.listener(move |this, _, _, _| {
+                        let sid = this.space_settings_form.logic.space_id.clone();
+                        if !sid.is_empty() {
+                            this.dispatch(CoreCommand::FetchRoomMembers { room_id: sid });
+                        }
+                    }),
+                ),
+            ))
+            .into_any_element();
+    };
+
+    let grouped = group_room_members(&snap.members);
+    let local_pl_label = if snap.is_local_privileged_creator() {
+        "CREATOR (IMMUTABLE)".to_owned()
+    } else {
+        format!("PL {}", snap.local_power_level)
+    };
+    let thresholds_line = format!(
+        "Your level: {local_pl_label} · Invite ≥ {} · Kick ≥ {} · Ban ≥ {} · Roles ≥ {}",
+        snap.invite_level, snap.kick_level, snap.ban_level, snap.power_levels_event_level
+    );
+
+    let mut content = div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_3))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .child(mono_section_overline("SPACE MEMBERS & POWER LEVELS"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_1))
+                        .child(
+                            mono_toggle_button(
+                                "space-members-cascade-toggle",
+                                SharedString::from(scope_label),
+                                cascade,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let cur = this.space_settings_form.logic.cascade_to_children;
+                                this.space_settings_form.logic.cascade_to_children = !cur;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            mono_ghost_button("space-members-refresh-btn", "[REFRESH]").on_click(
+                                cx.listener(|this, _, _, _| {
+                                    let sid = this.space_settings_form.logic.space_id.clone();
+                                    if !sid.is_empty() {
+                                        this.dispatch(CoreCommand::FetchRoomMembers {
+                                            room_id: sid,
+                                        });
+                                    }
+                                }),
+                            ),
+                        ),
+                ),
+        )
+        .child(render_status_notice_box(thresholds_line))
+        .when(cascade, |col| {
+            col.child(
+                div()
+                    .font_family(typography::FONT_UI_SANS)
+                    .text_size(px(typography::TEXT_2XS))
+                    .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                    .child("Cascade enabled: role and moderation changes will also apply to joined child channels where you have permission (partial failures are reported below)."),
+            )
+        })
+        .when_some(form.logic.members_error.clone(), |col, err| {
+            col.child(render_error_banner(err))
+        })
+        .when_some(cascade_report, |col, report| {
+            let border_color = if report.has_failures() {
+                mono_rgb(palette::BORDER_BRIGHT)
+            } else {
+                mono_rgb(palette::BORDER_STRONG)
+            };
+            col.child(
+                div()
+                    .id("space-settings-cascade-report")
+                    .pl(px(spacing::SPACE_3))
+                    .pr(px(spacing::SPACE_2))
+                    .py(px(spacing::SPACE_2))
+                    .bg(mono_rgb(palette::BG_BASE))
+                    .border_l_2()
+                    .border_color(border_color)
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::SPACE_1))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                                    .child(SharedString::from(report.summary)),
+                            )
+                            .child(
+                                mono_ghost_button("space-cascade-dismiss-btn", "[DISMISS]")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.dispatch(CoreCommand::DismissSpaceCascadeReport);
+                                    })),
+                            ),
+                    )
+                    .children(report.failed_rooms.into_iter().map(|fail| {
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::PURE_WHITE))
+                            .child(SharedString::from(format!(
+                                "FAILED in {}: {}",
+                                fail.room_name, fail.error
+                            )))
+                    }))
+                    .children(report.skipped_rooms.into_iter().map(|skip| {
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child(SharedString::from(format!("SKIPPED: {skip}")))
+                    })),
+            )
+        })
+        .when_some(pending_action, |col, action| {
+            let (prompt, confirm_label) = match &action {
+                PendingSpaceMemberAction::SelfDemote { target_level, .. } => (
+                    format!(
+                        "WARNING: Demoting yourself to PL {target_level} may permanently revoke your ability to manage this Space. Continue?"
+                    ),
+                    "[CONFIRM SELF-DEMOTE]",
+                ),
+                PendingSpaceMemberAction::Moderate {
+                    display_name,
+                    action: SpaceModerationAction::Kick,
+                    ..
+                } => (format!("Kick {display_name} from this Space?"), "[CONFIRM KICK]"),
+                PendingSpaceMemberAction::Moderate {
+                    display_name,
+                    action: SpaceModerationAction::Ban,
+                    ..
+                } => (format!("Ban {display_name} from this Space?"), "[CONFIRM BAN]"),
+                PendingSpaceMemberAction::Moderate {
+                    display_name,
+                    action: SpaceModerationAction::Unban,
+                    ..
+                } => (format!("Unban {display_name}?"), "[CONFIRM UNBAN]"),
+            };
+            col.child(
+                div()
+                    .id("space-member-action-confirm-box")
+                    .p(px(spacing::SPACE_2))
+                    .bg(mono_rgb(palette::BG_BASE))
+                    .border_l_2()
+                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::SPACE_2))
+                    .child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(mono_rgb(palette::PURE_WHITE))
+                            .child(SharedString::from(prompt)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                mono_ghost_button("space-member-confirm-cancel-btn", "[CANCEL]")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.space_settings_form.logic.pending_member_action = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                mono_cta_button(
+                                    "space-member-confirm-ok-btn",
+                                    confirm_label,
+                                    !busy,
+                                )
+                                .when(!busy, |btn| {
+                                    btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_space_settings_member_action(cx);
+                                    }))
+                                }),
+                            ),
+                    ),
+            )
+        });
+
+    let sections: [(&str, &[&RoomMemberItem]); 4] = [
+        ("CREATORS & ADMINS", &grouped.admins),
+        ("MODERATORS", &grouped.moderators),
+        ("MEMBERS", &grouped.members),
+        ("INVITED", &grouped.invited),
+    ];
+
+    for (sec_idx, (title, list)) in sections.into_iter().enumerate() {
+        if list.is_empty() {
+            continue;
+        }
+        let rows: Vec<AnyElement> = list
+            .iter()
+            .enumerate()
+            .map(|(row_idx, member)| {
+                render_space_member_row(
+                    sec_idx,
+                    row_idx,
+                    form,
+                    snap,
+                    member,
+                    own_user_id,
+                    custom_pl_target == Some(member.user_id.as_str()),
+                    busy,
+                    cx,
+                )
+            })
+            .collect();
+        content = content.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_1))
+                .child(mono_section_overline(format!("{title} — {}", list.len())))
+                .child(
+                    div()
+                        .bg(mono_rgb(palette::BG_BASE))
+                        .border_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .flex()
+                        .flex_col()
+                        .children(rows),
+                ),
+        );
+    }
+
+    // Banned Users section
+    content = content
+        .child(mono_hairline_h())
+        .child(render_space_banned_section(snap, own_user_id, busy, cx));
+
+    content.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_space_member_row(
+    sec_idx: usize,
+    row_idx: usize,
+    form: &SpaceSettingsModalState,
+    snap: &RoomMembersSnapshot,
+    member: &RoomMemberItem,
+    own_user_id: Option<&str>,
+    editing_custom_pl: bool,
+    busy: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let is_self = own_user_id == Some(member.user_id.as_str());
+    let is_creator = member.is_privileged_creator();
+    let can_edit_pl = snap.can_change_power_level(own_user_id, member);
+    let can_kick = snap.can_kick(own_user_id, member);
+    let can_ban = snap.can_ban(own_user_id, member);
+
+    let badge = format_space_member_pl_badge(member);
+    let name_line = if is_self {
+        format!("{} (you)", member.display_name)
+    } else {
+        member.display_name.clone()
+    };
+
+    let member_admin = member.clone();
+    let member_mod = member.clone();
+    let member_mem = member.clone();
+    let member_custom = member.clone();
+    let member_custom_submit = member.clone();
+    let uid_kick = member.user_id.clone();
+    let name_kick = member.display_name.clone();
+    let uid_ban = member.user_id.clone();
+    let name_ban = member.display_name.clone();
+
+    let can_set_admin = can_edit_pl
+        && !busy
+        && member.power_level != 100
+        && snap.can_set_power_level(own_user_id, member, 100).is_ok();
+    let can_set_mod = can_edit_pl
+        && !busy
+        && member.power_level != 50
+        && snap.can_set_power_level(own_user_id, member, 50).is_ok();
+    let can_set_member = can_edit_pl
+        && !busy
+        && member.power_level != 0
+        && snap.can_set_power_level(own_user_id, member, 0).is_ok();
+
+    div()
+        .id(SharedString::from(format!(
+            "space-member-row-{sec_idx}-{row_idx}"
+        )))
+        .px(px(spacing::SPACE_2))
+        .py(px(spacing::SPACE_2))
+        .border_b_1()
+        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_1))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .child(SharedString::from(name_line)),
+                                )
+                                .child(if is_creator {
+                                    semantic_badge("CREATOR", SemanticHue::Ok).into_any_element()
+                                } else {
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(spacing::SPACE_1))
+                                        .border_1()
+                                        .border_color(mono_rgb(palette::BORDER_STRONG))
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                        .child(SharedString::from(badge))
+                                        .into_any_element()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(SharedString::from(member.user_id.clone())),
+                        ),
+                )
+                .when(is_creator, |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child("IMMUTABLE"),
+                    )
+                })
+                .when(!is_creator && (can_edit_pl || can_kick || can_ban), |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(spacing::SPACE_1))
+                            .when(can_set_admin, |actions| {
+                                actions.child(
+                                    mono_framed_action_button(
+                                        SharedString::from(format!(
+                                            "space-mem-admin-{sec_idx}-{row_idx}"
+                                        )),
+                                        "[ADMIN]",
+                                    )
+                                    .px(px(spacing::SPACE_1))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.set_space_settings_member_power_level(
+                                                member_admin.clone(),
+                                                100,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(can_set_mod, |actions| {
+                                actions.child(
+                                    mono_framed_action_button(
+                                        SharedString::from(format!(
+                                            "space-mem-mod-{sec_idx}-{row_idx}"
+                                        )),
+                                        "[MOD]",
+                                    )
+                                    .px(px(spacing::SPACE_1))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.set_space_settings_member_power_level(
+                                                member_mod.clone(),
+                                                50,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(can_set_member, |actions| {
+                                actions.child(
+                                    mono_ghost_button(
+                                        SharedString::from(format!(
+                                            "space-mem-member-{sec_idx}-{row_idx}"
+                                        )),
+                                        "[MEMBER]",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.set_space_settings_member_power_level(
+                                                member_mem.clone(),
+                                                0,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(can_edit_pl && !busy, |actions| {
+                                actions.child(
+                                    mono_ghost_button(
+                                        SharedString::from(format!(
+                                            "space-mem-custom-{sec_idx}-{row_idx}"
+                                        )),
+                                        "[PL]",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.open_space_member_custom_pl(
+                                                member_custom.user_id.clone(),
+                                                member_custom.power_level,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(can_kick && !busy, |actions| {
+                                actions.child(
+                                    mono_ghost_button(
+                                        SharedString::from(format!(
+                                            "space-mem-kick-{sec_idx}-{row_idx}"
+                                        )),
+                                        "[KICK]",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.space_settings_form.logic.pending_member_action =
+                                                Some(PendingSpaceMemberAction::Moderate {
+                                                    user_id: uid_kick.clone(),
+                                                    display_name: name_kick.clone(),
+                                                    action: SpaceModerationAction::Kick,
+                                                });
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(can_ban && !busy, |actions| {
+                                actions.child(
+                                    mono_ghost_button(
+                                        SharedString::from(format!(
+                                            "space-mem-ban-{sec_idx}-{row_idx}"
+                                        )),
+                                        "[BAN]",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.space_settings_form.logic.pending_member_action =
+                                                Some(PendingSpaceMemberAction::Moderate {
+                                                    user_id: uid_ban.clone(),
+                                                    display_name: name_ban.clone(),
+                                                    action: SpaceModerationAction::Ban,
+                                                });
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            }),
+                    )
+                }),
+        )
+        .when(editing_custom_pl && can_edit_pl, |row| {
+            row.child(
+                div()
+                    .pt(px(spacing::SPACE_1))
+                    .flex()
+                    .items_center()
+                    .gap(px(spacing::SPACE_1))
+                    .child(div().flex_1().min_w_0().child(form.custom_pl_input.clone()))
+                    .child(
+                        mono_cta_button(
+                            SharedString::from(format!(
+                                "space-mem-custom-apply-{sec_idx}-{row_idx}"
+                            )),
+                            "[APPLY PL]",
+                            !busy,
+                        )
+                        .when(!busy, |btn| {
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.submit_space_member_custom_pl(
+                                    member_custom_submit.clone(),
+                                    cx,
+                                );
+                            }))
+                        }),
+                    )
+                    .child(
+                        mono_ghost_button(
+                            SharedString::from(format!(
+                                "space-mem-custom-cancel-{sec_idx}-{row_idx}"
+                            )),
+                            "[CANCEL]",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.space_settings_form.logic.custom_pl_target_user_id = None;
+                            this.space_settings_form
+                                .custom_pl_input
+                                .update(cx, |inp, cx| inp.clear(cx));
+                            cx.notify();
+                        })),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_space_banned_section(
+    snap: &RoomMembersSnapshot,
+    own_user_id: Option<&str>,
+    busy: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let banned_rows: Vec<AnyElement> = snap
+        .banned_members
+        .iter()
+        .enumerate()
+        .map(|(idx, banned): (usize, &BannedMemberItem)| {
+            let can_unban = snap.can_unban(own_user_id, banned) && !busy;
+            let uid = banned.user_id.clone();
+            let name = banned.display_name.clone();
+            let sub = match banned.reason.as_deref() {
+                Some(reason) => format!("{} · Reason: {reason}", banned.user_id),
+                None => banned.user_id.clone(),
+            };
+            div()
+                .id(SharedString::from(format!("space-banned-row-{idx}")))
+                .px(px(spacing::SPACE_2))
+                .py(px(spacing::SPACE_2))
+                .border_b_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::PURE_WHITE))
+                                .child(SharedString::from(banned.display_name.clone())),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(SharedString::from(sub)),
+                        ),
+                )
+                .when(can_unban, |row| {
+                    row.child(
+                        mono_framed_action_button(
+                            SharedString::from(format!("space-unban-btn-{idx}")),
+                            "[UNBAN]",
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.space_settings_form.logic.pending_member_action =
+                                Some(PendingSpaceMemberAction::Moderate {
+                                    user_id: uid.clone(),
+                                    display_name: name.clone(),
+                                    action: SpaceModerationAction::Unban,
+                                });
+                            cx.notify();
+                        })),
+                    )
+                })
+                .into_any_element()
+        })
+        .collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_1))
+        .child(mono_section_overline(format!(
+            "BANNED USERS — {}",
+            snap.banned_members.len()
+        )))
+        .child(
+            div()
+                .bg(mono_rgb(palette::BG_BASE))
+                .border_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .flex()
+                .flex_col()
+                .when(banned_rows.is_empty(), |box_el| {
+                    box_el.child(
+                        div()
+                            .p(px(spacing::SPACE_2))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child("No banned users in this Space."),
+                    )
+                })
+                .when(!banned_rows.is_empty(), |box_el| {
+                    box_el.children(banned_rows)
+                }),
+        )
         .into_any_element()
 }
 
@@ -2176,7 +3137,182 @@ mod tests {
                 kind: SpaceChannelKind::Voice,
                 encrypted: false,
                 suggested: true,
+                access: SpaceChannelAccess::SpaceMembers,
             }
         );
+    }
+
+    #[test]
+    fn space_settings_members_power_levels_self_demotion_cascade_and_error_recovery() {
+        let mut form = SpaceSettingsFormState::default();
+        form.open_for_space(
+            "!ops:hs".to_owned(),
+            SpaceSettingsTab::Members,
+            None,
+            "",
+            None,
+        );
+
+        let admin = RoomMemberItem {
+            user_id: "@admin:hs".to_owned(),
+            display_name: "Admin".to_owned(),
+            avatar_url: None,
+            membership: RoomMemberMembership::Joined,
+            power_level: 100,
+            role: RoomMemberRole::Admin,
+        };
+        let creator = RoomMemberItem {
+            user_id: "@creator:hs".to_owned(),
+            display_name: "Creator".to_owned(),
+            avatar_url: None,
+            membership: RoomMemberMembership::Joined,
+            power_level: ratrix_core::PRIVILEGED_CREATOR_POWER_LEVEL,
+            role: RoomMemberRole::Admin,
+        };
+        let bob = RoomMemberItem {
+            user_id: "@bob:hs".to_owned(),
+            display_name: "Bob".to_owned(),
+            avatar_url: None,
+            membership: RoomMemberMembership::Joined,
+            power_level: 0,
+            role: RoomMemberRole::Member,
+        };
+        let snap = RoomMembersSnapshot {
+            members: vec![creator.clone(), admin.clone(), bob.clone()],
+            local_power_level: 100,
+            power_levels_event_level: 100,
+            ..Default::default()
+        };
+
+        // 1. Room v12 creator cannot be edited
+        assert!(form
+            .prepare_set_member_power_level(
+                &snap,
+                Some("@admin:hs"),
+                &creator,
+                50,
+                vec!["!c1:hs".to_owned()],
+                false,
+            )
+            .is_err());
+
+        // 2. Promote Bob with Space-only scope -> empty cascade_child_room_ids
+        let promote_space_only = form
+            .prepare_set_member_power_level(
+                &snap,
+                Some("@admin:hs"),
+                &bob,
+                50,
+                vec!["!c1:hs".to_owned()],
+                false,
+            )
+            .expect("promote bob")
+            .expect("immediate command");
+        assert_eq!(
+            promote_space_only,
+            CoreCommand::SetUserPowerLevel {
+                room_id: "!ops:hs".to_owned(),
+                user_id: "@bob:hs".to_owned(),
+                power_level: 50,
+                cascade_child_room_ids: Vec::new(),
+            }
+        );
+
+        // 3. Enable cascade -> includes child room IDs
+        form.cascade_to_children = true;
+        let promote_cascade = form
+            .prepare_set_member_custom_power_level(
+                &snap,
+                Some("@admin:hs"),
+                &bob,
+                " 75 ",
+                vec!["!c1:hs".to_owned()],
+                false,
+            )
+            .expect("custom pl")
+            .expect("command");
+        assert_eq!(
+            promote_cascade,
+            CoreCommand::SetUserPowerLevel {
+                room_id: "!ops:hs".to_owned(),
+                user_id: "@bob:hs".to_owned(),
+                power_level: 75,
+                cascade_child_room_ids: vec!["!c1:hs".to_owned()],
+            }
+        );
+
+        // 4. Self-demotion stages confirmation instead of firing immediately
+        let staged = form
+            .prepare_set_member_power_level(
+                &snap,
+                Some("@admin:hs"),
+                &admin,
+                50,
+                vec!["!c1:hs".to_owned()],
+                false,
+            )
+            .expect("staged self-demotion");
+        assert!(staged.is_none());
+        assert_eq!(
+            form.pending_member_action,
+            Some(PendingSpaceMemberAction::SelfDemote {
+                user_id: "@admin:hs".to_owned(),
+                target_level: 50,
+            })
+        );
+        let confirmed = form
+            .confirm_pending_member_action(vec!["!c1:hs".to_owned()], false)
+            .expect("confirmed self-demote");
+        assert_eq!(
+            confirmed,
+            CoreCommand::SetUserPowerLevel {
+                room_id: "!ops:hs".to_owned(),
+                user_id: "@admin:hs".to_owned(),
+                power_level: 50,
+                cascade_child_room_ids: vec!["!c1:hs".to_owned()],
+            }
+        );
+
+        // 5. Profile retry after server error works because initial_name is not overwritten optimistically
+        let sp = SpaceItem {
+            id: "!ops:hs".to_owned(),
+            code: "OP".to_owned(),
+            name: "Ops".to_owned(),
+            child_room_ids: Vec::new(),
+            is_synthetic_dm_bucket: false,
+        };
+        form.open_for_space(
+            "!ops:hs".to_owned(),
+            SpaceSettingsTab::Profile,
+            Some(&sp),
+            "Old topic",
+            None,
+        );
+        let _ = form
+            .prepare_save_profile("Ops New", "Old topic", true, false)
+            .expect("first save attempt");
+        let mut err_snap = make_snapshot("!ops:hs", true, true, false);
+        err_snap.last_error = Some("Permission denied".to_owned());
+        assert!(form.hydrate_from_snapshot(&err_snap).is_none());
+        assert!(form.profile_notice.is_none());
+        // Retry with the exact same new name succeeds instead of saying "No profile changes"
+        assert!(form
+            .prepare_save_profile("Ops New", "Old topic", true, false)
+            .is_ok());
+
+        // 6. Opening a different Space resets all transient errors, confirmations, and scope flags
+        form.cascade_to_children = true;
+        form.members_error = Some("stale".to_owned());
+        form.open_for_space(
+            "!other:hs".to_owned(),
+            SpaceSettingsTab::Profile,
+            None,
+            "",
+            None,
+        );
+        assert_eq!(form.space_id, "!other:hs");
+        assert!(!form.cascade_to_children);
+        assert!(form.members_error.is_none());
+        assert!(form.pending_member_action.is_none());
     }
 }

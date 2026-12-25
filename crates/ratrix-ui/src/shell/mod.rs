@@ -217,6 +217,7 @@ pub struct RatrixShell {
     pub members_invite_error: Option<String>,
     pub member_action_popover: Option<MemberActionPopoverState>,
     pub member_moderation_reason_input: Entity<MonoTextInput>,
+    pub member_custom_pl_input: Entity<MonoTextInput>,
     pub search_panel_open: bool,
     pub search_input: Entity<MonoTextInput>,
     pub search_jump_notice: Option<String>,
@@ -366,6 +367,7 @@ impl RatrixShell {
             cx.new(|cx| MonoTextInput::new("@user:matrix.org", false, true, cx));
         let member_moderation_reason_input =
             cx.new(|cx| MonoTextInput::new("Reason (optional)", false, false, cx));
+        let member_custom_pl_input = cx.new(|cx| MonoTextInput::new("PL (0-100)", false, true, cx));
         let search_input = cx.new(|cx| MonoTextInput::new("Search messages...", false, false, cx));
 
         let initial_main_items = initial_state.main_timeline_for_active_room();
@@ -810,6 +812,49 @@ impl RatrixShell {
             },
         ));
         subscriptions.push(cx.subscribe_in(
+            &space_settings_form.custom_pl_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Changed => {
+                    this.space_settings_form.logic.members_error = None;
+                    cx.notify();
+                }
+                InputEvent::Submit => {
+                    let target_uid = this
+                        .space_settings_form
+                        .logic
+                        .custom_pl_target_user_id
+                        .clone();
+                    let sid = this.space_settings_form.logic.space_id.clone();
+                    if let (Some(uid), Some(snap)) = (target_uid, this.state.room_members_for(&sid))
+                    {
+                        if let Some(member) =
+                            snap.members.iter().find(|m| m.user_id == uid).cloned()
+                        {
+                            this.submit_space_member_custom_pl(member, cx);
+                        }
+                    }
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &member_custom_pl_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Changed => {
+                    if let Some(pop) = this.member_action_popover.as_mut() {
+                        pop.power_level_error = None;
+                    }
+                    cx.notify();
+                }
+                InputEvent::Submit => {
+                    this.submit_popover_custom_pl(window, cx);
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
             &space_invite_form.search_input,
             window,
             |this, _, event: &InputEvent, _, cx| match event {
@@ -1180,6 +1225,7 @@ impl RatrixShell {
             members_invite_error: None,
             member_action_popover: None,
             member_moderation_reason_input,
+            member_custom_pl_input,
             search_panel_open: false,
             search_input,
             search_jump_notice: None,

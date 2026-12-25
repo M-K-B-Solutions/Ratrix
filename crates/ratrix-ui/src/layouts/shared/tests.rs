@@ -389,6 +389,7 @@ fn resolve_sender_avatar_url_hydrates_from_room_members_and_own_profile() {
             invite_level: 0,
             kick_level: 50,
             ban_level: 50,
+            ..Default::default()
         }),
     );
 

@@ -5,9 +5,9 @@ use gpui::{
     SharedString, Window,
 };
 use ratrix_core::{
-    validate_room_alias, validate_room_id, CoreCommand, RoomAliasAction, RoomItem,
-    RoomJoinRuleMode, RoomKind, RoomNotificationMode, RoomSettingsPermissions,
-    RoomSettingsSnapshot, SpaceItem, SYNTHETIC_DM_SPACE_ID,
+    validate_room_alias, validate_room_id, BannedMemberItem, CoreCommand, RoomAliasAction,
+    RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomNotificationMode,
+    RoomSettingsPermissions, RoomSettingsSnapshot, SpaceItem, SYNTHETIC_DM_SPACE_ID,
 };
 use ratrix_theme::{palette, spacing, typography};
 
@@ -185,10 +185,20 @@ impl RoomSettingsFormState {
         if should_hydrate_profile {
             self.initial_name = snapshot.name.trim().to_owned();
             self.initial_topic = snapshot.topic.trim().to_owned();
+            self.profile_notice = None;
+            self.avatar_notice = None;
             Some((self.initial_name.clone(), self.initial_topic.clone()))
         } else {
             None
         }
+    }
+
+    /// Clears stale optimistic "sent" notices when the homeserver rejects a room settings change.
+    pub fn on_server_error(&mut self) {
+        self.profile_notice = None;
+        self.avatar_notice = None;
+        self.join_rule_notice = None;
+        self.alias_notice = None;
     }
 
     /// Resets all form, confirmation, and validation state.
@@ -244,11 +254,10 @@ impl RoomSettingsFormState {
         let trimmed_topic = topic_raw.trim();
         let topic = (!trimmed_topic.is_empty()).then(|| trimmed_topic.to_owned());
 
-        self.initial_name = trimmed_name.to_owned();
-        self.initial_topic = trimmed_topic.to_owned();
+        // Keep `initial_name`/`initial_topic` anchored until `RoomSettingsUpdated` confirms.
         self.profile_dirty = false;
         self.profile_error = None;
-        self.profile_notice = Some("Room profile update sent.".to_owned());
+        self.profile_notice = Some("Saving room profile...".to_owned());
 
         Ok(CoreCommand::UpdateRoomProfile {
             room_id: self.room_id.clone(),
@@ -608,6 +617,9 @@ pub fn render_room_settings_modal(
 
     let avatar_monogram = SpaceItem::derive_code(&display_name);
     let notification_mode = state.room_notification_mode_for(&room_id);
+    let server_error = state.room_settings_last_error.clone();
+    let members_snapshot = state.room_members_for(&room_id);
+    let own_user_id = state.auth.user_id();
 
     div()
         .id("room-settings-modal-backdrop")
@@ -660,6 +672,17 @@ pub fn render_room_settings_modal(
                             .child("Loading live room state from homeserver..."),
                     )
                 })
+                .when_some(server_error, |panel, err| {
+                    panel.child(
+                        div()
+                            .px(px(spacing::SPACE_4))
+                            .py(px(spacing::SPACE_2))
+                            .bg(mono_rgb(palette::BG_BASE))
+                            .border_b_1()
+                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                            .child(render_validation_error_box(err)),
+                    )
+                })
                 .child(
                     div()
                         .p(px(spacing::SPACE_4))
@@ -710,7 +733,15 @@ pub fn render_room_settings_modal(
                             cx,
                         ))
                         .child(mono_hairline_h())
-                        // 5. Danger Zone (Two-Step Leave Room)
+                        // 5. Permissions & Banned Users Section
+                        .child(render_permissions_and_bans_section(
+                            &room_id,
+                            members_snapshot,
+                            own_user_id,
+                            cx,
+                        ))
+                        .child(mono_hairline_h())
+                        // 6. Danger Zone (Two-Step Leave Room)
                         .child(render_danger_zone_section(form, cx)),
                 ),
         )
@@ -1447,6 +1478,143 @@ fn render_encryption_section(
         })
         .when_some(form.logic.e2ee_error.clone(), |col, err| {
             col.child(render_validation_error_box(err))
+        })
+        .into_any_element()
+}
+
+fn render_permissions_and_bans_section(
+    room_id: &str,
+    members_snapshot: Option<&RoomMembersSnapshot>,
+    own_user_id: Option<&str>,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let rid_refresh = room_id.to_owned();
+    let Some(snap) = members_snapshot else {
+        return div()
+            .flex()
+            .flex_col()
+            .gap(px(spacing::SPACE_2))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(mono_section_overline("PERMISSIONS & BANNED USERS"))
+                    .child(
+                        mono_ghost_button("room-settings-load-members-btn", "[LOAD]").on_click(
+                            cx.listener(move |this, _, _, _| {
+                                this.dispatch(CoreCommand::FetchRoomMembers {
+                                    room_id: rid_refresh.clone(),
+                                });
+                            }),
+                        ),
+                    ),
+            )
+            .child(render_readonly_field_box(
+                "Loading room member roles and ban list...",
+            ))
+            .into_any_element();
+    };
+
+    let local_pl = if snap.is_local_privileged_creator() {
+        "CREATOR (IMMUTABLE)".to_owned()
+    } else {
+        format!("PL {}", snap.local_power_level)
+    };
+    let summary = format!(
+        "Your level: {local_pl} · Invite ≥ {} · Kick ≥ {} · Ban ≥ {} · Roles ≥ {}",
+        snap.invite_level, snap.kick_level, snap.ban_level, snap.power_levels_event_level
+    );
+
+    let banned_rows: Vec<AnyElement> = snap
+        .banned_members
+        .iter()
+        .enumerate()
+        .map(|(idx, banned): (usize, &BannedMemberItem)| {
+            let can_unban = snap.can_unban(own_user_id, banned);
+            let rid = room_id.to_owned();
+            let uid = banned.user_id.clone();
+            let sub = match banned.reason.as_deref() {
+                Some(r) => format!("{} · {r}", banned.user_id),
+                None => banned.user_id.clone(),
+            };
+            div()
+                .id(SharedString::from(format!("room-settings-banned-{idx}")))
+                .px(px(spacing::SPACE_2))
+                .py(px(spacing::SPACE_1))
+                .bg(mono_rgb(palette::BG_BASE))
+                .border_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::PURE_WHITE))
+                                .child(SharedString::from(banned.display_name.clone())),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(SharedString::from(sub)),
+                        ),
+                )
+                .when(can_unban, |row| {
+                    row.child(
+                        mono_framed_action_button(
+                            SharedString::from(format!("room-settings-unban-{idx}")),
+                            "[UNBAN]",
+                        )
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.dispatch(CoreCommand::UnbanUser {
+                                room_id: rid.clone(),
+                                user_id: uid.clone(),
+                                reason: None,
+                            });
+                        })),
+                    )
+                })
+                .into_any_element()
+        })
+        .collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_2))
+        .child(mono_section_overline("PERMISSIONS & BANNED USERS"))
+        .child(render_readonly_field_box(&summary))
+        .when(banned_rows.is_empty(), |col| {
+            col.child(
+                div()
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_2XS))
+                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                    .child("No banned users. Manage member roles in the Members panel."),
+            )
+        })
+        .when(!banned_rows.is_empty(), |col| {
+            col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::SPACE_1))
+                    .children(banned_rows),
+            )
         })
         .into_any_element()
 }

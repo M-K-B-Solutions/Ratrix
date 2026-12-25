@@ -588,6 +588,55 @@ impl From<RoomKind> for SpaceChannelKind {
     }
 }
 
+/// Access / join-rule mode when creating a channel inside a Matrix Space.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SpaceChannelAccess {
+    /// Restricted to members of the parent Space (`join_rule: "restricted"`,
+    /// `allow: [RoomMembership(space_id)]`). Default for Space channels per Matrix Space spec.
+    #[default]
+    SpaceMembers,
+    /// Private invite-only channel (`join_rule: "invite"`).
+    InviteOnly,
+    /// Publicly joinable channel (`join_rule: "public"`).
+    Public,
+}
+
+/// Space-scoped moderation action that can optionally cascade to joined child channels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SpaceModerationAction {
+    Kick,
+    Ban,
+    Unban,
+}
+
+/// Per-room failure detail recorded during a Space-to-child-channel cascade operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceCascadeFailure {
+    pub room_id: String,
+    pub room_name: String,
+    pub error: String,
+}
+
+/// Aggregated outcome of an operation applied to a Space and optionally cascaded to child channels.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SpaceCascadeReport {
+    pub scope: String,
+    pub space_id: String,
+    pub target_user_id: String,
+    pub summary: String,
+    pub succeeded_rooms: Vec<String>,
+    pub skipped_rooms: Vec<String>,
+    pub failed_rooms: Vec<SpaceCascadeFailure>,
+}
+
+impl SpaceCascadeReport {
+    /// Returns `true` when at least one child room failed during cascade.
+    #[inline]
+    pub fn has_failures(&self) -> bool {
+        !self.failed_rooms.is_empty()
+    }
+}
+
 /// Membership status of the remote peer in a joined 1:1 Direct Message room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DmPeerStatus {
@@ -1429,6 +1478,53 @@ pub enum RoomMemberMembership {
     Invited,
 }
 
+/// Sentinel power level representing a Matrix Room v12+ privileged creator (`UserPowerLevel::Infinite`).
+pub const PRIVILEGED_CREATOR_POWER_LEVEL: i64 = i64::MAX;
+
+/// Minimum finite Matrix power level representable in canonical JSON (`-(2^53 - 1)`).
+pub const MIN_SAFE_POWER_LEVEL: i64 = -9_007_199_254_740_991;
+
+/// Maximum finite Matrix power level representable in canonical JSON (`2^53 - 1`).
+pub const MAX_SAFE_POWER_LEVEL: i64 = 9_007_199_254_740_991;
+
+/// Returns `true` when `power_level` represents an immutable Matrix Room v12+ privileged creator.
+#[inline]
+pub const fn is_privileged_creator_power_level(power_level: i64) -> bool {
+    power_level == PRIVILEGED_CREATOR_POWER_LEVEL
+}
+
+/// Validates and parses a custom Matrix power level string into a safe finite integer.
+pub fn parse_custom_power_level(raw: &str) -> Result<i64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a numeric power level (e.g. 0, 50, or 100).".to_owned());
+    }
+    let parsed = trimmed
+        .parse::<i64>()
+        .map_err(|_| format!("Invalid power level `{trimmed}` — enter a whole number."))?;
+    validate_assignable_power_level(parsed)
+}
+
+/// Validates that `level` is a finite Matrix power level within safe canonical JSON integer bounds.
+pub fn validate_assignable_power_level(level: i64) -> Result<i64, String> {
+    if is_privileged_creator_power_level(level)
+        || !(MIN_SAFE_POWER_LEVEL..=MAX_SAFE_POWER_LEVEL).contains(&level)
+    {
+        return Err(format!(
+            "Power level must be between {MIN_SAFE_POWER_LEVEL} and {MAX_SAFE_POWER_LEVEL}."
+        ));
+    }
+    Ok(level)
+}
+
+const fn default_state_power_level() -> i64 {
+    50
+}
+
+const fn default_admin_power_level() -> i64 {
+    100
+}
+
 /// Cached room member entry with resolved display label and Matrix power level.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomMemberItem {
@@ -1440,14 +1536,69 @@ pub struct RoomMemberItem {
     pub role: RoomMemberRole,
 }
 
-/// Cached room members list and power-level thresholds for permission gating.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+impl RoomMemberItem {
+    /// Returns `true` when this member is an immutable Matrix Room v12+ privileged creator.
+    #[inline]
+    pub const fn is_privileged_creator(&self) -> bool {
+        is_privileged_creator_power_level(self.power_level)
+    }
+}
+
+/// Cached banned user entry (`m.room.member` with `membership == "ban"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BannedMemberItem {
+    pub user_id: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub reason: Option<String>,
+    pub power_level: i64,
+}
+
+/// Sorts banned members deterministically by case-insensitive display name, then user ID.
+pub fn sort_banned_members(members: &mut [BannedMemberItem]) {
+    members.sort_by(|a, b| {
+        a.display_name
+            .to_lowercase()
+            .cmp(&b.display_name.to_lowercase())
+            .then_with(|| a.user_id.cmp(&b.user_id))
+    });
+}
+
+/// Cached room/space members list, banned users, and power-level thresholds for permission gating.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomMembersSnapshot {
     pub members: Vec<RoomMemberItem>,
+    #[serde(default)]
+    pub banned_members: Vec<BannedMemberItem>,
     pub local_power_level: i64,
     pub invite_level: i64,
     pub kick_level: i64,
     pub ban_level: i64,
+    #[serde(default = "default_state_power_level")]
+    pub state_default: i64,
+    #[serde(default)]
+    pub users_default: i64,
+    #[serde(default = "default_admin_power_level")]
+    pub power_levels_event_level: i64,
+    #[serde(default = "default_state_power_level")]
+    pub space_child_event_level: i64,
+}
+
+impl Default for RoomMembersSnapshot {
+    fn default() -> Self {
+        Self {
+            members: Vec::new(),
+            banned_members: Vec::new(),
+            local_power_level: 0,
+            invite_level: 0,
+            kick_level: 50,
+            ban_level: 50,
+            state_default: 50,
+            users_default: 0,
+            power_levels_event_level: 100,
+            space_child_event_level: 50,
+        }
+    }
 }
 
 /// Classifies a Matrix power level into a coarse UI role (`Admin`, `Moderator`, `Member`).
@@ -1481,33 +1632,151 @@ pub fn sort_room_members(members: &mut [RoomMemberItem]) {
 }
 
 impl RoomMembersSnapshot {
+    /// Returns `true` when the local user is an immutable Matrix Room v12+ privileged creator.
+    #[inline]
+    pub const fn is_local_privileged_creator(&self) -> bool {
+        is_privileged_creator_power_level(self.local_power_level)
+    }
+
+    /// Power level required by Matrix spec to unban users (`max(ban, kick)`).
+    #[inline]
+    pub fn unban_level(&self) -> i64 {
+        self.ban_level.max(self.kick_level)
+    }
+
     /// Returns `true` if the local user has sufficient power level to invite users.
+    #[inline]
     pub fn can_invite(&self) -> bool {
         self.local_power_level >= self.invite_level
     }
 
-    fn can_moderate_target(
+    /// Returns `true` if the local user can send `m.space.child` events.
+    #[inline]
+    pub fn can_manage_space_children(&self) -> bool {
+        self.local_power_level >= self.space_child_event_level
+    }
+
+    /// Returns `true` if the local user can send `m.room.power_levels` state events.
+    #[inline]
+    pub fn can_edit_power_levels(&self) -> bool {
+        self.local_power_level >= self.power_levels_event_level
+    }
+
+    fn can_moderate_target_pl(
+        &self,
+        local_user_id: Option<&str>,
+        target_user_id: &str,
+        target_power_level: i64,
+        required_level: i64,
+    ) -> bool {
+        if local_user_id == Some(target_user_id) {
+            return false;
+        }
+        if is_privileged_creator_power_level(target_power_level) {
+            return false;
+        }
+        self.local_power_level >= required_level && self.local_power_level > target_power_level
+    }
+
+    /// Returns `true` if the local user can kick `target` (cannot kick self or Room v12 creator;
+    /// requires `local_power_level >= kick_level` and strictly higher power level than `target`).
+    pub fn can_kick(&self, local_user_id: Option<&str>, target: &RoomMemberItem) -> bool {
+        self.can_moderate_target_pl(
+            local_user_id,
+            &target.user_id,
+            target.power_level,
+            self.kick_level,
+        )
+    }
+
+    /// Returns `true` if the local user can ban `target` (cannot ban self or Room v12 creator;
+    /// requires `local_power_level >= ban_level` and strictly higher power level than `target`).
+    pub fn can_ban(&self, local_user_id: Option<&str>, target: &RoomMemberItem) -> bool {
+        self.can_moderate_target_pl(
+            local_user_id,
+            &target.user_id,
+            target.power_level,
+            self.ban_level,
+        )
+    }
+
+    /// Returns `true` if the local user can unban `target` (requires `local_power_level >= max(ban, kick)`
+    /// and strictly higher power level than `target`, never targeting a Room v12 creator).
+    pub fn can_unban(&self, local_user_id: Option<&str>, target: &BannedMemberItem) -> bool {
+        self.can_moderate_target_pl(
+            local_user_id,
+            &target.user_id,
+            target.power_level,
+            self.unban_level(),
+        )
+    }
+
+    /// Returns `true` if the local user is allowed to edit `target`'s power level at all.
+    ///
+    /// - Requires `local_power_level >= power_levels_event_level`.
+    /// - Never allows modifying a Matrix Room v12 privileged creator (even self).
+    /// - Allows self-demotion for non-creator admins/mods who can send `m.room.power_levels`.
+    /// - For other users, requires strictly higher `local_power_level > target.power_level`.
+    pub fn can_change_power_level(
         &self,
         local_user_id: Option<&str>,
         target: &RoomMemberItem,
-        required_level: i64,
     ) -> bool {
-        if local_user_id == Some(target.user_id.as_str()) {
+        if !self.can_edit_power_levels() || target.is_privileged_creator() {
             return false;
         }
-        self.local_power_level >= required_level && self.local_power_level > target.power_level
+        if local_user_id == Some(target.user_id.as_str()) {
+            return true;
+        }
+        self.local_power_level > target.power_level
     }
 
-    /// Returns `true` if the local user can kick `target` (cannot kick self; requires
-    /// `local_power_level >= kick_level` and strictly higher power level than `target`).
-    pub fn can_kick(&self, local_user_id: Option<&str>, target: &RoomMemberItem) -> bool {
-        self.can_moderate_target(local_user_id, target, self.kick_level)
+    /// Validates whether the local user can assign `new_level` to `target`.
+    pub fn can_set_power_level(
+        &self,
+        local_user_id: Option<&str>,
+        target: &RoomMemberItem,
+        new_level: i64,
+    ) -> Result<(), String> {
+        validate_assignable_power_level(new_level)?;
+        if !self.can_edit_power_levels() {
+            return Err(format!(
+                "You need power level {} or higher to manage roles.",
+                self.power_levels_event_level
+            ));
+        }
+        if target.is_privileged_creator() {
+            return Err("Room creator power levels cannot be modified.".to_owned());
+        }
+        let is_self = local_user_id == Some(target.user_id.as_str());
+        if is_self {
+            if new_level > self.local_power_level {
+                return Err("You cannot raise your own power level.".to_owned());
+            }
+            return Ok(());
+        }
+        if self.local_power_level <= target.power_level {
+            return Err(
+                "You cannot change the power level of a member with equal or higher permissions."
+                    .to_owned(),
+            );
+        }
+        if new_level > self.local_power_level {
+            return Err("You cannot assign a power level higher than your own.".to_owned());
+        }
+        Ok(())
     }
 
-    /// Returns `true` if the local user can ban `target` (cannot ban self; requires
-    /// `local_power_level >= ban_level` and strictly higher power level than `target`).
-    pub fn can_ban(&self, local_user_id: Option<&str>, target: &RoomMemberItem) -> bool {
-        self.can_moderate_target(local_user_id, target, self.ban_level)
+    /// Returns `true` when setting `target` to `new_level` would demote the acting user.
+    pub fn is_self_demotion(
+        &self,
+        local_user_id: Option<&str>,
+        target: &RoomMemberItem,
+        new_level: i64,
+    ) -> bool {
+        local_user_id == Some(target.user_id.as_str())
+            && !target.is_privileged_creator()
+            && new_level < self.local_power_level
     }
 }
 
@@ -2548,6 +2817,7 @@ mod tests {
             invite_level: 50,
             kick_level: 50,
             ban_level: 60,
+            ..RoomMembersSnapshot::default()
         };
 
         assert!(snap.can_invite());
@@ -2568,6 +2838,7 @@ mod tests {
             kick_level: 50,
             ban_level: 50,
             members: vec![regular.clone()],
+            ..RoomMembersSnapshot::default()
         };
         assert!(!low_invite_snap.can_invite());
         assert!(!low_invite_snap.can_kick(Some(local), &regular));
@@ -2579,6 +2850,7 @@ mod tests {
             kick_level: 50,
             ban_level: 50,
             members: vec![peer_mod.clone(), admin.clone(), regular.clone()],
+            ..RoomMembersSnapshot::default()
         };
         assert!(admin_snap.can_invite());
         assert!(admin_snap.can_kick(Some("@admin:hs"), &peer_mod));
@@ -3101,5 +3373,162 @@ mod tests {
             "@alice:hs",
             Some("Alice"),
         ));
+    }
+
+    #[test]
+    fn power_level_permission_matrix_enforces_roles_self_demotion_and_room_v12_creators() {
+        let creator = RoomMemberItem {
+            user_id: "@creator:hs".to_owned(),
+            display_name: "Creator".to_owned(),
+            avatar_url: None,
+            membership: RoomMemberMembership::Joined,
+            power_level: PRIVILEGED_CREATOR_POWER_LEVEL,
+            role: classify_member_role(PRIVILEGED_CREATOR_POWER_LEVEL),
+        };
+        let admin = RoomMemberItem {
+            user_id: "@admin:hs".to_owned(),
+            display_name: "Admin".to_owned(),
+            avatar_url: None,
+            membership: RoomMemberMembership::Joined,
+            power_level: 100,
+            role: classify_member_role(100),
+        };
+        let peer_admin = RoomMemberItem {
+            user_id: "@admin2:hs".to_owned(),
+            display_name: "Admin 2".to_owned(),
+            avatar_url: None,
+            membership: RoomMemberMembership::Joined,
+            power_level: 100,
+            role: classify_member_role(100),
+        };
+        let mod_user = RoomMemberItem {
+            user_id: "@mod:hs".to_owned(),
+            display_name: "Mod".to_owned(),
+            avatar_url: None,
+            membership: RoomMemberMembership::Joined,
+            power_level: 50,
+            role: classify_member_role(50),
+        };
+        let member = RoomMemberItem {
+            user_id: "@bob:hs".to_owned(),
+            display_name: "Bob".to_owned(),
+            avatar_url: None,
+            membership: RoomMemberMembership::Joined,
+            power_level: 0,
+            role: classify_member_role(0),
+        };
+        let banned_bob = BannedMemberItem {
+            user_id: "@banned:hs".to_owned(),
+            display_name: "Banned".to_owned(),
+            avatar_url: None,
+            reason: Some("spam".to_owned()),
+            power_level: 0,
+        };
+        let banned_creator = BannedMemberItem {
+            user_id: "@creator:hs".to_owned(),
+            display_name: "Creator".to_owned(),
+            avatar_url: None,
+            reason: None,
+            power_level: PRIVILEGED_CREATOR_POWER_LEVEL,
+        };
+
+        // 1. Standard PL 100 Admin perspective
+        let admin_snap = RoomMembersSnapshot {
+            members: vec![
+                creator.clone(),
+                admin.clone(),
+                peer_admin.clone(),
+                mod_user.clone(),
+                member.clone(),
+            ],
+            banned_members: vec![banned_bob.clone(), banned_creator.clone()],
+            local_power_level: 100,
+            invite_level: 0,
+            kick_level: 50,
+            ban_level: 60,
+            state_default: 50,
+            users_default: 0,
+            power_levels_event_level: 100,
+            space_child_event_level: 50,
+        };
+
+        assert!(!admin_snap.is_local_privileged_creator());
+        assert_eq!(admin_snap.unban_level(), 60);
+        assert!(admin_snap.can_manage_space_children());
+        assert!(admin_snap.can_edit_power_levels());
+        // Cannot touch Room v12 privileged creator in any way
+        assert!(!admin_snap.can_kick(Some("@admin:hs"), &creator));
+        assert!(!admin_snap.can_ban(Some("@admin:hs"), &creator));
+        assert!(!admin_snap.can_unban(Some("@admin:hs"), &banned_creator));
+        assert!(!admin_snap.can_change_power_level(Some("@admin:hs"), &creator));
+        assert!(admin_snap
+            .can_set_power_level(Some("@admin:hs"), &creator, 0)
+            .is_err());
+        // Cannot modify equal-PL peer admin
+        assert!(!admin_snap.can_change_power_level(Some("@admin:hs"), &peer_admin));
+        assert!(admin_snap
+            .can_set_power_level(Some("@admin:hs"), &peer_admin, 50)
+            .is_err());
+        // Can promote/demote lower-PL members up to own PL (100), not above
+        assert!(admin_snap.can_change_power_level(Some("@admin:hs"), &member));
+        assert!(admin_snap
+            .can_set_power_level(Some("@admin:hs"), &member, 50)
+            .is_ok());
+        assert!(admin_snap
+            .can_set_power_level(Some("@admin:hs"), &member, 100)
+            .is_ok());
+        assert!(admin_snap
+            .can_set_power_level(Some("@admin:hs"), &member, 101)
+            .is_err());
+        // Self-demotion allowed (and detected), self-promotion rejected
+        assert!(admin_snap.can_change_power_level(Some("@admin:hs"), &admin));
+        assert!(admin_snap.is_self_demotion(Some("@admin:hs"), &admin, 50));
+        assert!(!admin_snap.is_self_demotion(Some("@admin:hs"), &admin, 100));
+        assert!(admin_snap
+            .can_set_power_level(Some("@admin:hs"), &admin, 50)
+            .is_ok());
+        assert!(admin_snap
+            .can_set_power_level(Some("@admin:hs"), &admin, 150)
+            .is_err());
+        // Unban checks max(ban, kick)
+        assert!(admin_snap.can_unban(Some("@admin:hs"), &banned_bob));
+
+        // 2. Room v12 Privileged Creator perspective
+        let creator_snap = RoomMembersSnapshot {
+            local_power_level: PRIVILEGED_CREATOR_POWER_LEVEL,
+            ..admin_snap.clone()
+        };
+        assert!(creator_snap.is_local_privileged_creator());
+        // Creator can promote/demote even PL 100 admins
+        assert!(creator_snap.can_change_power_level(Some("@creator:hs"), &admin));
+        assert!(creator_snap
+            .can_set_power_level(Some("@creator:hs"), &admin, 50)
+            .is_ok());
+        // Creator cannot demote themselves (immutable Room v12 creator)
+        assert!(!creator_snap.can_change_power_level(Some("@creator:hs"), &creator));
+        assert!(!creator_snap.is_self_demotion(Some("@creator:hs"), &creator, 0));
+        assert!(creator_snap
+            .can_set_power_level(Some("@creator:hs"), &creator, 0)
+            .is_err());
+
+        // 3. Moderator perspective (PL 50, power_levels_event_level = 100, ban = 60, kick = 50)
+        let mod_snap = RoomMembersSnapshot {
+            local_power_level: 50,
+            ..admin_snap
+        };
+        assert!(!mod_snap.can_edit_power_levels());
+        assert!(!mod_snap.can_change_power_level(Some("@mod:hs"), &member));
+        assert!(mod_snap.can_kick(Some("@mod:hs"), &member));
+        assert!(!mod_snap.can_ban(Some("@mod:hs"), &member));
+        assert!(!mod_snap.can_unban(Some("@mod:hs"), &banned_bob));
+
+        // Custom PL parsing & safe integer bounds
+        assert_eq!(parse_custom_power_level(" 75 "), Ok(75));
+        assert_eq!(parse_custom_power_level("-5"), Ok(-5));
+        assert!(parse_custom_power_level("").is_err());
+        assert!(parse_custom_power_level("abc").is_err());
+        assert!(validate_assignable_power_level(PRIVILEGED_CREATOR_POWER_LEVEL).is_err());
+        assert!(validate_assignable_power_level(MAX_SAFE_POWER_LEVEL + 1).is_err());
+        assert!(validate_assignable_power_level(MAX_SAFE_POWER_LEVEL).is_ok());
     }
 }

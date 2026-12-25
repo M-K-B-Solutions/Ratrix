@@ -789,6 +789,7 @@ pub(super) fn active_modal_inline_error(
             .space_settings
             .as_ref()
             .and_then(|snap| snap.last_error.as_deref()),
+        Some(ActiveModal::RoomSettings) => state.room_settings_last_error.as_deref(),
         Some(ActiveModal::PackManager) => state.last_error.as_deref(),
         _ => None,
     }

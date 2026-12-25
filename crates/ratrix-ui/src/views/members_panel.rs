@@ -5,22 +5,24 @@ use gpui::{
     SharedString, Window,
 };
 use ratrix_core::{
-    CoreCommand, RoomMemberItem, RoomMemberMembership, RoomMemberRole, RoomMembersSnapshot,
+    parse_custom_power_level, CoreCommand, RoomMemberItem, RoomMemberMembership, RoomMemberRole,
+    RoomMembersSnapshot,
 };
 use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
     shell::RatrixShell,
     style::{
-        mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb, mono_section_overline,
+        mono_avatar_tile, mono_cta_button, mono_framed_action_button, mono_ghost_button, mono_rgb,
+        mono_section_overline,
     },
     timeline_state::derive_monogram_initials,
     views::call_stage::clamp_context_menu_position,
 };
 
 pub const MEMBERS_PANEL_WIDTH: f32 = 240.0;
-pub const MEMBER_POPOVER_WIDTH: f32 = 256.0;
-pub const MEMBER_POPOVER_HEIGHT: f32 = 260.0;
+pub const MEMBER_POPOVER_WIDTH: f32 = 276.0;
+pub const MEMBER_POPOVER_HEIGHT: f32 = 340.0;
 
 /// Partitioned room members for the four monochrome sections in the Members panel.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -70,6 +72,7 @@ pub struct MemberPopoverPermissions {
     pub can_message: bool,
     pub can_kick: bool,
     pub can_ban: bool,
+    pub can_change_power_level: bool,
 }
 
 impl MemberPopoverPermissions {
@@ -83,23 +86,27 @@ impl MemberPopoverPermissions {
             can_message: local_user_id != Some(target.user_id.as_str()),
             can_kick: snapshot.can_kick(local_user_id, target),
             can_ban: snapshot.can_ban(local_user_id, target),
+            can_change_power_level: snapshot.can_change_power_level(local_user_id, target),
         }
     }
 
     /// Returns `true` if at least one action button should be shown.
     #[inline]
     pub const fn has_any(self) -> bool {
-        self.can_message || self.can_kick || self.can_ban
+        self.can_message || self.can_kick || self.can_ban || self.can_change_power_level
     }
 }
 
-/// Transient state for the floating Member Action Popover and its inline Kick/Ban confirmation.
+/// Transient state for the floating Member Action Popover and its inline Kick/Ban/Power-Level confirmation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MemberActionPopoverState {
     pub room_id: String,
     pub member: RoomMemberItem,
     pub anchor_pos: (f32, f32),
     pub pending_moderation: Option<ModerationActionKind>,
+    pub pending_self_demote_level: Option<i64>,
+    pub editing_custom_pl: bool,
+    pub power_level_error: Option<String>,
 }
 
 impl MemberActionPopoverState {
@@ -114,17 +121,83 @@ impl MemberActionPopoverState {
             member,
             anchor_pos: (x, y),
             pending_moderation: None,
+            pending_self_demote_level: None,
+            editing_custom_pl: false,
+            power_level_error: None,
         })
     }
 
     /// Enters the two-step inline confirmation for Kick or Ban.
     pub fn request_moderation(&mut self, kind: ModerationActionKind) {
         self.pending_moderation = Some(kind);
+        self.pending_self_demote_level = None;
+        self.editing_custom_pl = false;
+        self.power_level_error = None;
     }
 
-    /// Cancels the two-step inline confirmation back to the action list.
+    /// Cancels any pending Kick/Ban or self-demotion confirmation back to the action list.
     pub fn cancel_moderation(&mut self) {
         self.pending_moderation = None;
+        self.pending_self_demote_level = None;
+        self.editing_custom_pl = false;
+        self.power_level_error = None;
+    }
+
+    /// Validates a power-level change for the popover's target member, staging a self-demotion
+    /// warning (`Ok(None)`) when demoting self or returning `CoreCommand::SetUserPowerLevel` (`Ok(Some)`).
+    pub fn prepare_set_power_level(
+        &mut self,
+        snapshot: &RoomMembersSnapshot,
+        local_user_id: Option<&str>,
+        new_level: i64,
+    ) -> Result<Option<CoreCommand>, String> {
+        if let Err(err) = snapshot.can_set_power_level(local_user_id, &self.member, new_level) {
+            self.power_level_error = Some(err.clone());
+            return Err(err);
+        }
+        if self.member.power_level == new_level {
+            self.power_level_error = None;
+            self.editing_custom_pl = false;
+            return Ok(None);
+        }
+        self.power_level_error = None;
+        if snapshot.is_self_demotion(local_user_id, &self.member, new_level) {
+            self.pending_moderation = None;
+            self.editing_custom_pl = false;
+            self.pending_self_demote_level = Some(new_level);
+            return Ok(None);
+        }
+        self.editing_custom_pl = false;
+        Ok(Some(CoreCommand::SetUserPowerLevel {
+            room_id: self.room_id.clone(),
+            user_id: self.member.user_id.clone(),
+            power_level: new_level,
+            cascade_child_room_ids: Vec::new(),
+        }))
+    }
+
+    /// Parses custom power level text and delegates to `prepare_set_power_level`.
+    pub fn prepare_custom_power_level(
+        &mut self,
+        snapshot: &RoomMembersSnapshot,
+        local_user_id: Option<&str>,
+        raw_level: &str,
+    ) -> Result<Option<CoreCommand>, String> {
+        let parsed = parse_custom_power_level(raw_level).inspect_err(|err| {
+            self.power_level_error = Some(err.clone());
+        })?;
+        self.prepare_set_power_level(snapshot, local_user_id, parsed)
+    }
+
+    /// Confirms a staged self-demotion and emits `CoreCommand::SetUserPowerLevel`.
+    pub fn confirm_self_demote_command(&mut self) -> Option<CoreCommand> {
+        let level = self.pending_self_demote_level.take()?;
+        Some(CoreCommand::SetUserPowerLevel {
+            room_id: self.room_id.clone(),
+            user_id: self.member.user_id.clone(),
+            power_level: level,
+            cascade_child_room_ids: Vec::new(),
+        })
     }
 
     /// Builds `CoreCommand::KickUser` or `CoreCommand::BanUser` with an optional trimmed reason.
@@ -379,6 +452,16 @@ pub fn render_members_panel(
                             cx,
                         ));
                     }
+                    if let Some(ref snap) = snapshot {
+                        if !snap.banned_members.is_empty() {
+                            list = list.child(render_banned_section(
+                                snap,
+                                &active_room_id,
+                                own_user_id.as_deref(),
+                                cx,
+                            ));
+                        }
+                    }
                     list
                 }),
         )
@@ -503,6 +586,85 @@ fn render_member_section(
                             .text_size(px(typography::TEXT_2XS))
                             .text_color(mono_rgb(palette::TEXT_SECONDARY))
                             .child(SharedString::from(tag)),
+                    )
+                }),
+        );
+    }
+
+    section.into_any_element()
+}
+
+fn render_banned_section(
+    snap: &RoomMembersSnapshot,
+    room_id: &str,
+    own_user_id: Option<&str>,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let mut section = div().flex().flex_col().gap(px(spacing::SPACE_1)).child(
+        mono_section_overline(format!("BANNED — {}", snap.banned_members.len()))
+            .px(px(spacing::SPACE_1)),
+    );
+
+    for (ix, banned) in snap.banned_members.iter().enumerate() {
+        let can_unban = snap.can_unban(own_user_id, banned);
+        let rid = room_id.to_owned();
+        let uid = banned.user_id.clone();
+        let sub = banned
+            .reason
+            .as_deref()
+            .unwrap_or_else(|| extract_mxid_localpart(&banned.user_id))
+            .to_owned();
+        section = section.child(
+            div()
+                .id(SharedString::from(format!("member-banned-row-{ix}")))
+                .px(px(spacing::SPACE_1))
+                .py(px(spacing::SPACE_1))
+                .bg(mono_rgb(palette::BG_BASE))
+                .border_1()
+                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_1))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(typography::FONT_UI_SANS)
+                                .text_size(px(typography::TEXT_XS))
+                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                .child(SharedString::from(banned.display_name.clone())),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(SharedString::from(sub)),
+                        ),
+                )
+                .when(can_unban, |row| {
+                    row.child(
+                        mono_framed_action_button(
+                            SharedString::from(format!("member-unban-btn-{ix}")),
+                            "UNBAN",
+                        )
+                        .px(px(spacing::SPACE_1))
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.dispatch(CoreCommand::UnbanUser {
+                                room_id: rid.clone(),
+                                user_id: uid.clone(),
+                                reason: None,
+                            });
+                        })),
                     )
                 }),
         );
@@ -690,106 +852,279 @@ pub fn render_member_action_popover(
                                 ),
                         )
                     })
-                    .when(popover.pending_moderation.is_none(), |card| {
-                        card.when(perms.has_any() || !is_self, |c| {
-                            c.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(spacing::SPACE_1))
-                                    .when(perms.can_message, |actions| {
-                                        let dm_user = target_mxid.clone();
-                                        actions.child(
-                                            render_popover_action_row(
-                                                "member-action-message-btn",
-                                                "[MESSAGE]",
+                    .when_some(popover.pending_self_demote_level, |card, target_pl| {
+                        card.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(spacing::SPACE_2))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .child(SharedString::from(format!(
+                                            "Warning: Demoting yourself to PL {target_pl} may permanently remove your admin/mod permissions."
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(spacing::SPACE_1))
+                                        .child(
+                                            mono_ghost_button(
+                                                "member-self-demote-cancel-btn",
+                                                "CANCEL",
                                             )
-                                            .on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.start_dm_with_member(dm_user.clone(), cx);
-                                                }),
-                                            ),
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_member_moderation(cx);
+                                            })),
                                         )
-                                    })
-                                    .when(!is_self, |actions| {
-                                        let ignore_user = target_mxid.clone();
-                                        let label =
-                                            if is_ignored { "[UNIGNORE]" } else { "[IGNORE]" };
-                                        actions.child(
-                                            render_popover_action_row(
-                                                "member-action-ignore-toggle-btn",
-                                                label,
+                                        .child(
+                                            mono_cta_button(
+                                                "member-self-demote-confirm-btn",
+                                                "CONFIRM DEMOTE",
+                                                true,
                                             )
-                                            .on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    let cmd = if is_ignored {
-                                                        CoreCommand::UnignoreUser {
-                                                            user_id: ignore_user.clone(),
-                                                        }
-                                                    } else {
-                                                        CoreCommand::IgnoreUser {
-                                                            user_id: ignore_user.clone(),
-                                                        }
-                                                    };
-                                                    this.dispatch(cmd);
-                                                    this.close_member_action_popover(cx);
-                                                }),
-                                            ),
-                                        )
-                                    })
-                                    .when(perms.can_kick, |actions| {
-                                        actions.child(
-                                            render_popover_action_row(
-                                                "member-action-kick-btn",
-                                                "[KICK]",
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.confirm_member_self_demote(window, cx);
+                                            })),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(
+                        popover.pending_moderation.is_none()
+                            && popover.pending_self_demote_level.is_none(),
+                        |card| {
+                            let can_set_admin = perms.can_change_power_level
+                                && member.power_level != 100
+                                && snapshot
+                                    .can_set_power_level(own_user_id, member, 100)
+                                    .is_ok();
+                            let can_set_mod = perms.can_change_power_level
+                                && member.power_level != 50
+                                && snapshot
+                                    .can_set_power_level(own_user_id, member, 50)
+                                    .is_ok();
+                            let can_set_member = perms.can_change_power_level
+                                && member.power_level != 0
+                                && snapshot
+                                    .can_set_power_level(own_user_id, member, 0)
+                                    .is_ok();
+                            let editing_custom = popover.editing_custom_pl;
+                            let pl_error = popover.power_level_error.clone();
+
+                            card.when_some(pl_error, |c, err| {
+                                c.child(
+                                    div()
+                                        .p(px(spacing::SPACE_1))
+                                        .bg(mono_rgb(palette::BG_BASE))
+                                        .border_l_2()
+                                        .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .child(SharedString::from(err)),
+                                )
+                            })
+                            .when(perms.has_any() || !is_self, |c| {
+                                c.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(spacing::SPACE_1))
+                                        .when(perms.can_message, |actions| {
+                                            let dm_user = target_mxid.clone();
+                                            actions.child(
+                                                render_popover_action_row(
+                                                    "member-action-message-btn",
+                                                    "[MESSAGE]",
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |this, _, _, cx| {
+                                                        this.start_dm_with_member(
+                                                            dm_user.clone(),
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
                                             )
-                                            .on_click(
-                                                cx.listener(|this, _, window, cx| {
+                                        })
+                                        .when(perms.can_change_power_level, |actions| {
+                                            actions
+                                                .when(can_set_admin, |a| {
+                                                    a.child(
+                                                        render_popover_action_row(
+                                                            "member-action-set-admin-btn",
+                                                            "[SET ADMIN (100)]",
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.set_popover_member_power_level(
+                                                                    100, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                })
+                                                .when(can_set_mod, |a| {
+                                                    a.child(
+                                                        render_popover_action_row(
+                                                            "member-action-set-mod-btn",
+                                                            "[SET MODERATOR (50)]",
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.set_popover_member_power_level(
+                                                                    50, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                })
+                                                .when(can_set_member, |a| {
+                                                    a.child(
+                                                        render_popover_action_row(
+                                                            "member-action-set-member-btn",
+                                                            "[SET MEMBER (0)]",
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.set_popover_member_power_level(
+                                                                    0, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                })
+                                                .when(!editing_custom, |a| {
+                                                    a.child(
+                                                        render_popover_action_row(
+                                                            "member-action-custom-pl-btn",
+                                                            "[SET CUSTOM PL...]",
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.begin_popover_custom_pl(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                })
+                                                .when(editing_custom, |a| {
+                                                    a.child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(spacing::SPACE_1))
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .child(
+                                                                        shell
+                                                                            .member_custom_pl_input
+                                                                            .clone(),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                mono_cta_button(
+                                                                    "member-action-custom-pl-apply",
+                                                                    "SET",
+                                                                    true,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.submit_popover_custom_pl(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            ),
+                                                    )
+                                                })
+                                        })
+                                        .when(!is_self, |actions| {
+                                            let ignore_user = target_mxid.clone();
+                                            let label =
+                                                if is_ignored { "[UNIGNORE]" } else { "[IGNORE]" };
+                                            actions.child(
+                                                render_popover_action_row(
+                                                    "member-action-ignore-toggle-btn",
+                                                    label,
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |this, _, _, cx| {
+                                                        let cmd = if is_ignored {
+                                                            CoreCommand::UnignoreUser {
+                                                                user_id: ignore_user.clone(),
+                                                            }
+                                                        } else {
+                                                            CoreCommand::IgnoreUser {
+                                                                user_id: ignore_user.clone(),
+                                                            }
+                                                        };
+                                                        this.dispatch(cmd);
+                                                        this.close_member_action_popover(cx);
+                                                    },
+                                                )),
+                                            )
+                                        })
+                                        .when(perms.can_kick, |actions| {
+                                            actions.child(
+                                                render_popover_action_row(
+                                                    "member-action-kick-btn",
+                                                    "[KICK]",
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
                                                     this.request_member_moderation(
                                                         ModerationActionKind::Kick,
                                                         window,
                                                         cx,
                                                     );
-                                                }),
-                                            ),
-                                        )
-                                    })
-                                    .when(perms.can_ban, |actions| {
-                                        actions.child(
-                                            render_popover_action_row(
-                                                "member-action-ban-btn",
-                                                "[BAN]",
+                                                })),
                                             )
-                                            .on_click(
-                                                cx.listener(|this, _, window, cx| {
+                                        })
+                                        .when(perms.can_ban, |actions| {
+                                            actions.child(
+                                                render_popover_action_row(
+                                                    "member-action-ban-btn",
+                                                    "[BAN]",
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
                                                     this.request_member_moderation(
                                                         ModerationActionKind::Ban,
                                                         window,
                                                         cx,
                                                     );
-                                                }),
-                                            ),
-                                        )
-                                    }),
-                            )
-                        })
-                        .when(!perms.has_any() && is_self, |c| {
-                            let footer = if is_self {
-                                "You"
-                            } else {
-                                "No moderation actions available"
-                            };
-                            c.child(
-                                div()
-                                    .px(px(spacing::SPACE_1))
-                                    .py(px(spacing::SPACE_MICRO))
-                                    .font_family(typography::FONT_TABULAR_MONO)
-                                    .text_size(px(typography::TEXT_2XS))
-                                    .text_color(mono_rgb(palette::TEXT_MUTED))
-                                    .child(footer),
-                            )
-                        })
-                    }),
+                                                })),
+                                            )
+                                        }),
+                                )
+                            })
+                            .when(!perms.has_any() && is_self, |c| {
+                                let footer = if member.is_privileged_creator() {
+                                    "Room creator (immutable)"
+                                } else {
+                                    "You"
+                                };
+                                c.child(
+                                    div()
+                                        .px(px(spacing::SPACE_1))
+                                        .py(px(spacing::SPACE_MICRO))
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                                        .child(footer),
+                                )
+                            })
+                        },
+                    ),
             )
             .into_any_element(),
     )
@@ -982,6 +1317,7 @@ mod tests {
             invite_level: 50,
             kick_level: 50,
             ban_level: 75,
+            ..Default::default()
         };
 
         // Self: no message, kick, or ban
@@ -1061,5 +1397,78 @@ mod tests {
             assert_eq!(format_member_power_level_badge(pl), pl.to_string());
             assert_eq!(format_member_popover_power_level(pl), format!("PL {pl}"));
         }
+    }
+
+    #[test]
+    fn member_popover_power_level_edits_guard_self_demotion_and_room_v12_creators() {
+        let admin = mk_member(
+            "@admin:m.org",
+            "Admin",
+            RoomMemberMembership::Joined,
+            100,
+            RoomMemberRole::Admin,
+        );
+        let creator = mk_member(
+            "@creator:m.org",
+            "Creator",
+            RoomMemberMembership::Joined,
+            ratrix_core::PRIVILEGED_CREATOR_POWER_LEVEL,
+            RoomMemberRole::Admin,
+        );
+        let bob = mk_member(
+            "@bob:m.org",
+            "Bob",
+            RoomMemberMembership::Joined,
+            0,
+            RoomMemberRole::Member,
+        );
+        let snap = RoomMembersSnapshot {
+            members: vec![creator.clone(), admin.clone(), bob.clone()],
+            local_power_level: 100,
+            power_levels_event_level: 100,
+            ..Default::default()
+        };
+
+        // Creator is completely immutable from Admin's perspective
+        let creator_perms =
+            MemberPopoverPermissions::compute(&snap, Some("@admin:m.org"), &creator);
+        assert!(!creator_perms.can_change_power_level);
+        assert!(!creator_perms.can_kick);
+        assert!(!creator_perms.can_ban);
+
+        // Promoting Bob emits SetUserPowerLevel immediately
+        let mut bob_pop =
+            MemberActionPopoverState::open("!r:m.org".to_owned(), bob, 0.0, 0.0).unwrap();
+        let cmd = bob_pop
+            .prepare_set_power_level(&snap, Some("@admin:m.org"), 50)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cmd,
+            CoreCommand::SetUserPowerLevel {
+                room_id: "!r:m.org".to_owned(),
+                user_id: "@bob:m.org".to_owned(),
+                power_level: 50,
+                cascade_child_room_ids: Vec::new(),
+            }
+        );
+
+        // Self-demotion stages confirmation before emitting command
+        let mut self_pop =
+            MemberActionPopoverState::open("!r:m.org".to_owned(), admin, 0.0, 0.0).unwrap();
+        assert!(self_pop
+            .prepare_set_power_level(&snap, Some("@admin:m.org"), 50)
+            .unwrap()
+            .is_none());
+        assert_eq!(self_pop.pending_self_demote_level, Some(50));
+        assert_eq!(
+            self_pop.confirm_self_demote_command(),
+            Some(CoreCommand::SetUserPowerLevel {
+                room_id: "!r:m.org".to_owned(),
+                user_id: "@admin:m.org".to_owned(),
+                power_level: 50,
+                cascade_child_room_ids: Vec::new(),
+            })
+        );
     }
 }

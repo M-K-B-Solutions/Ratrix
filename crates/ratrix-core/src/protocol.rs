@@ -16,9 +16,10 @@ use crate::{
         HomeserverAuthDiscovery, LayoutMode, PendingInvite, RecoveryState, RecoveryStatusSnapshot,
         RedactedSecret, RoomAliasAction, RoomDraft, RoomItem, RoomJoinRuleMode, RoomKind,
         RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomSearchResult,
-        RoomSettingsSnapshot, SecretString, SessionMeta, SpaceChannelKind, SpaceChildPreview,
-        SpaceItem, SpaceSettingsSnapshot, SyncLifecycle, TimelineEventItem, TypingUser,
-        UserSearchResult, VerificationSession,
+        RoomSettingsSnapshot, SecretString, SessionMeta, SpaceCascadeReport, SpaceChannelAccess,
+        SpaceChannelKind, SpaceChildPreview, SpaceItem, SpaceModerationAction,
+        SpaceSettingsSnapshot, SyncLifecycle, TimelineEventItem, TypingUser, UserSearchResult,
+        VerificationSession,
     },
     image_pack::{ImagePack, ImagePackUsage},
     soundboard_pack::SoundboardPack,
@@ -127,6 +128,7 @@ pub enum CoreCommand {
         kind: SpaceChannelKind,
         encrypted: bool,
         suggested: bool,
+        access: SpaceChannelAccess,
     },
     AddSpaceChild {
         space_id: String,
@@ -186,6 +188,11 @@ pub enum CoreCommand {
         room_id: String,
         user_id: String,
     },
+    InviteUserToSpace {
+        space_id: String,
+        user_id: String,
+        child_room_ids: Vec<String>,
+    },
     KickUser {
         room_id: String,
         user_id: String,
@@ -196,6 +203,25 @@ pub enum CoreCommand {
         user_id: String,
         reason: Option<String>,
     },
+    UnbanUser {
+        room_id: String,
+        user_id: String,
+        reason: Option<String>,
+    },
+    SetUserPowerLevel {
+        room_id: String,
+        user_id: String,
+        power_level: i64,
+        cascade_child_room_ids: Vec<String>,
+    },
+    SpaceModerateUser {
+        space_id: String,
+        user_id: String,
+        action: SpaceModerationAction,
+        reason: Option<String>,
+        cascade_child_room_ids: Vec<String>,
+    },
+    DismissSpaceCascadeReport,
     FetchRoomSettings {
         room_id: String,
     },
@@ -521,6 +547,7 @@ pub enum BackendEvent {
         space_id: String,
         room_id: String,
     },
+    SpaceCascadeCompleted(SpaceCascadeReport),
     RoomEntered {
         room_id: String,
     },
@@ -773,6 +800,7 @@ pub enum BackendEffect {
         kind: SpaceChannelKind,
         encrypted: bool,
         suggested: bool,
+        access: SpaceChannelAccess,
     },
     AddSpaceChild {
         space_id: String,
@@ -835,6 +863,11 @@ pub enum BackendEffect {
         room_id: String,
         user_id: String,
     },
+    InviteUserToSpace {
+        space_id: String,
+        user_id: String,
+        child_room_ids: Vec<String>,
+    },
     KickUser {
         room_id: String,
         user_id: String,
@@ -844,6 +877,24 @@ pub enum BackendEffect {
         room_id: String,
         user_id: String,
         reason: Option<String>,
+    },
+    UnbanUser {
+        room_id: String,
+        user_id: String,
+        reason: Option<String>,
+    },
+    SetUserPowerLevel {
+        room_id: String,
+        user_id: String,
+        power_level: i64,
+        cascade_child_room_ids: Vec<String>,
+    },
+    SpaceModerateUser {
+        space_id: String,
+        user_id: String,
+        action: SpaceModerationAction,
+        reason: Option<String>,
+        cascade_child_room_ids: Vec<String>,
     },
     FetchRoomSettings {
         room_id: String,

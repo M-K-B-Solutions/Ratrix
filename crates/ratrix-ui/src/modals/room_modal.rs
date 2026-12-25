@@ -4,7 +4,7 @@ use gpui::{
     div, prelude::*, px, AnyElement, App, Context, Entity, Focusable, FontWeight, MouseButton,
     SharedString, Window,
 };
-use ratrix_core::{CoreCommand, RoomItem, RoomKind};
+use ratrix_core::{CoreCommand, PendingInvite, RoomKind};
 use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
@@ -66,6 +66,7 @@ impl RoomModalFormState {
     }
 
     pub fn reset(&mut self, cx: &mut Context<RatrixShell>) {
+        self.tab = RoomModalTab::Create;
         self.encrypted = true;
         self.kind = RoomKind::Text;
         self.validation_error = None;
@@ -180,7 +181,7 @@ pub fn render_room_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> 
     let state = shell.state();
     let form = &shell.room_modal_form;
     let active_tab = form.tab;
-    let pending_invites: Vec<&RoomItem> = state.rooms.iter().filter(|r| r.is_invited).collect();
+    let pending_invites: &[PendingInvite] = &state.pending_invites;
     let invite_count = pending_invites.len();
 
     let join_tab_label = if invite_count > 0 {
@@ -191,7 +192,7 @@ pub fn render_room_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> 
 
     let tab_body = match active_tab {
         RoomModalTab::Create => render_create_room_tab(shell, cx),
-        RoomModalTab::Join => render_join_room_tab(shell, &pending_invites, cx),
+        RoomModalTab::Join => render_join_room_tab(shell, pending_invites, cx),
     };
 
     div()
@@ -460,19 +461,26 @@ fn render_create_room_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) ->
 
 fn render_join_room_tab(
     shell: &RatrixShell,
-    pending_invites: &[&RoomItem],
+    pending_invites: &[PendingInvite],
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let form = &shell.room_modal_form;
 
     let invite_rows: Vec<AnyElement> = pending_invites
         .iter()
-        .map(|room| {
-            let room_id_accept = room.id.clone();
-            let room_id_decline = room.id.clone();
-            let enc_tag = if room.is_encrypted { "E2EE" } else { "Plain" };
+        .map(|invite| {
+            let room_id_accept = invite.room_id.clone();
+            let room_id_decline = invite.room_id.clone();
+            let kind_tag = invite.kind_tag();
+            let inviter_sub = invite
+                .inviter_label()
+                .map(|who| format!("Invited by {who} · {}", invite.room_id))
+                .unwrap_or_else(|| invite.room_id.clone());
             div()
-                .id(SharedString::from(format!("room-modal-invite-{}", room.id)))
+                .id(SharedString::from(format!(
+                    "room-modal-invite-{}",
+                    invite.room_id
+                )))
                 .py(px(spacing::SPACE_2))
                 .border_b_1()
                 .border_color(mono_rgb(palette::BORDER_SUBTLE))
@@ -493,7 +501,7 @@ fn render_join_room_tab(
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(mono_rgb(palette::PURE_WHITE))
                                 .overflow_hidden()
-                                .child(SharedString::from(format!("{} · {enc_tag}", room.name))),
+                                .child(SharedString::from(format!("{kind_tag} {}", invite.name))),
                         )
                         .child(
                             div()
@@ -501,7 +509,7 @@ fn render_join_room_tab(
                                 .text_size(px(typography::TEXT_XS))
                                 .text_color(mono_rgb(palette::TEXT_MUTED))
                                 .overflow_hidden()
-                                .child(SharedString::from(room.id.clone())),
+                                .child(SharedString::from(inviter_sub)),
                         ),
                 )
                 .child(
@@ -512,28 +520,30 @@ fn render_join_room_tab(
                         .gap(px(spacing::SPACE_1))
                         .child(
                             mono_cta_button(
-                                SharedString::from(format!("room-modal-accept-{}", room.id)),
+                                SharedString::from(format!("room-modal-accept-{}", invite.room_id)),
                                 "Accept",
                                 true,
                             )
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
-                                    this.dispatch(CoreCommand::JoinRoom {
+                                    this.dispatch(CoreCommand::AcceptInvite {
                                         room_id: room_id_accept.clone(),
                                     });
-                                    this.dispatch(CoreCommand::SelectRoom(room_id_accept.clone()));
                                     this.close_modal(window, cx);
                                 },
                             )),
                         )
                         .child(
                             mono_ghost_button(
-                                SharedString::from(format!("room-modal-decline-{}", room.id)),
+                                SharedString::from(format!(
+                                    "room-modal-decline-{}",
+                                    invite.room_id
+                                )),
                                 "Decline",
                             )
                             .on_click(cx.listener(
                                 move |this, _, _, _| {
-                                    this.dispatch(CoreCommand::LeaveRoom {
+                                    this.dispatch(CoreCommand::DeclineInvite {
                                         room_id: room_id_decline.clone(),
                                     });
                                 },

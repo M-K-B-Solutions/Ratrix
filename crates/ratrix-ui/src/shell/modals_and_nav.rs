@@ -12,8 +12,11 @@ use crate::{
     modals::{
         room_modal::{validate_create_room_form, validate_join_room_target},
         settings_modal::SettingsTab,
-        space_invite_modal::{can_invite_to_space, resolve_space_invite_manual_mxid},
-        space_modal::{validate_create_space_form, validate_join_space_input},
+        space_invite_modal::{
+            can_invite_to_space, diagnose_space_invite_manual_query,
+            resolve_space_invite_manual_mxid,
+        },
+        space_modal::{validate_create_space_form_for_user, validate_join_space_input},
         space_settings_modal::{
             can_edit_space_profile, can_manage_space_children, is_space_settings_busy,
             SpaceSettingsTab,
@@ -132,6 +135,34 @@ impl RatrixShell {
         let raw = self.members_invite_input.read(cx).text().to_owned();
         match validate_matrix_user_id(&raw) {
             Ok(user_id) => {
+                if self
+                    .state
+                    .auth
+                    .user_id()
+                    .is_some_and(|me| me.eq_ignore_ascii_case(&user_id))
+                {
+                    self.members_invite_error = Some("You cannot invite yourself.".to_owned());
+                    cx.notify();
+                    return;
+                }
+                if let Some(snap) = self.state.room_members_for(&room_id) {
+                    if let Some(existing) = snap
+                        .members
+                        .iter()
+                        .find(|m| m.user_id.eq_ignore_ascii_case(&user_id))
+                    {
+                        self.members_invite_error = Some(match existing.membership {
+                            ratrix_core::RoomMemberMembership::Joined => {
+                                format!("{} is already in this room.", existing.user_id)
+                            }
+                            ratrix_core::RoomMemberMembership::Invited => {
+                                format!("{} is already invited to this room.", existing.user_id)
+                            }
+                        });
+                        cx.notify();
+                        return;
+                    }
+                }
                 self.dispatch(CoreCommand::InviteUserToRoom { room_id, user_id });
                 self.members_invite_open = false;
                 self.members_invite_error = None;
@@ -193,13 +224,104 @@ impl RatrixShell {
 
     pub fn cancel_member_moderation(&mut self, cx: &mut Context<Self>) {
         if let Some(popover) = self.member_action_popover.as_mut() {
-            if popover.pending_moderation.is_some() {
+            if popover.pending_moderation.is_some()
+                || popover.pending_self_demote_level.is_some()
+                || popover.editing_custom_pl
+            {
                 popover.cancel_moderation();
                 self.member_moderation_reason_input
+                    .update(cx, |inp, cx| inp.clear(cx));
+                self.member_custom_pl_input
                     .update(cx, |inp, cx| inp.clear(cx));
                 cx.notify();
             }
         }
+    }
+
+    pub fn set_popover_member_power_level(
+        &mut self,
+        new_level: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let own_uid = self.state.auth.user_id().map(str::to_owned);
+        let Some(room_id) = self
+            .member_action_popover
+            .as_ref()
+            .map(|p| p.room_id.clone())
+        else {
+            return;
+        };
+        let Some(snapshot) = self.state.room_members_for(&room_id).cloned() else {
+            return;
+        };
+        let result = self
+            .member_action_popover
+            .as_mut()
+            .map(|pop| pop.prepare_set_power_level(&snapshot, own_uid.as_deref(), new_level));
+        if let Some(Ok(Some(cmd))) = result {
+            self.member_action_popover = None;
+            self.member_custom_pl_input
+                .update(cx, |inp, cx| inp.clear(cx));
+            self.dispatch(cmd);
+            self.restore_workspace_focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn begin_popover_custom_pl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pop) = self.member_action_popover.as_mut() {
+            pop.editing_custom_pl = true;
+            pop.power_level_error = None;
+            let current = pop.member.power_level.to_string();
+            self.member_custom_pl_input.update(cx, |inp, cx| {
+                inp.set_text(current, cx);
+                inp.focus(window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub fn submit_popover_custom_pl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.member_custom_pl_input.read(cx).text().to_owned();
+        let own_uid = self.state.auth.user_id().map(str::to_owned);
+        let Some(room_id) = self
+            .member_action_popover
+            .as_ref()
+            .map(|p| p.room_id.clone())
+        else {
+            return;
+        };
+        let Some(snapshot) = self.state.room_members_for(&room_id).cloned() else {
+            return;
+        };
+        let result = self
+            .member_action_popover
+            .as_mut()
+            .map(|pop| pop.prepare_custom_power_level(&snapshot, own_uid.as_deref(), &raw));
+        if let Some(Ok(Some(cmd))) = result {
+            self.member_action_popover = None;
+            self.member_custom_pl_input
+                .update(cx, |inp, cx| inp.clear(cx));
+            self.dispatch(cmd);
+            self.restore_workspace_focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn confirm_member_self_demote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cmd = self
+            .member_action_popover
+            .as_mut()
+            .and_then(|pop| pop.confirm_self_demote_command());
+        if let Some(cmd) = cmd {
+            self.member_action_popover = None;
+            self.member_custom_pl_input
+                .update(cx, |inp, cx| inp.clear(cx));
+            self.dispatch(cmd);
+            self.restore_workspace_focus(window, cx);
+        }
+        cx.notify();
     }
 
     pub fn confirm_member_moderation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -528,6 +650,18 @@ impl RatrixShell {
             space_name,
             anchor_pos: (x, y),
         });
+        // Lazily hydrate Space permissions & members so [INVITE PEOPLE] / [+ CREATE CHANNEL]
+        // gates reflect authoritative server power levels instead of stale defaults.
+        if self.state.space_settings_for(trimmed).is_none() {
+            self.dispatch(CoreCommand::FetchSpaceSettings {
+                space_id: trimmed.to_owned(),
+            });
+        }
+        if self.state.room_members_for(trimmed).is_none() {
+            self.dispatch(CoreCommand::FetchRoomMembers {
+                room_id: trimmed.to_owned(),
+            });
+        }
         cx.notify();
     }
 
@@ -1051,7 +1185,7 @@ impl RatrixShell {
         }
         self.user_profile_target = None;
         self.emoji_picker.open_target = None;
-        self.room_modal_form.validation_error = None;
+        self.room_modal_form.reset(cx);
         self.active_modal = Some(ActiveModal::RoomManager);
         self.room_modal_form.focus_active_tab(window, cx);
         cx.notify();
@@ -1124,7 +1258,7 @@ impl RatrixShell {
         }
         self.user_profile_target = None;
         self.emoji_picker.open_target = None;
-        self.dm_modal_form.logic.validation_error = None;
+        self.dm_modal_form.reset(cx);
         self.active_modal = Some(ActiveModal::DirectMessage);
         self.dm_modal_form.focus_initial(window, cx);
         cx.notify();
@@ -1215,7 +1349,12 @@ impl RatrixShell {
             .read(cx)
             .text()
             .to_owned();
-        match validate_create_space_form(&name_raw, &topic_raw, &invites_raw) {
+        match validate_create_space_form_for_user(
+            &name_raw,
+            &topic_raw,
+            &invites_raw,
+            self.state.auth.user_id(),
+        ) {
             Ok(cmd) => {
                 self.dispatch(cmd);
                 self.close_modal(window, cx);
@@ -1336,6 +1475,15 @@ impl RatrixShell {
         if !query.trim().is_empty() && candidates.len() == 1 {
             let cand = &candidates[0];
             self.invite_user_to_active_space(cand.user_id.clone(), cand.display_name.clone(), cx);
+            return;
+        }
+        if let Some(reason) = diagnose_space_invite_manual_query(&self.state, &space_id, &query) {
+            self.space_invite_form.logic.error = Some(reason);
+            cx.notify();
+        } else if !query.trim().is_empty() && candidates.is_empty() {
+            self.space_invite_form.logic.error =
+                Some("Enter a full Matrix User ID (@user:server) to invite directly.".to_owned());
+            cx.notify();
         }
     }
 
@@ -1389,7 +1537,10 @@ impl RatrixShell {
         } else {
             self.space_settings_form.focus_profile(window, cx);
         }
-        self.dispatch(CoreCommand::FetchSpaceSettings { space_id: trimmed });
+        self.dispatch(CoreCommand::FetchSpaceSettings {
+            space_id: trimmed.clone(),
+        });
+        self.dispatch(CoreCommand::FetchRoomMembers { room_id: trimmed });
         cx.notify();
     }
 
@@ -1504,11 +1655,124 @@ impl RatrixShell {
             .logic
             .prepare_create_channel(&name_raw, &topic_raw, can_manage, busy)
         {
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    fn joined_child_room_ids_for_space(&self, space_id: &str) -> Vec<String> {
+        let space = self.state.spaces.iter().find(|s| s.id == space_id);
+        self.state
+            .rooms
+            .iter()
+            .filter(|r| {
+                !r.is_direct
+                    && !r.is_invited
+                    && (r.space_id == space_id
+                        || space.is_some_and(|s| s.child_room_ids.iter().any(|id| id == &r.id)))
+            })
+            .map(|r| r.id.clone())
+            .collect()
+    }
+
+    pub fn set_space_settings_member_power_level(
+        &mut self,
+        member: RoomMemberItem,
+        new_level: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let space_id = self.space_settings_form.logic.space_id.clone();
+        let busy = is_space_settings_busy(self.state.space_settings_for(&space_id));
+        let Some(members_snap) = self.state.room_members_for(&space_id).cloned() else {
+            return;
+        };
+        let own_uid = self.state.auth.user_id().map(str::to_owned);
+        let children = self.joined_child_room_ids_for_space(&space_id);
+        if let Ok(Some(cmd)) = self
+            .space_settings_form
+            .logic
+            .prepare_set_member_power_level(
+                &members_snap,
+                own_uid.as_deref(),
+                &member,
+                new_level,
+                children,
+                busy,
+            )
+        {
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn open_space_member_custom_pl(
+        &mut self,
+        user_id: String,
+        current_level: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.space_settings_form.logic.custom_pl_target_user_id = Some(user_id);
+        self.space_settings_form.logic.members_error = None;
+        let text = current_level.to_string();
+        self.space_settings_form
+            .custom_pl_input
+            .update(cx, |inp, cx| {
+                inp.set_text(text, cx);
+                inp.focus(window, cx);
+            });
+        cx.notify();
+    }
+
+    pub fn submit_space_member_custom_pl(
+        &mut self,
+        member: RoomMemberItem,
+        cx: &mut Context<Self>,
+    ) {
+        let space_id = self.space_settings_form.logic.space_id.clone();
+        let busy = is_space_settings_busy(self.state.space_settings_for(&space_id));
+        let raw_level = self
+            .space_settings_form
+            .custom_pl_input
+            .read(cx)
+            .text()
+            .to_owned();
+        let Some(members_snap) = self.state.room_members_for(&space_id).cloned() else {
+            return;
+        };
+        let own_uid = self.state.auth.user_id().map(str::to_owned);
+        let children = self.joined_child_room_ids_for_space(&space_id);
+        if let Ok(Some(cmd)) = self
+            .space_settings_form
+            .logic
+            .prepare_set_member_custom_power_level(
+                &members_snap,
+                own_uid.as_deref(),
+                &member,
+                &raw_level,
+                children,
+                busy,
+            )
+        {
             self.space_settings_form
-                .new_channel_name_input
+                .custom_pl_input
                 .update(cx, |inp, cx| inp.clear(cx));
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn confirm_space_settings_member_action(&mut self, cx: &mut Context<Self>) {
+        let space_id = self.space_settings_form.logic.space_id.clone();
+        let busy = is_space_settings_busy(self.state.space_settings_for(&space_id));
+        let children = self.joined_child_room_ids_for_space(&space_id);
+        if let Ok(cmd) = self
+            .space_settings_form
+            .logic
+            .confirm_pending_member_action(children, busy)
+        {
             self.space_settings_form
-                .new_channel_topic_input
+                .custom_pl_input
                 .update(cx, |inp, cx| inp.clear(cx));
             self.dispatch(cmd);
         }
@@ -1655,7 +1919,12 @@ impl RatrixShell {
         self.dispatch(CoreCommand::FetchRoomSettings {
             room_id: trimmed.clone(),
         });
-        self.dispatch(CoreCommand::FetchRoomNotificationMode { room_id: trimmed });
+        self.dispatch(CoreCommand::FetchRoomNotificationMode {
+            room_id: trimmed.clone(),
+        });
+        if self.state.room_members_for(&trimmed).is_none() {
+            self.dispatch(CoreCommand::FetchRoomMembers { room_id: trimmed });
+        }
         cx.notify();
     }
 
@@ -1857,6 +2126,12 @@ impl RatrixShell {
             Some(ActiveModal::CreateSpace) => {
                 self.create_space_form.reset(cx);
             }
+            Some(ActiveModal::RoomManager) => {
+                self.room_modal_form.reset(cx);
+            }
+            Some(ActiveModal::DirectMessage) => {
+                self.dm_modal_form.reset(cx);
+            }
             Some(ActiveModal::SpaceInvite) => {
                 self.space_invite_form.reset(cx);
             }
@@ -1917,10 +2192,11 @@ impl RatrixShell {
             participant_mixer_popover_open: self.participant_mixer_popover.is_some(),
             preview_context_menu_open: self.local_preview.context_menu_pos.is_some(),
             remote_stream_context_menu_open: self.remote_stream_context_menu.is_some(),
-            member_moderation_confirm_open: self
-                .member_action_popover
-                .as_ref()
-                .is_some_and(|p| p.pending_moderation.is_some()),
+            member_moderation_confirm_open: self.member_action_popover.as_ref().is_some_and(|p| {
+                p.pending_moderation.is_some()
+                    || p.pending_self_demote_level.is_some()
+                    || p.editing_custom_pl
+            }),
             member_action_popover_open: self.member_action_popover.is_some(),
             pinned_popover_open: self.pinned_popover.is_some(),
             user_profile_open: self.user_profile_target.is_some(),

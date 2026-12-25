@@ -1047,6 +1047,7 @@ async fn slice4_members_sorting_moderation_and_ui_grouping() {
             invite_level: 50,
             kick_level: 50,
             ban_level: 50,
+            ..Default::default()
         },
     );
 
@@ -1086,6 +1087,7 @@ async fn slice4_members_sorting_moderation_and_ui_grouping() {
         invite_level: 50,
         kick_level: 50,
         ban_level: 50,
+        ..Default::default()
     };
     assert!(!low_priv.can_invite());
     assert!(!low_priv.can_kick(Some("@carol:hs"), &snap.members[1]));

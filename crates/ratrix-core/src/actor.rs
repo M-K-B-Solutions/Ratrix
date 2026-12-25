@@ -1249,6 +1249,7 @@ fn spawn_backend_effect<B: MatrixBackend>(
                 kind,
                 encrypted,
                 suggested,
+                access,
             } => {
                 let req = CreateSpaceChannelRequest {
                     space_id: space_id.clone(),
@@ -1257,6 +1258,7 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     kind,
                     encrypted,
                     suggested,
+                    access,
                 };
                 match backend.create_space_channel(req).await {
                     Ok(room_id) => {
@@ -1362,32 +1364,43 @@ fn spawn_backend_effect<B: MatrixBackend>(
                 encrypted,
                 is_direct,
                 invite_user_ids,
-            } => match backend
-                .create_room(CreateRoomRequest {
-                    name,
-                    topic,
-                    parent_space_id,
-                    kind,
-                    encrypted,
-                    is_direct,
-                    invite_user_ids,
-                })
-                .await
-            {
-                Ok(room_id) => {
-                    let _ = evt_tx
-                        .send_async(BackendEvent::RoomEntered { room_id })
-                        .await;
+            } => {
+                let refresh_space = parent_space_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != crate::domain::SYNTHETIC_DM_SPACE_ID)
+                    .map(ToOwned::to_owned);
+                match backend
+                    .create_room(CreateRoomRequest {
+                        name,
+                        topic,
+                        parent_space_id,
+                        kind,
+                        encrypted,
+                        is_direct,
+                        invite_user_ids,
+                    })
+                    .await
+                {
+                    Ok(room_id) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomEntered { room_id })
+                            .await;
+                        if let Some(space_id) = refresh_space {
+                            refresh_and_emit_space_settings(backend.as_ref(), &evt_tx, space_id)
+                                .await;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "create_room".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
                 }
-                Err(err) => {
-                    let _ = evt_tx
-                        .send_async(BackendEvent::Error {
-                            scope: "create_room".to_owned(),
-                            message: err.to_string(),
-                        })
-                        .await;
-                }
-            },
+            }
             BackendEffect::JoinRoom { room_id } => {
                 tracing::info!(room_id = %room_id, "Joining Matrix room");
                 match backend.join_room(&room_id).await {
@@ -1533,6 +1546,29 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     }
                 }
             }
+            BackendEffect::InviteUserToSpace {
+                space_id,
+                user_id,
+                child_room_ids,
+            } => match backend
+                .invite_user_to_space(&space_id, &user_id, &child_room_ids)
+                .await
+            {
+                Ok(report) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::SpaceCascadeCompleted(report))
+                        .await;
+                    refresh_and_emit_room_members(backend.as_ref(), &evt_tx, space_id).await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "invite_user_to_space".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
             BackendEffect::KickUser {
                 room_id,
                 user_id,
@@ -1562,6 +1598,86 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     let _ = evt_tx
                         .send_async(BackendEvent::Error {
                             scope: "ban_user".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
+            BackendEffect::UnbanUser {
+                room_id,
+                user_id,
+                reason,
+            } => match backend.unban_user(&room_id, &user_id, reason).await {
+                Ok(()) => {
+                    refresh_and_emit_room_members(backend.as_ref(), &evt_tx, room_id).await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "unban_user".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
+            BackendEffect::SetUserPowerLevel {
+                room_id,
+                user_id,
+                power_level,
+                cascade_child_room_ids,
+            } => match backend
+                .set_user_power_level(&room_id, &user_id, power_level, &cascade_child_room_ids)
+                .await
+            {
+                Ok(maybe_report) => {
+                    if let Some(report) = maybe_report {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::SpaceCascadeCompleted(report))
+                            .await;
+                    }
+                    refresh_and_emit_room_members(backend.as_ref(), &evt_tx, room_id.clone()).await;
+                    if let Ok(snap) = backend.fetch_space_settings(&room_id).await {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::SpaceSettingsLoaded(snap))
+                            .await;
+                    } else if let Ok(snap) = backend.fetch_room_settings(&room_id).await {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomSettingsUpdated {
+                                room_id,
+                                snapshot: snap,
+                            })
+                            .await;
+                    }
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "set_user_power_level".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
+            BackendEffect::SpaceModerateUser {
+                space_id,
+                user_id,
+                action,
+                reason,
+                cascade_child_room_ids,
+            } => match backend
+                .space_moderate_user(&space_id, &user_id, action, reason, &cascade_child_room_ids)
+                .await
+            {
+                Ok(report) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::SpaceCascadeCompleted(report))
+                        .await;
+                    refresh_and_emit_room_members(backend.as_ref(), &evt_tx, space_id).await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "space_moderate_user".to_owned(),
                             message: err.to_string(),
                         })
                         .await;
@@ -3128,6 +3244,7 @@ mod tests {
         mock_room_members:
             StdMutex<std::collections::HashMap<String, crate::domain::RoomMembersSnapshot>>,
         recorded_moderation_ops: StdMutex<Vec<String>>,
+        fail_invite_rooms: StdMutex<std::collections::HashSet<String>>,
         mock_room_settings:
             StdMutex<std::collections::HashMap<String, crate::domain::RoomSettingsSnapshot>>,
         fail_room_settings_op: StdMutex<Option<String>>,
@@ -3686,6 +3803,14 @@ mod tests {
                 .lock()
                 .expect("lock recorded_moderation_ops")
                 .push(format!("invite:{room_id}:{user_id}"));
+            if self
+                .fail_invite_rooms
+                .lock()
+                .expect("lock fail_invite_rooms")
+                .contains(room_id)
+            {
+                return Err(BackendError::Forbidden("M_FORBIDDEN".to_owned()));
+            }
             let mut map = self
                 .mock_room_members
                 .lock()
@@ -5743,6 +5868,7 @@ mod tests {
                     invite_level: 0,
                     kick_level: 50,
                     ban_level: 50,
+                    ..RoomMembersSnapshot::default()
                 },
             );
 
@@ -6693,6 +6819,7 @@ mod tests {
                 kind: crate::domain::SpaceChannelKind::Text,
                 encrypted: true,
                 suggested: true,
+                access: crate::domain::SpaceChannelAccess::SpaceMembers,
             })
             .await
             .expect("send CreateSpaceChannel text");
@@ -6705,6 +6832,7 @@ mod tests {
                 kind: crate::domain::SpaceChannelKind::Voice,
                 encrypted: false,
                 suggested: false,
+                access: crate::domain::SpaceChannelAccess::SpaceMembers,
             })
             .await
             .expect("send CreateSpaceChannel voice");
@@ -7367,6 +7495,78 @@ mod tests {
         );
 
         ui_bridge.send(CoreCommand::Shutdown);
+        let _ = actor_handle.await;
+    }
+
+    #[tokio::test]
+    async fn actor_space_cascade_invite_and_moderation_surface_partial_failures() {
+        let backend = Arc::new(MockMatrixBackend::default());
+        let space_id = "!sp:localhost:8008".to_owned();
+        let child_ok = "!c1:localhost:8008".to_owned();
+        let child_fail = "!c2:localhost:8008".to_owned();
+        {
+            let mut members = backend.mock_room_members.lock().expect("lock members");
+            members.insert(
+                space_id.clone(),
+                crate::domain::RoomMembersSnapshot {
+                    local_power_level: 100,
+                    invite_level: 0,
+                    kick_level: 50,
+                    ban_level: 50,
+                    ..Default::default()
+                },
+            );
+            members.insert(
+                child_ok.clone(),
+                crate::domain::RoomMembersSnapshot {
+                    local_power_level: 100,
+                    invite_level: 0,
+                    kick_level: 50,
+                    ban_level: 50,
+                    ..Default::default()
+                },
+            );
+        }
+        backend
+            .fail_invite_rooms
+            .lock()
+            .expect("lock fail_invite_rooms")
+            .insert(child_fail.clone());
+
+        let (bridge, endpoints) = create_bridge();
+        let mut initial = AppState::empty_logged_out();
+        initial.auth = AuthState::LoggedIn(SessionMeta {
+            homeserver_url: "http://localhost:8008".to_owned(),
+            user_id: "@alice:localhost:8008".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: true,
+        });
+        let actor_handle = tokio::spawn(run_core_actor(initial, Arc::clone(&backend), endpoints));
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::InviteUserToSpace {
+                space_id: space_id.clone(),
+                user_id: "@bob:localhost:8008".to_owned(),
+                child_room_ids: vec![child_ok.clone(), child_fail.clone()],
+            })
+            .await
+            .expect("send InviteUserToSpace");
+
+        let state_after =
+            wait_for_actor_state(&bridge.evt_rx, |s| s.last_space_cascade_report.is_some()).await;
+        let report = state_after
+            .last_space_cascade_report
+            .as_ref()
+            .expect("cascade report");
+        assert_eq!(report.space_id, space_id);
+        assert_eq!(report.target_user_id, "@bob:localhost:8008");
+        assert_eq!(report.succeeded_rooms, vec![child_ok]);
+        assert_eq!(report.failed_rooms.len(), 1);
+        assert_eq!(report.failed_rooms[0].room_id, child_fail);
+        assert!(report.has_failures());
+
+        bridge.send(CoreCommand::Shutdown);
         let _ = actor_handle.await;
     }
 }

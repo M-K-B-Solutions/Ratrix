@@ -961,6 +961,7 @@ fn v031_typing_ttl_unread_divider_muted_rooms_and_avatar_hydration() {
             invite_level: 50,
             kick_level: 50,
             ban_level: 50,
+            ..Default::default()
         },
     });
     let _ = state.reduce_backend_event(BackendEvent::AccountProfileUpdated {
