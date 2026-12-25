@@ -2216,6 +2216,124 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     }
                 }
             }
+            BackendEffect::FetchLightboxImage { request_id, source } => match source {
+                crate::protocol::LightboxMediaSource::PrivateAttachment { room_id, event_id } => {
+                    let cache_for_get = Arc::clone(&media_cache);
+                    let r_get = room_id.clone();
+                    let e_get = event_id.clone();
+                    let cached = tokio::task::spawn_blocking(move || {
+                        cache_for_get.get_private(&r_get, &e_get)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+
+                    if let Some(hit) = cached {
+                        if hit.data.len() > MAX_PRIVATE_IMAGE_PREVIEW_BYTES {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::LightboxImageError {
+                                    request_id,
+                                    reason: "Image exceeds 16 MiB lightbox limit".to_owned(),
+                                })
+                                .await;
+                        } else {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::LightboxImageReady {
+                                    request_id,
+                                    mime_type: hit.mime_type,
+                                    data: hit.data,
+                                })
+                                .await;
+                        }
+                        return;
+                    }
+
+                    match backend.download_attachment(&room_id, &event_id).await {
+                        Ok(dl) => {
+                            let cache_for_put = Arc::clone(&media_cache);
+                            let r_put = dl.room_id.clone();
+                            let e_put = dl.event_id.clone();
+                            let f_put = dl.filename.clone();
+                            let m_put = dl.mime_type.clone();
+                            let d_put = Arc::clone(&dl.data);
+                            if let Ok(stats) = tokio::task::spawn_blocking(move || {
+                                cache_for_put.put_private(&r_put, &e_put, &f_put, &m_put, &d_put)
+                            })
+                            .await
+                            {
+                                let _ = evt_tx
+                                    .send_async(BackendEvent::CacheStatsUpdated(stats))
+                                    .await;
+                            }
+
+                            if dl.data.len() > MAX_PRIVATE_IMAGE_PREVIEW_BYTES {
+                                let _ = evt_tx
+                                    .send_async(BackendEvent::LightboxImageError {
+                                        request_id,
+                                        reason: "Image exceeds 16 MiB lightbox limit".to_owned(),
+                                    })
+                                    .await;
+                            } else {
+                                let _ = evt_tx
+                                    .send_async(BackendEvent::LightboxImageReady {
+                                        request_id,
+                                        mime_type: dl.mime_type,
+                                        data: dl.data,
+                                    })
+                                    .await;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::LightboxImageError {
+                                    request_id,
+                                    reason: err.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                }
+                crate::protocol::LightboxMediaSource::PublicMedia { mxc_uri } => {
+                    let backend_ref = Arc::clone(&backend);
+                    let uri_for_fetch = mxc_uri.clone();
+                    match media_cache
+                        .get_or_fetch_public(&mxc_uri, || async move {
+                            backend_ref.download_public_media(&uri_for_fetch).await
+                        })
+                        .await
+                    {
+                        Ok((blob, stats)) => {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::CacheStatsUpdated(stats))
+                                .await;
+                            if blob.data.len() > MAX_PRIVATE_IMAGE_PREVIEW_BYTES {
+                                let _ = evt_tx
+                                    .send_async(BackendEvent::LightboxImageError {
+                                        request_id,
+                                        reason: "Image exceeds 16 MiB lightbox limit".to_owned(),
+                                    })
+                                    .await;
+                            } else {
+                                let _ = evt_tx
+                                    .send_async(BackendEvent::LightboxImageReady {
+                                        request_id,
+                                        mime_type: blob.mime_type,
+                                        data: blob.data,
+                                    })
+                                    .await;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::LightboxImageError {
+                                    request_id,
+                                    reason: err.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                }
+            },
             BackendEffect::EditMessage {
                 room_id,
                 target_event_id,
@@ -2985,6 +3103,7 @@ mod tests {
         logout_calls: AtomicUsize,
         shutdown_calls: AtomicUsize,
         public_fetch_calls: AtomicUsize,
+        private_fetch_calls: AtomicUsize,
         fail_pack_puts: AtomicBool,
         stall_create_space: AtomicBool,
         evt_tx: StdMutex<Option<flume::Sender<BackendEvent>>>,
@@ -3867,6 +3986,7 @@ mod tests {
             room_id: &str,
             event_id: &str,
         ) -> Result<DownloadedAttachment, BackendError> {
+            self.private_fetch_calls.fetch_add(1, Ordering::SeqCst);
             let (filename, mime_type, data): (&str, &str, Arc<[u8]>) = if event_id.contains("huge")
             {
                 (
@@ -4647,6 +4767,159 @@ mod tests {
             }
         }
         assert!(failed_huge);
+
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits");
+    }
+
+    #[tokio::test]
+    async fn lightbox_fetch_reuses_private_and_public_caches_and_enforces_16mib_cap() {
+        use crate::protocol::LightboxMediaSource;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let media_cache = SplitMediaCache::open(
+            dir.path().join("public"),
+            dir.path().join("private"),
+            Some(dir.path().join("prefs.json")),
+            Arc::new(crate::cache::UnavailableMediaKeyProvider),
+        );
+
+        let initial = AppState::empty_logged_out();
+        let (ui_bridge, worker_endpoints) = create_bridge();
+        let backend = Arc::new(MockMatrixBackend::default());
+        let actor_handle = tokio::spawn(run_core_actor_with_cache(
+            initial,
+            Arc::clone(&backend),
+            Arc::clone(&media_cache),
+            worker_endpoints,
+        ));
+
+        // 1. Private preview populates cache (1 network download).
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::FetchPrivateImagePreview {
+                room_id: "!r:hs".to_owned(),
+                event_id: "$img_cached".to_owned(),
+            })
+            .await
+            .expect("send preview");
+        let mut preview_ok = false;
+        for _ in 0..8 {
+            if let Ok(CoreEvent::PrivateImagePreviewLoaded { event_id, .. }) =
+                ui_bridge.evt_rx.recv_async().await
+            {
+                assert_eq!(event_id, "$img_cached");
+                preview_ok = true;
+                break;
+            }
+        }
+        assert!(preview_ok);
+        assert_eq!(backend.private_fetch_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Lightbox fetch for the same private attachment hits cache (0 extra downloads).
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::FetchLightboxImage {
+                request_id: 7,
+                source: LightboxMediaSource::PrivateAttachment {
+                    room_id: "!r:hs".to_owned(),
+                    event_id: "$img_cached".to_owned(),
+                },
+            })
+            .await
+            .expect("send lightbox private");
+        let mut lb_priv_ok = false;
+        for _ in 0..8 {
+            if let Ok(CoreEvent::LightboxImageLoaded {
+                request_id,
+                mime_type,
+                ..
+            }) = ui_bridge.evt_rx.recv_async().await
+            {
+                assert_eq!(request_id, 7);
+                assert_eq!(mime_type, "image/png");
+                lb_priv_ok = true;
+                break;
+            }
+        }
+        assert!(lb_priv_ok);
+        assert_eq!(backend.private_fetch_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Public media lightbox fetch downloads once, then hits disk LRU cache on second call.
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::FetchLightboxImage {
+                request_id: 8,
+                source: LightboxMediaSource::PublicMedia {
+                    mxc_uri: "mxc://hs/stk1".to_owned(),
+                },
+            })
+            .await
+            .expect("send lightbox public 1");
+        let mut pub1_ok = false;
+        for _ in 0..8 {
+            if let Ok(CoreEvent::LightboxImageLoaded { request_id, .. }) =
+                ui_bridge.evt_rx.recv_async().await
+            {
+                assert_eq!(request_id, 8);
+                pub1_ok = true;
+                break;
+            }
+        }
+        assert!(pub1_ok);
+        assert_eq!(backend.public_fetch_calls.load(Ordering::SeqCst), 1);
+
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::FetchLightboxImage {
+                request_id: 9,
+                source: LightboxMediaSource::PublicMedia {
+                    mxc_uri: "mxc://hs/stk1".to_owned(),
+                },
+            })
+            .await
+            .expect("send lightbox public 2");
+        let mut pub2_ok = false;
+        for _ in 0..8 {
+            if let Ok(CoreEvent::LightboxImageLoaded { request_id, .. }) =
+                ui_bridge.evt_rx.recv_async().await
+            {
+                assert_eq!(request_id, 9);
+                pub2_ok = true;
+                break;
+            }
+        }
+        assert!(pub2_ok);
+        assert_eq!(backend.public_fetch_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Oversized (> 16 MiB) private attachment fails cleanly for lightbox.
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::FetchLightboxImage {
+                request_id: 10,
+                source: LightboxMediaSource::PrivateAttachment {
+                    room_id: "!r:hs".to_owned(),
+                    event_id: "$huge_lb".to_owned(),
+                },
+            })
+            .await
+            .expect("send lightbox huge");
+        let mut huge_failed = false;
+        for _ in 0..8 {
+            if let Ok(CoreEvent::LightboxImageFailed { request_id, reason }) =
+                ui_bridge.evt_rx.recv_async().await
+            {
+                assert_eq!(request_id, 10);
+                assert!(reason.contains("16 MiB"));
+                huge_failed = true;
+                break;
+            }
+        }
+        assert!(huge_failed);
 
         ui_bridge
             .cmd_tx

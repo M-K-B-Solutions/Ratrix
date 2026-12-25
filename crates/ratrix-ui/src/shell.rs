@@ -9,17 +9,19 @@ use std::{
 
 use gpui::{
     actions, div, prelude::*, px, size, App, AsyncApp, Bounds, ClipboardItem, Context, Entity,
-    FocusHandle, Focusable, FontWeight, Global, KeyBinding, ListAlignment, ListState, MouseButton,
-    MouseMoveEvent, PathPromptOptions, Pixels, QuitMode, SharedString, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowHandle, WindowId, WindowOptions, WindowVisibility,
+    FocusHandle, Focusable, FontWeight, Global, KeyBinding, KeyDownEvent, ListAlignment, ListState,
+    MouseButton, MouseMoveEvent, PathPromptOptions, Pixels, QuitMode, RenderImage, ScrollEvent,
+    SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowId,
+    WindowOptions, WindowVisibility,
 };
 use ratrix_core::{
     format_typing_summary, mxid_localpart, sniff_audio_mime,
     state::{CallNotificationType, IncomingCallState, REMOTE_TYPING_EXPIRY_TTL},
     validate_matrix_user_id, validate_soundboard_audio_mime, AccountDeviceItem, AppState,
-    AuthState, CoreCommand, CoreEvent, LayoutMode, RecoveryState, RedactedSecret, RoomAliasAction,
-    RoomMemberItem, SecretString, SyncLifecycle, TimelineEventItem, UiBridge, VerificationPhase,
-    MAX_SOUNDBOARD_UPLOAD_BYTES, SYNTHETIC_DM_SPACE_ID,
+    AuthState, CoreCommand, CoreEvent, LayoutMode, LightboxMediaSource, RecoveryState,
+    RedactedSecret, RoomAliasAction, RoomMemberItem, SecretString, SyncLifecycle,
+    TimelineEventItem, UiBridge, VerificationPhase, MAX_SOUNDBOARD_UPLOAD_BYTES,
+    SYNTHETIC_DM_SPACE_ID,
 };
 use ratrix_theme::{palette, semantic, spacing, typography};
 
@@ -50,7 +52,14 @@ use crate::{
             DEFAULT_LAYOUT_B_DRAWER_WIDTH_PX, DEFAULT_STAGE_SPLIT_RATIO,
         },
     },
-    media_assets::{decode_bytes_to_render_image, probe_image_dimensions, UiImageCache},
+    lightbox::{
+        apply_decoded_lightbox_image, apply_lightbox_error, compute_lightbox_base_size,
+        lightbox_canvas_size, render_lightbox_overlay, LightboxState, LIGHTBOX_TOOLBAR_HEIGHT,
+        LIGHTBOX_WHEEL_STEP_PX,
+    },
+    media_assets::{
+        decode_bytes_to_render_image, probe_image_dimensions, UiImageCache, MAX_SOURCE_DIMENSION,
+    },
     mention_autocomplete::{
         build_mention_replacement, collect_mention_candidates, extract_mention_trigger,
         rank_mention_candidates, MentionCandidate, MentionTrigger, MAX_MENTION_CANDIDATES,
@@ -584,6 +593,7 @@ pub struct SpaceHeaderActionsMenuState {
 /// Snapshot of modal/popover/editing state used to resolve single-step `Esc` priority.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EscapeContext {
+    pub lightbox_open: bool,
     pub voice_note_recording_active: bool,
     pub sidebar_room_context_menu_open: bool,
     pub room_header_actions_menu_open: bool,
@@ -615,6 +625,7 @@ pub struct EscapeContext {
 /// Ordered action returned by [`resolve_escape_action`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscapeAction {
+    CloseLightbox,
     CancelVoiceNoteRecording,
     CloseSidebarRoomContextMenu,
     CloseRoomHeaderActionsMenu,
@@ -645,7 +656,9 @@ pub enum EscapeAction {
 
 /// Resolves the highest-priority single Escape action for the current UI state.
 pub const fn resolve_escape_action(ctx: &EscapeContext) -> Option<EscapeAction> {
-    if ctx.voice_note_recording_active {
+    if ctx.lightbox_open {
+        Some(EscapeAction::CloseLightbox)
+    } else if ctx.voice_note_recording_active {
         Some(EscapeAction::CancelVoiceNoteRecording)
     } else if ctx.sidebar_room_context_menu_open {
         Some(EscapeAction::CloseSidebarRoomContextMenu)
@@ -1749,6 +1762,8 @@ pub struct RatrixShell {
     copied_feedback_generation: u64,
     pub media_assets: UiImageCache,
     pub private_image_assets: UiImageCache,
+    pub lightbox: Option<LightboxState>,
+    pub lightbox_generation: u64,
     prev_main_room_id: String,
     prev_main_fps: Vec<TimelineRowFingerprint>,
     prev_main_has_typing_strip: bool,
@@ -2728,6 +2743,8 @@ impl RatrixShell {
                 MAX_PRIVATE_PREVIEW_ASSETS,
                 MAX_PRIVATE_PREVIEW_BYTES_BUDGET,
             ),
+            lightbox: None,
+            lightbox_generation: 0,
             prev_main_room_id,
             prev_main_fps: initial_main_fps,
             prev_main_has_typing_strip: false,
@@ -2885,6 +2902,7 @@ impl RatrixShell {
         self.media_assets.clear_all(window.as_deref_mut(), cx);
         self.private_image_assets
             .clear_all(window.as_deref_mut(), cx);
+        self.drop_lightbox_state(window.as_deref_mut(), cx);
         self.recovery_key_revealed = false;
         self.recovery_reset_confirm.cancel();
         self.recovery_key_input.update(cx, |inp, cx| inp.clear(cx));
@@ -5671,6 +5689,7 @@ impl RatrixShell {
         }
         if private_cache_wiped {
             self.private_image_assets.clear_all(Some(window), cx);
+            self.drop_lightbox_state(Some(window), cx);
         } else if room_changed {
             let active_prefix = if self.state.active_room_id.trim().is_empty() {
                 None
@@ -5685,6 +5704,7 @@ impl RatrixShell {
                 Some(window),
                 cx,
             );
+            self.drop_lightbox_state(Some(window), cx);
         }
         self.sync_timeline_lists();
         self.schedule_auto_mark_room_read(cx);
@@ -7000,6 +7020,7 @@ impl RatrixShell {
                 .is_some_and(|(_, c)| !c.is_empty());
 
         let ctx = EscapeContext {
+            lightbox_open: self.lightbox.is_some(),
             voice_note_recording_active: self.voice_note_recorder.is_recording(),
             sidebar_room_context_menu_open: self.sidebar_room_context_menu.is_some(),
             room_header_actions_menu_open: self.room_header_actions_menu.is_some(),
@@ -7038,6 +7059,9 @@ impl RatrixShell {
         };
 
         match action {
+            EscapeAction::CloseLightbox => {
+                self.close_lightbox(Some(window), cx);
+            }
             EscapeAction::CancelVoiceNoteRecording => {
                 self.cancel_voice_note_recording(cx);
                 self.restore_workspace_focus(window, cx);
@@ -9034,6 +9058,185 @@ impl RatrixShell {
         cx.notify();
     }
 
+    fn drop_lightbox_state(&mut self, window: Option<&mut Window>, cx: &mut App) -> bool {
+        self.lightbox_generation = self.lightbox_generation.wrapping_add(1);
+        if let Some(lb) = self.lightbox.take() {
+            if let Some(img) = lb.full_image {
+                cx.drop_image(img, window);
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn open_lightbox(
+        &mut self,
+        source: LightboxMediaSource,
+        filename: String,
+        dimensions: Option<(u32, u32)>,
+        placeholder_image: Option<Arc<RenderImage>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Exit path 2: replacing an open lightbox drops its previous dedicated full-res image
+        // and invalidates any in-flight async decode from the prior generation.
+        let _ = self.drop_lightbox_state(Some(window), cx);
+        let gen = self.lightbox_generation;
+        self.lightbox = Some(LightboxState::new(
+            gen,
+            source.clone(),
+            filename,
+            dimensions,
+            placeholder_image,
+        ));
+        self.dispatch(CoreCommand::FetchLightboxImage {
+            request_id: gen,
+            source,
+        });
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub fn close_lightbox(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        // Exit path 1: closing the lightbox drops its dedicated full-res image immediately.
+        if self.drop_lightbox_state(window, cx) {
+            cx.notify();
+        }
+    }
+
+    pub fn handle_lightbox_image_loaded(
+        &mut self,
+        request_id: u64,
+        data: Arc<[u8]>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .lightbox
+            .as_ref()
+            .is_some_and(|lb| lb.generation == request_id)
+        {
+            return;
+        }
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let decode_res = bg
+                .spawn(async move { decode_bytes_to_render_image(&data, MAX_SOURCE_DIMENSION) })
+                .await;
+            let _ = this.update(cx, |shell, cx| match decode_res {
+                Ok((render_img, approx_bytes)) => {
+                    let sz = render_img.size(0);
+                    let w = i32::from(sz.width);
+                    let h = i32::from(sz.height);
+                    let natural_dims = (w > 0 && h > 0).then_some((w as u32, h as u32));
+                    if let Some(img_to_drop) = apply_decoded_lightbox_image(
+                        &mut shell.lightbox,
+                        shell.lightbox_generation,
+                        request_id,
+                        render_img,
+                        approx_bytes,
+                        natural_dims,
+                    ) {
+                        cx.drop_image(img_to_drop, None);
+                    }
+                    cx.notify();
+                }
+                Err(reason) => {
+                    if apply_lightbox_error(
+                        &mut shell.lightbox,
+                        shell.lightbox_generation,
+                        request_id,
+                        reason,
+                    ) {
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn handle_lightbox_image_failed(
+        &mut self,
+        request_id: u64,
+        reason: String,
+        cx: &mut Context<Self>,
+    ) {
+        if apply_lightbox_error(
+            &mut self.lightbox,
+            self.lightbox_generation,
+            request_id,
+            reason,
+        ) {
+            cx.notify();
+        }
+    }
+
+    pub fn handle_lightbox_scroll_wheel(
+        &mut self,
+        ev: &ScrollEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (canvas_w, canvas_h) = lightbox_canvas_size(window);
+        let Some(lb) = self.lightbox.as_mut() else {
+            return;
+        };
+        let (base_w, base_h) =
+            compute_lightbox_base_size(lb.effective_dimensions(), canvas_w, canvas_h);
+        let delta_y = f32::from(ev.delta.pixel_delta(px(LIGHTBOX_WHEEL_STEP_PX)).y);
+        let cursor_x = f32::from(ev.position.x);
+        let cursor_y = f32::from(ev.position.y) - LIGHTBOX_TOOLBAR_HEIGHT;
+        if lb.viewport.zoom_at(
+            delta_y, cursor_x, cursor_y, base_w, base_h, canvas_w, canvas_h,
+        ) {
+            cx.notify();
+        }
+    }
+
+    pub fn start_lightbox_drag(&mut self, pointer_x: f32, pointer_y: f32, cx: &mut Context<Self>) {
+        if let Some(lb) = self.lightbox.as_mut() {
+            lb.viewport.start_drag(pointer_x, pointer_y);
+            cx.notify();
+        }
+    }
+
+    pub fn update_lightbox_drag(
+        &mut self,
+        pointer_x: f32,
+        pointer_y: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (canvas_w, canvas_h) = lightbox_canvas_size(window);
+        let Some(lb) = self.lightbox.as_mut() else {
+            return;
+        };
+        let (base_w, base_h) =
+            compute_lightbox_base_size(lb.effective_dimensions(), canvas_w, canvas_h);
+        if lb
+            .viewport
+            .update_drag(pointer_x, pointer_y, base_w, base_h, canvas_w, canvas_h)
+        {
+            cx.notify();
+        }
+    }
+
+    pub fn finish_lightbox_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(lb) = self.lightbox.as_mut() {
+            if lb.viewport.finish_drag() {
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn reset_lightbox_viewport(&mut self, cx: &mut Context<Self>) {
+        if let Some(lb) = self.lightbox.as_mut() {
+            if lb.viewport.reset() {
+                cx.notify();
+            }
+        }
+    }
+
     pub fn send_dropped_files(
         &mut self,
         paths: Vec<PathBuf>,
@@ -9191,6 +9394,10 @@ impl Render for RatrixShell {
         } else {
             None
         };
+        let lightbox_overlay = self
+            .lightbox
+            .as_ref()
+            .map(|lb| render_lightbox_overlay(lb, window, cx));
         let error_toast = resolve_floating_error_toast(
             is_logged_in,
             self.active_modal,
@@ -9309,8 +9516,27 @@ impl Render for RatrixShell {
                 cx.stop_propagation();
                 this.quit_application(window, cx);
             }))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if this.lightbox.is_some()
+                    && ev.keystroke.key == "0"
+                    && !ev.keystroke.modifiers.control
+                    && !ev.keystroke.modifiers.alt
+                    && !ev.keystroke.modifiers.platform
+                {
+                    cx.stop_propagation();
+                    this.reset_lightbox_viewport(cx);
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 this.handle_fullscreen_pointer_move(cx);
+                if this.lightbox.as_ref().is_some_and(|lb| lb.viewport.dragging) {
+                    this.update_lightbox_drag(
+                        f32::from(ev.position.x),
+                        f32::from(ev.position.y),
+                        window,
+                        cx,
+                    );
+                }
                 if this.active_resize_drag.is_some() {
                     this.update_active_resize_drag(
                         f32::from(ev.position.x),
@@ -9322,12 +9548,14 @@ impl Render for RatrixShell {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.finish_lightbox_drag(cx);
                     this.finish_active_resize_drag(cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.finish_lightbox_drag(cx);
                     this.finish_active_resize_drag(cx);
                 }),
             )
@@ -10304,6 +10532,8 @@ impl Render for RatrixShell {
             .children(pinned_popover_overlay)
             // Optional monochrome other-device call takeover confirmation dialog
             .children(takeover_prompt_overlay)
+            // Optional full-viewport monochrome Image Lightbox overlay (topmost layer)
+            .children(lightbox_overlay)
     }
 }
 
@@ -11536,6 +11766,32 @@ pub fn run_app_with_updater(
                             }
                         });
                     }
+                    CoreEvent::LightboxImageLoaded {
+                        request_id, data, ..
+                    } => {
+                        cx.update(|cx| {
+                            let active_window = cx
+                                .try_global::<ForegroundCoordinator>()
+                                .and_then(|c| c.active_window);
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, _window, cx| {
+                                    shell.handle_lightbox_image_loaded(request_id, data, cx);
+                                });
+                            }
+                        });
+                    }
+                    CoreEvent::LightboxImageFailed { request_id, reason } => {
+                        cx.update(|cx| {
+                            let active_window = cx
+                                .try_global::<ForegroundCoordinator>()
+                                .and_then(|c| c.active_window);
+                            if let Some(handle) = active_window {
+                                let _ = handle.update(cx, |shell, _window, cx| {
+                                    shell.handle_lightbox_image_failed(request_id, reason, cx);
+                                });
+                            }
+                        });
+                    }
                 }
             }
         })
@@ -12297,6 +12553,7 @@ mod tests {
     #[test]
     fn escape_priority_unwinds_topmost_layer_in_order() {
         let mut ctx = EscapeContext {
+            lightbox_open: true,
             voice_note_recording_active: true,
             sidebar_room_context_menu_open: true,
             room_header_actions_menu_open: true,
@@ -12324,6 +12581,12 @@ mod tests {
             members_panel_open: true,
             search_panel_open: true,
         };
+
+        assert_eq!(
+            resolve_escape_action(&ctx),
+            Some(EscapeAction::CloseLightbox)
+        );
+        ctx.lightbox_open = false;
 
         assert_eq!(
             resolve_escape_action(&ctx),

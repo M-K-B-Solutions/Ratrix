@@ -25,6 +25,13 @@ use crate::{
     state::{ActiveCallMember, AppState, CallNotificationType},
 };
 
+/// Source identifier for full-resolution Image Lightbox fetches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LightboxMediaSource {
+    PrivateAttachment { room_id: String, event_id: String },
+    PublicMedia { mxc_uri: String },
+}
+
 /// Commands sent non-blockingly from `ratrix-ui` (GPUI foreground) to `ratrix-core` (Tokio).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreCommand {
@@ -278,6 +285,12 @@ pub enum CoreCommand {
     FetchPrivateImagePreview {
         room_id: String,
         event_id: String,
+    },
+    /// Fetches original image bytes from cache (or network on miss) for the full-res lightbox
+    /// without churning thumbnail preview state.
+    FetchLightboxImage {
+        request_id: u64,
+        source: LightboxMediaSource,
     },
     SetTyping {
         room_id: String,
@@ -583,6 +596,15 @@ pub enum BackendEvent {
     PrivateImagePreviewError {
         room_id: String,
         event_id: String,
+        reason: String,
+    },
+    LightboxImageReady {
+        request_id: u64,
+        mime_type: String,
+        data: Arc<[u8]>,
+    },
+    LightboxImageError {
+        request_id: u64,
         reason: String,
     },
     VerificationUpdated(VerificationSession),
@@ -939,6 +961,10 @@ pub enum BackendEffect {
         room_id: String,
         event_id: String,
     },
+    FetchLightboxImage {
+        request_id: u64,
+        source: LightboxMediaSource,
+    },
     SetTyping {
         room_id: String,
         typing: bool,
@@ -1065,6 +1091,14 @@ pub enum CoreEvent {
         event_id: String,
         reason: String,
     },
+    /// Full-resolution image bytes fetched for the Image Lightbox without churning thumbnail caches.
+    LightboxImageLoaded {
+        request_id: u64,
+        mime_type: String,
+        data: Arc<[u8]>,
+    },
+    /// Full-resolution Image Lightbox fetch failure.
+    LightboxImageFailed { request_id: u64, reason: String },
     /// Decrypted (or public) attachment bytes delivered out-of-band so `AppState` stays lean.
     AttachmentDownloaded {
         room_id: String,

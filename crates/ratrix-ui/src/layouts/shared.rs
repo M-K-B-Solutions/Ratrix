@@ -11,8 +11,8 @@ use gpui::{
 };
 use ratrix_core::{
     format_typing_summary, state::REMOTE_TYPING_EXPIRY_TTL, AppState, CoreCommand, DeliveryState,
-    DmPeerStatus, LayoutMode, PendingInvite, RecoveryState, RoomItem, RoomKind,
-    RoomNotificationMode, TimelineEventItem, TimelinePayload,
+    DmPeerStatus, LayoutMode, LightboxMediaSource, PendingInvite, RecoveryState, RoomItem,
+    RoomKind, RoomNotificationMode, TimelineEventItem, TimelinePayload,
 };
 use ratrix_theme::{borders, palette, semantic, spacing, typography};
 
@@ -52,8 +52,8 @@ use crate::{
         },
         emoji_picker::{filter_standard_emojis, render_emoji_picker_popover, PickerTarget},
         encoder_rack::EncoderRackTab,
-        members_panel::render_members_panel,
-        search_and_pins::{can_toggle_pin_for_message, render_search_panel},
+        members_panel::{render_members_panel, MEMBERS_PANEL_WIDTH},
+        search_and_pins::{can_toggle_pin_for_message, render_search_panel, SEARCH_PANEL_WIDTH},
         soundboard_panel::render_soundboard_panel,
         thread_drawer::render_thread_drawer,
     },
@@ -103,6 +103,114 @@ pub const DEFAULT_LAYOUT_B_DRAWER_WIDTH_PX: f32 = spacing::CHAT_DRAWER_WIDTH;
 pub const MIN_LAYOUT_B_DRAWER_WIDTH_PX: f32 = 240.0;
 pub const MAX_LAYOUT_B_DRAWER_WIDTH_PX: f32 = 560.0;
 pub const RESIZE_SPLITTER_THICKNESS_PX: f32 = 4.0;
+/// Left + right frame chrome (`padding: SPACE_MICRO` + `border: 1px` on each side) around ready
+/// inline image previews and bordered stickers.
+pub const MEDIA_FRAME_CHROME_PX: f32 = 2.0 * (spacing::SPACE_MICRO + 1.0);
+/// Horizontal gap between a rendered media box and its anchored hover action bar.
+pub const MEDIA_HOVER_BAR_GAP_PX: f32 = spacing::SPACE_2;
+/// Right inset reserved inside `content_col` when falling back to right-alignment.
+pub const MEDIA_HOVER_BAR_RIGHT_PAD_PX: f32 = spacing::SPACE_2;
+
+/// Positioning decision for the hover action bar on image-attachment and sticker rows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MediaHoverBarAnchor {
+    /// Anchor the bar's left edge relative to `content_col`'s left edge (`>= 0.0`, so it can
+    /// never overflow left across the avatar gutter).
+    LeftAligned { left_px: f32 },
+    /// Fall back to right-aligning inside `content_col` (`right: SPACE_2`) so buttons never clip
+    /// off-screen in compact/narrow drawers or alongside ultra-wide images.
+    RightInsideContent { right_px: f32 },
+}
+
+/// Conservatively estimates the rendered pixel width of a timeline hover action bar from its
+/// visible button labels (each `mono_inline_action` has `6px` horizontal padding and `TEXT_2XS`
+/// tabular monospace text).
+pub fn estimate_action_bar_width_px(labels: &[&str]) -> f32 {
+    let mut total = 2.0; // 1px border on left & right of action bar container
+    for label in labels {
+        total += 12.0 + (label.chars().count() as f32) * 6.5;
+    }
+    total
+}
+
+/// Estimates the horizontal pixel width available to `content_col` inside a timeline row.
+pub fn estimate_timeline_content_width_px(
+    viewport_width_px: f32,
+    layout: LayoutMode,
+    compact_drawer_mode: bool,
+    in_thread_drawer: bool,
+    layout_b_drawer_width_px: f32,
+    right_panel_width_px: f32,
+) -> f32 {
+    let row_chrome =
+        2.0 * spacing::SPACE_3 + 2.0 * spacing::SPACE_2 + spacing::TIMESTAMP_GUTTER_WIDTH;
+    if in_thread_drawer {
+        let container = if compact_drawer_mode {
+            clamp_layout_b_drawer_width(layout_b_drawer_width_px)
+        } else {
+            spacing::THREAD_DRAWER_WIDTH
+        };
+        return (container - row_chrome).max(0.0);
+    }
+    if compact_drawer_mode {
+        return (clamp_layout_b_drawer_width(layout_b_drawer_width_px) - row_chrome).max(0.0);
+    }
+    let vp_w = if viewport_width_px.is_finite() {
+        viewport_width_px.max(0.0)
+    } else {
+        0.0
+    };
+    let left_sidebar = match layout {
+        LayoutMode::LayoutA => spacing::SPACE_RAIL_WIDTH + spacing::ROOM_TREE_WIDTH,
+        LayoutMode::LayoutB => spacing::COMPACT_RAIL_WIDTH,
+        LayoutMode::LayoutC => 0.0,
+    };
+    let right_sidebar = if right_panel_width_px.is_finite() {
+        right_panel_width_px.max(0.0)
+    } else {
+        0.0
+    };
+    (vp_w - left_sidebar - right_sidebar - row_chrome).max(0.0)
+}
+
+/// Computes the hover action bar anchor for an image-attachment or sticker row relative to
+/// `content_col` (whose left edge is immediately right of the avatar gutter).
+///
+/// - Standard images, narrow portraits (`64×48`), and stickers (`160×128`): anchors immediately
+///   to the right of the rendered media footprint (`media_width_px + SPACE_2`), guaranteeing
+///   `left_px >= 0.0` (never crossing into the avatar gutter) and never drifting out to the edge
+///   of the row because of long filename/metadata lines below the image.
+/// - Compact drawers (`compact_width == true`) or ultra-wide images / narrow panes where placing
+///   beside the media would overflow the right edge: falls back cleanly to
+///   `RightInsideContent { right_px: SPACE_2 }`.
+pub fn compute_media_hover_bar_anchor(
+    media_width_px: f32,
+    action_bar_width_px: f32,
+    available_content_width_px: f32,
+    compact_width: bool,
+) -> MediaHoverBarAnchor {
+    if compact_width
+        || !media_width_px.is_finite()
+        || !action_bar_width_px.is_finite()
+        || !available_content_width_px.is_finite()
+        || available_content_width_px <= 0.0
+    {
+        return MediaHoverBarAnchor::RightInsideContent {
+            right_px: MEDIA_HOVER_BAR_RIGHT_PAD_PX,
+        };
+    }
+    let beside_left = (media_width_px.max(0.0) + MEDIA_HOVER_BAR_GAP_PX).max(0.0);
+    let max_right = (available_content_width_px - MEDIA_HOVER_BAR_RIGHT_PAD_PX).max(0.0);
+    if beside_left + action_bar_width_px.max(0.0) <= max_right {
+        MediaHoverBarAnchor::LeftAligned {
+            left_px: beside_left,
+        }
+    } else {
+        MediaHoverBarAnchor::RightInsideContent {
+            right_px: MEDIA_HOVER_BAR_RIGHT_PAD_PX,
+        }
+    }
+}
 
 #[inline]
 pub fn clamp_stage_split_ratio(ratio: f32) -> f32 {
@@ -1102,11 +1210,23 @@ pub fn render_room_chat_pane(
         (target_sender, snippet)
     });
 
+    let right_panel_width_px = if compact_drawer_mode {
+        0.0
+    } else if focused_thread.is_some() {
+        spacing::THREAD_DRAWER_WIDTH
+    } else if shell.members_panel_open && !active_room_id.is_empty() {
+        MEMBERS_PANEL_WIDTH
+    } else if shell.search_panel_open && !active_room_id.is_empty() {
+        SEARCH_PANEL_WIDTH
+    } else {
+        0.0
+    };
     let shell_entity = cx.entity().downgrade();
-    let main_list_element = list(shell.main_timeline_list.clone(), move |ix, _window, cx| {
+    let main_list_element = list(shell.main_timeline_list.clone(), move |ix, window, cx| {
         let Some(shell_ent) = shell_entity.upgrade() else {
             return div().into_any_element();
         };
+        let viewport_width_px = f32::from(window.viewport_size().width);
         shell_ent.update(cx, |shell, cx| {
             let items = shell.state().main_timeline_for_active_room();
             let Some(&item) = items.get(ix) else {
@@ -1127,6 +1247,14 @@ pub fn render_room_chat_pane(
                 false,
                 ix > 0 && (date_divider.is_some() || show_unread_divider),
             );
+            let available_content_width_px = estimate_timeline_content_width_px(
+                viewport_width_px,
+                shell.state().layout,
+                compact_drawer_mode,
+                false,
+                shell.layout_b_drawer_width_px,
+                right_panel_width_px,
+            );
             let item_owned = item.clone();
             render_timeline_event_row_inner(
                 shell,
@@ -1137,6 +1265,7 @@ pub fn render_room_chat_pane(
                 own_user_id.as_deref(),
                 false,
                 compact_drawer_mode,
+                available_content_width_px,
                 cx,
             )
         })
@@ -2469,6 +2598,14 @@ pub fn render_timeline_event_row(
     compact_width: bool,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
+    let available_content_width_px = estimate_timeline_content_width_px(
+        0.0,
+        shell.state().layout,
+        compact_width,
+        in_thread_drawer,
+        shell.layout_b_drawer_width_px,
+        0.0,
+    );
     render_timeline_event_row_inner(
         shell,
         msg,
@@ -2478,6 +2615,7 @@ pub fn render_timeline_event_row(
         own_user_id,
         in_thread_drawer,
         compact_width,
+        available_content_width_px,
         cx,
     )
 }
@@ -2492,6 +2630,7 @@ fn render_timeline_event_row_inner(
     own_user_id: Option<&str>,
     in_thread_drawer: bool,
     compact_width: bool,
+    available_content_width_px: f32,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let delivery_suffix = match &msg.delivery {
@@ -2569,6 +2708,7 @@ fn render_timeline_event_row_inner(
     );
     let recovery_incomplete = shell.state().recovery_state == RecoveryState::Incomplete;
 
+    let mut media_rendered_width_px: Option<f32> = None;
     let body_el: AnyElement = if hide_ignored {
         div()
             .font_family(typography::FONT_TABULAR_MONO)
@@ -2667,19 +2807,45 @@ fn render_timeline_event_row_inner(
             TimelinePayload::Sticker(meta) => {
                 let (w, h) = clamp_sticker_box(meta.width, meta.height, 160.0, 128.0);
                 let el_id = SharedString::from(format!("stk-{scope_prefix}-{}", msg.event_id));
+                let box_el =
+                    render_mxc_image_box(shell, el_id, &meta.mxc_uri, &meta.body, w, h, true);
+                let (sticker_placeholder, sticker_box_w) =
+                    match shell.media_assets.lookup(&meta.mxc_uri) {
+                        MediaAssetView::Ready(img_arc) => {
+                            (Some(img_arc.clone()), w + MEDIA_FRAME_CHROME_PX)
+                        }
+                        MediaAssetView::Failed(_) => (None, w + MEDIA_FRAME_CHROME_PX),
+                        MediaAssetView::Absent | MediaAssetView::Loading => (None, w + 2.0),
+                    };
+                media_rendered_width_px = Some(sticker_box_w);
+                let mxc_for_lb = meta.mxc_uri.clone();
+                let body_for_lb = meta.body.clone();
+                let dims_for_lb = meta.width.zip(meta.height);
+                let clickable_box = div()
+                    .id(SharedString::from(format!(
+                        "stk-btn-{scope_prefix}-{}",
+                        msg.event_id
+                    )))
+                    .self_start()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_lightbox(
+                            LightboxMediaSource::PublicMedia {
+                                mxc_uri: mxc_for_lb.clone(),
+                            },
+                            body_for_lb.clone(),
+                            dims_for_lb,
+                            sticker_placeholder.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(box_el);
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(spacing::SPACE_MICRO))
-                    .child(render_mxc_image_box(
-                        shell,
-                        el_id,
-                        &meta.mxc_uri,
-                        &meta.body,
-                        w,
-                        h,
-                        true,
-                    ))
+                    .child(clickable_box)
                     .child(
                         div()
                             .font_family(typography::FONT_TABULAR_MONO)
@@ -2912,52 +3078,90 @@ fn render_timeline_event_row_inner(
                             240.0_f32.min(max_w),
                             160.0_f32.min(max_h),
                         );
-                        let el = match shell.private_image_assets.lookup(&cache_key) {
-                            MediaAssetView::Ready(render_img) => div()
-                                .p(px(spacing::SPACE_MICRO))
-                                .bg(mono_rgb(palette::BG_VOID))
-                                .border_1()
-                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                                .hover(|s| s.border_color(mono_rgb(palette::BORDER_STRONG)))
-                                .child(
-                                    img(ImageSource::Render(render_img.clone()))
+                        let (el, rendered_w) = match shell.private_image_assets.lookup(&cache_key) {
+                            MediaAssetView::Ready(render_img) => {
+                                let placeholder = render_img.clone();
+                                let room_for_lb = msg.room_id.clone();
+                                let event_for_lb = msg.event_id.clone();
+                                let filename_for_lb = meta.filename.clone();
+                                let dims_for_lb = meta.width.zip(meta.height);
+                                (
+                                    div()
                                         .id(SharedString::from(format!(
-                                            "priv-img-{scope_prefix}-{}",
+                                            "priv-img-btn-{scope_prefix}-{}",
                                             msg.event_id
                                         )))
-                                        .max_w(px(max_w))
-                                        .max_h(px(max_h))
-                                        .w(px(pw))
-                                        .h(px(ph))
-                                        .object_fit(ObjectFit::Contain),
+                                        .self_start()
+                                        .cursor_pointer()
+                                        .p(px(spacing::SPACE_MICRO))
+                                        .bg(mono_rgb(palette::BG_VOID))
+                                        .border_1()
+                                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                        .hover(|s| s.border_color(mono_rgb(palette::BORDER_STRONG)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_lightbox(
+                                                LightboxMediaSource::PrivateAttachment {
+                                                    room_id: room_for_lb.clone(),
+                                                    event_id: event_for_lb.clone(),
+                                                },
+                                                filename_for_lb.clone(),
+                                                dims_for_lb,
+                                                Some(placeholder.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            img(ImageSource::Render(render_img.clone()))
+                                                .id(SharedString::from(format!(
+                                                    "priv-img-{scope_prefix}-{}",
+                                                    msg.event_id
+                                                )))
+                                                .max_w(px(max_w))
+                                                .max_h(px(max_h))
+                                                .w(px(pw))
+                                                .h(px(ph))
+                                                .object_fit(ObjectFit::Contain),
+                                        )
+                                        .into_any_element(),
+                                    pw + MEDIA_FRAME_CHROME_PX,
                                 )
-                                .into_any_element(),
-                            MediaAssetView::Failed(reason) => div()
-                                .px(px(spacing::SPACE_2))
-                                .py(px(spacing::SPACE_1))
-                                .bg(mono_rgb(palette::BG_ELEVATED))
-                                .border_1()
-                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_2XS))
-                                .text_color(mono_rgb(palette::TEXT_MUTED))
-                                .child(SharedString::from(format!("Preview unavailable: {reason}")))
-                                .into_any_element(),
-                            MediaAssetView::Absent | MediaAssetView::Loading => div()
-                                .w(px(pw.min(240.0)))
-                                .h(px(ph.min(120.0)))
-                                .bg(mono_rgb(palette::BG_VOID))
-                                .border_1()
-                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_2XS))
-                                .text_color(mono_rgb(palette::TEXT_MUTED))
-                                .child("Decrypting preview...")
-                                .into_any_element(),
+                            }
+                            MediaAssetView::Failed(reason) => (
+                                div()
+                                    .px(px(spacing::SPACE_2))
+                                    .py(px(spacing::SPACE_1))
+                                    .bg(mono_rgb(palette::BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child(SharedString::from(format!(
+                                        "Preview unavailable: {reason}"
+                                    )))
+                                    .into_any_element(),
+                                pw + MEDIA_FRAME_CHROME_PX,
+                            ),
+                            MediaAssetView::Absent | MediaAssetView::Loading => (
+                                div()
+                                    .w(px(pw.min(240.0)))
+                                    .h(px(ph.min(120.0)))
+                                    .bg(mono_rgb(palette::BG_VOID))
+                                    .border_1()
+                                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child("Decrypting preview...")
+                                    .into_any_element(),
+                                pw.min(240.0) + 2.0,
+                            ),
                         };
+                        media_rendered_width_px = Some(rendered_w);
                         Some(el)
                     } else {
                         None
@@ -3710,6 +3914,47 @@ fn render_timeline_event_row_inner(
             )
         });
 
+    let mut action_labels: Vec<&str> = Vec::with_capacity(8);
+    if !in_thread_drawer {
+        action_labels.push("Reply");
+        action_labels.push("Thread");
+    }
+    action_labels.push("React");
+    if copyable_text.is_some() {
+        action_labels.push(
+            if copied_feedback_key.as_deref() == Some(copy_text_key.as_str()) {
+                "Copied"
+            } else {
+                "Copy"
+            },
+        );
+    }
+    if can_copy_permalink {
+        action_labels.push(
+            if copied_feedback_key.as_deref() == Some(copy_link_key.as_str()) {
+                "Copied"
+            } else {
+                "Link"
+            },
+        );
+    }
+    if let Some(currently_pinned) = pin_toggle_state {
+        action_labels.push(if currently_pinned { "Unpin" } else { "Pin" });
+    }
+    if can_edit_own && !is_inline_editing {
+        action_labels.push("Edit");
+    }
+    if can_redact_own && !is_confirming_redact {
+        action_labels.push("Del");
+    } else if can_redact_own && is_confirming_redact {
+        action_labels.push("Confirm Delete");
+        action_labels.push("Cancel");
+    }
+    let media_anchor = media_rendered_width_px.map(|media_w| {
+        let bar_w = estimate_action_bar_width_px(&action_labels);
+        compute_media_hover_bar_anchor(media_w, bar_w, available_content_width_px, compact_width)
+    });
+
     // Hide the top-right hover action bar completely while the row is in inline-edit mode.
     let action_bar = if can_interact && !is_inline_editing {
         let bar = div()
@@ -3718,8 +3963,15 @@ fn render_timeline_event_row_inner(
                 msg.event_id
             )))
             .absolute()
-            .top(px(spacing::SPACE_MICRO))
-            .right(px(spacing::SPACE_2))
+            .map(|el| match media_anchor {
+                Some(MediaHoverBarAnchor::LeftAligned { left_px }) => {
+                    el.top(px(0.0)).left(px(left_px))
+                }
+                Some(MediaHoverBarAnchor::RightInsideContent { right_px }) => {
+                    el.top(px(0.0)).right(px(right_px))
+                }
+                None => el.top(px(spacing::SPACE_MICRO)).right(px(spacing::SPACE_2)),
+            })
             .bg(mono_rgb(palette::BG_ELEVATED))
             .border_1()
             .border_color(mono_rgb(palette::BORDER_SUBTLE))
@@ -3885,6 +4137,11 @@ fn render_timeline_event_row_inner(
         None
     };
 
+    let (media_action_bar, row_action_bar) = if media_anchor.is_some() {
+        (action_bar, None)
+    } else {
+        (None, action_bar)
+    };
     let row_el = row
         .child(
             div()
@@ -3893,9 +4150,13 @@ fn render_timeline_event_row_inner(
                 .w_full()
                 .min_w_0()
                 .child(gutter)
-                .child(content_col),
+                .child(
+                    content_col
+                        .when(media_anchor.is_some(), |col| col.relative())
+                        .children(media_action_bar),
+                ),
         )
-        .children(action_bar)
+        .children(row_action_bar)
         .into_any_element();
 
     let mut wrapped = row_el;
@@ -6135,5 +6396,107 @@ mod tests {
             true,
             Some(DmPeerStatus::Joined)
         ));
+    }
+
+    #[test]
+    fn compute_media_hover_bar_anchor_handles_standard_narrow_sticker_ultrawide_and_compact() {
+        use super::{
+            compute_media_hover_bar_anchor, estimate_action_bar_width_px,
+            estimate_timeline_content_width_px, MediaHoverBarAnchor, MEDIA_FRAME_CHROME_PX,
+            MEDIA_HOVER_BAR_GAP_PX, MEDIA_HOVER_BAR_RIGHT_PAD_PX,
+        };
+        use ratrix_core::LayoutMode;
+
+        let full_bar_w = estimate_action_bar_width_px(&[
+            "Reply", "Thread", "React", "Copy", "Link", "Pin", "Edit", "Del",
+        ]);
+        // Desktop Layout A (1280px window -> 1280 - 296 - 96 = 888px content_col).
+        let desktop_content_w = estimate_timeline_content_width_px(
+            1280.0,
+            LayoutMode::LayoutA,
+            false,
+            false,
+            320.0,
+            0.0,
+        );
+        assert_eq!(desktop_content_w, 888.0);
+
+        // 1. Standard image attachment (420x320 -> pw=420 + 6px chrome = 426px) stays anchored
+        //    beside the rendered media footprint, never pushed out by long filename lines.
+        let std_media_w = 420.0 + MEDIA_FRAME_CHROME_PX;
+        let std_anchor =
+            compute_media_hover_bar_anchor(std_media_w, full_bar_w, desktop_content_w, false);
+        assert_eq!(
+            std_anchor,
+            MediaHoverBarAnchor::LeftAligned {
+                left_px: std_media_w + MEDIA_HOVER_BAR_GAP_PX
+            }
+        );
+
+        // 2. Narrow portrait image (64x48 -> 70px): left_px >= 0 (zero left-gutter overflow).
+        let narrow_media_w = 64.0 + MEDIA_FRAME_CHROME_PX;
+        match compute_media_hover_bar_anchor(narrow_media_w, full_bar_w, desktop_content_w, false) {
+            MediaHoverBarAnchor::LeftAligned { left_px } => {
+                assert!(left_px >= 0.0);
+                assert_eq!(left_px, narrow_media_w + MEDIA_HOVER_BAR_GAP_PX);
+                assert!(left_px + full_bar_w <= desktop_content_w - MEDIA_HOVER_BAR_RIGHT_PAD_PX);
+            }
+            other => panic!("expected LeftAligned for narrow portrait, got {other:?}"),
+        }
+
+        // 3. Sticker (160x128 -> 166px): left_px >= 0 (zero left-gutter overflow).
+        let sticker_media_w = 160.0 + MEDIA_FRAME_CHROME_PX;
+        match compute_media_hover_bar_anchor(sticker_media_w, full_bar_w, desktop_content_w, false)
+        {
+            MediaHoverBarAnchor::LeftAligned { left_px } => {
+                assert!(left_px >= 0.0);
+                assert_eq!(left_px, sticker_media_w + MEDIA_HOVER_BAR_GAP_PX);
+                assert!(left_px + full_bar_w <= desktop_content_w - MEDIA_HOVER_BAR_RIGHT_PAD_PX);
+            }
+            other => panic!("expected LeftAligned for sticker, got {other:?}"),
+        }
+
+        // 4. Ultra-wide image (or narrow pane) where placing beside overflows falls back cleanly.
+        let ultrawide_media_w = 720.0 + MEDIA_FRAME_CHROME_PX;
+        assert_eq!(
+            compute_media_hover_bar_anchor(ultrawide_media_w, full_bar_w, desktop_content_w, false),
+            MediaHoverBarAnchor::RightInsideContent {
+                right_px: MEDIA_HOVER_BAR_RIGHT_PAD_PX
+            }
+        );
+
+        // 5. Layout B compact_width drawer (260px -> content_col = 164px) falls back cleanly.
+        let compact_content_w = estimate_timeline_content_width_px(
+            1280.0,
+            LayoutMode::LayoutB,
+            true,
+            false,
+            260.0,
+            0.0,
+        );
+        assert_eq!(compact_content_w, 164.0);
+        assert_eq!(
+            compute_media_hover_bar_anchor(narrow_media_w, full_bar_w, compact_content_w, true),
+            MediaHoverBarAnchor::RightInsideContent {
+                right_px: MEDIA_HOVER_BAR_RIGHT_PAD_PX
+            }
+        );
+
+        // 6. Layout C without sidebars gives wider content_col and handles non-finite inputs safely.
+        let layout_c_w = estimate_timeline_content_width_px(
+            1000.0,
+            LayoutMode::LayoutC,
+            false,
+            false,
+            320.0,
+            0.0,
+        );
+        assert_eq!(layout_c_w, 904.0);
+        assert_eq!(
+            compute_media_hover_bar_anchor(f32::NAN, full_bar_w, desktop_content_w, false),
+            MediaHoverBarAnchor::RightInsideContent {
+                right_px: MEDIA_HOVER_BAR_RIGHT_PAD_PX
+            }
+        );
     }
 }

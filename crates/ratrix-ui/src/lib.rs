@@ -15,6 +15,7 @@ pub mod foreground_tray;
 pub mod fullscreen_chrome;
 pub mod inline_content;
 pub mod layouts;
+pub mod lightbox;
 pub mod media_assets;
 pub mod mention_autocomplete;
 pub mod modals;

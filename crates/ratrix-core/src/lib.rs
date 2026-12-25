@@ -78,7 +78,10 @@ pub use oauth_callback::{
     CallbackParseResult, DEFAULT_OAUTH_CLIENT_URI, MAX_CALLBACK_REQUEST_BYTES, OAUTH_CALLBACK_PATH,
     OAUTH_CLIENT_NAME,
 };
-pub use protocol::{BackendEffect, BackendEvent, CoreCommand, CoreEvent, ReduceOutcome, UiCommand};
+pub use protocol::{
+    BackendEffect, BackendEvent, CoreCommand, CoreEvent, LightboxMediaSource, ReduceOutcome,
+    UiCommand,
+};
 pub use session_envelope::{
     decode_encrypted_session_bytes, encode_encrypted_session_bytes, read_encrypted_session_file,
     write_encrypted_session_atomic, PersistedAuthSession, PersistedSessionMeta,

@@ -2801,6 +2801,10 @@ impl AppState {
                     BackendEffect::FetchPrivateImagePreview { room_id, event_id },
                 )
             }
+            CoreCommand::FetchLightboxImage { request_id, source } => ReduceOutcome::with_effect(
+                false,
+                BackendEffect::FetchLightboxImage { request_id, source },
+            ),
             CoreCommand::SetTyping { room_id, typing } => {
                 let trimmed = room_id.trim().to_owned();
                 if trimmed.is_empty() {
@@ -5210,6 +5214,24 @@ impl AppState {
                     event_id,
                     reason,
                 }],
+            },
+            BackendEvent::LightboxImageReady {
+                request_id,
+                mime_type,
+                data,
+            } => ReduceOutcome {
+                state_changed: false,
+                effects: Vec::new(),
+                edge_events: vec![CoreEvent::LightboxImageLoaded {
+                    request_id,
+                    mime_type,
+                    data,
+                }],
+            },
+            BackendEvent::LightboxImageError { request_id, reason } => ReduceOutcome {
+                state_changed: false,
+                effects: Vec::new(),
+                edge_events: vec![CoreEvent::LightboxImageFailed { request_id, reason }],
             },
             BackendEvent::VerificationUpdated(session) => {
                 if matches!(session.stage, VerificationStage::Done) {
