@@ -51,6 +51,8 @@ pub use rtc_bridge::{
     UiVideoCodec, UiVideoFrame, UiVideoFrameReceiver, UiVideoFrameSender, UiVideoSlotClosed,
     UiVoiceInputMode, UiVoiceProfile,
 };
-pub use shell::{run_app, run_app_with_options, RatrixShell, ShellLaunchOptions};
+pub use shell::{
+    run_app, run_app_with_options, RatrixShell, ShellLaunchOptions, MAIN_WINDOW_APP_ID,
+};
 pub use views::login_view::SessionBootstrapInfo;
 pub use views::stream_popout::{NativePopoutHandle, WindowAlwaysOnTopFn, POPOUT_WINDOW_APP_ID};

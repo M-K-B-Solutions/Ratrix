@@ -5211,7 +5211,7 @@ pub fn render_room_header_actions_popover(
 }
 
 const SPACE_HEADER_ACTIONS_POPOVER_WIDTH: f32 = 228.0;
-const SPACE_HEADER_ACTIONS_POPOVER_HEIGHT: f32 = 120.0;
+const SPACE_HEADER_ACTIONS_POPOVER_HEIGHT: f32 = 156.0;
 
 /// Renders the root-level `[*]` Space Actions popover anchored to the active Space header.
 pub fn render_space_header_actions_popover(
@@ -5234,7 +5234,11 @@ pub fn render_space_header_actions_popover(
     let space_name = menu.space_name.clone();
     let can_create_channel =
         can_quick_create_channel(shell.state().space_settings_for(&target_space_id));
+    let can_invite_people = crate::modals::space_invite_modal::can_invite_to_space(
+        shell.state().room_members_for(&target_space_id),
+    );
     let space_id_for_settings = target_space_id.clone();
+    let space_id_for_invite = target_space_id.clone();
     let space_id_for_create = target_space_id;
 
     Some(
@@ -5319,6 +5323,52 @@ pub fn render_space_header_actions_popover(
                                     .child("[SPACE SETTINGS]"),
                             ),
                     )
+                    .when(can_invite_people, |panel| {
+                        panel.child(
+                            div()
+                                .id("space-header-actions-invite-btn")
+                                .cursor_pointer()
+                                .w_full()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_1))
+                                .bg(mono_rgb(palette::BG_ELEVATED))
+                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                .hover(|s| {
+                                    s.bg(mono_rgb(palette::BG_HOVER))
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                })
+                                .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_space_invite_modal(
+                                        space_id_for_invite.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("[INVITE PEOPLE]"),
+                                ),
+                        )
+                    })
+                    .when(!can_invite_people, |panel| {
+                        panel.child(
+                            div()
+                                .id("space-header-actions-invite-disabled")
+                                .w_full()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_1))
+                                .bg(mono_rgb(palette::BG_ELEVATED))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .child("[INVITE PEOPLE] (RO)"),
+                        )
+                    })
                     .when(can_create_channel, |panel| {
                         panel.child(
                             div()

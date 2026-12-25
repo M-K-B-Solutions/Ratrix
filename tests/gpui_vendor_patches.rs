@@ -13,6 +13,9 @@ mod worker_pool;
 #[path = "../vendor/gpui_platform_linux/src/linux/activation_token.rs"]
 mod activation_token;
 
+#[path = "../vendor/gpui_platform_linux/src/linux/x11/wm_class.rs"]
+mod x11_wm_class;
+
 #[path = "../vendor/gpui_renderer_wgpu/src/backend_policy.rs"]
 mod backend_policy;
 
@@ -76,5 +79,68 @@ fn wayland_external_activation_token_patch_is_wired_without_set_var() {
     assert!(
         patch_doc.contains("set_pending_activation_token"),
         "RATRIX_PATCH.md must document the external activation token patch"
+    );
+}
+
+#[test]
+fn x11_wm_class_is_emitted_on_create_and_flushed_on_set_app_id() {
+    let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .join("vendor/gpui_platform_linux");
+
+    let x11_mod =
+        std::fs::read_to_string(crate_root.join("src/linux/x11.rs")).expect("read x11.rs");
+    assert!(
+        x11_mod.contains("mod wm_class;"),
+        "x11.rs must declare mod wm_class"
+    );
+
+    let x11_window = std::fs::read_to_string(crate_root.join("src/linux/x11/window.rs"))
+        .expect("read x11/window.rs");
+
+    let new_idx = x11_window
+        .find("impl X11WindowState {\n    pub fn new(")
+        .expect("find X11WindowState::new");
+    let flush_idx = x11_window[new_idx..]
+        .find("xcb_flush(xcb);")
+        .expect("find initial xcb_flush(xcb) in X11WindowState::new")
+        + new_idx;
+    let create_section = &x11_window[new_idx..flush_idx];
+    assert!(
+        create_section.contains("params.app_id.as_deref()"),
+        "X11WindowState::new must inspect params.app_id before initial flush"
+    );
+    assert!(
+        create_section.contains("super::wm_class::format_wm_class_property(app_id)"),
+        "X11WindowState::new must format WM_CLASS via format_wm_class_property"
+    );
+    assert!(
+        create_section.contains("xproto::AtomEnum::WM_CLASS"),
+        "X11WindowState::new must write xproto::AtomEnum::WM_CLASS before initial flush"
+    );
+
+    let set_app_id_idx = x11_window
+        .find("fn set_app_id(&mut self, app_id: &str)")
+        .expect("find set_app_id");
+    let map_window_idx = x11_window[set_app_id_idx..]
+        .find("fn map_window(&mut self)")
+        .expect("find map_window")
+        + set_app_id_idx;
+    let set_app_id_body = &x11_window[set_app_id_idx..map_window_idx];
+    assert!(
+        set_app_id_body.contains("super::wm_class::format_wm_class_property(app_id)"),
+        "X11Window::set_app_id must reuse format_wm_class_property"
+    );
+    assert!(
+        set_app_id_body.contains("xcb_flush(&self.0.xcb);"),
+        "X11Window::set_app_id must flush WM_CLASS updates immediately"
+    );
+
+    let patch_doc =
+        std::fs::read_to_string(crate_root.join("RATRIX_PATCH.md")).expect("read RATRIX_PATCH.md");
+    assert!(
+        patch_doc.contains("format_wm_class_property"),
+        "RATRIX_PATCH.md must document the X11 WM_CLASS patch"
     );
 }

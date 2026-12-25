@@ -7,6 +7,7 @@ pub mod quick_jump_modal;
 pub mod room_modal;
 pub mod room_settings_modal;
 pub mod settings_modal;
+pub mod space_invite_modal;
 pub mod space_modal;
 pub mod space_settings_modal;
 pub mod user_profile_modal;

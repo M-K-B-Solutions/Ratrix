@@ -15,21 +15,21 @@ use serde::{Deserialize, Serialize};
 use crate::{
     cache::{CacheSettings, CacheStats},
     domain::{
-        format_user_facing_error, merge_room_search_results, normalize_user_search_query,
-        parse_matrix_join_target, sanitize_room_drafts, search_timeline_messages,
-        should_emit_desktop_notification, sort_account_devices, validate_matrix_user_id,
-        validate_room_alias, validate_room_id, validate_space_avatar_bytes,
-        validate_space_invite_list, AccountDeviceItem, AccountProfileSnapshot,
-        ActiveVerificationState, AuthState, DeliveryState, DmPeerStatus, E2eeBannerState,
-        HomeserverAuthDiscovery, LayoutMode, PendingEdit, PendingInvite, ReactionGroup,
-        RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, ReplyPreview, RoomAliasAction,
-        RoomDraft, RoomItem, RoomJoinRuleMode, RoomKind, RoomMemberMembership, RoomMembersSnapshot,
-        RoomNotificationMode, RoomPinnedSnapshot, RoomReadState, RoomSearchState,
-        RoomSettingsSnapshot, RoomTimelineState, SecretString, SpaceChildPreview, SpaceItem,
-        SpaceSettingsSnapshot, StickerMeta, SyncLifecycle, SystemSettings, ThreadSummary,
-        TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult, VerificationPhase,
-        VerificationSession, VerificationStage, DEFAULT_USER_SEARCH_LIMIT, MAX_ROOM_DRAFTS,
-        MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
+        format_user_facing_error, merge_room_search_results, mxid_localpart,
+        normalize_user_search_query, parse_matrix_join_target, sanitize_room_drafts,
+        search_timeline_messages, should_emit_desktop_notification, sort_account_devices,
+        validate_matrix_user_id, validate_room_alias, validate_room_id,
+        validate_space_avatar_bytes, validate_space_invite_list, AccountDeviceItem,
+        AccountProfileSnapshot, ActiveVerificationState, AuthState, DeliveryState, DmPeerStatus,
+        E2eeBannerState, HomeserverAuthDiscovery, LayoutMode, PendingEdit, PendingInvite,
+        ReactionGroup, RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, ReplyPreview,
+        RoomAliasAction, RoomDraft, RoomItem, RoomJoinRuleMode, RoomKind, RoomMemberMembership,
+        RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomReadState,
+        RoomSearchState, RoomSettingsSnapshot, RoomTimelineState, SecretString, SpaceChildPreview,
+        SpaceItem, SpaceSettingsSnapshot, StickerMeta, SyncLifecycle, SystemSettings,
+        ThreadSummary, TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult,
+        VerificationPhase, VerificationSession, VerificationStage, DEFAULT_USER_SEARCH_LIMIT,
+        MAX_ROOM_DRAFTS, MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
         resolve_packs_for_room, validate_shortcode, ImagePack, ImagePackUsage, ResolvedRoomPacks,
@@ -188,6 +188,22 @@ pub fn compute_msc4075_expiration_ms(
         (_, Some(sender)) => sender,
     };
     start_ts.saturating_add(clamped_lifetime)
+}
+
+/// Origin ranking bucket for in-memory Space invite candidates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SpaceInviteCandidateSource {
+    DmFriend,
+    SharedRoom,
+}
+
+/// Deduplicated friend or known-contact candidate for inviting to a Space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceInviteCandidate {
+    pub user_id: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub source: SpaceInviteCandidateSource,
 }
 
 /// Complete immutable-friendly UI state snapshot owned and reduced by `ratrix-core`.
@@ -793,6 +809,210 @@ impl AppState {
 
     pub fn is_user_ignored(&self, user_id: &str) -> bool {
         self.ignored_users.iter().any(|u| u == user_id)
+    }
+
+    /// Builds a deduplicated, filtered, and ranked list of known contacts to invite into
+    /// `space_id` purely from in-memory state (DM peers, cached `room_members`, and timeline
+    /// senders for rooms whose member list has not been fetched yet).
+    pub fn known_space_invite_candidates(
+        &self,
+        space_id: &str,
+        query: &str,
+    ) -> Vec<SpaceInviteCandidate> {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum NameRank {
+            Localpart = 0,
+            TimelineSender = 1,
+            DmRoomName = 2,
+            RoomMember = 3,
+        }
+
+        struct Acc {
+            user_id: String,
+            display_name: String,
+            display_name_rank: (NameRank, NameRank),
+            avatar_url: Option<String>,
+            avatar_rank: NameRank,
+            source: SpaceInviteCandidateSource,
+        }
+
+        fn merge_candidate(
+            map: &mut BTreeMap<String, Acc>,
+            excluded: &BTreeSet<String>,
+            raw_user_id: &str,
+            raw_display_name: Option<&str>,
+            raw_rank: NameRank,
+            raw_avatar_url: Option<&str>,
+            source: SpaceInviteCandidateSource,
+        ) {
+            let uid = raw_user_id.trim();
+            if validate_matrix_user_id(uid).is_err() {
+                return;
+            }
+            let key = uid.to_ascii_lowercase();
+            if excluded.contains(&key) {
+                return;
+            }
+            let localpart = mxid_localpart(uid);
+            let (display_name, display_name_rank) = match raw_display_name.map(str::trim) {
+                Some(name) if !name.is_empty() => {
+                    if name.eq_ignore_ascii_case(uid) {
+                        (
+                            localpart.to_owned(),
+                            (NameRank::Localpart, NameRank::Localpart),
+                        )
+                    } else if name.eq_ignore_ascii_case(localpart) {
+                        (name.to_owned(), (NameRank::Localpart, raw_rank))
+                    } else {
+                        (name.to_owned(), (raw_rank, raw_rank))
+                    }
+                }
+                _ => (
+                    localpart.to_owned(),
+                    (NameRank::Localpart, NameRank::Localpart),
+                ),
+            };
+            let avatar_url = raw_avatar_url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+
+            if let Some(existing) = map.get_mut(&key) {
+                if source < existing.source {
+                    existing.source = source;
+                }
+                if display_name_rank > existing.display_name_rank {
+                    existing.display_name = display_name;
+                    existing.display_name_rank = display_name_rank;
+                }
+                if let Some(avatar) = avatar_url {
+                    if existing.avatar_url.is_none() || raw_rank > existing.avatar_rank {
+                        existing.avatar_url = Some(avatar);
+                        existing.avatar_rank = raw_rank;
+                    }
+                }
+            } else {
+                map.insert(
+                    key,
+                    Acc {
+                        user_id: uid.to_owned(),
+                        display_name,
+                        display_name_rank,
+                        avatar_rank: if avatar_url.is_some() {
+                            raw_rank
+                        } else {
+                            NameRank::Localpart
+                        },
+                        avatar_url,
+                        source,
+                    },
+                );
+            }
+        }
+
+        let mut excluded = BTreeSet::new();
+        if let Some(self_id) = self.auth.user_id() {
+            excluded.insert(self_id.trim().to_ascii_lowercase());
+        }
+        for ignored in &self.ignored_users {
+            let trimmed = ignored.trim();
+            if !trimmed.is_empty() {
+                excluded.insert(trimmed.to_ascii_lowercase());
+            }
+        }
+        if let Some(space_members) = self.room_members_for(space_id) {
+            for member in &space_members.members {
+                if matches!(
+                    member.membership,
+                    RoomMemberMembership::Joined | RoomMemberMembership::Invited
+                ) {
+                    excluded.insert(member.user_id.trim().to_ascii_lowercase());
+                }
+            }
+        }
+
+        let mut candidates: BTreeMap<String, Acc> = BTreeMap::new();
+
+        // 1. Direct message peers (non-invited DMs).
+        for room in self.rooms.iter() {
+            if room.is_direct && !room.is_invited {
+                if let Some(peer_mxid) = room.dm_peer_mxid.as_deref() {
+                    merge_candidate(
+                        &mut candidates,
+                        &excluded,
+                        peer_mxid,
+                        Some(room.name.as_str()),
+                        NameRank::DmRoomName,
+                        None,
+                        SpaceInviteCandidateSource::DmFriend,
+                    );
+                }
+            }
+        }
+
+        // 2. Cached room_members across shared rooms and Spaces.
+        for (room_id, snapshot) in self.room_members.iter() {
+            if room_id == space_id {
+                continue;
+            }
+            for member in &snapshot.members {
+                merge_candidate(
+                    &mut candidates,
+                    &excluded,
+                    &member.user_id,
+                    Some(member.display_name.as_str()),
+                    NameRank::RoomMember,
+                    member.avatar_url.as_deref(),
+                    SpaceInviteCandidateSource::SharedRoom,
+                );
+            }
+        }
+
+        // 3. Timeline senders as fallback for rooms whose member list hasn't been fetched yet.
+        for (room_id, timeline) in self.timelines.iter() {
+            if room_id == space_id || self.room_members.contains_key(room_id) {
+                continue;
+            }
+            for item in timeline.items.iter().rev() {
+                merge_candidate(
+                    &mut candidates,
+                    &excluded,
+                    &item.sender,
+                    item.sender_display_name.as_deref(),
+                    NameRank::TimelineSender,
+                    None,
+                    SpaceInviteCandidateSource::SharedRoom,
+                );
+            }
+        }
+
+        let needle = query.trim().to_lowercase();
+        let mut results: Vec<SpaceInviteCandidate> = candidates
+            .into_values()
+            .filter(|acc| {
+                needle.is_empty()
+                    || acc.display_name.to_lowercase().contains(&needle)
+                    || acc.user_id.to_lowercase().contains(&needle)
+            })
+            .map(|acc| SpaceInviteCandidate {
+                user_id: acc.user_id,
+                display_name: acc.display_name,
+                avatar_url: acc.avatar_url,
+                source: acc.source,
+            })
+            .collect();
+
+        results.sort_by(|a, b| {
+            a.source
+                .cmp(&b.source)
+                .then_with(|| {
+                    a.display_name
+                        .to_lowercase()
+                        .cmp(&b.display_name.to_lowercase())
+                })
+                .then_with(|| a.user_id.cmp(&b.user_id))
+        });
+        results
     }
 
     pub fn unjoined_rooms_for_space(&self, space_id: &str) -> &[SpaceChildPreview] {
@@ -13548,5 +13768,342 @@ mod tests {
             state.dm_peer_status("!dm-out:matrix.org"),
             Some(DmPeerStatus::Joined)
         );
+    }
+
+    #[test]
+    fn known_space_invite_candidates_dedupes_merges_ranks_filters_and_excludes() {
+        use super::{SpaceInviteCandidate, SpaceInviteCandidateSource};
+        use crate::domain::{
+            classify_member_role, RoomMemberItem, RoomMemberMembership, RoomMembersSnapshot,
+            RoomTimelineState,
+        };
+
+        let mut state = AppState::empty_logged_out();
+        state.auth = AuthState::LoggedIn(crate::domain::SessionMeta {
+            homeserver_url: "https://matrix.org".to_owned(),
+            user_id: "@me:matrix.org".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: true,
+        });
+        state.ignored_users = vec!["@ignored:matrix.org".to_owned()];
+
+        let make_room =
+            |id: &str, name: &str, is_direct: bool, is_invited: bool, peer: Option<&str>| {
+                RoomItem {
+                    id: id.to_owned(),
+                    space_id: if is_direct {
+                        SYNTHETIC_DM_SPACE_ID.to_owned()
+                    } else {
+                        "!other:matrix.org".to_owned()
+                    },
+                    name: name.to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct,
+                    dm_peer_mxid: peer.map(str::to_owned),
+                    is_encrypted: true,
+                    is_invited,
+                    unread_count: 0,
+                    active_participants: 0,
+                }
+            };
+
+        state.rooms = Arc::new(vec![
+            make_room(
+                "!dm-zoe:matrix.org",
+                "Zoe DM",
+                true,
+                false,
+                Some("@zoe:matrix.org"),
+            ),
+            make_room(
+                "!dm-alice:matrix.org",
+                "alice",
+                true,
+                false,
+                Some("@alice:matrix.org"),
+            ),
+            make_room(
+                "!dm-invited:matrix.org",
+                "Invited Only",
+                true,
+                true,
+                Some("@pending-dm:matrix.org"),
+            ),
+            make_room(
+                "!dm-ignored:matrix.org",
+                "Ignored Friend",
+                true,
+                false,
+                Some("@Ignored:matrix.org"),
+            ),
+            make_room("!shared-a:matrix.org", "general", false, false, None),
+            make_room("!shared-b:matrix.org", "fallback", false, false, None),
+        ]);
+
+        let mut members_map = BTreeMap::new();
+        members_map.insert(
+            "!space:matrix.org".to_owned(),
+            Arc::new(RoomMembersSnapshot {
+                members: vec![
+                    RoomMemberItem {
+                        user_id: "@already-joined:matrix.org".to_owned(),
+                        display_name: "Joined".to_owned(),
+                        avatar_url: None,
+                        membership: RoomMemberMembership::Joined,
+                        power_level: 0,
+                        role: classify_member_role(0),
+                    },
+                    RoomMemberItem {
+                        user_id: "@Already-Invited:matrix.org".to_owned(),
+                        display_name: "Already Invited".to_owned(),
+                        avatar_url: None,
+                        membership: RoomMemberMembership::Invited,
+                        power_level: 0,
+                        role: classify_member_role(0),
+                    },
+                ],
+                local_power_level: 100,
+                invite_level: 0,
+                kick_level: 50,
+                ban_level: 50,
+            }),
+        );
+        members_map.insert(
+            "!shared-a:matrix.org".to_owned(),
+            Arc::new(RoomMembersSnapshot {
+                members: vec![
+                    // Case-variant duplicate of DM peer Zoe with richer metadata from room_members.
+                    RoomMemberItem {
+                        user_id: "@Zoe:matrix.org".to_owned(),
+                        display_name: "Zoe Zimmer".to_owned(),
+                        avatar_url: Some("mxc://matrix.org/zoe".to_owned()),
+                        membership: RoomMemberMembership::Joined,
+                        power_level: 0,
+                        role: classify_member_role(0),
+                    },
+                    // room_members entry carrying only localpart should NOT clobber richer DM name.
+                    RoomMemberItem {
+                        user_id: "@alice:matrix.org".to_owned(),
+                        display_name: "alice".to_owned(),
+                        avatar_url: Some("mxc://matrix.org/alice".to_owned()),
+                        membership: RoomMemberMembership::Joined,
+                        power_level: 0,
+                        role: classify_member_role(0),
+                    },
+                    RoomMemberItem {
+                        user_id: "@bob:matrix.org".to_owned(),
+                        display_name: "Bob Shared".to_owned(),
+                        avatar_url: Some("mxc://matrix.org/bob".to_owned()),
+                        membership: RoomMemberMembership::Joined,
+                        power_level: 0,
+                        role: classify_member_role(0),
+                    },
+                    // Excluded members
+                    RoomMemberItem {
+                        user_id: "@me:matrix.org".to_owned(),
+                        display_name: "Me".to_owned(),
+                        avatar_url: None,
+                        membership: RoomMemberMembership::Joined,
+                        power_level: 100,
+                        role: classify_member_role(100),
+                    },
+                    RoomMemberItem {
+                        user_id: "@already-joined:matrix.org".to_owned(),
+                        display_name: "Joined".to_owned(),
+                        avatar_url: None,
+                        membership: RoomMemberMembership::Joined,
+                        power_level: 0,
+                        role: classify_member_role(0),
+                    },
+                    RoomMemberItem {
+                        user_id: "@already-invited:matrix.org".to_owned(),
+                        display_name: "Already Invited".to_owned(),
+                        avatar_url: None,
+                        membership: RoomMemberMembership::Invited,
+                        power_level: 0,
+                        role: classify_member_role(0),
+                    },
+                ],
+                local_power_level: 0,
+                invite_level: 0,
+                kick_level: 50,
+                ban_level: 50,
+            }),
+        );
+        state.room_members = Arc::new(members_map);
+
+        let make_msg =
+            |event_id: &str, room_id: &str, sender: &str, dn: Option<&str>| TimelineEventItem {
+                event_id: event_id.to_owned(),
+                room_id: room_id.to_owned(),
+                sender: sender.to_owned(),
+                sender_display_name: dn.map(str::to_owned),
+                timestamp_ms: 10,
+                formatted_time: "12:00".to_owned(),
+                payload: TimelinePayload::Text {
+                    body: "hi".to_owned(),
+                    inline_emotes: BTreeMap::new(),
+                },
+                in_reply_to: None,
+                thread_root_id: None,
+                thread_summary: None,
+                reactions: Vec::new(),
+                is_encrypted: false,
+                delivery: DeliveryState::Sent,
+                is_edited: false,
+                latest_edit_ts_ms: None,
+            };
+        let mut timelines = BTreeMap::new();
+        // Room !shared-a has room_members fetched, so departed timeline sender must NOT appear.
+        timelines.insert(
+            "!shared-a:matrix.org".to_owned(),
+            Arc::new(RoomTimelineState {
+                items: vec![
+                    make_msg(
+                        "$e0",
+                        "!shared-a:matrix.org",
+                        "@departed:matrix.org",
+                        Some("Departed"),
+                    ),
+                    make_msg(
+                        "$e1",
+                        "!shared-a:matrix.org",
+                        "@zoe:matrix.org",
+                        Some("Zoe Old"),
+                    ),
+                ],
+                has_more_back: false,
+                loading_back: false,
+                pending_edits: BTreeMap::new(),
+            }),
+        );
+        // Room !shared-b does NOT have room_members fetched, so timeline senders act as fallback.
+        timelines.insert(
+            "!shared-b:matrix.org".to_owned(),
+            Arc::new(RoomTimelineState {
+                items: vec![
+                    make_msg(
+                        "$e2",
+                        "!shared-b:matrix.org",
+                        "@carol:matrix.org",
+                        Some("Carol Fallback"),
+                    ),
+                    make_msg("$e3", "!shared-b:matrix.org", "@dan:matrix.org", None),
+                ],
+                has_more_back: false,
+                loading_back: false,
+                pending_edits: BTreeMap::new(),
+            }),
+        );
+        state.timelines = Arc::new(timelines);
+
+        // Full list: DM friends first (Alice, Zoe), then SharedRoom (Bob, Carol, dan).
+        let all = state.known_space_invite_candidates("!space:matrix.org", "");
+        assert_eq!(
+            all,
+            vec![
+                SpaceInviteCandidate {
+                    user_id: "@alice:matrix.org".to_owned(),
+                    display_name: "alice".to_owned(),
+                    avatar_url: Some("mxc://matrix.org/alice".to_owned()),
+                    source: SpaceInviteCandidateSource::DmFriend,
+                },
+                SpaceInviteCandidate {
+                    user_id: "@zoe:matrix.org".to_owned(),
+                    display_name: "Zoe Zimmer".to_owned(),
+                    avatar_url: Some("mxc://matrix.org/zoe".to_owned()),
+                    source: SpaceInviteCandidateSource::DmFriend,
+                },
+                SpaceInviteCandidate {
+                    user_id: "@bob:matrix.org".to_owned(),
+                    display_name: "Bob Shared".to_owned(),
+                    avatar_url: Some("mxc://matrix.org/bob".to_owned()),
+                    source: SpaceInviteCandidateSource::SharedRoom,
+                },
+                SpaceInviteCandidate {
+                    user_id: "@carol:matrix.org".to_owned(),
+                    display_name: "Carol Fallback".to_owned(),
+                    avatar_url: None,
+                    source: SpaceInviteCandidateSource::SharedRoom,
+                },
+                SpaceInviteCandidate {
+                    user_id: "@dan:matrix.org".to_owned(),
+                    display_name: "dan".to_owned(),
+                    avatar_url: None,
+                    source: SpaceInviteCandidateSource::SharedRoom,
+                },
+            ]
+        );
+
+        // Case-insensitive display name filter
+        let by_name = state.known_space_invite_candidates("!space:matrix.org", "ZIMMER");
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].user_id, "@zoe:matrix.org");
+
+        // Case-insensitive MXID filter
+        let by_mxid = state.known_space_invite_candidates("!space:matrix.org", "@CAROL:MATRIX");
+        assert_eq!(by_mxid.len(), 1);
+        assert_eq!(by_mxid[0].user_id, "@carol:matrix.org");
+
+        // Timeline sender display name beats raw localpart when DM had only localpart.
+        let mut state_dm_vs_tl = state.clone();
+        Arc::make_mut(&mut state_dm_vs_tl.rooms).push(make_room(
+            "!dm-eva:matrix.org",
+            "eva",
+            true,
+            false,
+            Some("@eva:matrix.org"),
+        ));
+        Arc::make_mut(&mut state_dm_vs_tl.timelines).insert(
+            "!shared-c:matrix.org".to_owned(),
+            Arc::new(RoomTimelineState {
+                items: vec![make_msg(
+                    "$e4",
+                    "!shared-c:matrix.org",
+                    "@eva:matrix.org",
+                    Some("Eva Timeline"),
+                )],
+                has_more_back: false,
+                loading_back: false,
+                pending_edits: BTreeMap::new(),
+            }),
+        );
+        let eva = state_dm_vs_tl.known_space_invite_candidates("!space:matrix.org", "eva");
+        assert_eq!(eva.len(), 1);
+        assert_eq!(eva[0].display_name, "Eva Timeline");
+        assert_eq!(eva[0].source, SpaceInviteCandidateSource::DmFriend);
+
+        // DM room.name beats room_members localpart when room_members had no real display name.
+        let mut state_dm_vs_rm = state;
+        Arc::make_mut(&mut state_dm_vs_rm.rooms).push(make_room(
+            "!dm-finn:matrix.org",
+            "Finn Real",
+            true,
+            false,
+            Some("@finn:matrix.org"),
+        ));
+        Arc::make_mut(&mut state_dm_vs_rm.room_members).insert(
+            "!shared-d:matrix.org".to_owned(),
+            Arc::new(RoomMembersSnapshot {
+                members: vec![RoomMemberItem {
+                    user_id: "@finn:matrix.org".to_owned(),
+                    display_name: "finn".to_owned(),
+                    avatar_url: Some("mxc://matrix.org/finn".to_owned()),
+                    membership: RoomMemberMembership::Joined,
+                    power_level: 0,
+                    role: classify_member_role(0),
+                }],
+                local_power_level: 0,
+                invite_level: 0,
+                kick_level: 50,
+                ban_level: 50,
+            }),
+        );
+        let finn = state_dm_vs_rm.known_space_invite_candidates("!space:matrix.org", "finn");
+        assert_eq!(finn.len(), 1);
+        assert_eq!(finn[0].display_name, "Finn Real");
+        assert_eq!(finn[0].avatar_url.as_deref(), Some("mxc://matrix.org/finn"));
+        assert_eq!(finn[0].source, SpaceInviteCandidateSource::DmFriend);
     }
 }

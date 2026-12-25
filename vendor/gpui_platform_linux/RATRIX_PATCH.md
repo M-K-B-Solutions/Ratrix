@@ -1,6 +1,6 @@
-# RATRIX PATCH: gpui_platform_linux — Worker Pool Cap & External Wayland Activation Token
+# RATRIX PATCH: gpui_platform_linux — Worker Pool Cap, External Wayland Activation Token & X11 `WM_CLASS`
 
-Vendored for Ratrix P02 Step D-2 (idle footprint) and KDE Plasma Wayland tray activation. Wired in the workspace `Cargo.toml` via `[patch.crates-io]`.
+Vendored for Ratrix P02 Step D-2 (idle footprint), KDE Plasma Wayland tray activation, and X11 `WM_CLASS` creation-time emission. Wired in the workspace `Cargo.toml` via `[patch.crates-io]`.
 
 | | |
 |---|---|
@@ -16,20 +16,25 @@ Everything else is byte-identical to the published crate, including the normaliz
 
 1. **Worker pool cap (P02 D-2):** Upstream `LinuxDispatcher` spawns one `Worker-N` thread per logical CPU (12 on the dev machine). GPUI's background executor is mostly idle in Ratrix; each extra worker only costs a stack and scheduler bookkeeping.
 2. **External `xdg_activation_v1` token handoff (KDE Plasma Wayland):** Upstream `WaylandClient` only reads `XDG_ACTIVATION_TOKEN` once at process startup, and `WaylandWindow::activate()` self-mints a token without a fresh compositor serial when no GPUI window has focus—causing KWin to flash "demands attention" instead of raising/focusing a tray-restored window. Passing the compositor-issued token from `ksni::current_xdg_activation_token()` through a thread-safe `Mutex<Option<String>>` avoids `std::env::set_var` and lets KWin focus both newly reopened and existing minimized/unfocused windows.
+3. **X11 `WM_CLASS` creation-time emission and flush:** Upstream `gpui_platform_linux` `0.3.0` already NUL-separates and NUL-terminates `instance\0class\0` inside `X11Window::set_app_id`, but `X11WindowState::new` ignores `params.app_id` (unlike Wayland, which sets `app_id` during window creation) and `X11Window::set_app_id` omits `xcb_flush`. Writing `WM_CLASS` in `X11WindowState::new` via a shared formatter and flushing in `set_app_id` ensures X11 window managers always observe `WM_CLASS` before `MapWindow`.
 
 ## What changed
 
 - **Worker pool cap:** Worker count is `available_parallelism.clamp(2, 4)` (`unknown -> 2`). Upstream's floor of 2 (`MIN_THREADS`) is kept so one long-running task cannot stall all background work on a one-CPU machine. The `Timer` thread and main-thread dispatch are unchanged.
 - **External Wayland activation token:** `set_pending_activation_token(Option<String>)` stores a one-shot external `xdg_activation_v1` token in a `Mutex<Option<String>>`. Both `WaylandClientState::consume_startup_activation_token()` (called by `WaylandClient::open_window()`) and `WaylandWindow::activate()` consume it first and call `xdg_activation_v1::activate(token, &surface)` directly.
+- **X11 `WM_CLASS` creation-time emission:** `format_wm_class_property(app_id)` formats `instance\0class\0` (stripping embedded NUL bytes and returning empty on blank input). `X11WindowState::new` sets `WM_CLASS` from `params.app_id` before flushing/mapping, and `X11Window::set_app_id` reuses the formatter and calls `xcb_flush`.
 
 Files:
 - `src/linux/worker_pool.rs` (new, Ratrix-authored, dependency-free; its unit tests run via `tests/gpui_vendor_patches.rs`)
 - `src/linux/activation_token.rs` (new, Ratrix-authored, dependency-free; its unit tests run via `tests/gpui_vendor_patches.rs`)
+- `src/linux/x11/wm_class.rs` (new, Ratrix-authored, dependency-free; its unit tests run via `tests/gpui_vendor_patches.rs`)
 - `src/gpui_platform_linux.rs` (modified — re-exports `set_pending_activation_token`)
 - `src/linux.rs` (modified)
 - `src/linux/dispatcher.rs` (modified)
 - `src/linux/wayland/client.rs` (modified)
 - `src/linux/wayland/window.rs` (modified)
+- `src/linux/x11.rs` (modified)
+- `src/linux/x11/window.rs` (modified)
 
 ## Tests
 
@@ -136,4 +141,64 @@ above, which `tests/gpui_vendor_patches.rs` compiles unchanged alongside source-
 +            if let Some(app_id) = state.app_id.clone() {
 +                let token = activation.get_activation_token(
                  ...
+--- a/src/linux/x11.rs
++++ b/src/linux/x11.rs
+@@ -2,6 +2,7 @@
+ mod clipboard;
+ mod display;
+ mod event;
+ mod window;
++mod wm_class; // RATRIX PATCH: ICCCM-compliant WM_CLASS formatting and creation-time emission.
+ mod xim_handler;
+--- a/src/linux/x11/window.rs
++++ b/src/linux/x11/window.rs
+@@ -623,6 +623,23 @@
+                     ),
+                 )?;
+             }
++
++            // RATRIX PATCH: write ICCCM WM_CLASS (instance\0class\0) during window creation so
++            // window managers observe it before the window is mapped even if set_app_id is not
++            // called separately.
++            if let Some(app_id) = params.app_id.as_deref() {
++                let wm_class = super::wm_class::format_wm_class_property(app_id);
++                if !wm_class.is_empty() {
++                    check_reply(
++                        || "X11 ChangeProperty8 for WM_CLASS failed.",
++                        xcb.change_property8(
++                            xproto::PropMode::REPLACE,
++                            x_window,
++                            xproto::AtomEnum::WM_CLASS,
++                            xproto::AtomEnum::STRING,
++                            &wm_class,
++                        ),
++                    )?;
++                }
++            }
+@@ -1627,10 +1644,11 @@
+     fn set_app_id(&mut self, app_id: &str) {
+-        let mut data = Vec::with_capacity(app_id.len() * 2 + 2);
+-        data.extend(app_id.bytes()); // instance https://unix.stackexchange.com/a/494170
+-        data.push(b'\0');
+-        data.extend(app_id.bytes()); // class
+-        data.push(b'\0');
++        // RATRIX PATCH: reuse shared ICCCM WM_CLASS formatter and flush immediately.
++        let data = super::wm_class::format_wm_class_property(app_id);
++        if data.is_empty() {
++            return;
++        }
+ 
+         check_reply(
+             || "X11 ChangeProperty8 for WM_CLASS failed.",
+             self.0.xcb.change_property8(
+                 xproto::PropMode::REPLACE,
+                 self.0.x_window,
+                 xproto::AtomEnum::WM_CLASS,
+                 xproto::AtomEnum::STRING,
+                 &data,
+             ),
+         )
+         .log_err();
++        xcb_flush(&self.0.xcb);
+     }
 ```

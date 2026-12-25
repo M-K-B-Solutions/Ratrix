@@ -3,6 +3,7 @@ mod clipboard;
 mod display;
 mod event;
 mod window;
+mod wm_class; // RATRIX PATCH: ICCCM-compliant WM_CLASS formatting and creation-time emission.
 mod xim_handler;
 
 pub(crate) use client::*;

@@ -101,4 +101,4 @@ pub use space_order::{
     sort_topology_rooms_by_space_order, SpaceOrderEntry, SpaceOrderUpdate, SPACE_ORDER_MAX_BYTE,
     SPACE_ORDER_MAX_LEN, SPACE_ORDER_MIN_BYTE,
 };
-pub use state::AppState;
+pub use state::{AppState, SpaceInviteCandidate, SpaceInviteCandidateSource};

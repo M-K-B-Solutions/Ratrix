@@ -79,6 +79,10 @@ use crate::{
         settings_modal::{
             can_submit_recovery_key, render_settings_modal, RecoveryResetConfirmState, SettingsTab,
         },
+        space_invite_modal::{
+            can_invite_to_space, render_space_invite_modal, resolve_space_invite_manual_mxid,
+            SpaceInviteModalFormState,
+        },
         space_modal::{
             render_create_space_modal, validate_create_space_form, validate_join_space_input,
             CreateSpaceFormState,
@@ -178,6 +182,10 @@ actions!(
     ]
 );
 
+/// Desktop `app_id` (Wayland) / `WM_CLASS` (X11) for the primary Ratrix window.
+/// Matches `assets/linux/dev.ratrix.Ratrix.desktop`.
+pub const MAIN_WINDOW_APP_ID: &str = "dev.ratrix.Ratrix";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveModal {
     Settings,
@@ -188,6 +196,7 @@ enum ActiveModal {
     RoomManager,
     DirectMessage,
     CreateSpace,
+    SpaceInvite,
     SpaceSettings,
     RoomSettings,
 }
@@ -1546,6 +1555,55 @@ pub const fn should_suspend_main_viewport(main_window_hidden: bool) -> bool {
     main_window_hidden
 }
 
+/// Inputs determining whether automatic `m.read` receipts may fire for the active room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoReadEligibility {
+    pub logged_in: bool,
+    pub has_active_room: bool,
+    pub main_window_hidden: bool,
+    pub main_window_active: bool,
+    pub viewing_stage_fullscreen: bool,
+    pub layout_b_drawer_collapsed: bool,
+    pub main_timeline_scrolled_up: bool,
+}
+
+/// Returns `true` only when the user is actively viewing the bottom of the active room timeline
+/// with the main window visible, focused, not in fullscreen Call Stage, and not occluded by
+/// Layout B's collapsed right chat drawer.
+#[inline]
+pub const fn can_auto_mark_room_read(ctx: AutoReadEligibility) -> bool {
+    ctx.logged_in
+        && ctx.has_active_room
+        && !ctx.main_window_hidden
+        && ctx.main_window_active
+        && !ctx.viewing_stage_fullscreen
+        && !ctx.layout_b_drawer_collapsed
+        && !ctx.main_timeline_scrolled_up
+}
+
+/// Side effect produced when transitioning the automatic read-receipt eligibility gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoReadTransition {
+    Noop,
+    Cancel,
+    Schedule,
+}
+
+/// Advances `auto_read_generation` when eligibility drops from `true` to `false` (canceling any
+/// in-flight 600ms debounce timer), or requests rescheduling when eligibility is restored.
+#[inline]
+pub const fn reconcile_auto_read_generation(
+    generation: u64,
+    was_eligible: bool,
+    now_eligible: bool,
+) -> (u64, AutoReadTransition) {
+    match (was_eligible, now_eligible) {
+        (true, false) => (generation.wrapping_add(1), AutoReadTransition::Cancel),
+        (false, true) => (generation, AutoReadTransition::Schedule),
+        _ => (generation, AutoReadTransition::Noop),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RemoteVideoAttachAction {
     AttachNow,
@@ -1670,6 +1728,7 @@ pub struct RatrixShell {
     pub room_modal_form: RoomModalFormState,
     pub dm_modal_form: DmModalFormState,
     pub create_space_form: CreateSpaceFormState,
+    pub space_invite_form: SpaceInviteModalFormState,
     pub space_settings_form: SpaceSettingsModalState,
     pub room_settings_form: RoomSettingsModalState,
     pub account_settings_form: AccountSettingsState,
@@ -1710,6 +1769,7 @@ pub struct RatrixShell {
     pub local_preview: LocalPreviewUiState,
     pub remote_stream_context_menu: Option<RemoteStreamContextMenuState>,
     pub main_window_hidden: bool,
+    pub main_window_active: bool,
     pub call_stage_override: CallStageOverride,
     pub stage_fullscreen: bool,
     stage_fullscreen_entered_os: bool,
@@ -1822,7 +1882,9 @@ impl RatrixShell {
         let room_modal_form = RoomModalFormState::new(cx);
         let dm_modal_form = DmModalFormState::new(cx);
         let create_space_form = CreateSpaceFormState::new(cx);
+        let space_invite_form = SpaceInviteModalFormState::new(cx);
         let space_settings_form = SpaceSettingsModalState::new(cx);
+        let main_window_active = window.is_window_active();
         let room_settings_form = RoomSettingsModalState::new(cx);
         let account_settings_form = AccountSettingsState::new(cx);
         let emoji_picker = EmojiPickerState::new(cx);
@@ -1946,6 +2008,8 @@ impl RatrixShell {
                 if !event.is_scrolled {
                     shell.main_unread_while_scrolled = 0;
                     shell.schedule_auto_mark_room_read(cx);
+                } else if !was_scrolled {
+                    shell.cancel_auto_mark_room_read();
                 }
                 if event.is_scrolled && event.visible_range.start == 0 {
                     let room_id = shell.state.active_room_id.clone();
@@ -2320,6 +2384,20 @@ impl RatrixShell {
                 _ => {}
             },
         ));
+        subscriptions.push(cx.subscribe_in(
+            &space_invite_form.search_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Changed => {
+                    this.space_invite_form.logic.error = None;
+                    cx.notify();
+                }
+                InputEvent::Submit => {
+                    this.submit_space_invite_query_enter(cx);
+                }
+                _ => {}
+            },
+        ));
 
         // Room Settings modal field subscriptions
         let room_settings_profile_entities = [
@@ -2648,6 +2726,7 @@ impl RatrixShell {
             room_modal_form,
             dm_modal_form,
             create_space_form,
+            space_invite_form,
             space_settings_form,
             room_settings_form,
             account_settings_form,
@@ -2688,6 +2767,7 @@ impl RatrixShell {
             local_preview,
             remote_stream_context_menu: None,
             main_window_hidden: false,
+            main_window_active,
             call_stage_override: initial_call_stage_override,
             stage_fullscreen: false,
             stage_fullscreen_entered_os: false,
@@ -3409,7 +3489,49 @@ impl RatrixShell {
             return;
         }
         self.main_window_hidden = hidden;
+        if hidden {
+            self.cancel_auto_mark_room_read();
+        } else {
+            self.schedule_auto_mark_room_read(cx);
+        }
         self.sync_video_viewport_visibility(window, cx);
+    }
+
+    pub fn set_main_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.main_window_active == active {
+            return;
+        }
+        self.main_window_active = active;
+        if active {
+            self.schedule_auto_mark_room_read(cx);
+        } else {
+            self.cancel_auto_mark_room_read();
+        }
+    }
+
+    #[inline]
+    pub fn is_layout_b_chat_drawer_collapsed(&self) -> bool {
+        self.state.layout == LayoutMode::LayoutB
+            && crate::layouts::layout_b::layout_b_shows_call_stage(&self.rtc_state.connection)
+            && !self.state.right_chat_drawer_open
+    }
+
+    #[inline]
+    pub fn can_auto_mark_active_room_read(&self) -> bool {
+        can_auto_mark_room_read(AutoReadEligibility {
+            logged_in: matches!(self.state.auth, AuthState::LoggedIn(_)),
+            has_active_room: !self.state.active_room_id.trim().is_empty(),
+            main_window_hidden: self.main_window_hidden,
+            main_window_active: self.main_window_active,
+            viewing_stage_fullscreen: self.is_viewing_stage_fullscreen(),
+            layout_b_drawer_collapsed: self.is_layout_b_chat_drawer_collapsed(),
+            main_timeline_scrolled_up: self.main_timeline_scrolled_up,
+        })
+    }
+
+    #[inline]
+    pub fn cancel_auto_mark_room_read(&mut self) {
+        self.auto_read_generation = self.auto_read_generation.wrapping_add(1);
     }
 
     pub fn set_remote_video_watching(
@@ -3513,6 +3635,7 @@ impl RatrixShell {
             }
             self.stage_fullscreen = true;
             self.call_stage_override = CallStageOverride::Expanded;
+            self.cancel_auto_mark_room_read();
             let action = self
                 .fullscreen_chrome
                 .on_enter_fullscreen(Instant::now(), self.fullscreen_chrome_pin_context());
@@ -3532,6 +3655,7 @@ impl RatrixShell {
                 window.toggle_fullscreen();
             }
             self.stage_fullscreen_entered_os = false;
+            self.schedule_auto_mark_room_read(cx);
         } else {
             return;
         }
@@ -4908,10 +5032,17 @@ impl RatrixShell {
         if is_active && !next_rtc.participants.is_empty() {
             self.outgoing_ringing_room_id = None;
         }
+        let was_drawer_collapsed = self.is_layout_b_chat_drawer_collapsed();
         self.rtc_state = next_rtc;
         self.telemetry_slot.clear();
         if !is_active {
             self.connection_health_pill.reset();
+        }
+        let now_drawer_collapsed = self.is_layout_b_chat_drawer_collapsed();
+        if !was_drawer_collapsed && now_drawer_collapsed {
+            self.cancel_auto_mark_room_read();
+        } else if (was_drawer_collapsed && !now_drawer_collapsed) || (was_active && !is_active) {
+            self.schedule_auto_mark_room_read(cx);
         }
         reconcile_participant_mixer_popover(
             &mut self.participant_mixer_popover,
@@ -5544,9 +5675,18 @@ impl RatrixShell {
                 .update(cx, |input, cx| input.set_placeholder(ph, cx));
         }
 
+        let was_drawer_collapsed = self.is_layout_b_chat_drawer_collapsed();
         self.error_toast
             .sync_with_last_error(next_state.last_error.as_deref());
         self.state = next_state;
+        let now_drawer_collapsed = self.is_layout_b_chat_drawer_collapsed();
+        let (next_auto_read_gen, auto_read_transition) = reconcile_auto_read_generation(
+            self.auto_read_generation,
+            !was_drawer_collapsed,
+            !now_drawer_collapsed,
+        );
+        self.auto_read_generation = next_auto_read_gen;
+        let should_flush_after_drawer_open = auto_read_transition == AutoReadTransition::Schedule;
 
         if !is_logged_in {
             self.recent_nav_history.clear();
@@ -5619,6 +5759,25 @@ impl RatrixShell {
                     .any(|s| s.id == menu_space_id && !s.is_synthetic_dm_bucket);
             if !valid {
                 self.space_header_actions_menu = None;
+            }
+        }
+        if self.active_modal == Some(ActiveModal::SpaceInvite) {
+            let target_space_id = self.space_invite_form.logic.space_id.clone();
+            let space_still_exists = !target_space_id.is_empty()
+                && target_space_id != SYNTHETIC_DM_SPACE_ID
+                && self
+                    .state
+                    .spaces
+                    .iter()
+                    .any(|s| s.id == target_space_id && !s.is_synthetic_dm_bucket);
+            if !space_still_exists {
+                self.space_invite_form.reset(cx);
+                self.active_modal = None;
+                self.restore_workspace_focus(window, cx);
+            } else {
+                self.space_invite_form
+                    .logic
+                    .reconcile_with_state(&self.state);
             }
         }
         if self.active_modal == Some(ActiveModal::SpaceSettings) {
@@ -5707,7 +5866,9 @@ impl RatrixShell {
             self.drop_lightbox_state(Some(window), cx);
         }
         self.sync_timeline_lists();
-        self.schedule_auto_mark_room_read(cx);
+        if should_flush_after_drawer_open || !now_drawer_collapsed {
+            self.schedule_auto_mark_room_read(cx);
+        }
         if !self.state.active_room_id.trim().is_empty()
             && !self.state.active_room().is_some_and(|r| r.is_invited)
             && self
@@ -5751,6 +5912,7 @@ impl RatrixShell {
             self.active_modal = None;
             self.dm_modal_form.reset(cx);
             self.create_space_form.reset(cx);
+            self.space_invite_form.reset(cx);
             self.space_settings_form.reset(cx);
             self.space_header_actions_menu = None;
             self.room_settings_form.reset(cx);
@@ -6454,6 +6616,97 @@ impl RatrixShell {
         }
     }
 
+    pub fn open_space_invite_modal(
+        &mut self,
+        space_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
+            return;
+        }
+        let trimmed = space_id.trim().to_owned();
+        if trimmed.is_empty() || trimmed == SYNTHETIC_DM_SPACE_ID {
+            return;
+        }
+        let Some(space) = self
+            .state
+            .spaces
+            .iter()
+            .find(|s| s.id == trimmed && !s.is_synthetic_dm_bucket)
+            .cloned()
+        else {
+            return;
+        };
+        let has_cached_members = self.state.room_members_for(&trimmed).is_some();
+
+        self.space_header_actions_menu = None;
+        self.room_header_actions_menu = None;
+        self.sidebar_room_context_menu = None;
+        self.voice_details_popover = None;
+        self.participant_mixer_popover = None;
+        self.local_preview.close_context_menu();
+        self.user_profile_target = None;
+        self.emoji_picker.open_target = None;
+
+        let should_fetch = self.space_invite_form.logic.open_for_space(
+            trimmed.clone(),
+            space.name,
+            has_cached_members,
+        );
+        self.space_invite_form
+            .search_input
+            .update(cx, |input, cx| input.clear(cx));
+        self.active_modal = Some(ActiveModal::SpaceInvite);
+        self.space_invite_form.focus_search(window, cx);
+        if should_fetch {
+            self.dispatch(CoreCommand::FetchRoomMembers { room_id: trimmed });
+        }
+        cx.notify();
+    }
+
+    pub fn invite_user_to_active_space(
+        &mut self,
+        user_id: String,
+        display_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let space_id = self.space_invite_form.logic.space_id.clone();
+        let can_invite = can_invite_to_space(self.state.room_members_for(&space_id));
+        if let Ok(cmd) =
+            self.space_invite_form
+                .logic
+                .prepare_invite(&user_id, &display_name, can_invite)
+        {
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn submit_space_invite_query_enter(&mut self, cx: &mut Context<Self>) {
+        let space_id = self.space_invite_form.logic.space_id.clone();
+        if space_id.is_empty() {
+            return;
+        }
+        let query = self
+            .space_invite_form
+            .search_input
+            .read(cx)
+            .text()
+            .to_owned();
+        let candidates = self.state.known_space_invite_candidates(&space_id, &query);
+        if let Some(mxid) =
+            resolve_space_invite_manual_mxid(&self.state, &space_id, &query, &candidates)
+        {
+            self.invite_user_to_active_space(mxid.clone(), mxid, cx);
+            return;
+        }
+        if !query.trim().is_empty() && candidates.len() == 1 {
+            let cand = &candidates[0];
+            self.invite_user_to_active_space(cand.user_id.clone(), cand.display_name.clone(), cx);
+        }
+    }
+
     pub fn open_space_settings_modal(
         &mut self,
         space_id: String,
@@ -6972,6 +7225,9 @@ impl RatrixShell {
             Some(ActiveModal::CreateSpace) => {
                 self.create_space_form.reset(cx);
             }
+            Some(ActiveModal::SpaceInvite) => {
+                self.space_invite_form.reset(cx);
+            }
             Some(ActiveModal::SpaceSettings) => {
                 self.space_settings_form.reset(cx);
             }
@@ -7395,7 +7651,7 @@ impl RatrixShell {
     }
 
     pub fn schedule_auto_mark_room_read(&mut self, cx: &mut Context<Self>) {
-        if self.state.auth.user_id().is_none() || self.main_timeline_scrolled_up {
+        if !self.can_auto_mark_active_room_read() {
             return;
         }
         let room_id = self.state.active_room_id.clone();
@@ -7438,8 +7694,9 @@ impl RatrixShell {
             bg.timer(Duration::from_millis(600)).await;
             let _ = this.update(cx, |shell, _cx| {
                 if shell.auto_read_generation != generation
-                    || shell.main_timeline_scrolled_up
+                    || !shell.can_auto_mark_active_room_read()
                     || shell.state.active_room_id != room_id
+                    || shell.state.active_room().is_some_and(|r| r.is_invited)
                 {
                     return;
                 }
@@ -9438,6 +9695,7 @@ impl Render for RatrixShell {
             Some(ActiveModal::RoomManager) => Some(render_room_modal(self, cx)),
             Some(ActiveModal::DirectMessage) => Some(render_dm_modal(self, cx)),
             Some(ActiveModal::CreateSpace) => Some(render_create_space_modal(self, cx)),
+            Some(ActiveModal::SpaceInvite) => Some(render_space_invite_modal(self, cx)),
             Some(ActiveModal::SpaceSettings) => Some(render_space_settings_modal(self, cx)),
             Some(ActiveModal::RoomSettings) => Some(render_room_settings_modal(self, cx)),
             None => None,
@@ -11024,6 +11282,23 @@ fn open_or_replace_stream_popout(key: (String, String), display_name: String, cx
     .detach();
 }
 
+pub(crate) fn main_window_options(window_bounds: WindowBounds) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(window_bounds),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Ratrix".into()),
+            ..Default::default()
+        }),
+        app_id: Some(MAIN_WINDOW_APP_ID.to_owned()),
+        focus: true,
+        show: true,
+        is_movable: true,
+        is_resizable: true,
+        is_minimizable: true,
+        ..Default::default()
+    }
+}
+
 fn open_or_focus_main_window(cx: &mut App, mut activation_token: Option<String>) {
     let (existing, already_opening, saved_geometry) = {
         let Some(coord) = cx.try_global::<ForegroundCoordinator>() else {
@@ -11088,19 +11363,7 @@ fn open_or_focus_main_window(cx: &mut App, mut activation_token: Option<String>)
     }
 
     let window_bounds = saved_geometry.to_window_bounds(cx);
-    let window_options = WindowOptions {
-        window_bounds: Some(window_bounds),
-        titlebar: Some(TitlebarOptions {
-            title: Some("Ratrix".into()),
-            ..Default::default()
-        }),
-        focus: true,
-        show: true,
-        is_movable: true,
-        is_resizable: true,
-        is_minimizable: true,
-        ..Default::default()
-    };
+    let window_options = main_window_options(window_bounds);
 
     let open_task = cx.open_window(window_options, |window, cx| {
         let (
@@ -11216,8 +11479,15 @@ fn open_or_focus_main_window(cx: &mut App, mut activation_token: Option<String>)
                 }
             }
         });
+        let activation_sub = shell.update(cx, |_shell, cx| {
+            cx.observe_window_activation(window, |shell, window, cx| {
+                let active = window.is_window_active();
+                shell.set_main_window_active(active, cx);
+            })
+        });
         shell.update(cx, |shell, _| {
             shell._subscriptions.push(visibility_sub);
+            shell._subscriptions.push(activation_sub);
         });
         window.on_window_should_close(cx, move |window, cx| {
             let Some(coord) = cx.try_global::<ForegroundCoordinator>() else {
@@ -14084,5 +14354,94 @@ mod tests {
             resolve_show_window_action(true, false, true),
             ShowWindowAction::ActivateExisting
         );
+    }
+
+    #[test]
+    fn can_auto_mark_room_read_enforces_all_visibility_and_focus_conditions() {
+        use super::{can_auto_mark_room_read, AutoReadEligibility};
+
+        let base = AutoReadEligibility {
+            logged_in: true,
+            has_active_room: true,
+            main_window_hidden: false,
+            main_window_active: true,
+            viewing_stage_fullscreen: false,
+            layout_b_drawer_collapsed: false,
+            main_timeline_scrolled_up: false,
+        };
+        assert!(can_auto_mark_room_read(base));
+
+        assert!(!can_auto_mark_room_read(AutoReadEligibility {
+            logged_in: false,
+            ..base
+        }));
+        assert!(!can_auto_mark_room_read(AutoReadEligibility {
+            has_active_room: false,
+            ..base
+        }));
+        assert!(!can_auto_mark_room_read(AutoReadEligibility {
+            main_window_hidden: true,
+            ..base
+        }));
+        assert!(!can_auto_mark_room_read(AutoReadEligibility {
+            main_window_active: false,
+            ..base
+        }));
+        assert!(!can_auto_mark_room_read(AutoReadEligibility {
+            viewing_stage_fullscreen: true,
+            ..base
+        }));
+        assert!(!can_auto_mark_room_read(AutoReadEligibility {
+            layout_b_drawer_collapsed: true,
+            ..base
+        }));
+        assert!(!can_auto_mark_room_read(AutoReadEligibility {
+            main_timeline_scrolled_up: true,
+            ..base
+        }));
+    }
+
+    #[test]
+    fn auto_read_generation_cancels_on_occlusion_and_schedules_on_restore() {
+        use super::{reconcile_auto_read_generation, AutoReadTransition};
+
+        // Focus/visibility/fullscreen/drawer occlusion cancels pending 600ms timer.
+        assert_eq!(
+            reconcile_auto_read_generation(7, true, false),
+            (8, AutoReadTransition::Cancel)
+        );
+        // Restoring visibility/focus/drawer schedules flush without discarding next generation.
+        assert_eq!(
+            reconcile_auto_read_generation(8, false, true),
+            (8, AutoReadTransition::Schedule)
+        );
+        // Stable states are no-ops.
+        assert_eq!(
+            reconcile_auto_read_generation(8, true, true),
+            (8, AutoReadTransition::Noop)
+        );
+        assert_eq!(
+            reconcile_auto_read_generation(8, false, false),
+            (8, AutoReadTransition::Noop)
+        );
+        // Wrap-around safety.
+        assert_eq!(
+            reconcile_auto_read_generation(u64::MAX, true, false),
+            (0, AutoReadTransition::Cancel)
+        );
+    }
+
+    #[test]
+    fn main_window_options_sets_desktop_app_id() {
+        use gpui::{bounds, point, px, size, WindowBounds};
+
+        use super::{main_window_options, MAIN_WINDOW_APP_ID};
+
+        assert_eq!(MAIN_WINDOW_APP_ID, "dev.ratrix.Ratrix");
+        let opts = main_window_options(WindowBounds::Windowed(bounds(
+            point(px(0.0), px(0.0)),
+            size(px(1280.0), px(800.0)),
+        )));
+        assert_eq!(opts.app_id.as_deref(), Some("dev.ratrix.Ratrix"));
     }
 }

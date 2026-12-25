@@ -617,6 +617,25 @@ impl X11WindowState {
                 )?;
             }
 
+            // RATRIX PATCH: write ICCCM WM_CLASS (instance\0class\0) during window creation so
+            // window managers observe it before the window is mapped even if set_app_id is not
+            // called separately.
+            if let Some(app_id) = params.app_id.as_deref() {
+                let wm_class = super::wm_class::format_wm_class_property(app_id);
+                if !wm_class.is_empty() {
+                    check_reply(
+                        || "X11 ChangeProperty8 for WM_CLASS failed.",
+                        xcb.change_property8(
+                            xproto::PropMode::REPLACE,
+                            x_window,
+                            xproto::AtomEnum::WM_CLASS,
+                            xproto::AtomEnum::STRING,
+                            &wm_class,
+                        ),
+                    )?;
+                }
+            }
+
             if params.kind == WindowKind::PopUp {
                 check_reply(
                     || "X11 ChangeProperty32 setting window type for pop-up failed.",
@@ -1625,11 +1644,11 @@ impl PlatformWindow for X11Window {
     }
 
     fn set_app_id(&mut self, app_id: &str) {
-        let mut data = Vec::with_capacity(app_id.len() * 2 + 2);
-        data.extend(app_id.bytes()); // instance https://unix.stackexchange.com/a/494170
-        data.push(b'\0');
-        data.extend(app_id.bytes()); // class
-        data.push(b'\0');
+        // RATRIX PATCH: reuse shared ICCCM WM_CLASS formatter and flush immediately.
+        let data = super::wm_class::format_wm_class_property(app_id);
+        if data.is_empty() {
+            return;
+        }
 
         check_reply(
             || "X11 ChangeProperty8 for WM_CLASS failed.",
@@ -1642,6 +1661,7 @@ impl PlatformWindow for X11Window {
             ),
         )
         .log_err();
+        xcb_flush(&self.0.xcb);
     }
 
     fn map_window(&mut self) -> anyhow::Result<()> {
