@@ -20,6 +20,7 @@
 #include "api/environment/environment.h"
 #include "api/video_codecs/av1_profile.h"
 #include "api/video_codecs/sdp_video_format.h"
+#include "api/video_codecs/video_decoder_software_fallback_wrapper.h"
 #include "livekit/objc_video_factory.h"
 #include "media/base/media_constants.h"
 #include "modules/video_coding/codecs/h264/include/h264.h"
@@ -136,13 +137,32 @@ VideoDecoderFactory::CodecSupport VideoDecoderFactory::QueryCodecSupport(
 
 std::unique_ptr<webrtc::VideoDecoder> VideoDecoderFactory::Create(
     const webrtc::Environment& env, const webrtc::SdpVideoFormat& format) {
+  // RATRIX PATCH: wrap hardware H.264 decoders with WebRTC's software fallback
+  // wrapper so runtime Configure()/Decode() failures (session limits, driver
+  // faults, unsupported profiles) transparently recover to FFmpeg instead of
+  // black-screening with dec=0 impl=-.
+  auto wrap_hw_decoder = [&](std::unique_ptr<webrtc::VideoDecoder> hw_decoder)
+      -> std::unique_ptr<webrtc::VideoDecoder> {
+    if (!hw_decoder) {
+      return nullptr;
+    }
+    if (internal_h264_decoder_works_ &&
+        absl::EqualsIgnoreCase(format.name, webrtc::kH264CodecName)) {
+      if (auto sw_decoder = webrtc::H264Decoder::Create()) {
+        return webrtc::CreateVideoDecoderSoftwareFallbackWrapper(
+            env, std::move(sw_decoder), std::move(hw_decoder));
+      }
+    }
+    return hw_decoder;
+  };
+
   for (const auto& factory : factories_) {
     for (const auto& supported_format : factory->GetSupportedFormats()) {
       if (supported_format.IsSameCodec(format)) {
         // RATRIX PATCH (P08): if hardware decoder init fails at runtime, fall
         // through to the remaining factories and software decoders.
         if (auto decoder = factory->Create(env, format)) {
-          return decoder;
+          return wrap_hw_decoder(std::move(decoder));
         }
       }
     }
@@ -167,7 +187,7 @@ std::unique_ptr<webrtc::VideoDecoder> VideoDecoderFactory::Create(
           // RATRIX PATCH (P08): same runtime-failure fallback as the strict
           // loop above.
           if (auto decoder = factory->Create(env, adjusted)) {
-            return decoder;
+            return wrap_hw_decoder(std::move(decoder));
           }
         }
       }

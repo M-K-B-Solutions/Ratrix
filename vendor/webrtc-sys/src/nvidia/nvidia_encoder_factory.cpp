@@ -19,13 +19,7 @@
 #include "rtc_base/logging.h"
 
 #if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "nvidia_win_adapter.h"
 #else
 #include <dlfcn.h>
 #include <unistd.h>
@@ -200,6 +194,12 @@ bool SupportsAv1Encoding(NV_ENCODE_API_FUNCTION_LIST& fnList,
 
 NvencProbeResult ProbeNvencSupport() {
   NvencProbeResult result;
+#if defined(_WIN32)
+  if (!livekit_ffi::HasNvidiaWindowsGpuAdapter()) {
+    RTC_LOG(LS_INFO) << "No NVIDIA GPU adapter detected; NVENC disabled.";
+    return result;
+  }
+#endif
   if (!livekit_ffi::CudaContext::IsAvailable()) {
     RTC_LOG(LS_WARNING) << "CUDA is not available, NVENC disabled.";
     return result;
@@ -373,6 +373,9 @@ const NvencProbeResult& CachedNvencProbe() {
 
 bool NvidiaVideoEncoderFactory::IsRuntimeAvailable() {
 #if defined(_WIN32)
+  if (!livekit_ffi::HasNvidiaWindowsGpuAdapter()) {
+    return false;
+  }
 #if defined(_WIN64)
   constexpr char kNvencDll[] = "nvEncodeAPI64.dll";
 #else
@@ -393,6 +396,11 @@ bool NvidiaVideoEncoderFactory::IsProbeCompleted() {
 }
 
 bool NvidiaVideoEncoderFactory::IsSupported() {
+#if defined(_WIN32)
+  if (!livekit_ffi::HasNvidiaWindowsGpuAdapter()) {
+    return false;
+  }
+#endif
   return CachedNvencProbe().encoder_supported;
 }
 

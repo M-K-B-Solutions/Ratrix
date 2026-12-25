@@ -20,18 +20,23 @@ static const char CUDA_DYNAMIC_LIBRARY[] = "libcuda.so.1";
 
 namespace livekit_ffi {
 
-#define __CUCTX_CUDA_CALL(call, ret)                        \
-  CUresult err__ = call;                                    \
-  if (err__ != CUDA_SUCCESS) {                              \
-    const char* szErrName = NULL;                           \
-    cuGetErrorName(err__, &szErrName);                      \
-    RTC_LOG(LS_ERROR) << "CudaContext error " << szErrName; \
-    return ret;                                             \
+#define __CUCTX_CUDA_CALL(call, ret)                                       \
+  CUresult err__ = call;                                                   \
+  if (err__ != CUDA_SUCCESS) {                                             \
+    const char* szErrName = nullptr;                                       \
+    if (cuGetErrorName(err__, &szErrName) != CUDA_SUCCESS || !szErrName) { \
+      szErrName = "unknown";                                               \
+    }                                                                      \
+    RTC_LOG(LS_ERROR) << "CudaContext error " << szErrName                 \
+                      << " (code=" << static_cast<int>(err__) << ")";      \
+    return ret;                                                            \
   }
 
+// RATRIX PATCH: every caller of CUCTX_CUDA_CALL_ERROR returns bool; returning
+// err__ (a non-zero CUresult) silently converted CUDA failures into bool true.
 #define CUCTX_CUDA_CALL_ERROR(call) \
   do {                              \
-    __CUCTX_CUDA_CALL(call, err__); \
+    __CUCTX_CUDA_CALL(call, false); \
   } while (0)
 
 static void* s_module_ptr = nullptr;
@@ -93,7 +98,7 @@ static bool check_cuda_device() {
     return false;
   }
 
-  if (device_count == 0) {
+  if (device_count <= 0) {
     RTC_LOG(LS_ERROR) << "No CUDA devices found.";
     return false;
   }
@@ -108,7 +113,20 @@ CudaContext* CudaContext::GetInstance() {
 
 bool CudaContext::IsAvailable() {
   std::lock_guard<std::mutex> lock(cudaMutex());
-  return load_cuda_modules() && check_cuda_device();
+  const bool loaded_here = (s_module_ptr == nullptr);
+  if (!load_cuda_modules()) {
+    return false;
+  }
+  const bool available = check_cuda_device();
+  if (!available && loaded_here && s_module_ptr != nullptr) {
+#if defined(WIN32)
+    FreeLibrary((HMODULE)s_module_ptr);
+#elif defined(__linux__)
+    dlclose(s_module_ptr);
+#endif
+    s_module_ptr = nullptr;
+  }
+  return available;
 }
 
 bool CudaContext::Initialize() {
@@ -121,12 +139,27 @@ bool CudaContext::Initialize() {
     return true;
   }
 
+  const bool loaded_here = (s_module_ptr == nullptr);
   bool success = load_cuda_modules();
   if (!success) {
     RTC_LOG(LS_ERROR) << "Failed to load CUDA modules. maybe the NVIDIA driver "
                          "is not installed?";
     return false;
   }
+
+  struct ScopedModuleRollback {
+    bool active;
+    ~ScopedModuleRollback() {
+      if (active && s_module_ptr != nullptr) {
+#if defined(WIN32)
+        FreeLibrary((HMODULE)s_module_ptr);
+#elif defined(__linux__)
+        dlclose(s_module_ptr);
+#endif
+        s_module_ptr = nullptr;
+      }
+    }
+  } module_rollback{loaded_here};
 
   int num_devices = 0;
   CUdevice cu_device = 0;
@@ -154,14 +187,14 @@ bool CudaContext::Initialize() {
     return false;
   }
 
-  if (num_devices == 0) {
+  if (num_devices <= 0) {
     RTC_LOG(LS_ERROR) << "No CUDA devices found.";
     return false;
   }
 
   CUCTX_CUDA_CALL_ERROR(cuDeviceGet(&cu_device, 0));
 
-  char device_name[80];
+  char device_name[80] = {};
   CUCTX_CUDA_CALL_ERROR(
       cuDeviceGetName(device_name, sizeof(device_name), cu_device));
   RTC_LOG(LS_INFO) << "CUDA device name: " << device_name;
@@ -179,6 +212,7 @@ bool CudaContext::Initialize() {
   cu_device_ = cu_device;
   cu_context_ = context;
   ref_count_ = 1;
+  module_rollback.active = false;
   RTC_LOG(LS_INFO) << "CUDA context initialized (refs=1).";
 
   return true;

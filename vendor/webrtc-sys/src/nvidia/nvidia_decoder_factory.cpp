@@ -2,15 +2,11 @@
 
 #include <modules/video_coding/codecs/h264/include/h264.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "nvidia_win_adapter.h"
 #else
 #include <dlfcn.h>
 #include <unistd.h>
@@ -18,10 +14,12 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 
 #include "cuda_context.h"
 #include "h264_decoder_impl.h"
 #include "h265_decoder_impl.h"
+#include "nvcuvid.h"
 #include "rtc_base/logging.h"
 
 namespace webrtc {
@@ -147,6 +145,128 @@ bool IsNvdecRuntimeAvailable() {
 }
 #endif
 
+bool EqualsIgnoreAsciiCase(std::string_view a, std::string_view b) {
+  return a.size() == b.size() &&
+         std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+           return std::tolower(static_cast<unsigned char>(x)) ==
+                  std::tolower(static_cast<unsigned char>(y));
+         });
+}
+
+struct NvdecProbeResult {
+  bool cuda_available = false;
+  bool h264_supported = false;
+  bool h265_supported = false;
+};
+
+NvdecProbeResult ProbeNvdecSupport() {
+  NvdecProbeResult result;
+  if (IsNvdecDisabledByEnv()) {
+    LogNvdecDisabledByEnv();
+    return result;
+  }
+
+#if defined(_WIN32)
+  if (!livekit_ffi::HasNvidiaWindowsGpuAdapter()) {
+    RTC_LOG(LS_INFO) << "No NVIDIA GPU adapter detected; NVDEC disabled.";
+    return result;
+  }
+#endif
+
+  if (!livekit_ffi::CudaContext::IsAvailable()) {
+    RTC_LOG(LS_WARNING) << "CUDA is not available, NVDEC disabled.";
+    return result;
+  }
+  result.cuda_available = true;
+
+  using CuvidGetDecoderCapsFn = CUresult(CUDAAPI*)(CUVIDDECODECAPS*);
+#if defined(_WIN32)
+  HMODULE hModule = LoadLibraryA(kNvdecRuntimeLibrary);
+  if (!hModule) {
+    RTC_LOG(LS_WARNING) << "NVDEC runtime library (" << kNvdecRuntimeLibrary
+                        << ") not found, hardware decoding unavailable.";
+    return result;
+  }
+  auto get_decoder_caps = reinterpret_cast<CuvidGetDecoderCapsFn>(
+      GetProcAddress(hModule, "cuvidGetDecoderCaps"));
+#else
+  void* hModule = dlopen(kNvdecRuntimeLibrary, RTLD_LAZY);
+  if (!hModule) {
+    RTC_LOG(LS_WARNING) << "NVDEC runtime library (" << kNvdecRuntimeLibrary
+                        << ") failed to load, hardware decoding unavailable.";
+    return result;
+  }
+  auto get_decoder_caps = reinterpret_cast<CuvidGetDecoderCapsFn>(
+      dlsym(hModule, "cuvidGetDecoderCaps"));
+#endif
+
+  CUcontext cuCtx = nullptr;
+  do {
+    if (!get_decoder_caps) {
+      RTC_LOG(LS_WARNING) << "cuvidGetDecoderCaps not found in "
+                          << kNvdecRuntimeLibrary << ".";
+      break;
+    }
+
+    if (cuInit(0) != CUDA_SUCCESS) {
+      RTC_LOG(LS_WARNING) << "cuInit failed during NVDEC probe.";
+      break;
+    }
+
+    CUdevice cuDevice = 0;
+    if (cuDeviceGet(&cuDevice, 0) != CUDA_SUCCESS) {
+      RTC_LOG(LS_WARNING) << "cuDeviceGet failed during NVDEC probe.";
+      break;
+    }
+
+#if CUDA_VERSION >= 13000
+    CUresult cuRes = cuCtxCreate(&cuCtx, nullptr, 0, cuDevice);
+#else
+    CUresult cuRes = cuCtxCreate(&cuCtx, 0, cuDevice);
+#endif
+    if (cuRes != CUDA_SUCCESS || !cuCtx) {
+      RTC_LOG(LS_WARNING) << "cuCtxCreate failed during NVDEC probe.";
+      break;
+    }
+
+    auto query_codec = [&](cudaVideoCodec codec) {
+      CUVIDDECODECAPS caps = {};
+      caps.eCodecType = codec;
+      caps.eChromaFormat = cudaVideoChromaFormat_420;
+      caps.nBitDepthMinus8 = 0;
+      return get_decoder_caps(&caps) == CUDA_SUCCESS && caps.bIsSupported != 0;
+    };
+
+    result.h264_supported = query_codec(cudaVideoCodec_H264);
+    result.h265_supported = query_codec(cudaVideoCodec_HEVC);
+  } while (false);
+
+  if (cuCtx) {
+    CUcontext popped = nullptr;
+    cuCtxPopCurrent(&popped);
+    cuCtxDestroy(cuCtx);
+  }
+#if defined(_WIN32)
+  FreeLibrary(hModule);
+#else
+  dlclose(hModule);
+#endif
+
+  return result;
+}
+
+const NvdecProbeResult& CachedNvdecProbe() {
+  static const NvdecProbeResult probe = [] {
+    NvdecProbeResult result = ProbeNvdecSupport();
+    RTC_LOG(LS_INFO) << "NVIDIA NVDEC runtime probe: cuda="
+                     << result.cuda_available
+                     << " h264=" << result.h264_supported
+                     << " h265=" << result.h265_supported;
+    return result;
+  }();
+  return probe;
+}
+
 // RATRIX PATCH (P08): static Maxwell+/CUDA 11+ decoder format list. Used by
 // the constructor so constructing the factory never initializes CUDA.
 std::vector<SdpVideoFormat> StaticSupportedNvDecoderCodecs() {
@@ -230,6 +350,14 @@ NvidiaVideoDecoderFactory::NvidiaVideoDecoderFactory() {
     return;
   }
 
+#if defined(_WIN32)
+  if (!livekit_ffi::HasNvidiaWindowsGpuAdapter()) {
+    RTC_LOG(LS_INFO) << "NvidiaVideoDecoderFactory created without NVDEC "
+                        "support because no NVIDIA GPU adapter was detected.";
+    return;
+  }
+#endif
+
   if (!IsNvdecRuntimeAvailable()) {
     RTC_LOG(LS_INFO) << "NvidiaVideoDecoderFactory created without NVDEC "
                         "support because the runtime library is unavailable.";
@@ -253,6 +381,13 @@ bool NvidiaVideoDecoderFactory::IsSupported() {
     return false;
   }
 
+#if defined(_WIN32)
+  if (!livekit_ffi::HasNvidiaWindowsGpuAdapter()) {
+    RTC_LOG(LS_INFO) << "No NVIDIA GPU adapter detected; NVDEC disabled.";
+    return false;
+  }
+#endif
+
   // RATRIX PATCH (P08): lightweight runtime check only; no cuInit() here.
   if (!HasNvidiaCudaRuntime()) {
     RTC_LOG(LS_WARNING) << "CUDA runtime is not available.";
@@ -270,17 +405,35 @@ bool NvidiaVideoDecoderFactory::IsSupported() {
 std::unique_ptr<VideoDecoder> NvidiaVideoDecoderFactory::Create(
     const Environment& env,
     const SdpVideoFormat& format) {
-  // Check if the requested format is supported.
+  // Check if the requested format is supported before running the lazy CUDA
+  // probe so unsupported codecs (VP8/VP9/AV1) never initialize CUDA.
   for (const auto& supported_format : supported_formats_) {
     if (format.IsSameCodec(supported_format)) {
+      // RATRIX PATCH: gate hardware decoder creation on a cached lazy CUDA +
+      // NVDEC availability check so unavailable devices/drivers return nullptr
+      // and VideoDecoderFactory::Create() falls through to software decoding.
+      const NvdecProbeResult& probe = CachedNvdecProbe();
       // RATRIX PATCH (v0.4.1): the factory no longer pins a CUDA context.
       // Each decoder instance owns its own CudaContext reference from
       // Configure() until Release().
-      if (format.name == "H264") {
+      if (EqualsIgnoreAsciiCase(format.name, "H264")) {
+        if (!probe.h264_supported) {
+          RTC_LOG(LS_WARNING)
+              << "NVIDIA HW decoder (NVDEC) unavailable for H264; falling "
+                 "back.";
+          return nullptr;
+        }
         RTC_LOG(LS_INFO) << "Using NVIDIA HW decoder (NVDEC) for H264";
         return std::make_unique<NvidiaH264DecoderImpl>();
       }
-      if (format.name == "H265" || format.name == "HEVC") {
+      if (EqualsIgnoreAsciiCase(format.name, "H265") ||
+          EqualsIgnoreAsciiCase(format.name, "HEVC")) {
+        if (!probe.h265_supported) {
+          RTC_LOG(LS_WARNING)
+              << "NVIDIA HW decoder (NVDEC) unavailable for H265/HEVC; "
+                 "falling back.";
+          return nullptr;
+        }
         RTC_LOG(LS_INFO) << "Using NVIDIA HW decoder (NVDEC) for H265/HEVC";
         return std::make_unique<NvidiaH265DecoderImpl>();
       }

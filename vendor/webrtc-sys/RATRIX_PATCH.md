@@ -259,9 +259,52 @@ its first resolution.
 CUDA / cuvid layer that checks every copy against its target buffer. It needs `cuda.h` but no GPU,
 is not part of the crate build, and carries its build command in the header comment.
 
+## Windows Non-NVIDIA Guard, CUDA Error Fix & H.264 Software Fallback
+
+Fixes black-screen video decoding (`dec=0 impl=-`) on Windows AMD/Intel hosts with leftover
+NVIDIA DLLs (`nvcuda.dll` / `nvcuvid.dll` / `nvEncodeAPI64.dll`) and recovers from runtime
+hardware H.264 decoder failures on both Linux and Windows:
+
+- `src/nvidia/cuda_context.cpp`
+  - Fixed `CUCTX_CUDA_CALL_ERROR(call)` to expand to `__CUCTX_CUDA_CALL(call, false)` instead of
+    returning `err__` (a non-zero `CUresult` that silently converted to `bool true` in
+    `check_cuda_device()` and `CudaContext::Initialize()`).
+  - Hardened `__CUCTX_CUDA_CALL` against null `cuGetErrorName` output, changed zero-device checks
+    to `<= 0`, and rolled back newly loaded Windows `nvcuda.dll` handles on `IsAvailable()` /
+    `Initialize()` failure so no partial/poisoned state remains.
+- `src/nvidia/nvidia_win_adapter.h`, `src/nvidia/nvidia_decoder_factory.cpp`, and
+  `src/nvidia/nvidia_encoder_factory.cpp`
+  - Added `livekit_ffi::HasNvidiaWindowsGpuAdapter()` (Windows only): lazily loads `dxgi.dll`
+    via `LoadLibraryA` + `CreateDXGIFactory1` (inline `IID_IDXGIFactory1`, zero extra link
+    libraries and zero `cuInit()` calls) and verifies at least one non-software adapter with
+    PCI vendor ID `0x10DE` is present.
+  - Gated `NvidiaVideoDecoderFactory::IsSupported()`, `NvidiaVideoDecoderFactory()` constructor,
+    `NvidiaVideoEncoderFactory::IsRuntimeAvailable()`, `NvidiaVideoEncoderFactory::IsSupported()`,
+    and `ProbeNvencSupport()` on `HasNvidiaWindowsGpuAdapter()` so non-NVIDIA Windows hosts with
+    stale NVIDIA DLLs do not advertise NVDEC/H.265 or NVENC in SDP.
+- `src/nvidia/nvidia_decoder_factory.cpp`
+  - Gated `NvidiaVideoDecoderFactory::Create()` on a cached lazy `CachedNvdecProbe()` check
+    (`CudaContext::IsAvailable()` + `cuvidGetDecoderCaps` for H.264/HEVC via dynamically loaded
+    `nvcuvid.dll` / `libnvcuvid.so.1` and a temporary CUDA context that is popped and destroyed).
+    Returns `nullptr` when CUDA/NVDEC is unavailable so `VideoDecoderFactory::Create()` falls
+    through cleanly to software decoding while preserving P08 lazy CUDA init at
+    `PeerConnectionFactory` startup.
+- `src/video_decoder_factory.cpp`
+  - Included `"api/video_codecs/video_decoder_software_fallback_wrapper.h"` and wrapped hardware
+    H.264 decoders returned by `factories_` (both strict and relaxed `packetization-mode` paths)
+    with `webrtc::CreateVideoDecoderSoftwareFallbackWrapper(env, webrtc::H264Decoder::Create(), std::move(hw_decoder))`
+    whenever `internal_h264_decoder_works_` is true, so runtime `Configure()`/`Decode()` failures
+    automatically recover to FFmpeg.
+- `src/nvidia/tests/nv_cuda_fallback_test.cpp` (and test-only `src/nvidia/tests/shims/cuda.h`)
+  - Regression suite covering `CUCTX_CUDA_CALL_ERROR` returning `false` on `CUDA_ERROR_NO_DEVICE`
+    and 0 devices, `NvidiaVideoDecoderFactory::Create()` returning `nullptr` with 0 CUDA devices
+    (plus P08 zero-`cuInit` check and `VideoDecoderFactory` fallthrough), and
+    `CreateVideoDecoderSoftwareFallbackWrapper` recovering to FFmpeg when hardware `Configure()`
+    or `Decode()` fails.
+
 ## Windows / non-CUDA builds
 
-All modified `src/nvidia/*` files are compiled only under `USE_NVIDIA_VIDEO_CODEC` (Linux with
-`cuda.h` present). The two factory `.cpp` changes are inside the existing `USE_NVIDIA_VIDEO_CODEC`
-guards or generic null-check fallback logic, leaving MSVC/`webrtc.lib` and `env -u CUDA_HOME`
-builds unchanged.
+All modified `src/nvidia/*` files are compiled only under `USE_NVIDIA_VIDEO_CODEC` (Linux and
+Windows `x86_64` when `cuda.h` is present; NVIDIA DLLs/`.so` are never linked at link time).
+The `video_decoder_factory.cpp` fallback wrapper and null-check fallback logic compile cleanly
+in both CUDA and `env -u CUDA_HOME` builds.
