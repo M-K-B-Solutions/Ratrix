@@ -155,20 +155,33 @@ impl InstallMethod {
 
     /// Returns `true` when this install method supports signed in-app download + verification.
     pub fn supports_in_app_download(&self, os: TargetOs) -> bool {
-        matches!(
-            (self, os),
-            (
-                Self::WindowsInstaller { .. } | Self::WindowsPortable,
-                TargetOs::Windows
-            ) | (Self::AppImage { .. }, TargetOs::Linux)
-        )
+        self.supports_in_app_download_at(os, env::current_exe().ok().as_deref())
+    }
+
+    /// Deterministic variant of [`Self::supports_in_app_download`] parameterized by the running
+    /// executable path so writable vs. non-writable Linux standalone targets are unit-testable.
+    pub fn supports_in_app_download_at(&self, os: TargetOs, exe_path: Option<&Path>) -> bool {
+        match (self, os) {
+            (Self::WindowsInstaller { .. } | Self::WindowsPortable, TargetOs::Windows)
+            | (Self::AppImage { .. }, TargetOs::Linux) => true,
+            (Self::StandaloneBinary, TargetOs::Linux) => exe_path
+                .filter(|p| !p.as_os_str().is_empty())
+                .is_some_and(is_linux_standalone_target_writable),
+            _ => false,
+        }
     }
 
     /// Primary action button label shown once a signed update has been downloaded and verified.
     pub fn apply_action_label(&self) -> &'static str {
-        match self {
-            Self::WindowsInstaller { .. } | Self::AppImage { .. } => "[INSTALL & RESTART]",
-            Self::WindowsPortable => "[OPEN STAGED ZIP]",
+        self.apply_action_label_for(TargetOs::current())
+    }
+
+    /// OS-parameterized variant of [`Self::apply_action_label`].
+    pub fn apply_action_label_for(&self, os: TargetOs) -> &'static str {
+        match (self, os) {
+            (Self::WindowsInstaller { .. } | Self::AppImage { .. }, _)
+            | (Self::StandaloneBinary, TargetOs::Linux) => "[INSTALL & RESTART]",
+            (Self::WindowsPortable, _) => "[OPEN STAGED ZIP]",
             _ => "[UPDATE]",
         }
     }
@@ -615,6 +628,44 @@ fn probe_windows_installer(exe: &Path) -> Option<WindowsInstallScope> {
         has_uninstaller,
         &pf_refs,
     )
+}
+
+/// Returns `true` when `exe_path`'s parent directory exists and is writable by the current user.
+///
+/// Uses an ephemeral temp file probe rather than mode bits alone so ACLs, read-only mounts,
+/// and effective UID/GID are accurately respected without leaving any file behind.
+#[cfg(target_os = "linux")]
+fn is_linux_standalone_target_writable(exe_path: &Path) -> bool {
+    let Some(parent) = exe_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return false;
+    };
+    if !parent.is_dir() {
+        return false;
+    }
+    tempfile::Builder::new()
+        .prefix(".ratrix-write-probe-")
+        .tempfile_in(parent)
+        .is_ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_linux_standalone_target_writable(_exe_path: &Path) -> bool {
+    false
+}
+
+/// Resolves `$XDG_DATA_HOME` (or platform data fallback, e.g. `~/.local/share`).
+#[cfg(target_os = "linux")]
+fn resolve_xdg_data_dir() -> PathBuf {
+    env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::data_dir)
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .join(".local")
+                .join("share")
+        })
 }
 
 /// Resolves `$XDG_CACHE_HOME/ratrix/update_check.json` (or platform cache fallback).
@@ -1123,7 +1174,7 @@ pub fn windows_installer_silent_args(scope: WindowsInstallScope) -> Vec<&'static
 }
 
 /// Update handoff executed in `main()` strictly AFTER `StoreInstanceLock` is dropped,
-/// preventing the newly launched AppImage or Windows silent installer from racing the old lock.
+/// preventing the newly launched executable or Windows silent installer from racing the old lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PostExitUpdateAction {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -1133,7 +1184,7 @@ pub enum PostExitUpdateAction {
         scope: WindowsInstallScope,
     },
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    RelaunchAppImage { appimage_path: PathBuf },
+    RelaunchExecutable { path: PathBuf },
 }
 
 /// Shared slot written by the updater actor before `RequestAppQuit` and consumed after exit.
@@ -1173,18 +1224,17 @@ pub fn execute_post_exit_action(action: PostExitUpdateAction) {
             }
         }
         #[cfg(target_os = "linux")]
-        PostExitUpdateAction::RelaunchAppImage { appimage_path } => {
-            if let Err(err) =
-                ratrix::startup_env::scrub_injected_env(&mut Command::new(&appimage_path))
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
+        PostExitUpdateAction::RelaunchExecutable { path } => {
+            if let Err(err) = ratrix::startup_env::scrub_injected_env(&mut Command::new(&path))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
             {
                 tracing::error!(
-                    path = %appimage_path.display(),
+                    path = %path.display(),
                     %err,
-                    "Failed relaunching updated AppImage after exit"
+                    "Failed relaunching updated executable after exit"
                 );
             }
         }
@@ -1532,10 +1582,437 @@ async fn run_signed_download_worker(
         .await;
 }
 
+#[cfg(target_os = "linux")]
+const LINUX_ICON_SIZES: &[u32] = &[16, 24, 32, 48, 64, 128, 256, 512];
+
+/// Rejects any `tar -tzvf` entry whose POSIX file-type indicator is not regular file (`-`) or
+/// directory (`d`), blocking symlinks (`l`), hardlinks (`h`), device nodes (`b`/`c`), FIFOs (`p`),
+/// and sockets (`s`).
+#[cfg(target_os = "linux")]
+fn validate_tar_listing_line(line: &str) -> Result<(), String> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    match trimmed.chars().next() {
+        Some('-' | 'd') => Ok(()),
+        Some(kind) => Err(format!(
+            "Refusing to extract unsafe tar entry type '{kind}': {trimmed}"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Rejects absolute paths, `..` traversal components, root prefixes, and NUL bytes in tar entry
+/// paths returned by `tar -tzf`.
+#[cfg(target_os = "linux")]
+fn validate_tar_entry_path(raw: &str) -> Result<(), String> {
+    use std::path::Component;
+
+    let entry = raw.trim_end_matches(['\r', '\n']);
+    if entry.is_empty() {
+        return Ok(());
+    }
+    if entry.contains('\0') {
+        return Err("Refusing to extract tar entry containing NUL byte".to_owned());
+    }
+    if entry.starts_with('/') {
+        return Err(format!(
+            "Refusing to extract absolute tar entry path: {entry}"
+        ));
+    }
+    for comp in Path::new(entry).components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Refusing to extract unsafe tar entry path: {entry}"
+                ));
+            }
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Validates all members of a `.tar.gz` archive before extraction.
+#[cfg(target_os = "linux")]
+fn validate_tar_gz_entries(archive_path: &Path) -> Result<(), String> {
+    let verbose = background_command("tar")
+        .args(["-tzvf"])
+        .arg(archive_path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed inspecting update archive with tar: {e}"))?;
+    if !verbose.status.success() {
+        let stderr = String::from_utf8_lossy(&verbose.stderr);
+        return Err(format!(
+            "Invalid or corrupt update archive (tar -tzvf failed): {}",
+            stderr.trim()
+        ));
+    }
+    let verbose_text = String::from_utf8(verbose.stdout)
+        .map_err(|_| "Update archive listing contains invalid UTF-8".to_owned())?;
+    for line in verbose_text.lines() {
+        validate_tar_listing_line(line)?;
+    }
+
+    let names = background_command("tar")
+        .args(["-tzf"])
+        .arg(archive_path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed listing update archive entries with tar: {e}"))?;
+    if !names.status.success() {
+        let stderr = String::from_utf8_lossy(&names.stderr);
+        return Err(format!(
+            "Invalid or corrupt update archive (tar -tzf failed): {}",
+            stderr.trim()
+        ));
+    }
+    let names_text = String::from_utf8(names.stdout)
+        .map_err(|_| "Update archive entry path contains invalid UTF-8".to_owned())?;
+    for line in names_text.lines() {
+        validate_tar_entry_path(line)?;
+    }
+    Ok(())
+}
+
+/// Extracts a validated `.tar.gz` archive into `extract_dir`.
+#[cfg(target_os = "linux")]
+fn extract_tar_gz_safely(archive_path: &Path, extract_dir: &Path) -> Result<(), String> {
+    validate_tar_gz_entries(archive_path)?;
+    let output = background_command("tar")
+        .args(["-xzf"])
+        .arg(archive_path)
+        .arg("-C")
+        .arg(extract_dir)
+        .args(["--no-same-owner", "--no-same-permissions"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed extracting update archive with tar: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "Failed extracting update archive: {}",
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+/// Locates the extracted release root directory containing a regular `ratrix` binary
+/// (supports both flat archives and single top-level directory archives).
+#[cfg(target_os = "linux")]
+fn locate_extracted_release_root(extract_dir: &Path) -> Result<PathBuf, String> {
+    if is_regular_file(&extract_dir.join("ratrix")) {
+        return Ok(extract_dir.to_path_buf());
+    }
+    let entries = fs::read_dir(extract_dir)
+        .map_err(|e| format!("Failed reading extracted archive directory: {e}"))?;
+    for entry in entries.flatten() {
+        let cand = entry.path();
+        if cand.is_dir() && is_regular_file(&cand.join("ratrix")) {
+            return Ok(cand);
+        }
+    }
+    Err("Extracted update archive does not contain a 'ratrix' binary.".to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn copy_file_atomic(src: &Path, dst: &Path, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("Target path has no parent directory: {}", dst.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed creating directory {}: {e}", parent.display()))?;
+    let file_name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ratrix-file");
+    let tmp_path = parent.join(format!(".{file_name}.ratrix-tmp.{}", std::process::id()));
+    let mut reader = fs::File::open(src)
+        .map_err(|e| format!("Failed opening source file {}: {e}", src.display()))?;
+    let mut writer = fs::File::create(&tmp_path)
+        .map_err(|e| format!("Failed creating temp file {}: {e}", tmp_path.display()))?;
+    if let Err(err) = std::io::copy(&mut reader, &mut writer).and_then(|_| writer.sync_all()) {
+        drop(writer);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed writing temp file {}: {err}",
+            tmp_path.display()
+        ));
+    }
+    drop(writer);
+    let mut perms = fs::metadata(&tmp_path)
+        .map_err(|e| format!("Failed reading temp file metadata: {e}"))?
+        .permissions();
+    perms.set_mode(mode);
+    if let Err(err) = fs::set_permissions(&tmp_path, perms) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed setting permissions on {}: {err}",
+            tmp_path.display()
+        ));
+    }
+    if let Err(err) = fs::rename(&tmp_path, dst) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed replacing {}: {err}", dst.display()));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn write_bytes_atomic(dst: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("Target path has no parent directory: {}", dst.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed creating directory {}: {e}", parent.display()))?;
+    let file_name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ratrix-file");
+    let tmp_path = parent.join(format!(".{file_name}.ratrix-tmp.{}", std::process::id()));
+    let mut writer = fs::File::create(&tmp_path)
+        .map_err(|e| format!("Failed creating temp file {}: {e}", tmp_path.display()))?;
+    if let Err(err) = writer.write_all(bytes).and_then(|()| writer.sync_all()) {
+        drop(writer);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed writing temp file {}: {err}",
+            tmp_path.display()
+        ));
+    }
+    drop(writer);
+    let mut perms = fs::metadata(&tmp_path)
+        .map_err(|e| format!("Failed reading temp file metadata: {e}"))?
+        .permissions();
+    perms.set_mode(mode);
+    if let Err(err) = fs::set_permissions(&tmp_path, perms) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed setting permissions on {}: {err}",
+            tmp_path.display()
+        ));
+    }
+    if let Err(err) = fs::rename(&tmp_path, dst) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed replacing {}: {err}", dst.display()));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn rewrite_desktop_exec_line(content: &str, target_exe: &Path) -> String {
+    let target_str = target_exe.to_string_lossy();
+    let had_trailing_newline = content.ends_with('\n');
+    let mut lines: Vec<String> = content
+        .lines()
+        .map(|line| {
+            if line == "Exec=ratrix" {
+                format!("Exec={target_str}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    let mut out = lines.join("\n");
+    if had_trailing_newline || !lines.is_empty() {
+        out.push('\n');
+    }
+    lines.clear();
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn install_linux_desktop_and_icons(release_root: &Path, target_exe: &Path, data_dir: &Path) {
+    let apps_dir = data_dir.join("applications");
+    let icon_theme_dir = data_dir.join("icons").join("hicolor");
+
+    let desktop_src = release_root.join("assets/linux/dev.ratrix.Ratrix.desktop");
+    let mut updated_desktop = false;
+    if is_regular_file(&desktop_src) {
+        match fs::read_to_string(&desktop_src) {
+            Ok(content) => {
+                let rewritten = rewrite_desktop_exec_line(&content, target_exe);
+                let desktop_dst = apps_dir.join("dev.ratrix.Ratrix.desktop");
+                if let Err(err) = write_bytes_atomic(&desktop_dst, rewritten.as_bytes(), 0o644) {
+                    tracing::warn!(path = %desktop_dst.display(), %err, "Failed updating desktop entry during self-update");
+                } else {
+                    updated_desktop = true;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(path = %desktop_src.display(), %err, "Failed reading desktop entry from update archive");
+            }
+        }
+    }
+
+    let icons_dir = release_root.join("assets/icons");
+    let mut updated_icons = false;
+    if icons_dir.is_dir() {
+        let svg_src = icons_dir.join("ratrix.svg");
+        if is_regular_file(&svg_src) {
+            let svg_dst = icon_theme_dir.join("scalable/apps/ratrix.svg");
+            if let Err(err) = copy_file_atomic(&svg_src, &svg_dst, 0o644) {
+                tracing::warn!(path = %svg_dst.display(), %err, "Failed updating SVG icon during self-update");
+            } else {
+                updated_icons = true;
+            }
+        }
+        for size in LINUX_ICON_SIZES {
+            let png_src = icons_dir.join(format!("ratrix-{size}.png"));
+            if is_regular_file(&png_src) {
+                let png_dst = icon_theme_dir.join(format!("{size}x{size}/apps/ratrix.png"));
+                if let Err(err) = copy_file_atomic(&png_src, &png_dst, 0o644) {
+                    tracing::warn!(path = %png_dst.display(), %err, "Failed updating {size}px icon during self-update");
+                } else {
+                    updated_icons = true;
+                }
+            }
+        }
+    }
+
+    if updated_desktop && apps_dir.is_dir() {
+        let _ = background_command("update-desktop-database")
+            .arg(&apps_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    if updated_icons && icon_theme_dir.is_dir() {
+        let _ = background_command("gtk-update-icon-cache")
+            .args(["-f", "-t"])
+            .arg(&icon_theme_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Removes the finalized staged asset and its parent version directory when empty.
+#[cfg(target_os = "linux")]
+fn remove_staged_asset_and_version_dir(staged_path: &Path) {
+    let _ = fs::remove_file(staged_path);
+    if let Some(parent) = staged_path.parent() {
+        let is_version_dir = parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| parse_semver(name).is_some());
+        if is_version_dir {
+            remove_part_files_in_dir(parent);
+            let _ = fs::remove_dir(parent);
+        }
+    }
+}
+
+/// Extracts, validates, and atomically installs a verified Linux standalone `.tar.gz` update.
+#[cfg(target_os = "linux")]
+fn apply_verified_linux_standalone(
+    staged: &StagedVerifiedUpdate,
+    target_exe: &Path,
+    data_dir: &Path,
+) -> Result<Option<PostExitUpdateAction>, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let target_parent = target_exe.parent().ok_or_else(|| {
+        format!(
+            "Target executable has no parent directory: {}",
+            target_exe.display()
+        )
+    })?;
+    if !target_parent.is_dir() {
+        return Err(format!(
+            "Target executable parent directory does not exist: {}",
+            target_parent.display()
+        ));
+    }
+
+    let staging_parent = staged
+        .staged_path
+        .parent()
+        .filter(|p| p.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(resolve_update_staging_dir);
+    let extract_dir = tempfile::Builder::new()
+        .prefix(".ratrix-extract-")
+        .tempdir_in(&staging_parent)
+        .map_err(|e| {
+            format!(
+                "Failed creating temporary extraction directory in {}: {e}",
+                staging_parent.display()
+            )
+        })?;
+
+    extract_tar_gz_safely(&staged.staged_path, extract_dir.path())?;
+    let release_root = locate_extracted_release_root(extract_dir.path())?;
+    let bin_src = release_root.join("ratrix");
+
+    let target_name = target_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ratrix");
+    let sibling_stage = target_parent.join(format!(".{target_name}.update-{}", std::process::id()));
+    let backup_path = target_parent.join(format!("{target_name}.bak"));
+
+    let mut reader = fs::File::open(&bin_src)
+        .map_err(|e| format!("Failed opening extracted binary {}: {e}", bin_src.display()))?;
+    let mut writer = fs::File::create(&sibling_stage).map_err(|e| {
+        format!(
+            "Failed creating staged sibling binary {}: {e}",
+            sibling_stage.display()
+        )
+    })?;
+    if let Err(err) = std::io::copy(&mut reader, &mut writer).and_then(|_| writer.sync_all()) {
+        drop(writer);
+        let _ = fs::remove_file(&sibling_stage);
+        return Err(format!(
+            "Failed staging updated binary beside {}: {err}",
+            target_exe.display()
+        ));
+    }
+    drop(writer);
+
+    let mut perms = fs::metadata(&sibling_stage)
+        .map_err(|e| format!("Failed reading staged binary metadata: {e}"))?
+        .permissions();
+    perms.set_mode(0o755);
+    if let Err(err) = fs::set_permissions(&sibling_stage, perms) {
+        let _ = fs::remove_file(&sibling_stage);
+        return Err(format!("Failed marking updated binary executable: {err}"));
+    }
+
+    if let Err(err) = atomic_swap_with_rollback(target_exe, &sibling_stage, &backup_path) {
+        let _ = fs::remove_file(&sibling_stage);
+        return Err(err);
+    }
+
+    install_linux_desktop_and_icons(&release_root, target_exe, data_dir);
+
+    // Ensure temp extraction directory is removed before removing the version staging dir.
+    drop(extract_dir);
+    remove_staged_asset_and_version_dir(&staged.staged_path);
+
+    Ok(Some(PostExitUpdateAction::RelaunchExecutable {
+        path: target_exe.to_path_buf(),
+    }))
+}
+
 /// Applies a verified staged update and returns an optional post-exit handoff action.
 ///
 /// When `Ok(Some(action))` is returned, the caller stores `action` and quits the app so
-/// `main()` drops `StoreInstanceLock` strictly before spawning the installer or new AppImage.
+/// `main()` drops `StoreInstanceLock` strictly before spawning the installer or new executable.
 fn apply_verified_update_sync(
     install_method: &InstallMethod,
     staged: &StagedVerifiedUpdate,
@@ -1575,13 +2052,73 @@ fn apply_verified_update_sync(
 
             let backup_path = path.with_extension("AppImage.bak");
             atomic_swap_with_rollback(path, &staged.staged_path, &backup_path)?;
-            Ok(Some(PostExitUpdateAction::RelaunchAppImage {
-                appimage_path: path.clone(),
+            remove_staged_asset_and_version_dir(&staged.staged_path);
+            Ok(Some(PostExitUpdateAction::RelaunchExecutable {
+                path: path.clone(),
             }))
+        }
+        #[cfg(target_os = "linux")]
+        InstallMethod::StandaloneBinary => {
+            let target_exe = env::current_exe()
+                .map_err(|e| format!("Failed resolving current executable path: {e}"))?;
+            if !is_linux_standalone_target_writable(&target_exe) {
+                return Err(format!(
+                    "Executable path {} is not writable by the current user; use the terminal updater.",
+                    target_exe.display()
+                ));
+            }
+            let data_dir = resolve_xdg_data_dir();
+            apply_verified_linux_standalone(staged, &target_exe, &data_dir)
         }
         _ => {
             let _ = atomic_swap_with_rollback;
             Err("In-app apply is not supported for this install method.".to_owned())
+        }
+    }
+}
+
+/// Prunes obsolete staged update directories and stale `.part` files under `staging_root`.
+///
+/// - Version directories whose parsed semver is `<= current_version` are deleted completely
+///   (cleaning up already-installed Windows installers and old Linux archives after relaunch).
+/// - Version directories whose parsed semver is `> current_version` are preserved so a
+///   downloaded-but-unapplied update remains ready for the user; only stale `.part` files inside
+///   them are removed (and the directory itself if it becomes empty).
+/// - Unrelated non-semver files and directories are left untouched, except top-level `.part` files.
+pub fn prune_obsolete_staged_updates(staging_root: &Path, current_version: &str) {
+    if !staging_root.is_dir() {
+        return;
+    }
+    let Some(current) = parse_semver(current_version) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(staging_root) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if path.extension().is_some_and(|e| e == "part") {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(ver) = parse_semver(name) else {
+            continue;
+        };
+
+        if ver <= current {
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            remove_part_files_in_dir(&path);
+            let _ = fs::remove_dir(&path);
         }
     }
 }
@@ -1682,6 +2219,14 @@ pub fn start_updater_host(
 
     let mut actor_status = initial_status.clone();
     let handle = bg_runtime.spawn(async move {
+        // Prune obsolete staged updates (<= current_version) and stale .part files off-thread.
+        let prune_root = staging_root.clone();
+        let prune_ver = current_version.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            prune_obsolete_staged_updates(&prune_root, &prune_ver);
+        })
+        .await;
+
         let mut pending_startup_auto_check = actor_status.auto_check_updates;
         let startup_delay = tokio::time::sleep(AUTO_UPDATE_STARTUP_DELAY);
         tokio::pin!(startup_delay);
@@ -2743,7 +3288,6 @@ mod tests {
             (InstallMethod::PacmanAur, TargetOs::Linux),
             (InstallMethod::Flatpak, TargetOs::Linux),
             (InstallMethod::Nix, TargetOs::Linux),
-            (InstallMethod::StandaloneBinary, TargetOs::Linux),
             (
                 InstallMethod::GitSource {
                     repo_dir: PathBuf::from("/tmp/repo"),
@@ -2754,8 +3298,53 @@ mod tests {
             assert!(!method.supports_in_app_download(os), "{method:?}");
         }
 
+        // Linux StandaloneBinary eligibility follows target parent directory writability.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let writable_dir = TempDir::new().expect("tempdir");
+            let writable_exe = writable_dir.path().join("ratrix");
+            fs::write(&writable_exe, b"old").expect("write");
+            assert!(InstallMethod::StandaloneBinary
+                .supports_in_app_download_at(TargetOs::Linux, Some(&writable_exe)));
+
+            let ro_dir = TempDir::new().expect("tempdir");
+            let ro_sub = ro_dir.path().join("bin");
+            fs::create_dir_all(&ro_sub).expect("mkdir");
+            let ro_exe = ro_sub.join("ratrix");
+            fs::write(&ro_exe, b"old").expect("write");
+            let mut perms = fs::metadata(&ro_sub).expect("meta").permissions();
+            perms.set_mode(0o555);
+            fs::set_permissions(&ro_sub, perms).expect("chmod 0555");
+            // Only assert non-writable when not running as root (uid 0 bypasses DAC mode bits).
+            let ro_writable_probe = tempfile::Builder::new().tempfile_in(&ro_sub).is_ok();
+            assert_eq!(
+                InstallMethod::StandaloneBinary
+                    .supports_in_app_download_at(TargetOs::Linux, Some(&ro_exe)),
+                ro_writable_probe
+            );
+            let mut restore = fs::metadata(&ro_sub).expect("meta").permissions();
+            restore.set_mode(0o755);
+            fs::set_permissions(&ro_sub, restore).expect("chmod 0755");
+
+            assert!(
+                !InstallMethod::StandaloneBinary.supports_in_app_download_at(
+                    TargetOs::Linux,
+                    Some(Path::new("/nonexistent/ratrix-dir/ratrix"))
+                )
+            );
+            assert!(
+                !InstallMethod::StandaloneBinary.supports_in_app_download_at(TargetOs::Linux, None)
+            );
+        }
+
         assert_eq!(per_user.apply_action_label(), "[INSTALL & RESTART]");
         assert_eq!(appimage.apply_action_label(), "[INSTALL & RESTART]");
+        assert_eq!(
+            InstallMethod::StandaloneBinary.apply_action_label_for(TargetOs::Linux),
+            "[INSTALL & RESTART]"
+        );
         assert_eq!(portable.apply_action_label(), "[OPEN STAGED ZIP]");
 
         assert_eq!(
@@ -2825,15 +3414,17 @@ mod tests {
     fn apply_verified_appimage_defers_relaunch_until_post_exit_action() {
         let dir = TempDir::new().expect("tempdir");
         let target = dir.path().join("Ratrix.AppImage");
-        let staged_path = dir.path().join("staged.AppImage");
+        let version_dir = dir.path().join("v0.4.7");
+        fs::create_dir_all(&version_dir).expect("mkdir version dir");
+        let staged_path = version_dir.join("Ratrix-v0.4.7-x86_64.AppImage");
         fs::write(&target, b"old-appimage").expect("write old");
         let payload = b"not-an-elf-sentinel";
         fs::write(&staged_path, payload).expect("write staged");
         let expected_sha256 = ratrix::update_verify::sha256_file_hex(&staged_path).expect("sha");
 
         let staged = StagedVerifiedUpdate {
-            asset_name: "ratrix-v0.4.7-x86_64.AppImage".to_owned(),
-            staged_path,
+            asset_name: "Ratrix-v0.4.7-x86_64.AppImage".to_owned(),
+            staged_path: staged_path.clone(),
             expected_sha256,
         };
         let action = apply_verified_update_sync(
@@ -2846,10 +3437,254 @@ mod tests {
 
         assert_eq!(
             action,
-            Some(PostExitUpdateAction::RelaunchAppImage {
-                appimage_path: target.clone()
+            Some(PostExitUpdateAction::RelaunchExecutable {
+                path: target.clone()
             })
         );
         assert_eq!(fs::read(&target).expect("read swapped"), payload);
+        assert!(!staged_path.exists(), "staged AppImage must be removed");
+        assert!(
+            !version_dir.exists(),
+            "empty version staging dir must be removed"
+        );
+        assert!(
+            !target.with_extension("AppImage.bak").exists(),
+            ".bak file must be removed on success"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tar_entry_validation_rejects_traversal_absolute_symlinks_and_devices() {
+        // Pure line/path validator checks.
+        assert!(
+            validate_tar_listing_line("-rwxr-xr-x user/user 10 2026-01-01 00:00 pkg/ratrix")
+                .is_ok()
+        );
+        assert!(validate_tar_listing_line("drwxr-xr-x user/user 0 2026-01-01 00:00 pkg/").is_ok());
+        for bad_line in [
+            "lrwxrwxrwx user/user 0 2026-01-01 00:00 pkg/link -> /etc/passwd",
+            "hrw-r--r-- user/user 0 2026-01-01 00:00 pkg/hardlink link to pkg/ratrix",
+            "crw-r--r-- root/root 1,3 2026-01-01 00:00 pkg/null",
+            "brw-r--r-- root/root 8,0 2026-01-01 00:00 pkg/sda",
+            "prw-r--r-- user/user 0 2026-01-01 00:00 pkg/pipe",
+        ] {
+            assert!(
+                validate_tar_listing_line(bad_line).is_err(),
+                "must reject: {bad_line}"
+            );
+        }
+
+        assert!(validate_tar_entry_path("ratrix-v0.4.12/ratrix").is_ok());
+        assert!(validate_tar_entry_path("./ratrix").is_ok());
+        for bad_path in [
+            "/etc/passwd",
+            "../evil",
+            "ratrix-v0.4.12/../../evil",
+            "foo\0bar",
+        ] {
+            assert!(
+                validate_tar_entry_path(bad_path).is_err(),
+                "must reject: {bad_path}"
+            );
+        }
+
+        // End-to-end validation on real crafted .tar.gz archives.
+        let dir = TempDir::new().expect("tempdir");
+        let build_tar = |name: &str, py_body: &str| -> PathBuf {
+            let out = dir.path().join(name);
+            let script = format!(
+                "import io, tarfile\n\
+                 with tarfile.open(r'{}', 'w:gz') as tf:\n{py_body}\n",
+                out.display()
+            );
+            let status = Command::new("python3")
+                .args(["-c", &script])
+                .status()
+                .expect("python3 available");
+            assert!(status.success(), "failed building {name}");
+            out
+        };
+
+        let traversal = build_tar(
+            "traversal.tar.gz",
+            "    data = b'x'\n    info = tarfile.TarInfo('../evil')\n    info.size = len(data)\n    tf.addfile(info, io.BytesIO(data))",
+        );
+        assert!(validate_tar_gz_entries(&traversal).is_err());
+
+        let absolute = build_tar(
+            "absolute.tar.gz",
+            "    data = b'x'\n    info = tarfile.TarInfo('/tmp/evil')\n    info.size = len(data)\n    tf.addfile(info, io.BytesIO(data))",
+        );
+        assert!(validate_tar_gz_entries(&absolute).is_err());
+
+        let symlink = build_tar(
+            "symlink.tar.gz",
+            "    info = tarfile.TarInfo('pkg/link')\n    info.type = tarfile.SYMTYPE\n    info.linkname = '/etc/passwd'\n    tf.addfile(info)",
+        );
+        assert!(validate_tar_gz_entries(&symlink).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_verified_linux_standalone_swaps_binary_updates_desktop_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().expect("tempdir");
+        let bin_dir = dir.path().join("bin");
+        let data_dir = dir.path().join("data");
+        let staging_root = dir.path().join("updates");
+        let version_dir = staging_root.join("v0.4.12");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&version_dir).expect("mkdir version");
+
+        let target_exe = bin_dir.join("ratrix");
+        fs::write(&target_exe, b"old-ratrix-binary").expect("write old");
+
+        // Build mock release tarball matching release archive layout.
+        let payload_dir = dir.path().join("mock-release");
+        let top_dir = payload_dir.join("ratrix-v0.4.12-x86_64-linux");
+        fs::create_dir_all(top_dir.join("assets/linux")).expect("mkdir linux");
+        fs::create_dir_all(top_dir.join("assets/icons")).expect("mkdir icons");
+        let new_bin_bytes = b"new-ratrix-binary-v0.4.12";
+        fs::write(top_dir.join("ratrix"), new_bin_bytes).expect("write new bin");
+        fs::write(
+            top_dir.join("assets/linux/dev.ratrix.Ratrix.desktop"),
+            "[Desktop Entry]\nName=Ratrix\nExec=ratrix\nType=Application\n",
+        )
+        .expect("write desktop");
+        fs::write(top_dir.join("assets/icons/ratrix.svg"), b"<svg/>").expect("write svg");
+        for size in LINUX_ICON_SIZES {
+            fs::write(
+                top_dir.join(format!("assets/icons/ratrix-{size}.png")),
+                format!("png-{size}"),
+            )
+            .expect("write png");
+        }
+
+        let archive_path = version_dir.join("ratrix-v0.4.12-x86_64-linux.tar.gz");
+        let tar_status = Command::new("tar")
+            .args(["-czf"])
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&payload_dir)
+            .arg("ratrix-v0.4.12-x86_64-linux")
+            .status()
+            .expect("tar available");
+        assert!(tar_status.success());
+
+        let expected_sha256 = ratrix::update_verify::sha256_file_hex(&archive_path).expect("sha");
+        let staged = StagedVerifiedUpdate {
+            asset_name: "ratrix-v0.4.12-x86_64-linux.tar.gz".to_owned(),
+            staged_path: archive_path.clone(),
+            expected_sha256,
+        };
+
+        let action = apply_verified_linux_standalone(&staged, &target_exe, &data_dir)
+            .expect("standalone apply should succeed");
+        assert_eq!(
+            action,
+            Some(PostExitUpdateAction::RelaunchExecutable {
+                path: target_exe.clone()
+            })
+        );
+
+        // Target binary swapped and executable.
+        assert_eq!(fs::read(&target_exe).expect("read new"), new_bin_bytes);
+        let mode = fs::metadata(&target_exe)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
+
+        // Desktop entry rewritten and icons installed.
+        let desktop_content =
+            fs::read_to_string(data_dir.join("applications/dev.ratrix.Ratrix.desktop"))
+                .expect("read desktop");
+        assert!(
+            desktop_content.contains(&format!("Exec={}", target_exe.display())),
+            "desktop Exec not rewritten:\n{desktop_content}"
+        );
+        assert!(data_dir
+            .join("icons/hicolor/scalable/apps/ratrix.svg")
+            .is_file());
+        assert!(data_dir
+            .join("icons/hicolor/256x256/apps/ratrix.png")
+            .is_file());
+
+        // All transient/staged artifacts cleaned up.
+        assert!(!bin_dir.join("ratrix.bak").exists(), ".bak must be removed");
+        assert!(!archive_path.exists(), "staged .tar.gz must be removed");
+        assert!(!version_dir.exists(), "empty version dir must be removed");
+        let leftover_bin: Vec<_> = fs::read_dir(&bin_dir)
+            .expect("read bin dir")
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(leftover_bin.len(), 1, "leftover files: {leftover_bin:?}");
+    }
+
+    #[test]
+    fn prune_obsolete_staged_updates_cleans_old_and_preserves_newer_and_unrelated() {
+        let root = TempDir::new().expect("tempdir");
+
+        let older = root.path().join("v0.4.10");
+        let equal = root.path().join("v0.4.11");
+        let newer = root.path().join("v0.4.12");
+        let newer_part_only = root.path().join("v0.4.13");
+        let unrelated_dir = root.path().join("notes");
+        for d in [&older, &equal, &newer, &newer_part_only, &unrelated_dir] {
+            fs::create_dir_all(d).expect("mkdir");
+        }
+
+        fs::write(older.join("ratrix-v0.4.10-x86_64-linux.tar.gz"), b"old").expect("write");
+        fs::write(equal.join("ratrix-v0.4.11-x86_64-windows-setup.exe"), b"eq").expect("write");
+        fs::write(newer.join("ratrix-v0.4.12-x86_64-linux.tar.gz"), b"new").expect("write");
+        fs::write(
+            newer.join("ratrix-v0.4.12-x86_64-linux.tar.gz.part"),
+            b"stale-part",
+        )
+        .expect("write");
+        fs::write(
+            newer_part_only.join("ratrix-v0.4.13-x86_64-linux.tar.gz.part"),
+            b"only-part",
+        )
+        .expect("write");
+        let top_part = root.path().join("stray.part");
+        let unrelated_file = root.path().join("keep-me.txt");
+        let unrelated_nested = unrelated_dir.join("keep.txt");
+        fs::write(&top_part, b"stray").expect("write");
+        fs::write(&unrelated_file, b"keep").expect("write");
+        fs::write(&unrelated_nested, b"keep").expect("write");
+
+        // Invalid current_version is a safe no-op.
+        prune_obsolete_staged_updates(root.path(), "not-a-semver");
+        assert!(older.exists());
+
+        prune_obsolete_staged_updates(root.path(), "0.4.11");
+        assert!(!older.exists(), "< current_version dir must be deleted");
+        assert!(!equal.exists(), "== current_version dir must be deleted");
+        assert!(
+            newer.join("ratrix-v0.4.12-x86_64-linux.tar.gz").exists(),
+            "> current_version finalized asset must be preserved"
+        );
+        assert!(
+            !newer
+                .join("ratrix-v0.4.12-x86_64-linux.tar.gz.part")
+                .exists(),
+            "stale .part inside newer dir must be removed"
+        );
+        assert!(
+            !newer_part_only.exists(),
+            "empty newer dir after .part cleanup must be removed"
+        );
+        assert!(!top_part.exists(), "top-level .part file must be removed");
+        assert!(unrelated_file.exists(), "unrelated file must be preserved");
+        assert!(
+            unrelated_nested.exists(),
+            "unrelated non-semver dir must be preserved"
+        );
     }
 }

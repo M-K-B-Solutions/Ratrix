@@ -30,6 +30,7 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -46,9 +47,6 @@ keyring = { version = "3.6", default-features = false, features = ["windows-nati
 notify-rust = { version = "4.11", default-features = false }
 tray-icon = "0.21"
 winreg = "0.56"
-
-[dev-dependencies]
-tempfile.workspace = true
 
 # Unconditional on purpose: `[target.'cfg(..)'.build-dependencies]` is matched against the
 # *host*, which would drop it for cargo-xwin (Linux host -> MSVC target). `build.rs` returns
