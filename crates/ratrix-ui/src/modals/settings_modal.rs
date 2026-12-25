@@ -2067,7 +2067,11 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
 
     let meter_frac = dbfs_to_meter_fraction(meter.rms_dbfs);
     let vad_threshold_opt = match current_mode {
-        UiVoiceInputMode::VoiceActivity { threshold_dbfs, .. } => Some(threshold_dbfs),
+        UiVoiceInputMode::VoiceActivity {
+            threshold_dbfs,
+            auto_sensitivity: false,
+            ..
+        } => Some(threshold_dbfs),
         _ => None,
     };
     let threshold_frac = vad_threshold_opt.map(dbfs_to_meter_fraction);
@@ -2199,6 +2203,7 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
         UiVoiceInputMode::VoiceActivity {
             threshold_dbfs,
             holdover_ms,
+            auto_sensitivity,
         } => {
             let bridge_thresh = shell.rtc_bridge();
             let holdover_buttons: Vec<AnyElement> = [150u32, 250, 400, 600]
@@ -2214,6 +2219,7 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                             UiVoiceInputMode::VoiceActivity {
                                 threshold_dbfs,
                                 holdover_ms: ms,
+                                auto_sensitivity,
                             },
                         ));
                     }))
@@ -2233,7 +2239,40 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                         .flex()
                         .flex_col()
                         .gap(px(spacing::SPACE_2))
-                        .child(mono_section_overline("VAD Activation Threshold (-80..-6.0 dBFS)"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(spacing::SPACE_2))
+                                .child(mono_section_overline(if auto_sensitivity {
+                                    "VAD Sensitivity (Auto Noise-Floor Tracking)"
+                                } else {
+                                    "VAD Activation Threshold (-80..-6.0 dBFS)"
+                                }))
+                                .child(
+                                    mono_toggle_button(
+                                        "settings-vad-auto-sensitivity",
+                                        if auto_sensitivity {
+                                            "AUTO SENSITIVITY: ON"
+                                        } else {
+                                            "AUTO SENSITIVITY: OFF"
+                                        },
+                                        auto_sensitivity,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            this.dispatch_rtc(RtcViewCommand::SetVoiceInputMode(
+                                                UiVoiceInputMode::VoiceActivity {
+                                                    threshold_dbfs,
+                                                    holdover_ms,
+                                                    auto_sensitivity: !auto_sensitivity,
+                                                },
+                                            ));
+                                        },
+                                    )),
+                                ),
+                        )
                         .child(render_mono_slider_bar(
                             MonoSliderConfig {
                                 id: "settings-vad-thresh",
@@ -2243,15 +2282,20 @@ fn render_audio_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyEl
                                 step: 2.0,
                                 segments: 24,
                                 unity_fraction: Some((-42.0 - (-80.0)) / (-6.0 - (-80.0))),
-                                value_label: format!("{threshold_dbfs:.0} dB"),
+                                value_label: if auto_sensitivity {
+                                    "AUTO".to_owned()
+                                } else {
+                                    format!("{threshold_dbfs:.0} dB")
+                                },
                                 unity_label: Some("-42 dB"),
-                                disabled: false,
+                                disabled: auto_sensitivity,
                             },
                             move |new_db, _, _| {
                                 bridge_thresh.send(RtcViewCommand::SetVoiceInputMode(
                                     UiVoiceInputMode::VoiceActivity {
                                         threshold_dbfs: new_db.round(),
                                         holdover_ms,
+                                        auto_sensitivity: false,
                                     },
                                 ));
                             },
@@ -2789,6 +2833,7 @@ pub(crate) fn vad_mode_for_toggle(rtc: &UiRtcState) -> UiVoiceInputMode {
         _ => UiVoiceInputMode::VoiceActivity {
             threshold_dbfs: rtc.last_vad_threshold_dbfs,
             holdover_ms: rtc.last_vad_holdover_ms,
+            auto_sensitivity: rtc.last_vad_auto_sensitivity,
         },
     }
 }
@@ -3954,9 +3999,11 @@ mod tests {
             voice_input_mode: UiVoiceInputMode::VoiceActivity {
                 threshold_dbfs: -58.0,
                 holdover_ms: 400,
+                auto_sensitivity: false,
             },
             last_vad_threshold_dbfs: -58.0,
             last_vad_holdover_ms: 400,
+            last_vad_auto_sensitivity: false,
             ..Default::default()
         };
 
@@ -3965,16 +4012,18 @@ mod tests {
             UiVoiceInputMode::VoiceActivity {
                 threshold_dbfs: -58.0,
                 holdover_ms: 400,
+                auto_sensitivity: false,
             }
         );
 
-        // Switching away to OpenMic or PTT and back to VAD preserves -58 dBFS / 400 ms.
+        // Switching away to OpenMic or PTT and back to VAD preserves -58 dBFS / 400 ms / manual.
         rtc.voice_input_mode = UiVoiceInputMode::OpenMic;
         assert_eq!(
             vad_mode_for_toggle(&rtc),
             UiVoiceInputMode::VoiceActivity {
                 threshold_dbfs: -58.0,
                 holdover_ms: 400,
+                auto_sensitivity: false,
             }
         );
 
@@ -3986,6 +4035,7 @@ mod tests {
             UiVoiceInputMode::VoiceActivity {
                 threshold_dbfs: -58.0,
                 holdover_ms: 400,
+                auto_sensitivity: false,
             }
         );
     }

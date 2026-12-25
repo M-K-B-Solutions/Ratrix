@@ -582,19 +582,22 @@ pub fn start_rtc_host(
 
     let (view_bridge, view_endpoints) = create_rtc_view_bridge();
 
-    let (last_vad_threshold_dbfs, last_vad_holdover_ms) = match prefs.voice_input_mode {
-        VoiceInputMode::VoiceActivity {
-            threshold_dbfs,
-            holdover_ms,
-        } => (threshold_dbfs, holdover_ms),
-        _ => (-42.0, 250),
-    };
+    let (last_vad_threshold_dbfs, last_vad_holdover_ms, last_vad_auto_sensitivity) =
+        match prefs.voice_input_mode {
+            VoiceInputMode::VoiceActivity {
+                threshold_dbfs,
+                holdover_ms,
+                auto_sensitivity,
+            } => (threshold_dbfs, holdover_ms, auto_sensitivity),
+            _ => (-42.0, 250, prefs.voice_auto_sensitivity),
+        };
 
     let mut initial_ui_state = UiRtcState {
         voice_profile: from_voice_profile(prefs.voice_profile),
         voice_input_mode: from_voice_input_mode(prefs.voice_input_mode),
         last_vad_threshold_dbfs,
         last_vad_holdover_ms,
+        last_vad_auto_sensitivity,
         hardware: from_hardware_caps(&hardware_caps),
         graphics_prefs: from_graphics_prefs(&prefs, active_startup_gpu_id.clone()),
         selected_audio_input: prefs.selected_audio_input.clone(),
@@ -942,10 +945,13 @@ async fn run_rtc_host_loop(
                         if let UiVoiceInputMode::VoiceActivity {
                             threshold_dbfs,
                             holdover_ms,
+                            auto_sensitivity,
                         } = mode
                         {
+                            prefs.voice_auto_sensitivity = auto_sensitivity;
                             ui_state.last_vad_threshold_dbfs = threshold_dbfs;
                             ui_state.last_vad_holdover_ms = holdover_ms;
+                            ui_state.last_vad_auto_sensitivity = auto_sensitivity;
                         }
                         lock_unpoisoned(&idle_voice_gate).set_mode(core_mode);
                         volume_prefs_dirty = true;
@@ -1164,6 +1170,7 @@ async fn run_rtc_host_loop(
                         ui_state.voice_input_mode = from_voice_input_mode(prefs.voice_input_mode);
                         ui_state.last_vad_threshold_dbfs = -42.0;
                         ui_state.last_vad_holdover_ms = 250;
+                        ui_state.last_vad_auto_sensitivity = true;
                         ui_state.ptt_config = UiPttConfig::default();
                         ui_state.soundboard_master_volume = prefs.soundboard_master_volume;
 
@@ -2477,8 +2484,9 @@ async fn start_idle_mic_test(
                         }
                     }
 
-                    let decision = lock_unpoisoned(&voice_gate).evaluate(
+                    let decision = lock_unpoisoned(&voice_gate).evaluate_with_vad(
                         frame.samples(),
+                        frame.vad_prob(),
                         ts_ms,
                         false,
                         false,
@@ -2899,10 +2907,12 @@ fn merge_core_rtc_state(
     if let UiVoiceInputMode::VoiceActivity {
         threshold_dbfs,
         holdover_ms,
+        auto_sensitivity,
     } = ui.voice_input_mode
     {
         ui.last_vad_threshold_dbfs = threshold_dbfs;
         ui.last_vad_holdover_ms = holdover_ms;
+        ui.last_vad_auto_sensitivity = auto_sensitivity;
     }
     ui.ptt_pressed = core.ptt_pressed;
     ui.active_screenshare = core
@@ -3084,9 +3094,11 @@ pub fn from_voice_input_mode(m: VoiceInputMode) -> UiVoiceInputMode {
         VoiceInputMode::VoiceActivity {
             threshold_dbfs,
             holdover_ms,
+            auto_sensitivity,
         } => UiVoiceInputMode::VoiceActivity {
             threshold_dbfs,
             holdover_ms,
+            auto_sensitivity,
         },
         VoiceInputMode::OpenMic => UiVoiceInputMode::OpenMic,
         VoiceInputMode::PushToTalk { release_delay_ms } => {
@@ -3100,9 +3112,11 @@ pub fn to_voice_input_mode(m: UiVoiceInputMode) -> VoiceInputMode {
         UiVoiceInputMode::VoiceActivity {
             threshold_dbfs,
             holdover_ms,
+            auto_sensitivity,
         } => VoiceInputMode::VoiceActivity {
             threshold_dbfs,
             holdover_ms,
+            auto_sensitivity,
         },
         UiVoiceInputMode::OpenMic => VoiceInputMode::OpenMic,
         UiVoiceInputMode::PushToTalk { release_delay_ms } => {
@@ -4487,6 +4501,7 @@ mod tests {
             VoiceInputMode::VoiceActivity {
                 threshold_dbfs: -42.0,
                 holdover_ms: 250,
+                auto_sensitivity: true,
             },
             true,
             &mut ptt_config,

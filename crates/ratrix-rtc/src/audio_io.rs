@@ -28,8 +28,9 @@ use ratrix_media::{
     apply_soft_limited_gain, convert_interleaved_channels, frame_channel,
     is_virtual_or_pseudo_audio_device, normalize_audio_devices,
     resolve_preferred_or_fallback_device, AudioChannels, AudioDeviceDirection, AudioDeviceInfo,
-    FrameReceiver, FrameSender, LinearResampler, MicSafetyLimiter, RawAudioFrame, RecvTimeoutError,
-    SmartStereoToMonoFolder, CANONICAL_AUDIO_SAMPLE_RATE_HZ, DEFAULT_AUDIO_QUEUE_CAPACITY,
+    EarProtectionLimiter, FrameReceiver, FrameSender, LinearResampler, RawAudioFrame,
+    RecvTimeoutError, SmartStereoToMonoFolder, TransientDeclicker, VoiceHighPassFilter,
+    CANONICAL_AUDIO_SAMPLE_RATE_HZ, DEFAULT_AUDIO_QUEUE_CAPACITY,
 };
 
 use crate::{
@@ -316,6 +317,18 @@ pub const MIC_INPUT_GAIN_MIN: f32 = 0.5;
 pub const MIC_INPUT_GAIN_MAX: f32 = 4.0;
 /// RNNoise (`nnnoiseless`) operates on `i16`-scaled `f32` samples in `[-32767.0, 32767.0]`.
 const RNNOISE_SCALE: f32 = 32_767.0;
+/// RNNoise VAD probability below which a frame counts toward non-speech floor attenuation.
+const RNNOISE_NON_SPEECH_VAD_THRESHOLD: f32 = 0.15;
+/// Consecutive low-VAD 10 ms frames (`40 ms`) before engaging extra `-12 dB` attenuation floor.
+const RNNOISE_NON_SPEECH_STREAK_FRAMES: u32 = 4;
+/// Extra non-speech attenuation floor (`-12.0 dB` linear ≈ `0.2512`).
+const RNNOISE_NON_SPEECH_FLOOR_GAIN: f32 = 0.2512;
+/// Smooth per-sample attenuation ramp down (`20 ms` across 960 samples @ 48 kHz).
+const RNNOISE_FLOOR_ATTACK_STEP: f32 =
+    (1.0 - RNNOISE_NON_SPEECH_FLOOR_GAIN) / (CANONICAL_AUDIO_SAMPLE_RATE_HZ as f32 * 0.020);
+/// Instantaneous (`3 ms < 5 ms`) smooth release ramp back to unity on speech onset.
+const RNNOISE_FLOOR_RELEASE_STEP: f32 =
+    (1.0 - RNNOISE_NON_SPEECH_FLOOR_GAIN) / (CANONICAL_AUDIO_SAMPLE_RATE_HZ as f32 * 0.003);
 
 /// Sanitizes and clamps a microphone input gain multiplier into `[0.5, 4.0]`.
 #[inline]
@@ -706,17 +719,26 @@ impl ApmStage {
     }
 }
 
-/// Pre-allocated microphone DSP pipeline (smart stereo fold, WebRTC APM HPF + AEC3,
-/// soft-limited gain, boxed `nnnoiseless::DenoiseState`, and safety limiter) — zero
-/// per-frame heap allocation in the capture worker.
+/// Pre-allocated microphone DSP pipeline:
+/// `Always-on DC-block + 80 Hz HPF -> WebRTC APM (AEC3 + HPF) -> nnnoiseless RNNoise (pre-gain)
+///  -> soft-limited mic_input_gain -> Always-on TransientDeclicker + EarProtectionLimiter`.
+///
+/// Zero per-frame heap allocation in the steady-state capture worker hot path.
 pub(crate) struct MicDspProcessor {
     stereo_folder: SmartStereoToMonoFolder,
     mono_scratch: Vec<f32>,
+    hpf: VoiceHighPassFilter,
     apm: ApmStage,
     denoiser: Box<nnnoiseless::DenoiseState<'static>>,
     rnnoise_in: Box<[f32; nnnoiseless::DenoiseState::FRAME_SIZE]>,
     rnnoise_out: Box<[f32; nnnoiseless::DenoiseState::FRAME_SIZE]>,
-    safety_limiter: MicSafetyLimiter,
+    ns_was_enabled: bool,
+    low_vad_streak: u32,
+    ns_floor_gain: f32,
+    declicker: TransientDeclicker,
+    ear_limiter: EarProtectionLimiter,
+    #[cfg(test)]
+    pub(crate) denoiser_reset_count: u32,
 }
 
 impl MicDspProcessor {
@@ -724,11 +746,18 @@ impl MicDspProcessor {
         Self {
             stereo_folder: SmartStereoToMonoFolder::default(),
             mono_scratch: Vec::with_capacity(CAPTURE_CHUNK_FRAMES_48K * 4),
+            hpf: VoiceHighPassFilter::new_48khz(AudioChannels::Mono),
             apm: ApmStage::new(),
             denoiser: nnnoiseless::DenoiseState::new(),
             rnnoise_in: Box::new([0.0; nnnoiseless::DenoiseState::FRAME_SIZE]),
             rnnoise_out: Box::new([0.0; nnnoiseless::DenoiseState::FRAME_SIZE]),
-            safety_limiter: MicSafetyLimiter::default(),
+            ns_was_enabled: true,
+            low_vad_streak: 0,
+            ns_floor_gain: 1.0,
+            declicker: TransientDeclicker::new_48khz(AudioChannels::Mono),
+            ear_limiter: EarProtectionLimiter::new_48khz(AudioChannels::Mono),
+            #[cfg(test)]
+            denoiser_reset_count: 0,
         }
     }
 
@@ -740,8 +769,20 @@ impl MicDspProcessor {
         self.apm.take_reverse_rx()
     }
 
-    pub(crate) fn reset_aec(&mut self) {
+    /// Resets all stateful capture DSP stages (HPF, AEC3, RNNoise, de-clicker, ear-protection limiter)
+    /// on stream reopen/reconnect so stale state never leaks across device resets.
+    pub(crate) fn reset_capture_dsp(&mut self) {
+        self.hpf.reset();
         self.apm.reset();
+        self.denoiser = nnnoiseless::DenoiseState::new();
+        self.low_vad_streak = 0;
+        self.ns_floor_gain = 1.0;
+        self.declicker.reset();
+        self.ear_limiter.reset();
+        #[cfg(test)]
+        {
+            self.denoiser_reset_count = self.denoiser_reset_count.saturating_add(1);
+        }
     }
 
     pub(crate) fn fold_stereo_to_mono<'a>(&'a mut self, stereo: &[f32]) -> &'a [f32] {
@@ -750,7 +791,12 @@ impl MicDspProcessor {
     }
 
     /// Processes a 48 kHz mono 10 ms capture chunk strictly in order:
-    /// `raw mic -> APM (HPF + AEC3) -> soft-limited input gain -> nnnoiseless RNNoise -> MicSafetyLimiter`.
+    /// 1. Always-on `VoiceHighPassFilter` (DC-block + 80 Hz Butterworth HPF)
+    /// 2. WebRTC APM (AEC3 + HPF) when `aec_enabled && !mic_testing_active && reverse_rx.is_some()`
+    /// 3. RNNoise (`nnnoiseless`) BEFORE `mic_input_gain`, returning `Some(vad_prob)` and applying
+    ///    a smooth `-12 dB` non-speech floor after `>= 40 ms` low-VAD with `< 5 ms` speech release
+    /// 4. Soft-limited `mic_input_gain` (`0.5..=4.0`)
+    /// 5. Always-on sender ear protection (`TransientDeclicker` + `EarProtectionLimiter`)
     pub(crate) fn process_chunk_in_place(
         &mut self,
         samples: &mut [f32],
@@ -758,32 +804,89 @@ impl MicDspProcessor {
         noise_suppression_enabled: bool,
         aec_enabled: bool,
         mic_testing_active: bool,
-    ) {
+    ) -> Option<f32> {
+        // 1. Always-on DC-block + 80 Hz 2nd-order Butterworth HPF in all profiles.
+        self.hpf.process_in_place(samples);
+
+        // 2. WebRTC APM (AEC3 + HPF) when enabled and reverse reference is attached.
         self.apm
             .process_capture_in_place(samples, aec_enabled, mic_testing_active);
 
+        // 3. RNNoise strictly BEFORE mic_input_gain so RNNoise analyzes unclipped mic audio.
+        let mut vad_prob = None;
+        if noise_suppression_enabled {
+            if !self.ns_was_enabled {
+                self.denoiser = nnnoiseless::DenoiseState::new();
+                self.low_vad_streak = 0;
+                self.ns_floor_gain = 1.0;
+                self.ns_was_enabled = true;
+                #[cfg(test)]
+                {
+                    self.denoiser_reset_count = self.denoiser_reset_count.saturating_add(1);
+                }
+            }
+            if samples.len() == nnnoiseless::DenoiseState::FRAME_SIZE {
+                for (dst, &src) in self.rnnoise_in.iter_mut().zip(samples.iter()) {
+                    *dst = if src.is_finite() {
+                        (src * RNNOISE_SCALE).clamp(-RNNOISE_SCALE, RNNOISE_SCALE)
+                    } else {
+                        0.0
+                    };
+                }
+                let raw_vad = self
+                    .denoiser
+                    .process_frame(&mut *self.rnnoise_out, &*self.rnnoise_in);
+                let vad = if raw_vad.is_finite() {
+                    raw_vad.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                vad_prob = Some(vad);
+
+                if vad < RNNOISE_NON_SPEECH_VAD_THRESHOLD {
+                    self.low_vad_streak = self.low_vad_streak.saturating_add(1);
+                } else {
+                    self.low_vad_streak = 0;
+                }
+                let target_floor = if self.low_vad_streak >= RNNOISE_NON_SPEECH_STREAK_FRAMES {
+                    RNNOISE_NON_SPEECH_FLOOR_GAIN
+                } else {
+                    1.0
+                };
+
+                for (dst, &src) in samples.iter_mut().zip(self.rnnoise_out.iter()) {
+                    if target_floor < self.ns_floor_gain {
+                        self.ns_floor_gain =
+                            (self.ns_floor_gain - RNNOISE_FLOOR_ATTACK_STEP).max(target_floor);
+                    } else if target_floor > self.ns_floor_gain {
+                        self.ns_floor_gain =
+                            (self.ns_floor_gain + RNNOISE_FLOOR_RELEASE_STEP).min(target_floor);
+                    }
+                    let clean = if src.is_finite() {
+                        (src / RNNOISE_SCALE) * self.ns_floor_gain
+                    } else {
+                        0.0
+                    };
+                    *dst = apply_soft_limited_gain(clean, 1.0);
+                }
+            }
+        } else {
+            self.ns_was_enabled = false;
+            self.low_vad_streak = 0;
+            self.ns_floor_gain = 1.0;
+        }
+
+        // 4. Soft-limited mic_input_gain (0.5..=4.0), post-RNNoise.
         let clamped_gain = validate_mic_input_gain(gain);
         for s in samples.iter_mut() {
             *s = apply_soft_limited_gain(*s, clamped_gain);
         }
 
-        if noise_suppression_enabled && samples.len() == nnnoiseless::DenoiseState::FRAME_SIZE {
-            for (dst, &src) in self.rnnoise_in.iter_mut().zip(samples.iter()) {
-                *dst = if src.is_finite() {
-                    (src * RNNOISE_SCALE).clamp(-RNNOISE_SCALE, RNNOISE_SCALE)
-                } else {
-                    0.0
-                };
-            }
-            let _vad = self
-                .denoiser
-                .process_frame(&mut *self.rnnoise_out, &*self.rnnoise_in);
-            for (dst, &src) in samples.iter_mut().zip(self.rnnoise_out.iter()) {
-                *dst = apply_soft_limited_gain(src / RNNOISE_SCALE, 1.0);
-            }
-        }
+        // 5. Always-on sender ear protection (de-clicker + lookahead peak / short-term RMS limiter).
+        self.declicker.process_in_place(samples);
+        self.ear_limiter.process_in_place(samples);
 
-        self.safety_limiter.process_in_place(samples);
+        vad_prob
     }
 }
 
@@ -1827,12 +1930,12 @@ fn run_mic_thread_pipewire(
     while !stop_flag.load(Ordering::Acquire) && !tx.is_closed() && pw_handle.is_alive() {
         let popped = pop_frame_aligned_samples(&mut consumer, &mut raw_scratch, ch);
         if popped > 0 {
-            // An internal reconnect invalidates the echo canceller and any partial frame.
+            // An internal reconnect invalidates the echo canceller, RNNoise, and any partial frame.
             let reconnect_gen = pw_handle.reconnect_generation();
             if reconnect_gen != seen_reconnect_gen {
                 seen_reconnect_gen = reconnect_gen;
                 accum_48k.clear();
-                mic_dsp.reset_aec();
+                mic_dsp.reset_capture_dsp();
             }
             accum_48k.extend_from_slice(&raw_scratch[..popped]);
             while accum_48k.len() >= chunk_len {
@@ -1842,7 +1945,7 @@ fn run_mic_thread_pipewire(
                 let mut pkt: Vec<f32> = accum_48k.drain(..chunk_len).collect();
                 let (mic_gain, ns_enabled, aec_enabled, mic_testing_active) =
                     read_mic_dsp_settings(&selection);
-                mic_dsp.process_chunk_in_place(
+                let vad_prob = mic_dsp.process_chunk_in_place(
                     &mut pkt,
                     mic_gain,
                     ns_enabled,
@@ -1879,6 +1982,7 @@ fn run_mic_thread_pipewire(
                     last_telemetry = Instant::now();
                 }
                 if let Ok(frame) = RawAudioFrame::new_48khz(target_channels, pkt, ts_us) {
+                    let frame = frame.with_vad_prob(vad_prob);
                     ts_us = ts_us.saturating_add(frame.duration_us());
                     if tx.send_drop_oldest(frame).is_err() {
                         break;
@@ -1973,7 +2077,7 @@ fn run_mic_thread_cpal(
         if stream_errored.swap(false, Ordering::AcqRel) {
             drop(stream.take());
             accum_48k.clear();
-            mic_dsp.reset_aec();
+            mic_dsp.reset_capture_dsp();
 
             let mut reopened = None;
             for attempt in 1..=STREAM_REOPEN_MAX_ATTEMPTS {
@@ -2076,7 +2180,7 @@ fn run_mic_thread_cpal(
                 let mut pkt: Vec<f32> = accum_48k.drain(..chunk_len).collect();
                 let (mic_gain, ns_enabled, aec_enabled, mic_testing_active) =
                     read_mic_dsp_settings(&selection);
-                mic_dsp.process_chunk_in_place(
+                let vad_prob = mic_dsp.process_chunk_in_place(
                     &mut pkt,
                     mic_gain,
                     ns_enabled,
@@ -2113,6 +2217,7 @@ fn run_mic_thread_cpal(
                     last_telemetry = Instant::now();
                 }
                 if let Ok(frame) = RawAudioFrame::new_48khz(target_channels, pkt, ts_us) {
+                    let frame = frame.with_vad_prob(vad_prob);
                     ts_us = ts_us.saturating_add(frame.duration_us());
                     if tx.send_drop_oldest(frame).is_err() {
                         break;
@@ -3055,26 +3160,151 @@ mod tests {
             "expected RNNoise to attenuate steady noise: raw={raw_rms_last} out={out_rms_last}"
         );
 
-        // 3. Peak/NaN inputs remain finite and safely capped at the -1.5 dBFS ear-safety ceiling.
+        // 3. Peak/NaN inputs remain finite and safely capped at the -3.0 dBFS ear-protection ceiling.
         let mut spikes = vec![2.5_f32; n];
         spikes[0] = f32::NAN;
-        dsp.process_chunk_in_place(&mut spikes, 4.0, true, false, false);
+        let vad = dsp.process_chunk_in_place(&mut spikes, 4.0, true, false, false);
+        assert!(vad.is_some());
         assert!(spikes
             .iter()
-            .all(|s| s.is_finite() && s.abs() <= ratrix_media::MIC_SAFETY_LIMITER_CEILING));
+            .all(|s| s.is_finite() && s.abs() <= ratrix_media::EAR_PROTECTION_PEAK_CEILING));
 
-        // 3b. RNNoise-off path also enforces the -1.5 dBFS hard ceiling at 4.0x gain.
-        let mut bypass_scream = vec![0.95_f32; n];
-        dsp.process_chunk_in_place(&mut bypass_scream, 4.0, false, false, false);
+        // 3b. RNNoise-off path also enforces the -3.0 dBFS hard ceiling at 4.0x gain.
+        let mut bypass_scream: Vec<f32> = (0..n)
+            .map(|i| 0.95 * (2.0 * std::f32::consts::PI * 1_000.0 * (i as f32) / 48_000.0).sin())
+            .collect();
+        let vad_off = dsp.process_chunk_in_place(&mut bypass_scream, 4.0, false, false, false);
+        assert!(vad_off.is_none());
         assert!(bypass_scream
             .iter()
-            .all(|s| s.is_finite() && s.abs() <= ratrix_media::MIC_SAFETY_LIMITER_CEILING));
+            .all(|s| s.is_finite() && s.abs() <= ratrix_media::EAR_PROTECTION_PEAK_CEILING));
 
-        // 4. Bypass (ns_enabled = false) passes normal speech untouched below ceiling.
-        dsp.safety_limiter.reset();
-        let mut bypass = vec![0.2_f32; n];
-        dsp.process_chunk_in_place(&mut bypass, 1.5, false, false, false);
-        assert!(bypass.iter().all(|&s| (s - 0.3).abs() < 1e-5));
+        // 4. Bypass (ns_enabled = false) passes voice-band speech at configured gain below ceiling.
+        dsp.reset_capture_dsp();
+        let mut last_out_rms = 0.0_f32;
+        let mut last_in_rms = 0.0_f32;
+        for frame_idx in 0..8 {
+            let mut voice: Vec<f32> = (0..n)
+                .map(|i| {
+                    let s = (frame_idx * n + i) as f32;
+                    0.1 * (2.0 * std::f32::consts::PI * 1_000.0 * s / 48_000.0).sin()
+                })
+                .collect();
+            last_in_rms = ratrix_media::compute_audio_level(&voice).rms;
+            let vad = dsp.process_chunk_in_place(&mut voice, 1.5, false, false, false);
+            assert!(vad.is_none());
+            last_out_rms = ratrix_media::compute_audio_level(&voice).rms;
+        }
+        assert!(
+            ((last_out_rms / last_in_rms) - 1.5).abs() < 0.05,
+            "expected ~1.5x gain on 1 kHz voice band, got ratio={}",
+            last_out_rms / last_in_rms
+        );
+    }
+
+    #[test]
+    fn mic_dsp_always_on_hpf_ear_protection_rnnoise_pre_gain_and_denoiser_reset() {
+        let mut dsp = super::MicDspProcessor::new();
+        let n = nnnoiseless::DenoiseState::FRAME_SIZE;
+
+        // 1. Always-on HPF strips +0.8 DC offset even when RNNoise and AEC are BOTH OFF.
+        let mut dc = vec![0.8_f32; n];
+        for _ in 0..12 {
+            dc.fill(0.8);
+            let vad = dsp.process_chunk_in_place(&mut dc, 1.0, false, false, false);
+            assert!(vad.is_none());
+        }
+        let dc_tail_rms = ratrix_media::compute_audio_level(&dc).rms;
+        assert!(
+            dc_tail_rms < 0.01,
+            "always-on HPF must strip DC even with RNNoise/AEC off, got rms={dc_tail_rms}"
+        );
+
+        // 2. Always-on ear protection clamps a loud 1 kHz 0 dBFS burst with RNNoise+AEC both OFF
+        //    to <= -3.0 dBFS peak and <= -10.0 dBFS short-term RMS.
+        dsp.reset_capture_dsp();
+        let mut peak_max = 0.0_f32;
+        let mut tail_rms = 0.0_f32;
+        for frame_idx in 0..15 {
+            let mut loud: Vec<f32> = (0..n)
+                .map(|i| {
+                    let s = (frame_idx * n + i) as f32;
+                    0.95 * (2.0 * std::f32::consts::PI * 1_000.0 * s / 48_000.0).sin()
+                })
+                .collect();
+            dsp.process_chunk_in_place(&mut loud, 2.0, false, false, false);
+            assert!(loud.iter().all(|s| s.is_finite()));
+            let lvl = ratrix_media::compute_audio_level(&loud);
+            peak_max = peak_max.max(lvl.peak);
+            tail_rms = lvl.rms;
+        }
+        assert!(
+            peak_max <= ratrix_media::EAR_PROTECTION_PEAK_CEILING + 1e-5,
+            "peak {peak_max} exceeded -3.0 dBFS ceiling with RNNoise+AEC off"
+        );
+        assert!(
+            tail_rms <= ratrix_media::EAR_PROTECTION_RMS_CEILING + 0.015,
+            "RMS {tail_rms} exceeded -10.0 dBFS ceiling with RNNoise+AEC off"
+        );
+
+        // 3. RNNoise runs BEFORE mic_input_gain and returns Some(vad_prob) invariant to gain.
+        let mut dsp_unity = super::MicDspProcessor::new();
+        let mut dsp_boost = super::MicDspProcessor::new();
+        let mut state = 0x51A7_BEEFu32;
+        let mut vads_unity = Vec::new();
+        let mut vads_boost = Vec::new();
+        for frame_idx in 0..8 {
+            let src: Vec<f32> = (0..n)
+                .map(|i| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let noise = ((state as f32 / u32::MAX as f32) * 2.0 - 1.0) * 0.02;
+                    let s = (frame_idx * n + i) as f32;
+                    let tone = 0.2 * (2.0 * std::f32::consts::PI * 440.0 * s / 48_000.0).sin();
+                    tone + noise
+                })
+                .collect();
+            let mut a = src.clone();
+            let mut b = src;
+            let va = dsp_unity
+                .process_chunk_in_place(&mut a, 1.0, true, false, false)
+                .expect("RNNoise on must return vad_prob");
+            let vb = dsp_boost
+                .process_chunk_in_place(&mut b, 4.0, true, false, false)
+                .expect("RNNoise on must return vad_prob");
+            assert!((0.0..=1.0).contains(&va));
+            vads_unity.push(va);
+            vads_boost.push(vb);
+        }
+        // Identical pre-gain input to RNNoise produces identical vad_prob regardless of 1.0x vs 4.0x gain!
+        for (va, vb) in vads_unity.iter().zip(vads_boost.iter()) {
+            assert!(
+                (va - vb).abs() < 1e-6,
+                "RNNoise must run before mic_input_gain so vad_prob is gain-invariant: {va} vs {vb}"
+            );
+        }
+
+        // 4. DenoiseState resets on false -> true toggle and on reset_capture_dsp() (reopen).
+        let mut dsp_reset = super::MicDspProcessor::new();
+        assert_eq!(dsp_reset.denoiser_reset_count, 0);
+        let mut buf = vec![0.0_f32; n];
+        // Toggling off does not reset yet.
+        assert!(dsp_reset
+            .process_chunk_in_place(&mut buf, 1.0, false, false, false)
+            .is_none());
+        assert_eq!(dsp_reset.denoiser_reset_count, 0);
+        // Toggling false -> true resets DenoiseState once.
+        assert!(dsp_reset
+            .process_chunk_in_place(&mut buf, 1.0, true, false, false)
+            .is_some());
+        assert_eq!(dsp_reset.denoiser_reset_count, 1);
+        // Staying enabled does not reset again.
+        assert!(dsp_reset
+            .process_chunk_in_place(&mut buf, 1.0, true, false, false)
+            .is_some());
+        assert_eq!(dsp_reset.denoiser_reset_count, 1);
+        // Stream reopen path resets DenoiseState.
+        dsp_reset.reset_capture_dsp();
+        assert_eq!(dsp_reset.denoiser_reset_count, 2);
     }
 
     #[test]
@@ -3379,36 +3609,54 @@ mod tests {
 
         let n = AEC_REVERSE_FRAME_SAMPLES;
         let mut dsp = MicDspProcessor::new();
+        let make_voice_chunk = |frame_idx: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    let s = (frame_idx * n + i) as f32;
+                    0.1 * (2.0 * std::f32::consts::PI * 1_000.0 * s / 48_000.0).sin()
+                })
+                .collect()
+        };
 
         // 1. Missing reverse consumer (idle mic test) bypasses APM cleanly while keeping gain.
-        let mut idle = vec![0.2_f32; n];
-        dsp.process_chunk_in_place(&mut idle, 1.5, false, true, false);
+        let mut idle = Vec::new();
+        for f in 0..6 {
+            idle = make_voice_chunk(f);
+            dsp.process_chunk_in_place(&mut idle, 1.5, false, true, false);
+        }
+        let ref_rms = ratrix_media::compute_audio_level(&make_voice_chunk(5)).rms;
         assert!(!dsp.apm.is_active());
-        assert!(idle.iter().all(|&s| (s - 0.3).abs() < 1e-5));
+        assert!(((ratrix_media::compute_audio_level(&idle).rms / ref_rms) - 1.5).abs() < 0.05);
 
         // 2. Attached consumer + aec_enabled=false bypasses APM cleanly.
         let (_prod, cons) = rtrb::RingBuffer::<f32>::new(AEC_REVERSE_RING_CAPACITY_SAMPLES);
         dsp.set_aec_reverse_rx(Some(cons));
-        dsp.safety_limiter.reset();
-        let mut off = vec![0.2_f32; n];
-        dsp.process_chunk_in_place(&mut off, 1.5, false, false, false);
+        dsp.reset_capture_dsp();
+        let mut off = Vec::new();
+        for f in 0..6 {
+            off = make_voice_chunk(f);
+            dsp.process_chunk_in_place(&mut off, 1.5, false, false, false);
+        }
         assert!(!dsp.apm.is_active());
-        assert!(off.iter().all(|&s| (s - 0.3).abs() < 1e-5));
+        assert!(((ratrix_media::compute_audio_level(&off).rms / ref_rms) - 1.5).abs() < 0.05);
 
         // 3. Enabling AEC activates APM lazily.
-        let mut active = vec![0.1_f32; n];
+        let mut active = make_voice_chunk(6);
         dsp.process_chunk_in_place(&mut active, 1.0, false, true, false);
         assert!(dsp.apm.is_active());
 
         // 4. Entering Test Mic / Hear Yourself bypasses AND resets APM state immediately.
-        dsp.safety_limiter.reset();
-        let mut testing = vec![0.2_f32; n];
-        dsp.process_chunk_in_place(&mut testing, 1.5, false, true, true);
+        dsp.reset_capture_dsp();
+        let mut testing = Vec::new();
+        for f in 0..6 {
+            testing = make_voice_chunk(f);
+            dsp.process_chunk_in_place(&mut testing, 1.5, false, true, true);
+        }
         assert!(!dsp.apm.is_active());
-        assert!(testing.iter().all(|&s| (s - 0.3).abs() < 1e-5));
+        assert!(((ratrix_media::compute_audio_level(&testing).rms / ref_rms) - 1.5).abs() < 0.05);
 
         // 5. Exiting Test Mic lazily reconstructs a clean APM instance.
-        let mut resumed = vec![0.1_f32; n];
+        let mut resumed = make_voice_chunk(7);
         dsp.process_chunk_in_place(&mut resumed, 1.0, false, true, false);
         assert!(dsp.apm.is_active());
     }

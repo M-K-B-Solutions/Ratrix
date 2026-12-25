@@ -49,8 +49,8 @@ use crate::{
         TransportEvent,
     },
     voice::{
-        encode_mic_test_signal, parse_mic_test_signal, VoiceGate, VoiceInputMode, VoiceProfile,
-        MIC_TEST_DATA_TOPIC,
+        encode_mic_test_signal, parse_mic_test_signal, SmoothGateProcessor, VoiceGate,
+        VoiceInputMode, VoiceProfile, MIC_TEST_DATA_TOPIC,
     },
 };
 
@@ -3896,12 +3896,24 @@ fn spawn_mic_gate_pump(
         let mut meter_gate = MicMeterEmitGate::default();
         let mut last_stage_log = tokio::time::Instant::now();
         let mut stage_tel = MicGateStageTelemetry::default();
+        let mut smooth_gate = SmoothGateProcessor::new_48khz();
+        let mut gated_buf = Vec::<f32>::with_capacity(480);
         while let Some(frame) = mic_rx.recv().await {
             let ts_ms = now_ms();
             let testing_mic = mic_testing_active.load(Ordering::Acquire);
             let (muted, deafened) = *lock_unpoisoned(&mute_deafen);
-            let decision =
-                lock_unpoisoned(&voice_gate).evaluate(frame.samples(), ts_ms, muted, deafened);
+            let (decision, use_pre_roll) = {
+                let mut gate = lock_unpoisoned(&voice_gate);
+                let decision = gate.evaluate_with_vad(
+                    frame.samples(),
+                    frame.vad_prob(),
+                    ts_ms,
+                    muted,
+                    deafened,
+                );
+                let use_pre_roll = matches!(gate.mode(), VoiceInputMode::VoiceActivity { .. });
+                (decision, use_pre_roll)
+            };
             stage_tel.record(decision.level, decision.transmit && !testing_mic);
 
             let detail_active = mic_meter_detail_active.load(Ordering::Acquire) || testing_mic;
@@ -3918,14 +3930,21 @@ fn spawn_mic_gate_pump(
                 }
             }
 
-            let out_frame = if decision.transmit && !testing_mic {
-                frame
+            let out_ts = smooth_gate.process_into(
+                frame.samples(),
+                frame.timestamp_us(),
+                decision.transmit,
+                use_pre_roll,
+                &mut gated_buf,
+            );
+            let out_samples = if testing_mic {
+                vec![0.0_f32; frame.samples().len()]
             } else {
-                let silence = vec![0.0_f32; frame.samples().len()];
-                match RawAudioFrame::new_48khz(frame.channels(), silence, frame.timestamp_us()) {
-                    Ok(f) => f,
-                    Err(_) => continue,
-                }
+                gated_buf.clone()
+            };
+            let out_frame = match RawAudioFrame::new_48khz(frame.channels(), out_samples, out_ts) {
+                Ok(f) => f,
+                Err(_) => continue,
             };
 
             if last_stage_log.elapsed() >= Duration::from_secs(5) {
@@ -3998,12 +4017,17 @@ fn spawn_playback_mixer_task(
     #[cfg(feature = "audio-io")] mut soundboard_tap_rx: Option<rtrb::Consumer<f32>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        struct VoiceTrackSlot {
+            track_id: String,
+            frames: FrameReceiver<RawAudioFrame>,
+            gain_slots: Arc<ParticipantGainSlots>,
+            // Always-on receiver-side ear protection (DC-blocker + TransientDeclicker +
+            // EarProtectionLimiter) applied strictly to Voice tracks AFTER per-user volume gain.
+            safety: ratrix_media::VoiceSafetyProcessor,
+        }
+
         struct OwnedTrackEntry {
-            voice: Option<(
-                String,
-                FrameReceiver<RawAudioFrame>,
-                Arc<ParticipantGainSlots>,
-            )>,
+            voice: Option<VoiceTrackSlot>,
             stream_audio: Option<(
                 String,
                 FrameReceiver<RawAudioFrame>,
@@ -4016,7 +4040,9 @@ fn spawn_playback_mixer_task(
         let mut mixer = AudioMixer::new();
         let mut tracks: HashMap<String, OwnedTrackEntry> = HashMap::new();
         let mut leftovers: BTreeMap<(String, AudioTrackRole), Vec<f32>> = BTreeMap::new();
+        // Pre-allocated chunk pool recycled across 10 ms mixer ticks (zero per-tick heap alloc).
         let mut active_chunks: Vec<(f32, Vec<f32>)> = Vec::new();
+        let mut chunk_pool: Vec<Vec<f32>> = Vec::new();
         let mut ts_us = 0u64;
         let mut last_mixer_log = tokio::time::Instant::now();
         let mut voice_peak_dbfs = ratrix_media::SILENCE_DBFS;
@@ -4032,7 +4058,10 @@ fn spawn_playback_mixer_task(
 
         loop {
             interval.tick().await;
-            active_chunks.clear();
+            for (_, mut buf) in active_chunks.drain(..) {
+                buf.clear();
+                chunk_pool.push(buf);
+            }
 
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
@@ -4049,7 +4078,14 @@ fn spawn_playback_mixer_task(
                         });
                         match role {
                             AudioTrackRole::Voice => {
-                                entry.voice = Some((track_id, frames, gain_slots))
+                                entry.voice = Some(VoiceTrackSlot {
+                                    track_id,
+                                    frames,
+                                    gain_slots,
+                                    safety: ratrix_media::VoiceSafetyProcessor::new_48khz(
+                                        AudioChannels::Stereo,
+                                    ),
+                                });
                             }
                             AudioTrackRole::ScreenShareAudio => {
                                 entry.stream_audio = Some((track_id, frames, gain_slots))
@@ -4067,7 +4103,7 @@ fn spawn_playback_mixer_task(
                                     if entry
                                         .voice
                                         .as_ref()
-                                        .is_some_and(|(id, _, _)| id == &track_id)
+                                        .is_some_and(|slot| slot.track_id == track_id)
                                     {
                                         entry.voice = None;
                                     }
@@ -4095,61 +4131,108 @@ fn spawn_playback_mixer_task(
 
             let deafened = shared_mixer.is_deafened();
 
-            for (pid, entry) in &tracks {
-                for (role, track_opt) in [
-                    (AudioTrackRole::Voice, entry.voice.as_ref()),
-                    (
-                        AudioTrackRole::ScreenShareAudio,
-                        entry.stream_audio.as_ref(),
-                    ),
-                ] {
-                    let Some((_, rx, gain_slots)) = track_opt else {
-                        continue;
-                    };
-                    // Deafen silences Voice only; ScreenShareAudio remains audible.
-                    let gain = if deafened && role == AudioTrackRole::Voice {
+            for (pid, entry) in &mut tracks {
+                // 1. Remote Voice stream: apply per-user 0.0..=2.0 gain FIRST, then always-on
+                //    VoiceSafetyProcessor so 200% boost still cannot exceed -3 dBFS peak / -10 dBFS RMS.
+                if let Some(slot) = entry.voice.as_mut() {
+                    let gain = if deafened {
                         0.0
                     } else {
-                        gain_slots.load(role)
+                        slot.gain_slots.load(AudioTrackRole::Voice)
                     };
                     if gain <= 0.0 {
-                        // Drain stale frames while muted/deafened so unmuting resumes live audio.
-                        while rx.try_recv().is_ok() {}
-                        if let Some(buf) = leftovers.get_mut(&(pid.clone(), role)) {
+                        while slot.frames.try_recv().is_ok() {}
+                        if let Some(buf) = leftovers.get_mut(&(pid.clone(), AudioTrackRole::Voice))
+                        {
                             buf.clear();
                         }
-                        continue;
-                    }
-                    let buf = leftovers.entry((pid.clone(), role)).or_default();
-                    while let Ok(frame) = rx.try_recv() {
-                        if frame.channels() == AudioChannels::Stereo {
-                            buf.extend_from_slice(frame.samples());
-                        } else {
-                            buf.extend_from_slice(&ratrix_media::mono_to_stereo(frame.samples()));
-                        }
-                    }
-                    if buf.len() > MAX_MIXER_LEFTOVER_STEREO_SAMPLES {
-                        let excess = ((buf.len() - MAX_MIXER_LEFTOVER_STEREO_SAMPLES) / 2) * 2;
-                        buf.drain(..excess);
-                    }
-                    if buf.len() >= STEREO_10MS_SAMPLES {
-                        let chunk: Vec<f32> = buf.drain(..STEREO_10MS_SAMPLES).collect();
-                        let lvl = ratrix_media::compute_audio_level(&chunk);
-                        match role {
-                            AudioTrackRole::Voice => {
-                                if lvl.peak_dbfs >= voice_peak_dbfs {
-                                    voice_peak_dbfs = lvl.peak_dbfs;
-                                    voice_rms_dbfs = lvl.rms_dbfs;
-                                }
-                            }
-                            AudioTrackRole::ScreenShareAudio => {
-                                if lvl.peak_dbfs >= screen_peak_dbfs {
-                                    screen_peak_dbfs = lvl.peak_dbfs;
-                                    screen_rms_dbfs = lvl.rms_dbfs;
+                        slot.safety.reset();
+                    } else {
+                        let buf = leftovers
+                            .entry((pid.clone(), AudioTrackRole::Voice))
+                            .or_default();
+                        while let Ok(frame) = slot.frames.try_recv() {
+                            if frame.channels() == AudioChannels::Stereo {
+                                buf.extend_from_slice(frame.samples());
+                            } else {
+                                for &s in frame.samples() {
+                                    buf.push(s);
+                                    buf.push(s);
                                 }
                             }
                         }
-                        active_chunks.push((gain, chunk));
+                        if buf.len() > MAX_MIXER_LEFTOVER_STEREO_SAMPLES {
+                            let excess = ((buf.len() - MAX_MIXER_LEFTOVER_STEREO_SAMPLES) / 2) * 2;
+                            buf.drain(..excess);
+                        }
+                        if buf.len() >= STEREO_10MS_SAMPLES {
+                            let mut chunk = chunk_pool
+                                .pop()
+                                .unwrap_or_else(|| Vec::with_capacity(STEREO_10MS_SAMPLES));
+                            chunk.clear();
+                            chunk.extend_from_slice(&buf[..STEREO_10MS_SAMPLES]);
+                            buf.drain(..STEREO_10MS_SAMPLES);
+
+                            let clean_gain = crate::mixer::sanitize_participant_gain(gain);
+                            for s in &mut chunk {
+                                *s = if s.is_finite() { *s * clean_gain } else { 0.0 };
+                            }
+                            slot.safety.process_in_place(&mut chunk);
+
+                            let lvl = ratrix_media::compute_audio_level(&chunk);
+                            if lvl.peak_dbfs >= voice_peak_dbfs {
+                                voice_peak_dbfs = lvl.peak_dbfs;
+                                voice_rms_dbfs = lvl.rms_dbfs;
+                            }
+                            // Gain was already applied prior to VoiceSafetyProcessor.
+                            active_chunks.push((1.0_f32, chunk));
+                        }
+                    }
+                }
+
+                // 2. Remote ScreenShareAudio stream: full-range and transparent (NO voice RMS limiter or HPF).
+                if let Some((_, rx, gain_slots)) = entry.stream_audio.as_ref() {
+                    let gain = gain_slots.load(AudioTrackRole::ScreenShareAudio);
+                    if gain <= 0.0 {
+                        while rx.try_recv().is_ok() {}
+                        if let Some(buf) =
+                            leftovers.get_mut(&(pid.clone(), AudioTrackRole::ScreenShareAudio))
+                        {
+                            buf.clear();
+                        }
+                    } else {
+                        let buf = leftovers
+                            .entry((pid.clone(), AudioTrackRole::ScreenShareAudio))
+                            .or_default();
+                        while let Ok(frame) = rx.try_recv() {
+                            if frame.channels() == AudioChannels::Stereo {
+                                buf.extend_from_slice(frame.samples());
+                            } else {
+                                for &s in frame.samples() {
+                                    buf.push(s);
+                                    buf.push(s);
+                                }
+                            }
+                        }
+                        if buf.len() > MAX_MIXER_LEFTOVER_STEREO_SAMPLES {
+                            let excess = ((buf.len() - MAX_MIXER_LEFTOVER_STEREO_SAMPLES) / 2) * 2;
+                            buf.drain(..excess);
+                        }
+                        if buf.len() >= STEREO_10MS_SAMPLES {
+                            let mut chunk = chunk_pool
+                                .pop()
+                                .unwrap_or_else(|| Vec::with_capacity(STEREO_10MS_SAMPLES));
+                            chunk.clear();
+                            chunk.extend_from_slice(&buf[..STEREO_10MS_SAMPLES]);
+                            buf.drain(..STEREO_10MS_SAMPLES);
+
+                            let lvl = ratrix_media::compute_audio_level(&chunk);
+                            if lvl.peak_dbfs >= screen_peak_dbfs {
+                                screen_peak_dbfs = lvl.peak_dbfs;
+                                screen_rms_dbfs = lvl.rms_dbfs;
+                            }
+                            active_chunks.push((gain, chunk));
+                        }
                     }
                 }
             }
@@ -12253,6 +12336,184 @@ mod tests {
         drop(cmd_tx);
         handle.abort();
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn receiver_voice_ear_protection_clamps_200pct_pop_while_screenshare_stays_full_range() {
+        use crate::mixer::{ParticipantGainSlots, ParticipantVolumeOverride};
+        use ratrix_media::{
+            compute_audio_level, frame_channel, EAR_PROTECTION_PEAK_CEILING,
+            EAR_PROTECTION_RMS_CEILING,
+        };
+        use std::time::Instant;
+
+        let sr = CANONICAL_AUDIO_SAMPLE_RATE_HZ as f32;
+
+        // 1. Remote Voice stream at 2.0x user volume boost with a sustained 0 dBFS 1 kHz burst + pop.
+        let shared_mixer = Arc::new(SharedMixerGains::default());
+        let (cmd_tx, cmd_rx) = flume::bounded(8);
+        let (pb_tx, pb_rx) = frame_channel(32);
+        let playback_tx_slot = Arc::new(StdMutex::new(Some(pb_tx)));
+        let (evt_tx, _evt_rx) = flume::bounded(8);
+        let handle = spawn_playback_mixer_task(
+            Arc::clone(&shared_mixer),
+            cmd_rx,
+            playback_tx_slot,
+            evt_tx,
+            false,
+            #[cfg(feature = "audio-io")]
+            None,
+            #[cfg(feature = "audio-io")]
+            None,
+        );
+
+        let (voice_tx, voice_rx) = frame_channel(32);
+        let mut ov = ParticipantVolumeOverride::default();
+        ov.set_gain(AudioTrackRole::Voice, 2.0);
+        let gain_slots = Arc::new(ParticipantGainSlots::new(ov, false));
+        cmd_tx
+            .send(MixerTrackCmd::Add {
+                participant_id: "@bob:localhost:8008:BDEV".to_owned(),
+                track_id: "voice-hot".to_owned(),
+                role: AudioTrackRole::Voice,
+                frames: voice_rx,
+                gain_slots,
+            })
+            .unwrap();
+
+        // Feed 150 ms (15 x 10 ms) of 0 dBFS 1 kHz sine (boosted to 2.0x = +6 dBFS pre-safety).
+        let mut total_samples = 0usize;
+        for f in 0..15 {
+            let mut stereo = Vec::with_capacity(STEREO_10MS_SAMPLES);
+            for i in 0..480 {
+                let s =
+                    (2.0 * std::f32::consts::PI * 1_000.0 * (total_samples + i) as f32 / sr).sin();
+                stereo.push(s);
+                stereo.push(s);
+            }
+            if f == 0 {
+                // Inject a rail-to-rail pop at sample 0.
+                stereo[0] = 1.0;
+                stereo[1] = -1.0;
+            }
+            total_samples += 480;
+            let frame =
+                RawAudioFrame::new_48khz(AudioChannels::Stereo, stereo, (f as u64) * 10_000)
+                    .unwrap();
+            let _ = voice_tx.send_drop_oldest(frame);
+        }
+
+        let mut voice_frames_seen = 0usize;
+        let mut voice_peak_max = 0.0_f32;
+        let mut voice_tail_rms = 0.0_f32;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && voice_frames_seen < 12 {
+            if let Ok(Some(mixed)) =
+                tokio::time::timeout(Duration::from_millis(200), pb_rx.recv()).await
+            {
+                let lvl = compute_audio_level(mixed.samples());
+                if lvl.peak > 0.01 {
+                    voice_frames_seen += 1;
+                    voice_peak_max = voice_peak_max.max(lvl.peak);
+                    voice_tail_rms = lvl.rms;
+                }
+            }
+        }
+        assert!(voice_frames_seen >= 10, "expected >= 10 mixed voice frames");
+        assert!(
+            voice_peak_max <= EAR_PROTECTION_PEAK_CEILING + 1e-4,
+            "2.0x boosted remote Voice peak {voice_peak_max} exceeded -3.0 dBFS ceiling"
+        );
+        assert!(
+            voice_tail_rms <= EAR_PROTECTION_RMS_CEILING + 0.015,
+            "2.0x boosted remote Voice RMS {voice_tail_rms} exceeded -10.0 dBFS ceiling"
+        );
+
+        drop(cmd_tx);
+        handle.abort();
+        let _ = handle.await;
+
+        // 2. Remote ScreenShareAudio stream is NOT clamped by the voice ear-protection limiter:
+        //    a -2.5 dBFS peak (~0.75 peak, ~0.53 RMS = -5.5 dBFS RMS) music sine passes full-range.
+        let shared_mixer2 = Arc::new(SharedMixerGains::default());
+        let (cmd_tx2, cmd_rx2) = flume::bounded(8);
+        let (pb_tx2, pb_rx2) = frame_channel(32);
+        let playback_tx_slot2 = Arc::new(StdMutex::new(Some(pb_tx2)));
+        let (evt_tx2, _evt_rx2) = flume::bounded(8);
+        let handle2 = spawn_playback_mixer_task(
+            Arc::clone(&shared_mixer2),
+            cmd_rx2,
+            playback_tx_slot2,
+            evt_tx2,
+            false,
+            #[cfg(feature = "audio-io")]
+            None,
+            #[cfg(feature = "audio-io")]
+            None,
+        );
+
+        let (ss_tx, ss_rx) = frame_channel(32);
+        let ss_slots = Arc::new(ParticipantGainSlots::new(
+            ParticipantVolumeOverride::default(),
+            false,
+        ));
+        cmd_tx2
+            .send(MixerTrackCmd::Add {
+                participant_id: "@bob:localhost:8008:BDEV".to_owned(),
+                track_id: "ss-music".to_owned(),
+                role: AudioTrackRole::ScreenShareAudio,
+                frames: ss_rx,
+                gain_slots: ss_slots,
+            })
+            .unwrap();
+
+        let mut ss_samples = 0usize;
+        for f in 0..10 {
+            let mut stereo = Vec::with_capacity(STEREO_10MS_SAMPLES);
+            for i in 0..480 {
+                // 0.75 amplitude 1 kHz sine: peak 0.75 (> 0.7079 voice peak ceiling), RMS 0.53 (> 0.3162 voice RMS ceiling),
+                // below master bus knee (0.794).
+                let s = 0.75
+                    * (2.0 * std::f32::consts::PI * 1_000.0 * (ss_samples + i) as f32 / sr).sin();
+                stereo.push(s);
+                stereo.push(s);
+            }
+            ss_samples += 480;
+            let frame =
+                RawAudioFrame::new_48khz(AudioChannels::Stereo, stereo, (f as u64) * 10_000)
+                    .unwrap();
+            let _ = ss_tx.send_drop_oldest(frame);
+        }
+
+        let mut ss_peak_max = 0.0_f32;
+        let mut ss_rms_max = 0.0_f32;
+        let mut ss_seen = 0usize;
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline2 && ss_seen < 6 {
+            if let Ok(Some(mixed)) =
+                tokio::time::timeout(Duration::from_millis(200), pb_rx2.recv()).await
+            {
+                let lvl = compute_audio_level(mixed.samples());
+                if lvl.peak > 0.1 {
+                    ss_seen += 1;
+                    ss_peak_max = ss_peak_max.max(lvl.peak);
+                    ss_rms_max = ss_rms_max.max(lvl.rms);
+                }
+            }
+        }
+        assert!(ss_seen >= 4, "expected >= 4 ScreenShareAudio frames");
+        assert!(
+            ss_peak_max > 0.74,
+            "ScreenShareAudio must bypass voice peak limiter: expected > 0.74, got {ss_peak_max}"
+        );
+        assert!(
+            ss_rms_max > 0.50,
+            "ScreenShareAudio must bypass voice RMS limiter: expected > 0.50, got {ss_rms_max}"
+        );
+
+        drop(cmd_tx2);
+        handle2.abort();
+        let _ = handle2.await;
     }
 
     #[tokio::test]

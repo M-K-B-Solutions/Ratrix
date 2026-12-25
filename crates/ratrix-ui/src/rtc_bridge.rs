@@ -571,6 +571,7 @@ pub enum UiVoiceInputMode {
     VoiceActivity {
         threshold_dbfs: f32,
         holdover_ms: u32,
+        auto_sensitivity: bool,
     },
     OpenMic,
     PushToTalk {
@@ -583,6 +584,7 @@ impl Default for UiVoiceInputMode {
         Self::VoiceActivity {
             threshold_dbfs: -42.0,
             holdover_ms: 250,
+            auto_sensitivity: true,
         }
     }
 }
@@ -1075,6 +1077,7 @@ pub struct UiRtcState {
     pub voice_input_mode: UiVoiceInputMode,
     pub last_vad_threshold_dbfs: f32,
     pub last_vad_holdover_ms: u32,
+    pub last_vad_auto_sensitivity: bool,
     pub ptt_pressed: bool,
     pub ptt_config: UiPttConfig,
     pub active_screenshare: Option<UiResolvedScreensharePlan>,
@@ -1112,6 +1115,7 @@ impl Default for UiRtcState {
             voice_input_mode: UiVoiceInputMode::default(),
             last_vad_threshold_dbfs: -42.0,
             last_vad_holdover_ms: 250,
+            last_vad_auto_sensitivity: true,
             ptt_pressed: false,
             ptt_config: UiPttConfig::default(),
             active_screenshare: None,

@@ -33,6 +33,7 @@ pub struct RawAudioFrame {
     channels: AudioChannels,
     samples: Vec<f32>,
     timestamp_us: u64,
+    vad_prob: Option<f32>,
 }
 
 impl RawAudioFrame {
@@ -72,7 +73,23 @@ impl RawAudioFrame {
             channels,
             samples,
             timestamp_us,
+            vad_prob: None,
         })
+    }
+
+    /// Attaches an optional neural VAD speech probability (`0.0..=1.0`, e.g. from RNNoise).
+    #[inline]
+    pub fn with_vad_prob(mut self, vad_prob: Option<f32>) -> Self {
+        self.vad_prob = vad_prob
+            .filter(|p| p.is_finite())
+            .map(|p| p.clamp(0.0, 1.0));
+        self
+    }
+
+    /// Optional neural VAD speech probability (`0.0..=1.0`) attached by the capture DSP stage.
+    #[inline]
+    pub const fn vad_prob(&self) -> Option<f32> {
+        self.vad_prob
     }
 
     #[inline]
@@ -262,6 +279,620 @@ impl SmartStereoToMonoFolder {
                 }
             }
         }
+    }
+}
+
+/// Cutoff frequency (Hz) for the always-on 2nd-order Butterworth voice high-pass filter.
+pub const VOICE_HPF_CUTOFF_HZ: f32 = 80.0;
+
+/// Single-sample slew threshold (`|Δx|`) triggering [`TransientDeclicker`].
+pub const TRANSIENT_DECLICKER_SLEW_THRESHOLD: f32 = 0.85;
+
+/// Default duck/interpolation duration (ms) for [`TransientDeclicker`] (`2–5 ms` range).
+pub const TRANSIENT_DECLICKER_DUCK_MS: f32 = 3.0;
+
+/// Hard lookahead peak ceiling for [`EarProtectionLimiter`] (`-3.0 dBFS` linear ≈ `0.7079`).
+pub const EAR_PROTECTION_PEAK_CEILING: f32 = 0.7079;
+
+/// Short-term sliding RMS loudness ceiling for [`EarProtectionLimiter`] (`-10.0 dBFS` linear ≈ `0.3162`).
+pub const EAR_PROTECTION_RMS_CEILING: f32 = 0.3162;
+
+/// Lookahead window (ms) for [`EarProtectionLimiter`] (`2.5 ms` = 120 samples @ 48 kHz).
+pub const EAR_PROTECTION_LOOKAHEAD_MS: f32 = 2.5;
+
+/// Short-term sliding RMS window (ms) for [`EarProtectionLimiter`] (`20 ms` = 960 samples @ 48 kHz).
+pub const EAR_PROTECTION_RMS_WINDOW_MS: f32 = 20.0;
+
+/// Fast attack time constant (ms) for [`EarProtectionLimiter`] RMS loudness clamping.
+const EAR_PROTECTION_RMS_ATTACK_MS: f32 = 5.0;
+/// Smooth release time constant (ms) for [`EarProtectionLimiter`] RMS loudness recovery.
+const EAR_PROTECTION_RMS_RELEASE_MS: f32 = 175.0;
+/// Smooth release time constant (ms) for [`EarProtectionLimiter`] peak recovery.
+const EAR_PROTECTION_PEAK_RELEASE_MS: f32 = 80.0;
+/// Subnormal flush threshold for `f64` IIR filter states (prevents denormal drift/CPU spikes).
+const FILTER_DENORMAL_EPS: f64 = 1.0e-24;
+
+#[inline]
+fn flush_denormal(v: f64) -> f64 {
+    if !v.is_finite() || v.abs() < FILTER_DENORMAL_EPS {
+        0.0
+    } else {
+        v
+    }
+}
+
+/// Zero-allocation first-order DC blocker (`y[n] = x[n] - x[n-1] + R * y[n-1]`), mono/stereo safe.
+#[derive(Debug, Clone, Copy)]
+pub struct DcBlocker {
+    channels: AudioChannels,
+    r: f64,
+    prev_x: [f64; 2],
+    prev_y: [f64; 2],
+}
+
+impl DcBlocker {
+    /// Creates a DC blocker calibrated for `sample_rate_hz` and `channels` (~23 Hz pole at 48 kHz).
+    pub fn new(sample_rate_hz: f32, channels: AudioChannels) -> Self {
+        let sr = if sample_rate_hz.is_finite() && sample_rate_hz > 0.0 {
+            f64::from(sample_rate_hz)
+        } else {
+            f64::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ)
+        };
+        // Pole at ~22.9 Hz (R ≈ 0.997 at 48 kHz): strips DC steps rapidly while leaving 300 Hz+ flat.
+        let r = (1.0 - (2.0 * std::f64::consts::PI * 22.9 / sr)).clamp(0.95, 0.9995);
+        Self {
+            channels,
+            r,
+            prev_x: [0.0; 2],
+            prev_y: [0.0; 2],
+        }
+    }
+
+    #[inline]
+    pub fn new_48khz(channels: AudioChannels) -> Self {
+        Self::new(CANONICAL_AUDIO_SAMPLE_RATE_HZ as f32, channels)
+    }
+
+    /// Resets filter memory to zero.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.prev_x = [0.0; 2];
+        self.prev_y = [0.0; 2];
+    }
+
+    /// Processes a single sample for channel `ch` (`0` or `1`) with NaN/Inf sanitization.
+    #[inline]
+    pub fn process_sample_channel(&mut self, sample: f32, ch: usize) -> f32 {
+        let idx = ch & 1;
+        let x = if sample.is_finite() {
+            f64::from(sample)
+        } else {
+            0.0
+        };
+        let y = flush_denormal(x - self.prev_x[idx] + self.r * self.prev_y[idx]);
+        self.prev_x[idx] = flush_denormal(x);
+        self.prev_y[idx] = y;
+        y as f32
+    }
+
+    /// Processes a mono or interleaved stereo buffer in place with zero heap allocations.
+    #[inline]
+    pub fn process_in_place(&mut self, samples: &mut [f32]) {
+        match self.channels {
+            AudioChannels::Mono => {
+                for s in samples.iter_mut() {
+                    *s = self.process_sample_channel(*s, 0);
+                }
+            }
+            AudioChannels::Stereo => {
+                for pair in samples.as_chunks_mut::<2>().0 {
+                    pair[0] = self.process_sample_channel(pair[0], 0);
+                    pair[1] = self.process_sample_channel(pair[1], 1);
+                }
+            }
+        }
+    }
+}
+
+/// Always-on DC blocker + 80 Hz 2nd-order Butterworth high-pass filter (mono/stereo safe, zero alloc).
+///
+/// Strips 3.5mm jack DC steps and sub-80 Hz rumble/door-slam thumps cleanly using stable `f64`
+/// Direct Form II Transposed biquad coefficients with subnormal flushing.
+#[derive(Debug, Clone, Copy)]
+pub struct VoiceHighPassFilter {
+    channels: AudioChannels,
+    dc_blocker: DcBlocker,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: [f64; 2],
+    z2: [f64; 2],
+}
+
+impl Default for VoiceHighPassFilter {
+    fn default() -> Self {
+        Self::new_48khz(AudioChannels::Mono)
+    }
+}
+
+impl VoiceHighPassFilter {
+    /// Creates an 80 Hz 2nd-order Butterworth HPF + DC blocker for `sample_rate_hz` and `channels`.
+    pub fn new(sample_rate_hz: f32, channels: AudioChannels) -> Self {
+        let sr = if sample_rate_hz.is_finite() && sample_rate_hz > 0.0 {
+            f64::from(sample_rate_hz)
+        } else {
+            f64::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ)
+        };
+        let fc = f64::from(VOICE_HPF_CUTOFF_HZ).clamp(10.0, sr * 0.45);
+        let w0 = 2.0 * std::f64::consts::PI * fc / sr;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        // Butterworth Q = 1 / sqrt(2) -> alpha = sin(w0) / sqrt(2).
+        let alpha = sin_w0 * std::f64::consts::FRAC_1_SQRT_2;
+
+        let a0 = 1.0 + alpha;
+        let b0 = (1.0 + cos_w0) * 0.5 / a0;
+        let b1 = -(1.0 + cos_w0) / a0;
+        let b2 = b0;
+        let a1 = (-2.0 * cos_w0) / a0;
+        let a2 = (1.0 - alpha) / a0;
+
+        Self {
+            channels,
+            dc_blocker: DcBlocker::new(sr as f32, channels),
+            b0,
+            b1,
+            b2,
+            a1,
+            a2,
+            z1: [0.0; 2],
+            z2: [0.0; 2],
+        }
+    }
+
+    #[inline]
+    pub fn new_48khz(channels: AudioChannels) -> Self {
+        Self::new(CANONICAL_AUDIO_SAMPLE_RATE_HZ as f32, channels)
+    }
+
+    /// Resets DC blocker and biquad filter state to zero.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.dc_blocker.reset();
+        self.z1 = [0.0; 2];
+        self.z2 = [0.0; 2];
+    }
+
+    /// Processes a single sample for channel `ch` (`0` or `1`) with NaN/Inf/denormal protection.
+    #[inline]
+    pub fn process_sample_channel(&mut self, sample: f32, ch: usize) -> f32 {
+        let idx = ch & 1;
+        let dc_free = f64::from(self.dc_blocker.process_sample_channel(sample, idx));
+        let y = self.b0 * dc_free + self.z1[idx];
+        self.z1[idx] = flush_denormal(self.b1 * dc_free - self.a1 * y + self.z2[idx]);
+        self.z2[idx] = flush_denormal(self.b2 * dc_free - self.a2 * y);
+        flush_denormal(y) as f32
+    }
+
+    /// Filters a mono or interleaved stereo slice in place with zero heap allocations.
+    #[inline]
+    pub fn process_in_place(&mut self, samples: &mut [f32]) {
+        match self.channels {
+            AudioChannels::Mono => {
+                for s in samples.iter_mut() {
+                    *s = self.process_sample_channel(*s, 0);
+                }
+            }
+            AudioChannels::Stereo => {
+                for pair in samples.as_chunks_mut::<2>().0 {
+                    pair[0] = self.process_sample_channel(pair[0], 0);
+                    pair[1] = self.process_sample_channel(pair[1], 1);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DeclickChannelState {
+    prev_raw: f32,
+    prev_out: f32,
+    hold_sample: f32,
+    duck_remaining: usize,
+}
+
+/// Zero-allocation slew-rate transient de-clicker (mono/stereo safe).
+///
+/// Detects rail-to-rail single-sample jumps (`|Δx| > 0.85`) typical of 3.5mm jack unplugs or
+/// hardware mute switches and smoothly ducks/interpolates over `3 ms` (`2–5 ms`) instead of
+/// passing a harsh impulse. Normal speech passes through bit-exact.
+#[derive(Debug, Clone, Copy)]
+pub struct TransientDeclicker {
+    channels: AudioChannels,
+    slew_threshold: f32,
+    duck_samples: usize,
+    hold_decay: f32,
+    state: [DeclickChannelState; 2],
+}
+
+impl Default for TransientDeclicker {
+    fn default() -> Self {
+        Self::new_48khz(AudioChannels::Mono)
+    }
+}
+
+impl TransientDeclicker {
+    pub fn new(sample_rate_hz: f32, channels: AudioChannels) -> Self {
+        let sr = if sample_rate_hz.is_finite() && sample_rate_hz > 0.0 {
+            sample_rate_hz
+        } else {
+            CANONICAL_AUDIO_SAMPLE_RATE_HZ as f32
+        };
+        let duck_samples = ((sr * TRANSIENT_DECLICKER_DUCK_MS * 0.001).round() as usize).max(16);
+        // Smooth ~1 ms exponential decay on the held pre-click sample so sustained rail-to-rail
+        // jack static decays cleanly toward 0 instead of holding DC.
+        let hold_decay = (-1.0_f64 / (f64::from(sr) * 0.001)).exp() as f32;
+        Self {
+            channels,
+            slew_threshold: TRANSIENT_DECLICKER_SLEW_THRESHOLD,
+            duck_samples,
+            hold_decay,
+            state: [DeclickChannelState::default(); 2],
+        }
+    }
+
+    #[inline]
+    pub fn new_48khz(channels: AudioChannels) -> Self {
+        Self::new(CANONICAL_AUDIO_SAMPLE_RATE_HZ as f32, channels)
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.state = [DeclickChannelState::default(); 2];
+    }
+
+    #[inline]
+    pub fn process_sample_channel(&mut self, sample: f32, ch: usize) -> f32 {
+        let st = &mut self.state[ch & 1];
+        let clean = if sample.is_finite() { sample } else { 0.0 };
+        if (clean - st.prev_raw).abs() > self.slew_threshold {
+            st.hold_sample = st.prev_out;
+            st.duck_remaining = self.duck_samples;
+        }
+        st.prev_raw = clean;
+
+        let out = if st.duck_remaining > 0 {
+            let elapsed = self.duck_samples - st.duck_remaining;
+            let t = elapsed as f32 / self.duck_samples as f32;
+            let wet = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+            st.hold_sample *= self.hold_decay;
+            st.duck_remaining -= 1;
+            st.hold_sample * (1.0 - wet) + clean * wet
+        } else {
+            clean
+        };
+        st.prev_out = out;
+        out
+    }
+
+    #[inline]
+    pub fn process_in_place(&mut self, samples: &mut [f32]) {
+        match self.channels {
+            AudioChannels::Mono => {
+                for s in samples.iter_mut() {
+                    *s = self.process_sample_channel(*s, 0);
+                }
+            }
+            AudioChannels::Stereo => {
+                for pair in samples.as_chunks_mut::<2>().0 {
+                    pair[0] = self.process_sample_channel(pair[0], 0);
+                    pair[1] = self.process_sample_channel(pair[1], 1);
+                }
+            }
+        }
+    }
+}
+
+/// Pre-allocated always-on ear-protection limiter combining:
+/// 1. `2.5 ms` lookahead peak limiter (`120` samples @ 48 kHz) with `-3.0 dBFS` (`0.7079`) hard ceiling
+///    so sample-1 transients glide smoothly without hard-clip square-wave clicks.
+/// 2. `20 ms` sliding short-term RMS loudness ceiling (`-10.0 dBFS` = `0.3162`) with fast `5 ms`
+///    attack and smooth `175 ms` release — normal speech (`-22` to `-14 dBFS` RMS) passes
+///    transparently while sustained `0 dBFS` jack static / screams are clamped immediately.
+///
+/// Zero heap allocations after construction; supports mono and linked-gain stereo.
+#[derive(Debug, Clone)]
+pub struct EarProtectionLimiter {
+    channels: AudioChannels,
+    peak_ceiling: f32,
+    rms_ceiling: f32,
+    lookahead_frames: usize,
+    delay_ring: Box<[[f32; 2]]>,
+    delay_idx: usize,
+    // Fixed-capacity monotonic decreasing deque of `(frame_seq, peak_abs)` for O(1) lookahead max.
+    peak_deque: Box<[(u64, f32)]>,
+    deque_head: usize,
+    deque_len: usize,
+    frame_seq: u64,
+    // Fixed-capacity 20 ms sliding RMS ring buffer.
+    rms_sq_ring: Box<[f64]>,
+    rms_idx: usize,
+    rms_sq_sum: f64,
+    peak_attack_coeff: f64,
+    peak_release_coeff: f64,
+    rms_attack_coeff: f64,
+    rms_release_coeff: f64,
+    peak_gain: f64,
+    rms_gain: f64,
+}
+
+impl Default for EarProtectionLimiter {
+    fn default() -> Self {
+        Self::new_48khz(AudioChannels::Mono)
+    }
+}
+
+impl EarProtectionLimiter {
+    pub fn new(sample_rate_hz: f32, channels: AudioChannels) -> Self {
+        let sr = if sample_rate_hz.is_finite() && sample_rate_hz > 0.0 {
+            f64::from(sample_rate_hz)
+        } else {
+            f64::from(CANONICAL_AUDIO_SAMPLE_RATE_HZ)
+        };
+        let lookahead_frames =
+            ((sr * f64::from(EAR_PROTECTION_LOOKAHEAD_MS) * 0.001).round() as usize).clamp(16, 512);
+        let rms_window_frames =
+            ((sr * f64::from(EAR_PROTECTION_RMS_WINDOW_MS) * 0.001).round() as usize).max(16);
+
+        let coeff = |ms: f64| -> f64 { (-1.0 / (sr * ms * 0.001)).exp() };
+        // Ramp peak gain 99.75% of the way to target across the lookahead window (6 time constants).
+        let peak_attack_coeff = (-6.0 / lookahead_frames as f64).exp();
+
+        Self {
+            channels,
+            peak_ceiling: EAR_PROTECTION_PEAK_CEILING,
+            rms_ceiling: EAR_PROTECTION_RMS_CEILING,
+            lookahead_frames,
+            delay_ring: vec![[0.0; 2]; lookahead_frames].into_boxed_slice(),
+            delay_idx: 0,
+            peak_deque: vec![(0, 0.0); lookahead_frames + 1].into_boxed_slice(),
+            deque_head: 0,
+            deque_len: 0,
+            frame_seq: 0,
+            rms_sq_ring: vec![0.0; rms_window_frames].into_boxed_slice(),
+            rms_idx: 0,
+            rms_sq_sum: 0.0,
+            peak_attack_coeff,
+            peak_release_coeff: coeff(f64::from(EAR_PROTECTION_PEAK_RELEASE_MS)),
+            rms_attack_coeff: coeff(f64::from(EAR_PROTECTION_RMS_ATTACK_MS)),
+            rms_release_coeff: coeff(f64::from(EAR_PROTECTION_RMS_RELEASE_MS)),
+            peak_gain: 1.0,
+            rms_gain: 1.0,
+        }
+    }
+
+    #[inline]
+    pub fn new_48khz(channels: AudioChannels) -> Self {
+        Self::new(CANONICAL_AUDIO_SAMPLE_RATE_HZ as f32, channels)
+    }
+
+    #[inline]
+    pub const fn lookahead_frames(&self) -> usize {
+        self.lookahead_frames
+    }
+
+    #[inline]
+    pub const fn peak_ceiling(&self) -> f32 {
+        self.peak_ceiling
+    }
+
+    #[inline]
+    pub const fn rms_ceiling(&self) -> f32 {
+        self.rms_ceiling
+    }
+
+    #[inline]
+    pub fn current_gain(&self) -> f32 {
+        self.peak_gain.min(self.rms_gain) as f32
+    }
+
+    /// Resets lookahead delay line, sliding RMS window, and gain envelopes for stream reopens.
+    pub fn reset(&mut self) {
+        self.delay_ring.fill([0.0; 2]);
+        self.delay_idx = 0;
+        self.deque_head = 0;
+        self.deque_len = 0;
+        self.frame_seq = 0;
+        self.rms_sq_ring.fill(0.0);
+        self.rms_idx = 0;
+        self.rms_sq_sum = 0.0;
+        self.peak_gain = 1.0;
+        self.rms_gain = 1.0;
+    }
+
+    #[inline]
+    fn push_lookahead_peak(&mut self, peak: f32) -> f32 {
+        let cap = self.peak_deque.len();
+        let seq = self.frame_seq;
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+
+        // Evict entries that have aged past the lookahead window.
+        let min_seq = seq.saturating_sub(self.lookahead_frames as u64);
+        while self.deque_len > 0 && self.peak_deque[self.deque_head].0 < min_seq {
+            self.deque_head = (self.deque_head + 1) % cap;
+            self.deque_len -= 1;
+        }
+
+        // Maintain strictly decreasing peak values from head to tail.
+        while self.deque_len > 0 {
+            let back_idx = (self.deque_head + self.deque_len - 1) % cap;
+            if self.peak_deque[back_idx].1 <= peak {
+                self.deque_len -= 1;
+            } else {
+                break;
+            }
+        }
+
+        let insert_idx = (self.deque_head + self.deque_len) % cap;
+        self.peak_deque[insert_idx] = (seq, peak);
+        self.deque_len += 1;
+
+        self.peak_deque[self.deque_head].1
+    }
+
+    #[inline]
+    fn process_frame_pair(&mut self, in_l: f32, in_r: f32, stereo: bool) -> [f32; 2] {
+        let l = if in_l.is_finite() { in_l } else { 0.0 };
+        let r = if stereo && in_r.is_finite() {
+            in_r
+        } else {
+            0.0
+        };
+
+        // 1. Update lookahead delay line and O(1) sliding peak detector.
+        let delayed = self.delay_ring[self.delay_idx];
+        self.delay_ring[self.delay_idx] = [l, r];
+        self.delay_idx += 1;
+        if self.delay_idx == self.lookahead_frames {
+            self.delay_idx = 0;
+        }
+
+        let in_peak = if stereo {
+            l.abs().max(r.abs())
+        } else {
+            l.abs()
+        };
+        let window_peak = self.push_lookahead_peak(in_peak);
+        let target_peak_gain = if window_peak > self.peak_ceiling {
+            f64::from(self.peak_ceiling) / f64::from(window_peak)
+        } else {
+            1.0
+        };
+        if target_peak_gain < self.peak_gain {
+            self.peak_gain += (1.0 - self.peak_attack_coeff) * (target_peak_gain - self.peak_gain);
+        } else {
+            self.peak_gain += (1.0 - self.peak_release_coeff) * (target_peak_gain - self.peak_gain);
+            if target_peak_gain == 1.0 && 1.0 - self.peak_gain < 1e-6 {
+                self.peak_gain = 1.0;
+            }
+        }
+
+        // 2. Update 20 ms sliding short-term RMS window (re-summed on wrap for zero drift).
+        let frame_energy = if stereo {
+            0.5 * (f64::from(l) * f64::from(l) + f64::from(r) * f64::from(r))
+        } else {
+            f64::from(l) * f64::from(l)
+        };
+        let old_energy = self.rms_sq_ring[self.rms_idx];
+        self.rms_sq_ring[self.rms_idx] = frame_energy;
+        self.rms_idx += 1;
+        if self.rms_idx == self.rms_sq_ring.len() {
+            self.rms_idx = 0;
+            self.rms_sq_sum = self.rms_sq_ring.iter().copied().sum();
+        } else {
+            self.rms_sq_sum = (self.rms_sq_sum - old_energy + frame_energy).max(0.0);
+        }
+
+        let rms = (self.rms_sq_sum / self.rms_sq_ring.len() as f64).sqrt();
+        let target_rms_gain = if rms > f64::from(self.rms_ceiling) {
+            f64::from(self.rms_ceiling) / rms
+        } else {
+            1.0
+        };
+        if target_rms_gain < self.rms_gain {
+            self.rms_gain += (1.0 - self.rms_attack_coeff) * (target_rms_gain - self.rms_gain);
+        } else {
+            self.rms_gain += (1.0 - self.rms_release_coeff) * (target_rms_gain - self.rms_gain);
+            if target_rms_gain == 1.0 && 1.0 - self.rms_gain < 1e-6 {
+                self.rms_gain = 1.0;
+            }
+        }
+
+        // 3. Apply linked peak/RMS gain to the delayed frame with hard ceiling guarantee.
+        let mut gain = self.peak_gain.min(self.rms_gain);
+        let delayed_peak = if stereo {
+            delayed[0].abs().max(delayed[1].abs())
+        } else {
+            delayed[0].abs()
+        };
+        if f64::from(delayed_peak) * gain > f64::from(self.peak_ceiling) && delayed_peak > 0.0 {
+            let safe_gain = f64::from(self.peak_ceiling) / f64::from(delayed_peak);
+            gain = gain.min(safe_gain);
+            self.peak_gain = self.peak_gain.min(safe_gain);
+        }
+        let g = gain as f32;
+        if stereo {
+            [
+                (delayed[0] * g).clamp(-self.peak_ceiling, self.peak_ceiling),
+                (delayed[1] * g).clamp(-self.peak_ceiling, self.peak_ceiling),
+            ]
+        } else {
+            [
+                (delayed[0] * g).clamp(-self.peak_ceiling, self.peak_ceiling),
+                0.0,
+            ]
+        }
+    }
+
+    /// Limits a mono or interleaved stereo PCM slice in place with zero heap allocations.
+    pub fn process_in_place(&mut self, samples: &mut [f32]) {
+        match self.channels {
+            AudioChannels::Mono => {
+                for s in samples.iter_mut() {
+                    *s = self.process_frame_pair(*s, 0.0, false)[0];
+                }
+            }
+            AudioChannels::Stereo => {
+                for pair in samples.as_chunks_mut::<2>().0 {
+                    let out = self.process_frame_pair(pair[0], pair[1], true);
+                    pair[0] = out[0];
+                    pair[1] = out[1];
+                }
+            }
+        }
+    }
+}
+
+/// Always-on receiver-side voice ear-protection chain:
+/// `DcBlocker -> TransientDeclicker -> EarProtectionLimiter (-3.0 dBFS peak / -10.0 dBFS RMS)`.
+///
+/// Pre-allocated and zero-allocation per sample; intended strictly for `AudioTrackRole::Voice`
+/// streams (never for `ScreenShareAudio` or soundboard).
+#[derive(Debug, Clone)]
+pub struct VoiceSafetyProcessor {
+    dc_blocker: DcBlocker,
+    declicker: TransientDeclicker,
+    limiter: EarProtectionLimiter,
+}
+
+impl VoiceSafetyProcessor {
+    pub fn new(sample_rate_hz: f32, channels: AudioChannels) -> Self {
+        Self {
+            dc_blocker: DcBlocker::new(sample_rate_hz, channels),
+            declicker: TransientDeclicker::new(sample_rate_hz, channels),
+            limiter: EarProtectionLimiter::new(sample_rate_hz, channels),
+        }
+    }
+
+    #[inline]
+    pub fn new_48khz(channels: AudioChannels) -> Self {
+        Self::new(CANONICAL_AUDIO_SAMPLE_RATE_HZ as f32, channels)
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.dc_blocker.reset();
+        self.declicker.reset();
+        self.limiter.reset();
+    }
+
+    #[inline]
+    pub fn process_in_place(&mut self, samples: &mut [f32]) {
+        self.dc_blocker.process_in_place(samples);
+        self.declicker.process_in_place(samples);
+        self.limiter.process_in_place(samples);
     }
 }
 
@@ -917,5 +1548,132 @@ mod tests {
         assert_eq!(limiter.process_sample(f32::NAN), 0.0);
         assert_eq!(limiter.process_sample(f32::INFINITY), 0.0);
         assert_eq!(limiter.process_sample(f32::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn voice_high_pass_filter_strips_dc_and_sub_80hz_while_passing_voice_band() {
+        let sr = CANONICAL_AUDIO_SAMPLE_RATE_HZ as f32;
+
+        // 1. +1.0 DC step decays cleanly to ~0 with zero NaN/Inf/denormal drift.
+        let mut hpf = VoiceHighPassFilter::new_48khz(AudioChannels::Mono);
+        let mut dc_step = vec![1.0_f32; 4_800]; // 100 ms
+        hpf.process_in_place(&mut dc_step);
+        assert!(dc_step.iter().all(|s| s.is_finite()));
+        let tail_rms = compute_audio_level(&dc_step[3_600..]).rms;
+        assert!(
+            tail_rms < 0.01,
+            "expected +1.0 DC step to decay near zero, got tail_rms={tail_rms}"
+        );
+
+        // NaN/Inf sanitization + silent tail denormal safety.
+        let mut nasty = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, 0.0];
+        hpf.process_in_place(&mut nasty);
+        assert!(nasty.iter().all(|s| s.is_finite()));
+
+        // Helper: measure steady-state gain in dB at a given frequency (Hz).
+        let measure_gain_db = |freq_hz: f32| -> f32 {
+            let mut f = VoiceHighPassFilter::new_48khz(AudioChannels::Mono);
+            let total = 24_000; // 500 ms
+            let mut sig: Vec<f32> = (0..total)
+                .map(|i| 0.5 * (2.0 * std::f32::consts::PI * freq_hz * (i as f32) / sr).sin())
+                .collect();
+            let in_rms = compute_audio_level(&sig[12_000..]).rms;
+            f.process_in_place(&mut sig);
+            assert!(sig.iter().all(|s| s.is_finite()));
+            let out_rms = compute_audio_level(&sig[12_000..]).rms;
+            20.0 * (out_rms / in_rms).log10()
+        };
+
+        // 2. Heavy attenuation at 20 Hz and 40 Hz sub-80 Hz thumps.
+        let g20 = measure_gain_db(20.0);
+        let g40 = measure_gain_db(40.0);
+        assert!(g20 <= -22.0, "expected <= -22 dB at 20 Hz, got {g20:.2} dB");
+        assert!(g40 <= -11.0, "expected <= -11 dB at 40 Hz, got {g40:.2} dB");
+
+        // 3. Clean transparent passband across 300 Hz - 4 kHz voice band.
+        for freq in [300.0_f32, 1_000.0, 4_000.0] {
+            let g = measure_gain_db(freq);
+            assert!(
+                g > -0.5 && g < 0.2,
+                "expected voice band {freq} Hz within [-0.5, 0.2] dB, got {g:.2} dB"
+            );
+        }
+    }
+
+    #[test]
+    fn transient_declicker_and_ear_protection_limiter_clamp_bursts_and_preserve_speech() {
+        let sr = CANONICAL_AUDIO_SAMPLE_RATE_HZ as f32;
+
+        // 1. Rail-to-rail 0 dBFS jack-unplug burst / square wave is clamped to <= -3.0 dBFS peak
+        //    and <= -10.0 dBFS short-term RMS with zero NaN/Inf.
+        let mut declicker = TransientDeclicker::new_48khz(AudioChannels::Mono);
+        let mut limiter = EarProtectionLimiter::new_48khz(AudioChannels::Mono);
+        assert!((96..=144).contains(&limiter.lookahead_frames()));
+
+        // Alternating 1 kHz 0 dBFS square wave (rail-to-rail jumps + sustained 0 dBFS energy).
+        let mut burst: Vec<f32> = (0..9_600)
+            .map(|i| if (i / 24) % 2 == 0 { 1.0_f32 } else { -1.0_f32 })
+            .collect();
+        burst[0] = f32::NAN;
+        burst[1] = f32::INFINITY;
+        declicker.process_in_place(&mut burst);
+        limiter.process_in_place(&mut burst);
+
+        assert!(burst.iter().all(|s| s.is_finite()));
+        let peak = burst.iter().fold(0.0_f32, |a, &s| a.max(s.abs()));
+        assert!(
+            peak <= EAR_PROTECTION_PEAK_CEILING + 1e-5,
+            "peak {peak} exceeded -3.0 dBFS ceiling ({EAR_PROTECTION_PEAK_CEILING})"
+        );
+
+        // Sustained 0 dBFS sine wave directly into EarProtectionLimiter (bypasses slew declicker
+        // since 1 kHz sine slew is < 0.85) verifies both -3.0 dBFS peak AND -10.0 dBFS RMS clamp.
+        limiter.reset();
+        let mut scream: Vec<f32> = (0..9_600) // 200 ms
+            .map(|i| (2.0 * std::f32::consts::PI * 1_000.0 * (i as f32) / sr).sin())
+            .collect();
+        limiter.process_in_place(&mut scream);
+        assert!(scream.iter().all(|s| s.is_finite()));
+        let scream_peak = scream.iter().fold(0.0_f32, |a, &s| a.max(s.abs()));
+        assert!(
+            scream_peak <= EAR_PROTECTION_PEAK_CEILING + 1e-5,
+            "scream peak {scream_peak} exceeded -3.0 dBFS ceiling"
+        );
+        // After 5 ms attack + 20 ms window settle (~50 ms = 2400 samples), short-term 20 ms RMS <= -10 dBFS.
+        let tail_rms = compute_audio_level(&scream[4_800..5_760]).rms;
+        assert!(
+            tail_rms <= EAR_PROTECTION_RMS_CEILING + 0.015,
+            "sustained 0 dBFS scream RMS {tail_rms:.4} exceeded -10.0 dBFS ceiling ({EAR_PROTECTION_RMS_CEILING})"
+        );
+
+        // 2. Normal -18 dBFS speech passes transparently (unity gain after 2.5 ms lookahead).
+        declicker.reset();
+        limiter.reset();
+        let amp = 0.12589_f32 * std::f32::consts::SQRT_2; // -18.0 dBFS RMS sine (~0.178 peak)
+        let speech_orig: Vec<f32> = (0..4_800)
+            .map(|i| amp * (2.0 * std::f32::consts::PI * 600.0 * (i as f32) / sr).sin())
+            .collect();
+        let mut speech = speech_orig.clone();
+        declicker.process_in_place(&mut speech);
+        limiter.process_in_place(&mut speech);
+        let in_rms = compute_audio_level(&speech_orig[1_000..4_000]).rms;
+        let out_rms = compute_audio_level(&speech[1_000..4_000]).rms;
+        let diff_db = (20.0 * (out_rms / in_rms).log10()).abs();
+        assert!(
+            diff_db < 0.05 && (limiter.current_gain() - 1.0).abs() < 1e-5,
+            "normal -18 dBFS speech must pass transparently: diff_db={diff_db:.4} gain={}",
+            limiter.current_gain()
+        );
+
+        // 3. Single-sample rail-to-rail click (0 -> +1.0 -> 0) is suppressed by TransientDeclicker.
+        declicker.reset();
+        let mut click = vec![0.0_f32; 480];
+        click[100] = 1.0;
+        declicker.process_in_place(&mut click);
+        assert!(
+            click[100].abs() < 0.05,
+            "single-sample +1.0 click must be ducked, got {}",
+            click[100]
+        );
     }
 }

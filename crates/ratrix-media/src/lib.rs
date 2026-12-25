@@ -28,9 +28,13 @@ pub mod windows;
 pub use audio::{
     apply_soft_limited_gain, compute_audio_level, convert_interleaved_channels, downmix_to_stereo,
     mono_to_stereo, pcm_i16_to_f32, pcm_le_f32_bytes_to_vec, pcm_s32_to_f32,
-    resample_interleaved_linear, stereo_to_mono, AudioChannels, AudioLevel, LinearResampler,
-    MicSafetyLimiter, RawAudioFrame, SmartStereoToMonoFolder, StereoFoldMode,
-    CANONICAL_AUDIO_SAMPLE_RATE_HZ, MIC_SAFETY_LIMITER_CEILING, SILENCE_DBFS,
+    resample_interleaved_linear, stereo_to_mono, AudioChannels, AudioLevel, DcBlocker,
+    EarProtectionLimiter, LinearResampler, MicSafetyLimiter, RawAudioFrame,
+    SmartStereoToMonoFolder, StereoFoldMode, TransientDeclicker, VoiceHighPassFilter,
+    VoiceSafetyProcessor, CANONICAL_AUDIO_SAMPLE_RATE_HZ, EAR_PROTECTION_LOOKAHEAD_MS,
+    EAR_PROTECTION_PEAK_CEILING, EAR_PROTECTION_RMS_CEILING, EAR_PROTECTION_RMS_WINDOW_MS,
+    MIC_SAFETY_LIMITER_CEILING, SILENCE_DBFS, TRANSIENT_DECLICKER_DUCK_MS,
+    TRANSIENT_DECLICKER_SLEW_THRESHOLD, VOICE_HPF_CUTOFF_HZ,
 };
 pub use audio_watch::{
     AudioDeviceChangeEvent, AudioDeviceChangeKind, AudioDeviceEventDebouncer,

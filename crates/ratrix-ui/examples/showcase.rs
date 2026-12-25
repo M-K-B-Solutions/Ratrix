@@ -641,6 +641,7 @@ fn build_demo_rtc_state(scene: ShowcaseScene) -> UiRtcState {
         voice_input_mode: UiVoiceInputMode::VoiceActivity {
             threshold_dbfs: -42.0,
             holdover_ms: 250,
+            auto_sensitivity: true,
         },
         ptt_config: UiPttConfig::default(),
         ..Default::default()

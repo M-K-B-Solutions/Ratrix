@@ -56,6 +56,10 @@ fn default_auto_watch_screenshares() -> bool {
     true
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_mic_input_gain() -> f32 {
     ratrix_rtc::DEFAULT_MIC_INPUT_GAIN
 }
@@ -144,6 +148,8 @@ pub struct PersistedRtcPrefs {
     pub voice_profile_balanced_default_migrated: bool,
     #[serde(default)]
     pub voice_input_mode: VoiceInputMode,
+    #[serde(default = "default_true")]
+    pub voice_auto_sensitivity: bool,
     #[serde(default)]
     pub ptt_preferred_trigger: Option<String>,
     #[serde(default)]
@@ -186,6 +192,7 @@ impl Default for PersistedRtcPrefs {
             voice_profile: VoiceProfile::default(),
             voice_profile_balanced_default_migrated: true,
             voice_input_mode: VoiceInputMode::default(),
+            voice_auto_sensitivity: true,
             ptt_preferred_trigger: None,
             selected_audio_input: None,
             selected_audio_output: None,
@@ -366,6 +373,21 @@ impl PersistedRtcPrefs {
         self.mic_input_gain = ratrix_rtc::validate_mic_input_gain(self.mic_input_gain);
     }
 
+    /// Reconciles `voice_auto_sensitivity` with `VoiceInputMode::VoiceActivity::auto_sensitivity`
+    /// so legacy or partially populated JSON files behave consistently.
+    pub fn reconcile_voice_auto_sensitivity(&mut self) {
+        if let VoiceInputMode::VoiceActivity {
+            ref mut auto_sensitivity,
+            ..
+        } = self.voice_input_mode
+        {
+            if !self.voice_auto_sensitivity || !*auto_sensitivity {
+                self.voice_auto_sensitivity = false;
+                *auto_sensitivity = false;
+            }
+        }
+    }
+
     /// Resets audio input/output devices, voice profile/mode, PTT shortcut, noise suppression,
     /// mic input gain, and soundboard master volume back to defaults while preserving GPU/encoder
     /// prefs, `room_drafts`, and per-user mixer overrides/mutes.
@@ -373,6 +395,7 @@ impl PersistedRtcPrefs {
         self.voice_profile = VoiceProfile::Balanced;
         self.voice_profile_balanced_default_migrated = true;
         self.voice_input_mode = VoiceInputMode::default();
+        self.voice_auto_sensitivity = true;
         self.ptt_preferred_trigger = None;
         self.selected_audio_input = None;
         self.selected_audio_output = None;
@@ -400,6 +423,7 @@ pub fn load_rtc_prefs(store_dir: &Path) -> PersistedRtcPrefs {
             prefs.sanitize_participant_volumes();
             prefs.sanitize_room_drafts();
             prefs.sanitize_mic_input_gain();
+            prefs.reconcile_voice_auto_sensitivity();
             let migrated_tray = prefs.migrate_minimize_to_tray_default();
             let migrated_ns = prefs.migrate_noise_suppression_default();
             let migrated_vp = prefs.migrate_voice_profile_balanced_default();
@@ -688,6 +712,7 @@ mod tests {
             voice_input_mode: VoiceInputMode::PushToTalk {
                 release_delay_ms: 150,
             },
+            voice_auto_sensitivity: false,
             ptt_preferred_trigger: Some("F13".to_owned()),
             selected_audio_input: Some("USB Studio Mic".to_owned()),
             selected_audio_output: Some("Studio Headphones".to_owned()),
@@ -1057,6 +1082,7 @@ mod tests {
             voice_input_mode: VoiceInputMode::PushToTalk {
                 release_delay_ms: 400,
             },
+            voice_auto_sensitivity: false,
             ptt_preferred_trigger: Some("F13".to_owned()),
             selected_audio_input: Some("USB Studio Mic".to_owned()),
             selected_audio_output: Some("Reference Headphones".to_owned()),
@@ -1228,5 +1254,70 @@ mod tests {
         reset_target.reset_audio_defaults();
         assert_eq!(reset_target.voice_profile, VoiceProfile::Balanced);
         assert!(reset_target.voice_profile_balanced_default_migrated);
+    }
+
+    #[test]
+    fn voice_auto_sensitivity_legacy_json_defaults_true_and_persists_false() {
+        let dir = TempDir::new().expect("tempdir");
+
+        // 1. Fresh default enables auto_sensitivity.
+        let fresh = PersistedRtcPrefs::default();
+        assert!(fresh.voice_auto_sensitivity);
+        assert_eq!(
+            fresh.voice_input_mode,
+            VoiceInputMode::VoiceActivity {
+                threshold_dbfs: ratrix_rtc::DEFAULT_VAD_THRESHOLD_DBFS,
+                holdover_ms: ratrix_rtc::DEFAULT_VAD_HOLDOVER_MS,
+                auto_sensitivity: true,
+            }
+        );
+
+        // 2. Legacy JSON without `voice_auto_sensitivity` and with legacy `VoiceActivity`
+        //    (missing `auto_sensitivity`) deserializes with `auto_sensitivity = true`.
+        let legacy_json = r#"{
+            "voice_input_mode": {
+                "VoiceActivity": {
+                    "threshold_dbfs": -38.0,
+                    "holdover_ms": 400
+                }
+            }
+        }"#;
+        fs::write(rtc_prefs_path(dir.path()), legacy_json).expect("write legacy");
+        let loaded = load_rtc_prefs(dir.path());
+        assert!(loaded.voice_auto_sensitivity);
+        assert_eq!(
+            loaded.voice_input_mode,
+            VoiceInputMode::VoiceActivity {
+                threshold_dbfs: -38.0,
+                holdover_ms: 400,
+                auto_sensitivity: true,
+            }
+        );
+
+        // 3. Explicit `auto_sensitivity: false` round-trips cleanly.
+        let mut manual = loaded;
+        manual.voice_auto_sensitivity = false;
+        manual.voice_input_mode = VoiceInputMode::VoiceActivity {
+            threshold_dbfs: -36.0,
+            holdover_ms: 250,
+            auto_sensitivity: false,
+        };
+        save_rtc_prefs(dir.path(), &manual).expect("save manual");
+        let reloaded = load_rtc_prefs(dir.path());
+        assert!(!reloaded.voice_auto_sensitivity);
+        assert_eq!(
+            reloaded.voice_input_mode,
+            VoiceInputMode::VoiceActivity {
+                threshold_dbfs: -36.0,
+                holdover_ms: 250,
+                auto_sensitivity: false,
+            }
+        );
+
+        // 4. reset_audio_defaults() restores auto_sensitivity = true.
+        let mut reset_target = reloaded;
+        reset_target.reset_audio_defaults();
+        assert!(reset_target.voice_auto_sensitivity);
+        assert_eq!(reset_target.voice_input_mode, VoiceInputMode::default());
     }
 }

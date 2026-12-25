@@ -80,8 +80,57 @@ pub const DEFAULT_VAD_THRESHOLD_DBFS: f32 = -42.0;
 /// Default VAD release holdover in milliseconds.
 pub const DEFAULT_VAD_HOLDOVER_MS: u32 = 250;
 
+/// Default Auto Mic Sensitivity setting (ON by default).
+pub const DEFAULT_VAD_AUTO_SENSITIVITY: bool = true;
+
 /// Default Push-to-Talk release tail delay in milliseconds.
 pub const DEFAULT_PTT_RELEASE_DELAY_MS: u32 = 120;
+
+/// Consecutive 10 ms frames required to open the VAD gate (`20 ms`), rejecting single-frame slams.
+pub const VAD_ONSET_CONFIRM_FRAMES: u8 = 2;
+
+/// Fixed pre-roll buffer depth in 10 ms frames (`20 ms`) to preserve leading speech consonants.
+pub const VAD_PRE_ROLL_FRAMES: usize = 2;
+
+/// Smooth cosine fade-in / fade-out length in milliseconds on gate open/close transitions.
+pub const VAD_GATE_FADE_MS: f32 = 5.0;
+
+/// Neural RNNoise VAD probability threshold required to open the gate alongside RMS threshold.
+pub const VAD_NEURAL_OPEN_PROB: f32 = 0.45;
+
+/// Neural RNNoise VAD probability threshold to keep extending holdover while already open.
+pub const VAD_NEURAL_HOLD_PROB: f32 = 0.25;
+
+/// Holdover RMS hysteresis below `effective_threshold` (dB) to prevent choppy tails.
+pub const VAD_HOLD_HYSTERESIS_DB: f32 = 3.0;
+
+/// High-energy RMS margin (dB above `effective_threshold`) that overrides low neural VAD after 40 ms.
+pub const VAD_HIGH_ENERGY_OVERRIDE_DB: f32 = 8.0;
+
+/// Consecutive 10 ms frames (`40 ms`) required for high-energy override (e.g. loud laughter/shouting).
+pub const VAD_HIGH_ENERGY_OVERRIDE_FRAMES: u8 = 4;
+
+/// Headroom above tracked noise floor (dB) used in Auto Mic Sensitivity mode.
+pub const VAD_AUTO_SENSITIVITY_MARGIN_DB: f32 = 10.0;
+
+/// Minimum adaptive threshold in Auto Mic Sensitivity mode (dBFS).
+pub const VAD_AUTO_THRESHOLD_MIN_DBFS: f32 = -55.0;
+
+/// Maximum adaptive threshold in Auto Mic Sensitivity mode (dBFS).
+pub const VAD_AUTO_THRESHOLD_MAX_DBFS: f32 = -24.0;
+
+/// Initial noise-floor estimate (`-52 dBFS` -> initial effective threshold `-42 dBFS`).
+const VAD_INITIAL_NOISE_FLOOR_DBFS: f32 = -52.0;
+const VAD_NOISE_FLOOR_MIN_DBFS: f32 = -65.0;
+const VAD_NOISE_FLOOR_MAX_DBFS: f32 = -34.0;
+const VAD_NOISE_FLOOR_FAST_DROP_ALPHA: f32 = 0.08;
+const VAD_NOISE_FLOOR_SLOW_CLIMB_ALPHA_NEURAL: f32 = 0.015;
+const VAD_NOISE_FLOOR_SLOW_CLIMB_ALPHA_FALLBACK: f32 = 0.010;
+const VAD_NEURAL_NON_SPEECH_MAX_PROB: f32 = 0.20;
+
+const fn default_auto_sensitivity() -> bool {
+    DEFAULT_VAD_AUTO_SENSITIVITY
+}
 
 /// Voice fidelity profile selector (`SPEC.md` §4.4).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -144,10 +193,13 @@ pub struct VoiceProfileParams {
 /// Microphone transmission gating mode.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum VoiceInputMode {
-    /// Transmit when RMS level crosses `threshold_dbfs`, staying open for `holdover_ms`.
+    /// Transmit when speech crosses threshold (`auto_sensitivity` adaptive or manual `threshold_dbfs`),
+    /// staying open for `holdover_ms`.
     VoiceActivity {
         threshold_dbfs: f32,
         holdover_ms: u32,
+        #[serde(default = "default_auto_sensitivity")]
+        auto_sensitivity: bool,
     },
     /// Always transmit whenever unmuted and undeafened.
     OpenMic,
@@ -160,6 +212,7 @@ impl Default for VoiceInputMode {
         Self::VoiceActivity {
             threshold_dbfs: DEFAULT_VAD_THRESHOLD_DBFS,
             holdover_ms: DEFAULT_VAD_HOLDOVER_MS,
+            auto_sensitivity: DEFAULT_VAD_AUTO_SENSITIVITY,
         }
     }
 }
@@ -183,13 +236,18 @@ pub struct VoiceGateDecision {
     pub transmit: bool,
 }
 
-/// Pure deterministic microphone gate supporting VAD, OpenMic, and Push-to-Talk.
+/// Pure deterministic microphone gate supporting hybrid Neural + Auto-Sensitivity VAD,
+/// OpenMic, and Push-to-Talk.
 #[derive(Debug, Clone)]
 pub struct VoiceGate {
     mode: VoiceInputMode,
     ptt_pressed: bool,
     ptt_released_at_ms: Option<u64>,
     vad_last_active_ms: Option<u64>,
+    vad_gate_open: bool,
+    vad_onset_frames: u8,
+    vad_high_energy_frames: u8,
+    noise_floor_dbfs: f32,
 }
 
 impl VoiceGate {
@@ -199,6 +257,10 @@ impl VoiceGate {
             ptt_pressed: false,
             ptt_released_at_ms: None,
             vad_last_active_ms: None,
+            vad_gate_open: false,
+            vad_onset_frames: 0,
+            vad_high_energy_frames: 0,
+            noise_floor_dbfs: VAD_INITIAL_NOISE_FLOOR_DBFS,
         }
     }
 
@@ -207,10 +269,40 @@ impl VoiceGate {
         self.mode
     }
 
+    /// Current asymmetric background noise-floor estimate in dBFS.
+    #[inline]
+    pub const fn noise_floor_dbfs(&self) -> f32 {
+        self.noise_floor_dbfs
+    }
+
+    /// Active VAD threshold in dBFS (adaptive `clamp(noise_floor + 10, -55, -24)` when Auto
+    /// Sensitivity is enabled, or the configured manual `threshold_dbfs`).
+    #[inline]
+    pub fn effective_threshold_dbfs(&self) -> f32 {
+        match self.mode {
+            VoiceInputMode::VoiceActivity {
+                threshold_dbfs,
+                auto_sensitivity,
+                ..
+            } => {
+                if auto_sensitivity {
+                    (self.noise_floor_dbfs + VAD_AUTO_SENSITIVITY_MARGIN_DB)
+                        .clamp(VAD_AUTO_THRESHOLD_MIN_DBFS, VAD_AUTO_THRESHOLD_MAX_DBFS)
+                } else {
+                    threshold_dbfs
+                }
+            }
+            _ => DEFAULT_VAD_THRESHOLD_DBFS,
+        }
+    }
+
     pub fn set_mode(&mut self, mode: VoiceInputMode) {
         self.mode = mode;
         if !matches!(mode, VoiceInputMode::VoiceActivity { .. }) {
             self.vad_last_active_ms = None;
+            self.vad_gate_open = false;
+            self.vad_onset_frames = 0;
+            self.vad_high_energy_frames = 0;
         }
         if !matches!(mode, VoiceInputMode::PushToTalk { .. }) {
             self.ptt_pressed = false;
@@ -234,8 +326,7 @@ impl VoiceGate {
         }
     }
 
-    /// Evaluates live RMS level via `ratrix_media::audio::compute_audio_level` and returns
-    /// whether the frame should be transmitted over LiveKit (respecting local mute/deafen).
+    /// Evaluates live RMS level without neural VAD probability (RNNoise-off fallback).
     pub fn evaluate(
         &mut self,
         samples: &[f32],
@@ -243,9 +334,60 @@ impl VoiceGate {
         local_muted: bool,
         local_deafened: bool,
     ) -> VoiceGateDecision {
+        self.evaluate_with_vad(samples, None, now_ms, local_muted, local_deafened)
+    }
+
+    /// Evaluates live RMS level + optional RNNoise neural `vad_prob` (`0.0..=1.0`) and returns
+    /// whether the frame should be transmitted over LiveKit (respecting local mute/deafen).
+    pub fn evaluate_with_vad(
+        &mut self,
+        samples: &[f32],
+        vad_prob: Option<f32>,
+        now_ms: u64,
+        local_muted: bool,
+        local_deafened: bool,
+    ) -> VoiceGateDecision {
         let level = compute_audio_level(samples);
+        let vad_prob = vad_prob
+            .filter(|p| p.is_finite())
+            .map(|p| p.clamp(0.0, 1.0));
+
+        // Update asymmetric background noise-floor EMA while live audio is present.
+        if matches!(self.mode, VoiceInputMode::VoiceActivity { .. })
+            && level.rms_dbfs > SILENCE_DBFS + 0.5
+        {
+            let target_floor = level
+                .rms_dbfs
+                .clamp(VAD_NOISE_FLOOR_MIN_DBFS, VAD_NOISE_FLOOR_MAX_DBFS);
+            if target_floor < self.noise_floor_dbfs {
+                // Fast drop toward quieter room floor.
+                self.noise_floor_dbfs +=
+                    VAD_NOISE_FLOOR_FAST_DROP_ALPHA * (target_floor - self.noise_floor_dbfs);
+            } else {
+                // Slow climb only on non-speech / low neural VAD frames.
+                let is_non_speech = match vad_prob {
+                    Some(p) => p < VAD_NEURAL_NON_SPEECH_MAX_PROB,
+                    None => !self.vad_gate_open || level.rms_dbfs < -28.0,
+                };
+                if is_non_speech {
+                    let alpha = if vad_prob.is_some() {
+                        VAD_NOISE_FLOOR_SLOW_CLIMB_ALPHA_NEURAL
+                    } else {
+                        VAD_NOISE_FLOOR_SLOW_CLIMB_ALPHA_FALLBACK
+                    };
+                    self.noise_floor_dbfs += alpha * (target_floor - self.noise_floor_dbfs);
+                }
+            }
+            self.noise_floor_dbfs = self
+                .noise_floor_dbfs
+                .clamp(VAD_NOISE_FLOOR_MIN_DBFS, VAD_NOISE_FLOOR_MAX_DBFS);
+        }
 
         if local_muted || local_deafened {
+            self.vad_gate_open = false;
+            self.vad_onset_frames = 0;
+            self.vad_high_energy_frames = 0;
+            self.vad_last_active_ms = None;
             return VoiceGateDecision {
                 level,
                 transmit: false,
@@ -257,14 +399,71 @@ impl VoiceGate {
             VoiceInputMode::VoiceActivity {
                 threshold_dbfs,
                 holdover_ms,
+                auto_sensitivity,
             } => {
-                if level.rms_dbfs >= threshold_dbfs {
-                    self.vad_last_active_ms = Some(now_ms);
-                    true
-                } else if let Some(last_active) = self.vad_last_active_ms {
-                    now_ms.saturating_sub(last_active) <= u64::from(holdover_ms)
+                let effective_threshold = if auto_sensitivity {
+                    (self.noise_floor_dbfs + VAD_AUTO_SENSITIVITY_MARGIN_DB)
+                        .clamp(VAD_AUTO_THRESHOLD_MIN_DBFS, VAD_AUTO_THRESHOLD_MAX_DBFS)
                 } else {
-                    false
+                    threshold_dbfs
+                };
+
+                if level.rms_dbfs >= effective_threshold + VAD_HIGH_ENERGY_OVERRIDE_DB {
+                    self.vad_high_energy_frames = self.vad_high_energy_frames.saturating_add(1);
+                } else {
+                    self.vad_high_energy_frames = 0;
+                }
+                let high_energy_override =
+                    self.vad_high_energy_frames >= VAD_HIGH_ENERGY_OVERRIDE_FRAMES;
+
+                if !self.vad_gate_open {
+                    let onset_qualifies = match vad_prob {
+                        Some(p) => {
+                            level.rms_dbfs >= effective_threshold
+                                && (p >= VAD_NEURAL_OPEN_PROB || high_energy_override)
+                        }
+                        None => level.rms_dbfs >= effective_threshold,
+                    };
+                    if onset_qualifies {
+                        self.vad_onset_frames = self.vad_onset_frames.saturating_add(1);
+                    } else {
+                        self.vad_onset_frames = 0;
+                    }
+                    if self.vad_onset_frames >= VAD_ONSET_CONFIRM_FRAMES
+                        || (vad_prob.is_some() && high_energy_override)
+                    {
+                        self.vad_gate_open = true;
+                        self.vad_last_active_ms = Some(now_ms);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    let hold_qualifies = match vad_prob {
+                        Some(p) => {
+                            (level.rms_dbfs >= effective_threshold - VAD_HOLD_HYSTERESIS_DB
+                                && p >= VAD_NEURAL_HOLD_PROB)
+                                || high_energy_override
+                        }
+                        None => level.rms_dbfs >= effective_threshold - VAD_HOLD_HYSTERESIS_DB,
+                    };
+                    if hold_qualifies {
+                        self.vad_last_active_ms = Some(now_ms);
+                        true
+                    } else if let Some(last_active) = self.vad_last_active_ms {
+                        if now_ms.saturating_sub(last_active) <= u64::from(holdover_ms) {
+                            true
+                        } else {
+                            self.vad_gate_open = false;
+                            self.vad_onset_frames = 0;
+                            self.vad_last_active_ms = None;
+                            false
+                        }
+                    } else {
+                        self.vad_gate_open = false;
+                        self.vad_onset_frames = 0;
+                        false
+                    }
                 }
             }
             VoiceInputMode::PushToTalk { release_delay_ms } => {
@@ -280,6 +479,175 @@ impl VoiceGate {
 
         VoiceGateDecision { level, transmit }
     }
+}
+
+/// Pre-allocated fixed 2-frame (`20 ms`) pre-roll ring buffer and `5 ms` cosine fade-in/fade-out
+/// processor for clickless microphone gating in `spawn_mic_gate_pump`.
+#[derive(Debug, Clone)]
+pub struct SmoothGateProcessor {
+    pre_roll: [Vec<f32>; VAD_PRE_ROLL_FRAMES],
+    pre_roll_ts: [u64; VAD_PRE_ROLL_FRAMES],
+    head: usize,
+    len: usize,
+    was_open: bool,
+    fade_samples: usize,
+}
+
+impl Default for SmoothGateProcessor {
+    fn default() -> Self {
+        Self::new_48khz()
+    }
+}
+
+impl SmoothGateProcessor {
+    pub fn new(sample_rate_hz: u32) -> Self {
+        let sr = if sample_rate_hz == 0 {
+            CANONICAL_AUDIO_SAMPLE_RATE_HZ
+        } else {
+            sample_rate_hz
+        };
+        let frame_cap = (sr as usize / 100).max(480);
+        let fade_samples = ((sr as f32 * VAD_GATE_FADE_MS * 0.001).round() as usize).max(16);
+        Self {
+            pre_roll: [Vec::with_capacity(frame_cap), Vec::with_capacity(frame_cap)],
+            pre_roll_ts: [0; VAD_PRE_ROLL_FRAMES],
+            head: 0,
+            len: 0,
+            was_open: false,
+            fade_samples,
+        }
+    }
+
+    #[inline]
+    pub fn new_48khz() -> Self {
+        Self::new(CANONICAL_AUDIO_SAMPLE_RATE_HZ)
+    }
+
+    #[inline]
+    pub const fn fade_samples(&self) -> usize {
+        self.fade_samples
+    }
+
+    pub fn reset(&mut self) {
+        self.head = 0;
+        self.len = 0;
+        self.was_open = false;
+    }
+
+    /// Processes one captured frame into `out` (reusing `out`'s buffer with zero steady-state
+    /// heap allocations) and returns the timestamp associated with the emitted frame.
+    ///
+    /// When `use_pre_roll` is `true` (VAD mode), maintains a fixed 2-frame (`20 ms`) pre-roll FIFO
+    /// so confirmed speech preserves leading consonants; applies a `5 ms` cosine fade-in on
+    /// `closed -> open` and a `5 ms` cosine fade-out on `open -> closed`.
+    pub fn process_into(
+        &mut self,
+        input: &[f32],
+        timestamp_us: u64,
+        gate_open: bool,
+        use_pre_roll: bool,
+        out: &mut Vec<f32>,
+    ) -> u64 {
+        let prev_open = self.was_open;
+        self.was_open = gate_open;
+
+        if !use_pre_roll {
+            self.head = 0;
+            self.len = 0;
+            out.clear();
+            if gate_open {
+                out.extend_from_slice(input);
+                if !prev_open {
+                    apply_cosine_fade_in(out, self.fade_samples);
+                }
+            } else if prev_open {
+                out.extend_from_slice(input);
+                apply_cosine_fade_out(out, self.fade_samples);
+            } else {
+                out.resize(input.len(), 0.0);
+            }
+            return timestamp_us;
+        }
+
+        if self.len < VAD_PRE_ROLL_FRAMES {
+            let tail = (self.head + self.len) % VAD_PRE_ROLL_FRAMES;
+            self.pre_roll[tail].clear();
+            self.pre_roll[tail].extend_from_slice(input);
+            self.pre_roll_ts[tail] = timestamp_us;
+            self.len += 1;
+
+            if gate_open || prev_open {
+                let slot = self.head;
+                out.clear();
+                out.extend_from_slice(&self.pre_roll[slot]);
+                let out_ts = self.pre_roll_ts[slot];
+                self.head = (self.head + 1) % VAD_PRE_ROLL_FRAMES;
+                self.len -= 1;
+                if gate_open && !prev_open {
+                    apply_cosine_fade_in(out, self.fade_samples);
+                } else if !gate_open && prev_open {
+                    apply_cosine_fade_out(out, self.fade_samples);
+                }
+                return out_ts;
+            }
+            out.clear();
+            out.resize(input.len(), 0.0);
+            return timestamp_us;
+        }
+
+        // Steady-state 2-frame pre-roll FIFO: pop oldest slot and overwrite with current frame.
+        let slot = self.head;
+        let out_ts = self.pre_roll_ts[slot];
+        out.clear();
+        if gate_open || prev_open {
+            out.extend_from_slice(&self.pre_roll[slot]);
+            if gate_open && !prev_open {
+                apply_cosine_fade_in(out, self.fade_samples);
+            } else if !gate_open && prev_open {
+                apply_cosine_fade_out(out, self.fade_samples);
+            }
+        } else {
+            out.resize(input.len(), 0.0);
+        }
+
+        self.pre_roll[slot].clear();
+        self.pre_roll[slot].extend_from_slice(input);
+        self.pre_roll_ts[slot] = timestamp_us;
+        self.head = (self.head + 1) % VAD_PRE_ROLL_FRAMES;
+
+        if gate_open || prev_open {
+            out_ts
+        } else {
+            timestamp_us
+        }
+    }
+}
+
+#[inline]
+fn apply_cosine_fade_in(samples: &mut [f32], fade_samples: usize) {
+    let n = fade_samples.min(samples.len());
+    if n == 0 {
+        return;
+    }
+    let denom = n as f32;
+    for (i, s) in samples[..n].iter_mut().enumerate() {
+        let w = 0.5 - 0.5 * (std::f32::consts::PI * (i as f32) / denom).cos();
+        *s *= w;
+    }
+}
+
+#[inline]
+fn apply_cosine_fade_out(samples: &mut [f32], fade_samples: usize) {
+    let n = fade_samples.min(samples.len());
+    if n == 0 {
+        return;
+    }
+    let denom = n as f32;
+    for (i, s) in samples[..n].iter_mut().enumerate() {
+        let w = 0.5 + 0.5 * (std::f32::consts::PI * (i as f32) / denom).cos();
+        *s *= w;
+    }
+    samples[n..].fill(0.0);
 }
 
 /// Ephemeral LiveKit data-channel topic carrying in-call microphone test state (`testing_mic`).
@@ -348,6 +716,7 @@ mod tests {
         let mut gate = VoiceGate::new(VoiceInputMode::VoiceActivity {
             threshold_dbfs: -30.0,
             holdover_ms: 200,
+            auto_sensitivity: false,
         });
 
         let quiet = vec![0.001_f32; 480]; // ~ -60 dBFS
@@ -357,6 +726,12 @@ mod tests {
         assert!(!d0.transmit);
         assert!(d0.level.rms_dbfs < -30.0);
 
+        // Single 10 ms loud frame does NOT open the gate (onset requires 2 consecutive frames = 20 ms).
+        let d_onset1 = gate.evaluate(&loud, 190, false, false);
+        assert!(!d_onset1.transmit);
+        assert!(d_onset1.level.rms_dbfs > -30.0);
+
+        // Second consecutive loud frame confirms speech and opens the gate.
         let d1 = gate.evaluate(&loud, 200, false, false);
         assert!(d1.transmit);
         assert!(d1.level.rms_dbfs > -30.0);
@@ -373,6 +748,174 @@ mod tests {
         let d4 = gate.evaluate(&loud, 500, true, false);
         assert!(!d4.transmit);
         assert!(d4.level.rms_dbfs > -20.0);
+    }
+
+    #[test]
+    fn vad_rejects_single_frame_door_slam_preserves_preroll_and_smooth_fades() {
+        let mut gate = VoiceGate::new(VoiceInputMode::VoiceActivity {
+            threshold_dbfs: -35.0,
+            holdover_ms: 250,
+            auto_sensitivity: false,
+        });
+        let mut smooth = SmoothGateProcessor::new_48khz();
+        let mut out = Vec::with_capacity(480);
+
+        let quiet = vec![0.001_f32; 480]; // -60 dBFS
+        let door_slam = vec![0.8_f32; 480]; // -2 dBFS single 10 ms slam
+
+        // 1. Single 10 ms door slam (both with and without neural VAD) MUST NOT open the gate.
+        assert!(!gate.evaluate(&quiet, 0, false, false).transmit);
+        assert!(!gate.evaluate(&door_slam, 10, false, false).transmit);
+        assert!(!gate.evaluate(&quiet, 20, false, false).transmit);
+        assert!(
+            !gate
+                .evaluate_with_vad(&door_slam, Some(0.95), 30, false, false)
+                .transmit
+        );
+        assert!(
+            !gate
+                .evaluate_with_vad(&quiet, Some(0.05), 40, false, false)
+                .transmit
+        );
+
+        // 2. Hybrid neural gating: loud non-speech (< 0.45 prob) rejected unless sustained >= 40 ms (+8 dB).
+        let medium_clack = vec![0.05_f32; 480]; // ~ -26 dBFS (> -35, but +9 dB -> let's test +3 dB below override)
+        let non_speech_above_thresh = vec![0.03_f32; 480]; // ~ -30.5 dBFS (above -35, below -27 override)
+        for i in 0..6u64 {
+            assert!(
+                !gate
+                    .evaluate_with_vad(
+                        &non_speech_above_thresh,
+                        Some(0.10),
+                        100 + i * 10,
+                        false,
+                        false
+                    )
+                    .transmit,
+                "low neural vad_prob below +8 dB override must not open gate"
+            );
+        }
+        // Sustained >= 40 ms (4 frames) loud laughter/shouting (+8 dB override) opens even with low vad_prob.
+        let mut opened_override = false;
+        for i in 0..4u64 {
+            let d = gate.evaluate_with_vad(&medium_clack, Some(0.10), 200 + i * 10, false, false);
+            if i < 3 {
+                assert!(!d.transmit);
+            } else {
+                opened_override = d.transmit;
+            }
+        }
+        assert!(opened_override, "40 ms high-energy override must open gate");
+
+        // 3. Clean >= 20 ms speech opens gate, preserves 2-frame pre-roll (leading consonant),
+        //    and applies smooth 5 ms cosine fade-in on open and fade-out on close.
+        let mut gate2 = VoiceGate::new(VoiceInputMode::VoiceActivity {
+            threshold_dbfs: -35.0,
+            holdover_ms: 20,
+            auto_sensitivity: false,
+        });
+        let ambient = vec![0.002_f32; 480];
+        let consonant = vec![0.20_f32; 480]; // Frame A (leading consonant, onset 1)
+        let vowel = vec![0.30_f32; 480]; // Frame B (vowel, onset 2 -> opens gate)
+        let speech_cont = vec![0.25_f32; 480]; // Frame C
+
+        // Seed pre-roll with ambient frame.
+        let d_amb = gate2.evaluate_with_vad(&ambient, Some(0.05), 0, false, false);
+        assert!(!d_amb.transmit);
+        smooth.process_into(&ambient, 0, d_amb.transmit, true, &mut out);
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        // Onset frame 1 (consonant): gate still closed, consonant buffered in 2-frame pre-roll.
+        let d_cons = gate2.evaluate_with_vad(&consonant, Some(0.85), 10, false, false);
+        assert!(!d_cons.transmit);
+        smooth.process_into(&consonant, 10_000, d_cons.transmit, true, &mut out);
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        // Onset frame 2 (vowel): gate opens! Emits pre-rolled ambient frame with 5 ms cosine fade-in.
+        let d_vow = gate2.evaluate_with_vad(&vowel, Some(0.90), 20, false, false);
+        assert!(d_vow.transmit);
+        let ts_open = smooth.process_into(&vowel, 20_000, d_vow.transmit, true, &mut out);
+        assert_eq!(ts_open, 0);
+        // Sample 0 of fade-in is 0.0; sample 240+ reaches full ambient amplitude (0.002).
+        assert!(out[0].abs() < 1e-6);
+        assert!((out[120] - 0.001).abs() < 1e-4);
+        assert!((out[300] - 0.002).abs() < 1e-5);
+
+        // Next tick: pre-rolled leading consonant (0.20) is emitted intact at full amplitude!
+        let d_cont = gate2.evaluate_with_vad(&speech_cont, Some(0.90), 30, false, false);
+        assert!(d_cont.transmit);
+        let ts_cons = smooth.process_into(&speech_cont, 30_000, d_cont.transmit, true, &mut out);
+        assert_eq!(ts_cons, 10_000);
+        assert!(
+            out.iter().all(|&s| (s - 0.20).abs() < 1e-6),
+            "leading consonant from pre-roll must be preserved intact"
+        );
+
+        // Holdover expires -> gate closes -> smooth 5 ms cosine fade-out (not hard jump to 0).
+        let _ = gate2.evaluate_with_vad(&ambient, Some(0.05), 40, false, false);
+        let _ = gate2.evaluate_with_vad(&ambient, Some(0.05), 50, false, false);
+        let d_close = gate2.evaluate_with_vad(&ambient, Some(0.05), 60, false, false);
+        assert!(!d_close.transmit);
+        smooth.process_into(&ambient, 60_000, d_close.transmit, true, &mut out);
+        // First sample is non-zero (continuous from open signal), midpoint is half, tail >= 240 is 0.0.
+        assert!(out[0] > 0.1, "fade-out must start smoothly, got {}", out[0]);
+        assert!(out[120] < out[0] * 0.6 && out[120] > out[0] * 0.4);
+        assert!(out[240..].iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn vad_auto_sensitivity_adapts_threshold_to_stationary_background_noise() {
+        let mut gate = VoiceGate::new(VoiceInputMode::VoiceActivity {
+            threshold_dbfs: -42.0,
+            holdover_ms: 250,
+            auto_sensitivity: true,
+        });
+        let initial_thresh = gate.effective_threshold_dbfs();
+        assert!((initial_thresh - (-42.0)).abs() < 0.5);
+
+        // Stationary -38 dBFS room fan noise (amp ≈ 0.0126) with low neural VAD probability.
+        let fan_noise = vec![0.0126_f32; 480];
+        for i in 0..300u64 {
+            let d = gate.evaluate_with_vad(&fan_noise, Some(0.05), i * 10, false, false);
+            assert!(
+                !d.transmit,
+                "stationary non-speech fan noise must stay gated"
+            );
+        }
+        let adapted_thresh = gate.effective_threshold_dbfs();
+        assert!(
+            adapted_thresh > -31.0 && adapted_thresh <= VAD_AUTO_THRESHOLD_MAX_DBFS,
+            "expected auto threshold to adapt above -38 dBFS noise floor (~ -28 dBFS), got {adapted_thresh:.2}"
+        );
+
+        // Normal speech (-18 dBFS, amp ≈ 0.126, high vad_prob) still opens cleanly on 2 frames.
+        let speech = vec![0.126_f32; 480];
+        assert!(
+            !gate
+                .evaluate_with_vad(&speech, Some(0.92), 3_010, false, false)
+                .transmit
+        );
+        assert!(
+            gate.evaluate_with_vad(&speech, Some(0.92), 3_020, false, false)
+                .transmit
+        );
+        // Speech must NOT drag noise floor upward.
+        let thresh_after_speech = gate.effective_threshold_dbfs();
+        assert!(
+            (thresh_after_speech - adapted_thresh).abs() < 0.2,
+            "speech frames must not raise noise floor: before={adapted_thresh:.2} after={thresh_after_speech:.2}"
+        );
+
+        // Dropping back to a quiet room (-60 dBFS) rapidly lowers threshold toward -55 dBFS floor.
+        let quiet = vec![0.001_f32; 480];
+        for i in 0..80u64 {
+            let _ = gate.evaluate_with_vad(&quiet, Some(0.02), 4_000 + i * 10, false, false);
+        }
+        let quiet_thresh = gate.effective_threshold_dbfs();
+        assert!(
+            (VAD_AUTO_THRESHOLD_MIN_DBFS..-46.0).contains(&quiet_thresh),
+            "expected fast drop toward quiet floor, got {quiet_thresh:.2}"
+        );
     }
 
     #[test]
@@ -404,6 +947,7 @@ mod tests {
         assert!(VoiceInputMode::VoiceActivity {
             threshold_dbfs: -42.0,
             holdover_ms: 250,
+            auto_sensitivity: true,
         }
         .validate()
         .is_ok());
@@ -412,6 +956,7 @@ mod tests {
             VoiceInputMode::VoiceActivity {
                 threshold_dbfs: f32::NAN,
                 holdover_ms: 250,
+                auto_sensitivity: false,
             }
             .validate(),
             Err(RtcValidationError::InvalidVadThreshold(_))
@@ -420,6 +965,7 @@ mod tests {
             VoiceInputMode::VoiceActivity {
                 threshold_dbfs: 2.5,
                 holdover_ms: 250,
+                auto_sensitivity: false,
             }
             .validate(),
             Err(RtcValidationError::InvalidVadThreshold(_))

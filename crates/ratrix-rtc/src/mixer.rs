@@ -21,11 +21,12 @@ pub const VOLUME_DEFAULT_EPSILON: f32 = 1e-4;
 /// Maximum number of persisted per-user volume overrides retained.
 pub const MAX_PARTICIPANT_VOLUME_OVERRIDES: usize = 512;
 
-/// Soft-knee peak limiter threshold before saturation.
-const LIMITER_THRESHOLD: f32 = 0.92;
+/// Soft-knee peak limiter threshold before saturation (~ `-2.0 dBFS`).
+const LIMITER_THRESHOLD: f32 = 0.794;
 
-/// Soft-knee peak limiter asymptotic ceiling (< 1.0 to avoid DAC wrap).
-const LIMITER_CEILING: f32 = 0.99;
+/// Soft-knee peak limiter asymptotic ceiling (`-1.0 dBFS` = `0.891`) so summed voice and
+/// screenshare tracks never clip harshly into the output DAC.
+const LIMITER_CEILING: f32 = 0.891;
 
 /// Distinguishes a participant's microphone track from their `SCREEN_SHARE_AUDIO` track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
