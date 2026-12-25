@@ -510,6 +510,7 @@ impl WgpuContext {
     ) -> wgpu::Instance {
         let backends = match backends {
             crate::backend_policy::BackendSet::Vulkan => wgpu::Backends::VULKAN,
+            crate::backend_policy::BackendSet::Gl => wgpu::Backends::GL,
             crate::backend_policy::BackendSet::VulkanAndGl => {
                 wgpu::Backends::VULKAN | wgpu::Backends::GL
             }
@@ -634,7 +635,8 @@ impl WgpuContext {
     /// 2. Compositor GPU match — the GPU the display server is rendering on
     /// 3. Device type (Discrete > Integrated > Other > Virtual > Cpu).
     ///    "Other" ranks above "Virtual" because OpenGL seems to count as "Other".
-    /// 4. Backend — prefer Vulkan/Metal/Dx12 over GL/etc.
+    /// 4. Backend — prefer Vulkan/Metal/Dx12 over GL/etc. for hardware adapters,
+    ///    and prefer GL (`llvmpipe`) over software Vulkan (`lavapipe`) for CPU adapters.
     #[cfg(not(target_family = "wasm"))]
     fn sort_adapters(
         adapters: &mut [wgpu::Adapter],
@@ -667,9 +669,16 @@ impl WgpuContext {
                 wgpu::DeviceType::VirtualGpu => 3,
                 wgpu::DeviceType::Cpu => 4,
             };
-            let backend_priority: u8 = match info.backend {
-                wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12 => 0,
-                _ => 1,
+            let backend_priority: u8 = if info.device_type == wgpu::DeviceType::Cpu {
+                match info.backend {
+                    wgpu::Backend::Gl => 0,
+                    _ => 1,
+                }
+            } else {
+                match info.backend {
+                    wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12 => 0,
+                    _ => 1,
+                }
             };
 
             (

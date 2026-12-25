@@ -5,9 +5,11 @@
 //! a GL context's worth of VRAM) even though the Vulkan adapter is the one selected.
 //!
 //! When `vulkan_first` is set (Linux), a Vulkan-only instance is tried first, rejecting CPU
-//! (software) adapters so that a VM with only lavapipe does not lose a hardware GL driver.
-//! If it yields no adapter, device or configurable surface, the unmodified upstream
-//! `VULKAN | GL` path runs as the fallback.
+//! (software) adapters so that a VM or headless X11/Xvfb environment does not pick `lavapipe`
+//! ahead of a hardware GL driver or `llvmpipe`. If it yields no usable hardware Vulkan adapter,
+//! a GL-only instance is tried next (avoiding a conflicting Vulkan XCB surface and preferring
+//! `llvmpipe` over broken `lavapipe` on Mesa Xvfb), with software Vulkan as a last resort when
+//! software adapters are allowed.
 //!
 //! Dependency-free on purpose: `tests/gpui_vendor_patches.rs` in the Ratrix workspace compiles
 //! this exact file to run the tests below, because this vendored crate is not a workspace member.
@@ -17,6 +19,8 @@
 pub(crate) enum BackendSet {
     /// `wgpu::Backends::VULKAN`: never initializes EGL.
     Vulkan,
+    /// `wgpu::Backends::GL`: GL/EGL only, avoiding a conflicting Vulkan surface.
+    Gl,
     /// `wgpu::Backends::VULKAN | wgpu::Backends::GL`: upstream's set.
     VulkanAndGl,
 }
@@ -35,18 +39,29 @@ pub(crate) fn surface_backend_attempts(
     vulkan_first: bool,
     reject_software: bool,
 ) -> Vec<BackendAttempt> {
-    let upstream = BackendAttempt {
-        backends: BackendSet::VulkanAndGl,
-        reject_software,
-    };
     if vulkan_first {
-        let vulkan = BackendAttempt {
-            backends: BackendSet::Vulkan,
-            reject_software: true,
-        };
-        vec![vulkan, upstream]
+        let mut attempts = vec![
+            BackendAttempt {
+                backends: BackendSet::Vulkan,
+                reject_software: true,
+            },
+            BackendAttempt {
+                backends: BackendSet::Gl,
+                reject_software,
+            },
+        ];
+        if !reject_software {
+            attempts.push(BackendAttempt {
+                backends: BackendSet::Vulkan,
+                reject_software: false,
+            });
+        }
+        attempts
     } else {
-        vec![upstream]
+        vec![BackendAttempt {
+            backends: BackendSet::VulkanAndGl,
+            reject_software,
+        }]
     }
 }
 
@@ -78,6 +93,18 @@ mod tests {
         backends: BackendSet::Vulkan,
         reject_software: true,
     };
+    const VULKAN_ANY: BackendAttempt = BackendAttempt {
+        backends: BackendSet::Vulkan,
+        reject_software: false,
+    };
+    const GL_HW_ONLY: BackendAttempt = BackendAttempt {
+        backends: BackendSet::Gl,
+        reject_software: true,
+    };
+    const GL_ANY: BackendAttempt = BackendAttempt {
+        backends: BackendSet::Gl,
+        reject_software: false,
+    };
 
     fn upstream(reject_software: bool) -> BackendAttempt {
         BackendAttempt {
@@ -87,10 +114,10 @@ mod tests {
     }
 
     #[test]
-    fn vulkan_first_tries_hardware_vulkan_then_the_upstream_path() {
+    fn vulkan_first_tries_hardware_vulkan_then_gl_then_software_vulkan() {
         assert_eq!(
             surface_backend_attempts(true, false),
-            [VULKAN_HW_ONLY, upstream(false)]
+            [VULKAN_HW_ONLY, GL_ANY, VULKAN_ANY]
         );
     }
 
@@ -98,7 +125,7 @@ mod tests {
     fn recovery_rejects_software_on_every_attempt() {
         assert_eq!(
             surface_backend_attempts(true, true),
-            [VULKAN_HW_ONLY, upstream(true)]
+            [VULKAN_HW_ONLY, GL_HW_ONLY]
         );
     }
 
@@ -126,23 +153,53 @@ mod tests {
     }
 
     #[test]
-    fn unusable_vulkan_falls_back_to_the_upstream_path() {
+    fn missing_hardware_vulkan_falls_back_to_gl_before_software_vulkan() {
         let mut tried = Vec::new();
         let mut fallbacks = Vec::new();
         let result = first_usable(
             &surface_backend_attempts(true, false),
             |a| {
                 tried.push(a);
-                match a.backends {
-                    BackendSet::Vulkan => Err("no Vulkan adapter"),
-                    BackendSet::VulkanAndGl => Ok("gl"),
+                match a {
+                    VULKAN_HW_ONLY => Err("no hardware Vulkan adapter"),
+                    GL_ANY => Ok("llvmpipe"),
+                    VULKAN_ANY => Ok("lavapipe"),
+                    other => panic!("unexpected attempt: {other:?}"),
                 }
             },
-            |a, e: &&str| fallbacks.push((a.backends, *e)),
+            |a, e: &&str| fallbacks.push((a, *e)),
         );
-        assert_eq!(result, Ok("gl"));
-        assert_eq!(tried, [VULKAN_HW_ONLY, upstream(false)]);
-        assert_eq!(fallbacks, [(BackendSet::Vulkan, "no Vulkan adapter")]);
+        assert_eq!(result, Ok("llvmpipe"));
+        assert_eq!(tried, [VULKAN_HW_ONLY, GL_ANY]);
+        assert_eq!(fallbacks, [(VULKAN_HW_ONLY, "no hardware Vulkan adapter")]);
+    }
+
+    #[test]
+    fn missing_hardware_vulkan_and_gl_falls_back_to_software_vulkan() {
+        let mut tried = Vec::new();
+        let mut fallbacks = Vec::new();
+        let result = first_usable(
+            &surface_backend_attempts(true, false),
+            |a| {
+                tried.push(a);
+                match a {
+                    VULKAN_HW_ONLY => Err("no hardware Vulkan adapter"),
+                    GL_ANY => Err("no GL/EGL adapter"),
+                    VULKAN_ANY => Ok("lavapipe"),
+                    other => panic!("unexpected attempt: {other:?}"),
+                }
+            },
+            |a, e: &&str| fallbacks.push((a, *e)),
+        );
+        assert_eq!(result, Ok("lavapipe"));
+        assert_eq!(tried, [VULKAN_HW_ONLY, GL_ANY, VULKAN_ANY]);
+        assert_eq!(
+            fallbacks,
+            [
+                (VULKAN_HW_ONLY, "no hardware Vulkan adapter"),
+                (GL_ANY, "no GL/EGL adapter"),
+            ]
+        );
     }
 
     #[test]
@@ -150,10 +207,18 @@ mod tests {
         let mut fallbacks = 0;
         let result: Result<(), String> = first_usable(
             &surface_backend_attempts(true, false),
-            |a| Err(format!("{:?} failed", a.backends)),
+            |a| {
+                Err(format!(
+                    "{:?}(reject_software={}) failed",
+                    a.backends, a.reject_software
+                ))
+            },
             |_, _| fallbacks += 1,
         );
-        assert_eq!(result, Err("VulkanAndGl failed".to_owned()));
-        assert_eq!(fallbacks, 1, "the final failure is returned, not reported");
+        assert_eq!(
+            result,
+            Err("Vulkan(reject_software=false) failed".to_owned())
+        );
+        assert_eq!(fallbacks, 2, "the final failure is returned, not reported");
     }
 }
