@@ -127,6 +127,7 @@ use crate::{
         TimelineScrollAnchorAction, TimelineSyncOp,
     },
     typing_idle::{TypingIdleStep, TypingIdleTimer},
+    viewport_report::RemoteViewportAggregator,
     views::{
         account_settings::{validate_ignore_user_input, AccountSettingsState},
         call_stage::{
@@ -1421,6 +1422,11 @@ struct ForegroundCoordinator {
     update_bridge: Option<UpdateUiBridge>,
     /// Main-thread tray (Windows) or forwarding stub (Linux); dropped on the foreground thread.
     tray: ForegroundTraySlot,
+    /// Aggregates per-stream visibility and quantized (64 px) rendered dimensions across main
+    /// `VideoViewport` and `StreamPopoutView` with a 300 ms debounce before notifying LiveKit.
+    viewport_aggregator: RemoteViewportAggregator,
+    viewport_debounce_generation: u64,
+    viewport_debounce_task: Option<gpui::Task<()>>,
 }
 
 /// Optional window dimensions and initial presentation overrides for [`run_app_with_options`].
@@ -1909,7 +1915,9 @@ impl RatrixShell {
             cx.new(|cx| MonoTextInput::new_multiline("Edit message...", false, cx));
         let reaction_picker_filter =
             cx.new(|cx| MonoTextInput::new("Filter reactions or :shortcode:...", false, true, cx));
-        let video_viewport = cx.new(|_| VideoViewport::new());
+        let video_viewport = cx.new(|_| {
+            VideoViewport::new().with_bounds_reporter(Arc::new(report_main_viewport_bounds))
+        });
 
         let composer_input = cx.new(|cx| {
             MonoTextInput::new_multiline("Message room...", false, cx)
@@ -2632,8 +2640,11 @@ impl RatrixShell {
                     video_viewport.update(cx, |vp, cx| {
                         vp.attach_stream(key.clone(), rx.clone(), Some(window), cx);
                     });
+                    report_main_viewport_visibility(Some(key.clone()), true, cx);
                 }
             }
+        } else {
+            report_main_viewport_visibility(None, false, cx);
         }
 
         let initial_modal = if should_show_dual_gpu_modal(
@@ -2990,6 +3001,7 @@ impl RatrixShell {
         self.video_viewport.update(cx, |vp, cx| {
             vp.clear_stream(window, cx);
         });
+        report_main_viewport_visibility(None, false, cx);
         self.active_video_stream = None;
         self.available_video_streams.clear();
         self.local_preview.on_detached();
@@ -4735,6 +4747,17 @@ impl RatrixShell {
         cx.notify();
     }
 
+    fn report_main_viewport_state(&self, cx: &mut App) {
+        let main_remote_key = self
+            .video_viewport
+            .read(cx)
+            .active_stream_key()
+            .filter(|k| !is_local_preview_stream_key(k))
+            .cloned();
+        let visible = !self.main_window_hidden && main_remote_key.is_some();
+        report_main_viewport_visibility(main_remote_key, visible, cx);
+    }
+
     fn attach_or_clear_viewport_for_visibility(
         &mut self,
         key: (String, String),
@@ -4746,6 +4769,7 @@ impl RatrixShell {
             self.video_viewport.update(cx, |vp, cx| {
                 vp.clear_stream(Some(window), cx);
             });
+            self.report_main_viewport_state(cx);
             return;
         }
         if self.is_call_stage_currently_visible() {
@@ -4757,6 +4781,7 @@ impl RatrixShell {
                 vp.clear_stream(Some(window), cx);
             });
         }
+        self.report_main_viewport_state(cx);
     }
 
     pub fn select_video_stream(
@@ -4851,6 +4876,7 @@ impl RatrixShell {
                 }
             }
             self.sync_local_preview_backend_flag();
+            self.report_main_viewport_state(cx);
             return;
         }
 
@@ -4866,10 +4892,12 @@ impl RatrixShell {
                     });
                 }
                 self.sync_local_preview_backend_flag();
+                self.report_main_viewport_state(cx);
                 return;
             }
             if is_local_preview_stream_key(&key) && !self.local_preview.watching {
                 self.sync_local_preview_backend_flag();
+                self.report_main_viewport_state(cx);
                 return;
             }
             let already_attached = self.video_viewport.read(cx).active_stream_key() == Some(&key);
@@ -4885,6 +4913,7 @@ impl RatrixShell {
             }
         }
         self.sync_local_preview_backend_flag();
+        self.report_main_viewport_state(cx);
     }
 
     pub fn set_call_stage_expanded(
@@ -5272,6 +5301,7 @@ impl RatrixShell {
                     vp.attach_stream(key.clone(), frames, Some(window), cx);
                 });
                 self.sync_local_preview_backend_flag();
+                self.report_main_viewport_state(cx);
             }
             RemoteVideoAttachAction::DeferPoppedOut
             | RemoteVideoAttachAction::DeferWindowHidden
@@ -5399,6 +5429,7 @@ impl RatrixShell {
             "UI remote video track detach decision"
         );
         self.sync_local_preview_backend_flag();
+        self.report_main_viewport_state(cx);
         cx.notify();
     }
 
@@ -10958,6 +10989,123 @@ fn sync_coordinator_ringtone(coord: &mut ForegroundCoordinator) {
     }
 }
 
+/// Schedules (or cancels) the foreground 300 ms debounce timer for outgoing remote video
+/// viewport visibility and dimension updates.
+fn schedule_remote_viewport_debounce(cx: &mut App) {
+    if !cx.has_global::<ForegroundCoordinator>() {
+        return;
+    }
+    let next_deadline = cx
+        .global::<ForegroundCoordinator>()
+        .viewport_aggregator
+        .next_deadline();
+    let Some(deadline) = next_deadline else {
+        cx.global_mut::<ForegroundCoordinator>()
+            .viewport_debounce_task = None;
+        return;
+    };
+    let delay = deadline.saturating_duration_since(Instant::now());
+    let gen = {
+        let coord = cx.global_mut::<ForegroundCoordinator>();
+        coord.viewport_debounce_generation = coord.viewport_debounce_generation.wrapping_add(1);
+        coord.viewport_debounce_generation
+    };
+    let bg = cx.background_executor().clone();
+    let task = cx.spawn(async move |cx: &mut AsyncApp| {
+        if !delay.is_zero() {
+            bg.timer(delay).await;
+        }
+        cx.update(|cx| {
+            flush_due_remote_viewport_updates(gen, cx);
+        });
+    });
+    cx.global_mut::<ForegroundCoordinator>()
+        .viewport_debounce_task = Some(task);
+}
+
+fn flush_due_remote_viewport_updates(expected_gen: u64, cx: &mut App) {
+    if !cx.has_global::<ForegroundCoordinator>() {
+        return;
+    }
+    let (updates, rtc_bridge) = {
+        let coord = cx.global_mut::<ForegroundCoordinator>();
+        if coord.viewport_debounce_generation != expected_gen {
+            return;
+        }
+        coord.viewport_debounce_task = None;
+        let updates = coord.viewport_aggregator.flush_due(Instant::now());
+        (updates, coord.rtc_bridge.clone())
+    };
+    for update in updates {
+        rtc_bridge.send(RtcViewCommand::UpdateRemoteVideoViewport {
+            participant_id: update.participant_id,
+            track_id: update.track_id,
+            visible: update.visible,
+            width: update.width,
+            height: update.height,
+        });
+    }
+    schedule_remote_viewport_debounce(cx);
+}
+
+fn report_main_viewport_visibility(
+    stream_key: Option<(String, String)>,
+    visible: bool,
+    cx: &mut App,
+) {
+    if !cx.has_global::<ForegroundCoordinator>() {
+        return;
+    }
+    cx.global_mut::<ForegroundCoordinator>()
+        .viewport_aggregator
+        .set_main_visibility(stream_key, visible, Instant::now());
+    schedule_remote_viewport_debounce(cx);
+}
+
+fn report_main_viewport_bounds(
+    stream_key: (String, String),
+    width: u32,
+    height: u32,
+    cx: &mut App,
+) {
+    if !cx.has_global::<ForegroundCoordinator>() {
+        return;
+    }
+    cx.global_mut::<ForegroundCoordinator>()
+        .viewport_aggregator
+        .set_main_bounds(&stream_key, width, height, Instant::now());
+    schedule_remote_viewport_debounce(cx);
+}
+
+fn report_popout_viewport_visibility(
+    stream_key: Option<(String, String)>,
+    visible: bool,
+    cx: &mut App,
+) {
+    if !cx.has_global::<ForegroundCoordinator>() {
+        return;
+    }
+    cx.global_mut::<ForegroundCoordinator>()
+        .viewport_aggregator
+        .set_popout_visibility(stream_key, visible, Instant::now());
+    schedule_remote_viewport_debounce(cx);
+}
+
+fn report_popout_viewport_bounds(
+    stream_key: (String, String),
+    width: u32,
+    height: u32,
+    cx: &mut App,
+) {
+    if !cx.has_global::<ForegroundCoordinator>() {
+        return;
+    }
+    cx.global_mut::<ForegroundCoordinator>()
+        .viewport_aggregator
+        .set_popout_bounds(&stream_key, width, height, Instant::now());
+    schedule_remote_viewport_debounce(cx);
+}
+
 /// Closes the active pop-out screenshare window without triggering automatic dock-back or app quit.
 pub(crate) fn close_popout_window_internally(cx: &mut App) -> Option<(String, String)> {
     if !cx.has_global::<ForegroundCoordinator>() {
@@ -10973,6 +11121,7 @@ pub(crate) fn close_popout_window_internally(cx: &mut App) -> Option<(String, St
         coord.maybe_emit_perf_state();
         (handle, key)
     };
+    report_popout_viewport_visibility(None, false, cx);
     if let Some(handle) = handle {
         let _ = handle.update(cx, |view, window, cx| {
             view.clear_gpu_resources(Some(window), cx);
@@ -11029,6 +11178,9 @@ fn unsubscribe_remote_stream_without_main(
         .attached_video_streams
         .remove(&(pid.clone(), tid.clone()));
     coord
+        .viewport_aggregator
+        .untrack_stream(&(pid.clone(), tid.clone()));
+    coord
         .rtc_bridge
         .send(RtcViewCommand::SetRemoteScreenshareWatching {
             participant_id: pid,
@@ -11036,6 +11188,7 @@ fn unsubscribe_remote_stream_without_main(
             subscribed: false,
         });
     coord.maybe_emit_perf_state();
+    schedule_remote_viewport_debounce(cx);
 }
 
 /// Unified pre-close preparation for hiding the main window to the system tray (used by both
@@ -11206,6 +11359,7 @@ fn open_or_replace_stream_popout(key: (String, String), display_name: String, cx
 
     let key_for_build = key.clone();
     let open_task = cx.open_window(window_options, move |window, cx| {
+        let key_for_vis = key_for_build.clone();
         let view = cx.new(|cx| {
             StreamPopoutView::new(
                 key_for_build.clone(),
@@ -11215,10 +11369,23 @@ fn open_or_replace_stream_popout(key: (String, String), display_name: String, cx
                 rtc_bridge,
                 always_on_top_support,
                 always_on_top_fn,
+                Some(Arc::new(report_popout_viewport_bounds)),
                 window,
                 cx,
             )
         });
+        let popout_vis_sub = window.observe_window_visibility(move |visibility, _window, cx| {
+            let visible = visibility == WindowVisibility::Visible;
+            report_popout_viewport_visibility(Some(key_for_vis.clone()), visible, cx);
+        });
+        view.update(cx, |v, _| {
+            v._subscriptions.push(popout_vis_sub);
+        });
+        report_popout_viewport_visibility(
+            Some(key_for_build),
+            window.visibility() == WindowVisibility::Visible,
+            cx,
+        );
         let weak_view = view.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             if let Some(ent) = weak_view.upgrade() {
@@ -11733,6 +11900,12 @@ pub fn run_app_with_updater(
         let rtc_evt_rx = rtc_bridge.evt_rx.clone();
         let update_evt_rx = update_bridge.as_ref().map(|b| b.evt_rx.clone());
 
+        let mut initial_viewport_aggregator = RemoteViewportAggregator::default();
+        let now_init = Instant::now();
+        for key in options.initial_video_streams.keys() {
+            initial_viewport_aggregator.track_stream(key.clone(), now_init);
+        }
+
         cx.set_global(ForegroundCoordinator {
             latest_state: Arc::new(initial_state),
             latest_rtc_state: Arc::new(initial_rtc_state),
@@ -11769,6 +11942,9 @@ pub fn run_app_with_updater(
             update_status: initial_update_status.unwrap_or_default(),
             update_bridge,
             tray,
+            viewport_aggregator: initial_viewport_aggregator,
+            viewport_debounce_generation: 0,
+            viewport_debounce_task: None,
         });
         cx.global_mut::<ForegroundCoordinator>()
             .maybe_emit_perf_state();
@@ -11866,6 +12042,8 @@ pub fn run_app_with_updater(
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
                                 if matches!(next_state.auth, AuthState::LoggedOut) {
                                     coord.attached_video_streams.clear();
+                                    coord.viewport_aggregator.clear();
+                                    coord.viewport_debounce_task = None;
                                     coord.outgoing_ringing_room_id = None;
                                     coord.popped_out_stream_key = None;
                                     coord.preferred_active_video_stream = None;
@@ -12081,6 +12259,8 @@ pub fn run_app_with_updater(
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
                                 if call_inactive {
                                     coord.attached_video_streams.clear();
+                                    coord.viewport_aggregator.clear();
+                                    coord.viewport_debounce_task = None;
                                 } else if next_rtc.active_screenshare.is_none() {
                                     coord
                                         .attached_video_streams
@@ -12150,6 +12330,9 @@ pub fn run_app_with_updater(
                                 coord
                                     .attached_video_streams
                                     .insert(key.clone(), frames.clone());
+                                coord
+                                    .viewport_aggregator
+                                    .track_stream(key.clone(), Instant::now());
                                 coord.maybe_emit_perf_state();
                                 let forward = should_forward_attach_to_popout(
                                     &key,
@@ -12172,6 +12355,7 @@ pub fn run_app_with_updater(
                                     shell.attach_remote_video_stream(key, frames, window, cx);
                                 });
                             }
+                            schedule_remote_viewport_debounce(cx);
                         });
                     }
                     RtcViewEvent::RemoteVideoTrackDetached {
@@ -12183,6 +12367,7 @@ pub fn run_app_with_updater(
                             let (active_window, fallback, closed_popout) = {
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
                                 coord.attached_video_streams.remove(&key);
+                                coord.viewport_aggregator.untrack_stream(&key);
                                 let matches_popout =
                                     coord.popped_out_stream_key.as_ref() == Some(&key);
                                 let fb = coord
@@ -12205,6 +12390,7 @@ pub fn run_app_with_updater(
                                     shell.detach_remote_video_stream(&key, fallback, window, cx);
                                 });
                             }
+                            schedule_remote_viewport_debounce(cx);
                         });
                     }
                     RtcViewEvent::LocalScreensharePreviewAttached { frames } => {
@@ -12668,9 +12854,15 @@ pub fn run_app_with_updater(
                     coord.active_window = None;
                     coord.main_window_visible = false;
                     coord.stage_fullscreen = false;
+                    coord
+                        .viewport_aggregator
+                        .set_main_visibility(None, false, Instant::now());
                 }
                 if plan.clear_popout_window {
                     coord.popout_window = None;
+                    coord
+                        .viewport_aggregator
+                        .set_popout_visibility(None, false, Instant::now());
                 }
                 if plan.clear_popped_out_stream_key {
                     coord.popped_out_stream_key = None;
@@ -12734,6 +12926,10 @@ pub fn run_app_with_updater(
                         unsubscribe_remote_stream_without_main(pid, tid, false, cx);
                     }
                 }
+            }
+
+            if plan.clear_active_window || plan.clear_popout_window {
+                schedule_remote_viewport_debounce(cx);
             }
 
             if plan.close_popout_for_quit {

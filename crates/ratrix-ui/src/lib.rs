@@ -28,6 +28,7 @@ pub mod shortcode_autocomplete;
 pub mod style;
 pub mod timeline_state;
 mod typing_idle;
+pub mod viewport_report;
 pub mod views;
 
 pub use desktop_bridge::{

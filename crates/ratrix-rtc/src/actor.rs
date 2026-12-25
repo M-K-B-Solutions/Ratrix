@@ -869,6 +869,19 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                         }
                                     }
                                 }
+                                RtcEffect::UpdateScreenshareVideoParams { resolution, fps } => {
+                                    if let Some(rt) = active.as_ref() {
+                                        if let Some(session) = rt.session.as_ref() {
+                                            session.update_screenshare_video_params(resolution, fps);
+                                            tracing::info!(
+                                                room_id = %rt.room_id,
+                                                resolution = resolution.label(),
+                                                fps = fps.as_u32(),
+                                                "Updated live screenshare target resolution/FPS without restarting capture or track"
+                                            );
+                                        }
+                                    }
+                                }
                                 RtcEffect::StopScreenshare => {
                                     if let Some(rt) = active.as_mut() {
                                         stop_screenshare_streams(rt, &endpoints.evt_tx, &mut telemetry_agg, true, "stop_screenshare").await;
@@ -1000,6 +1013,38 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                                         "Failed updating remote screenshare track subscription"
                                                     );
                                                 }
+                                            }
+                                        }
+                                    }
+                                }
+                                RtcEffect::UpdateRemoteVideoViewport {
+                                    participant_id,
+                                    track_id,
+                                    visible,
+                                    width,
+                                    height,
+                                } => {
+                                    if let Some(rt) = active.as_ref() {
+                                        if let Some(session) = rt.session.as_ref() {
+                                            if let Err(err) = session
+                                                .update_remote_video_viewport(
+                                                    &participant_id,
+                                                    &track_id,
+                                                    visible,
+                                                    width,
+                                                    height,
+                                                )
+                                                .await
+                                            {
+                                                tracing::warn!(
+                                                    participant_id = %participant_id,
+                                                    track_id = %track_id,
+                                                    visible,
+                                                    width,
+                                                    height,
+                                                    %err,
+                                                    "Failed updating remote video viewport state"
+                                                );
                                             }
                                         }
                                     }

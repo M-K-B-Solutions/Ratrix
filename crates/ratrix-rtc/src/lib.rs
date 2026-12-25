@@ -46,9 +46,10 @@ pub use audio_io::{
     MIC_INPUT_GAIN_MIN,
 };
 pub use encoder::{
-    compatible_backends_for_codec, default_bitrate_bps, reconcile_hardware_with_runtime_encoders,
-    validate_screenshare_config, FrameRatePreset, ResolutionPreset, ResolvedScreensharePlan,
-    ScreenshareConfig, MAX_SCREENSHARE_BITRATE_BPS, MIN_SCREENSHARE_BITRATE_BPS,
+    classify_screenshare_update, compatible_backends_for_codec, default_bitrate_bps,
+    reconcile_hardware_with_runtime_encoders, validate_screenshare_config, FrameRatePreset,
+    ResolutionPreset, ResolvedScreensharePlan, ScreenshareConfig, ScreenshareUpdateKind,
+    MAX_SCREENSHARE_BITRATE_BPS, MIN_SCREENSHARE_BITRATE_BPS,
 };
 pub use error::{RtcError, RtcValidationError};
 #[cfg(feature = "matrix-signalling")]

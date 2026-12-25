@@ -6,7 +6,10 @@ use ratrix_media::{HardwareCapabilities, DEFAULT_SOUNDBOARD_MASTER_VOLUME};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    encoder::{validate_screenshare_config, ResolvedScreensharePlan},
+    encoder::{
+        classify_screenshare_update, validate_screenshare_config, ResolvedScreensharePlan,
+        ScreenshareUpdateKind,
+    },
     mixer::{
         canonical_participant_volume_key, sanitize_participant_gain, AudioTrackRole,
         ParticipantAudioState, ParticipantVolumeOverride, MAX_PARTICIPANT_VOLUME_OVERRIDES,
@@ -354,21 +357,32 @@ impl RtcState {
                 }
             }
             RtcCommand::UpdateScreenshare(cfg) => {
-                if self.active_screenshare.is_none() {
+                let Some(current_plan) = self.active_screenshare.as_ref() else {
                     return self.fail_validation("screenshare", "no active screenshare to update");
-                }
+                };
                 match validate_screenshare_config(&cfg, &self.hardware) {
-                    Ok(plan) => {
-                        self.active_screenshare = Some(plan.clone());
-                        self.local_screenshare_audio_active = false;
-                        RtcReduceOutcome::with_effect(
-                            true,
-                            RtcEffect::StartOrUpdateScreenshare {
-                                plan,
-                                restart: true,
-                            },
-                        )
-                    }
+                    Ok(plan) => match classify_screenshare_update(current_plan, &plan) {
+                        ScreenshareUpdateKind::LiveResolutionOrFpsOnly => {
+                            let resolution = plan.config.resolution;
+                            let fps = plan.config.fps;
+                            self.active_screenshare = Some(plan);
+                            RtcReduceOutcome::with_effect(
+                                true,
+                                RtcEffect::UpdateScreenshareVideoParams { resolution, fps },
+                            )
+                        }
+                        ScreenshareUpdateKind::RequiresRestart => {
+                            self.active_screenshare = Some(plan.clone());
+                            self.local_screenshare_audio_active = false;
+                            RtcReduceOutcome::with_effect(
+                                true,
+                                RtcEffect::StartOrUpdateScreenshare {
+                                    plan,
+                                    restart: true,
+                                },
+                            )
+                        }
+                    },
                     Err(err) => self.fail_validation("screenshare", err.to_string()),
                 }
             }
@@ -438,6 +452,30 @@ impl RtcState {
                         participant_id,
                         video_track_id,
                         subscribed,
+                    },
+                )
+            }
+            RtcCommand::UpdateRemoteVideoViewport {
+                participant_id,
+                track_id,
+                visible,
+                width,
+                height,
+            } => {
+                if !self.connection.is_active()
+                    || participant_id.trim().is_empty()
+                    || track_id.trim().is_empty()
+                {
+                    return RtcReduceOutcome::noop();
+                }
+                RtcReduceOutcome::with_effect(
+                    false,
+                    RtcEffect::UpdateRemoteVideoViewport {
+                        participant_id,
+                        track_id,
+                        visible,
+                        width,
+                        height,
                     },
                 )
             }
@@ -1328,6 +1366,7 @@ mod tests {
             simulcast: true,
             preferred_backend: Some(EncoderBackend::Software),
             include_system_audio: true,
+            ..Default::default()
         }));
         assert!(share.edge_events.is_empty());
         assert_eq!(
@@ -1798,5 +1837,68 @@ mod tests {
         state.reduce_command(RtcCommand::LeaveCall);
         assert!(!state.local_testing_mic);
         assert!(state.participants.is_empty());
+    }
+
+    #[test]
+    fn update_screenshare_reducer_routes_res_fps_live_and_restarts_other_changes() {
+        let mut state = connected_state(HardwareCapabilities {
+            encoders: vec![ratrix_media::software_fallback_encoder()],
+            ..Default::default()
+        });
+        let base_cfg = ScreenshareConfig {
+            codec: VideoCodec::H264,
+            resolution: ResolutionPreset::P1080,
+            fps: FrameRatePreset::Fps30,
+            max_bitrate_bps: 4_500_000,
+            include_system_audio: true,
+            capture_source_id: Some("display-0".to_owned()),
+            ..Default::default()
+        };
+        let started = state.reduce_command(RtcCommand::StartScreenshare(base_cfg.clone()));
+        assert!(matches!(
+            started.effects.as_slice(),
+            [RtcEffect::StartOrUpdateScreenshare { restart: false, .. }]
+        ));
+        state.reduce_internal_event(RtcInternalEvent::LocalScreenshareAudioState { active: true });
+        assert!(state.local_screenshare_audio_active);
+
+        // Changing resolution + FPS only takes the live in-place update path and preserves audio.
+        let live_cfg = ScreenshareConfig {
+            resolution: ResolutionPreset::P720,
+            fps: FrameRatePreset::Fps60,
+            ..base_cfg.clone()
+        };
+        let live_out = state.reduce_command(RtcCommand::UpdateScreenshare(live_cfg.clone()));
+        assert!(live_out.state_changed);
+        assert!(
+            state.local_screenshare_audio_active,
+            "live resolution/FPS update must keep screenshare audio active without restart"
+        );
+        assert_eq!(
+            live_out.effects,
+            vec![RtcEffect::UpdateScreenshareVideoParams {
+                resolution: ResolutionPreset::P720,
+                fps: FrameRatePreset::Fps60,
+            }]
+        );
+        assert_eq!(
+            state.active_screenshare.as_ref().unwrap().config.resolution,
+            ResolutionPreset::P720
+        );
+        assert_eq!(
+            state.active_screenshare.as_ref().unwrap().config.fps,
+            FrameRatePreset::Fps60
+        );
+
+        // Changing bitrate requires restart/republish.
+        let bitrate_out = state.reduce_command(RtcCommand::UpdateScreenshare(ScreenshareConfig {
+            max_bitrate_bps: 6_500_000,
+            ..live_cfg
+        }));
+        assert!(matches!(
+            bitrate_out.effects.as_slice(),
+            [RtcEffect::StartOrUpdateScreenshare { restart: true, .. }]
+        ));
+        assert!(!state.local_screenshare_audio_active);
     }
 }

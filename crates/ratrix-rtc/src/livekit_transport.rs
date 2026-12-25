@@ -6,8 +6,8 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Condvar,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -28,7 +28,7 @@ use livekit::{
     },
     prelude::{
         LocalAudioTrack, LocalTrack, LocalVideoTrack, Participant, RemoteTrack, Room, RoomEvent,
-        RoomOptions, TrackKind, TrackSource,
+        RoomOptions, TrackDimension, TrackKind, TrackSource,
     },
     webrtc::{
         audio_frame::AudioFrame,
@@ -53,7 +53,7 @@ use tokio::{sync::Mutex as TokioMutex, task::JoinHandle};
 use zeroize::Zeroizing;
 
 use crate::{
-    encoder::ResolvedScreensharePlan,
+    encoder::{FrameRatePreset, ResolutionPreset, ResolvedScreensharePlan},
     error::RtcError,
     mixer::{f32_to_i16_into, AudioTrackRole},
     signalling::LIVEKIT_KEY_RING_SIZE,
@@ -267,7 +267,7 @@ impl MonotonicFrameTimestamper {
     }
 }
 
-/// Fixed-interval deadline pacer for `screen_video_pump`.
+/// Fixed-interval deadline pacer for the `ratrix-screen-encode` OS thread.
 ///
 /// Advances `next_deadline += min_interval` instead of stamping `Instant::now()` after CPU
 /// I420 conversion so conversion latency never drags 30/60 FPS down to 28 FPS, while clamping
@@ -275,7 +275,7 @@ impl MonotonicFrameTimestamper {
 #[derive(Debug, Clone)]
 struct FrameDeadlinePacer {
     min_interval: Duration,
-    next_deadline: Option<tokio::time::Instant>,
+    next_deadline: Option<Instant>,
 }
 
 impl FrameDeadlinePacer {
@@ -287,13 +287,31 @@ impl FrameDeadlinePacer {
         }
     }
 
+    /// Updates the target FPS in place without resetting steady-state pacing.
+    /// When raising FPS, clamps any far-out deadline to `now + new_interval` so the faster rate
+    /// takes effect immediately.
     #[inline]
-    fn sleep_until_target(&self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+    fn set_fps(&mut self, fps: u32, now: Instant) {
+        let new_interval = Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)));
+        if self.min_interval == new_interval {
+            return;
+        }
+        self.min_interval = new_interval;
+        if let Some(deadline) = self.next_deadline {
+            let cap = now + new_interval;
+            if deadline > cap {
+                self.next_deadline = Some(cap);
+            }
+        }
+    }
+
+    #[inline]
+    fn sleep_until_target(&self, now: Instant) -> Option<Instant> {
         self.next_deadline.filter(|&deadline| deadline > now)
     }
 
     #[inline]
-    fn advance_after_send(&mut self, now: tokio::time::Instant) {
+    fn advance_after_send(&mut self, now: Instant) {
         let next = match self.next_deadline {
             None => now + self.min_interval,
             Some(deadline) if now > deadline + self.min_interval => now + self.min_interval,
@@ -303,7 +321,7 @@ impl FrameDeadlinePacer {
     }
 }
 
-/// Deterministic idle-keepalive and late-joiner refresh scheduler for `screen_video_pump`.
+/// Deterministic idle-keepalive and late-joiner refresh scheduler for `ratrix-screen-encode`.
 ///
 /// On Wayland/PipeWire, static windows stop emitting new damage frames. While live frames are
 /// flowing faster than `idle_interval`, this scheduler never fires. Once capture goes idle, it
@@ -313,8 +331,8 @@ impl FrameDeadlinePacer {
 struct ScreenVideoKeepaliveState {
     idle_interval: Duration,
     refresh_min_gap: Duration,
-    last_sent: Option<tokio::time::Instant>,
-    pending_refresh_deadline: Option<tokio::time::Instant>,
+    last_sent: Option<Instant>,
+    pending_refresh_deadline: Option<Instant>,
     has_cached_frame: bool,
     keepalive_frames_sent: u64,
     refresh_frames_sent: u64,
@@ -333,13 +351,14 @@ impl ScreenVideoKeepaliveState {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn has_cached_frame(&self) -> bool {
         self.has_cached_frame
     }
 
     #[inline]
-    fn on_live_frame_sent(&mut self, now: tokio::time::Instant) {
+    fn on_live_frame_sent(&mut self, now: Instant) {
         self.has_cached_frame = true;
         self.last_sent = Some(now);
         // Live frame already satisfies any pending late-joiner refresh.
@@ -352,7 +371,7 @@ impl ScreenVideoKeepaliveState {
     /// no frame is cached yet or if a frame was just sent within `refresh_min_gap` (in which case
     /// `pending_refresh_deadline` is armed so the refresh still fires after the short gap if
     /// capture goes static).
-    fn request_refresh(&mut self, now: tokio::time::Instant) -> bool {
+    fn request_refresh(&mut self, now: Instant) -> bool {
         if !self.has_cached_frame {
             return false;
         }
@@ -369,7 +388,7 @@ impl ScreenVideoKeepaliveState {
 
     /// Returns the next timer deadline (`(instant, is_refresh)`), preferring a pending
     /// debounced late-joiner refresh over the slower idle keepalive.
-    fn next_deadline(&self) -> Option<(tokio::time::Instant, bool)> {
+    fn next_deadline(&self) -> Option<(Instant, bool)> {
         if !self.has_cached_frame {
             return None;
         }
@@ -382,7 +401,7 @@ impl ScreenVideoKeepaliveState {
         }
     }
 
-    fn on_resubmit_sent(&mut self, now: tokio::time::Instant, is_refresh: bool) -> u64 {
+    fn on_resubmit_sent(&mut self, now: Instant, is_refresh: bool) -> u64 {
         self.last_sent = Some(now);
         self.pending_refresh_deadline = None;
         if is_refresh {
@@ -395,14 +414,332 @@ impl ScreenVideoKeepaliveState {
     }
 }
 
-async fn sleep_until_opt_deadline(deadline: Option<(tokio::time::Instant, bool)>) -> bool {
-    match deadline {
-        Some((at, is_refresh)) => {
-            tokio::time::sleep_until(at).await;
-            is_refresh
+/// Lock-free live resolution cap (`0` = native) and FPS target read by `ratrix-screen-encode`.
+struct LiveScreenshareTarget {
+    max_width: AtomicU32,
+    max_height: AtomicU32,
+    target_fps: AtomicU32,
+}
+
+impl LiveScreenshareTarget {
+    fn new(resolution: ResolutionPreset, fps: FrameRatePreset) -> Self {
+        let (w, h) = resolution.max_bounds().unwrap_or((0, 0));
+        Self {
+            max_width: AtomicU32::new(w),
+            max_height: AtomicU32::new(h),
+            target_fps: AtomicU32::new(fps.as_u32()),
         }
-        None => std::future::pending().await,
     }
+
+    fn update(&self, resolution: ResolutionPreset, fps: FrameRatePreset) {
+        let (w, h) = resolution.max_bounds().unwrap_or((0, 0));
+        self.max_width.store(w, Ordering::Release);
+        self.max_height.store(h, Ordering::Release);
+        self.target_fps.store(fps.as_u32(), Ordering::Release);
+    }
+
+    fn load_bounds_and_fps(&self) -> (Option<(u32, u32)>, u32) {
+        let w = self.max_width.load(Ordering::Acquire);
+        let h = self.max_height.load(Ordering::Acquire);
+        let fps = self.target_fps.load(Ordering::Acquire).max(1);
+        let bounds = (w > 0 && h > 0).then_some((w, h));
+        (bounds, fps)
+    }
+}
+
+struct ScreenEncodeMailboxState {
+    latest_frame: Option<Arc<RawVideoFrame>>,
+    refresh_requested: bool,
+    stop: bool,
+    input_closed: bool,
+}
+
+/// Bounded 1-slot drop-oldest mailbox + condvar wakeup shared between Tokio producers and the
+/// dedicated `ratrix-screen-encode` OS thread.
+struct ScreenEncodeControl {
+    target: LiveScreenshareTarget,
+    state: StdMutex<ScreenEncodeMailboxState>,
+    wake: Condvar,
+}
+
+impl ScreenEncodeControl {
+    fn new(resolution: ResolutionPreset, fps: FrameRatePreset) -> Self {
+        Self {
+            target: LiveScreenshareTarget::new(resolution, fps),
+            state: StdMutex::new(ScreenEncodeMailboxState {
+                latest_frame: None,
+                refresh_requested: false,
+                stop: false,
+                input_closed: false,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    /// Inserts `frame` into the 1-slot drop-oldest mailbox. Returns `false` if stop was signaled.
+    fn push_frame(&self, frame: Arc<RawVideoFrame>) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.stop {
+            return false;
+        }
+        let was_empty = guard.latest_frame.is_none();
+        guard.latest_frame = Some(frame);
+        drop(guard);
+        if was_empty {
+            self.wake.notify_one();
+        }
+        true
+    }
+
+    fn mark_input_closed(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.input_closed = true;
+        drop(guard);
+        self.wake.notify_all();
+    }
+
+    fn request_refresh(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.stop {
+            return;
+        }
+        guard.refresh_requested = true;
+        drop(guard);
+        self.wake.notify_one();
+    }
+
+    fn update_target(&self, resolution: ResolutionPreset, fps: FrameRatePreset) {
+        self.target.update(resolution, fps);
+        // Wake the encode thread immediately if it is parked on a slower pacer interval.
+        let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.wake.notify_one();
+    }
+
+    fn signal_stop(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stop = true;
+        guard.latest_frame = None;
+        drop(guard);
+        self.wake.notify_all();
+    }
+}
+
+type SharedScreenEncodeControl = Arc<StdMutex<Option<Arc<ScreenEncodeControl>>>>;
+
+fn request_shared_screen_refresh(slot: &SharedScreenEncodeControl) {
+    let control = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(control) = control {
+        control.request_refresh();
+    }
+}
+
+struct ScreenEncodeWorker {
+    control: Arc<ScreenEncodeControl>,
+    forwarder: Option<JoinHandle<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ScreenEncodeWorker {
+    fn signal_stop(&mut self) {
+        if let Some(fwd) = self.forwarder.take() {
+            fwd.abort();
+        }
+        self.control.signal_stop();
+    }
+
+    async fn stop_and_join(mut self) {
+        self.control.signal_stop();
+        if let Some(fwd) = self.forwarder.take() {
+            fwd.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(250), fwd).await;
+        }
+        if let Some(handle) = self.thread.take() {
+            let join_task = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            });
+            if tokio::time::timeout(LIVEKIT_TEARDOWN_TIMEOUT, join_task)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Timed out joining ratrix-screen-encode thread during teardown");
+            }
+        }
+    }
+}
+
+impl Drop for ScreenEncodeWorker {
+    fn drop(&mut self) {
+        self.signal_stop();
+    }
+}
+
+fn run_screen_encode_thread(
+    control: Arc<ScreenEncodeControl>,
+    source: NativeVideoSource,
+    capture_stats: Arc<ScreenshareCaptureStats>,
+) {
+    let (_, initial_fps) = control.target.load_bounds_and_fps();
+    let mut pacer = FrameDeadlinePacer::new(initial_fps);
+    let mut timestamper = MonotonicFrameTimestamper::new();
+    let mut keepalive = ScreenVideoKeepaliveState::new(
+        SCREENSHARE_IDLE_KEEPALIVE_INTERVAL,
+        SCREENSHARE_REFRESH_MIN_GAP,
+    );
+    let mut last_frame: Option<VideoFrame<I420Buffer>> = None;
+    let mut last_dims: Option<(u32, u32, u32, u32)> = None;
+
+    let mut guard = control.state.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if guard.stop {
+            break;
+        }
+
+        let now = Instant::now();
+        let (target_bounds, target_fps) = control.target.load_bounds_and_fps();
+        pacer.set_fps(target_fps, now);
+
+        if guard.latest_frame.is_some() {
+            if let Some(pacer_target) = pacer.sleep_until_target(now) {
+                let wait_dur = pacer_target.saturating_duration_since(now);
+                let (next_guard, _) = control
+                    .wake
+                    .wait_timeout(guard, wait_dur)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+                continue;
+            }
+
+            let Some(latest) = guard.latest_frame.take() else {
+                continue;
+            };
+            // A live frame satisfies any pending late-joiner refresh request.
+            guard.refresh_requested = false;
+            // Capture timestamp BEFORE CPU conversion/scaling so conversion latency never injects
+            // jitter into WebRTC BWE/pacer timestamps.
+            let frame_instant = Instant::now();
+            drop(guard);
+
+            let src_w = latest.width();
+            let src_h = latest.height();
+            let src_fmt = latest.format().as_str();
+            let convert_started = Instant::now();
+            let i420_opt = convert_raw_frame_to_i420_for_bounds(&latest, target_bounds);
+            capture_stats.record_convert(convert_started.elapsed(), i420_opt.is_some());
+            drop(latest);
+
+            if let Some(i420) = i420_opt {
+                let out_w = i420.width();
+                let out_h = i420.height();
+                let dims = (src_w, src_h, out_w, out_h);
+                match last_dims {
+                    None => {
+                        tracing::info!(
+                            src_width = src_w,
+                            src_height = src_h,
+                            width = out_w,
+                            height = out_h,
+                            format = src_fmt,
+                            "Local screenshare first video frame encoded"
+                        );
+                        last_dims = Some(dims);
+                    }
+                    Some((prev_sw, prev_sh, prev_ow, prev_oh))
+                        if dims != (prev_sw, prev_sh, prev_ow, prev_oh) =>
+                    {
+                        tracing::info!(
+                            old_src_width = prev_sw,
+                            old_src_height = prev_sh,
+                            old_width = prev_ow,
+                            old_height = prev_oh,
+                            src_width = src_w,
+                            src_height = src_h,
+                            width = out_w,
+                            height = out_h,
+                            format = src_fmt,
+                            "Local screenshare video resolution changed mid-stream"
+                        );
+                        last_dims = Some(dims);
+                    }
+                    _ => {}
+                }
+                let ts = timestamper.next_timestamp_us(frame_instant);
+                let vf = VideoFrame {
+                    rotation: VideoRotation::VideoRotation0,
+                    timestamp_us: ts,
+                    frame_metadata: None,
+                    buffer: i420,
+                };
+                capture_stats.record_capture(false, source.capture_frame(&vf));
+                last_frame = Some(vf);
+                let now_after = Instant::now();
+                pacer.advance_after_send(now_after);
+                keepalive.on_live_frame_sent(now_after);
+            }
+
+            guard = control.state.lock().unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+
+        if guard.input_closed {
+            break;
+        }
+
+        if guard.refresh_requested {
+            guard.refresh_requested = false;
+            if keepalive.request_refresh(now) {
+                drop(guard);
+                if let Some(ref mut vf) = last_frame {
+                    let send_now = Instant::now();
+                    vf.timestamp_us = timestamper.next_timestamp_us(send_now);
+                    capture_stats.record_capture(true, source.capture_frame(vf));
+                    let count = keepalive.on_resubmit_sent(send_now, true);
+                    tracing::debug!(
+                        refresh_count = count,
+                        width = vf.buffer.width(),
+                        height = vf.buffer.height(),
+                        timestamp_us = vf.timestamp_us,
+                        "Re-submitted cached screenshare frame for late-joiner refresh"
+                    );
+                }
+                guard = control.state.lock().unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+        }
+
+        if let Some((deadline, is_refresh)) = keepalive.next_deadline() {
+            if now >= deadline {
+                drop(guard);
+                if let Some(ref mut vf) = last_frame {
+                    let send_now = Instant::now();
+                    vf.timestamp_us = timestamper.next_timestamp_us(send_now);
+                    capture_stats.record_capture(true, source.capture_frame(vf));
+                    let count = keepalive.on_resubmit_sent(send_now, is_refresh);
+                    if is_refresh || count == 1 || count.is_multiple_of(30) {
+                        tracing::debug!(
+                            is_refresh,
+                            count,
+                            width = vf.buffer.width(),
+                            height = vf.buffer.height(),
+                            timestamp_us = vf.timestamp_us,
+                            "Re-submitted cached screenshare frame (idle keepalive / late-joiner refresh)"
+                        );
+                    }
+                }
+                guard = control.state.lock().unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            let wait_dur = deadline.saturating_duration_since(now);
+            let (next_guard, _) = control
+                .wake
+                .wait_timeout(guard, wait_dur)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+        } else {
+            guard = control.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    drop(guard);
+    drop(last_frame);
 }
 
 type RemoteStreamTaskMap = Arc<StdMutex<HashMap<(String, String), JoinHandle<()>>>>;
@@ -795,7 +1132,7 @@ impl RtcTransport for LiveKitTransport {
 
         let (evt_tx, evt_rx) = flume::bounded::<TransportEvent>(256);
         let remote_stream_tasks: RemoteStreamTaskMap = Arc::new(StdMutex::new(HashMap::new()));
-        let screen_video_refresh_notify = Arc::new(tokio::sync::Notify::new());
+        let screen_video_control: SharedScreenEncodeControl = Arc::new(StdMutex::new(None));
 
         // Emit participants that were already connected before we joined.
         for (pid, participant) in room.remote_participants() {
@@ -846,7 +1183,7 @@ impl RtcTransport for LiveKitTransport {
         }
 
         let remote_stream_tasks_ev = Arc::clone(&remote_stream_tasks);
-        let screen_video_refresh_ev = Arc::clone(&screen_video_refresh_notify);
+        let screen_video_control_ev = Arc::clone(&screen_video_control);
         let local_sids_ev = Arc::clone(&local_sids);
         let e2ee_ev = Arc::clone(&e2ee);
         // Weak so the event task never keeps the `Room` alive past session teardown.
@@ -860,7 +1197,7 @@ impl RtcTransport for LiveKitTransport {
                     RoomEvent::ParticipantConnected(p) => {
                         let pid = p.identity().to_string();
                         tracing::info!(participant_id = %pid, "LiveKit remote participant connected");
-                        screen_video_refresh_ev.notify_one();
+                        request_shared_screen_refresh(&screen_video_control_ev);
                         let _ = evt_tx
                             .send_async(TransportEvent::ParticipantConnected {
                                 participant_id: pid,
@@ -1135,7 +1472,7 @@ impl RtcTransport for LiveKitTransport {
                     }
                     RoomEvent::Reconnected => {
                         if lock_sids(&local_sids_ev).screen_video.is_some() {
-                            screen_video_refresh_ev.notify_one();
+                            request_shared_screen_refresh(&screen_video_control_ev);
                             tracing::info!(
                                 "LiveKit reconnected with active local screenshare; requested keyframe refresh"
                             );
@@ -1228,8 +1565,8 @@ impl RtcTransport for LiveKitTransport {
             mic_track: None,
             mic_pump: None,
             screen_video_track: None,
-            screen_video_pump: None,
-            screen_video_refresh_notify,
+            screen_video_worker: None,
+            screen_video_control,
             screen_audio_track: None,
             screen_audio_pump: None,
             remote_stream_tasks,
@@ -1258,8 +1595,8 @@ struct LiveKitSession {
     mic_track: Option<LocalAudioTrack>,
     mic_pump: Option<JoinHandle<()>>,
     screen_video_track: Option<LocalVideoTrack>,
-    screen_video_pump: Option<JoinHandle<()>>,
-    screen_video_refresh_notify: Arc<tokio::sync::Notify>,
+    screen_video_worker: Option<ScreenEncodeWorker>,
+    screen_video_control: SharedScreenEncodeControl,
     screen_audio_track: Option<LocalAudioTrack>,
     screen_audio_pump: Option<JoinHandle<()>>,
     remote_stream_tasks: RemoteStreamTaskMap,
@@ -1280,8 +1617,11 @@ impl Drop for LiveKitSession {
         if let Some(t) = self.mic_pump.take() {
             t.abort();
         }
-        if let Some(t) = self.screen_video_pump.take() {
-            t.abort();
+        if let Some(mut w) = self.screen_video_worker.take() {
+            w.signal_stop();
+        }
+        if let Ok(mut guard) = self.screen_video_control.lock() {
+            *guard = None;
         }
         if let Some(t) = self.screen_audio_pump.take() {
             t.abort();
@@ -1551,145 +1891,77 @@ impl RtcTransportSession for LiveKitSession {
                 .await;
 
             let resolution = cfg.resolution;
-            let fps = cfg.fps.as_u32();
+            let fps = cfg.fps;
             let frames = spec.frames;
-            let refresh_notify = Arc::clone(&self.screen_video_refresh_notify);
             self.screenshare_capture_stats.reset();
             let capture_stats = Arc::clone(&self.screenshare_capture_stats);
+            let control = Arc::new(ScreenEncodeControl::new(resolution, fps));
 
-            let pump = tokio::spawn(async move {
-                let mut pacer = FrameDeadlinePacer::new(fps);
-                let mut timestamper = MonotonicFrameTimestamper::new();
-                let mut keepalive = ScreenVideoKeepaliveState::new(
-                    SCREENSHARE_IDLE_KEEPALIVE_INTERVAL,
-                    SCREENSHARE_REFRESH_MIN_GAP,
-                );
-                let mut last_frame: Option<VideoFrame<I420Buffer>> = None;
-                let mut last_dims: Option<(u32, u32, u32, u32)> = None;
-                let mut bgra_downscale_scratch: Vec<u8> = Vec::new();
+            let thread_control = Arc::clone(&control);
+            let thread_handle = match std::thread::Builder::new()
+                .name("ratrix-screen-encode".into())
+                .spawn(move || {
+                    run_screen_encode_thread(thread_control, source, capture_stats);
+                }) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    track.disable();
+                    drop(track);
+                    let sid = lock_sids(&self.local_sids).screen_video.take();
+                    if let Some(sid) = sid {
+                        let _ = tokio::time::timeout(
+                            LIVEKIT_TEARDOWN_TIMEOUT,
+                            self.room.local_participant().unpublish_track(&sid),
+                        )
+                        .await;
+                    }
+                    return Err(RtcError::Transport(format!(
+                        "failed spawning ratrix-screen-encode thread: {err}"
+                    )));
+                }
+            };
 
-                loop {
-                    let next_timer = keepalive.next_deadline();
-                    tokio::select! {
-                        biased;
-                        raw_opt = frames.recv() => {
-                            let Some(raw) = raw_opt else {
-                                break;
-                            };
-                            if let Some(target) = pacer.sleep_until_target(tokio::time::Instant::now()) {
-                                tokio::time::sleep_until(target).await;
-                            }
-                            // Coalesce to newest queued frame after pacing without dropping the resting frame.
-                            let latest = match frames.recv_latest() {
-                                Ok(newer) => newer,
-                                Err(_) => raw,
-                            };
-                            let src_w = latest.width();
-                            let src_h = latest.height();
-                            let src_fmt = latest.format().as_str();
-                            let convert_started = Instant::now();
-                            let i420_opt = convert_raw_frame_to_i420_with_scratch(
-                                &latest,
-                                resolution,
-                                &mut bgra_downscale_scratch,
-                            );
-                            capture_stats.record_convert(convert_started.elapsed(), i420_opt.is_some());
-                            drop(latest);
-                            if let Some(i420) = i420_opt {
-                                let out_w = i420.width();
-                                let out_h = i420.height();
-                                let dims = (src_w, src_h, out_w, out_h);
-                                match last_dims {
-                                    None => {
-                                        tracing::info!(
-                                            src_width = src_w,
-                                            src_height = src_h,
-                                            width = out_w,
-                                            height = out_h,
-                                            format = src_fmt,
-                                            "Local screenshare first video frame encoded"
-                                        );
-                                        last_dims = Some(dims);
-                                    }
-                                    Some((prev_sw, prev_sh, prev_ow, prev_oh)) if dims != (prev_sw, prev_sh, prev_ow, prev_oh) => {
-                                        tracing::info!(
-                                            old_src_width = prev_sw,
-                                            old_src_height = prev_sh,
-                                            old_width = prev_ow,
-                                            old_height = prev_oh,
-                                            src_width = src_w,
-                                            src_height = src_h,
-                                            width = out_w,
-                                            height = out_h,
-                                            format = src_fmt,
-                                            "Local screenshare video resolution changed mid-stream"
-                                        );
-                                        last_dims = Some(dims);
-                                    }
-                                    _ => {}
-                                }
-                                let ts = timestamper.next_timestamp_us(Instant::now());
-                                let vf = VideoFrame {
-                                    rotation: VideoRotation::VideoRotation0,
-                                    timestamp_us: ts,
-                                    frame_metadata: None,
-                                    buffer: i420,
-                                };
-                                capture_stats.record_capture(false, source.capture_frame(&vf));
-                                last_frame = Some(vf);
-                                let now_tk = tokio::time::Instant::now();
-                                pacer.advance_after_send(now_tk);
-                                keepalive.on_live_frame_sent(now_tk);
-                            }
-                        }
-                        _ = refresh_notify.notified(), if keepalive.has_cached_frame() => {
-                            let now_tk = tokio::time::Instant::now();
-                            if keepalive.request_refresh(now_tk) {
-                                if let Some(ref mut vf) = last_frame {
-                                    vf.timestamp_us = timestamper.next_timestamp_us(Instant::now());
-                                    capture_stats.record_capture(true, source.capture_frame(vf));
-                                    let count = keepalive.on_resubmit_sent(now_tk, true);
-                                    tracing::debug!(
-                                        refresh_count = count,
-                                        width = vf.buffer.width(),
-                                        height = vf.buffer.height(),
-                                        timestamp_us = vf.timestamp_us,
-                                        "Re-submitted cached screenshare frame for late-joiner refresh"
-                                    );
-                                }
-                            }
-                        }
-                        is_refresh = sleep_until_opt_deadline(next_timer), if next_timer.is_some() => {
-                            if let Some(ref mut vf) = last_frame {
-                                let now_tk = tokio::time::Instant::now();
-                                vf.timestamp_us = timestamper.next_timestamp_us(Instant::now());
-                                capture_stats.record_capture(true, source.capture_frame(vf));
-                                let count = keepalive.on_resubmit_sent(now_tk, is_refresh);
-                                if is_refresh || count == 1 || count.is_multiple_of(30) {
-                                    tracing::debug!(
-                                        is_refresh,
-                                        count,
-                                        width = vf.buffer.width(),
-                                        height = vf.buffer.height(),
-                                        timestamp_us = vf.timestamp_us,
-                                        "Re-submitted cached screenshare frame (idle keepalive / late-joiner refresh)"
-                                    );
-                                }
-                            }
-                        }
+            let fwd_control = Arc::clone(&control);
+            let forwarder = tokio::spawn(async move {
+                while let Some(raw) = frames.recv().await {
+                    let latest = match frames.recv_latest() {
+                        Ok(newer) => newer,
+                        Err(_) => raw,
+                    };
+                    if !fwd_control.push_frame(latest) {
+                        break;
                     }
                 }
-                drop(last_frame);
+                fwd_control.mark_input_closed();
             });
 
+            *self
+                .screen_video_control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&control));
             self.screen_video_track = Some(track);
-            self.screen_video_pump = Some(pump);
+            self.screen_video_worker = Some(ScreenEncodeWorker {
+                control,
+                forwarder: Some(forwarder),
+                thread: Some(thread_handle),
+            });
             Ok(())
         })
     }
 
+    fn update_screenshare_video_params(&self, resolution: ResolutionPreset, fps: FrameRatePreset) {
+        let control = self
+            .screen_video_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(control) = control {
+            control.update_target(resolution, fps);
+        }
+    }
+
     fn trigger_screenshare_keyframe_refresh(&self) {
-        self.screen_video_refresh_notify.notify_one();
+        request_shared_screen_refresh(&self.screen_video_control);
     }
 
     fn unpublish_screenshare_video(
@@ -1699,17 +1971,20 @@ impl RtcTransportSession for LiveKitSession {
             let started = Instant::now();
             let had_track = self.screen_video_track.is_some();
             let had_sid = lock_sids(&self.local_sids).screen_video.is_some();
-            if had_track || had_sid || self.screen_video_pump.is_some() {
+            if had_track || had_sid || self.screen_video_worker.is_some() {
                 tracing::info!(
                     "LiveKit unpublish_screenshare_video started (had_track={}, had_sid={})",
                     had_track,
                     had_sid
                 );
             }
-            if let Some(pump) = self.screen_video_pump.take() {
-                pump.abort();
-                let _ = tokio::time::timeout(LIVEKIT_TEARDOWN_TIMEOUT, pump).await;
-                tracing::info!("LiveKit screenshare video pump aborted");
+            *self
+                .screen_video_control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            if let Some(worker) = self.screen_video_worker.take() {
+                worker.stop_and_join().await;
+                tracing::info!("LiveKit ratrix-screen-encode worker stopped and joined");
             }
             if let Some(track) = self.screen_video_track.take() {
                 track.disable();
@@ -1996,6 +2271,64 @@ impl RtcTransportSession for LiveKitSession {
                 "Updating remote screenshare track subscription"
             );
             publication.set_subscribed(subscribed);
+            Ok(())
+        })
+    }
+
+    fn update_remote_video_viewport<'a>(
+        &'a self,
+        participant_id: &'a str,
+        track_id: &'a str,
+        visible: bool,
+        width: u32,
+        height: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
+        Box::pin(async move {
+            let pid = ParticipantIdentity(participant_id.to_owned());
+            let sid = TrackSid::try_from(track_id.to_owned()).map_err(|err| {
+                RtcError::Transport(format!("Invalid remote track SID `{track_id}`: {err:?}"))
+            })?;
+            let Some(participant) = self.room.remote_participants().get(&pid).cloned() else {
+                tracing::debug!(
+                    participant_id,
+                    track_id,
+                    visible,
+                    width,
+                    height,
+                    "Ignoring update_remote_video_viewport for absent participant"
+                );
+                return Ok(());
+            };
+            let Some(publication) = participant.get_track_publication(&sid) else {
+                tracing::debug!(
+                    participant_id,
+                    track_id,
+                    visible,
+                    width,
+                    height,
+                    "Ignoring update_remote_video_viewport for absent publication"
+                );
+                return Ok(());
+            };
+            if publication.is_enabled() != visible {
+                tracing::debug!(
+                    participant_id,
+                    track_id,
+                    visible,
+                    "Updating remote video publication enabled state"
+                );
+                publication.set_enabled(visible);
+            }
+            if visible && width > 0 && height > 0 {
+                tracing::debug!(
+                    participant_id,
+                    track_id,
+                    width,
+                    height,
+                    "Reporting remote video viewport dimensions to SFU"
+                );
+                publication.update_video_dimensions(TrackDimension(width, height));
+            }
             Ok(())
         })
     }
@@ -2505,24 +2838,19 @@ async fn forward_subscribed_track_async(
 }
 
 #[cfg(test)]
-fn convert_raw_frame_to_i420(
-    raw: &RawVideoFrame,
-    preset: crate::encoder::ResolutionPreset,
-) -> Option<I420Buffer> {
-    let mut scratch = Vec::new();
-    convert_raw_frame_to_i420_with_scratch(raw, preset, &mut scratch)
+fn convert_raw_frame_to_i420(raw: &RawVideoFrame, preset: ResolutionPreset) -> Option<I420Buffer> {
+    convert_raw_frame_to_i420_for_bounds(raw, preset.max_bounds())
 }
 
-/// Converts a captured [`RawVideoFrame`] into an `I420Buffer` sized to `preset`.
+/// Converts a captured [`RawVideoFrame`] into an `I420Buffer` capped to `max_bounds` using
+/// SIMD `libyuv` helpers (`argb_to_i420` / `nv12_to_i420`) followed by SIMD `I420Buffer::scale`
+/// (`libyuv::I420Scale`) whenever downscaling is required.
 ///
-/// For BGRA frames larger than the target resolution, downscales into `bgra_scratch` *before*
-/// calling `argb_to_i420` so 1440p/4K captures do not run CPU color conversion on discarded pixels.
-/// A fresh `I420Buffer` is allocated at the target dimensions because
-/// `NativeVideoSource::capture_frame` passes the C++ `scoped_refptr` to `libwebrtc` asynchronously.
-fn convert_raw_frame_to_i420_with_scratch(
+/// A fresh `I420Buffer` is allocated per frame because `NativeVideoSource::capture_frame` passes
+/// the C++ `scoped_refptr` to `libwebrtc` asynchronously.
+fn convert_raw_frame_to_i420_for_bounds(
     raw: &RawVideoFrame,
-    preset: crate::encoder::ResolutionPreset,
-    bgra_scratch: &mut Vec<u8>,
+    max_bounds: Option<(u32, u32)>,
 ) -> Option<I420Buffer> {
     let src_w = raw.width();
     let src_h = raw.height();
@@ -2531,46 +2859,21 @@ fn convert_raw_frame_to_i420_with_scratch(
     if even_w < 2 || even_h < 2 {
         return None;
     }
-    let (target_w, target_h) = preset.compute_output_dimensions(even_w, even_h);
+    let (target_w, target_h) =
+        ResolutionPreset::compute_output_dimensions_for_bounds(even_w, even_h, max_bounds);
 
-    if raw.format() == PixelFormat::Bgra {
-        let src = raw.plane(0)?;
-        let src_stride = raw.stride(0);
-        let min_bytes = (src_stride as usize).checked_mul(even_h as usize)?;
-        if src_stride < even_w.checked_mul(4)? || src.len() < min_bytes {
-            return None;
-        }
-        let mut i420 = I420Buffer::new(target_w, target_h);
-        let (dst_sy, dst_su, dst_sv) = i420.strides();
-        let (dst_y, dst_u, dst_v) = i420.data_mut();
+    let mut i420 = I420Buffer::new(even_w, even_h);
+    let (dst_sy, dst_su, dst_sv) = i420.strides();
+    let (dst_y, dst_u, dst_v) = i420.data_mut();
 
-        if target_w < even_w || target_h < even_h {
-            let dst_stride = target_w.checked_mul(4)?;
-            let needed = (dst_stride as usize).checked_mul(target_h as usize)?;
-            bgra_scratch.clear();
-            bgra_scratch.resize(needed, 0);
-            downsample_bgra_bilinear(
-                src,
-                src_stride as usize,
-                even_w as usize,
-                even_h as usize,
-                bgra_scratch,
-                target_w as usize,
-                target_h as usize,
-            );
-            yuv_helper::argb_to_i420(
-                bgra_scratch,
-                dst_stride,
-                dst_y,
-                dst_sy,
-                dst_u,
-                dst_su,
-                dst_v,
-                dst_sv,
-                target_w as i32,
-                target_h as i32,
-            );
-        } else {
+    match raw.format() {
+        PixelFormat::Bgra => {
+            let src = raw.plane(0)?;
+            let src_stride = raw.stride(0);
+            let min_bytes = (src_stride as usize).checked_mul(even_h as usize)?;
+            if src_stride < even_w.checked_mul(4)? || src.len() < min_bytes {
+                return None;
+            }
             yuv_helper::argb_to_i420(
                 src,
                 src_stride,
@@ -2584,15 +2887,6 @@ fn convert_raw_frame_to_i420_with_scratch(
                 even_h as i32,
             );
         }
-        return Some(i420);
-    }
-
-    let mut i420 = I420Buffer::new(even_w, even_h);
-    let (dst_sy, dst_su, dst_sv) = i420.strides();
-    let (dst_y, dst_u, dst_v) = i420.data_mut();
-
-    match raw.format() {
-        PixelFormat::Bgra => unreachable!("handled above"),
         PixelFormat::Nv12 => {
             let src_y = raw.plane(0)?;
             let src_uv = raw.plane(1)?;
@@ -2651,62 +2945,10 @@ fn convert_raw_frame_to_i420_with_scratch(
         }
     }
 
-    if target_w != even_w || target_h != even_h {
+    if target_w < even_w || target_h < even_h {
         Some(i420.scale(target_w as i32, target_h as i32))
     } else {
         Some(i420)
-    }
-}
-
-fn downsample_bgra_bilinear(
-    src: &[u8],
-    src_stride: usize,
-    src_w: usize,
-    src_h: usize,
-    dst: &mut [u8],
-    dst_w: usize,
-    dst_h: usize,
-) {
-    let min_src_row = src_w * 4;
-    let dst_row_bytes = dst_w * 4;
-    let x_den = dst_w.saturating_sub(1).max(1) as u64;
-    let x_num_max = src_w.saturating_sub(1) as u64;
-    let y_den = dst_h.saturating_sub(1).max(1) as u64;
-    let y_num_max = src_h.saturating_sub(1) as u64;
-
-    let mut x_coords = Vec::with_capacity(dst_w);
-    for dx in 0..dst_w {
-        let sx_fp = ((dx as u64) * x_num_max * 65536) / x_den;
-        let x0 = ((sx_fp >> 16) as usize).min(src_w - 1);
-        let x1 = (x0 + 1).min(src_w - 1);
-        let fx = ((sx_fp & 0xFFFF) >> 8) as u32;
-        x_coords.push((x0 * 4, x1 * 4, fx));
-    }
-
-    for dy in 0..dst_h {
-        let sy_fp = ((dy as u64) * y_num_max * 65536) / y_den;
-        let y0 = ((sy_fp >> 16) as usize).min(src_h - 1);
-        let y1 = (y0 + 1).min(src_h - 1);
-        let fy = ((sy_fp & 0xFFFF) >> 8) as u32;
-        let inv_fy = 256 - fy;
-
-        let row0 = &src[y0 * src_stride..y0 * src_stride + min_src_row];
-        let row1 = &src[y1 * src_stride..y1 * src_stride + min_src_row];
-        let out_row = &mut dst[dy * dst_row_bytes..(dy + 1) * dst_row_bytes];
-
-        for (dx, &(x0_off, x1_off, fx)) in x_coords.iter().enumerate() {
-            let inv_fx = 256 - fx;
-            let dst_off = dx * 4;
-            for c in 0..4 {
-                let p00 = u32::from(row0[x0_off + c]);
-                let p01 = u32::from(row0[x1_off + c]);
-                let p10 = u32::from(row1[x0_off + c]);
-                let p11 = u32::from(row1[x1_off + c]);
-                let top = p00 * inv_fx + p01 * fx;
-                let bot = p10 * inv_fx + p11 * fx;
-                out_row[dst_off + c] = ((top * inv_fy + bot * fy + 32_768) >> 16) as u8;
-            }
-        }
     }
 }
 
@@ -3583,6 +3825,7 @@ mod tests {
                 simulcast: true,
                 preferred_backend: Some(EncoderBackend::Software),
                 include_system_audio: true,
+                ..Default::default()
             },
             selected_encoder: software_fallback_encoder(),
             fallback_reason: None,
@@ -3967,7 +4210,7 @@ mod tests {
     fn frame_deadline_pacer_holds_true_30_and_60_fps_under_conversion_latency_and_clamps_stalls() {
         for fps in [30u32, 60u32] {
             let mut pacer = FrameDeadlinePacer::new(fps);
-            let t0 = tokio::time::Instant::now();
+            let t0 = Instant::now();
             let conversion_latency = Duration::from_millis(3);
             let mut sim_now = t0;
             let mut send_times = Vec::with_capacity(60);
@@ -4286,7 +4529,7 @@ mod tests {
             SCREENSHARE_REFRESH_MIN_GAP,
         );
         let t0_std = Instant::now();
-        let t0_tk = tokio::time::Instant::now();
+        let t0_tk = t0_std;
         let mut timestamper = MonotonicFrameTimestamper::with_anchor(1_000_000, t0_std);
 
         // Before first live frame: no idle keepalive deadline and refresh is a no-op.
@@ -4562,28 +4805,124 @@ mod tests {
     }
 
     #[test]
-    fn bgra_downscale_before_i420_reuses_scratch_buffer() {
-        let src_w = 2560u32;
-        let src_h = 1440u32;
-        let stride = src_w * 4;
-        let data = vec![128u8; (stride as usize) * (src_h as usize)];
-        let raw = RawVideoFrame::new(PixelFormat::Bgra, src_w, src_h, [stride, 0, 0], data, 1_000)
-            .unwrap();
-        let mut scratch = Vec::new();
-        let out1 =
-            convert_raw_frame_to_i420_with_scratch(&raw, ResolutionPreset::P1080, &mut scratch)
-                .expect("downscaled i420");
-        assert_eq!((out1.width(), out1.height()), (1920, 1080));
-        let cap1 = scratch.capacity();
-        let ptr1 = scratch.as_ptr();
-        assert!(cap1 >= 1920 * 1080 * 4);
+    fn simd_bgra_to_i420_and_scale_downscales_to_valid_even_planes() {
+        // 1440p + odd-dimension 4K BGRA frames downscaled to 1080p / 720p via SIMD
+        // `yuv_helper::argb_to_i420` + `I420Buffer::scale` (`libyuv::I420Scale`).
+        let cases = [
+            (
+                2560u32,
+                1440u32,
+                ResolutionPreset::P1080,
+                (1920u32, 1080u32),
+            ),
+            (2560u32, 1440u32, ResolutionPreset::P720, (1280u32, 720u32)),
+            (
+                3841u32,
+                2161u32,
+                ResolutionPreset::P1080,
+                (1920u32, 1080u32),
+            ),
+        ];
+        for (src_w, src_h, preset, (exp_w, exp_h)) in cases {
+            let stride = src_w * 4 + 32;
+            let mut data = vec![0u8; (stride as usize) * (src_h as usize)];
+            // Fill uniform non-zero BGRA colour (B=40, G=180, R=220, A=255) so Y/U/V planes
+            // have distinct non-trivial chroma and luma values after SIMD conversion + scaling.
+            for row in 0..src_h as usize {
+                let row_off = row * stride as usize;
+                for px in 0..src_w as usize {
+                    let off = row_off + px * 4;
+                    data[off] = 40;
+                    data[off + 1] = 180;
+                    data[off + 2] = 220;
+                    data[off + 3] = 255;
+                }
+            }
+            let raw = RawVideoFrame::new(PixelFormat::Bgra, src_w, src_h, [stride, 0, 0], data, 1)
+                .expect("valid BGRA frame");
+            let out = convert_raw_frame_to_i420(&raw, preset).expect("SIMD BGRA->I420 + scale");
+            assert_eq!((out.width(), out.height()), (exp_w, exp_h));
+            assert_eq!(out.width() % 2, 0);
+            assert_eq!(out.height() % 2, 0);
 
-        let out2 =
-            convert_raw_frame_to_i420_with_scratch(&raw, ResolutionPreset::P1080, &mut scratch)
-                .expect("downscaled i420 second frame");
-        assert_eq!((out2.width(), out2.height()), (1920, 1080));
-        assert_eq!(scratch.as_ptr(), ptr1);
-        assert_eq!(scratch.capacity(), cap1);
+            let (sy, su, sv) = out.strides();
+            let (y, u, v) = out.data();
+            assert!(sy >= exp_w);
+            assert!(su >= exp_w / 2);
+            assert!(sv >= exp_w / 2);
+            assert!(y.len() >= (sy as usize) * (exp_h as usize));
+            assert!(u.len() >= (su as usize) * (exp_h as usize / 2));
+            assert!(v.len() >= (sv as usize) * (exp_h as usize / 2));
+            // Verify non-zero luma (BT.601 Y for R=220,G=180,B=40 is ~166) and valid chroma.
+            let center_y = y[(exp_h as usize / 2) * (sy as usize) + (exp_w as usize / 2)];
+            assert!(
+                (140..=200).contains(&center_y),
+                "unexpected scaled luma value {center_y} for {src_w}x{src_h} -> {exp_w}x{exp_h}"
+            );
+            let center_u = u[(exp_h as usize / 4) * (su as usize) + (exp_w as usize / 4)];
+            let center_v = v[(exp_h as usize / 4) * (sv as usize) + (exp_w as usize / 4)];
+            assert!(
+                center_u < 120,
+                "expected blue-deficient U < 120, got {center_u}"
+            );
+            assert!(center_v > 135, "expected red-rich V > 135, got {center_v}");
+        }
+    }
+
+    #[test]
+    fn pre_conversion_timestamper_excludes_conversion_latency_and_stays_monotonic_across_keepalives(
+    ) {
+        let anchor = Instant::now();
+        let mut ts = MonotonicFrameTimestamper::with_anchor(1_000_000, anchor);
+
+        // Live frame 1 dequeued at t0, conversion takes 9ms (must NOT shift frame 1 timestamp).
+        let f1_dequeue = anchor + Duration::from_millis(10);
+        let ts1 = ts.next_timestamp_us(f1_dequeue);
+        assert_eq!(ts1, 1_010_000);
+
+        // Live frame 2 dequeued at t0 + 33ms, conversion takes 2ms -> exact 33_000 us delta.
+        let f2_dequeue = anchor + Duration::from_millis(43);
+        let ts2 = ts.next_timestamp_us(f2_dequeue);
+        assert_eq!(ts2, 1_043_000);
+        assert_eq!(ts2 - ts1, 33_000);
+
+        // Keepalive / late-joiner resend fires while screen is static at t0 + 1043ms.
+        let ka_instant = anchor + Duration::from_millis(1_043);
+        let ts_ka = ts.next_timestamp_us(ka_instant);
+        assert_eq!(ts_ka, 2_043_000);
+        assert!(ts_ka >= ts2 + MIN_FRAME_TIMESTAMP_STEP_US);
+
+        // If a live frame is dequeued very soon (or even with sub-ms gap) after a keepalive,
+        // timestamp remains strictly monotonic by >= MIN_FRAME_TIMESTAMP_STEP_US.
+        let f3_dequeue = ka_instant + Duration::from_micros(200);
+        let ts3 = ts.next_timestamp_us(f3_dequeue);
+        assert_eq!(ts3, ts_ka + MIN_FRAME_TIMESTAMP_STEP_US);
+
+        // Subsequent keepalive at same instant still advances monotonically.
+        let ts_ka2 = ts.next_timestamp_us(f3_dequeue);
+        assert_eq!(ts_ka2, ts3 + MIN_FRAME_TIMESTAMP_STEP_US);
+    }
+
+    #[test]
+    fn live_screenshare_target_updates_resolution_and_fps_atomically_and_clamps_pacer() {
+        let target = LiveScreenshareTarget::new(ResolutionPreset::P1080, FrameRatePreset::Fps15);
+        assert_eq!(target.load_bounds_and_fps(), (Some((1920, 1080)), 15));
+
+        target.update(ResolutionPreset::P720, FrameRatePreset::Fps60);
+        assert_eq!(target.load_bounds_and_fps(), (Some((1280, 720)), 60));
+
+        target.update(ResolutionPreset::Native, FrameRatePreset::Fps30);
+        assert_eq!(target.load_bounds_and_fps(), (None, 30));
+
+        // Raising FPS from 15 to 60 immediately clamps a slow 66ms pacer deadline down to 16.6ms.
+        let t0 = Instant::now();
+        let mut pacer = FrameDeadlinePacer::new(15);
+        pacer.advance_after_send(t0);
+        let slow_deadline = pacer.sleep_until_target(t0).unwrap();
+        assert!(slow_deadline.duration_since(t0) >= Duration::from_millis(60));
+        pacer.set_fps(60, t0);
+        let fast_deadline = pacer.sleep_until_target(t0).unwrap();
+        assert!(fast_deadline.duration_since(t0) <= Duration::from_millis(17));
     }
 
     #[test]

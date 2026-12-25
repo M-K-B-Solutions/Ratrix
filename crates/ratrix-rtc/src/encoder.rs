@@ -46,10 +46,20 @@ impl ResolutionPreset {
 
     /// Computes aspect-preserving, even-aligned output dimensions without upscaling `src`.
     pub fn compute_output_dimensions(self, src_width: u32, src_height: u32) -> (u32, u32) {
+        Self::compute_output_dimensions_for_bounds(src_width, src_height, self.max_bounds())
+    }
+
+    /// Computes aspect-preserving, even-aligned output dimensions without upscaling `src` for
+    /// an explicit optional `(max_w, max_h)` cap (`None` = native dimensions).
+    pub fn compute_output_dimensions_for_bounds(
+        src_width: u32,
+        src_height: u32,
+        max_bounds: Option<(u32, u32)>,
+    ) -> (u32, u32) {
         let src_w = round_down_even(src_width.max(2));
         let src_h = round_down_even(src_height.max(2));
 
-        let Some((max_w, max_h)) = self.max_bounds() else {
+        let Some((max_w, max_h)) = max_bounds else {
             return (src_w, src_h);
         };
 
@@ -136,6 +146,10 @@ pub struct ScreenshareConfig {
     pub simulcast: bool,
     pub preferred_backend: Option<EncoderBackend>,
     pub include_system_audio: bool,
+    #[serde(default)]
+    pub capture_source_id: Option<String>,
+    #[serde(default)]
+    pub audio_source_id: Option<String>,
 }
 
 impl Default for ScreenshareConfig {
@@ -148,6 +162,8 @@ impl Default for ScreenshareConfig {
             simulcast: false,
             preferred_backend: None,
             include_system_audio: true,
+            capture_source_id: None,
+            audio_source_id: None,
         }
     }
 }
@@ -158,6 +174,47 @@ pub struct ResolvedScreensharePlan {
     pub config: ScreenshareConfig,
     pub selected_encoder: EncoderCapability,
     pub fallback_reason: Option<String>,
+}
+
+/// Classification of how an in-flight `UpdateScreenshare` plan change must be applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenshareUpdateKind {
+    /// Only resolution and/or FPS changed (or no parameters changed): update the live
+    /// `ratrix-screen-encode` worker in place without tearing down OS capture or republishing.
+    LiveResolutionOrFpsOnly,
+    /// Codec, encoder backend, bitrate, capture/audio source, `include_system_audio`, or
+    /// simulcast changed: requires full capture + LiveKit track restart/republish.
+    RequiresRestart,
+}
+
+/// Determines whether transitioning from `current` to `next` can update the live encode worker
+/// in place (resolution/FPS only) or requires tearing down and republishing the screenshare.
+pub fn classify_screenshare_update(
+    current: &ResolvedScreensharePlan,
+    next: &ResolvedScreensharePlan,
+) -> ScreenshareUpdateKind {
+    let cur = &current.config;
+    let nxt = &next.config;
+    let same_codec = cur.codec == nxt.codec;
+    let same_backend = current.selected_encoder.backend == next.selected_encoder.backend;
+    let same_bitrate = cur.max_bitrate_bps == nxt.max_bitrate_bps;
+    let same_capture_source = cur.capture_source_id == nxt.capture_source_id;
+    let same_audio_source = cur.audio_source_id == nxt.audio_source_id;
+    let same_system_audio = cur.include_system_audio == nxt.include_system_audio;
+    let same_simulcast = cur.simulcast == nxt.simulcast;
+
+    if same_codec
+        && same_backend
+        && same_bitrate
+        && same_capture_source
+        && same_audio_source
+        && same_system_audio
+        && same_simulcast
+    {
+        ScreenshareUpdateKind::LiveResolutionOrFpsOnly
+    } else {
+        ScreenshareUpdateKind::RequiresRestart
+    }
 }
 
 /// Filters host [`HardwareCapabilities`] to encoders that actually support `codec`.
@@ -750,5 +807,119 @@ mod tests {
             .available_encoders()
             .into_iter()
             .all(|e| e.backend != EncoderBackend::MediaFoundation));
+    }
+
+    #[test]
+    fn classify_screenshare_update_distinguishes_live_res_fps_from_restart_triggers() {
+        let caps = sample_caps();
+        let base_cfg = ScreenshareConfig {
+            codec: VideoCodec::H264,
+            resolution: ResolutionPreset::P1080,
+            fps: FrameRatePreset::Fps30,
+            max_bitrate_bps: 4_500_000,
+            simulcast: false,
+            preferred_backend: Some(EncoderBackend::Nvenc),
+            include_system_audio: true,
+            capture_source_id: Some("monitor-1".to_owned()),
+            audio_source_id: Some("system-loopback".to_owned()),
+        };
+        let base = validate_screenshare_config(&base_cfg, &caps).expect("base plan");
+
+        // Resolution-only, FPS-only, and combined resolution+FPS updates stay live in place.
+        let res_only = validate_screenshare_config(
+            &ScreenshareConfig {
+                resolution: ResolutionPreset::P720,
+                ..base_cfg.clone()
+            },
+            &caps,
+        )
+        .unwrap();
+        assert_eq!(
+            classify_screenshare_update(&base, &res_only),
+            ScreenshareUpdateKind::LiveResolutionOrFpsOnly
+        );
+
+        let fps_only = validate_screenshare_config(
+            &ScreenshareConfig {
+                fps: FrameRatePreset::Fps60,
+                ..base_cfg.clone()
+            },
+            &caps,
+        )
+        .unwrap();
+        assert_eq!(
+            classify_screenshare_update(&base, &fps_only),
+            ScreenshareUpdateKind::LiveResolutionOrFpsOnly
+        );
+
+        let res_and_fps = validate_screenshare_config(
+            &ScreenshareConfig {
+                resolution: ResolutionPreset::Native,
+                fps: FrameRatePreset::Fps15,
+                ..base_cfg.clone()
+            },
+            &caps,
+        )
+        .unwrap();
+        assert_eq!(
+            classify_screenshare_update(&base, &res_and_fps),
+            ScreenshareUpdateKind::LiveResolutionOrFpsOnly
+        );
+
+        // Bitrate, codec, encoder backend, capture source, audio source, and system-audio
+        // changes MUST require restart/republish.
+        let restart_cases = [
+            (
+                "bitrate",
+                ScreenshareConfig {
+                    max_bitrate_bps: 6_500_000,
+                    ..base_cfg.clone()
+                },
+            ),
+            (
+                "codec",
+                ScreenshareConfig {
+                    codec: VideoCodec::Vp9,
+                    preferred_backend: Some(EncoderBackend::Vaapi),
+                    ..base_cfg.clone()
+                },
+            ),
+            (
+                "backend",
+                ScreenshareConfig {
+                    preferred_backend: Some(EncoderBackend::Software),
+                    ..base_cfg.clone()
+                },
+            ),
+            (
+                "capture_source",
+                ScreenshareConfig {
+                    capture_source_id: Some("monitor-2".to_owned()),
+                    ..base_cfg.clone()
+                },
+            ),
+            (
+                "audio_source",
+                ScreenshareConfig {
+                    audio_source_id: Some("app:spotify".to_owned()),
+                    ..base_cfg.clone()
+                },
+            ),
+            (
+                "include_system_audio",
+                ScreenshareConfig {
+                    include_system_audio: false,
+                    ..base_cfg
+                },
+            ),
+        ];
+        for (label, cfg) in restart_cases {
+            let next = validate_screenshare_config(&cfg, &caps).expect(label);
+            assert_eq!(
+                classify_screenshare_update(&base, &next),
+                ScreenshareUpdateKind::RequiresRestart,
+                "{label} change must require screenshare restart/republish"
+            );
+        }
     }
 }

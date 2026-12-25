@@ -25,6 +25,7 @@ use yuv::{
 use crate::{
     rtc_bridge::{is_local_preview_stream_key, UiPixelFormat, UiVideoFrame, UiVideoFrameReceiver},
     style::mono_rgb,
+    viewport_report::quantize_viewport_dim,
 };
 
 #[inline]
@@ -413,6 +414,10 @@ impl VideoPaintGate {
     }
 }
 
+/// Callback invoked via `cx.defer` whenever a `VideoViewport`'s quantized rendered pixel
+/// dimensions change while displaying a remote video stream.
+pub type ViewportBoundsReporter = Arc<dyn Fn((String, String), u32, u32, &mut App) + Send + Sync>;
+
 /// Self-contained GPUI entity managing double-buffered 60 FPS video decoding and explicit
 /// GPU sprite-atlas texture lifetime (`cx.drop_image(...)`).
 pub struct VideoViewport {
@@ -424,6 +429,9 @@ pub struct VideoViewport {
     paint_gate: Option<VideoPaintGate>,
     bg_decode_task: Option<gpui::Task<()>>,
     decode_task: Option<gpui::Task<()>>,
+    bounds_reporter: Option<ViewportBoundsReporter>,
+    /// Packed `(quantized_w << 32) | quantized_h` last reported for the current stream generation.
+    last_reported_quantized_dims: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for VideoViewport {
@@ -451,7 +459,19 @@ impl VideoViewport {
             paint_gate: None,
             bg_decode_task: None,
             decode_task: None,
+            bounds_reporter: None,
+            last_reported_quantized_dims: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    pub fn with_bounds_reporter(mut self, reporter: ViewportBoundsReporter) -> Self {
+        self.bounds_reporter = Some(reporter);
+        self
+    }
+
+    fn reset_reported_bounds(&self) {
+        self.last_reported_quantized_dims
+            .store(0, Ordering::Release);
     }
 
     #[inline]
@@ -506,6 +526,7 @@ impl VideoViewport {
             None
         };
         self.clear_stream(window, cx);
+        self.reset_reported_bounds();
         self.active_stream_key = Some(stream_key);
         let gen = self.slots.stream_generation();
         let bg = cx.background_executor().clone();
@@ -631,6 +652,7 @@ impl VideoViewport {
         }
         self.bg_decode_task = None;
         self.decode_task = None;
+        self.reset_reported_bounds();
         self.slots.clear(|img| {
             cx.drop_image(img, window.as_deref_mut());
         });
@@ -648,6 +670,7 @@ impl VideoViewport {
         self.last_raw_frame = None;
         self.suspended_stream_key = None;
         self.suspended_raw_frame = None;
+        self.reset_reported_bounds();
         self.slots.clear(|img| {
             cx.drop_image(img, window.as_deref_mut());
         });
@@ -758,6 +781,51 @@ impl Element for VideoViewportCanvas {
     ) {
         // Pure #000000 (`BG_VOID`) video stage backdrop.
         window.paint_quad(fill(bounds, mono_rgb(palette::BG_VOID)));
+
+        // Report quantized rendered viewport dimensions on change (zero allocations in steady state).
+        let scale = window.scale_factor();
+        let raw_w = (f32::from(bounds.size.width) * scale).round();
+        let raw_h = (f32::from(bounds.size.height) * scale).round();
+        let px_w = if raw_w.is_finite() && raw_w > 0.0 {
+            raw_w as u32
+        } else {
+            0
+        };
+        let px_h = if raw_h.is_finite() && raw_h > 0.0 {
+            raw_h as u32
+        } else {
+            0
+        };
+        if px_w > 0 && px_h > 0 {
+            let packed = (u64::from(quantize_viewport_dim(px_w)) << 32)
+                | u64::from(quantize_viewport_dim(px_h));
+            let maybe_report = {
+                let vp = self.viewport.read(cx);
+                if let (Some(key), Some(reporter)) = (
+                    vp.active_stream_key
+                        .as_ref()
+                        .filter(|k| !is_local_preview_stream_key(k)),
+                    vp.bounds_reporter.as_ref(),
+                ) {
+                    if vp
+                        .last_reported_quantized_dims
+                        .swap(packed, Ordering::AcqRel)
+                        != packed
+                    {
+                        Some((key.clone(), Arc::clone(reporter)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((key, reporter)) = maybe_report {
+                cx.defer(move |cx| {
+                    reporter(key, px_w, px_h, cx);
+                });
+            }
+        }
 
         let (frame_info, has_retired, paint_gate) = {
             let vp = self.viewport.read(cx);

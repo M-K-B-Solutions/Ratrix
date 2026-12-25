@@ -1596,6 +1596,13 @@ pub enum RtcViewCommand {
         video_track_id: String,
         subscribed: bool,
     },
+    UpdateRemoteVideoViewport {
+        participant_id: String,
+        track_id: String,
+        visible: bool,
+        width: u32,
+        height: u32,
+    },
     SetParticipantVoiceVolume {
         participant_id: String,
         volume: f32,

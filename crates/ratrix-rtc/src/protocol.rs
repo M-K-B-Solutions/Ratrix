@@ -6,7 +6,7 @@ use std::{collections::HashMap, sync::Arc};
 use ratrix_media::{AudioLevel, FrameReceiver, RawVideoFrame};
 
 use crate::{
-    encoder::{ResolvedScreensharePlan, ScreenshareConfig},
+    encoder::{FrameRatePreset, ResolutionPreset, ResolvedScreensharePlan, ScreenshareConfig},
     mixer::{AudioTrackRole, ParticipantVolumeOverride},
     signalling::{CallMemberRecord, LivekitFocusSpec},
     soundboard::SoundboardPlayPayload,
@@ -93,6 +93,15 @@ pub enum RtcCommand {
         participant_id: String,
         video_track_id: String,
         subscribed: bool,
+    },
+    /// Reports rendered viewport visibility and quantized dimensions for a subscribed remote
+    /// screenshare video track without unsubscribing it.
+    UpdateRemoteVideoViewport {
+        participant_id: String,
+        track_id: String,
+        visible: bool,
+        width: u32,
+        height: u32,
     },
     /// Controls whether newly published remote screenshare video + `ScreenshareAudio` tracks are
     /// automatically subscribed. Does not interrupt already-watched streams or manually stopped ones.
@@ -292,6 +301,12 @@ pub enum RtcEffect {
         plan: ResolvedScreensharePlan,
         restart: bool,
     },
+    /// Updates the active screenshare encode worker's target resolution/FPS in place without
+    /// restarting OS capture or unpublishing/republishing the LiveKit track.
+    UpdateScreenshareVideoParams {
+        resolution: ResolutionPreset,
+        fps: FrameRatePreset,
+    },
     StopScreenshare,
     SetScreenshareAudioEnabled {
         enabled: bool,
@@ -301,6 +316,13 @@ pub enum RtcEffect {
         participant_id: String,
         video_track_id: String,
         subscribed: bool,
+    },
+    UpdateRemoteVideoViewport {
+        participant_id: String,
+        track_id: String,
+        visible: bool,
+        width: u32,
+        height: u32,
     },
     ApplyMicTestingState {
         active: bool,

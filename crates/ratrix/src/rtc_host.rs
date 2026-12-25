@@ -1227,8 +1227,10 @@ async fn run_rtc_host_loop(
                             refresh_targets(&selection, &mut ui_state).await;
                             let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
                         }
+                        let same_capture_target = lock_unpoisoned(&selection).capture_target_id
+                            == cfg.selected_capture_target_id;
                         apply_selection_from_config(&selection, &cfg);
-                        lock_unpoisoned(&selection).reuse_restore_token_once = true;
+                        lock_unpoisoned(&selection).reuse_restore_token_once = same_capture_target;
                         rtc_bridge.send(RtcCommand::UpdateScreenshare(to_screenshare_config(&cfg)));
                     }
                     RtcViewCommand::StopScreenshare => {
@@ -1261,6 +1263,21 @@ async fn run_rtc_host_loop(
                             participant_id,
                             video_track_id,
                             subscribed,
+                        });
+                    }
+                    RtcViewCommand::UpdateRemoteVideoViewport {
+                        participant_id,
+                        track_id,
+                        visible,
+                        width,
+                        height,
+                    } => {
+                        rtc_bridge.send(RtcCommand::UpdateRemoteVideoViewport {
+                            participant_id,
+                            track_id,
+                            visible,
+                            width,
+                            height,
                         });
                     }
                     RtcViewCommand::SetParticipantVoiceVolume { participant_id, volume } => {
@@ -3143,6 +3160,8 @@ pub fn to_screenshare_config(cfg: &UiScreenshareConfig) -> ScreenshareConfig {
         simulcast: cfg.simulcast,
         preferred_backend: cfg.preferred_backend.map(to_encoder_backend),
         include_system_audio: cfg.include_system_audio,
+        capture_source_id: cfg.selected_capture_target_id.clone(),
+        audio_source_id: cfg.selected_audio_target_id.clone(),
     }
 }
 
@@ -3165,8 +3184,8 @@ fn from_resolved_screenshare_plan(plan: &ResolvedScreensharePlan) -> UiResolvedS
             simulcast: plan.config.simulcast,
             preferred_backend: plan.config.preferred_backend.map(from_encoder_backend),
             include_system_audio: plan.config.include_system_audio,
-            selected_capture_target_id: None,
-            selected_audio_target_id: None,
+            selected_capture_target_id: plan.config.capture_source_id.clone(),
+            selected_audio_target_id: plan.config.audio_source_id.clone(),
         },
         selected_encoder_backend: from_encoder_backend(plan.selected_encoder.backend),
         selected_encoder_name: plan.selected_encoder.display_name.clone(),

@@ -14,7 +14,7 @@ use ratrix_media::{AudioChannels, FrameReceiver, FrameSender, RawAudioFrame, Raw
 use zeroize::Zeroize;
 
 use crate::{
-    encoder::ResolvedScreensharePlan,
+    encoder::{FrameRatePreset, ResolutionPreset, ResolvedScreensharePlan},
     error::RtcError,
     mixer::AudioTrackRole,
     signalling::{
@@ -511,6 +511,15 @@ pub trait RtcTransportSession: Send + Sync {
         &mut self,
     ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + '_>>;
 
+    /// Updates the live screenshare encode worker's target resolution and FPS in place without
+    /// restarting OS capture or unpublishing/republishing the LiveKit track.
+    fn update_screenshare_video_params(
+        &self,
+        _resolution: ResolutionPreset,
+        _fps: FrameRatePreset,
+    ) {
+    }
+
     /// Requests an immediate re-submission of the most recent local screenshare video frame
     /// so late-joining viewers receive an IDR keyframe even when the shared source is static.
     fn trigger_screenshare_keyframe_refresh(&self) {}
@@ -532,6 +541,20 @@ pub trait RtcTransportSession: Send + Sync {
         _participant_id: &'a str,
         _track_id: &'a str,
         _subscribed: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Reports rendered viewport visibility (`set_enabled`) and dimensions
+    /// (`update_video_dimensions`) for a subscribed remote video publication without ever
+    /// unsubscribing it.
+    fn update_remote_video_viewport<'a>(
+        &'a self,
+        _participant_id: &'a str,
+        _track_id: &'a str,
+        _visible: bool,
+        _width: u32,
+        _height: u32,
     ) -> Pin<Box<dyn Future<Output = Result<(), RtcError>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
     }

@@ -15,7 +15,8 @@ use crate::{
     style::{mono_ghost_button, mono_hairline_h, mono_rgb},
     views::{
         call_stage::clamp_context_menu_position,
-        participant_mixer::render_participant_stream_control_row, video_viewport::VideoViewport,
+        participant_mixer::render_participant_stream_control_row,
+        video_viewport::{VideoViewport, ViewportBoundsReporter},
     },
 };
 
@@ -133,6 +134,7 @@ pub struct StreamPopoutView {
     context_menu_pos: Option<(f32, f32)>,
     hovering_canvas: bool,
     focus_handle: FocusHandle,
+    pub(crate) _subscriptions: Vec<gpui::Subscription>,
 }
 
 impl Focusable for StreamPopoutView {
@@ -151,10 +153,14 @@ impl StreamPopoutView {
         rtc_bridge: RtcViewBridge,
         always_on_top_support: AlwaysOnTopSupport,
         always_on_top_fn: Option<WindowAlwaysOnTopFn>,
+        bounds_reporter: Option<ViewportBoundsReporter>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let video_viewport = cx.new(|_| VideoViewport::new());
+        let video_viewport = cx.new(|_| match bounds_reporter {
+            Some(reporter) => VideoViewport::new().with_bounds_reporter(reporter),
+            None => VideoViewport::new(),
+        });
         let attach_key = stream_key.clone();
         video_viewport.update(cx, |vp, cx| {
             vp.attach_stream(attach_key, frames, Some(window), cx);
@@ -173,6 +179,7 @@ impl StreamPopoutView {
             context_menu_pos: None,
             hovering_canvas: false,
             focus_handle: cx.focus_handle(),
+            _subscriptions: Vec::new(),
         }
     }
 
