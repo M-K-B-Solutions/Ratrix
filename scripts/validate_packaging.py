@@ -145,9 +145,9 @@ def validate_workflows_and_no_snap(root: pathlib.Path) -> None:
         "build_rpm.sh",
         "publish-pages-repo",
         "REPO_GPG_PRIVATE_KEY",
-        "actions/configure-pages@v5",
+        "actions/configure-pages@v6",
         "actions/upload-pages-artifact@v4",
-        "actions/deploy-pages@v4",
+        "actions/deploy-pages@v5",
     ):
         if tok not in rel_text:
             raise ValidationError(f"release.yml missing '{tok}'")

@@ -35,7 +35,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       # A tag push names assets after the tag. A dry run may be on a branch (whose name can
       # contain "/"), so it names them after the workspace version instead.
@@ -408,21 +408,21 @@ jobs:
           rm -rf "${SMOKE_EXTRACT}" "${SMOKE_HOME}"
 
       - name: Upload Linux release tarball artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ratrix-linux-x86_64
           path: ratrix-${{ steps.version.outputs.version }}-x86_64-linux.tar.gz
           if-no-files-found: error
 
       - name: Upload Debian (.deb) artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ratrix-linux-deb
           path: dist/ratrix_*_amd64.deb
           if-no-files-found: error
 
       - name: Upload Linux AppImage artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ratrix-linux-appimage
           path: dist/Ratrix-${{ steps.version.outputs.version }}-x86_64.AppImage
@@ -436,10 +436,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Download Linux release tarball artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: ratrix-linux-x86_64
           path: dist
@@ -454,7 +454,7 @@ jobs:
           ./packaging/linux-repos/build_rpm.sh "${VERSION}" "dist/${STAGE_DIR}/ratrix" dist
 
       - name: Upload RPM artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ratrix-linux-rpm
           path: dist/ratrix-*.x86_64.rpm
@@ -478,7 +478,7 @@ jobs:
       - name: Enable Git long paths
         run: git config --global core.longpaths true
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Assert RUSTFLAGS is unset
         run: |
@@ -735,14 +735,14 @@ jobs:
           Write-Host "Inno Setup install/verify/uninstall smoke test passed."
 
       - name: Upload Windows release zip artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ratrix-windows-x86_64
           path: ratrix-*-x86_64-pc-windows-msvc.zip
           if-no-files-found: error
 
       - name: Upload Windows installer artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ratrix-windows-installer
           path: dist/ratrix-*-x86_64-windows-setup.exe
@@ -759,42 +759,42 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Download Linux release tarball artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: ratrix-linux-x86_64
           path: dist
 
       - name: Download Debian (.deb) artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: ratrix-linux-deb
           path: dist
 
       - name: Download Linux AppImage artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: ratrix-linux-appimage
           path: dist
 
       - name: Download RPM (.rpm) artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: ratrix-linux-rpm
           path: dist
 
       - name: Download Windows release zip artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: ratrix-windows-x86_64
           path: dist
 
       - name: Download Windows installer artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: ratrix-windows-installer
           path: dist
@@ -832,7 +832,7 @@ jobs:
           echo "name=ratrix-release-bundle-${SAFE}" >> "${GITHUB_OUTPUT}"
 
       - name: Upload combined release bundle
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.bundle.outputs.name }}
           path: |
@@ -912,22 +912,22 @@ jobs:
         run: echo "Skipping APT & DNF GitHub Pages publishing because REPO_GPG_PRIVATE_KEY is unset."
 
       - if: env.REPO_GPG_PRIVATE_KEY != ''
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Setup Pages
         if: env.REPO_GPG_PRIVATE_KEY != ''
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
 
       - name: Download Debian (.deb) artifact
         if: env.REPO_GPG_PRIVATE_KEY != ''
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: ratrix-linux-deb
           path: dist
 
       - name: Download RPM (.rpm) artifact
         if: env.REPO_GPG_PRIVATE_KEY != ''
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: ratrix-linux-rpm
           path: dist
@@ -957,7 +957,7 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         if: env.REPO_GPG_PRIVATE_KEY != ''
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
 
   publish-winget:
     name: Publish WinGet Manifest

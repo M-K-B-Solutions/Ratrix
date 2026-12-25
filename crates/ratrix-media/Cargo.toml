@@ -34,7 +34,7 @@ pipewire = { version = "0.10", features = ["v0_3_44"] }
 x11rb = { version = "=0.13.2", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-wasapi = "0.27"
+wasapi = "0.28"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",
