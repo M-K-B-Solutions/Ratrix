@@ -1515,6 +1515,9 @@ fn spawn_backend_effect<B: MatrixBackend>(
             BackendEffect::FetchRoomMembers { room_id } => {
                 refresh_and_emit_room_members(backend.as_ref(), &evt_tx, room_id).await;
             }
+            BackendEffect::RefreshDmPeerStatus { room_id } => {
+                backend.refresh_dm_peer_status(&room_id).await;
+            }
             BackendEffect::InviteUserToRoom { room_id, user_id } => {
                 match backend.invite_user_to_room(&room_id, &user_id).await {
                     Ok(()) => {
@@ -6852,5 +6855,154 @@ mod tests {
             start.elapsed()
         );
         assert_eq!(cache.stats().private_ram_bytes_used, 0);
+    }
+
+    #[tokio::test]
+    async fn actor_dm_unlock_emits_state_changed_on_member_join_and_peer_message() {
+        use std::collections::BTreeMap;
+
+        use crate::domain::{
+            DeliveryState, DmPeerStatus, RoomItem, RoomKind, SecretString, TimelineEventItem,
+            TimelinePayload, SYNTHETIC_DM_SPACE_ID,
+        };
+
+        let initial = AppState::empty_logged_out();
+        let (ui_bridge, worker_endpoints) = create_bridge();
+        let backend = Arc::new(MockMatrixBackend::default());
+        let actor_handle = tokio::spawn(run_core_actor(
+            initial,
+            Arc::clone(&backend),
+            worker_endpoints,
+        ));
+
+        ui_bridge.send(CoreCommand::Login {
+            homeserver_url: "http://localhost:8008".to_owned(),
+            username: "alice".to_owned(),
+            password: SecretString::new("pw"),
+            store_dir: PathBuf::from("/tmp/mock_dm_unlock"),
+            store_passphrase: SecretString::new("pass"),
+        });
+        let _ = wait_for_actor_state(&ui_bridge.evt_rx, |s| s.auth.user_id().is_some()).await;
+        let backend_evt_tx = backend
+            .evt_tx
+            .lock()
+            .expect("lock evt_tx")
+            .clone()
+            .expect("backend evt_tx installed on login");
+
+        let dm_room = RoomItem {
+            id: "!dm-live:hs".to_owned(),
+            space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+            name: "Bob".to_owned(),
+            topic: String::new(),
+            kind: RoomKind::Text,
+            is_direct: true,
+            dm_peer_mxid: Some("@bob:hs".to_owned()),
+            is_encrypted: true,
+            is_invited: false,
+            unread_count: 0,
+            active_participants: 0,
+        };
+        let mut invited_statuses = BTreeMap::new();
+        invited_statuses.insert("!dm-live:hs".to_owned(), DmPeerStatus::Invited);
+        backend_evt_tx
+            .send_async(BackendEvent::TopologyUpdated {
+                spaces: Vec::new(),
+                rooms: vec![dm_room.clone()],
+                space_topics: BTreeMap::new(),
+                space_unjoined_rooms: BTreeMap::new(),
+                dm_peer_statuses: invited_statuses.clone(),
+            })
+            .await
+            .expect("send invited topology");
+
+        let s_invited = wait_for_actor_state(&ui_bridge.evt_rx, |s| {
+            s.dm_peer_status("!dm-live:hs") == Some(DmPeerStatus::Invited)
+        })
+        .await;
+        assert_eq!(
+            s_invited.dm_peer_status("!dm-live:hs"),
+            Some(DmPeerStatus::Invited)
+        );
+
+        // Path A: live `m.room.member` join reflected via TopologyUpdated emits StateChanged -> Joined.
+        let mut joined_statuses = BTreeMap::new();
+        joined_statuses.insert("!dm-live:hs".to_owned(), DmPeerStatus::Joined);
+        backend_evt_tx
+            .send_async(BackendEvent::TopologyUpdated {
+                spaces: Vec::new(),
+                rooms: vec![dm_room.clone()],
+                space_topics: BTreeMap::new(),
+                space_unjoined_rooms: BTreeMap::new(),
+                dm_peer_statuses: joined_statuses,
+            })
+            .await
+            .expect("send joined topology");
+        let s_joined = wait_for_actor_state(&ui_bridge.evt_rx, |s| {
+            s.dm_peer_status("!dm-live:hs") == Some(DmPeerStatus::Joined)
+        })
+        .await;
+        assert_eq!(
+            s_joined.dm_peer_status("!dm-live:hs"),
+            Some(DmPeerStatus::Joined)
+        );
+
+        // Path B: even if member state lags back on Invited, a live message from the peer
+        // immediately emits StateChanged with DmPeerStatus::Joined and unlocks SendMessage.
+        backend_evt_tx
+            .send_async(BackendEvent::TopologyUpdated {
+                spaces: Vec::new(),
+                rooms: vec![dm_room],
+                space_topics: BTreeMap::new(),
+                space_unjoined_rooms: BTreeMap::new(),
+                dm_peer_statuses: invited_statuses,
+            })
+            .await
+            .expect("send lagging invited topology");
+        let _ = wait_for_actor_state(&ui_bridge.evt_rx, |s| {
+            s.dm_peer_status("!dm-live:hs") == Some(DmPeerStatus::Invited)
+        })
+        .await;
+
+        backend_evt_tx
+            .send_async(BackendEvent::TimelineDiff {
+                room_id: "!dm-live:hs".to_owned(),
+                items: vec![TimelineEventItem {
+                    event_id: "$peer-hi".to_owned(),
+                    room_id: "!dm-live:hs".to_owned(),
+                    sender: "@bob:hs".to_owned(),
+                    sender_display_name: Some("Bob".to_owned()),
+                    timestamp_ms: 4_200,
+                    formatted_time: "00:00:04".to_owned(),
+                    payload: TimelinePayload::Text {
+                        body: "hi there".to_owned(),
+                        inline_emotes: BTreeMap::new(),
+                    },
+                    in_reply_to: None,
+                    thread_root_id: None,
+                    thread_summary: None,
+                    reactions: Vec::new(),
+                    is_encrypted: true,
+                    delivery: DeliveryState::Sent,
+                    is_edited: false,
+                    latest_edit_ts_ms: None,
+                }],
+                prepend_history: false,
+                has_more_back: None,
+            })
+            .await
+            .expect("send peer timeline message");
+
+        let s_healed = wait_for_actor_state(&ui_bridge.evt_rx, |s| {
+            s.dm_peer_status("!dm-live:hs") == Some(DmPeerStatus::Joined)
+        })
+        .await;
+        assert_eq!(
+            s_healed.dm_peer_status("!dm-live:hs"),
+            Some(DmPeerStatus::Joined)
+        );
+
+        ui_bridge.send(CoreCommand::Shutdown);
+        let _ = actor_handle.await;
     }
 }

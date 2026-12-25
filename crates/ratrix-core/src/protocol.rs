@@ -803,6 +803,9 @@ pub enum BackendEffect {
     FetchRoomMembers {
         room_id: String,
     },
+    RefreshDmPeerStatus {
+        room_id: String,
+    },
     InviteUserToRoom {
         room_id: String,
         user_id: String,

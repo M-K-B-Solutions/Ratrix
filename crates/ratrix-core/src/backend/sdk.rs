@@ -65,7 +65,7 @@ use matrix_sdk::{
         },
         events::{
             call::member::{CallMemberEventContent, MembershipData},
-            direct::DirectEventContent,
+            direct::{DirectEvent, DirectEventContent},
             fully_read::FullyReadEventContent,
             ignored_user_list::IgnoredUserListEventContent,
             key::verification::{
@@ -81,7 +81,7 @@ use matrix_sdk::{
                 encrypted::OriginalSyncRoomEncryptedEvent,
                 encryption::RoomEncryptionEventContent,
                 join_rules::{AllowRule, JoinRule, RoomJoinRulesEventContent},
-                member::MembershipState,
+                member::{MembershipState, OriginalSyncRoomMemberEvent},
                 message::{
                     AddMentions, MessageFormat, MessageType, OriginalSyncRoomMessageEvent,
                     Relation, ReplyWithinThread, RoomMessageEvent, RoomMessageEventContent,
@@ -104,9 +104,9 @@ use matrix_sdk::{
         },
         room::RoomType,
         serde::Raw,
-        DirectUserIdentifier, EventId, MxcUri, OwnedDeviceId, OwnedDirectUserIdentifier,
-        OwnedEventId, OwnedRoomAliasId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId,
-        RoomId, RoomOrAliasId, ServerName, SpaceChildOrder, TransactionId, UInt, UserId,
+        DirectUserIdentifier, EventId, MxcUri, OwnedDeviceId, OwnedEventId, OwnedRoomAliasId,
+        OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, RoomOrAliasId, ServerName,
+        SpaceChildOrder, TransactionId, UInt, UserId,
     },
     sliding_sync::{
         SlidingSyncList, SlidingSyncMode, Version as SlidingSyncVersion,
@@ -120,7 +120,7 @@ use mime::Mime;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{watch, RwLock},
+    sync::{watch, Notify, RwLock},
     task::{AbortHandle, JoinHandle, JoinSet},
 };
 
@@ -272,6 +272,9 @@ struct CachedUtdEvent {
 }
 
 const PENDING_TOPOLOGY_OVERLAY_TTL: Duration = Duration::from_secs(30);
+const DM_MEMBER_REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
+const MAX_OBSERVED_DM_PEER_JOINED_ENTRIES: usize = 512;
+const MAX_DM_MEMBER_REFRESH_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SyncedSpaceChild {
@@ -303,6 +306,13 @@ struct PendingCreatedRoomMeta {
     topic: String,
     kind: RoomKind,
     is_encrypted: bool,
+    recorded_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingDirectRoomMeta {
+    peer_mxid: String,
+    status: DmPeerStatus,
     recorded_at: Instant,
 }
 
@@ -475,6 +485,16 @@ struct SdkRuntimeMaps {
     pending_space_children: HashMap<(String, String), PendingSpaceChildOverlay>,
     /// Newly created room metadata bridging local `create_room` / `create_space_channel` until sync hydrates it.
     pending_created_rooms: HashMap<String, PendingCreatedRoomMeta>,
+    /// Optimistic 1:1 DM metadata bridging `start_direct_message` / direct `accept_invite`
+    /// until `m.direct` echoes back into `room.is_direct()`.
+    pending_direct_rooms: HashMap<String, PendingDirectRoomMeta>,
+    /// Bounded proof map `(room_id, peer_mxid) -> observed_at` for peers proven joined via invite
+    /// acceptance or live message while `m.room.member` state lags.
+    observed_dm_peer_joined: HashMap<(String, String), Instant>,
+    /// Per-room cooldown timestamps throttling silent `room.sync_members()` self-heal requests.
+    dm_member_refresh_at: HashMap<String, Instant>,
+    /// Wakes the active sync loop to emit a throttled topology snapshot after live DM/member events.
+    topology_notify: Arc<Notify>,
     watcher_aborts: Vec<AbortHandle>,
 }
 
@@ -690,11 +710,138 @@ impl SdkRuntimeMaps {
         }
     }
 
+    fn record_pending_direct_room(
+        &mut self,
+        room_id: String,
+        peer_mxid: String,
+        status: DmPeerStatus,
+        now: Instant,
+    ) {
+        self.pending_direct_rooms.insert(
+            room_id,
+            PendingDirectRoomMeta {
+                peer_mxid,
+                status,
+                recorded_at: now,
+            },
+        );
+    }
+
+    fn remove_pending_direct_room(&mut self, room_id: &str) -> bool {
+        self.pending_direct_rooms.remove(room_id).is_some()
+    }
+
+    fn has_pending_direct_room(&self, room_id: &str) -> bool {
+        self.pending_direct_rooms.contains_key(room_id)
+    }
+
+    fn pending_direct_room_peer(&mut self, room_id: &str, now: Instant) -> Option<String> {
+        self.prune_expired_topology_overlays(now);
+        self.pending_direct_rooms
+            .get(room_id)
+            .map(|meta| meta.peer_mxid.clone())
+    }
+
+    fn pending_direct_room_matches_peer(
+        &mut self,
+        room_id: &str,
+        peer_mxid: &str,
+        now: Instant,
+    ) -> bool {
+        self.prune_expired_topology_overlays(now);
+        self.pending_direct_rooms
+            .get(room_id)
+            .is_some_and(|meta| meta.peer_mxid == peer_mxid)
+    }
+
+    fn update_pending_direct_room_status(
+        &mut self,
+        room_id: &str,
+        peer_mxid: &str,
+        status: DmPeerStatus,
+    ) {
+        if let Some(meta) = self.pending_direct_rooms.get_mut(room_id) {
+            if meta.peer_mxid == peer_mxid {
+                meta.status = status;
+            }
+        }
+    }
+
+    fn reconcile_direct_room(
+        &mut self,
+        room_id: &str,
+        synced_is_direct: bool,
+        now: Instant,
+    ) -> Option<PendingDirectRoomMeta> {
+        self.prune_expired_topology_overlays(now);
+        if synced_is_direct {
+            self.pending_direct_rooms.remove(room_id);
+            None
+        } else {
+            self.pending_direct_rooms.get(room_id).cloned()
+        }
+    }
+
+    fn record_dm_peer_proven_joined(&mut self, room_id: String, peer_mxid: String, now: Instant) {
+        let key = (room_id, peer_mxid);
+        if !self.observed_dm_peer_joined.contains_key(&key)
+            && self.observed_dm_peer_joined.len() >= MAX_OBSERVED_DM_PEER_JOINED_ENTRIES
+        {
+            if let Some(oldest) = self
+                .observed_dm_peer_joined
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.observed_dm_peer_joined.remove(&oldest);
+            }
+        }
+        self.observed_dm_peer_joined.insert(key, now);
+    }
+
+    fn is_dm_peer_proven_joined(&self, room_id: &str, peer_mxid: &str) -> bool {
+        self.observed_dm_peer_joined
+            .contains_key(&(room_id.to_owned(), peer_mxid.to_owned()))
+    }
+
+    fn clear_dm_peer_proven_joined(&mut self, room_id: &str, peer_mxid: &str) {
+        self.observed_dm_peer_joined
+            .remove(&(room_id.to_owned(), peer_mxid.to_owned()));
+    }
+
+    fn clear_dm_peer_proven_joined_for_room(&mut self, room_id: &str) {
+        self.observed_dm_peer_joined
+            .retain(|(rid, _), _| rid != room_id);
+    }
+
+    fn try_begin_dm_member_refresh(&mut self, room_id: &str, now: Instant) -> bool {
+        self.dm_member_refresh_at
+            .retain(|_, ts| now.saturating_duration_since(*ts) < DM_MEMBER_REFRESH_COOLDOWN);
+        if self.dm_member_refresh_at.contains_key(room_id) {
+            return false;
+        }
+        if self.dm_member_refresh_at.len() >= MAX_DM_MEMBER_REFRESH_ENTRIES {
+            if let Some(oldest) = self
+                .dm_member_refresh_at
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.dm_member_refresh_at.remove(&oldest);
+            }
+        }
+        self.dm_member_refresh_at.insert(room_id.to_owned(), now);
+        true
+    }
+
     fn prune_expired_topology_overlays(&mut self, now: Instant) {
         self.pending_space_children.retain(|_, overlay| {
             now.saturating_duration_since(overlay.recorded_at) < PENDING_TOPOLOGY_OVERLAY_TTL
         });
         self.pending_created_rooms.retain(|_, meta| {
+            now.saturating_duration_since(meta.recorded_at) < PENDING_TOPOLOGY_OVERLAY_TTL
+        });
+        self.pending_direct_rooms.retain(|_, meta| {
             now.saturating_duration_since(meta.recorded_at) < PENDING_TOPOLOGY_OVERLAY_TTL
         });
     }
@@ -3397,8 +3544,13 @@ impl MatrixBackend for MatrixSdkBackend {
             room.leave()
                 .await
                 .map_err(|e| BackendError::Protocol(e.to_string()))?;
-            lock_maps(&maps).remove_pending_created_room(&room_id_owned);
-            lock_maps(&maps).invalidate_all_space_hierarchies();
+            {
+                let mut guard = lock_maps(&maps);
+                guard.remove_pending_created_room(&room_id_owned);
+                guard.remove_pending_direct_room(&room_id_owned);
+                guard.clear_dm_peer_proven_joined_for_room(&room_id_owned);
+                guard.invalidate_all_space_hierarchies();
+            }
             emit_topology_snapshot(&client, &maps, &evt_tx).await;
             Ok(())
         })
@@ -3450,7 +3602,11 @@ impl MatrixBackend for MatrixSdkBackend {
             // 1. Reuse an already-joined 1:1 DM room (matching `m.direct` or 2-member direct room).
             if let Some(existing) = find_existing_joined_dm_room(&client, &parsed_uid).await {
                 let room_id = existing.room_id().to_string();
-                ensure_direct_account_data(&client, &parsed_uid, existing.room_id()).await;
+                let peer_uid_ref: &UserId = &parsed_uid;
+                let direct_id = <&DirectUserIdentifier>::from(peer_uid_ref);
+                if !existing.direct_targets().contains(direct_id) {
+                    ensure_direct_account_data(&client, &parsed_uid, existing.room_id()).await;
+                }
                 emit_topology_snapshot(&client, &maps, &evt_tx).await;
                 return Ok(room_id);
             }
@@ -3473,18 +3629,40 @@ impl MatrixBackend for MatrixSdkBackend {
                     .join()
                     .await
                     .map_err(|e| BackendError::Protocol(e.to_string()))?;
-                ensure_direct_account_data(&client, &parsed_uid, invited.room_id()).await;
                 let room_id = invited.room_id().to_string();
+                let now = Instant::now();
+                {
+                    let mut guard = lock_maps(&maps);
+                    guard.record_pending_direct_room(
+                        room_id.clone(),
+                        parsed_uid.to_string(),
+                        DmPeerStatus::Joined,
+                        now,
+                    );
+                    guard.record_dm_peer_proven_joined(
+                        room_id.clone(),
+                        parsed_uid.to_string(),
+                        now,
+                    );
+                }
+                ensure_direct_account_data(&client, &parsed_uid, invited.room_id()).await;
                 emit_topology_snapshot(&client, &maps, &evt_tx).await;
                 return Ok(room_id);
             }
 
+            // `client.create_dm` delegates to `client.create_room`, which already calls
+            // `client.account().mark_as_dm(...)` via fresh server fetch under `mark_as_dm_lock`.
             let created_room = client
                 .create_dm(&parsed_uid)
                 .await
                 .map_err(|e| BackendError::Protocol(e.to_string()))?;
-            ensure_direct_account_data(&client, &parsed_uid, created_room.room_id()).await;
             let room_id = created_room.room_id().to_string();
+            lock_maps(&maps).record_pending_direct_room(
+                room_id.clone(),
+                parsed_uid.to_string(),
+                DmPeerStatus::Invited,
+                Instant::now(),
+            );
             emit_topology_snapshot(&client, &maps, &evt_tx).await;
             Ok(room_id)
         })
@@ -3525,12 +3703,27 @@ impl MatrixBackend for MatrixSdkBackend {
             room.join()
                 .await
                 .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            let joined_id = room.room_id().to_string();
             if was_direct_invite {
                 if let Some(peer_uid) = dm_inviter_uid {
+                    let now = Instant::now();
+                    {
+                        let mut guard = lock_maps(&maps);
+                        guard.record_pending_direct_room(
+                            joined_id.clone(),
+                            peer_uid.to_string(),
+                            DmPeerStatus::Joined,
+                            now,
+                        );
+                        guard.record_dm_peer_proven_joined(
+                            joined_id.clone(),
+                            peer_uid.to_string(),
+                            now,
+                        );
+                    }
                     ensure_direct_account_data(&client, &peer_uid, room.room_id()).await;
                 }
             }
-            let joined_id = room.room_id().to_string();
             emit_topology_snapshot(&client, &maps, &evt_tx).await;
             Ok(joined_id)
         })
@@ -3549,6 +3742,11 @@ impl MatrixBackend for MatrixSdkBackend {
             room.leave()
                 .await
                 .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            {
+                let mut guard = lock_maps(&maps);
+                guard.remove_pending_direct_room(&room_id_owned);
+                guard.clear_dm_peer_proven_joined_for_room(&room_id_owned);
+            }
             emit_topology_snapshot(&client, &maps, &evt_tx).await;
             Ok(())
         })
@@ -3629,6 +3827,62 @@ impl MatrixBackend for MatrixSdkBackend {
             })
         })
         .await
+    }
+
+    async fn refresh_dm_peer_status(&self, room_id: &str) {
+        let room_id_owned = room_id.trim().to_owned();
+        if room_id_owned.is_empty() {
+            return;
+        }
+        let session = {
+            let guard = self.active.read().await;
+            guard
+                .as_ref()
+                .map(|s| (s.client.clone(), Arc::clone(&s.maps)))
+        };
+        let Some((client, maps)) = session else {
+            return;
+        };
+        let Ok(parsed) = RoomId::parse(&room_id_owned) else {
+            return;
+        };
+        let Some(room) = client.get_room(&parsed) else {
+            return;
+        };
+        if room.is_space() || room.state() != RoomState::Joined {
+            return;
+        }
+        let now = Instant::now();
+        let synced_is_direct = room.is_direct().await.unwrap_or(false);
+        let peer_mxid = if synced_is_direct {
+            let targets = room.direct_targets();
+            if targets.len() == 1 {
+                targets.into_iter().next().map(|u| u.to_string())
+            } else {
+                None
+            }
+        } else {
+            lock_maps(&maps).pending_direct_room_peer(&room_id_owned, now)
+        };
+        let Some(peer_mxid) = peer_mxid else {
+            return;
+        };
+        if room_has_joined_member(&room, &peer_mxid).await {
+            notify_topology_refresh(&maps);
+            return;
+        }
+        if !lock_maps(&maps).try_begin_dm_member_refresh(&room_id_owned, now) {
+            return;
+        }
+        if let Err(err) = room.sync_members().await {
+            tracing::debug!(
+                room_id = %room_id_owned,
+                ?err,
+                "Silent DM peer membership refresh failed"
+            );
+            return;
+        }
+        notify_topology_refresh(&maps);
     }
 
     async fn invite_user_to_room(&self, room_id: &str, user_id: &str) -> Result<(), BackendError> {
@@ -6320,6 +6574,8 @@ fn register_client_handlers(
                 let maps = Arc::clone(&maps);
                 let evt_tx = evt_tx.clone();
                 async move {
+                    maybe_heal_dm_peer_on_message(&client, &room, &ev.sender, &maps).await;
+
                     if matches!(ev.content.msgtype, MessageType::VerificationRequest(_)) {
                         if client.user_id().is_some_and(|me| me == ev.sender) {
                             return;
@@ -6480,33 +6736,37 @@ fn register_client_handlers(
     {
         let maps = Arc::clone(maps);
         let evt_tx = evt_tx.clone();
-        client.add_event_handler(move |ev: OriginalSyncStickerEvent, room: Room| {
-            let maps = Arc::clone(&maps);
-            let evt_tx = evt_tx.clone();
-            async move {
-                let is_encrypted = matches!(room.encryption_state(), EncryptionState::Encrypted);
-                let sender_display_name =
-                    resolve_member_display_name(Some(&room), &ev.sender, &maps).await;
-                if let Some(item) = convert_sticker_message(
-                    room.room_id().as_str(),
-                    ev.event_id.as_str(),
-                    ev.sender.as_str(),
-                    sender_display_name,
-                    u64::from(ev.origin_server_ts.0),
-                    &ev.content,
-                    is_encrypted,
-                ) {
-                    let _ = evt_tx
-                        .send_async(BackendEvent::TimelineDiff {
-                            room_id: room.room_id().to_string(),
-                            items: vec![item],
-                            prepend_history: false,
-                            has_more_back: None,
-                        })
-                        .await;
+        client.add_event_handler(
+            move |ev: OriginalSyncStickerEvent, room: Room, client: Client| {
+                let maps = Arc::clone(&maps);
+                let evt_tx = evt_tx.clone();
+                async move {
+                    maybe_heal_dm_peer_on_message(&client, &room, &ev.sender, &maps).await;
+                    let is_encrypted =
+                        matches!(room.encryption_state(), EncryptionState::Encrypted);
+                    let sender_display_name =
+                        resolve_member_display_name(Some(&room), &ev.sender, &maps).await;
+                    if let Some(item) = convert_sticker_message(
+                        room.room_id().as_str(),
+                        ev.event_id.as_str(),
+                        ev.sender.as_str(),
+                        sender_display_name,
+                        u64::from(ev.origin_server_ts.0),
+                        &ev.content,
+                        is_encrypted,
+                    ) {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::TimelineDiff {
+                                room_id: room.room_id().to_string(),
+                                items: vec![item],
+                                prepend_history: false,
+                                has_more_back: None,
+                            })
+                            .await;
+                    }
                 }
-            }
-        });
+            },
+        );
     }
 
     // 4b. Undecrypted live `m.room.encrypted` events (retained in bounded UTD cache)
@@ -6522,7 +6782,10 @@ fn register_client_handlers(
                     let sender_display_name = match extract_raw_encrypted_sender(&ev)
                         .and_then(|s| UserId::parse(&s).ok())
                     {
-                        Some(uid) => resolve_member_display_name(Some(&room), &uid, &maps).await,
+                        Some(uid) => {
+                            maybe_heal_dm_peer_on_message(&client, &room, &uid, &maps).await;
+                            resolve_member_display_name(Some(&room), &uid, &maps).await
+                        }
                         None => None,
                     };
                     if let Some(item) =
@@ -6913,6 +7176,59 @@ fn register_client_handlers(
             },
         );
     }
+
+    // 11. Live `m.direct` account data updates -> throttled topology refresh.
+    {
+        let maps = Arc::clone(maps);
+        client.add_event_handler(move |_ev: DirectEvent| {
+            let maps = Arc::clone(&maps);
+            async move {
+                notify_topology_refresh(&maps);
+            }
+        });
+    }
+
+    // 12. Live `m.room.member` transitions in DM / pending-DM rooms -> reconcile pending status & refresh.
+    {
+        let maps = Arc::clone(maps);
+        client.add_event_handler(
+            move |ev: OriginalSyncRoomMemberEvent, room: Room, client: Client| {
+                let maps = Arc::clone(&maps);
+                async move {
+                    if room.is_space() {
+                        return;
+                    }
+                    let room_id_str = room.room_id().to_string();
+                    let is_own_member = client
+                        .user_id()
+                        .is_some_and(|me| me.as_str() == ev.state_key.as_str());
+                    let is_direct = room.is_direct().await.unwrap_or(false);
+                    let target_uid: &UserId = &ev.state_key;
+                    let target_direct_id = <&DirectUserIdentifier>::from(target_uid);
+                    let matches_direct_target =
+                        is_direct && room.direct_targets().contains(target_direct_id);
+                    let prev_membership = ev.unsigned.prev_content.as_ref().map(|c| &c.membership);
+                    let should_refresh = {
+                        let mut guard = lock_maps(&maps);
+                        apply_dm_member_transition(
+                            &mut guard,
+                            &room_id_str,
+                            ev.state_key.as_str(),
+                            is_own_member,
+                            is_direct,
+                            matches_direct_target,
+                            prev_membership,
+                            &ev.content.membership,
+                            Instant::now(),
+                        )
+                    };
+                    if should_refresh {
+                        notify_topology_refresh(&maps);
+                    }
+                }
+            },
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7210,6 +7526,7 @@ async fn run_native_sliding_sync_loop(
     let mut consecutive_transient_errors: u32 = 0;
     let mut first_sync_logged = false;
     let mut topology_throttle = TopologyBurstThrottle::new(TOPOLOGY_BURST_MIN_INTERVAL);
+    let topology_notify = Arc::clone(&lock_maps(maps).topology_notify);
     let mut lifecycle_gate = SyncLifecycleGate::default();
     let mut initial_snapshots_emitted = false;
 
@@ -7245,6 +7562,12 @@ async fn run_native_sliding_sync_loop(
                     }, if pending_delay.is_some() => {
                         emit_topology_snapshot(client, maps, evt_tx).await;
                         topology_throttle.mark_emitted(Instant::now());
+                        continue;
+                    }
+                    _ = topology_notify.notified() => {
+                        if topology_throttle.should_emit(Instant::now()) {
+                            emit_topology_snapshot(client, maps, evt_tx).await;
+                        }
                         continue;
                     }
                     step = stream.next() => step,
@@ -7404,17 +7727,35 @@ async fn run_legacy_sync_v2_loop(
     let mut settings = SyncSettings::default().timeout(Duration::from_secs(15));
     let mut consecutive_errors: u32 = 0;
     let mut first_sync_logged = false;
+    let mut topology_throttle = TopologyBurstThrottle::new(TOPOLOGY_BURST_MIN_INTERVAL);
+    let topology_notify = Arc::clone(&lock_maps(maps).topology_notify);
     let mut lifecycle_gate = SyncLifecycleGate::default();
     let mut initial_snapshots_emitted = false;
     loop {
         if *shutdown_rx.borrow() || evt_tx.is_disconnected() {
             return;
         }
+        let pending_delay = topology_throttle.remaining_cooldown(Instant::now());
         let sync_res = tokio::select! {
             biased;
             res = shutdown_rx.changed() => {
                 if res.is_err() || *shutdown_rx.borrow() {
                     return;
+                }
+                continue;
+            }
+            _ = async {
+                if let Some(delay) = pending_delay {
+                    tokio::time::sleep(delay).await;
+                }
+            }, if pending_delay.is_some() => {
+                emit_topology_snapshot(client, maps, evt_tx).await;
+                topology_throttle.mark_emitted(Instant::now());
+                continue;
+            }
+            _ = topology_notify.notified() => {
+                if topology_throttle.should_emit(Instant::now()) {
+                    emit_topology_snapshot(client, maps, evt_tx).await;
                 }
                 continue;
             }
@@ -7436,8 +7777,10 @@ async fn run_legacy_sync_v2_loop(
                     return;
                 }
                 // Topology has no dedicated SDK room-list/space watcher in
-                // `install_session`, so it stays on the sync-driven path.
-                emit_topology_snapshot(client, maps, evt_tx).await;
+                // `install_session`, so it stays on the throttled sync-driven path.
+                if topology_throttle.should_emit(Instant::now()) {
+                    emit_topology_snapshot(client, maps, evt_tx).await;
+                }
                 if !first_sync_logged {
                     first_sync_logged = true;
                     tracing::info!("Initial Matrix sync topology ready");
@@ -7478,31 +7821,37 @@ async fn run_legacy_sync_v2_loop(
     }
 }
 
+fn build_native_sliding_sync_required_state() -> Vec<(StateEventType, String)> {
+    vec![
+        (StateEventType::RoomEncryption, String::new()),
+        (StateEventType::SpaceChild, "*".to_owned()),
+        (StateEventType::RoomCreate, String::new()),
+        (StateEventType::RoomName, String::new()),
+        (StateEventType::RoomTopic, String::new()),
+        (StateEventType::RoomTombstone, String::new()),
+        (StateEventType::RoomMember, "$LAZY".to_owned()),
+        (StateEventType::RoomMember, "$ME".to_owned()),
+        (StateEventType::CallMember, "*".to_owned()),
+        (StateEventType::from("m.call.member"), "*".to_owned()),
+        (StateEventType::from("m.room.image_pack"), "*".to_owned()),
+        (
+            StateEventType::from("im.ponies.room_emotes"),
+            "*".to_owned(),
+        ),
+        (
+            StateEventType::from(ROOM_SOUNDBOARD_EVENT_TYPE),
+            "*".to_owned(),
+        ),
+    ]
+}
+
 async fn build_native_sliding_sync(
     client: &Client,
 ) -> Result<matrix_sdk::SlidingSync, matrix_sdk::Error> {
     let list = SlidingSyncList::builder("all_rooms")
         .sync_mode(SlidingSyncMode::new_growing(20))
         .timeline_limit(15)
-        .required_state(vec![
-            (StateEventType::RoomEncryption, String::new()),
-            (StateEventType::SpaceChild, "*".to_owned()),
-            (StateEventType::RoomCreate, String::new()),
-            (StateEventType::RoomName, String::new()),
-            (StateEventType::RoomTopic, String::new()),
-            (StateEventType::RoomTombstone, String::new()),
-            (StateEventType::CallMember, "*".to_owned()),
-            (StateEventType::from("m.call.member"), "*".to_owned()),
-            (StateEventType::from("m.room.image_pack"), "*".to_owned()),
-            (
-                StateEventType::from("im.ponies.room_emotes"),
-                "*".to_owned(),
-            ),
-            (
-                StateEventType::from(ROOM_SOUNDBOARD_EVENT_TYPE),
-                "*".to_owned(),
-            ),
-        ]);
+        .required_state(build_native_sliding_sync_required_state());
 
     let (e2ee, to_device, account_data) = build_native_sliding_sync_extensions();
     let mut typing = sliding_sync_v5::request::Typing::default();
@@ -7685,48 +8034,304 @@ async fn find_existing_invited_dm_room(client: &Client, target_uid: &UserId) -> 
     None
 }
 
+fn notify_topology_refresh(maps: &Arc<StdMutex<SdkRuntimeMaps>>) {
+    let notify = Arc::clone(&lock_maps(maps).topology_notify);
+    notify.notify_one();
+}
+
+fn direct_content_contains_room(
+    content: &DirectEventContent,
+    peer_uid: &UserId,
+    room_id: &RoomId,
+) -> bool {
+    let direct_key = <&DirectUserIdentifier>::from(peer_uid);
+    content
+        .0
+        .get(direct_key)
+        .is_some_and(|rooms| rooms.iter().any(|existing| existing == room_id))
+}
+
 async fn ensure_direct_account_data(client: &Client, peer_uid: &UserId, room_id: &RoomId) {
-    let direct_key: OwnedDirectUserIdentifier = peer_uid.to_owned().into();
-    let mut content = client
+    // Always fetch server-side `m.direct` instead of reading a potentially stale/empty local cache
+    // so concurrent `m.direct` updates on other clients are never clobbered.
+    let raw_content = match client
         .account()
-        .account_data::<DirectEventContent>()
+        .fetch_account_data_static::<DirectEventContent>()
         .await
-        .ok()
-        .flatten()
-        .and_then(|raw| raw.deserialize().ok())
-        .unwrap_or_default();
-    let entry = content.0.entry(direct_key).or_default();
-    if entry.iter().any(|existing| existing == room_id) {
-        return;
+    {
+        Ok(raw) => raw,
+        Err(err) => {
+            tracing::warn!(
+                ?err,
+                peer = %peer_uid,
+                %room_id,
+                "Non-fatal error fetching server m.direct account data; skipping update to avoid clobbering"
+            );
+            return;
+        }
+    };
+    if let Some(raw) = raw_content {
+        let content = match raw.deserialize() {
+            Ok(content) => content,
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    peer = %peer_uid,
+                    %room_id,
+                    "Non-fatal error deserializing server m.direct account data; skipping update to avoid clobbering"
+                );
+                return;
+            }
+        };
+        if direct_content_contains_room(&content, peer_uid, room_id) {
+            return;
+        }
     }
-    entry.push(room_id.to_owned());
-    if let Err(err) = client.account().set_account_data(content).await {
+    if let Err(err) = client
+        .account()
+        .mark_as_dm(room_id, &[peer_uid.to_owned()])
+        .await
+    {
         tracing::warn!(
             ?err,
             peer = %peer_uid,
             %room_id,
-            "Non-fatal error updating m.direct account data"
+            "Non-fatal error updating m.direct account data via mark_as_dm"
         );
     }
 }
 
-async fn resolve_dm_peer_status(room: &Room, peer_mxid: &str) -> DmPeerStatus {
-    if let Ok(peer_uid) = UserId::parse(peer_mxid) {
-        if let Ok(Some(member)) = room.get_member_no_sync(&peer_uid).await {
-            return match member.membership() {
-                MembershipState::Join => DmPeerStatus::Joined,
-                MembershipState::Invite => DmPeerStatus::Invited,
-                MembershipState::Leave | MembershipState::Ban | _ => DmPeerStatus::Left,
-            };
+fn is_dm_member_transition(
+    prev_membership: Option<&MembershipState>,
+    new_membership: &MembershipState,
+) -> bool {
+    match prev_membership {
+        Some(prev) => prev != new_membership,
+        None => matches!(
+            new_membership,
+            MembershipState::Join
+                | MembershipState::Invite
+                | MembershipState::Leave
+                | MembershipState::Ban
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_dm_member_transition(
+    maps: &mut SdkRuntimeMaps,
+    room_id: &str,
+    target_user_id: &str,
+    is_own_member: bool,
+    is_direct: bool,
+    matches_direct_target: bool,
+    prev_membership: Option<&MembershipState>,
+    new_membership: &MembershipState,
+    now: Instant,
+) -> bool {
+    maps.prune_expired_topology_overlays(now);
+    if is_own_member {
+        if matches!(
+            new_membership,
+            MembershipState::Leave | MembershipState::Ban
+        ) {
+            let had_pending = maps.remove_pending_direct_room(room_id);
+            maps.clear_dm_peer_proven_joined_for_room(room_id);
+            return is_direct || had_pending;
+        }
+        return false;
+    }
+
+    let has_pending = maps.has_pending_direct_room(room_id);
+    if !is_direct && !has_pending {
+        return false;
+    }
+    if !is_dm_member_transition(prev_membership, new_membership) {
+        return false;
+    }
+
+    let matches_pending_peer = maps.pending_direct_room_matches_peer(room_id, target_user_id, now);
+    let is_dm_peer = matches_direct_target || matches_pending_peer;
+    match new_membership {
+        MembershipState::Join => {
+            if is_dm_peer {
+                maps.update_pending_direct_room_status(
+                    room_id,
+                    target_user_id,
+                    DmPeerStatus::Joined,
+                );
+                maps.record_dm_peer_proven_joined(
+                    room_id.to_owned(),
+                    target_user_id.to_owned(),
+                    now,
+                );
+            }
+        }
+        MembershipState::Invite => {
+            if is_dm_peer {
+                maps.clear_dm_peer_proven_joined(room_id, target_user_id);
+                maps.update_pending_direct_room_status(
+                    room_id,
+                    target_user_id,
+                    DmPeerStatus::Invited,
+                );
+            }
+        }
+        MembershipState::Leave | MembershipState::Ban | _ => {
+            if is_dm_peer {
+                maps.clear_dm_peer_proven_joined(room_id, target_user_id);
+                maps.update_pending_direct_room_status(room_id, target_user_id, DmPeerStatus::Left);
+            }
         }
     }
-    if room.joined_members_count() >= 2 {
-        DmPeerStatus::Joined
-    } else if room.invited_members_count() >= 1 {
-        DmPeerStatus::Invited
+    is_dm_peer
+}
+
+fn resolve_topology_dm_classification(
+    maps: &mut SdkRuntimeMaps,
+    room_id: &str,
+    synced_is_direct: bool,
+    synced_targets: &[String],
+    now: Instant,
+) -> (bool, Option<String>, Option<DmPeerStatus>) {
+    let pending = maps.reconcile_direct_room(room_id, synced_is_direct, now);
+    if synced_is_direct {
+        let peer_mxid = (synced_targets.len() == 1).then(|| synced_targets[0].clone());
+        (true, peer_mxid, None)
+    } else if let Some(meta) = pending {
+        (true, Some(meta.peer_mxid), Some(meta.status))
     } else {
-        DmPeerStatus::Left
+        (false, None, None)
     }
+}
+
+fn resolve_dm_peer_status_from_facts(
+    cached_membership: Option<&MembershipState>,
+    joined_members_count: u64,
+    invited_members_count: u64,
+    pending_fallback_status: Option<DmPeerStatus>,
+    peer_proven_joined: bool,
+) -> DmPeerStatus {
+    match cached_membership {
+        Some(MembershipState::Join) => DmPeerStatus::Joined,
+        Some(MembershipState::Invite) => {
+            if peer_proven_joined || joined_members_count >= 2 {
+                DmPeerStatus::Joined
+            } else {
+                DmPeerStatus::Invited
+            }
+        }
+        Some(MembershipState::Leave | MembershipState::Ban | _) => DmPeerStatus::Left,
+        None => {
+            if peer_proven_joined
+                || joined_members_count >= 2
+                || pending_fallback_status == Some(DmPeerStatus::Joined)
+            {
+                DmPeerStatus::Joined
+            } else if invited_members_count >= 1 {
+                DmPeerStatus::Invited
+            } else if let Some(fallback) = pending_fallback_status {
+                fallback
+            } else {
+                DmPeerStatus::Left
+            }
+        }
+    }
+}
+
+async fn room_has_joined_member(room: &Room, peer_mxid: &str) -> bool {
+    let Ok(peer_uid) = UserId::parse(peer_mxid) else {
+        return false;
+    };
+    matches!(
+        room.get_member_no_sync(&peer_uid).await,
+        Ok(Some(member)) if *member.membership() == MembershipState::Join
+    )
+}
+
+async fn maybe_heal_dm_peer_on_message(
+    client: &Client,
+    room: &Room,
+    sender: &UserId,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+) {
+    if client.user_id().is_some_and(|me| me == sender) {
+        return;
+    }
+    if room.is_space() || room.state() != RoomState::Joined {
+        return;
+    }
+    let room_id_str = room.room_id().to_string();
+    let now = Instant::now();
+    let sender_direct_id = <&DirectUserIdentifier>::from(sender);
+    let synced_is_direct = room.is_direct().await.unwrap_or(false);
+    let is_dm_peer = if synced_is_direct {
+        room.direct_targets().contains(sender_direct_id)
+    } else {
+        lock_maps(maps).pending_direct_room_matches_peer(&room_id_str, sender.as_str(), now)
+    };
+    if !is_dm_peer {
+        return;
+    }
+    if matches!(
+        room.get_member_no_sync(sender).await,
+        Ok(Some(member)) if *member.membership() == MembershipState::Join
+    ) {
+        lock_maps(maps).clear_dm_peer_proven_joined(&room_id_str, sender.as_str());
+        return;
+    }
+
+    let should_sync_members = {
+        let mut guard = lock_maps(maps);
+        guard.update_pending_direct_room_status(
+            &room_id_str,
+            sender.as_str(),
+            DmPeerStatus::Joined,
+        );
+        guard.record_dm_peer_proven_joined(room_id_str.clone(), sender.to_string(), now);
+        guard.try_begin_dm_member_refresh(&room_id_str, now)
+    };
+    notify_topology_refresh(maps);
+
+    if should_sync_members {
+        let room_bg = room.clone();
+        let maps_bg = Arc::clone(maps);
+        tokio::spawn(async move {
+            if let Err(err) = room_bg.sync_members().await {
+                tracing::debug!(
+                    room_id = %room_bg.room_id(),
+                    ?err,
+                    "Background DM member refresh after peer message failed"
+                );
+                return;
+            }
+            notify_topology_refresh(&maps_bg);
+        });
+    }
+}
+
+async fn resolve_dm_peer_status(
+    room: &Room,
+    peer_mxid: &str,
+    pending_fallback_status: Option<DmPeerStatus>,
+    peer_proven_joined: bool,
+) -> DmPeerStatus {
+    let cached_membership = if let Ok(peer_uid) = UserId::parse(peer_mxid) {
+        room.get_member_no_sync(&peer_uid)
+            .await
+            .ok()
+            .flatten()
+            .map(|member| member.membership().clone())
+    } else {
+        None
+    };
+    resolve_dm_peer_status_from_facts(
+        cached_membership.as_ref(),
+        room.joined_members_count(),
+        room.invited_members_count(),
+        pending_fallback_status,
+        peer_proven_joined,
+    )
 }
 
 async fn emit_topology_snapshot(
@@ -7832,29 +8437,55 @@ async fn emit_topology_snapshot(
             continue;
         }
         if room.state() != RoomState::Joined {
+            if matches!(room.state(), RoomState::Left | RoomState::Banned) {
+                let left_id = room.room_id().to_string();
+                let mut guard = lock_maps(maps);
+                guard.remove_pending_direct_room(&left_id);
+                guard.clear_dm_peer_proven_joined_for_room(&left_id);
+            }
             continue;
         }
 
         let room_id_str = room.room_id().to_string();
         seen_room_ids.insert(room_id_str.clone());
         let topic = room.topic().unwrap_or_default();
-        let is_direct = room.is_direct().await.unwrap_or(false);
-        let dm_peer_mxid = if is_direct {
-            let targets = room.direct_targets();
-            if targets.len() == 1 {
-                targets.into_iter().next().map(|u| u.to_string())
-            } else {
-                None
-            }
+        let synced_is_direct = room.is_direct().await.unwrap_or(false);
+        let synced_targets: Vec<String> = if synced_is_direct {
+            room.direct_targets()
+                .into_iter()
+                .map(|u| u.to_string())
+                .collect()
         } else {
-            None
+            Vec::new()
+        };
+        let (is_direct, dm_peer_mxid, pending_direct_status) = {
+            let mut guard = lock_maps(maps);
+            resolve_topology_dm_classification(
+                &mut guard,
+                &room_id_str,
+                synced_is_direct,
+                &synced_targets,
+                now,
+            )
         };
         if is_direct {
             if let Some(ref peer_mxid) = dm_peer_mxid {
-                dm_peer_statuses.insert(
-                    room_id_str.clone(),
-                    resolve_dm_peer_status(room, peer_mxid).await,
-                );
+                let peer_proven_joined =
+                    lock_maps(maps).is_dm_peer_proven_joined(&room_id_str, peer_mxid);
+                let status = resolve_dm_peer_status(
+                    room,
+                    peer_mxid,
+                    pending_direct_status,
+                    peer_proven_joined,
+                )
+                .await;
+                if status == DmPeerStatus::Joined
+                    && peer_proven_joined
+                    && room_has_joined_member(room, peer_mxid).await
+                {
+                    lock_maps(maps).clear_dm_peer_proven_joined(&room_id_str, peer_mxid);
+                }
+                dm_peer_statuses.insert(room_id_str.clone(), status);
             }
         }
         let synced_room_name = room
@@ -11052,6 +11683,277 @@ mod tests {
             t0 + Duration::from_secs(3) + PENDING_TOPOLOGY_OVERLAY_TTL,
         );
         assert!(after_ttl.contains_key("!voice:hs"));
+    }
+
+    #[test]
+    fn native_sliding_sync_required_state_uses_lazy_and_me_member_filters_only() {
+        let required = build_native_sliding_sync_required_state();
+        assert!(
+            required.contains(&(StateEventType::RoomMember, "$LAZY".to_owned())),
+            "Sliding Sync required_state must request (m.room.member, $LAZY)"
+        );
+        assert!(
+            required.contains(&(StateEventType::RoomMember, "$ME".to_owned())),
+            "Sliding Sync required_state must request (m.room.member, $ME)"
+        );
+        assert!(
+            !required.contains(&(StateEventType::RoomMember, "*".to_owned())),
+            "Sliding Sync required_state must NEVER request (m.room.member, *)"
+        );
+    }
+
+    #[test]
+    fn pending_direct_rooms_cover_new_dm_and_accept_invite_before_m_direct_syncs() {
+        let mut maps = SdkRuntimeMaps::default();
+        let t0 = Instant::now();
+
+        // 1. Outgoing DM creation: before `m.direct` echoes back, room is still classified as DM/Invited.
+        maps.record_pending_direct_room(
+            "!dm-new:hs".to_owned(),
+            "@bob:hs".to_owned(),
+            DmPeerStatus::Invited,
+            t0,
+        );
+        let (is_direct, peer, pending_status) = resolve_topology_dm_classification(
+            &mut maps,
+            "!dm-new:hs",
+            false,
+            &[],
+            t0 + Duration::from_secs(1),
+        );
+        assert!(is_direct);
+        assert_eq!(peer.as_deref(), Some("@bob:hs"));
+        assert_eq!(pending_status, Some(DmPeerStatus::Invited));
+        // Brand-new local room has 0 hydrated members/counts; fallback preserves Invited (never Left).
+        assert_eq!(
+            resolve_dm_peer_status_from_facts(None, 0, 0, pending_status, false),
+            DmPeerStatus::Invited
+        );
+
+        // Once `m.direct` echoes back, pending overlay clears cleanly and uses synced targets.
+        let synced_targets = vec!["@bob:hs".to_owned()];
+        let (is_direct_synced, peer_synced, pending_after) = resolve_topology_dm_classification(
+            &mut maps,
+            "!dm-new:hs",
+            true,
+            &synced_targets,
+            t0 + Duration::from_secs(2),
+        );
+        assert!(is_direct_synced);
+        assert_eq!(peer_synced.as_deref(), Some("@bob:hs"));
+        assert_eq!(pending_after, None);
+        assert!(!maps.has_pending_direct_room("!dm-new:hs"));
+
+        // 2. Direct invite acceptance: before `m.direct` echoes back, room stays DM/Joined.
+        maps.record_pending_direct_room(
+            "!dm-accepted:hs".to_owned(),
+            "@carol:hs".to_owned(),
+            DmPeerStatus::Joined,
+            t0,
+        );
+        maps.record_dm_peer_proven_joined("!dm-accepted:hs".to_owned(), "@carol:hs".to_owned(), t0);
+        let (acc_direct, acc_peer, acc_status) = resolve_topology_dm_classification(
+            &mut maps,
+            "!dm-accepted:hs",
+            false,
+            &[],
+            t0 + Duration::from_secs(1),
+        );
+        assert!(acc_direct);
+        assert_eq!(acc_peer.as_deref(), Some("@carol:hs"));
+        assert_eq!(acc_status, Some(DmPeerStatus::Joined));
+        assert_eq!(
+            resolve_dm_peer_status_from_facts(None, 1, 1, acc_status, true),
+            DmPeerStatus::Joined
+        );
+
+        // Even if `m.direct` echoes back while `m.room.member` is still lagging, proven-joined keeps Joined.
+        let carol_targets = vec!["@carol:hs".to_owned()];
+        let (acc_direct_synced, acc_peer_synced, acc_pending_after) =
+            resolve_topology_dm_classification(
+                &mut maps,
+                "!dm-accepted:hs",
+                true,
+                &carol_targets,
+                t0 + Duration::from_secs(2),
+            );
+        assert!(acc_direct_synced);
+        assert_eq!(acc_peer_synced.as_deref(), Some("@carol:hs"));
+        assert_eq!(acc_pending_after, None);
+        assert_eq!(
+            resolve_dm_peer_status_from_facts(
+                Some(&MembershipState::Invite),
+                1,
+                1,
+                None,
+                maps.is_dm_peer_proven_joined("!dm-accepted:hs", "@carol:hs"),
+            ),
+            DmPeerStatus::Joined
+        );
+
+        // Pending direct room expires after PENDING_TOPOLOGY_OVERLAY_TTL if never echoed.
+        maps.record_pending_direct_room(
+            "!dm-exp:hs".to_owned(),
+            "@dave:hs".to_owned(),
+            DmPeerStatus::Invited,
+            t0,
+        );
+        let (exp_direct, exp_peer, exp_status) = resolve_topology_dm_classification(
+            &mut maps,
+            "!dm-exp:hs",
+            false,
+            &[],
+            t0 + PENDING_TOPOLOGY_OVERLAY_TTL,
+        );
+        assert!(!exp_direct);
+        assert_eq!(exp_peer, None);
+        assert_eq!(exp_status, None);
+    }
+
+    #[test]
+    fn dm_member_transitions_and_self_healing_status_reconcile_cleanly() {
+        let mut maps = SdkRuntimeMaps::default();
+        let t0 = Instant::now();
+        maps.record_pending_direct_room(
+            "!dm:hs".to_owned(),
+            "@bob:hs".to_owned(),
+            DmPeerStatus::Invited,
+            t0,
+        );
+
+        // Non-DM room membership events never trigger DM refresh.
+        assert!(!apply_dm_member_transition(
+            &mut maps,
+            "!space-room:hs",
+            "@stranger:hs",
+            false,
+            false,
+            false,
+            Some(&MembershipState::Invite),
+            &MembershipState::Join,
+            t0,
+        ));
+
+        // Profile edit (Join -> Join) does not trigger refresh.
+        assert!(!apply_dm_member_transition(
+            &mut maps,
+            "!dm:hs",
+            "@bob:hs",
+            false,
+            true,
+            true,
+            Some(&MembershipState::Join),
+            &MembershipState::Join,
+            t0,
+        ));
+
+        // Peer Invite -> Join flips pending status to Joined and records proof.
+        assert!(apply_dm_member_transition(
+            &mut maps,
+            "!dm:hs",
+            "@bob:hs",
+            false,
+            false,
+            false,
+            Some(&MembershipState::Invite),
+            &MembershipState::Join,
+            t0 + Duration::from_secs(1),
+        ));
+        assert!(maps.is_dm_peer_proven_joined("!dm:hs", "@bob:hs"));
+        assert_eq!(
+            maps.pending_direct_rooms.get("!dm:hs").map(|m| m.status),
+            Some(DmPeerStatus::Joined)
+        );
+
+        // Lagging member state (Invite) self-heals to Joined when peer is proven joined or joined_count >= 2.
+        assert_eq!(
+            resolve_dm_peer_status_from_facts(Some(&MembershipState::Invite), 1, 1, None, true),
+            DmPeerStatus::Joined
+        );
+        assert_eq!(
+            resolve_dm_peer_status_from_facts(Some(&MembershipState::Invite), 2, 0, None, false),
+            DmPeerStatus::Joined
+        );
+        assert_eq!(
+            resolve_dm_peer_status_from_facts(Some(&MembershipState::Invite), 1, 1, None, false),
+            DmPeerStatus::Invited
+        );
+
+        // Peer Join -> Leave clears proof and marks pending status Left.
+        assert!(apply_dm_member_transition(
+            &mut maps,
+            "!dm:hs",
+            "@bob:hs",
+            false,
+            true,
+            true,
+            Some(&MembershipState::Join),
+            &MembershipState::Leave,
+            t0 + Duration::from_secs(2),
+        ));
+        assert!(!maps.is_dm_peer_proven_joined("!dm:hs", "@bob:hs"));
+        assert_eq!(
+            maps.pending_direct_rooms.get("!dm:hs").map(|m| m.status),
+            Some(DmPeerStatus::Left)
+        );
+
+        // Re-invite clears any stale proof and moves back to Invited.
+        maps.record_dm_peer_proven_joined(
+            "!dm:hs".to_owned(),
+            "@bob:hs".to_owned(),
+            t0 + Duration::from_secs(3),
+        );
+        assert!(apply_dm_member_transition(
+            &mut maps,
+            "!dm:hs",
+            "@bob:hs",
+            false,
+            true,
+            true,
+            Some(&MembershipState::Leave),
+            &MembershipState::Invite,
+            t0 + Duration::from_secs(4),
+        ));
+        assert!(!maps.is_dm_peer_proven_joined("!dm:hs", "@bob:hs"));
+        assert_eq!(
+            maps.pending_direct_rooms.get("!dm:hs").map(|m| m.status),
+            Some(DmPeerStatus::Invited)
+        );
+
+        // Own Leave clears pending overlay and proof map.
+        assert!(apply_dm_member_transition(
+            &mut maps,
+            "!dm:hs",
+            "@alice:hs",
+            true,
+            false,
+            false,
+            Some(&MembershipState::Join),
+            &MembershipState::Leave,
+            t0 + Duration::from_secs(5),
+        ));
+        assert!(!maps.has_pending_direct_room("!dm:hs"));
+    }
+
+    #[test]
+    fn direct_content_contains_room_and_dm_member_refresh_cooldown_behave_correctly() {
+        let peer_uid = UserId::parse("@bob:hs").expect("peer uid");
+        let room_a = RoomId::parse("!dm-a:hs").expect("room a");
+        let room_b = RoomId::parse("!dm-b:hs").expect("room b");
+        let mut content = DirectEventContent::default();
+        content
+            .0
+            .entry(peer_uid.clone().into())
+            .or_default()
+            .push(room_a.clone());
+        assert!(direct_content_contains_room(&content, &peer_uid, &room_a));
+        assert!(!direct_content_contains_room(&content, &peer_uid, &room_b));
+
+        let mut maps = SdkRuntimeMaps::default();
+        let t0 = Instant::now();
+        assert!(maps.try_begin_dm_member_refresh("!dm-a:hs", t0));
+        assert!(!maps.try_begin_dm_member_refresh("!dm-a:hs", t0 + Duration::from_secs(5)));
+        assert!(maps.try_begin_dm_member_refresh("!dm-a:hs", t0 + DM_MEMBER_REFRESH_COOLDOWN));
     }
 
     #[test]

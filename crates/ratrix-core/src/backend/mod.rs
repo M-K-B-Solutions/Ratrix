@@ -368,6 +368,10 @@ pub trait MatrixBackend: Send + Sync + 'static {
         room_id: &str,
     ) -> impl Future<Output = Result<RoomMembersSnapshot, BackendError>> + Send;
 
+    fn refresh_dm_peer_status(&self, _room_id: &str) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
     fn invite_user_to_room(
         &self,
         room_id: &str,

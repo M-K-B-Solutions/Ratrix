@@ -23,13 +23,13 @@ use crate::{
         ActiveVerificationState, AuthState, DeliveryState, DmPeerStatus, E2eeBannerState,
         HomeserverAuthDiscovery, LayoutMode, PendingEdit, PendingInvite, ReactionGroup,
         RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, ReplyPreview, RoomAliasAction,
-        RoomDraft, RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomNotificationMode,
-        RoomPinnedSnapshot, RoomReadState, RoomSearchState, RoomSettingsSnapshot,
-        RoomTimelineState, SecretString, SpaceChildPreview, SpaceItem, SpaceSettingsSnapshot,
-        StickerMeta, SyncLifecycle, SystemSettings, ThreadSummary, TimelineEventItem,
-        TimelinePayload, TypingUser, UserSearchResult, VerificationPhase, VerificationSession,
-        VerificationStage, DEFAULT_USER_SEARCH_LIMIT, MAX_ROOM_DRAFTS, MAX_USER_SEARCH_LIMIT,
-        SYNTHETIC_DM_SPACE_ID,
+        RoomDraft, RoomItem, RoomJoinRuleMode, RoomKind, RoomMemberMembership, RoomMembersSnapshot,
+        RoomNotificationMode, RoomPinnedSnapshot, RoomReadState, RoomSearchState,
+        RoomSettingsSnapshot, RoomTimelineState, SecretString, SpaceChildPreview, SpaceItem,
+        SpaceSettingsSnapshot, StickerMeta, SyncLifecycle, SystemSettings, ThreadSummary,
+        TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult, VerificationPhase,
+        VerificationSession, VerificationStage, DEFAULT_USER_SEARCH_LIMIT, MAX_ROOM_DRAFTS,
+        MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
         resolve_packs_for_room, validate_shortcode, ImagePack, ImagePackUsage, ResolvedRoomPacks,
@@ -4472,6 +4472,21 @@ impl AppState {
                 }
             }
             BackendEvent::RoomMembersUpdated { room_id, snapshot } => {
+                let peer_joined = self.dm_peer_status(&room_id) == Some(DmPeerStatus::Invited)
+                    && self.rooms.iter().any(|r| {
+                        r.id == room_id
+                            && r.is_direct
+                            && r.dm_peer_mxid.as_deref().is_some_and(|peer| {
+                                snapshot.members.iter().any(|m| {
+                                    m.user_id == peer
+                                        && m.membership == RoomMemberMembership::Joined
+                                })
+                            })
+                    });
+                if peer_joined {
+                    self.dm_peer_statuses
+                        .insert(room_id.clone(), DmPeerStatus::Joined);
+                }
                 Arc::make_mut(&mut self.room_members).insert(room_id.clone(), Arc::new(snapshot));
                 if self.loading_members_room_id.as_deref() == Some(room_id.as_str()) {
                     self.loading_members_room_id = None;
@@ -4909,8 +4924,28 @@ impl AppState {
                     }
                 }
 
+                let peer_joined_via_message = !prepend_history
+                    && !is_initial_history_burst
+                    && self.dm_peer_status(&room_id) == Some(DmPeerStatus::Invited)
+                    && self.rooms.iter().any(|r| {
+                        r.id == room_id
+                            && r.is_direct
+                            && r.dm_peer_mxid
+                                .as_deref()
+                                .is_some_and(|peer| items.iter().any(|item| item.sender == peer))
+                    });
+
                 let mut changed =
                     self.upsert_timeline_items(&room_id, items, prepend_history, has_more_back);
+                let mut effects = Vec::new();
+                if peer_joined_via_message {
+                    self.dm_peer_statuses
+                        .insert(room_id.clone(), DmPeerStatus::Joined);
+                    changed = true;
+                    effects.push(BackendEffect::RefreshDmPeerStatus {
+                        room_id: room_id.clone(),
+                    });
+                }
                 if typing_cleared {
                     changed = true;
                 }
@@ -4941,7 +4976,7 @@ impl AppState {
 
                 ReduceOutcome {
                     state_changed: changed,
-                    effects: Vec::new(),
+                    effects,
                     edge_events: notifications,
                 }
             }
@@ -6062,6 +6097,16 @@ impl AppState {
         }
         if prev_room_id != new_room_id {
             self.enforce_inactive_timeline_bounds();
+        }
+        if self.dm_peer_status(new_room_id) == Some(DmPeerStatus::Invited)
+            && self
+                .rooms
+                .iter()
+                .any(|r| r.id == new_room_id && r.is_direct)
+        {
+            effects.push(BackendEffect::RefreshDmPeerStatus {
+                room_id: new_room_id.to_owned(),
+            });
         }
     }
 
@@ -13321,5 +13366,165 @@ mod tests {
         });
         assert!(dm_out.effects.is_empty());
         assert!(state.last_error.as_deref().unwrap().contains("accept"));
+    }
+
+    #[test]
+    fn dm_invited_unlocks_on_peer_message_and_refreshes_on_room_switch_without_error() {
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            homeserver_url: "https://matrix.org".to_owned(),
+            user_id: "@alice:matrix.org".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: true,
+        }));
+        let mut statuses = BTreeMap::new();
+        statuses.insert("!dm-out:matrix.org".to_owned(), DmPeerStatus::Invited);
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: vec![RoomItem {
+                id: "!dm-out:matrix.org".to_owned(),
+                space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                name: "Bob".to_owned(),
+                topic: String::new(),
+                kind: RoomKind::Text,
+                is_direct: true,
+                dm_peer_mxid: Some("@bob:matrix.org".to_owned()),
+                is_encrypted: true,
+                is_invited: false,
+                unread_count: 0,
+                active_participants: 0,
+            }],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: statuses,
+        });
+
+        // Switching to a DM stuck on Invited schedules a silent RefreshDmPeerStatus effect.
+        let sel_out =
+            state.reduce_command(CoreCommand::SelectRoom("!dm-out:matrix.org".to_owned()));
+        assert!(sel_out
+            .effects
+            .contains(&BackendEffect::RefreshDmPeerStatus {
+                room_id: "!dm-out:matrix.org".to_owned(),
+            }));
+        assert!(state.last_error.is_none());
+
+        // Own message or paginated history from peer does NOT unlock Invited -> Joined.
+        let own_diff = state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!dm-out:matrix.org".to_owned(),
+            items: vec![sample_msg(
+                "$self-1",
+                "!dm-out:matrix.org",
+                "@alice:matrix.org",
+                "hey",
+            )],
+            prepend_history: false,
+            has_more_back: None,
+        });
+        assert!(own_diff.effects.is_empty());
+        assert_eq!(
+            state.dm_peer_status("!dm-out:matrix.org"),
+            Some(DmPeerStatus::Invited)
+        );
+
+        let hist_diff = state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!dm-out:matrix.org".to_owned(),
+            items: vec![sample_msg(
+                "$peer-old",
+                "!dm-out:matrix.org",
+                "@bob:matrix.org",
+                "old",
+            )],
+            prepend_history: true,
+            has_more_back: Some(false),
+        });
+        assert!(hist_diff.effects.is_empty());
+        assert_eq!(
+            state.dm_peer_status("!dm-out:matrix.org"),
+            Some(DmPeerStatus::Invited)
+        );
+
+        // Live message from peer immediately flips Invited -> Joined and unlocks SendMessage.
+        let live_diff = state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!dm-out:matrix.org".to_owned(),
+            items: vec![sample_msg(
+                "$peer-live",
+                "!dm-out:matrix.org",
+                "@bob:matrix.org",
+                "accepted!",
+            )],
+            prepend_history: false,
+            has_more_back: None,
+        });
+        assert!(live_diff.state_changed);
+        assert!(live_diff
+            .effects
+            .contains(&BackendEffect::RefreshDmPeerStatus {
+                room_id: "!dm-out:matrix.org".to_owned(),
+            }));
+        assert_eq!(
+            state.dm_peer_status("!dm-out:matrix.org"),
+            Some(DmPeerStatus::Joined)
+        );
+
+        let send_out = state.reduce_command(CoreCommand::SendMessage {
+            room_id: "!dm-out:matrix.org".to_owned(),
+            client_txn_id: "txn-unlocked".to_owned(),
+            body: "welcome!".to_owned(),
+            reply_to_event_id: None,
+            thread_root_event_id: None,
+        });
+        assert!(send_out
+            .effects
+            .iter()
+            .any(|e| matches!(e, BackendEffect::SendMessage { .. })));
+
+        // RoomMembersUpdated also unlocks Invited -> Joined when peer is listed as Joined.
+        let mut reset_statuses = BTreeMap::new();
+        reset_statuses.insert("!dm-out:matrix.org".to_owned(), DmPeerStatus::Invited);
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: Vec::new(),
+            rooms: vec![RoomItem {
+                id: "!dm-out:matrix.org".to_owned(),
+                space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                name: "Bob".to_owned(),
+                topic: String::new(),
+                kind: RoomKind::Text,
+                is_direct: true,
+                dm_peer_mxid: Some("@bob:matrix.org".to_owned()),
+                is_encrypted: true,
+                is_invited: false,
+                unread_count: 0,
+                active_participants: 0,
+            }],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: reset_statuses,
+        });
+        assert_eq!(
+            state.dm_peer_status("!dm-out:matrix.org"),
+            Some(DmPeerStatus::Invited)
+        );
+        state.reduce_backend_event(BackendEvent::RoomMembersUpdated {
+            room_id: "!dm-out:matrix.org".to_owned(),
+            snapshot: crate::domain::RoomMembersSnapshot {
+                members: vec![crate::domain::RoomMemberItem {
+                    user_id: "@bob:matrix.org".to_owned(),
+                    display_name: "Bob".to_owned(),
+                    avatar_url: None,
+                    membership: crate::domain::RoomMemberMembership::Joined,
+                    power_level: 100,
+                    role: crate::domain::classify_member_role(100),
+                }],
+                local_power_level: 100,
+                invite_level: 0,
+                kick_level: 50,
+                ban_level: 50,
+            },
+        });
+        assert_eq!(
+            state.dm_peer_status("!dm-out:matrix.org"),
+            Some(DmPeerStatus::Joined)
+        );
     }
 }
