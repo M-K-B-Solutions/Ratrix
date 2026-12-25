@@ -355,12 +355,114 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Render a comparison markdown report from two saved tray JSON files without capturing.",
     )
     p.add_argument("--local-stack", action="store_true", help="Start disposable local Matrix + LiveKit stack.")
+    p.add_argument("--self-test", action="store_true", help="Run offline deterministic self-tests.")
     p.add_argument("extra_args", nargs="*", help="Extra args passed to the launched binary.")
     return p
 
 
+def run_self_test() -> int:
+    import io
+    import tempfile
+    from contextlib import redirect_stdout
+
+    checks: List[Tuple[str, bool]] = []
+
+    def check(name: str, ok: bool) -> None:
+        checks.append((name, bool(ok)))
+        if not ok:
+            print(f"[perf_tray_probe --self-test] FAIL: {name}", file=sys.stderr)
+
+    def mk_phase(
+        rss: float,
+        pd: float,
+        heap: float,
+        anon: float,
+        vram: Optional[float],
+        vram_source: Optional[str],
+        threads: int,
+        fds: int,
+        nv_fds: int,
+        cpu: float,
+    ) -> Dict[str, Any]:
+        return {
+            "rss_mb": {"avg": rss, "max": rss, "end": rss},
+            "private_dirty_mb": {"avg": pd, "max": pd, "end": pd},
+            "heap_mb": {"end": heap},
+            "anon_mb": {"end": anon},
+            "vram_mb": {"avg": vram, "max": vram, "end": vram},
+            "vram_source": vram_source,
+            "threads": {"avg": threads, "max": threads, "end": threads},
+            "fds_total": {"max": fds, "end": fds},
+            "nvidia_dev_fds": {"end": nv_fds},
+            "cpu_pct": {"avg": cpu, "max": cpu},
+        }
+
+    base = {
+        "version": "base",
+        "captured_at": "2026-01-01T00:00:00+00:00",
+        "provenance": {"git_commit": "aaa", "os": "Linux", "cpu": "CPU", "gpu": "GPU"},
+        "phases": {
+            "open_idle": mk_phase(200.0, 50.0, 20.0, 19.0, 62.0, "compute-apps", 23, 104, 30, 0.0),
+            "tray_idle": mk_phase(200.0, 50.0, 20.0, 19.0, 22.0, "compute-apps", 23, 97, 23, 0.0),
+        },
+    }
+    cand = {
+        "version": "opt",
+        "captured_at": "2026-01-01T01:00:00+00:00",
+        "provenance": {"git_commit": "bbb", "os": "Linux", "cpu": "CPU", "gpu": "GPU"},
+        "phases": {
+            "open_idle": mk_phase(200.0, 50.0, 19.0, 19.0, 62.0, "compute-apps", 23, 104, 30, 0.0),
+            "tray_idle": mk_phase(72.0, 14.0, 6.5, 4.0, None, None, 21, 68, 0, 0.1),
+        },
+    }
+    cand["deltas"] = compute_tray_deltas(cand["phases"])
+    check("top-level delta vram zeroed", cand["deltas"]["tray_idle_vs_open_idle"]["vram_mb"] == -62.0)
+    check("top-level delta nv_fds", cand["deltas"]["tray_idle_vs_open_idle"]["nvidia_dev_fds"] == -30.0)
+    comp = compare_tray_reports(base, cand)
+    tray_row = next(p for p in comp["phases"] if p["phase"] == "tray_idle")
+    vram_m = next(m for m in tray_row["metrics"] if m["key"] == "vram_mb")
+    check("compare vram -100%", vram_m["candidate"] == 0.0 and vram_m["delta"] == -22.0 and vram_m["pct"] == -100.0)
+    md = format_tray_report_markdown(cand, comparison=comp)
+    check("markdown has no N/A with gpu telemetry", "N/A" not in md)
+
+    legacy = {"smaps": {"private_dirty_mb": 12.0, "heap_mb": 4.0, "anon_mb": 3.0}, "fds": {"nvidia_dev_fds": 2}}
+    check("legacy smaps heap fallback", _metric_val(legacy, "heap_mb", "end") == 4.0)
+    check("legacy fds fallback", _metric_val(legacy, "nvidia_dev_fds", "end") == 2.0)
+
+    no_gpu = {
+        "version": "nogpu",
+        "captured_at": "2026-01-01T00:00:00+00:00",
+        "provenance": {"git_commit": "ccc", "os": "Linux", "cpu": "CPU", "gpu": "None"},
+        "phases": {
+            "open_idle": mk_phase(150.0, 40.0, 15.0, 15.0, None, None, 20, 80, 0, 0.0),
+            "tray_idle": mk_phase(100.0, 25.0, 10.0, 10.0, None, None, 18, 60, 0, 0.0),
+        },
+    }
+    no_gpu["deltas"] = compute_tray_deltas(no_gpu["phases"])
+    check("no-gpu keeps vram None", no_gpu["deltas"]["tray_idle_vs_open_idle"]["vram_mb"] is None)
+    check("no-gpu markdown prints N/A", "N/A" in format_tray_report_markdown(no_gpu))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        bp = Path(tmp) / "base.tray.json"
+        cp = Path(tmp) / "opt.tray.json"
+        bp.write_text(json.dumps(base), encoding="utf-8")
+        cp.write_text(json.dumps(cand), encoding="utf-8")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = main(["--compare-only", str(bp), str(cp)])
+        check("--compare-only exits 0", rc == 0)
+        check("--compare-only renders comparison", "Comparison: `base` → `opt`" in buf.getvalue())
+
+    passed = sum(1 for _, ok in checks if ok)
+    total = len(checks)
+    print(f"[perf_tray_probe --self-test] {passed}/{total} checks passed")
+    return 0 if passed == total else 1
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    if args.self_test:
+        return run_self_test()
     if args.compare_only is not None:
         base_path, cand_path = args.compare_only
         base_report = json.loads(base_path.read_text(encoding="utf-8"))

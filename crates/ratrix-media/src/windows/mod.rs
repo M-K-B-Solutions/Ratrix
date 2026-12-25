@@ -11,7 +11,7 @@ pub mod wgc;
 pub mod window_ops;
 
 pub use audio_watch::start_audio_device_watcher;
-pub use memory::reclaim_os_heap_memory;
+pub use memory::{reclaim_idle_process_memory, reclaim_os_heap_memory};
 pub use probe::{
     get_default_communications_endpoint_name, probe_windows_audio_devices, WindowsHardwareProbe,
 };

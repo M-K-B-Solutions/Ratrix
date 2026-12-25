@@ -49,6 +49,9 @@ threads) while hidden in the tray.
   `state.gpu_context.borrow_mut().take()` when `state.windows.is_empty()` and drop the `WgpuContext`
   strictly after releasing the `RefCell` borrow.
 - `WgpuRenderer::new` already lazily recreates `WgpuContext` from `None` when the window reopens.
+- `WaylandClient::open_window` and `X11Client::open_window` now copy `state.compositor_gpu` instead
+  of calling `.take()` so recreating `WgpuContext` after tray restore keeps the compositor GPU
+  hint on hybrid iGPU+dGPU laptops.
 
 ## Tests
 

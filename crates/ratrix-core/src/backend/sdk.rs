@@ -680,13 +680,12 @@ impl SdkRuntimeMaps {
 
     /// Clears and shrinks only safely reconstructible lookup caches for close-to-tray trimming.
     ///
-    /// Preserves UTD tracking, reaction maps, verification flows, optimistic space/room overlays,
-    /// pack sync markers, and watcher abort handles so active sync and E2EE are undisturbed.
+    /// Preserves `media_sources` / `media_source_order` (already capped metadata needed to
+    /// re-download attachments, voice notes, and encrypted images after `TrimForTray` wipes the
+    /// private RAM cache without re-fetching timelines), plus UTD tracking, reaction maps,
+    /// verification flows, optimistic space/room overlays, pack sync markers, and watcher abort
+    /// handles so active sync and E2EE are undisturbed.
     fn trim_transient_caches(&mut self) {
-        self.media_sources.clear();
-        self.media_sources.shrink_to_fit();
-        self.media_source_order.clear();
-        self.media_source_order.shrink_to_fit();
         self.display_name_cache.clear();
         self.display_name_cache.shrink_to_fit();
         self.member_display_name_cache.clear();
@@ -12501,8 +12500,13 @@ mod tests {
 
         maps.trim_transient_caches();
 
-        assert!(maps.media_sources.is_empty());
-        assert!(maps.media_source_order.is_empty());
+        // `media_sources` must remain intact so attachments/voice notes/inline images can still
+        // be re-downloaded after close-to-tray wipes the private RAM cache.
+        assert_eq!(maps.media_sources.len(), 1);
+        assert_eq!(maps.media_source_order.len(), 1);
+        assert!(maps
+            .media_sources
+            .contains_key(&("!r:hs".to_owned(), "$ev1".to_owned())));
         assert!(maps.display_name_cache.is_empty());
         assert!(maps.member_display_name_cache.is_empty());
         assert!(maps.member_display_name_order.is_empty());

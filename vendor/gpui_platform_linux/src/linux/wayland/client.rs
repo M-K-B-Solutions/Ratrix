@@ -1364,7 +1364,9 @@ impl WaylandConnection {
         });
 
         let appearance = state.common.borrow().appearance;
-        let compositor_gpu = state.compositor_gpu.take();
+        // RATRIX PATCH: copy `compositor_gpu` instead of `.take()` so reopening from tray
+        // recreates `WgpuContext` with the original compositor GPU hint on hybrid laptops.
+        let compositor_gpu = state.compositor_gpu;
 
         let (window, surface_id) = WaylandWindow::new(
             handle,

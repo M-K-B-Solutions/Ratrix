@@ -216,6 +216,7 @@ pub(super) struct WindowClosedPlan {
     pub(super) popout_disposition: PopoutCloseDisposition,
     pub(super) publish_tray_hidden: bool,
     pub(super) wipe_private_ram_cache: bool,
+    pub(super) enter_tray_idle: bool,
     pub(super) quit_app: bool,
 }
 
@@ -243,6 +244,7 @@ pub(super) fn resolve_window_closed_by_id(
             popout_disposition: PopoutCloseDisposition::NotPopout,
             publish_tray_hidden: keep_alive,
             wipe_private_ram_cache: keep_alive,
+            enter_tray_idle: keep_alive && popout_window_id.is_none() && !opening_main_window,
             quit_app: !keep_alive,
         };
     }
@@ -281,6 +283,7 @@ pub(super) fn resolve_window_closed_by_id(
             popout_disposition,
             publish_tray_hidden: zero_windows_left && keep_alive,
             wipe_private_ram_cache: false,
+            enter_tray_idle: zero_windows_left && keep_alive,
             quit_app: zero_windows_left && !keep_alive,
         };
     }
@@ -295,6 +298,7 @@ pub(super) fn resolve_window_closed_by_id(
         popout_disposition: PopoutCloseDisposition::NotPopout,
         publish_tray_hidden: zero_windows_left && keep_alive,
         wipe_private_ram_cache: false,
+        enter_tray_idle: zero_windows_left && keep_alive,
         quit_app: zero_windows_left && !keep_alive,
     }
 }
@@ -2440,11 +2444,21 @@ pub fn run_app_with_updater(
                 });
             if should_quit {
                 dispatch_app_quit_shutdown(cx);
-            } else if plan.clear_active_window || plan.clear_popout_window {
-                // Only pause remote video and trim RTC resources when NO window (neither main
-                // nor popout) remains open, so detached popout streams stay live.
-                if let Some(coord) = cx.try_global::<ForegroundCoordinator>() {
-                    if coord.active_window.is_none() && coord.popout_window.is_none() {
+            } else {
+                let enter_tray_idle = plan.enter_tray_idle
+                    || (need_post_stale_main_cleanup && {
+                        let coord = cx.global::<ForegroundCoordinator>();
+                        coord.active_window.is_none()
+                            && coord.popout_window.is_none()
+                            && !coord.opening_window
+                            && should_keep_alive_on_window_close(
+                                coord.latest_state.system.minimize_to_tray_on_close,
+                                coord.desktop_bridge.tray_available,
+                                coord.quitting,
+                            )
+                    });
+                if enter_tray_idle {
+                    if let Some(coord) = cx.try_global::<ForegroundCoordinator>() {
                         coord
                             .rtc_bridge
                             .send(RtcViewCommand::SetTrayVideoPaused(true));

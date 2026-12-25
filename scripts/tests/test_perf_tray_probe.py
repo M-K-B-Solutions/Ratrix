@@ -316,6 +316,13 @@ class TestPerfTrayProbe(unittest.TestCase):
             self.assertTrue((out_dir / "test-tray.tray.json").is_file())
             self.assertTrue((out_dir / "test-tray.tray.md").is_file())
 
+    def test_self_test_flag(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = tray.main(["--self-test"])
+        self.assertEqual(rc, 0)
+        self.assertIn("[perf_tray_probe --self-test]", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

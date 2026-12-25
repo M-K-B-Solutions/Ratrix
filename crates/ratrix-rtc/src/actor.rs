@@ -75,9 +75,38 @@ const DELAYED_HEAP_TRIM_DELAY: Duration = Duration::from_millis(2_500);
 /// Shorter follow-up delay after close-to-tray so async `WgpuContext` and core cache drops finish.
 const TRAY_FOLLOWUP_HEAP_TRIM_DELAY: Duration = Duration::from_millis(500);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeapTrimScope {
+    ActiveCall,
+    IdleOrTray,
+}
+
+impl HeapTrimScope {
+    const fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::IdleOrTray, _) | (_, Self::IdleOrTray) => Self::IdleOrTray,
+            (Self::ActiveCall, Self::ActiveCall) => Self::ActiveCall,
+        }
+    }
+}
+
+type DelayedHeapTrimSlot = Option<(Pin<Box<tokio::time::Sleep>>, HeapTrimScope)>;
+
 #[inline]
-fn schedule_delayed_heap_trim(slot: &mut Option<Pin<Box<tokio::time::Sleep>>>, delay: Duration) {
-    *slot = Some(Box::pin(tokio::time::sleep(delay)));
+fn schedule_delayed_heap_trim(
+    slot: &mut DelayedHeapTrimSlot,
+    delay: Duration,
+    scope: HeapTrimScope,
+) {
+    let target = tokio::time::Instant::now() + delay;
+    let merged_scope = slot.as_ref().map_or(scope, |(_, prev)| prev.merge(scope));
+    if let Some((existing, existing_scope)) = slot.as_mut() {
+        *existing_scope = merged_scope;
+        if existing.deadline() >= target {
+            return;
+        }
+    }
+    *slot = Some((Box::pin(tokio::time::sleep_until(target)), merged_scope));
 }
 /// Maximum number of Olm-verified incoming call keys held temporarily while awaiting `m.call.member`
 /// or LiveKit `ParticipantConnected` confirmation.
@@ -496,7 +525,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
         flume::bounded::<(u64, Option<String>)>(4);
     // Only create a 1 Hz telemetry interval while a call is active so idle CPU wakeups are zero.
     let mut telemetry_tick: Option<tokio::time::Interval> = None;
-    let mut delayed_heap_trim: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut delayed_heap_trim: DelayedHeapTrimSlot = None;
     let mut tray_video_paused = false;
     let mut telemetry_log_tick: u64 = 0;
     let mut local_key_retry_counter: u64 = 0;
@@ -649,7 +678,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                     telemetry_log_tick = 0;
                                     soundboard_limiter.clear();
                                     stop_ptt(&mut ptt_session).await;
-                                    schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY);
+                                    schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY, HeapTrimScope::IdleOrTray);
                                 }
                                 RtcEffect::ApplyLocalMuteDeafen { mic_muted, deafened } => {
                                     *lock_unpoisoned(&mute_deafen) = (mic_muted, deafened);
@@ -921,7 +950,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                     if let Some(rt) = active.as_mut() {
                                         stop_screenshare_streams(rt, &endpoints.evt_tx, &mut telemetry_agg, true, "stop_screenshare").await;
                                         let _ = endpoints.evt_tx.send_async(RtcEvent::TelemetryTick(state.telemetry.clone())).await;
-                                        schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY);
+                                        schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY, HeapTrimScope::ActiveCall);
                                     }
                                 }
                                 RtcEffect::SetScreenshareAudioEnabled { enabled } => {
@@ -998,15 +1027,19 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                     if let Some(rt) = active.as_mut() {
                                         if paused {
                                             pause_remote_video_for_tray(rt).await;
-                                            schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY);
+                                            schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY, HeapTrimScope::ActiveCall);
                                         } else {
                                             resume_remote_video_from_tray(rt).await;
                                         }
                                     }
                                 }
                                 RtcEffect::TrimForTray => {
-                                    let _ = tokio::task::spawn_blocking(trim_allocator_after_call).await;
-                                    schedule_delayed_heap_trim(&mut delayed_heap_trim, TRAY_FOLLOWUP_HEAP_TRIM_DELAY);
+                                    if active.is_none() {
+                                        let _ = tokio::task::spawn_blocking(trim_idle_process_memory).await;
+                                    } else {
+                                        let _ = tokio::task::spawn_blocking(trim_allocator_after_call).await;
+                                    }
+                                    schedule_delayed_heap_trim(&mut delayed_heap_trim, TRAY_FOLLOWUP_HEAP_TRIM_DELAY, HeapTrimScope::IdleOrTray);
                                 }
                                 RtcEffect::SetRemoteScreenshareWatching {
                                     participant_id,
@@ -1043,6 +1076,8 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                             }
                                         } else {
                                             rt.requested_watch_video_tracks
+                                                .retain(|(pid, _)| pid != &participant_id);
+                                            rt.tray_paused_video_tracks
                                                 .retain(|(pid, _)| pid != &participant_id);
                                             rt.requested_watch_audio_tracks
                                                 .retain(|(pid, _)| pid != &participant_id);
@@ -1269,7 +1304,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                             let _ = emit_state_and_errors(&endpoints.evt_tx, &state, out.state_changed, &out.edge_events).await;
                             stop_screenshare_streams(rt, &endpoints.evt_tx, &mut telemetry_agg, true, "external_stop").await;
                             let _ = endpoints.evt_tx.send_async(RtcEvent::TelemetryTick(state.telemetry.clone())).await;
-                            schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY);
+                            schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY, HeapTrimScope::ActiveCall);
                         }
                     }
                 }
@@ -1310,7 +1345,7 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                             &mut ptt_session,
                         )
                         .await;
-                        schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY);
+                        schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY, HeapTrimScope::IdleOrTray);
                     }
                 }
             }
@@ -1327,9 +1362,9 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                         telemetry_tick = None;
                         soundboard_limiter.clear();
                         stop_ptt(&mut ptt_session).await;
-                        schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY);
+                        schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY, HeapTrimScope::IdleOrTray);
                     } else if needs_delayed_trim {
-                        schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY);
+                        schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY, HeapTrimScope::ActiveCall);
                     }
                 }
             }
@@ -1349,12 +1384,16 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                 }
             }
             _ = async {
-                if let Some(sleep) = delayed_heap_trim.as_mut() {
+                if let Some((sleep, _)) = delayed_heap_trim.as_mut() {
                     sleep.as_mut().await;
                 }
             }, if delayed_heap_trim.is_some() => {
-                delayed_heap_trim = None;
-                let _ = tokio::task::spawn_blocking(trim_allocator_after_call).await;
+                let scope = delayed_heap_trim.take().map(|(_, s)| s).unwrap_or(HeapTrimScope::ActiveCall);
+                if scope == HeapTrimScope::IdleOrTray && active.is_none() {
+                    let _ = tokio::task::spawn_blocking(trim_idle_process_memory).await;
+                } else {
+                    let _ = tokio::task::spawn_blocking(trim_allocator_after_call).await;
+                }
             }
             _ = next_opt_interval(&mut telemetry_tick) => {
                 if let Some(rt) = active.as_mut() {
@@ -2504,18 +2543,16 @@ async fn resume_remote_video_from_tray(rt: &mut ActiveCallRuntime) {
     }
     if let Some(session) = rt.session.as_ref() {
         for (pid, tid) in to_resume {
+            let key = (pid.clone(), tid.clone());
             let still_published = rt
                 .published_remote_video_tracks
                 .get(&pid)
                 .is_some_and(|set| set.contains(&tid));
-            let user_unsubscribed = rt
-                .unsubscribed_remote_video_tracks
-                .contains(&(pid.clone(), tid.clone()));
-            let already_subscribed = rt
-                .remote_video_tracks
-                .get(&pid)
-                .is_some_and(|set| set.contains(&tid));
-            if still_published && !user_unsubscribed && !already_subscribed {
+            let user_unsubscribed = rt.unsubscribed_remote_video_tracks.contains(&key);
+            if still_published && !user_unsubscribed {
+                // Record intent so if an in-flight `RemoteVideoTrackUnsubscribed` from closing
+                // to tray arrives after reopen, auto-watched streams also resubscribe.
+                rt.requested_watch_video_tracks.insert(key);
                 if let Err(err) = session.set_remote_track_subscribed(&pid, &tid, true).await {
                     tracing::warn!(
                         participant_id = %pid,
@@ -3909,6 +3946,11 @@ pub(crate) fn trim_allocator_after_call() {
     ratrix_media::reclaim_os_heap_memory();
 }
 
+#[inline]
+pub(crate) fn trim_idle_process_memory() {
+    ratrix_media::reclaim_idle_process_memory();
+}
+
 async fn teardown_active_call<S: MatrixRtcSignalling>(
     active: &mut Option<ActiveCallRuntime>,
     signalling: &Arc<S>,
@@ -3991,7 +4033,7 @@ async fn teardown_active_call<S: MatrixRtcSignalling>(
         rt.created_ts_ms,
     );
     drop(rt);
-    let _ = tokio::task::spawn_blocking(ratrix_media::reclaim_os_heap_memory).await;
+    let _ = tokio::task::spawn_blocking(trim_idle_process_memory).await;
     tracing::info!(room_id = %room_id, "LeaveCall teardown completed");
 }
 
@@ -13789,5 +13831,103 @@ mod tests {
         bridge.send(RtcCommand::LeaveCall);
         bridge.send(RtcCommand::Shutdown);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn actor_rapid_tray_close_reopen_resubscribes_auto_watched_video_after_late_unsubscribe()
+    {
+        let (bridge, task, tr_tx, calls, bob) = start_manual_watch_call_with_bob_share().await;
+        // Enable auto-watch, then publish a fresh track so it is auto-subscribed without ever
+        // being added via manual `SetRemoteScreenshareWatching`. (`TR_VID_1` was already marked
+        // unsubscribed while `auto_watch_screenshares` was false.)
+        bridge.send(RtcCommand::SetAutoWatchScreenshares(true));
+        wait_for_rtc_state(&bridge.evt_rx, "auto_watch=true", |st| {
+            st.auto_watch_screenshares
+        })
+        .await;
+        tr_tx
+            .send_async(TransportEvent::RemoteVideoTrackPublished {
+                participant_id: bob.clone(),
+                track_id: "TR_VID_AUTO".to_owned(),
+            })
+            .await
+            .unwrap();
+        // `WatchRaceSession::set_remote_track_subscribed(true)` automatically emits
+        // `RemoteVideoTrackSubscribed`, so wait for that single auto-subscription to complete.
+        wait_for_rtc_state(&bridge.evt_rx, "auto-watched video subscribed", |st| {
+            st.participants
+                .get(&bob)
+                .is_some_and(|p| p.screenshare_video_subscribed)
+        })
+        .await;
+        let vid_sub_before = count_calls(&calls.lock().unwrap(), "TR_VID_AUTO", true);
+        assert_eq!(vid_sub_before, 1);
+
+        // Rapid close-to-tray -> reopen BEFORE the SFU confirms the unsubscribe.
+        bridge.send(RtcCommand::SetTrayVideoPaused(true));
+        wait_for_calls(&calls, "TR_VID_AUTO paused for tray", |c| {
+            count_calls(c, "TR_VID_AUTO", false) == 1
+        })
+        .await;
+        bridge.send(RtcCommand::SetTrayVideoPaused(false));
+        wait_for_calls(&calls, "TR_VID_AUTO resumed immediately on reopen", |c| {
+            count_calls(c, "TR_VID_AUTO", true) == vid_sub_before + 1
+        })
+        .await;
+
+        // Now the stale unsubscribe from close-to-tray lands late; actor must resubscribe even
+        // though the track originated from auto-watch rather than manual watch.
+        tr_tx
+            .send_async(TransportEvent::RemoteVideoTrackUnsubscribed {
+                participant_id: bob.clone(),
+                track_id: "TR_VID_AUTO".to_owned(),
+            })
+            .await
+            .unwrap();
+        wait_for_calls(
+            &calls,
+            "TR_VID_AUTO resubscribed after late unsubscribe",
+            |c| count_calls(c, "TR_VID_AUTO", true) == vid_sub_before + 2,
+        )
+        .await;
+        wait_for_rtc_state(&bridge.evt_rx, "auto-watched video back live", |st| {
+            st.participants
+                .get(&bob)
+                .is_some_and(|p| p.screenshare_video_subscribed)
+        })
+        .await;
+
+        bridge.send(RtcCommand::LeaveCall);
+        bridge.send(RtcCommand::Shutdown);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn schedule_delayed_heap_trim_preserves_later_deadline_and_merges_scope() {
+        let mut slot: DelayedHeapTrimSlot = None;
+        schedule_delayed_heap_trim(&mut slot, Duration::from_secs(5), HeapTrimScope::ActiveCall);
+        let (first_sleep, first_scope) = slot.as_ref().expect("slot armed");
+        let first_deadline = first_sleep.deadline();
+        assert_eq!(*first_scope, HeapTrimScope::ActiveCall);
+
+        // Shorter delay must NOT pull the deadline earlier, while upgrading scope to IdleOrTray.
+        schedule_delayed_heap_trim(
+            &mut slot,
+            Duration::from_millis(500),
+            HeapTrimScope::IdleOrTray,
+        );
+        let (second_sleep, second_scope) = slot.as_ref().expect("slot still armed");
+        assert_eq!(second_sleep.deadline(), first_deadline);
+        assert_eq!(*second_scope, HeapTrimScope::IdleOrTray);
+
+        // Longer delay MUST extend the deadline while preserving the merged IdleOrTray scope.
+        schedule_delayed_heap_trim(
+            &mut slot,
+            Duration::from_secs(10),
+            HeapTrimScope::ActiveCall,
+        );
+        let (third_sleep, third_scope) = slot.as_ref().expect("slot extended");
+        assert!(third_sleep.deadline() > first_deadline);
+        assert_eq!(*third_scope, HeapTrimScope::IdleOrTray);
     }
 }

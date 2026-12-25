@@ -4710,6 +4710,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trim_for_tray_wipes_private_ram_cache_and_preserves_attachment_redownload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let media_cache = SplitMediaCache::open(
+            dir.path().join("public"),
+            dir.path().join("private"),
+            Some(dir.path().join("prefs.json")),
+            Arc::new(crate::cache::UnavailableMediaKeyProvider),
+        );
+        media_cache.put_private(
+            "!r:hs",
+            "$e1",
+            "tray.bin",
+            "application/octet-stream",
+            b"secret-ram",
+        );
+        assert!(media_cache.stats().private_ram_bytes_used > 0);
+
+        let initial = AppState::empty_logged_out();
+        let (ui_bridge, worker_endpoints) = create_bridge();
+        let backend = Arc::new(MockMatrixBackend::default());
+        let actor_handle = tokio::spawn(run_core_actor_with_cache(
+            initial,
+            Arc::clone(&backend),
+            Arc::clone(&media_cache),
+            worker_endpoints,
+        ));
+
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::TrimForTray)
+            .await
+            .expect("send TrimForTray");
+
+        for _ in 0..6 {
+            if let Ok(CoreEvent::StateChanged(snap)) = ui_bridge.evt_rx.recv_async().await {
+                if snap.cache_stats.private_ram_bytes_used == 0 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(media_cache.stats().private_ram_bytes_used, 0);
+
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::DownloadAttachment {
+                room_id: "!r:hs".to_owned(),
+                event_id: "$e1".to_owned(),
+            })
+            .await
+            .expect("send DownloadAttachment after TrimForTray");
+
+        let dl_evt = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match ui_bridge
+                    .evt_rx
+                    .recv_async()
+                    .await
+                    .expect("receive AttachmentDownloaded")
+                {
+                    CoreEvent::StateChanged(_) => continue,
+                    other => break other,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for AttachmentDownloaded");
+        assert!(matches!(
+            dl_evt,
+            CoreEvent::AttachmentDownloaded { ref data, .. } if data.as_ref() == b"decrypted-mock-payload"
+        ));
+        assert_eq!(backend.private_fetch_calls.load(Ordering::SeqCst), 1);
+
+        ui_bridge
+            .cmd_tx
+            .send_async(CoreCommand::Shutdown)
+            .await
+            .expect("send Shutdown");
+        actor_handle.await.expect("actor exits");
+    }
+
+    #[tokio::test]
     async fn private_image_preview_respects_cache_and_16mib_cap() {
         let dir = tempfile::tempdir().expect("tempdir");
         let media_cache = SplitMediaCache::open(

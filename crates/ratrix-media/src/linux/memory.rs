@@ -68,6 +68,14 @@ pub fn reclaim_os_heap_memory() {
 #[inline]
 pub fn reclaim_os_heap_memory() {}
 
+/// Reclaims freed process memory when idle (closing to tray or after leaving a call).
+///
+/// On Linux glibc this delegates directly to [`reclaim_os_heap_memory`] (`malloc_trim(0)`).
+#[inline]
+pub fn reclaim_idle_process_memory() {
+    reclaim_os_heap_memory();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
