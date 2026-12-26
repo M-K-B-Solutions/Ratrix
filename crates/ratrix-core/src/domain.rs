@@ -695,6 +695,12 @@ pub struct SpaceSettingsSnapshot {
     pub avatar_url: Option<String>,
     pub can_edit_profile: bool,
     pub can_manage_children: bool,
+    #[serde(default)]
+    pub can_edit_power_levels: bool,
+    #[serde(default)]
+    pub local_power_level: i64,
+    #[serde(default)]
+    pub power_levels: RoomPowerLevelsPolicy,
     pub children: Vec<SpaceChildInfo>,
     pub busy: bool,
     pub last_error: Option<String>,
@@ -1564,6 +1570,392 @@ pub fn sort_banned_members(members: &mut [BannedMemberItem]) {
     });
 }
 
+/// Standard MatrixRTC MSC3401 call membership state event type.
+pub const CALL_MEMBER_MSC3401_EVENT_TYPE: &str = "org.matrix.msc3401.call.member";
+
+/// Standard stable MatrixRTC call membership state event type.
+pub const CALL_MEMBER_STABLE_EVENT_TYPE: &str = "m.call.member";
+
+/// Standard Matrix Space child link state event type.
+pub const SPACE_CHILD_EVENT_TYPE: &str = "m.space.child";
+
+/// Key room state event types exposed in the granular `m.room.power_levels` editor.
+pub const ROOM_POLICY_EVENT_TYPES: [&str; 10] = [
+    "m.room.name",
+    "m.room.topic",
+    "m.room.avatar",
+    "m.room.canonical_alias",
+    "m.room.history_visibility",
+    "m.room.power_levels",
+    "m.room.encryption",
+    "m.room.tombstone",
+    "m.room.server_acl",
+    "m.room.pinned_events",
+];
+
+/// Default bounded cap for bulk recent-message redaction (`CoreCommand::RedactUserRecentMessages`).
+pub const DEFAULT_BULK_REDACT_LIMIT: usize = 50;
+
+/// Hard maximum cap for bulk recent-message redaction.
+pub const MAX_BULK_REDACT_LIMIT: usize = 50;
+
+/// Full authoritative `m.room.power_levels` policy exposed to Room Settings and Space Settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomPowerLevelsPolicy {
+    #[serde(default)]
+    pub users_default: i64,
+    #[serde(default)]
+    pub events_default: i64,
+    #[serde(default = "default_state_power_level")]
+    pub state_default: i64,
+    #[serde(default)]
+    pub invite: i64,
+    #[serde(default = "default_state_power_level")]
+    pub kick: i64,
+    #[serde(default = "default_state_power_level")]
+    pub ban: i64,
+    #[serde(default = "default_state_power_level")]
+    pub redact: i64,
+    #[serde(default = "default_state_power_level")]
+    pub notifications_room: i64,
+    #[serde(default)]
+    pub events: BTreeMap<String, i64>,
+}
+
+impl Default for RoomPowerLevelsPolicy {
+    fn default() -> Self {
+        Self {
+            users_default: 0,
+            events_default: 0,
+            state_default: 50,
+            invite: 0,
+            kick: 50,
+            ban: 50,
+            redact: 50,
+            notifications_room: 50,
+            events: BTreeMap::new(),
+        }
+    }
+}
+
+impl RoomPowerLevelsPolicy {
+    /// Resolves the effective power level required to send a state event of `event_type`.
+    #[inline]
+    pub fn effective_state_event_level(&self, event_type: &str) -> i64 {
+        self.events
+            .get(event_type)
+            .copied()
+            .unwrap_or(self.state_default)
+    }
+
+    /// Resolves the effective power level required to edit `m.room.power_levels`.
+    #[inline]
+    pub fn power_levels_event_level(&self) -> i64 {
+        self.effective_state_event_level("m.room.power_levels")
+    }
+
+    /// Resolves the effective power level for MatrixRTC voice/call participation
+    /// (`m.call.member` / `org.matrix.msc3401.call.member`).
+    #[inline]
+    pub fn effective_call_member_level(&self) -> i64 {
+        self.events
+            .get(CALL_MEMBER_STABLE_EVENT_TYPE)
+            .or_else(|| self.events.get(CALL_MEMBER_MSC3401_EVENT_TYPE))
+            .copied()
+            .unwrap_or(self.state_default)
+    }
+
+    /// Returns `true` when `local_power_level` can edit `m.room.power_levels`.
+    #[inline]
+    pub fn can_edit_power_levels(&self, local_power_level: i64) -> bool {
+        local_power_level >= self.power_levels_event_level()
+    }
+
+    /// Returns `true` when `local_power_level` is authorized to modify a threshold currently set to `current_level`.
+    #[inline]
+    pub fn can_modify_threshold(&self, local_power_level: i64, current_level: i64) -> bool {
+        self.can_edit_power_levels(local_power_level)
+            && (is_privileged_creator_power_level(local_power_level)
+                || current_level <= local_power_level)
+    }
+
+    /// Returns `true` when the room is configured in Announcement / Read-Only mode (`events_default >= 50`).
+    #[inline]
+    pub const fn is_announcement_read_only(&self) -> bool {
+        self.events_default >= 50
+    }
+
+    /// Builds a [`RoomPowerLevelsPolicyUpdate`] from this policy's core defaults and tracked event overrides.
+    pub fn to_update(&self, include_space_child: bool) -> RoomPowerLevelsPolicyUpdate {
+        let mut events = BTreeMap::new();
+        for event_type in ROOM_POLICY_EVENT_TYPES {
+            events.insert(
+                event_type.to_owned(),
+                self.effective_state_event_level(event_type),
+            );
+        }
+        if include_space_child {
+            events.insert(
+                SPACE_CHILD_EVENT_TYPE.to_owned(),
+                self.effective_state_event_level(SPACE_CHILD_EVENT_TYPE),
+            );
+        }
+        RoomPowerLevelsPolicyUpdate {
+            users_default: self.users_default,
+            events_default: self.events_default,
+            state_default: self.state_default,
+            invite: self.invite,
+            kick: self.kick,
+            ban: self.ban,
+            redact: self.redact,
+            notifications_room: self.notifications_room,
+            events,
+            call_member_level: Some(self.effective_call_member_level()),
+        }
+    }
+}
+
+/// Desired `m.room.power_levels` policy update applied via read-modify-write.
+///
+/// Untouched `users` entries and unknown `events` keys already on the homeserver
+/// are always preserved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomPowerLevelsPolicyUpdate {
+    pub users_default: i64,
+    pub events_default: i64,
+    pub state_default: i64,
+    pub invite: i64,
+    pub kick: i64,
+    pub ban: i64,
+    pub redact: i64,
+    pub notifications_room: i64,
+    #[serde(default)]
+    pub events: BTreeMap<String, i64>,
+    /// Synchronized threshold written to BOTH `org.matrix.msc3401.call.member` and `m.call.member`.
+    #[serde(default)]
+    pub call_member_level: Option<i64>,
+}
+
+fn validate_threshold_change(
+    label: &str,
+    old_val: i64,
+    new_val: i64,
+    local_power_level: i64,
+) -> Result<(), String> {
+    validate_assignable_power_level(new_val)?;
+    if new_val == old_val {
+        return Ok(());
+    }
+    if is_privileged_creator_power_level(local_power_level) {
+        return Ok(());
+    }
+    if old_val > local_power_level {
+        return Err(format!(
+            "Cannot modify `{label}` because its current level ({old_val}) exceeds your power level ({local_power_level})."
+        ));
+    }
+    if new_val > local_power_level {
+        return Err(format!(
+            "Cannot set `{label}` to {new_val} (above your power level {local_power_level})."
+        ));
+    }
+    Ok(())
+}
+
+/// Validates and merges `update` onto `current` using Matrix `m.room.power_levels`
+/// authorization rules:
+/// - Acting user must satisfy `local_power_level >= current.power_levels_event_level()`.
+/// - Unless acting user is a Room v12+ privileged creator, no modified threshold may
+///   currently exceed `local_power_level` or be raised above `local_power_level`.
+/// - All unknown keys in `current.events` are preserved verbatim.
+/// - `org.matrix.msc3401.call.member` and `m.call.member` are always kept synchronized.
+pub fn apply_power_levels_policy_update(
+    current: &RoomPowerLevelsPolicy,
+    update: &RoomPowerLevelsPolicyUpdate,
+    local_power_level: i64,
+) -> Result<RoomPowerLevelsPolicy, String> {
+    let required_pl = current.power_levels_event_level();
+    if local_power_level < required_pl {
+        return Err(format!(
+            "You need power level {required_pl} or higher to edit room permissions."
+        ));
+    }
+
+    validate_threshold_change(
+        "users_default",
+        current.users_default,
+        update.users_default,
+        local_power_level,
+    )?;
+    validate_threshold_change(
+        "events_default",
+        current.events_default,
+        update.events_default,
+        local_power_level,
+    )?;
+    validate_threshold_change(
+        "state_default",
+        current.state_default,
+        update.state_default,
+        local_power_level,
+    )?;
+    validate_threshold_change("invite", current.invite, update.invite, local_power_level)?;
+    validate_threshold_change("kick", current.kick, update.kick, local_power_level)?;
+    validate_threshold_change("ban", current.ban, update.ban, local_power_level)?;
+    validate_threshold_change("redact", current.redact, update.redact, local_power_level)?;
+    validate_threshold_change(
+        "notifications.room",
+        current.notifications_room,
+        update.notifications_room,
+        local_power_level,
+    )?;
+
+    let mut next = current.clone();
+    next.users_default = update.users_default;
+    next.events_default = update.events_default;
+    next.state_default = update.state_default;
+    next.invite = update.invite;
+    next.kick = update.kick;
+    next.ban = update.ban;
+    next.redact = update.redact;
+    next.notifications_room = update.notifications_room;
+
+    let mut synced_call_level = update.call_member_level;
+
+    for (event_type, &new_val) in &update.events {
+        let key = event_type.trim();
+        if key.is_empty() {
+            return Err("Event type key in power levels cannot be empty.".to_owned());
+        }
+        if key == CALL_MEMBER_MSC3401_EVENT_TYPE || key == CALL_MEMBER_STABLE_EVENT_TYPE {
+            if synced_call_level.is_none() {
+                synced_call_level = Some(new_val);
+            }
+            continue;
+        }
+        let old_val = current.effective_state_event_level(key);
+        validate_threshold_change(key, old_val, new_val, local_power_level)?;
+        let already_explicit = current.events.contains_key(key);
+        if already_explicit || new_val != next.state_default {
+            next.events.insert(key.to_owned(), new_val);
+        }
+    }
+
+    if let Some(call_level) = synced_call_level {
+        let old_msc = current.effective_state_event_level(CALL_MEMBER_MSC3401_EVENT_TYPE);
+        let old_stable = current.effective_state_event_level(CALL_MEMBER_STABLE_EVENT_TYPE);
+        validate_threshold_change(
+            CALL_MEMBER_MSC3401_EVENT_TYPE,
+            old_msc,
+            call_level,
+            local_power_level,
+        )?;
+        validate_threshold_change(
+            CALL_MEMBER_STABLE_EVENT_TYPE,
+            old_stable,
+            call_level,
+            local_power_level,
+        )?;
+        let either_explicit = current.events.contains_key(CALL_MEMBER_MSC3401_EVENT_TYPE)
+            || current.events.contains_key(CALL_MEMBER_STABLE_EVENT_TYPE);
+        if either_explicit || call_level != next.state_default {
+            next.events
+                .insert(CALL_MEMBER_MSC3401_EVENT_TYPE.to_owned(), call_level);
+            next.events
+                .insert(CALL_MEMBER_STABLE_EVENT_TYPE.to_owned(), call_level);
+        }
+    }
+
+    Ok(next)
+}
+
+/// Aggregated result of a bounded bulk redaction (`CoreCommand::RedactUserRecentMessages`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BulkRedactReport {
+    pub room_id: String,
+    pub target_user_id: String,
+    pub attempted: usize,
+    pub removed: usize,
+    pub failed: usize,
+    pub first_error: Option<String>,
+    pub summary: String,
+}
+
+impl BulkRedactReport {
+    /// Builds a concise, user-facing report from bulk redaction counts and optional error list.
+    pub fn from_outcomes(
+        room_id: String,
+        target_user_id: String,
+        attempted: usize,
+        removed: usize,
+        errors: &[String],
+    ) -> Self {
+        let failed = attempted.saturating_sub(removed);
+        let first_error = errors.first().cloned();
+        let summary = if attempted == 0 {
+            "No recent messages found to remove.".to_owned()
+        } else if failed == 0 {
+            format!("Removed {removed} of {attempted} messages")
+        } else if let Some(ref err) = first_error {
+            format!("Removed {removed} of {attempted} messages ({failed} failed: {err})")
+        } else {
+            format!("Removed {removed} of {attempted} messages ({failed} failed)")
+        };
+        Self {
+            room_id,
+            target_user_id,
+            attempted,
+            removed,
+            failed,
+            first_error,
+            summary,
+        }
+    }
+
+    #[inline]
+    pub fn has_failures(&self) -> bool {
+        self.failed > 0
+    }
+}
+
+/// Collects up to `limit` (clamped to [`MAX_BULK_REDACT_LIMIT`]) most-recent non-redacted,
+/// server-delivered event IDs sent by `target_user_id` in `items` (newest first).
+pub fn collect_recent_redactable_event_ids(
+    items: &[TimelineEventItem],
+    target_user_id: &str,
+    limit: usize,
+) -> Vec<String> {
+    let target = target_user_id.trim();
+    let cap = limit.min(MAX_BULK_REDACT_LIMIT);
+    if target.is_empty() || cap == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for item in items.iter().rev() {
+        if out.len() >= cap {
+            break;
+        }
+        if !item.sender.eq_ignore_ascii_case(target) {
+            continue;
+        }
+        if matches!(item.payload, TimelinePayload::Redacted) {
+            continue;
+        }
+        if !matches!(item.delivery, DeliveryState::Sent) {
+            continue;
+        }
+        let eid = item.event_id.trim();
+        if eid.is_empty() || !eid.starts_with('$') {
+            continue;
+        }
+        if seen.insert(eid.to_owned()) {
+            out.push(eid.to_owned());
+        }
+    }
+    out
+}
+
 /// Cached room/space members list, banned users, and power-level thresholds for permission gating.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomMembersSnapshot {
@@ -1574,6 +1966,10 @@ pub struct RoomMembersSnapshot {
     pub invite_level: i64,
     pub kick_level: i64,
     pub ban_level: i64,
+    #[serde(default = "default_state_power_level")]
+    pub redact_level: i64,
+    #[serde(default)]
+    pub events_default: i64,
     #[serde(default = "default_state_power_level")]
     pub state_default: i64,
     #[serde(default)]
@@ -1593,6 +1989,8 @@ impl Default for RoomMembersSnapshot {
             invite_level: 0,
             kick_level: 50,
             ban_level: 50,
+            redact_level: 50,
+            events_default: 0,
             state_default: 50,
             users_default: 0,
             power_levels_event_level: 100,
@@ -1660,6 +2058,60 @@ impl RoomMembersSnapshot {
     #[inline]
     pub fn can_edit_power_levels(&self) -> bool {
         self.local_power_level >= self.power_levels_event_level
+    }
+
+    /// Returns `true` if the local user can send regular room messages (`local_power_level >= events_default`).
+    #[inline]
+    pub fn can_local_send_messages(&self) -> bool {
+        self.is_local_privileged_creator() || self.local_power_level >= self.events_default
+    }
+
+    /// Returns `true` if the local user can redact messages sent by other users (`local_power_level >= redact_level`).
+    #[inline]
+    pub fn can_redact_others(&self) -> bool {
+        self.is_local_privileged_creator() || self.local_power_level >= self.redact_level
+    }
+
+    /// Returns `true` when `target` is silenced by power levels (`effective_pl < events_default`).
+    #[inline]
+    pub fn is_member_muted(&self, target: &RoomMemberItem) -> bool {
+        !target.is_privileged_creator() && target.power_level < self.events_default
+    }
+
+    /// Standard Matrix power-level mute target (`events_default - 1`, e.g. `-1` when `events_default == 0`).
+    #[inline]
+    pub fn mute_power_level(&self) -> i64 {
+        self.events_default.saturating_sub(1)
+    }
+
+    /// Standard Matrix power-level unmute target (`users_default`, removing explicit `users` override).
+    #[inline]
+    pub fn unmute_power_level(&self) -> i64 {
+        self.users_default
+    }
+
+    /// Returns `true` if the local user can mute `target` in this room via power levels.
+    pub fn can_mute_member(&self, local_user_id: Option<&str>, target: &RoomMemberItem) -> bool {
+        local_user_id != Some(target.user_id.as_str())
+            && !self.is_member_muted(target)
+            && self
+                .can_set_power_level(local_user_id, target, self.mute_power_level())
+                .is_ok()
+    }
+
+    /// Returns `true` if the local user can unmute `target` (restore to `users_default`).
+    pub fn can_unmute_member(&self, local_user_id: Option<&str>, target: &RoomMemberItem) -> bool {
+        local_user_id != Some(target.user_id.as_str())
+            && self.is_member_muted(target)
+            && target.power_level != self.unmute_power_level()
+            && self
+                .can_set_power_level(local_user_id, target, self.unmute_power_level())
+                .is_ok()
+    }
+
+    /// Returns `true` if `target` is an invited user whose pending invite can be revoked by the local user.
+    pub fn can_revoke_invite(&self, local_user_id: Option<&str>, target: &RoomMemberItem) -> bool {
+        target.membership == RoomMemberMembership::Invited && self.can_kick(local_user_id, target)
     }
 
     fn can_moderate_target_pl(
@@ -1807,6 +2259,8 @@ pub struct RoomSettingsPermissions {
     pub can_edit_join_rules: bool,
     pub can_edit_aliases: bool,
     pub can_enable_encryption: bool,
+    #[serde(default)]
+    pub can_edit_power_levels: bool,
 }
 
 /// Cached per-room settings snapshot fetched from the Matrix SDK / homeserver.
@@ -1821,6 +2275,10 @@ pub struct RoomSettingsSnapshot {
     pub alt_aliases: Vec<String>,
     pub is_encrypted: bool,
     pub permissions: RoomSettingsPermissions,
+    #[serde(default)]
+    pub local_power_level: i64,
+    #[serde(default)]
+    pub power_levels: RoomPowerLevelsPolicy,
 }
 
 fn validate_sigil_matrix_id(
@@ -1891,6 +2349,7 @@ pub fn compute_room_settings_permissions(
         can_edit_join_rules: can_send_state("m.room.join_rules"),
         can_edit_aliases: can_send_state("m.room.canonical_alias"),
         can_enable_encryption: can_send_state("m.room.encryption"),
+        can_edit_power_levels: can_send_state("m.room.power_levels"),
     }
 }
 
@@ -2966,7 +3425,10 @@ mod tests {
                 can_edit_join_rules: true,
                 can_edit_aliases: false,
                 can_enable_encryption: true,
+                can_edit_power_levels: true,
             },
+            local_power_level: 100,
+            power_levels: RoomPowerLevelsPolicy::default(),
         };
         let json = serde_json::to_string(&snapshot).unwrap();
         let decoded: RoomSettingsSnapshot = serde_json::from_str(&json).unwrap();
@@ -3004,6 +3466,9 @@ mod tests {
             avatar_url: Some("mxc://matrix.org/space".to_owned()),
             can_edit_profile: true,
             can_manage_children: true,
+            can_edit_power_levels: true,
+            local_power_level: 100,
+            power_levels: RoomPowerLevelsPolicy::default(),
             children: vec![SpaceChildInfo {
                 room_id: "!general:matrix.org".to_owned(),
                 name: "general".to_owned(),
@@ -3446,6 +3911,8 @@ mod tests {
             invite_level: 0,
             kick_level: 50,
             ban_level: 60,
+            redact_level: 50,
+            events_default: 0,
             state_default: 50,
             users_default: 0,
             power_levels_event_level: 100,
@@ -3530,5 +3997,208 @@ mod tests {
         assert!(validate_assignable_power_level(PRIVILEGED_CREATOR_POWER_LEVEL).is_err());
         assert!(validate_assignable_power_level(MAX_SAFE_POWER_LEVEL + 1).is_err());
         assert!(validate_assignable_power_level(MAX_SAFE_POWER_LEVEL).is_ok());
+    }
+
+    #[test]
+    fn power_levels_policy_read_modify_write_preserves_unknown_events_syncs_calls_and_enforces_pl()
+    {
+        let mut current = RoomPowerLevelsPolicy::default();
+        current.events.insert("m.room.power_levels".to_owned(), 50);
+        current.events.insert("m.room.server_acl".to_owned(), 100);
+        current
+            .events
+            .insert("com.example.bot.command".to_owned(), 75);
+        current
+            .events
+            .insert(CALL_MEMBER_MSC3401_EVENT_TYPE.to_owned(), 0);
+        current
+            .events
+            .insert(CALL_MEMBER_STABLE_EVENT_TYPE.to_owned(), 0);
+
+        // 1. Moderator (PL 50) can update thresholds <= 50 and sync call.member keys,
+        //    while untouched unknown custom bot keys remain preserved verbatim.
+        let mut update = current.to_update(false);
+        update.events_default = 50; // Announcement / Read-Only toggle
+        update.kick = 25;
+        update.notifications_room = 50;
+        update.call_member_level = Some(50);
+
+        let merged = apply_power_levels_policy_update(&current, &update, 50)
+            .expect("PL 50 mod should be allowed to edit <= 50 thresholds");
+        assert_eq!(merged.events_default, 50);
+        assert_eq!(merged.kick, 25);
+        assert_eq!(merged.events.get("com.example.bot.command"), Some(&75));
+        assert_eq!(merged.events.get("m.room.server_acl"), Some(&100));
+        assert_eq!(merged.events.get(CALL_MEMBER_MSC3401_EVENT_TYPE), Some(&50));
+        assert_eq!(merged.events.get(CALL_MEMBER_STABLE_EVENT_TYPE), Some(&50));
+
+        // 2. Moderator (PL 50) cannot raise any threshold above 50
+        let mut raise_above = current.to_update(false);
+        raise_above.ban = 75;
+        assert!(apply_power_levels_policy_update(&current, &raise_above, 50).is_err());
+
+        // 3. Moderator (PL 50) cannot modify a threshold currently above 50 (`m.room.server_acl = 100`)
+        let mut touch_above = current.to_update(false);
+        touch_above
+            .events
+            .insert("m.room.server_acl".to_owned(), 50);
+        assert!(apply_power_levels_policy_update(&current, &touch_above, 50).is_err());
+
+        // 4. Regular member (PL 0 < m.room.power_levels 50) is rejected outright
+        assert!(apply_power_levels_policy_update(&current, &update, 0).is_err());
+
+        // 5. Room v12 Privileged Creator can modify any threshold including > 100
+        let mut creator_update = current.to_update(true);
+        creator_update
+            .events
+            .insert("m.room.server_acl".to_owned(), 200);
+        creator_update
+            .events
+            .insert(SPACE_CHILD_EVENT_TYPE.to_owned(), 100);
+        creator_update.call_member_level = Some(0);
+        let creator_merged = apply_power_levels_policy_update(
+            &current,
+            &creator_update,
+            PRIVILEGED_CREATOR_POWER_LEVEL,
+        )
+        .expect("Room v12 privileged creator may edit any threshold");
+        assert_eq!(creator_merged.events.get("m.room.server_acl"), Some(&200));
+        assert_eq!(
+            creator_merged.events.get(SPACE_CHILD_EVENT_TYPE),
+            Some(&100)
+        );
+        assert_eq!(
+            creator_merged.events.get(CALL_MEMBER_MSC3401_EVENT_TYPE),
+            Some(&0)
+        );
+        assert_eq!(
+            creator_merged.events.get(CALL_MEMBER_STABLE_EVENT_TYPE),
+            Some(&0)
+        );
+        assert_eq!(
+            creator_merged.events.get("com.example.bot.command"),
+            Some(&75)
+        );
+    }
+
+    #[test]
+    fn mute_unmute_revoke_invite_and_bulk_redact_helpers() {
+        let mk_member = |uid: &str, m: RoomMemberMembership, pl: i64| RoomMemberItem {
+            user_id: uid.to_owned(),
+            display_name: uid.to_owned(),
+            avatar_url: None,
+            membership: m,
+            power_level: pl,
+            role: classify_member_role(pl),
+        };
+        let bob = mk_member("@bob:hs", RoomMemberMembership::Joined, 0);
+        let muted_carol = mk_member("@carol:hs", RoomMemberMembership::Joined, -1);
+        let invited_dave = mk_member("@dave:hs", RoomMemberMembership::Invited, 0);
+        let creator = mk_member(
+            "@creator:hs",
+            RoomMemberMembership::Joined,
+            PRIVILEGED_CREATOR_POWER_LEVEL,
+        );
+
+        let snap = RoomMembersSnapshot {
+            members: vec![
+                bob.clone(),
+                muted_carol.clone(),
+                invited_dave.clone(),
+                creator.clone(),
+            ],
+            local_power_level: 100,
+            kick_level: 50,
+            redact_level: 50,
+            events_default: 0,
+            users_default: 0,
+            power_levels_event_level: 100,
+            ..Default::default()
+        };
+
+        assert_eq!(snap.mute_power_level(), -1);
+        assert_eq!(snap.unmute_power_level(), 0);
+        assert!(!snap.is_member_muted(&bob));
+        assert!(snap.is_member_muted(&muted_carol));
+        assert!(!snap.is_member_muted(&creator));
+        assert!(snap.can_mute_member(Some("@admin:hs"), &bob));
+        assert!(!snap.can_unmute_member(Some("@admin:hs"), &bob));
+        assert!(!snap.can_mute_member(Some("@admin:hs"), &muted_carol));
+        assert!(snap.can_unmute_member(Some("@admin:hs"), &muted_carol));
+        assert!(!snap.can_mute_member(Some("@admin:hs"), &creator));
+        assert!(snap.can_revoke_invite(Some("@admin:hs"), &invited_dave));
+        assert!(!snap.can_revoke_invite(Some("@admin:hs"), &bob));
+        assert!(snap.can_local_send_messages());
+        assert!(snap.can_redact_others());
+
+        // Muted local user cannot send messages
+        let muted_local = RoomMembersSnapshot {
+            local_power_level: -1,
+            events_default: 0,
+            ..snap.clone()
+        };
+        assert!(!muted_local.can_local_send_messages());
+
+        // Bulk redact collection bounds to limit, skips redacted/pending/other senders, newest first
+        let mut items = Vec::new();
+        for i in 0..60 {
+            items.push(TimelineEventItem {
+                event_id: format!("$ev{i}"),
+                room_id: "!r:hs".to_owned(),
+                sender: if i % 5 == 0 {
+                    "@other:hs".to_owned()
+                } else {
+                    "@bob:hs".to_owned()
+                },
+                sender_display_name: None,
+                timestamp_ms: i as u64,
+                formatted_time: "00:00".to_owned(),
+                payload: if i == 58 {
+                    TimelinePayload::Redacted
+                } else {
+                    TimelinePayload::Text {
+                        body: format!("msg {i}"),
+                        inline_emotes: BTreeMap::new(),
+                    }
+                },
+                in_reply_to: None,
+                thread_root_id: None,
+                thread_summary: None,
+                reactions: Vec::new(),
+                is_encrypted: false,
+                delivery: if i == 59 {
+                    DeliveryState::Sending {
+                        client_txn_id: "txn".to_owned(),
+                    }
+                } else {
+                    DeliveryState::Sent
+                },
+                is_edited: false,
+                latest_edit_ts_ms: None,
+            });
+        }
+        let selected = collect_recent_redactable_event_ids(&items, "@bob:hs", 10);
+        assert_eq!(selected.len(), 10);
+        // $ev59 is Sending (skipped), $ev58 is Redacted (skipped) -> newest valid is $ev57
+        assert_eq!(selected[0], "$ev57");
+        assert!(!selected.contains(&"$ev58".to_owned()));
+        assert!(!selected.contains(&"$ev59".to_owned()));
+        assert!(!selected.contains(&"$ev55".to_owned())); // @other:hs
+
+        // Hard cap MAX_BULK_REDACT_LIMIT
+        let capped = collect_recent_redactable_event_ids(&items, "@bob:hs", 999);
+        assert!(capped.len() <= MAX_BULK_REDACT_LIMIT);
+
+        let partial = BulkRedactReport::from_outcomes(
+            "!r:hs".to_owned(),
+            "@bob:hs".to_owned(),
+            5,
+            3,
+            &["M_FORBIDDEN".to_owned(), "M_NOT_FOUND".to_owned()],
+        );
+        assert_eq!(partial.removed, 3);
+        assert_eq!(partial.failed, 2);
+        assert!(partial.has_failures());
+        assert!(partial.summary.contains("Removed 3 of 5 messages"));
     }
 }

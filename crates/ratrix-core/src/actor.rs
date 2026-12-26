@@ -1658,6 +1658,63 @@ fn spawn_backend_effect<B: MatrixBackend>(
                         .await;
                 }
             },
+            BackendEffect::UpdateRoomPowerLevelsPolicy { room_id, policy } => {
+                match backend
+                    .update_room_power_levels_policy(&room_id, policy)
+                    .await
+                {
+                    Ok(()) => {
+                        refresh_and_emit_room_members(backend.as_ref(), &evt_tx, room_id.clone())
+                            .await;
+                        if let Ok(snap) = backend.fetch_space_settings(&room_id).await {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::SpaceSettingsLoaded(snap))
+                                .await;
+                        } else if let Ok(snap) = backend.fetch_room_settings(&room_id).await {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::RoomSettingsUpdated {
+                                    room_id,
+                                    snapshot: snap,
+                                })
+                                .await;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "update_room_power_levels_policy".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::RedactUserRecentMessages {
+                room_id,
+                user_id,
+                event_ids,
+                reason,
+            } => match backend
+                .redact_user_recent_messages(&room_id, &user_id, &event_ids, reason)
+                .await
+            {
+                Ok((report, redacted_event_ids)) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::BulkRedactCompleted {
+                            report,
+                            redacted_event_ids,
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "redact_user_recent_messages".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
+                }
+            },
             BackendEffect::SpaceModerateUser {
                 space_id,
                 user_id,
@@ -3469,6 +3526,9 @@ mod tests {
                     avatar_url: None,
                     can_edit_profile: true,
                     can_manage_children: true,
+                    can_edit_power_levels: true,
+                    local_power_level: 100,
+                    power_levels: crate::domain::RoomPowerLevelsPolicy::default(),
                     children: Vec::new(),
                     busy: false,
                     last_error: None,
@@ -3538,6 +3598,9 @@ mod tests {
                     avatar_url: None,
                     can_edit_profile: true,
                     can_manage_children: true,
+                    can_edit_power_levels: true,
+                    local_power_level: 100,
+                    power_levels: crate::domain::RoomPowerLevelsPolicy::default(),
                     children: Vec::new(),
                     busy: false,
                     last_error: None,
@@ -3586,6 +3649,9 @@ mod tests {
                     avatar_url: None,
                     can_edit_profile: true,
                     can_manage_children: true,
+                    can_edit_power_levels: true,
+                    local_power_level: 100,
+                    power_levels: crate::domain::RoomPowerLevelsPolicy::default(),
                     children: Vec::new(),
                     busy: false,
                     last_error: None,
@@ -3903,6 +3969,8 @@ mod tests {
                     alt_aliases: Vec::new(),
                     is_encrypted: false,
                     permissions: crate::domain::RoomSettingsPermissions::default(),
+                    local_power_level: 100,
+                    power_levels: crate::domain::RoomPowerLevelsPolicy::default(),
                 }))
         }
 
@@ -3936,6 +4004,8 @@ mod tests {
                     alt_aliases: Vec::new(),
                     is_encrypted: false,
                     permissions: crate::domain::RoomSettingsPermissions::default(),
+                    local_power_level: 100,
+                    power_levels: crate::domain::RoomPowerLevelsPolicy::default(),
                 }
             });
             entry.name = name;
@@ -6004,7 +6074,10 @@ mod tests {
                     can_edit_join_rules: true,
                     can_edit_aliases: true,
                     can_enable_encryption: true,
+                    can_edit_power_levels: true,
                 },
+                local_power_level: 100,
+                power_levels: crate::domain::RoomPowerLevelsPolicy::default(),
             },
         );
 
@@ -6760,6 +6833,9 @@ mod tests {
                 avatar_url: None,
                 can_edit_profile: true,
                 can_manage_children: true,
+                can_edit_power_levels: true,
+                local_power_level: 100,
+                power_levels: crate::domain::RoomPowerLevelsPolicy::default(),
                 children: Vec::new(),
                 busy: false,
                 last_error: None,
@@ -7468,7 +7544,7 @@ mod tests {
                     formatted_time: "00:00:04".to_owned(),
                     payload: TimelinePayload::Text {
                         body: "hi there".to_owned(),
-                        inline_emotes: BTreeMap::new(),
+                        inline_emotes: std::collections::BTreeMap::new(),
                     },
                     in_reply_to: None,
                     thread_root_id: None,
@@ -7565,6 +7641,94 @@ mod tests {
         assert_eq!(report.failed_rooms.len(), 1);
         assert_eq!(report.failed_rooms[0].room_id, child_fail);
         assert!(report.has_failures());
+
+        bridge.send(CoreCommand::Shutdown);
+        let _ = actor_handle.await;
+    }
+
+    #[tokio::test]
+    async fn actor_bulk_redact_aggregates_partial_failures_and_updates_timeline() {
+        use crate::domain::{
+            DeliveryState, RoomMembersSnapshot, TimelineEventItem, TimelinePayload,
+        };
+
+        let room_id = "!bulk-mod:localhost:8008".to_owned();
+        let backend = Arc::new(MockMatrixBackend::default());
+        let (bridge, endpoints) = create_bridge();
+
+        let mut initial = AppState::empty_logged_out();
+        initial.auth = AuthState::LoggedIn(SessionMeta {
+            homeserver_url: "http://localhost:8008".to_owned(),
+            user_id: "@admin:localhost:8008".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: true,
+        });
+        initial.reduce_backend_event(BackendEvent::RoomMembersUpdated {
+            room_id: room_id.clone(),
+            snapshot: RoomMembersSnapshot {
+                local_power_level: 100,
+                redact_level: 50,
+                ..Default::default()
+            },
+        });
+        let mk_ev = |eid: &str, sender: &str, ts: u64| TimelineEventItem {
+            event_id: eid.to_owned(),
+            room_id: room_id.clone(),
+            sender: sender.to_owned(),
+            sender_display_name: None,
+            timestamp_ms: ts,
+            formatted_time: "00:00".to_owned(),
+            payload: TimelinePayload::Text {
+                body: format!("msg {eid}"),
+                inline_emotes: std::collections::BTreeMap::new(),
+            },
+            in_reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: Vec::new(),
+            is_encrypted: false,
+            delivery: DeliveryState::Sent,
+            is_edited: false,
+            latest_edit_ts_ms: None,
+        };
+        initial.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: room_id.clone(),
+            items: vec![
+                mk_ev("$m1", "@spam:localhost:8008", 1),
+                mk_ev("$m2", "@spam:localhost:8008", 2),
+                mk_ev("$m3", "@admin:localhost:8008", 3),
+            ],
+            prepend_history: false,
+            has_more_back: None,
+        });
+
+        let actor_handle = tokio::spawn(run_core_actor(initial, Arc::clone(&backend), endpoints));
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::RedactUserRecentMessages {
+                room_id: room_id.clone(),
+                user_id: "@spam:localhost:8008".to_owned(),
+                limit: Some(20),
+                reason: Some("spam".to_owned()),
+            })
+            .await
+            .expect("send RedactUserRecentMessages");
+
+        let after =
+            wait_for_actor_state(&bridge.evt_rx, |s| s.last_bulk_redact_report.is_some()).await;
+        let report = after
+            .last_bulk_redact_report
+            .as_ref()
+            .expect("bulk redact report");
+        assert_eq!(report.attempted, 2);
+        assert_eq!(report.removed, 2);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.summary, "Removed 2 of 2 messages");
+        let tl = &after.timelines[&room_id].items;
+        assert!(matches!(tl[0].payload, TimelinePayload::Redacted));
+        assert!(matches!(tl[1].payload, TimelinePayload::Redacted));
+        assert!(!matches!(tl[2].payload, TimelinePayload::Redacted));
 
         bridge.send(CoreCommand::Shutdown);
         let _ = actor_handle.await;

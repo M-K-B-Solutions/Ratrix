@@ -25,6 +25,7 @@ pub fn render_thread_drawer(
     let root_id = state.active_thread_root_id.clone().unwrap_or_default();
     let room_id = state.active_room_id.clone();
     let is_invited = state.active_room().is_some_and(|r| r.is_invited);
+    let can_send_in_room = room_id.is_empty() || state.can_send_messages_in_room(&room_id);
     let own_user_id = state.auth.user_id().map(str::to_owned);
     let reply_count = state
         .thread_timeline_for_active_room()
@@ -198,6 +199,31 @@ pub fn render_thread_drawer(
         )
         // Cohesive unified thread multiline composer shell
         .when(!is_invited && !room_id.is_empty(), |this| {
+            if !can_send_in_room {
+                return this.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(spacing::SPACE_2))
+                        .py(px(spacing::SPACE_2))
+                        .bg(mono_rgb(palette::BG_BASE))
+                        .border_t_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .child(
+                            div()
+                                .id("thread-composer-no-send-permission-hint")
+                                .w_full()
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_2))
+                                .bg(mono_rgb(palette::BG_ELEVATED))
+                                .border_1()
+                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child(crate::composer_state::COMPOSER_NO_SEND_PERMISSION_MESSAGE),
+                        ),
+                );
+            }
             let shell_border = if thread_focused {
                 palette::BORDER_BRIGHT
             } else {

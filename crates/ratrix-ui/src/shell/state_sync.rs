@@ -498,6 +498,17 @@ impl RatrixShell {
                 }
             }
         }
+        // Keep open User Profile modal synchronized with live `m.room.power_levels` / `m.room.member` updates.
+        if let Some(ref existing) = self.user_profile_target {
+            let mut refreshed = crate::modals::user_profile_modal::UserProfileTarget::from_state(
+                &self.state,
+                existing.user_id.clone(),
+                Some(existing.display_name.clone()),
+            );
+            refreshed.mxid_copied = existing.mxid_copied;
+            refreshed.pending_action = existing.pending_action;
+            self.user_profile_target = Some(refreshed);
+        }
         // Keep open member action popover synchronized with live `m.room.power_levels` / `m.room.member` updates.
         if let Some(ref mut popover) = self.member_action_popover {
             if let Some(snap) = self.state.room_members_for(&popover.room_id) {

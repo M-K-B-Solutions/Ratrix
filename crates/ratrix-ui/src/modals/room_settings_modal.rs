@@ -13,6 +13,9 @@ use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
     components::text_input::{InputEvent, MonoTextInput},
+    modals::power_levels_editor::{
+        render_power_levels_editor, PowerLevelsEditorOwner, PowerLevelsEditorState,
+    },
     shell::RatrixShell,
     style::{
         modal_scrim_bg, mono_avatar_tile, mono_cta_button, mono_framed_action_button,
@@ -21,6 +24,26 @@ use crate::{
     },
     views::account_settings::format_room_notification_mode_long,
 };
+
+/// Active tab in `RoomSettingsModal`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum RoomSettingsTab {
+    #[default]
+    General,
+    Permissions,
+}
+
+impl RoomSettingsTab {
+    pub const ALL: [Self; 2] = [Self::General, Self::Permissions];
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Permissions => "Roles & Permissions",
+        }
+    }
+}
 
 /// Selectable join rule mode in the Room Settings Access section.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +93,7 @@ pub fn format_join_rule_label(mode: &RoomJoinRuleMode) -> String {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RoomSettingsFormState {
     pub room_id: String,
+    pub active_tab: RoomSettingsTab,
     pub initial_name: String,
     pub initial_topic: String,
     pub profile_hydrated_from_snapshot: bool,
@@ -87,6 +111,7 @@ pub struct RoomSettingsFormState {
     pub confirm_enable_e2ee: bool,
     pub e2ee_error: Option<String>,
     pub confirm_leave: bool,
+    pub power_levels_editor: PowerLevelsEditorState,
 }
 
 impl RoomSettingsFormState {
@@ -136,6 +161,8 @@ impl RoomSettingsFormState {
                 }
                 _ => fallback_space_id,
             };
+            self.power_levels_editor
+                .hydrate_from_policy(&snap.power_levels);
         } else {
             self.profile_hydrated_from_snapshot = false;
             self.initial_name = room.map(|r| r.name.trim().to_owned()).unwrap_or_default();
@@ -169,6 +196,8 @@ impl RoomSettingsFormState {
             self.confirm_enable_e2ee = false;
             self.e2ee_error = None;
         }
+        self.power_levels_editor
+            .hydrate_from_policy(&snapshot.power_levels);
 
         if !self.join_rule_dirty {
             self.selected_join_rule_kind = JoinRuleSelectionKind::from_mode(&snapshot.join_rule);
@@ -199,11 +228,13 @@ impl RoomSettingsFormState {
         self.avatar_notice = None;
         self.join_rule_notice = None;
         self.alias_notice = None;
+        self.power_levels_editor.on_server_error();
     }
 
     /// Resets all form, confirmation, and validation state.
     pub fn reset(&mut self) {
         self.room_id.clear();
+        self.active_tab = RoomSettingsTab::General;
         self.initial_name.clear();
         self.initial_topic.clear();
         self.profile_hydrated_from_snapshot = false;
@@ -221,6 +252,7 @@ impl RoomSettingsFormState {
         self.confirm_enable_e2ee = false;
         self.e2ee_error = None;
         self.confirm_leave = false;
+        self.power_levels_editor.reset();
     }
 
     /// Marks profile inputs as user-edited and clears stale profile errors/notices.
@@ -469,6 +501,7 @@ pub struct RoomSettingsModalState {
     pub topic_input: Entity<MonoTextInput>,
     pub restricted_space_input: Entity<MonoTextInput>,
     pub alias_input: Entity<MonoTextInput>,
+    pub custom_policy_pl_input: Entity<MonoTextInput>,
 }
 
 impl RoomSettingsModalState {
@@ -480,6 +513,8 @@ impl RoomSettingsModalState {
             restricted_space_input: cx
                 .new(|cx| MonoTextInput::new("!space_id:server", false, true, cx)),
             alias_input: cx.new(|cx| MonoTextInput::new("#room:matrix.org", false, true, cx)),
+            custom_policy_pl_input: cx
+                .new(|cx| MonoTextInput::new("Custom PL (e.g. 25, 50, 100)", false, true, cx)),
         }
     }
 
@@ -499,6 +534,8 @@ impl RoomSettingsModalState {
         self.restricted_space_input
             .update(cx, |inp, cx| inp.set_text(restricted_space_id, cx));
         self.alias_input.update(cx, |inp, cx| inp.clear(cx));
+        self.custom_policy_pl_input
+            .update(cx, |inp, cx| inp.clear(cx));
     }
 
     pub fn hydrate_from_snapshot(
@@ -535,6 +572,8 @@ impl RoomSettingsModalState {
         self.restricted_space_input
             .update(cx, |inp, cx| inp.clear(cx));
         self.alias_input.update(cx, |inp, cx| inp.clear(cx));
+        self.custom_policy_pl_input
+            .update(cx, |inp, cx| inp.clear(cx));
     }
 
     pub fn handle_profile_field_event(
@@ -620,6 +659,31 @@ pub fn render_room_settings_modal(
     let server_error = state.room_settings_last_error.clone();
     let members_snapshot = state.room_members_for(&room_id);
     let own_user_id = state.auth.user_id();
+    let active_tab = form.logic.active_tab;
+    let local_power_level = snapshot
+        .map(|s| s.local_power_level)
+        .or_else(|| members_snapshot.map(|m| m.local_power_level))
+        .unwrap_or(0);
+    let tab_buttons: Vec<AnyElement> = RoomSettingsTab::ALL
+        .into_iter()
+        .map(|tab| {
+            let active = tab == active_tab;
+            mono_toggle_button(
+                SharedString::from(format!("room-settings-tab-{tab:?}")),
+                tab.label(),
+                active,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.room_settings_form.logic.active_tab = tab;
+                this.room_settings_form
+                    .logic
+                    .power_levels_editor
+                    .editing_custom_target = None;
+                cx.notify();
+            }))
+            .into_any_element()
+        })
+        .collect();
 
     div()
         .id("room-settings-modal-backdrop")
@@ -643,7 +707,7 @@ pub fn render_room_settings_modal(
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
-                .w(px(580.0))
+                .w(px(640.0))
                 .max_h_full()
                 .overflow_y_scroll()
                 .bg(mono_rgb(palette::BG_ELEVATED))
@@ -658,6 +722,19 @@ pub fn render_room_settings_modal(
                         this.close_modal(window, cx);
                     }),
                 ))
+                // Top tab switcher
+                .child(
+                    div()
+                        .px(px(spacing::SPACE_4))
+                        .py(px(spacing::SPACE_2))
+                        .bg(mono_rgb(palette::BG_BASE))
+                        .border_b_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .children(tab_buttons),
+                )
                 .when(is_loading, |panel| {
                     panel.child(
                         div()
@@ -683,8 +760,8 @@ pub fn render_room_settings_modal(
                             .child(render_validation_error_box(err)),
                     )
                 })
-                .child(
-                    div()
+                .child(match active_tab {
+                    RoomSettingsTab::General => div()
                         .p(px(spacing::SPACE_4))
                         .flex()
                         .flex_col()
@@ -707,7 +784,7 @@ pub fn render_room_settings_modal(
                             cx,
                         ))
                         .child(mono_hairline_h())
-                        // 2. Access / Join Rules Section
+                        // 3. Access / Join Rules Section
                         .child(render_join_rules_section(
                             form,
                             &permissions,
@@ -716,7 +793,7 @@ pub fn render_room_settings_modal(
                             cx,
                         ))
                         .child(mono_hairline_h())
-                        // 3. Room Aliases Section
+                        // 4. Room Aliases Section
                         .child(render_aliases_section(
                             form,
                             &permissions,
@@ -725,7 +802,7 @@ pub fn render_room_settings_modal(
                             cx,
                         ))
                         .child(mono_hairline_h())
-                        // 4. Encryption (E2EE) Section
+                        // 5. Encryption (E2EE) Section
                         .child(render_encryption_section(
                             form,
                             &permissions,
@@ -733,17 +810,31 @@ pub fn render_room_settings_modal(
                             cx,
                         ))
                         .child(mono_hairline_h())
-                        // 5. Permissions & Banned Users Section
+                        // 6. Danger Zone (Two-Step Leave Room)
+                        .child(render_danger_zone_section(form, cx))
+                        .into_any_element(),
+                    RoomSettingsTab::Permissions => div()
+                        .p(px(spacing::SPACE_4))
+                        .flex()
+                        .flex_col()
+                        .gap(px(spacing::SPACE_3))
+                        .child(render_power_levels_editor(
+                            PowerLevelsEditorOwner::RoomSettings,
+                            &form.logic.power_levels_editor,
+                            &form.custom_policy_pl_input,
+                            local_power_level,
+                            is_loading,
+                            cx,
+                        ))
+                        .child(mono_hairline_h())
                         .child(render_permissions_and_bans_section(
                             &room_id,
                             members_snapshot,
                             own_user_id,
                             cx,
                         ))
-                        .child(mono_hairline_h())
-                        // 6. Danger Zone (Two-Step Leave Room)
-                        .child(render_danger_zone_section(form, cx)),
-                ),
+                        .into_any_element(),
+                }),
         )
         .into_any_element()
 }
@@ -1804,7 +1895,10 @@ mod tests {
                 can_edit_join_rules: true,
                 can_edit_aliases: true,
                 can_enable_encryption: true,
+                can_edit_power_levels: true,
             },
+            local_power_level: 100,
+            power_levels: ratrix_core::RoomPowerLevelsPolicy::default(),
         }
     }
 
@@ -1959,5 +2053,28 @@ mod tests {
             }
         );
         assert!(!form.confirm_leave);
+    }
+
+    #[test]
+    fn room_settings_roles_and_permissions_tab_hydrates_and_saves_policy() {
+        let mut form = RoomSettingsFormState::default();
+        let snap = sample_snapshot("!r1:matrix.org");
+        form.open_for_room("!r1:matrix.org".to_owned(), None, Some(&snap), &[]);
+        assert_eq!(form.active_tab, RoomSettingsTab::General);
+
+        form.active_tab = RoomSettingsTab::Permissions;
+        assert!(form
+            .power_levels_editor
+            .toggle_announcement_read_only(100)
+            .expect("toggle read-only"));
+        let cmd = form
+            .power_levels_editor
+            .prepare_save_command("!r1:matrix.org", 100, false)
+            .expect("save policy");
+        assert!(matches!(
+            cmd,
+            CoreCommand::UpdateRoomPowerLevelsPolicy { ref room_id, ref policy }
+                if room_id == "!r1:matrix.org" && policy.events_default == 50
+        ));
     }
 }

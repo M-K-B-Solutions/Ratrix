@@ -15,7 +15,8 @@ use ratrix_theme::{borders, palette, semantic, spacing, typography};
 use crate::{
     composer_state::{
         format_attachment_size, format_image_dimensions, format_voice_note_timer,
-        is_composer_send_blocked, ActiveVoiceNoteRecording, VOICE_NOTE_MAX_DURATION_MS,
+        is_composer_send_blocked, ActiveVoiceNoteRecording, COMPOSER_NO_SEND_PERMISSION_MESSAGE,
+        VOICE_NOTE_MAX_DURATION_MS,
     },
     desktop_bridge::StagedAttachment,
     shell::RatrixShell,
@@ -416,6 +417,17 @@ pub fn render_room_chat_pane(
         format_dm_peer_status_notice(is_direct, dm_peer_label, dm_peer_status)
     };
     let composer_send_blocked = is_composer_send_blocked(is_invited, is_direct, dm_peer_status);
+    let can_send_in_room =
+        active_room_id.is_empty() || state.can_send_messages_in_room(&active_room_id);
+    let chat_bulk_redact_report = (!shell.members_panel_open)
+        .then(|| {
+            state
+                .last_bulk_redact_report
+                .as_ref()
+                .filter(|r| r.room_id == active_room_id)
+                .cloned()
+        })
+        .flatten();
 
     let dm_avatar_url = if is_direct {
         dm_peer_target_mxid
@@ -1419,6 +1431,38 @@ pub fn render_room_chat_pane(
                             .text_color(mono_rgb(palette::TEXT_MUTED))
                             .child(SharedString::from(blocked_hint))
                             .into_any_element()
+                    } else if !can_send_in_room {
+                        div()
+                            .id("composer-no-send-permission-hint")
+                            .w_full()
+                            .px(px(spacing::SPACE_3))
+                            .py(px(spacing::SPACE_2))
+                            .bg(mono_rgb(palette::BG_ELEVATED))
+                            .border_1()
+                            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child(COMPOSER_NO_SEND_PERMISSION_MESSAGE),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(spacing::SPACE_1))
+                                    .border_1()
+                                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child("READ-ONLY"),
+                            )
+                            .into_any_element()
                     } else {
                         let shell_border = if composer_focused {
                             palette::BORDER_BRIGHT
@@ -1492,6 +1536,39 @@ pub fn render_room_chat_pane(
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.set_main_reply_target(None, cx);
                                                     this.composer_input.update(cx, |input, cx| input.focus(window, cx));
+                                                })),
+                                        ),
+                                )
+                            })
+                            .when_some(chat_bulk_redact_report, |shell_box, report| {
+                                shell_box.child(
+                                    div()
+                                        .id("chat-bulk-redact-report")
+                                        .w_full()
+                                        .px(px(spacing::SPACE_2))
+                                        .py(px(spacing::SPACE_1))
+                                        .bg(mono_rgb(palette::BG_BASE))
+                                        .border_b_1()
+                                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(spacing::SPACE_2))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .font_family(typography::FONT_TABULAR_MONO)
+                                                .text_size(px(typography::TEXT_2XS))
+                                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                                .child(SharedString::from(report.summary)),
+                                        )
+                                        .child(
+                                            mono_inline_action("chat-bulk-redact-dismiss", "×")
+                                                .on_click(cx.listener(|this, _, _, _| {
+                                                    this.dispatch(
+                                                        CoreCommand::DismissBulkRedactReport,
+                                                    );
                                                 })),
                                         ),
                                 )

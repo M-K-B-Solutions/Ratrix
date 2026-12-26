@@ -1395,7 +1395,7 @@ impl RatrixShell {
 
     pub fn send_main_message(&mut self, cx: &mut Context<Self>) {
         let room_id = self.state.active_room_id.clone();
-        if room_id.is_empty() {
+        if room_id.is_empty() || !self.state.can_send_messages_in_room(&room_id) {
             return;
         }
         let body = self.composer_input.read(cx).text().to_owned();
@@ -1445,7 +1445,7 @@ impl RatrixShell {
 
     pub fn send_thread_message(&mut self, root_event_id: String, cx: &mut Context<Self>) {
         let room_id = self.state.active_room_id.clone();
-        if room_id.is_empty() {
+        if room_id.is_empty() || !self.state.can_send_messages_in_room(&room_id) {
             return;
         }
         let body = self.thread_composer_input.read(cx).text().to_owned();
@@ -1473,7 +1473,7 @@ impl RatrixShell {
         thread_root_event_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if room_id.is_empty() {
+        if room_id.is_empty() || !self.state.can_send_messages_in_room(&room_id) {
             return;
         }
         let paths_rx = cx.prompt_for_paths(PathPromptOptions {

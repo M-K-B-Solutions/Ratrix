@@ -839,6 +839,40 @@ impl RatrixShell {
             },
         ));
         subscriptions.push(cx.subscribe_in(
+            &space_settings_form.custom_policy_pl_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Changed => {
+                    this.space_settings_form.logic.power_levels_editor.error = None;
+                    cx.notify();
+                }
+                InputEvent::Submit => {
+                    this.submit_power_levels_custom_input(
+                        crate::modals::power_levels_editor::PowerLevelsEditorOwner::SpaceSettings,
+                        cx,
+                    );
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &room_settings_form.custom_policy_pl_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Changed => {
+                    this.room_settings_form.logic.power_levels_editor.error = None;
+                    cx.notify();
+                }
+                InputEvent::Submit => {
+                    this.submit_power_levels_custom_input(
+                        crate::modals::power_levels_editor::PowerLevelsEditorOwner::RoomSettings,
+                        cx,
+                    );
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
             &member_custom_pl_input,
             window,
             |this, _, event: &InputEvent, window, cx| match event {

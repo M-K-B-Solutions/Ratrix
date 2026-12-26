@@ -14,6 +14,9 @@ use ratrix_theme::{palette, spacing, typography, SemanticHue};
 
 use crate::{
     components::text_input::{InputEvent, MonoTextInput},
+    modals::power_levels_editor::{
+        render_power_levels_editor, PowerLevelsEditorOwner, PowerLevelsEditorState,
+    },
     shell::RatrixShell,
     style::{
         modal_scrim_bg, mono_avatar_tile, mono_cta_button, mono_framed_action_button,
@@ -36,10 +39,16 @@ pub enum SpaceSettingsTab {
     Profile,
     Channels,
     Members,
+    Permissions,
 }
 
 impl SpaceSettingsTab {
-    pub const ALL: [Self; 3] = [Self::Profile, Self::Channels, Self::Members];
+    pub const ALL: [Self; 4] = [
+        Self::Profile,
+        Self::Channels,
+        Self::Members,
+        Self::Permissions,
+    ];
 
     #[inline]
     pub const fn label(self) -> &'static str {
@@ -47,6 +56,7 @@ impl SpaceSettingsTab {
             Self::Profile => "Profile & Avatar",
             Self::Channels => "Channels",
             Self::Members => "Members & Roles",
+            Self::Permissions => "Roles & Permissions",
         }
     }
 }
@@ -62,6 +72,8 @@ pub enum PendingSpaceMemberAction {
         user_id: String,
         display_name: String,
         action: SpaceModerationAction,
+        is_invited: bool,
+        also_remove_recent_messages: bool,
     },
 }
 
@@ -181,6 +193,7 @@ pub struct SpaceSettingsFormState {
     pub custom_pl_target_user_id: Option<String>,
     pub pending_member_action: Option<PendingSpaceMemberAction>,
     pub members_error: Option<String>,
+    pub power_levels_editor: PowerLevelsEditorState,
 }
 
 impl Default for SpaceSettingsFormState {
@@ -209,6 +222,7 @@ impl Default for SpaceSettingsFormState {
             custom_pl_target_user_id: None,
             pending_member_action: None,
             members_error: None,
+            power_levels_editor: PowerLevelsEditorState::new(true),
         }
     }
 }
@@ -232,6 +246,10 @@ impl SpaceSettingsFormState {
             self.profile_hydrated_from_snapshot = !snap.busy;
             self.initial_name = snap.name.trim().to_owned();
             self.initial_topic = snap.topic.trim().to_owned();
+            if !snap.busy {
+                self.power_levels_editor
+                    .hydrate_from_policy(&snap.power_levels);
+            }
         } else {
             self.profile_hydrated_from_snapshot = false;
             self.initial_name = space.map(|s| s.name.trim().to_owned()).unwrap_or_default();
@@ -269,8 +287,12 @@ impl SpaceSettingsFormState {
             self.profile_notice = None;
             self.avatar_notice = None;
             self.awaiting_channel_create_clear = false;
+            self.power_levels_editor.on_server_error();
             return None;
         }
+
+        self.power_levels_editor
+            .hydrate_from_policy(&snapshot.power_levels);
 
         let should_hydrate = !self.profile_hydrated_from_snapshot || !self.profile_dirty;
         self.profile_hydrated_from_snapshot = true;
@@ -297,6 +319,7 @@ impl SpaceSettingsFormState {
         self.create_channel_error = None;
         self.add_existing_error = None;
         self.members_error = None;
+        self.power_levels_editor.editing_custom_target = None;
     }
 
     /// Resets all form, confirmation, and validation state.
@@ -636,7 +659,7 @@ impl SpaceSettingsFormState {
         &mut self,
         joined_child_room_ids: Vec<String>,
         busy: bool,
-    ) -> Result<CoreCommand, String> {
+    ) -> Result<Vec<CoreCommand>, String> {
         if busy {
             let err = "Wait for the current Space operation to finish.".to_owned();
             self.members_error = Some(err.clone());
@@ -656,21 +679,44 @@ impl SpaceSettingsFormState {
             PendingSpaceMemberAction::SelfDemote {
                 user_id,
                 target_level,
-            } => Ok(CoreCommand::SetUserPowerLevel {
+            } => Ok(vec![CoreCommand::SetUserPowerLevel {
                 room_id: self.space_id.clone(),
                 user_id,
                 power_level: target_level,
                 cascade_child_room_ids,
-            }),
+            }]),
             PendingSpaceMemberAction::Moderate {
-                user_id, action, ..
-            } => Ok(CoreCommand::SpaceModerateUser {
-                space_id: self.space_id.clone(),
                 user_id,
                 action,
-                reason: None,
-                cascade_child_room_ids,
-            }),
+                is_invited,
+                also_remove_recent_messages,
+                ..
+            } => {
+                let mut cmds = vec![CoreCommand::SpaceModerateUser {
+                    space_id: self.space_id.clone(),
+                    user_id: user_id.clone(),
+                    action,
+                    reason: None,
+                    cascade_child_room_ids: cascade_child_room_ids.clone(),
+                }];
+                if also_remove_recent_messages
+                    && !is_invited
+                    && matches!(
+                        action,
+                        SpaceModerationAction::Kick | SpaceModerationAction::Ban
+                    )
+                {
+                    for child_id in cascade_child_room_ids {
+                        cmds.push(CoreCommand::RedactUserRecentMessages {
+                            room_id: child_id,
+                            user_id: user_id.clone(),
+                            limit: None,
+                            reason: None,
+                        });
+                    }
+                }
+                Ok(cmds)
+            }
         }
     }
 }
@@ -684,6 +730,7 @@ pub struct SpaceSettingsModalState {
     pub new_channel_topic_input: Entity<MonoTextInput>,
     pub add_room_id_input: Entity<MonoTextInput>,
     pub custom_pl_input: Entity<MonoTextInput>,
+    pub custom_policy_pl_input: Entity<MonoTextInput>,
 }
 
 impl SpaceSettingsModalState {
@@ -699,6 +746,8 @@ impl SpaceSettingsModalState {
             add_room_id_input: cx.new(|cx| MonoTextInput::new("!room_id:server", false, true, cx)),
             custom_pl_input: cx
                 .new(|cx| MonoTextInput::new("PL (e.g. 25, 50, 100)", false, true, cx)),
+            custom_policy_pl_input: cx
+                .new(|cx| MonoTextInput::new("Custom PL (e.g. 25, 50, 100)", false, true, cx)),
         }
     }
 
@@ -723,6 +772,8 @@ impl SpaceSettingsModalState {
             .update(cx, |inp, cx| inp.clear(cx));
         self.add_room_id_input.update(cx, |inp, cx| inp.clear(cx));
         self.custom_pl_input.update(cx, |inp, cx| inp.clear(cx));
+        self.custom_policy_pl_input
+            .update(cx, |inp, cx| inp.clear(cx));
     }
 
     pub fn hydrate_from_snapshot(
@@ -767,6 +818,8 @@ impl SpaceSettingsModalState {
             .update(cx, |inp, cx| inp.clear(cx));
         self.add_room_id_input.update(cx, |inp, cx| inp.clear(cx));
         self.custom_pl_input.update(cx, |inp, cx| inp.clear(cx));
+        self.custom_policy_pl_input
+            .update(cx, |inp, cx| inp.clear(cx));
     }
 
     pub fn handle_profile_field_event(
@@ -890,6 +943,12 @@ pub fn render_space_settings_modal(
                                 this.dispatch(CoreCommand::FetchRoomMembers { room_id: sid });
                             }
                         }
+                        SpaceSettingsTab::Permissions => {
+                            let sid = this.space_settings_form.logic.space_id.clone();
+                            if !sid.is_empty() && this.state().space_settings_for(&sid).is_none() {
+                                this.dispatch(CoreCommand::FetchSpaceSettings { space_id: sid });
+                            }
+                        }
                     }
                     cx.notify();
                 }),
@@ -913,6 +972,20 @@ pub fn render_space_settings_modal(
             render_channels_tab(shell, form, snapshot, can_manage_children, busy, cx)
         }
         SpaceSettingsTab::Members => render_members_tab(shell, form, members_snapshot, busy, cx),
+        SpaceSettingsTab::Permissions => {
+            let local_pl = snapshot
+                .map(|s| s.local_power_level)
+                .or_else(|| members_snapshot.map(|m| m.local_power_level))
+                .unwrap_or(0);
+            render_power_levels_editor(
+                PowerLevelsEditorOwner::SpaceSettings,
+                &form.logic.power_levels_editor,
+                &form.custom_policy_pl_input,
+                local_pl,
+                busy,
+                cx,
+            )
+        }
     };
 
     let perm_profile_tag = if snapshot.is_none() {
@@ -2187,29 +2260,62 @@ fn render_members_tab(
             )
         })
         .when_some(pending_action, |col, action| {
-            let (prompt, confirm_label) = match &action {
-                PendingSpaceMemberAction::SelfDemote { target_level, .. } => (
-                    format!(
-                        "WARNING: Demoting yourself to PL {target_level} may permanently revoke your ability to manage this Space. Continue?"
+            let (prompt, confirm_label, show_remove_msgs_toggle, remove_msgs_checked) =
+                match &action {
+                    PendingSpaceMemberAction::SelfDemote { target_level, .. } => (
+                        format!(
+                            "WARNING: Demoting yourself to PL {target_level} may permanently revoke your ability to manage this Space. Continue?"
+                        ),
+                        "[CONFIRM SELF-DEMOTE]",
+                        false,
+                        false,
                     ),
-                    "[CONFIRM SELF-DEMOTE]",
-                ),
-                PendingSpaceMemberAction::Moderate {
-                    display_name,
-                    action: SpaceModerationAction::Kick,
-                    ..
-                } => (format!("Kick {display_name} from this Space?"), "[CONFIRM KICK]"),
-                PendingSpaceMemberAction::Moderate {
-                    display_name,
-                    action: SpaceModerationAction::Ban,
-                    ..
-                } => (format!("Ban {display_name} from this Space?"), "[CONFIRM BAN]"),
-                PendingSpaceMemberAction::Moderate {
-                    display_name,
-                    action: SpaceModerationAction::Unban,
-                    ..
-                } => (format!("Unban {display_name}?"), "[CONFIRM UNBAN]"),
-            };
+                    PendingSpaceMemberAction::Moderate {
+                        display_name,
+                        action: SpaceModerationAction::Kick,
+                        is_invited: true,
+                        ..
+                    } => (
+                        format!("Revoke pending invite for {display_name}?"),
+                        "[CONFIRM REVOKE INVITE]",
+                        false,
+                        false,
+                    ),
+                    PendingSpaceMemberAction::Moderate {
+                        display_name,
+                        action: SpaceModerationAction::Kick,
+                        is_invited: false,
+                        also_remove_recent_messages,
+                        ..
+                    } => (
+                        format!("Kick {display_name} from this Space?"),
+                        "[CONFIRM KICK]",
+                        cascade && snap.can_redact_others(),
+                        *also_remove_recent_messages,
+                    ),
+                    PendingSpaceMemberAction::Moderate {
+                        display_name,
+                        action: SpaceModerationAction::Ban,
+                        is_invited,
+                        also_remove_recent_messages,
+                        ..
+                    } => (
+                        format!("Ban {display_name} from this Space?"),
+                        "[CONFIRM BAN]",
+                        !*is_invited && cascade && snap.can_redact_others(),
+                        *also_remove_recent_messages,
+                    ),
+                    PendingSpaceMemberAction::Moderate {
+                        display_name,
+                        action: SpaceModerationAction::Unban,
+                        ..
+                    } => (
+                        format!("Unban {display_name}?"),
+                        "[CONFIRM UNBAN]",
+                        false,
+                        false,
+                    ),
+                };
             col.child(
                 div()
                     .id("space-member-action-confirm-box")
@@ -2228,6 +2334,29 @@ fn render_members_tab(
                             .text_color(mono_rgb(palette::PURE_WHITE))
                             .child(SharedString::from(prompt)),
                     )
+                    .when(show_remove_msgs_toggle, |box_el| {
+                        box_el.child(
+                            mono_toggle_button(
+                                "space-member-confirm-remove-msgs",
+                                if remove_msgs_checked {
+                                    "[x] Also remove recent messages in cascaded channels"
+                                } else {
+                                    "[ ] Also remove recent messages in cascaded channels"
+                                },
+                                remove_msgs_checked,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(PendingSpaceMemberAction::Moderate {
+                                    also_remove_recent_messages,
+                                    ..
+                                }) = this.space_settings_form.logic.pending_member_action.as_mut()
+                                {
+                                    *also_remove_recent_messages = !*also_remove_recent_messages;
+                                    cx.notify();
+                                }
+                            })),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -2279,6 +2408,7 @@ fn render_members_tab(
                     snap,
                     member,
                     own_user_id,
+                    state.is_user_ignored(&member.user_id),
                     custom_pl_target == Some(member.user_id.as_str()),
                     busy,
                     cx,
@@ -2319,15 +2449,22 @@ fn render_space_member_row(
     snap: &RoomMembersSnapshot,
     member: &RoomMemberItem,
     own_user_id: Option<&str>,
+    is_ignored: bool,
     editing_custom_pl: bool,
     busy: bool,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let is_self = own_user_id == Some(member.user_id.as_str());
     let is_creator = member.is_privileged_creator();
+    let is_invited = member.membership == RoomMemberMembership::Invited;
+    let is_muted = !is_invited && snap.is_member_muted(member);
     let can_edit_pl = snap.can_change_power_level(own_user_id, member);
+    let can_mute = !is_invited && snap.can_mute_member(own_user_id, member);
+    let can_unmute = !is_invited && snap.can_unmute_member(own_user_id, member);
     let can_kick = snap.can_kick(own_user_id, member);
     let can_ban = snap.can_ban(own_user_id, member);
+    let mute_pl = snap.mute_power_level();
+    let unmute_pl = snap.unmute_power_level();
 
     let badge = format_space_member_pl_badge(member);
     let name_line = if is_self {
@@ -2339,23 +2476,29 @@ fn render_space_member_row(
     let member_admin = member.clone();
     let member_mod = member.clone();
     let member_mem = member.clone();
+    let member_mute = member.clone();
+    let member_unmute = member.clone();
     let member_custom = member.clone();
     let member_custom_submit = member.clone();
     let uid_kick = member.user_id.clone();
     let name_kick = member.display_name.clone();
     let uid_ban = member.user_id.clone();
     let name_ban = member.display_name.clone();
+    let uid_ignore = member.user_id.clone();
 
     let can_set_admin = can_edit_pl
         && !busy
+        && !is_invited
         && member.power_level != 100
         && snap.can_set_power_level(own_user_id, member, 100).is_ok();
     let can_set_mod = can_edit_pl
         && !busy
+        && !is_invited
         && member.power_level != 50
         && snap.can_set_power_level(own_user_id, member, 50).is_ok();
     let can_set_member = can_edit_pl
         && !busy
+        && !is_invited
         && member.power_level != 0
         && snap.can_set_power_level(own_user_id, member, 0).is_ok();
 
@@ -2410,6 +2553,9 @@ fn render_space_member_row(
                                         .text_color(mono_rgb(palette::TEXT_SECONDARY))
                                         .child(SharedString::from(badge))
                                         .into_any_element()
+                                })
+                                .when(is_muted, |row| {
+                                    row.child(semantic_badge("MUTED", SemanticHue::Warn))
                                 }),
                         )
                         .child(
@@ -2431,137 +2577,223 @@ fn render_space_member_row(
                             .child("IMMUTABLE"),
                     )
                 })
-                .when(!is_creator && (can_edit_pl || can_kick || can_ban), |row| {
-                    row.child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(spacing::SPACE_1))
-                            .when(can_set_admin, |actions| {
-                                actions.child(
-                                    mono_framed_action_button(
-                                        SharedString::from(format!(
-                                            "space-mem-admin-{sec_idx}-{row_idx}"
-                                        )),
-                                        "[ADMIN]",
+                .when(
+                    !is_creator
+                        && (can_edit_pl
+                            || can_mute
+                            || can_unmute
+                            || can_kick
+                            || can_ban
+                            || !is_self),
+                    |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(spacing::SPACE_1))
+                                .when(can_set_admin, |actions| {
+                                    actions.child(
+                                        mono_framed_action_button(
+                                            SharedString::from(format!(
+                                                "space-mem-admin-{sec_idx}-{row_idx}"
+                                            )),
+                                            "[ADMIN]",
+                                        )
+                                        .px(px(spacing::SPACE_1))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.set_space_settings_member_power_level(
+                                                    member_admin.clone(),
+                                                    100,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
                                     )
-                                    .px(px(spacing::SPACE_1))
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.set_space_settings_member_power_level(
-                                                member_admin.clone(),
-                                                100,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                )
-                            })
-                            .when(can_set_mod, |actions| {
-                                actions.child(
-                                    mono_framed_action_button(
-                                        SharedString::from(format!(
-                                            "space-mem-mod-{sec_idx}-{row_idx}"
-                                        )),
-                                        "[MOD]",
+                                })
+                                .when(can_set_mod, |actions| {
+                                    actions.child(
+                                        mono_framed_action_button(
+                                            SharedString::from(format!(
+                                                "space-mem-mod-{sec_idx}-{row_idx}"
+                                            )),
+                                            "[MOD]",
+                                        )
+                                        .px(px(spacing::SPACE_1))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.set_space_settings_member_power_level(
+                                                    member_mod.clone(),
+                                                    50,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
                                     )
-                                    .px(px(spacing::SPACE_1))
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.set_space_settings_member_power_level(
-                                                member_mod.clone(),
-                                                50,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                )
-                            })
-                            .when(can_set_member, |actions| {
-                                actions.child(
-                                    mono_ghost_button(
-                                        SharedString::from(format!(
-                                            "space-mem-member-{sec_idx}-{row_idx}"
-                                        )),
-                                        "[MEMBER]",
+                                })
+                                .when(can_set_member, |actions| {
+                                    actions.child(
+                                        mono_ghost_button(
+                                            SharedString::from(format!(
+                                                "space-mem-member-{sec_idx}-{row_idx}"
+                                            )),
+                                            "[MEMBER]",
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.set_space_settings_member_power_level(
+                                                    member_mem.clone(),
+                                                    0,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
                                     )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.set_space_settings_member_power_level(
-                                                member_mem.clone(),
-                                                0,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                )
-                            })
-                            .when(can_edit_pl && !busy, |actions| {
-                                actions.child(
-                                    mono_ghost_button(
-                                        SharedString::from(format!(
-                                            "space-mem-custom-{sec_idx}-{row_idx}"
-                                        )),
-                                        "[PL]",
+                                })
+                                .when(can_edit_pl && !busy && !is_invited, |actions| {
+                                    actions.child(
+                                        mono_ghost_button(
+                                            SharedString::from(format!(
+                                                "space-mem-custom-{sec_idx}-{row_idx}"
+                                            )),
+                                            "[PL]",
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_space_member_custom_pl(
+                                                    member_custom.user_id.clone(),
+                                                    member_custom.power_level,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
                                     )
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.open_space_member_custom_pl(
-                                                member_custom.user_id.clone(),
-                                                member_custom.power_level,
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                )
-                            })
-                            .when(can_kick && !busy, |actions| {
-                                actions.child(
-                                    mono_ghost_button(
-                                        SharedString::from(format!(
-                                            "space-mem-kick-{sec_idx}-{row_idx}"
-                                        )),
-                                        "[KICK]",
+                                })
+                                .when(can_mute && !busy, |actions| {
+                                    actions.child(
+                                        mono_ghost_button(
+                                            SharedString::from(format!(
+                                                "space-mem-mute-{sec_idx}-{row_idx}"
+                                            )),
+                                            "[MUTE]",
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.set_space_settings_member_power_level(
+                                                    member_mute.clone(),
+                                                    mute_pl,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
                                     )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.space_settings_form.logic.pending_member_action =
-                                                Some(PendingSpaceMemberAction::Moderate {
-                                                    user_id: uid_kick.clone(),
-                                                    display_name: name_kick.clone(),
-                                                    action: SpaceModerationAction::Kick,
-                                                });
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                            })
-                            .when(can_ban && !busy, |actions| {
-                                actions.child(
-                                    mono_ghost_button(
-                                        SharedString::from(format!(
-                                            "space-mem-ban-{sec_idx}-{row_idx}"
-                                        )),
-                                        "[BAN]",
+                                })
+                                .when(can_unmute && !busy, |actions| {
+                                    actions.child(
+                                        mono_framed_action_button(
+                                            SharedString::from(format!(
+                                                "space-mem-unmute-{sec_idx}-{row_idx}"
+                                            )),
+                                            "[UNMUTE]",
+                                        )
+                                        .px(px(spacing::SPACE_1))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.set_space_settings_member_power_level(
+                                                    member_unmute.clone(),
+                                                    unmute_pl,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
                                     )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.space_settings_form.logic.pending_member_action =
-                                                Some(PendingSpaceMemberAction::Moderate {
-                                                    user_id: uid_ban.clone(),
-                                                    display_name: name_ban.clone(),
-                                                    action: SpaceModerationAction::Ban,
-                                                });
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                            }),
-                    )
-                }),
+                                })
+                                .when(!is_self && !busy, |actions| {
+                                    let label = if is_ignored { "[UNIGNORE]" } else { "[IGNORE]" };
+                                    actions.child(
+                                        mono_ghost_button(
+                                            SharedString::from(format!(
+                                                "space-mem-ignore-{sec_idx}-{row_idx}"
+                                            )),
+                                            label,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, _| {
+                                                let cmd = if is_ignored {
+                                                    CoreCommand::UnignoreUser {
+                                                        user_id: uid_ignore.clone(),
+                                                    }
+                                                } else {
+                                                    CoreCommand::IgnoreUser {
+                                                        user_id: uid_ignore.clone(),
+                                                    }
+                                                };
+                                                this.dispatch(cmd);
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .when(can_kick && !busy, |actions| {
+                                    let kick_label = if is_invited {
+                                        "[REVOKE INVITE]"
+                                    } else {
+                                        "[KICK]"
+                                    };
+                                    actions.child(
+                                        mono_ghost_button(
+                                            SharedString::from(format!(
+                                                "space-mem-kick-{sec_idx}-{row_idx}"
+                                            )),
+                                            kick_label,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.space_settings_form
+                                                    .logic
+                                                    .pending_member_action =
+                                                    Some(PendingSpaceMemberAction::Moderate {
+                                                        user_id: uid_kick.clone(),
+                                                        display_name: name_kick.clone(),
+                                                        action: SpaceModerationAction::Kick,
+                                                        is_invited,
+                                                        also_remove_recent_messages: false,
+                                                    });
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .when(can_ban && !busy, |actions| {
+                                    actions.child(
+                                        mono_ghost_button(
+                                            SharedString::from(format!(
+                                                "space-mem-ban-{sec_idx}-{row_idx}"
+                                            )),
+                                            "[BAN]",
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.space_settings_form
+                                                    .logic
+                                                    .pending_member_action =
+                                                    Some(PendingSpaceMemberAction::Moderate {
+                                                        user_id: uid_ban.clone(),
+                                                        display_name: name_ban.clone(),
+                                                        action: SpaceModerationAction::Ban,
+                                                        is_invited,
+                                                        also_remove_recent_messages: false,
+                                                    });
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        )
+                    },
+                ),
         )
         .when(editing_custom_pl && can_edit_pl, |row| {
             row.child(
@@ -2672,6 +2904,8 @@ fn render_space_banned_section(
                                     user_id: uid.clone(),
                                     display_name: name.clone(),
                                     action: SpaceModerationAction::Unban,
+                                    is_invited: false,
+                                    also_remove_recent_messages: false,
                                 });
                             cx.notify();
                         })),
@@ -2895,6 +3129,9 @@ mod tests {
             avatar_url: None,
             can_edit_profile,
             can_manage_children,
+            can_edit_power_levels: can_edit_profile,
+            local_power_level: if can_edit_profile { 100 } else { 0 },
+            power_levels: ratrix_core::RoomPowerLevelsPolicy::default(),
             children: vec![make_child("!gen:hs", "general", false, true)],
             busy,
             last_error: None,
@@ -2948,6 +3185,9 @@ mod tests {
             avatar_url: None,
             can_edit_profile: false,
             can_manage_children: false,
+            can_edit_power_levels: false,
+            local_power_level: 0,
+            power_levels: ratrix_core::RoomPowerLevelsPolicy::default(),
             children: Vec::new(),
             busy: true,
             last_error: None,
@@ -3265,12 +3505,12 @@ mod tests {
             .expect("confirmed self-demote");
         assert_eq!(
             confirmed,
-            CoreCommand::SetUserPowerLevel {
+            vec![CoreCommand::SetUserPowerLevel {
                 room_id: "!ops:hs".to_owned(),
                 user_id: "@admin:hs".to_owned(),
                 power_level: 50,
                 cascade_child_room_ids: vec!["!c1:hs".to_owned()],
-            }
+            }]
         );
 
         // 5. Profile retry after server error works because initial_name is not overwritten optimistically
@@ -3314,5 +3554,69 @@ mod tests {
         assert!(!form.cascade_to_children);
         assert!(form.members_error.is_none());
         assert!(form.pending_member_action.is_none());
+
+        // 7. Space Settings Roles & Permissions tab supports m.space.child and cascade ban+bulk-redact
+        let mut space_snap = make_snapshot("!ops:hs", true, true, false);
+        space_snap
+            .power_levels
+            .events
+            .insert("m.space.child".to_owned(), 50);
+        form.open_for_space(
+            "!ops:hs".to_owned(),
+            SpaceSettingsTab::Permissions,
+            None,
+            "",
+            Some(&space_snap),
+        );
+        assert_eq!(form.active_tab, SpaceSettingsTab::Permissions);
+        assert!(form.power_levels_editor.is_space);
+        form.power_levels_editor
+            .set_row_value(
+                crate::modals::power_levels_editor::PowerLevelRowTarget::StateEvent(
+                    "m.space.child",
+                ),
+                100,
+                100,
+            )
+            .expect("update m.space.child");
+        let pl_cmd = form
+            .power_levels_editor
+            .prepare_save_command("!ops:hs", 100, false)
+            .expect("save space policy");
+        assert!(matches!(
+            pl_cmd,
+            CoreCommand::UpdateRoomPowerLevelsPolicy { ref room_id, ref policy }
+                if room_id == "!ops:hs" && policy.events.get("m.space.child") == Some(&100)
+        ));
+
+        form.cascade_to_children = true;
+        form.pending_member_action = Some(PendingSpaceMemberAction::Moderate {
+            user_id: "@spam:hs".to_owned(),
+            display_name: "Spam".to_owned(),
+            action: SpaceModerationAction::Ban,
+            is_invited: false,
+            also_remove_recent_messages: true,
+        });
+        let ban_cmds = form
+            .confirm_pending_member_action(vec!["!c1:hs".to_owned()], false)
+            .expect("confirm cascade ban + redact");
+        assert_eq!(
+            ban_cmds,
+            vec![
+                CoreCommand::SpaceModerateUser {
+                    space_id: "!ops:hs".to_owned(),
+                    user_id: "@spam:hs".to_owned(),
+                    action: SpaceModerationAction::Ban,
+                    reason: None,
+                    cascade_child_room_ids: vec!["!c1:hs".to_owned()],
+                },
+                CoreCommand::RedactUserRecentMessages {
+                    room_id: "!c1:hs".to_owned(),
+                    user_id: "@spam:hs".to_owned(),
+                    limit: None,
+                    reason: None,
+                },
+            ]
+        );
     }
 }

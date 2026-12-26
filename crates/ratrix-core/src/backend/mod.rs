@@ -9,12 +9,12 @@ use thiserror::Error;
 
 use crate::{
     domain::{
-        AccountDeviceItem, AccountProfileSnapshot, HomeserverAuthDiscovery, RecoveryStatusSnapshot,
-        RedactedSecret, RoomAliasAction, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot,
-        RoomNotificationMode, RoomPinnedSnapshot, RoomSearchResult, RoomSettingsSnapshot,
-        SecretString, SessionMeta, SpaceCascadeReport, SpaceChannelAccess, SpaceChannelKind,
-        SpaceChildPreview, SpaceModerationAction, SpaceSettingsSnapshot, TimelineEventItem,
-        UserSearchResult,
+        AccountDeviceItem, AccountProfileSnapshot, BulkRedactReport, HomeserverAuthDiscovery,
+        RecoveryStatusSnapshot, RedactedSecret, RoomAliasAction, RoomJoinRuleMode, RoomKind,
+        RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomPowerLevelsPolicyUpdate,
+        RoomSearchResult, RoomSettingsSnapshot, SecretString, SessionMeta, SpaceCascadeReport,
+        SpaceChannelAccess, SpaceChannelKind, SpaceChildPreview, SpaceModerationAction,
+        SpaceSettingsSnapshot, TimelineEventItem, UserSearchResult,
     },
     image_pack::ImagePack,
     protocol::BackendEvent,
@@ -451,6 +451,48 @@ pub trait MatrixBackend: Send + Sync + 'static {
         _cascade_child_room_ids: &[String],
     ) -> impl Future<Output = Result<Option<SpaceCascadeReport>, BackendError>> + Send {
         async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn update_room_power_levels_policy(
+        &self,
+        _room_id: &str,
+        _policy: RoomPowerLevelsPolicyUpdate,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn redact_user_recent_messages(
+        &self,
+        room_id: &str,
+        user_id: &str,
+        event_ids: &[String],
+        reason: Option<String>,
+    ) -> impl Future<Output = Result<(BulkRedactReport, Vec<String>), BackendError>> + Send {
+        let room_id_owned = room_id.to_owned();
+        let user_id_owned = user_id.to_owned();
+        let targets = event_ids.to_vec();
+        async move {
+            let attempted = targets.len();
+            let mut removed_ids = Vec::with_capacity(attempted);
+            let mut errors = Vec::new();
+            for event_id in targets {
+                match self
+                    .redact_message(&room_id_owned, &event_id, reason.clone())
+                    .await
+                {
+                    Ok(()) => removed_ids.push(event_id),
+                    Err(err) => errors.push(err.to_string()),
+                }
+            }
+            let report = BulkRedactReport::from_outcomes(
+                room_id_owned,
+                user_id_owned,
+                attempted,
+                removed_ids.len(),
+                &errors,
+            );
+            Ok((report, removed_ids))
+        }
     }
 
     fn space_moderate_user(

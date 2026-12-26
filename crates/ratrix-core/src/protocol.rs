@@ -12,14 +12,14 @@ use std::{
 use crate::{
     cache::{CacheStats, PrivateCacheMode},
     domain::{
-        AccountDeviceItem, AccountProfileSnapshot, ActiveVerificationState, DmPeerStatus,
-        HomeserverAuthDiscovery, LayoutMode, PendingInvite, RecoveryState, RecoveryStatusSnapshot,
-        RedactedSecret, RoomAliasAction, RoomDraft, RoomItem, RoomJoinRuleMode, RoomKind,
-        RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomSearchResult,
-        RoomSettingsSnapshot, SecretString, SessionMeta, SpaceCascadeReport, SpaceChannelAccess,
-        SpaceChannelKind, SpaceChildPreview, SpaceItem, SpaceModerationAction,
-        SpaceSettingsSnapshot, SyncLifecycle, TimelineEventItem, TypingUser, UserSearchResult,
-        VerificationSession,
+        AccountDeviceItem, AccountProfileSnapshot, ActiveVerificationState, BulkRedactReport,
+        DmPeerStatus, HomeserverAuthDiscovery, LayoutMode, PendingInvite, RecoveryState,
+        RecoveryStatusSnapshot, RedactedSecret, RoomAliasAction, RoomDraft, RoomItem,
+        RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot,
+        RoomPowerLevelsPolicyUpdate, RoomSearchResult, RoomSettingsSnapshot, SecretString,
+        SessionMeta, SpaceCascadeReport, SpaceChannelAccess, SpaceChannelKind, SpaceChildPreview,
+        SpaceItem, SpaceModerationAction, SpaceSettingsSnapshot, SyncLifecycle, TimelineEventItem,
+        TypingUser, UserSearchResult, VerificationSession,
     },
     image_pack::{ImagePack, ImagePackUsage},
     soundboard_pack::SoundboardPack,
@@ -214,6 +214,17 @@ pub enum CoreCommand {
         power_level: i64,
         cascade_child_room_ids: Vec<String>,
     },
+    UpdateRoomPowerLevelsPolicy {
+        room_id: String,
+        policy: RoomPowerLevelsPolicyUpdate,
+    },
+    RedactUserRecentMessages {
+        room_id: String,
+        user_id: String,
+        limit: Option<usize>,
+        reason: Option<String>,
+    },
+    DismissBulkRedactReport,
     SpaceModerateUser {
         space_id: String,
         user_id: String,
@@ -548,6 +559,10 @@ pub enum BackendEvent {
         room_id: String,
     },
     SpaceCascadeCompleted(SpaceCascadeReport),
+    BulkRedactCompleted {
+        report: BulkRedactReport,
+        redacted_event_ids: Vec<String>,
+    },
     RoomEntered {
         room_id: String,
     },
@@ -888,6 +903,16 @@ pub enum BackendEffect {
         user_id: String,
         power_level: i64,
         cascade_child_room_ids: Vec<String>,
+    },
+    UpdateRoomPowerLevelsPolicy {
+        room_id: String,
+        policy: RoomPowerLevelsPolicyUpdate,
+    },
+    RedactUserRecentMessages {
+        room_id: String,
+        user_id: String,
+        event_ids: Vec<String>,
+        reason: Option<String>,
     },
     SpaceModerateUser {
         space_id: String,

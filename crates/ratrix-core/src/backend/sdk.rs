@@ -104,7 +104,7 @@ use matrix_sdk::{
             AnyGlobalAccountDataEvent, AnyInitialStateEvent, AnyMessageLikeEvent,
             AnySyncMessageLikeEvent, AnySyncStateEvent, AnySyncTimelineEvent, AnyTimelineEvent,
             GlobalAccountDataEventType, InitialStateEvent, Mentions, StateEventType,
-            SyncEphemeralRoomEvent,
+            SyncEphemeralRoomEvent, TimelineEventType,
         },
         room::RoomType,
         serde::Raw,
@@ -137,23 +137,24 @@ use crate::{
     },
     cache::MAX_PUBLIC_SINGLE_ASSET_BYTES,
     domain::{
-        can_user_pin_events, classify_member_role, compute_room_settings_permissions,
-        compute_space_settings_permissions, extract_mentioned_user_ids, format_display_label,
-        normalize_user_search_query, parse_matrix_join_target, sort_account_devices,
-        sort_banned_members, sort_room_members, validate_assignable_power_level,
-        validate_matrix_user_id, validate_room_alias, validate_room_id,
-        validate_space_avatar_bytes, validate_space_invite_list, AccountDeviceItem,
-        AccountProfileSnapshot, ActiveVerificationState, AttachmentMeta, BannedMemberItem,
-        DeliveryState, DmPeerStatus, HomeserverAuthDiscovery, PendingInvite, PinnedMessageItem,
-        RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, RedactedSecret, ReplyPreview,
-        RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind, RoomMemberItem,
-        RoomMemberMembership, RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot,
-        RoomSearchResult, RoomSearchSource, RoomSettingsSnapshot, SasEmoji, SecretString,
-        SessionMeta, SpaceCascadeFailure, SpaceCascadeReport, SpaceChannelAccess, SpaceChildInfo,
+        apply_power_levels_policy_update, can_user_pin_events, classify_member_role,
+        compute_room_settings_permissions, compute_space_settings_permissions,
+        extract_mentioned_user_ids, format_display_label, normalize_user_search_query,
+        parse_matrix_join_target, sort_account_devices, sort_banned_members, sort_room_members,
+        validate_assignable_power_level, validate_matrix_user_id, validate_room_alias,
+        validate_room_id, validate_space_avatar_bytes, validate_space_invite_list,
+        AccountDeviceItem, AccountProfileSnapshot, ActiveVerificationState, AttachmentMeta,
+        BannedMemberItem, BulkRedactReport, DeliveryState, DmPeerStatus, HomeserverAuthDiscovery,
+        PendingInvite, PinnedMessageItem, RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot,
+        RedactedSecret, ReplyPreview, RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind,
+        RoomMemberItem, RoomMemberMembership, RoomMembersSnapshot, RoomNotificationMode,
+        RoomPinnedSnapshot, RoomPowerLevelsPolicy, RoomPowerLevelsPolicyUpdate, RoomSearchResult,
+        RoomSearchSource, RoomSettingsSnapshot, SasEmoji, SecretString, SessionMeta,
+        SpaceCascadeFailure, SpaceCascadeReport, SpaceChannelAccess, SpaceChildInfo,
         SpaceChildPreview, SpaceItem, SpaceModerationAction, SpaceSettingsSnapshot, StickerMeta,
         SyncLifecycle, TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult,
-        VerificationPhase, DEFAULT_USER_SEARCH_LIMIT, MAX_SPACE_AVATAR_BYTES,
-        MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
+        VerificationPhase, DEFAULT_USER_SEARCH_LIMIT, MAX_BULK_REDACT_LIMIT,
+        MAX_SPACE_AVATAR_BYTES, MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
         extract_html_inline_emotes, parse_account_pack_rooms_json, parse_image_pack_json,
@@ -4313,6 +4314,89 @@ impl MatrixBackend for MatrixSdkBackend {
                 skipped_rooms,
                 failed_rooms,
             }))
+        })
+        .await
+    }
+
+    async fn update_room_power_levels_policy(
+        &self,
+        room_id: &str,
+        policy: RoomPowerLevelsPolicyUpdate,
+    ) -> Result<(), BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        if room_id_owned.is_empty() {
+            return Err(BackendError::InvalidInput(
+                "room_id cannot be empty".to_owned(),
+            ));
+        }
+        let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
+            BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+        })?;
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let room = client
+                .get_room(&parsed_room)
+                .filter(|r| r.state() == RoomState::Joined)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+            apply_power_levels_policy_update_to_room(&client, &room, &policy).await
+        })
+        .await
+    }
+
+    async fn redact_user_recent_messages(
+        &self,
+        room_id: &str,
+        user_id: &str,
+        event_ids: &[String],
+        reason: Option<String>,
+    ) -> Result<(BulkRedactReport, Vec<String>), BackendError> {
+        let (parsed_room, parsed_user) = parse_room_and_user_ids(room_id, user_id)?;
+        let room_id_owned = parsed_room.to_string();
+        let user_id_owned = parsed_user.to_string();
+        let clean_reason = normalize_optional_reason(reason);
+        let targets: Vec<String> = event_ids
+            .iter()
+            .take(MAX_BULK_REDACT_LIMIT)
+            .cloned()
+            .collect();
+
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let me = client.user_id().ok_or(BackendError::NotAuthenticated)?;
+            let room = client
+                .get_room(&parsed_room)
+                .filter(|r| r.state() == RoomState::Joined)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+
+            if me != parsed_user {
+                let power_levels = fetch_authoritative_power_levels(&client, &room).await;
+                let local_i64 = user_power_level_to_i64(power_levels.for_user(me));
+                if local_i64 < i64::from(power_levels.redact) {
+                    return Err(BackendError::Forbidden(
+                        "insufficient power level to remove messages sent by others".to_owned(),
+                    ));
+                }
+            }
+
+            let attempted = targets.len();
+            let mut removed_ids = Vec::with_capacity(attempted);
+            let mut errors = Vec::new();
+            for raw_eid in targets {
+                match EventId::parse(&raw_eid) {
+                    Ok(eid) => match room.redact(&eid, clean_reason.as_deref(), None).await {
+                        Ok(_) => removed_ids.push(raw_eid),
+                        Err(err) => errors.push(err.to_string()),
+                    },
+                    Err(err) => errors.push(format!("invalid event_id `{raw_eid}`: {err}")),
+                }
+            }
+
+            let report = BulkRedactReport::from_outcomes(
+                room_id_owned,
+                user_id_owned,
+                attempted,
+                removed_ids.len(),
+                &errors,
+            );
+            Ok((report, removed_ids))
         })
         .await
     }
@@ -11427,6 +11511,103 @@ fn build_cascade_summary(
     }
 }
 
+/// Fetches the latest server `m.room.power_levels` state event directly when possible
+/// (falling back to local store), guaranteeing read-modify-write never clobbers recent edits.
+async fn fetch_latest_power_levels_for_write(client: &Client, room: &Room) -> RoomPowerLevels {
+    let req = get_state_event_for_key_v3::Request::new(
+        room.room_id().to_owned(),
+        StateEventType::RoomPowerLevels,
+        String::new(),
+    );
+    if let Ok(resp) = client.send(req).await {
+        if let Ok(content) =
+            serde_json::from_str::<RoomPowerLevelsEventContent>(resp.event_or_content.get())
+        {
+            let rules = room.clone_info().room_version_rules_or_default();
+            let creators = room.creators().unwrap_or_default();
+            return RoomPowerLevels::new(
+                RoomPowerLevelsSource::Original(content),
+                &rules.authorization,
+                creators,
+            );
+        }
+    }
+    fetch_authoritative_power_levels(client, room).await
+}
+
+fn power_levels_to_policy(power_levels: &RoomPowerLevels) -> RoomPowerLevelsPolicy {
+    let events: BTreeMap<String, i64> = power_levels
+        .events
+        .iter()
+        .map(|(k, v)| (k.to_string(), i64::from(*v)))
+        .collect();
+    RoomPowerLevelsPolicy {
+        users_default: i64::from(power_levels.users_default),
+        events_default: i64::from(power_levels.events_default),
+        state_default: i64::from(power_levels.state_default),
+        invite: i64::from(power_levels.invite),
+        kick: i64::from(power_levels.kick),
+        ban: i64::from(power_levels.ban),
+        redact: i64::from(power_levels.redact),
+        notifications_room: i64::from(power_levels.notifications.room),
+        events,
+    }
+}
+
+fn i64_to_ruma_int(val: i64) -> Result<Int, BackendError> {
+    Int::new(val).ok_or_else(|| {
+        BackendError::InvalidInput(format!("power level `{val}` is out of valid range"))
+    })
+}
+
+async fn apply_power_levels_policy_update_to_room(
+    client: &Client,
+    room: &Room,
+    update: &RoomPowerLevelsPolicyUpdate,
+) -> Result<(), BackendError> {
+    let me = client.user_id().ok_or(BackendError::NotAuthenticated)?;
+    let mut power_levels = fetch_latest_power_levels_for_write(client, room).await;
+    let local_i64 = user_power_level_to_i64(power_levels.for_user(me));
+    let current_policy = power_levels_to_policy(&power_levels);
+
+    let next_policy = apply_power_levels_policy_update(&current_policy, update, local_i64)
+        .map_err(BackendError::Forbidden)?;
+
+    power_levels.users_default = i64_to_ruma_int(next_policy.users_default)?;
+    power_levels.events_default = i64_to_ruma_int(next_policy.events_default)?;
+    power_levels.state_default = i64_to_ruma_int(next_policy.state_default)?;
+    power_levels.invite = i64_to_ruma_int(next_policy.invite)?;
+    power_levels.kick = i64_to_ruma_int(next_policy.kick)?;
+    power_levels.ban = i64_to_ruma_int(next_policy.ban)?;
+    power_levels.redact = i64_to_ruma_int(next_policy.redact)?;
+    power_levels.notifications.room = i64_to_ruma_int(next_policy.notifications_room)?;
+
+    // Merge updated event thresholds while preserving all existing unknown event keys.
+    for (event_type, level) in &next_policy.events {
+        power_levels.events.insert(
+            TimelineEventType::from(event_type.as_str()),
+            i64_to_ruma_int(*level)?,
+        );
+    }
+
+    // Room v12 invariant: privileged creators must never appear in `users` map.
+    if let Some(creators) = room.creators() {
+        let rules = room.clone_info().room_version_rules_or_default();
+        if rules.authorization.explicitly_privilege_room_creators {
+            for creator in creators {
+                power_levels.users.remove(&creator);
+            }
+        }
+    }
+
+    let content = RoomPowerLevelsEventContent::try_from(power_levels)
+        .map_err(|e| BackendError::Protocol(format!("invalid power levels state: {e}")))?;
+    room.send_state_event(content)
+        .await
+        .map_err(|e| BackendError::Protocol(e.to_string()))?;
+    Ok(())
+}
+
 async fn apply_power_level_update_to_room(
     client: &Client,
     room: &Room,
@@ -11643,6 +11824,8 @@ async fn build_room_members_snapshot_inner(
         invite_level: i64::from(power_levels.invite),
         kick_level: i64::from(power_levels.kick),
         ban_level: i64::from(power_levels.ban),
+        redact_level: i64::from(power_levels.redact),
+        events_default: i64::from(power_levels.events_default),
         state_default: i64::from(power_levels.state_default),
         users_default: i64::from(power_levels.users_default),
         power_levels_event_level,
@@ -11686,16 +11869,9 @@ async fn build_room_settings_snapshot(client: &Client, room: &Room) -> RoomSetti
         .user_id()
         .map(|uid| user_power_level_to_i64(power_levels.for_user(uid)))
         .unwrap_or_else(|| i64::from(power_levels.users_default));
-    let event_levels: BTreeMap<String, i64> = power_levels
-        .events
-        .iter()
-        .map(|(k, v)| (k.to_string(), i64::from(*v)))
-        .collect();
-    let permissions = compute_room_settings_permissions(
-        local_power_level,
-        i64::from(power_levels.state_default),
-        &event_levels,
-    );
+    let policy = power_levels_to_policy(&power_levels);
+    let permissions =
+        compute_room_settings_permissions(local_power_level, policy.state_default, &policy.events);
 
     RoomSettingsSnapshot {
         room_id: room_id_owned,
@@ -11707,6 +11883,8 @@ async fn build_room_settings_snapshot(client: &Client, room: &Room) -> RoomSetti
         alt_aliases,
         is_encrypted,
         permissions,
+        local_power_level,
+        power_levels: policy,
     }
 }
 
@@ -11786,16 +11964,10 @@ async fn build_space_settings_snapshot(
         .user_id()
         .map(|uid| user_power_level_to_i64(power_levels.for_user(uid)))
         .unwrap_or_else(|| i64::from(power_levels.users_default));
-    let event_levels: BTreeMap<String, i64> = power_levels
-        .events
-        .iter()
-        .map(|(k, v)| (k.to_string(), i64::from(*v)))
-        .collect();
-    let (can_edit_profile, can_manage_children) = compute_space_settings_permissions(
-        local_power_level,
-        i64::from(power_levels.state_default),
-        &event_levels,
-    );
+    let policy = power_levels_to_policy(&power_levels);
+    let (can_edit_profile, can_manage_children) =
+        compute_space_settings_permissions(local_power_level, policy.state_default, &policy.events);
+    let can_edit_power_levels = policy.can_edit_power_levels(local_power_level);
     let children = collect_space_children(client, maps, space_room).await;
 
     SpaceSettingsSnapshot {
@@ -11805,6 +11977,9 @@ async fn build_space_settings_snapshot(
         avatar_url,
         can_edit_profile,
         can_manage_children,
+        can_edit_power_levels,
+        local_power_level,
+        power_levels: policy,
         children,
         busy: false,
         last_error: None,
@@ -13703,5 +13878,96 @@ mod tests {
         assert!(maps
             .remaining_pending_created_spaces(&HashSet::new(), t0)
             .is_empty());
+    }
+
+    #[test]
+    fn sdk_power_levels_policy_roundtrip_preserves_users_unknown_events_and_v12_creators() {
+        use crate::domain::{
+            apply_power_levels_policy_update, CALL_MEMBER_MSC3401_EVENT_TYPE,
+            CALL_MEMBER_STABLE_EVENT_TYPE, PRIVILEGED_CREATOR_POWER_LEVEL,
+        };
+        use matrix_sdk::ruma::{
+            events::room::power_levels::{
+                RoomPowerLevels, RoomPowerLevelsEventContent, RoomPowerLevelsSource,
+            },
+            room_version_rules::RoomVersionRules,
+            OwnedUserId,
+        };
+
+        let creator: OwnedUserId = "@creator:hs.org".try_into().unwrap();
+        let alice: OwnedUserId = "@alice:hs.org".try_into().unwrap();
+        let bob: OwnedUserId = "@bob:hs.org".try_into().unwrap();
+
+        let mut raw_content =
+            RoomPowerLevelsEventContent::new(&RoomVersionRules::V12.authorization);
+        raw_content.users.insert(alice.clone(), Int::from(100));
+        raw_content.users.insert(bob.clone(), Int::from(50));
+        raw_content.events.insert(
+            TimelineEventType::from("com.example.custom.bot"),
+            Int::from(75),
+        );
+        raw_content.events.insert(
+            TimelineEventType::from(CALL_MEMBER_MSC3401_EVENT_TYPE),
+            Int::from(0),
+        );
+        raw_content.events.insert(
+            TimelineEventType::from(CALL_MEMBER_STABLE_EVENT_TYPE),
+            Int::from(0),
+        );
+
+        let mut pl = RoomPowerLevels::new(
+            RoomPowerLevelsSource::Original(raw_content),
+            &RoomVersionRules::V12.authorization,
+            [creator.clone()],
+        );
+        let current_policy = power_levels_to_policy(&pl);
+        assert_eq!(
+            current_policy.events.get("com.example.custom.bot"),
+            Some(&75)
+        );
+
+        // Apply read-modify-write update as Room v12 privileged creator
+        let mut update = current_policy.to_update(false);
+        update.events_default = 50;
+        update.redact = 50;
+        update.call_member_level = Some(25);
+        let next = apply_power_levels_policy_update(
+            &current_policy,
+            &update,
+            PRIVILEGED_CREATOR_POWER_LEVEL,
+        )
+        .expect("creator update");
+
+        pl.events_default = i64_to_ruma_int(next.events_default).unwrap();
+        pl.redact = i64_to_ruma_int(next.redact).unwrap();
+        for (ev_ty, lvl) in &next.events {
+            pl.events.insert(
+                TimelineEventType::from(ev_ty.as_str()),
+                i64_to_ruma_int(*lvl).unwrap(),
+            );
+        }
+        // Room v12 creator never written into `users`
+        pl.users.remove(&creator);
+
+        let out = RoomPowerLevelsEventContent::try_from(pl).expect("valid content");
+        assert_eq!(out.users.get(&alice), Some(&Int::from(100)));
+        assert_eq!(out.users.get(&bob), Some(&Int::from(50)));
+        assert!(!out.users.contains_key(&creator));
+        assert_eq!(
+            out.events
+                .get(&TimelineEventType::from("com.example.custom.bot")),
+            Some(&Int::from(75))
+        );
+        assert_eq!(
+            out.events
+                .get(&TimelineEventType::from(CALL_MEMBER_MSC3401_EVENT_TYPE)),
+            Some(&Int::from(25))
+        );
+        assert_eq!(
+            out.events
+                .get(&TimelineEventType::from(CALL_MEMBER_STABLE_EVENT_TYPE)),
+            Some(&Int::from(25))
+        );
+        assert_eq!(out.events_default, Int::from(50));
     }
 }

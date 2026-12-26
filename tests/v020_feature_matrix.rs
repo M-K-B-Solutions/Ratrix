@@ -1163,7 +1163,10 @@ async fn slice5_room_settings_round_trips_and_dirty_form_preservation() {
                 can_edit_join_rules: true,
                 can_edit_aliases: true,
                 can_enable_encryption: true,
+                can_edit_power_levels: true,
             },
+            local_power_level: 100,
+            power_levels: ratrix_core::RoomPowerLevelsPolicy::default(),
         },
     );
 

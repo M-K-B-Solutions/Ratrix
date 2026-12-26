@@ -1137,7 +1137,8 @@ pub(super) fn render_timeline_event_row_inner(
     ) && !matches!(msg.delivery, DeliveryState::Sending { .. });
     let can_edit_own =
         can_interact && is_own_message && matches!(msg.payload, TimelinePayload::Text { .. });
-    let can_redact_own = can_interact && is_own_message;
+    let can_redact_own =
+        can_interact && (is_own_message || shell.state().can_redact_others_in_room(&msg.room_id));
 
     let edit_initial_body = match &msg.payload {
         TimelinePayload::Text { body, .. } => body.clone(),

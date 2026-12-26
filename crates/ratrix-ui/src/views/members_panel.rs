@@ -8,21 +8,21 @@ use ratrix_core::{
     parse_custom_power_level, CoreCommand, RoomMemberItem, RoomMemberMembership, RoomMemberRole,
     RoomMembersSnapshot,
 };
-use ratrix_theme::{palette, spacing, typography};
+use ratrix_theme::{palette, spacing, typography, SemanticHue};
 
 use crate::{
     shell::RatrixShell,
     style::{
         mono_avatar_tile, mono_cta_button, mono_framed_action_button, mono_ghost_button, mono_rgb,
-        mono_section_overline,
+        mono_section_overline, mono_toggle_button, semantic_badge,
     },
     timeline_state::derive_monogram_initials,
     views::call_stage::clamp_context_menu_position,
 };
 
 pub const MEMBERS_PANEL_WIDTH: f32 = 240.0;
-pub const MEMBER_POPOVER_WIDTH: f32 = 276.0;
-pub const MEMBER_POPOVER_HEIGHT: f32 = 340.0;
+pub const MEMBER_POPOVER_WIDTH: f32 = 296.0;
+pub const MEMBER_POPOVER_HEIGHT: f32 = 430.0;
 
 /// Partitioned room members for the four monochrome sections in the Members panel.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -71,8 +71,12 @@ pub enum ModerationActionKind {
 pub struct MemberPopoverPermissions {
     pub can_message: bool,
     pub can_kick: bool,
+    pub can_revoke_invite: bool,
     pub can_ban: bool,
     pub can_change_power_level: bool,
+    pub can_mute: bool,
+    pub can_unmute: bool,
+    pub can_remove_recent_messages: bool,
 }
 
 impl MemberPopoverPermissions {
@@ -82,18 +86,32 @@ impl MemberPopoverPermissions {
         local_user_id: Option<&str>,
         target: &RoomMemberItem,
     ) -> Self {
+        let is_self = local_user_id == Some(target.user_id.as_str());
+        let is_invited = target.membership == RoomMemberMembership::Invited;
         Self {
-            can_message: local_user_id != Some(target.user_id.as_str()),
-            can_kick: snapshot.can_kick(local_user_id, target),
+            can_message: !is_self,
+            can_kick: !is_invited && snapshot.can_kick(local_user_id, target),
+            can_revoke_invite: snapshot.can_revoke_invite(local_user_id, target),
             can_ban: snapshot.can_ban(local_user_id, target),
-            can_change_power_level: snapshot.can_change_power_level(local_user_id, target),
+            can_change_power_level: !is_invited
+                && snapshot.can_change_power_level(local_user_id, target),
+            can_mute: !is_invited && snapshot.can_mute_member(local_user_id, target),
+            can_unmute: !is_invited && snapshot.can_unmute_member(local_user_id, target),
+            can_remove_recent_messages: !is_self && !is_invited && snapshot.can_redact_others(),
         }
     }
 
     /// Returns `true` if at least one action button should be shown.
     #[inline]
     pub const fn has_any(self) -> bool {
-        self.can_message || self.can_kick || self.can_ban || self.can_change_power_level
+        self.can_message
+            || self.can_kick
+            || self.can_revoke_invite
+            || self.can_ban
+            || self.can_change_power_level
+            || self.can_mute
+            || self.can_unmute
+            || self.can_remove_recent_messages
     }
 }
 
@@ -104,6 +122,8 @@ pub struct MemberActionPopoverState {
     pub member: RoomMemberItem,
     pub anchor_pos: (f32, f32),
     pub pending_moderation: Option<ModerationActionKind>,
+    pub also_remove_recent_messages: bool,
+    pub pending_bulk_redact_confirm: bool,
     pub pending_self_demote_level: Option<i64>,
     pub editing_custom_pl: bool,
     pub power_level_error: Option<String>,
@@ -121,6 +141,8 @@ impl MemberActionPopoverState {
             member,
             anchor_pos: (x, y),
             pending_moderation: None,
+            also_remove_recent_messages: false,
+            pending_bulk_redact_confirm: false,
             pending_self_demote_level: None,
             editing_custom_pl: false,
             power_level_error: None,
@@ -130,14 +152,28 @@ impl MemberActionPopoverState {
     /// Enters the two-step inline confirmation for Kick or Ban.
     pub fn request_moderation(&mut self, kind: ModerationActionKind) {
         self.pending_moderation = Some(kind);
+        self.also_remove_recent_messages = false;
+        self.pending_bulk_redact_confirm = false;
         self.pending_self_demote_level = None;
         self.editing_custom_pl = false;
         self.power_level_error = None;
     }
 
-    /// Cancels any pending Kick/Ban or self-demotion confirmation back to the action list.
+    /// Enters the two-step inline confirmation for standalone bulk redaction.
+    pub fn request_bulk_redact(&mut self) {
+        self.pending_bulk_redact_confirm = true;
+        self.pending_moderation = None;
+        self.also_remove_recent_messages = false;
+        self.pending_self_demote_level = None;
+        self.editing_custom_pl = false;
+        self.power_level_error = None;
+    }
+
+    /// Cancels any pending Kick/Ban, bulk redact, or self-demotion confirmation back to the action list.
     pub fn cancel_moderation(&mut self) {
         self.pending_moderation = None;
+        self.also_remove_recent_messages = false;
+        self.pending_bulk_redact_confirm = false;
         self.pending_self_demote_level = None;
         self.editing_custom_pl = false;
         self.power_level_error = None;
@@ -218,6 +254,43 @@ impl MemberActionPopoverState {
             }),
         }
     }
+
+    /// Builds moderation command(s) including optional `CoreCommand::RedactUserRecentMessages`
+    /// when `also_remove_recent_messages` is checked for a joined member.
+    pub fn build_moderation_commands(&self, raw_reason: &str) -> Vec<CoreCommand> {
+        let Some(primary) = self.build_moderation_command(raw_reason) else {
+            return Vec::new();
+        };
+        let mut cmds = vec![primary];
+        if self.also_remove_recent_messages
+            && self.member.membership == RoomMemberMembership::Joined
+        {
+            let trimmed = raw_reason.trim();
+            let reason = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            cmds.push(CoreCommand::RedactUserRecentMessages {
+                room_id: self.room_id.clone(),
+                user_id: self.member.user_id.clone(),
+                limit: None,
+                reason,
+            });
+        }
+        cmds
+    }
+
+    /// Builds a standalone `CoreCommand::RedactUserRecentMessages` command when confirmed.
+    pub fn build_bulk_redact_command(&self, raw_reason: &str) -> Option<CoreCommand> {
+        if !self.pending_bulk_redact_confirm {
+            return None;
+        }
+        let trimmed = raw_reason.trim();
+        let reason = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        Some(CoreCommand::RedactUserRecentMessages {
+            room_id: self.room_id.clone(),
+            user_id: self.member.user_id.clone(),
+            limit: None,
+            reason,
+        })
+    }
 }
 
 #[inline]
@@ -252,6 +325,11 @@ pub fn render_members_panel(
     let can_invite = snapshot
         .as_ref()
         .is_some_and(RoomMembersSnapshot::can_invite);
+    let bulk_redact_report = state
+        .last_bulk_redact_report
+        .as_ref()
+        .filter(|r| r.room_id == active_room_id)
+        .cloned();
 
     let grouped = snapshot
         .as_ref()
@@ -398,6 +476,41 @@ pub fn render_members_panel(
                 .flex()
                 .flex_col()
                 .gap(px(spacing::SPACE_3))
+                .when_some(bulk_redact_report, |body, report| {
+                    body.child(
+                        div()
+                            .id("members-bulk-redact-report")
+                            .px(px(spacing::SPACE_2))
+                            .py(px(spacing::SPACE_1))
+                            .bg(mono_rgb(palette::BG_BASE))
+                            .border_l_2()
+                            .border_color(mono_rgb(if report.has_failures() {
+                                palette::BORDER_BRIGHT
+                            } else {
+                                palette::BORDER_STRONG
+                            }))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(spacing::SPACE_1))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                    .child(SharedString::from(report.summary)),
+                            )
+                            .child(
+                                mono_ghost_button("members-bulk-redact-dismiss", "×").on_click(
+                                    cx.listener(|this, _, _, _| {
+                                        this.dispatch(CoreCommand::DismissBulkRedactReport);
+                                    }),
+                                ),
+                            ),
+                    )
+                })
                 .when(snapshot.is_none(), |body| {
                     let msg = if is_loading {
                         "Loading members..."
@@ -416,10 +529,12 @@ pub fn render_members_panel(
                 })
                 .when(snapshot.is_some(), |body| {
                     let mut list = body;
+                    let snap_ref = snapshot.as_ref().expect("snapshot checked");
                     if !grouped.admins.is_empty() {
                         list = list.child(render_member_section(
                             format!("ADMINS — {}", grouped.admins.len()),
                             &grouped.admins,
+                            snap_ref,
                             &active_room_id,
                             own_user_id.as_deref(),
                             cx,
@@ -429,6 +544,7 @@ pub fn render_members_panel(
                         list = list.child(render_member_section(
                             format!("MODERATORS — {}", grouped.moderators.len()),
                             &grouped.moderators,
+                            snap_ref,
                             &active_room_id,
                             own_user_id.as_deref(),
                             cx,
@@ -438,6 +554,7 @@ pub fn render_members_panel(
                         list = list.child(render_member_section(
                             format!("MEMBERS — {}", grouped.members.len()),
                             &grouped.members,
+                            snap_ref,
                             &active_room_id,
                             own_user_id.as_deref(),
                             cx,
@@ -447,20 +564,19 @@ pub fn render_members_panel(
                         list = list.child(render_member_section(
                             format!("INVITED — {}", grouped.invited.len()),
                             &grouped.invited,
+                            snap_ref,
                             &active_room_id,
                             own_user_id.as_deref(),
                             cx,
                         ));
                     }
-                    if let Some(ref snap) = snapshot {
-                        if !snap.banned_members.is_empty() {
-                            list = list.child(render_banned_section(
-                                snap,
-                                &active_room_id,
-                                own_user_id.as_deref(),
-                                cx,
-                            ));
-                        }
+                    if !snap_ref.banned_members.is_empty() {
+                        list = list.child(render_banned_section(
+                            snap_ref,
+                            &active_room_id,
+                            own_user_id.as_deref(),
+                            cx,
+                        ));
                     }
                     list
                 }),
@@ -471,6 +587,7 @@ pub fn render_members_panel(
 fn render_member_section(
     header: String,
     members: &[&RoomMemberItem],
+    snap: &RoomMembersSnapshot,
     room_id: &str,
     own_user_id: Option<&str>,
     cx: &mut Context<RatrixShell>,
@@ -487,6 +604,11 @@ fn render_member_section(
         let room_for_left = room_id.to_owned();
         let room_for_right = room_id.to_owned();
         let is_self = own_user_id == Some(member.user_id.as_str());
+        let is_invited = member.membership == RoomMemberMembership::Invited;
+        let is_muted = !is_invited && snap.is_member_muted(member);
+        let can_revoke_invite = snap.can_revoke_invite(own_user_id, member);
+        let revoke_room_id = room_id.to_owned();
+        let revoke_user_id = member.user_id.clone();
 
         let secondary_label = if is_self {
             "(you)".to_owned()
@@ -494,8 +616,12 @@ fn render_member_section(
             extract_mxid_localpart(&member.user_id).to_owned()
         };
 
-        let right_tag = if member.membership == RoomMemberMembership::Invited {
-            Some("INVITED".to_owned())
+        let right_tag = if is_invited {
+            if can_revoke_invite {
+                None
+            } else {
+                Some("INVITED".to_owned())
+            }
         } else if matches!(
             member.role,
             RoomMemberRole::Admin | RoomMemberRole::Moderator
@@ -575,6 +701,28 @@ fn render_member_section(
                                 .child(SharedString::from(secondary_label)),
                         ),
                 )
+                .when(is_muted, |row| {
+                    row.child(semantic_badge("MUTED", SemanticHue::Warn))
+                })
+                .when(can_revoke_invite, |row| {
+                    row.child(
+                        mono_framed_action_button(
+                            SharedString::from(format!("member-revoke-invite-btn-{ix}")),
+                            "[REVOKE INVITE]",
+                        )
+                        .px(px(spacing::SPACE_1))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.dispatch(CoreCommand::KickUser {
+                                room_id: revoke_room_id.clone(),
+                                user_id: revoke_user_id.clone(),
+                                reason: None,
+                            });
+                        })),
+                    )
+                })
                 .when_some(right_tag, |row, tag| {
                     row.child(
                         div()
@@ -697,11 +845,15 @@ pub fn render_member_action_popover(
 
     let member = &popover.member;
     let is_self = own_user_id == Some(member.user_id.as_str());
+    let is_invited = member.membership == RoomMemberMembership::Invited;
+    let is_muted = !is_invited && snapshot.is_member_muted(member);
     let is_ignored = state.is_user_ignored(&member.user_id);
     let perms = MemberPopoverPermissions::compute(snapshot, own_user_id, member);
     let role_label = role_badge_label(member);
     let pl_label = format_member_popover_power_level(member.power_level);
     let target_mxid = member.user_id.clone();
+    let mute_pl = snapshot.mute_power_level();
+    let unmute_pl = snapshot.unmute_power_level();
 
     Some(
         div()
@@ -789,12 +941,18 @@ pub fn render_member_action_popover(
                                             .text_size(px(typography::TEXT_2XS))
                                             .text_color(mono_rgb(palette::TEXT_MUTED))
                                             .child(SharedString::from(pl_label)),
-                                    ),
+                                    )
+                                    .when(is_muted, |row| {
+                                        row.child(semantic_badge("MUTED", SemanticHue::Warn))
+                                    }),
                             ),
                     )
-                    // Body: either two-step Kick/Ban confirmation or action buttons
+                    // Body: either two-step Kick/Ban/Revoke confirmation, bulk redact confirmation, self-demote, or action buttons
                     .when_some(popover.pending_moderation, |card, kind| {
                         let prompt = match kind {
+                            ModerationActionKind::Kick if is_invited => {
+                                format!("Revoke invite for {}?", member.display_name)
+                            }
                             ModerationActionKind::Kick => {
                                 format!("Kick {}?", member.display_name)
                             }
@@ -803,9 +961,12 @@ pub fn render_member_action_popover(
                             }
                         };
                         let confirm_label = match kind {
+                            ModerationActionKind::Kick if is_invited => "CONFIRM REVOKE INVITE",
                             ModerationActionKind::Kick => "CONFIRM KICK",
                             ModerationActionKind::Ban => "CONFIRM BAN",
                         };
+                        let show_remove_msgs = !is_invited && perms.can_remove_recent_messages;
+                        let remove_msgs_checked = popover.also_remove_recent_messages;
                         card.child(
                             div()
                                 .flex()
@@ -820,6 +981,26 @@ pub fn render_member_action_popover(
                                         .child(SharedString::from(prompt)),
                                 )
                                 .child(shell.member_moderation_reason_input.clone())
+                                .when(show_remove_msgs, |box_el| {
+                                    box_el.child(
+                                        mono_toggle_button(
+                                            "member-moderation-also-remove-msgs",
+                                            if remove_msgs_checked {
+                                                "[x] Also remove recent messages"
+                                            } else {
+                                                "[ ] Also remove recent messages"
+                                            },
+                                            remove_msgs_checked,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(pop) = this.member_action_popover.as_mut() {
+                                                pop.also_remove_recent_messages =
+                                                    !pop.also_remove_recent_messages;
+                                                cx.notify();
+                                            }
+                                        })),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .flex()
@@ -848,6 +1029,52 @@ pub fn render_member_action_popover(
                                                     this.confirm_member_moderation(window, cx);
                                                 }),
                                             ),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(popover.pending_bulk_redact_confirm, |card| {
+                        card.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(spacing::SPACE_2))
+                                .child(
+                                    div()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .child(SharedString::from(format!(
+                                            "Remove recent messages from {}?",
+                                            member.display_name
+                                        ))),
+                                )
+                                .child(shell.member_moderation_reason_input.clone())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(spacing::SPACE_1))
+                                        .child(
+                                            mono_ghost_button(
+                                                "member-bulk-redact-cancel-btn",
+                                                "CANCEL",
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_member_moderation(cx);
+                                            })),
+                                        )
+                                        .child(
+                                            mono_cta_button(
+                                                "member-bulk-redact-confirm-btn",
+                                                "REMOVE MESSAGES",
+                                                true,
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.confirm_member_bulk_redact(window, cx);
+                                            })),
                                         ),
                                 ),
                         )
@@ -898,6 +1125,7 @@ pub fn render_member_action_popover(
                     })
                     .when(
                         popover.pending_moderation.is_none()
+                            && !popover.pending_bulk_redact_confirm
                             && popover.pending_self_demote_level.is_none(),
                         |card| {
                             let can_set_admin = perms.can_change_power_level
@@ -1049,6 +1277,47 @@ pub fn render_member_action_popover(
                                                     )
                                                 })
                                         })
+                                        .when(perms.can_mute, |actions| {
+                                            actions.child(
+                                                render_popover_action_row(
+                                                    "member-action-mute-btn",
+                                                    "[MUTE IN ROOM]",
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.set_popover_member_power_level(
+                                                            mute_pl, window, cx,
+                                                        );
+                                                    },
+                                                )),
+                                            )
+                                        })
+                                        .when(perms.can_unmute, |actions| {
+                                            actions.child(
+                                                render_popover_action_row(
+                                                    "member-action-unmute-btn",
+                                                    "[UNMUTE IN ROOM]",
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.set_popover_member_power_level(
+                                                            unmute_pl, window, cx,
+                                                        );
+                                                    },
+                                                )),
+                                            )
+                                        })
+                                        .when(perms.can_remove_recent_messages, |actions| {
+                                            actions.child(
+                                                render_popover_action_row(
+                                                    "member-action-remove-recent-btn",
+                                                    "[REMOVE RECENT MESSAGES]",
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.request_member_bulk_redact(window, cx);
+                                                })),
+                                            )
+                                        })
                                         .when(!is_self, |actions| {
                                             let ignore_user = target_mxid.clone();
                                             let label =
@@ -1073,6 +1342,21 @@ pub fn render_member_action_popover(
                                                         this.close_member_action_popover(cx);
                                                     },
                                                 )),
+                                            )
+                                        })
+                                        .when(perms.can_revoke_invite, |actions| {
+                                            actions.child(
+                                                render_popover_action_row(
+                                                    "member-action-revoke-invite-btn",
+                                                    "[REVOKE INVITE]",
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.request_member_moderation(
+                                                        ModerationActionKind::Kick,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
                                             )
                                         })
                                         .when(perms.can_kick, |actions| {
@@ -1468,6 +1752,93 @@ mod tests {
                 user_id: "@admin:m.org".to_owned(),
                 power_level: 50,
                 cascade_child_room_ids: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn member_popover_supports_mute_unmute_revoke_invite_and_bulk_redact_with_kick_ban() {
+        let bob = mk_member(
+            "@bob:m.org",
+            "Bob",
+            RoomMemberMembership::Joined,
+            0,
+            RoomMemberRole::Member,
+        );
+        let muted = mk_member(
+            "@muted:m.org",
+            "Muted",
+            RoomMemberMembership::Joined,
+            -1,
+            RoomMemberRole::Member,
+        );
+        let invited = mk_member(
+            "@inv:m.org",
+            "Invited",
+            RoomMemberMembership::Invited,
+            0,
+            RoomMemberRole::Member,
+        );
+        let snap = RoomMembersSnapshot {
+            members: vec![bob.clone(), muted.clone(), invited.clone()],
+            local_power_level: 100,
+            kick_level: 50,
+            ban_level: 50,
+            redact_level: 50,
+            events_default: 0,
+            users_default: 0,
+            power_levels_event_level: 100,
+            ..Default::default()
+        };
+
+        let bob_perms = MemberPopoverPermissions::compute(&snap, Some("@admin:m.org"), &bob);
+        assert!(bob_perms.can_mute);
+        assert!(!bob_perms.can_unmute);
+        assert!(bob_perms.can_remove_recent_messages);
+        assert!(bob_perms.can_kick);
+        assert!(!bob_perms.can_revoke_invite);
+
+        let muted_perms = MemberPopoverPermissions::compute(&snap, Some("@admin:m.org"), &muted);
+        assert!(!muted_perms.can_mute);
+        assert!(muted_perms.can_unmute);
+
+        let inv_perms = MemberPopoverPermissions::compute(&snap, Some("@admin:m.org"), &invited);
+        assert!(inv_perms.can_revoke_invite);
+        assert!(!inv_perms.can_kick);
+        assert!(!inv_perms.can_mute);
+        assert!(!inv_perms.can_remove_recent_messages);
+
+        // Ban + "Also remove recent messages" emits both BanUser and RedactUserRecentMessages
+        let mut pop = MemberActionPopoverState::open("!r:m.org".to_owned(), bob, 0.0, 0.0).unwrap();
+        pop.request_moderation(ModerationActionKind::Ban);
+        pop.also_remove_recent_messages = true;
+        let cmds = pop.build_moderation_commands("spam");
+        assert_eq!(
+            cmds,
+            vec![
+                CoreCommand::BanUser {
+                    room_id: "!r:m.org".to_owned(),
+                    user_id: "@bob:m.org".to_owned(),
+                    reason: Some("spam".to_owned()),
+                },
+                CoreCommand::RedactUserRecentMessages {
+                    room_id: "!r:m.org".to_owned(),
+                    user_id: "@bob:m.org".to_owned(),
+                    limit: None,
+                    reason: Some("spam".to_owned()),
+                },
+            ]
+        );
+
+        // Standalone bulk redact confirmation
+        pop.request_bulk_redact();
+        assert_eq!(
+            pop.build_bulk_redact_command("cleanup"),
+            Some(CoreCommand::RedactUserRecentMessages {
+                room_id: "!r:m.org".to_owned(),
+                user_id: "@bob:m.org".to_owned(),
+                limit: None,
+                reason: Some("cleanup".to_owned()),
             })
         );
     }

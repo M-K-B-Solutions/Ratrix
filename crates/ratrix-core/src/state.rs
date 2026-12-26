@@ -15,22 +15,25 @@ use serde::{Deserialize, Serialize};
 use crate::{
     cache::{CacheSettings, CacheStats},
     domain::{
-        format_user_facing_error, merge_room_search_results, mxid_localpart,
-        normalize_user_search_query, parse_matrix_join_target, sanitize_room_drafts,
-        search_timeline_messages, should_emit_desktop_notification, sort_account_devices,
-        validate_assignable_power_level, validate_matrix_user_id, validate_room_alias,
-        validate_room_id, validate_space_avatar_bytes, validate_space_invite_list,
-        AccountDeviceItem, AccountProfileSnapshot, ActiveVerificationState, AuthState,
-        DeliveryState, DmPeerStatus, E2eeBannerState, HomeserverAuthDiscovery, LayoutMode,
-        PendingEdit, PendingInvite, ReactionGroup, RecoveryState, RecoveryStateKind,
-        RecoveryStatusSnapshot, ReplyPreview, RoomAliasAction, RoomDraft, RoomItem,
-        RoomJoinRuleMode, RoomKind, RoomMemberMembership, RoomMembersSnapshot,
-        RoomNotificationMode, RoomPinnedSnapshot, RoomReadState, RoomSearchState,
-        RoomSettingsSnapshot, RoomTimelineState, SecretString, SpaceCascadeReport,
-        SpaceChildPreview, SpaceItem, SpaceModerationAction, SpaceSettingsSnapshot, StickerMeta,
-        SyncLifecycle, SystemSettings, ThreadSummary, TimelineEventItem, TimelinePayload,
-        TypingUser, UserSearchResult, VerificationPhase, VerificationSession, VerificationStage,
-        DEFAULT_USER_SEARCH_LIMIT, MAX_ROOM_DRAFTS, MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
+        apply_power_levels_policy_update, collect_recent_redactable_event_ids,
+        format_user_facing_error, is_privileged_creator_power_level, merge_room_search_results,
+        mxid_localpart, normalize_user_search_query, parse_matrix_join_target,
+        sanitize_room_drafts, search_timeline_messages, should_emit_desktop_notification,
+        sort_account_devices, validate_assignable_power_level, validate_matrix_user_id,
+        validate_room_alias, validate_room_id, validate_space_avatar_bytes,
+        validate_space_invite_list, AccountDeviceItem, AccountProfileSnapshot,
+        ActiveVerificationState, AuthState, BulkRedactReport, DeliveryState, DmPeerStatus,
+        E2eeBannerState, HomeserverAuthDiscovery, LayoutMode, PendingEdit, PendingInvite,
+        ReactionGroup, RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, ReplyPreview,
+        RoomAliasAction, RoomDraft, RoomItem, RoomJoinRuleMode, RoomKind, RoomMemberMembership,
+        RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomPowerLevelsPolicy,
+        RoomReadState, RoomSearchState, RoomSettingsSnapshot, RoomTimelineState, SecretString,
+        SpaceCascadeReport, SpaceChildPreview, SpaceItem, SpaceModerationAction,
+        SpaceSettingsSnapshot, StickerMeta, SyncLifecycle, SystemSettings, ThreadSummary,
+        TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult, VerificationPhase,
+        VerificationSession, VerificationStage, DEFAULT_BULK_REDACT_LIMIT,
+        DEFAULT_USER_SEARCH_LIMIT, MAX_BULK_REDACT_LIMIT, MAX_ROOM_DRAFTS, MAX_USER_SEARCH_LIMIT,
+        SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
         resolve_packs_for_room, validate_shortcode, ImagePack, ImagePackUsage, ResolvedRoomPacks,
@@ -240,6 +243,8 @@ pub struct AppState {
     pub space_settings: Option<SpaceSettingsSnapshot>,
     #[serde(default)]
     pub last_space_cascade_report: Option<SpaceCascadeReport>,
+    #[serde(default)]
+    pub last_bulk_redact_report: Option<BulkRedactReport>,
     #[serde(with = "crate::arc_serde")]
     pub rooms: Arc<Vec<RoomItem>>,
     #[serde(default)]
@@ -369,6 +374,7 @@ impl AppState {
             space_unjoined_rooms: BTreeMap::new(),
             space_settings: None,
             last_space_cascade_report: None,
+            last_bulk_redact_report: None,
             rooms: Arc::new(Vec::new()),
             dm_peer_statuses: BTreeMap::new(),
             room_members: Arc::new(BTreeMap::new()),
@@ -608,6 +614,7 @@ impl AppState {
             space_unjoined_rooms: BTreeMap::new(),
             space_settings: None,
             last_space_cascade_report: None,
+            last_bulk_redact_report: None,
             rooms: Arc::new(rooms),
             dm_peer_statuses: BTreeMap::new(),
             room_members: Arc::new(BTreeMap::new()),
@@ -718,6 +725,33 @@ impl AppState {
         self.space_settings
             .as_ref()
             .filter(|s| s.space_id == space_id)
+    }
+
+    /// Returns `true` when the local user has sufficient power level to send messages
+    /// in `room_id` (`effective_pl >= events_default` or Room v12+ privileged creator).
+    ///
+    /// Defaults to `true` before power levels have been fetched for the room.
+    pub fn can_send_messages_in_room(&self, room_id: &str) -> bool {
+        if let Some(snap) = self.room_members.get(room_id) {
+            return snap.can_local_send_messages();
+        }
+        if let Some(snap) = self.room_settings.get(room_id) {
+            return is_privileged_creator_power_level(snap.local_power_level)
+                || snap.local_power_level >= snap.power_levels.events_default;
+        }
+        true
+    }
+
+    /// Returns `true` when the local user can redact messages sent by others in `room_id`.
+    pub fn can_redact_others_in_room(&self, room_id: &str) -> bool {
+        if let Some(snap) = self.room_members.get(room_id) {
+            return snap.can_redact_others();
+        }
+        if let Some(snap) = self.room_settings.get(room_id) {
+            return is_privileged_creator_power_level(snap.local_power_level)
+                || snap.local_power_level >= snap.power_levels.redact;
+        }
+        false
     }
 
     fn mark_space_settings_busy(&mut self, space_id: &str) {
@@ -1856,6 +1890,9 @@ impl AppState {
                             avatar_url: None,
                             can_edit_profile: false,
                             can_manage_children: false,
+                            can_edit_power_levels: false,
+                            local_power_level: 0,
+                            power_levels: RoomPowerLevelsPolicy::default(),
                             children: Vec::new(),
                             busy: true,
                             last_error: None,
@@ -1880,6 +1917,9 @@ impl AppState {
                         avatar_url: None,
                         can_edit_profile: false,
                         can_manage_children: false,
+                        can_edit_power_levels: false,
+                        local_power_level: 0,
+                        power_levels: RoomPowerLevelsPolicy::default(),
                         children: Vec::new(),
                         busy: true,
                         last_error: None,
@@ -2551,6 +2591,148 @@ impl AppState {
                     },
                 )
             }
+            CoreCommand::UpdateRoomPowerLevelsPolicy { room_id, policy } => {
+                let trimmed_room_id = room_id.trim().to_owned();
+                if trimmed_room_id.is_empty() || trimmed_room_id == SYNTHETIC_DM_SPACE_ID {
+                    return self.reject_invalid_input(
+                        "update_room_power_levels_policy",
+                        "Room or Space ID cannot be empty.",
+                    );
+                }
+                let cached_policy_and_pl: Option<(RoomPowerLevelsPolicy, i64)> = self
+                    .room_settings
+                    .get(&trimmed_room_id)
+                    .map(|s| (s.power_levels.clone(), s.local_power_level))
+                    .or_else(|| {
+                        self.space_settings
+                            .as_ref()
+                            .filter(|s| s.space_id == trimmed_room_id)
+                            .map(|s| (s.power_levels.clone(), s.local_power_level))
+                    });
+                if let Some((current_policy, local_pl)) = cached_policy_and_pl {
+                    if let Err(reason) =
+                        apply_power_levels_policy_update(&current_policy, &policy, local_pl)
+                    {
+                        self.room_settings_last_error = Some(reason.clone());
+                        self.set_space_settings_error(&trimmed_room_id, reason.clone());
+                        return self
+                            .reject_invalid_input("update_room_power_levels_policy", reason);
+                    }
+                } else if let Some(snap) = self.room_members.get(&trimmed_room_id) {
+                    if !snap.can_edit_power_levels() {
+                        let reason = format!(
+                            "You need power level {} or higher to edit room permissions.",
+                            snap.power_levels_event_level
+                        );
+                        self.room_settings_last_error = Some(reason.clone());
+                        self.set_space_settings_error(&trimmed_room_id, reason.clone());
+                        return self
+                            .reject_invalid_input("update_room_power_levels_policy", reason);
+                    }
+                }
+                self.last_error = None;
+                self.room_settings_last_error = None;
+                self.mark_space_settings_busy(&trimmed_room_id);
+                self.set_pending_action_status("Updating room permissions...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::UpdateRoomPowerLevelsPolicy {
+                        room_id: trimmed_room_id,
+                        policy,
+                    },
+                )
+            }
+            CoreCommand::RedactUserRecentMessages {
+                room_id,
+                user_id,
+                limit,
+                reason,
+            } => {
+                let trimmed_room_id = room_id.trim().to_owned();
+                if trimmed_room_id.is_empty() || trimmed_room_id == SYNTHETIC_DM_SPACE_ID {
+                    return self.reject_invalid_input(
+                        "redact_user_recent_messages",
+                        "Room ID cannot be empty.",
+                    );
+                }
+                let normalized_user = match validate_matrix_user_id(&user_id) {
+                    Ok(valid) => valid,
+                    Err(err) => {
+                        return self.reject_invalid_input("redact_user_recent_messages", err);
+                    }
+                };
+                let is_self = self
+                    .auth
+                    .user_id()
+                    .is_some_and(|me| me.eq_ignore_ascii_case(&normalized_user));
+                if !is_self {
+                    if let Some(snap) = self.room_members.get(&trimmed_room_id) {
+                        if !snap.can_redact_others() {
+                            return self.reject_invalid_input(
+                                "redact_user_recent_messages",
+                                format!(
+                                    "You need power level {} or higher to remove messages sent by others.",
+                                    snap.redact_level
+                                ),
+                            );
+                        }
+                    } else if let Some(snap) = self.room_settings.get(&trimmed_room_id) {
+                        if !is_privileged_creator_power_level(snap.local_power_level)
+                            && snap.local_power_level < snap.power_levels.redact
+                        {
+                            return self.reject_invalid_input(
+                                "redact_user_recent_messages",
+                                format!(
+                                    "You need power level {} or higher to remove messages sent by others.",
+                                    snap.power_levels.redact
+                                ),
+                            );
+                        }
+                    }
+                }
+                let cap = limit
+                    .unwrap_or(DEFAULT_BULK_REDACT_LIMIT)
+                    .min(MAX_BULK_REDACT_LIMIT);
+                let event_ids = self
+                    .timelines
+                    .get(&trimmed_room_id)
+                    .map(|tl| collect_recent_redactable_event_ids(&tl.items, &normalized_user, cap))
+                    .unwrap_or_default();
+                let clean_reason = reason.and_then(|r| {
+                    let t = r.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                });
+                if event_ids.is_empty() {
+                    self.last_error = None;
+                    self.last_bulk_redact_report = Some(BulkRedactReport::from_outcomes(
+                        trimmed_room_id,
+                        normalized_user,
+                        0,
+                        0,
+                        &[],
+                    ));
+                    return ReduceOutcome::changed();
+                }
+                self.last_error = None;
+                self.last_bulk_redact_report = None;
+                self.set_pending_action_status("Removing recent messages...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::RedactUserRecentMessages {
+                        room_id: trimmed_room_id,
+                        user_id: normalized_user,
+                        event_ids,
+                        reason: clean_reason,
+                    },
+                )
+            }
+            CoreCommand::DismissBulkRedactReport => {
+                if self.last_bulk_redact_report.take().is_some() {
+                    ReduceOutcome::changed()
+                } else {
+                    ReduceOutcome::noop()
+                }
+            }
             CoreCommand::SpaceModerateUser {
                 space_id,
                 user_id,
@@ -2836,6 +3018,19 @@ impl AppState {
                         };
                     }
                 }
+                if !self.can_send_messages_in_room(&room_id) {
+                    let reason =
+                        "You do not have permission to send messages in this room.".to_owned();
+                    self.last_error = Some(reason.clone());
+                    return ReduceOutcome {
+                        state_changed: true,
+                        effects: Vec::new(),
+                        edge_events: vec![CoreEvent::ErrorOccurred {
+                            scope: "send_message".to_owned(),
+                            message: reason,
+                        }],
+                    };
+                }
                 let sender = self.auth.user_id().unwrap_or("@local:pending").to_owned();
                 let sender_display_name = self.known_display_name_for_sender(&room_id, &sender);
                 let is_encrypted = self
@@ -3063,12 +3258,14 @@ impl AppState {
                 reason,
             } => {
                 let own_user = self.auth.user_id().map(str::to_owned);
+                let can_redact_others = self.can_redact_others_in_room(&room_id);
                 let mut state_changed = false;
                 if let Some(tl) = Self::timeline_mut_in(&mut self.timelines, &room_id) {
                     if let Some(target) =
                         tl.items.iter_mut().find(|i| i.event_id == target_event_id)
                     {
-                        if own_user.as_deref() != Some(target.sender.as_str()) {
+                        if own_user.as_deref() != Some(target.sender.as_str()) && !can_redact_others
+                        {
                             let msg = "You can only delete your own messages.".to_owned();
                             self.last_error = Some(msg.clone());
                             return ReduceOutcome {
@@ -5007,6 +5204,39 @@ impl AppState {
                 self.reconcile_loading_toast();
                 ReduceOutcome::changed()
             }
+            BackendEvent::BulkRedactCompleted {
+                report,
+                redacted_event_ids,
+            } => {
+                if !redacted_event_ids.is_empty() {
+                    if let Some(tl) = Self::timeline_mut_in(&mut self.timelines, &report.room_id) {
+                        let id_set: BTreeSet<&str> =
+                            redacted_event_ids.iter().map(String::as_str).collect();
+                        let mut touched = false;
+                        for item in &mut tl.items {
+                            if id_set.contains(item.event_id.as_str())
+                                && !matches!(item.payload, TimelinePayload::Redacted)
+                            {
+                                item.payload = TimelinePayload::Redacted;
+                                item.reactions.clear();
+                                touched = true;
+                            }
+                        }
+                        if touched {
+                            Self::rebuild_room_relations(&mut tl.items);
+                        }
+                    }
+                }
+                if report.has_failures() {
+                    self.last_error = Some(report.summary.clone());
+                } else {
+                    self.last_error = None;
+                }
+                self.last_bulk_redact_report = Some(report);
+                self.pending_action_status = None;
+                self.reconcile_loading_toast();
+                ReduceOutcome::changed()
+            }
             BackendEvent::SpaceSettingsLoaded(mut snapshot) => {
                 snapshot.busy = false;
                 snapshot.last_error = None;
@@ -6493,9 +6723,18 @@ impl AppState {
                         | "update_room_join_rule"
                         | "manage_room_alias"
                         | "enable_room_encryption"
+                        | "update_room_power_levels_policy"
                 ) {
                     self.loading_room_settings_id = None;
                     self.room_settings_last_error = Some(formatted.clone());
+                    if scope == "update_room_power_levels_policy" {
+                        if let Some(ref mut snap) = self.space_settings {
+                            snap.busy = false;
+                            snap.last_error = Some(formatted.clone());
+                        }
+                    }
+                } else if scope == "redact_user_recent_messages" {
+                    self.last_bulk_redact_report = None;
                 } else if matches!(
                     scope.as_str(),
                     "fetch_space_settings"
@@ -10610,6 +10849,8 @@ mod tests {
             alt_aliases: Vec::new(),
             is_encrypted: true,
             permissions: RoomSettingsPermissions::default(),
+            local_power_level: 100,
+            power_levels: crate::domain::RoomPowerLevelsPolicy::default(),
         };
         state.loading_room_settings_id = Some("!r1:matrix.org".to_owned());
         state.last_error = Some("stale".to_owned());
@@ -12242,6 +12483,9 @@ mod tests {
             avatar_url: None,
             can_edit_profile: true,
             can_manage_children: true,
+            can_edit_power_levels: true,
+            local_power_level: 100,
+            power_levels: crate::domain::RoomPowerLevelsPolicy::default(),
             children: vec![crate::domain::SpaceChildInfo {
                 room_id: "!general:matrix.org".to_owned(),
                 name: "general".to_owned(),
@@ -14637,5 +14881,199 @@ mod tests {
         });
         assert!(state.loading_room_settings_id.is_none());
         assert!(state.room_settings_last_error.is_some());
+    }
+
+    #[test]
+    fn v050_power_levels_policy_mute_composer_gating_bulk_redact_and_revoke_invite() {
+        use crate::domain::{
+            classify_member_role, BulkRedactReport, RoomMemberItem, RoomMemberMembership,
+            RoomMembersSnapshot, RoomPowerLevelsPolicy, RoomSettingsPermissions,
+            RoomSettingsSnapshot, CALL_MEMBER_MSC3401_EVENT_TYPE, CALL_MEMBER_STABLE_EVENT_TYPE,
+        };
+
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            homeserver_url: "https://matrix.org".to_owned(),
+            user_id: "@alice:matrix.org".to_owned(),
+            device_id: "DEV1".to_owned(),
+            cross_signing_ready: true,
+        }));
+        state.active_room_id = "!mod:matrix.org".to_owned();
+
+        // 1. Muted / read-only room composer gating via RoomMembersUpdated
+        state.reduce_backend_event(BackendEvent::RoomMembersUpdated {
+            room_id: "!mod:matrix.org".to_owned(),
+            snapshot: RoomMembersSnapshot {
+                local_power_level: -1,
+                events_default: 0,
+                redact_level: 50,
+                ..RoomMembersSnapshot::default()
+            },
+        });
+        assert!(!state.can_send_messages_in_room("!mod:matrix.org"));
+        let blocked_send = state.reduce_command(CoreCommand::SendMessage {
+            room_id: "!mod:matrix.org".to_owned(),
+            client_txn_id: "txn-muted".to_owned(),
+            body: "hello?".to_owned(),
+            reply_to_event_id: None,
+            thread_root_event_id: None,
+        });
+        assert!(blocked_send.effects.is_empty());
+        assert!(state
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("permission to send messages")));
+
+        // Low-PL user cannot bulk redact another user's messages
+        let denied_bulk = state.reduce_command(CoreCommand::RedactUserRecentMessages {
+            room_id: "!mod:matrix.org".to_owned(),
+            user_id: "@spammer:matrix.org".to_owned(),
+            limit: Some(20),
+            reason: None,
+        });
+        assert!(denied_bulk.effects.is_empty());
+
+        // 2. Promote Alice to PL 100 admin with an invited user and timeline messages from @spammer
+        let invited = RoomMemberItem {
+            user_id: "@invited:matrix.org".to_owned(),
+            display_name: "Invited".to_owned(),
+            avatar_url: None,
+            membership: RoomMemberMembership::Invited,
+            power_level: 0,
+            role: classify_member_role(0),
+        };
+        state.reduce_backend_event(BackendEvent::RoomMembersUpdated {
+            room_id: "!mod:matrix.org".to_owned(),
+            snapshot: RoomMembersSnapshot {
+                members: vec![invited.clone()],
+                local_power_level: 100,
+                kick_level: 50,
+                ban_level: 50,
+                redact_level: 50,
+                events_default: 0,
+                users_default: 0,
+                power_levels_event_level: 100,
+                ..RoomMembersSnapshot::default()
+            },
+        });
+        assert!(state.can_send_messages_in_room("!mod:matrix.org"));
+        assert!(state
+            .room_members_for("!mod:matrix.org")
+            .unwrap()
+            .can_revoke_invite(Some("@alice:matrix.org"), &invited));
+
+        // Revoke pending invite dispatches KickUser and subsequent RoomMembersUpdated clears invited entry
+        let revoke_out = state.reduce_command(CoreCommand::KickUser {
+            room_id: "!mod:matrix.org".to_owned(),
+            user_id: "@invited:matrix.org".to_owned(),
+            reason: Some("revoked".to_owned()),
+        });
+        assert_eq!(
+            revoke_out.effects,
+            vec![BackendEffect::KickUser {
+                room_id: "!mod:matrix.org".to_owned(),
+                user_id: "@invited:matrix.org".to_owned(),
+                reason: Some("revoked".to_owned()),
+            }]
+        );
+
+        // 3. Granular UpdateRoomPowerLevelsPolicy client-side authorization & dispatch
+        let mut initial_policy = RoomPowerLevelsPolicy::default();
+        initial_policy
+            .events
+            .insert("m.room.power_levels".to_owned(), 100);
+        initial_policy
+            .events
+            .insert(CALL_MEMBER_MSC3401_EVENT_TYPE.to_owned(), 0);
+        initial_policy
+            .events
+            .insert(CALL_MEMBER_STABLE_EVENT_TYPE.to_owned(), 0);
+        state.reduce_backend_event(BackendEvent::RoomSettingsUpdated {
+            room_id: "!mod:matrix.org".to_owned(),
+            snapshot: RoomSettingsSnapshot {
+                room_id: "!mod:matrix.org".to_owned(),
+                name: "Mod Room".to_owned(),
+                topic: String::new(),
+                avatar_url: None,
+                join_rule: crate::domain::RoomJoinRuleMode::Invite,
+                canonical_alias: None,
+                alt_aliases: Vec::new(),
+                is_encrypted: false,
+                permissions: RoomSettingsPermissions {
+                    can_edit_power_levels: true,
+                    ..Default::default()
+                },
+                local_power_level: 100,
+                power_levels: initial_policy.clone(),
+            },
+        });
+        let mut too_high = initial_policy.to_update(false);
+        too_high.ban = 150;
+        let rej = state.reduce_command(CoreCommand::UpdateRoomPowerLevelsPolicy {
+            room_id: "!mod:matrix.org".to_owned(),
+            policy: too_high,
+        });
+        assert!(rej.effects.is_empty());
+        assert!(state.room_settings_last_error.is_some());
+
+        let mut valid_update = initial_policy.to_update(false);
+        valid_update.events_default = 50;
+        valid_update.call_member_level = Some(50);
+        let ok_pl = state.reduce_command(CoreCommand::UpdateRoomPowerLevelsPolicy {
+            room_id: "!mod:matrix.org".to_owned(),
+            policy: valid_update.clone(),
+        });
+        assert_eq!(
+            ok_pl.effects,
+            vec![BackendEffect::UpdateRoomPowerLevelsPolicy {
+                room_id: "!mod:matrix.org".to_owned(),
+                policy: valid_update,
+            }]
+        );
+
+        // 4. Bulk redact selects only non-redacted target events & updates timeline on BulkRedactCompleted
+        state.reduce_backend_event(BackendEvent::TimelineDiff {
+            room_id: "!mod:matrix.org".to_owned(),
+            items: vec![
+                sample_msg("$s1", "!mod:matrix.org", "@spammer:matrix.org", "spam 1"),
+                sample_msg("$a1", "!mod:matrix.org", "@alice:matrix.org", "ok"),
+                sample_msg("$s2", "!mod:matrix.org", "@spammer:matrix.org", "spam 2"),
+            ],
+            prepend_history: false,
+            has_more_back: None,
+        });
+        let bulk_out = state.reduce_command(CoreCommand::RedactUserRecentMessages {
+            room_id: "!mod:matrix.org".to_owned(),
+            user_id: "@spammer:matrix.org".to_owned(),
+            limit: Some(20),
+            reason: Some("spam".to_owned()),
+        });
+        assert_eq!(
+            bulk_out.effects,
+            vec![BackendEffect::RedactUserRecentMessages {
+                room_id: "!mod:matrix.org".to_owned(),
+                user_id: "@spammer:matrix.org".to_owned(),
+                event_ids: vec!["$s2".to_owned(), "$s1".to_owned()],
+                reason: Some("spam".to_owned()),
+            }]
+        );
+
+        let report = BulkRedactReport::from_outcomes(
+            "!mod:matrix.org".to_owned(),
+            "@spammer:matrix.org".to_owned(),
+            2,
+            1,
+            &["M_FORBIDDEN".to_owned()],
+        );
+        state.reduce_backend_event(BackendEvent::BulkRedactCompleted {
+            report: report.clone(),
+            redacted_event_ids: vec!["$s2".to_owned()],
+        });
+        assert_eq!(state.last_bulk_redact_report.as_ref(), Some(&report));
+        let tl = &state.timelines["!mod:matrix.org"].items;
+        assert!(matches!(tl[2].payload, TimelinePayload::Redacted));
+        assert!(!matches!(tl[0].payload, TimelinePayload::Redacted));
+        state.reduce_command(CoreCommand::DismissBulkRedactReport);
+        assert!(state.last_bulk_redact_report.is_none());
     }
 }

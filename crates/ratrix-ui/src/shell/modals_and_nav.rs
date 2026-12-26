@@ -10,6 +10,7 @@ use ratrix_core::{
 use crate::{
     desktop_bridge::DesktopCommand,
     modals::{
+        power_levels_editor::{PowerLevelRowTarget, PowerLevelsEditorOwner},
         room_modal::{validate_create_room_form, validate_join_room_target},
         settings_modal::SettingsTab,
         space_invite_modal::{
@@ -225,6 +226,7 @@ impl RatrixShell {
     pub fn cancel_member_moderation(&mut self, cx: &mut Context<Self>) {
         if let Some(popover) = self.member_action_popover.as_mut() {
             if popover.pending_moderation.is_some()
+                || popover.pending_bulk_redact_confirm
                 || popover.pending_self_demote_level.is_some()
                 || popover.editing_custom_pl
             {
@@ -236,6 +238,38 @@ impl RatrixShell {
                 cx.notify();
             }
         }
+    }
+
+    pub fn request_member_bulk_redact(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(popover) = self.member_action_popover.as_mut() {
+            popover.request_bulk_redact();
+            self.member_moderation_reason_input.update(cx, |inp, cx| {
+                inp.clear(cx);
+                inp.focus(window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_member_bulk_redact(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw_reason = self
+            .member_moderation_reason_input
+            .read(cx)
+            .text()
+            .to_owned();
+        let Some(cmd) = self
+            .member_action_popover
+            .as_ref()
+            .and_then(|p| p.build_bulk_redact_command(&raw_reason))
+        else {
+            return;
+        };
+        self.member_action_popover = None;
+        self.member_moderation_reason_input
+            .update(cx, |inp, cx| inp.clear(cx));
+        self.dispatch(cmd);
+        self.restore_workspace_focus(window, cx);
+        cx.notify();
     }
 
     pub fn set_popover_member_power_level(
@@ -330,17 +364,20 @@ impl RatrixShell {
             .read(cx)
             .text()
             .to_owned();
-        let Some(cmd) = self
+        let cmds = self
             .member_action_popover
             .as_ref()
-            .and_then(|p| p.build_moderation_command(&raw_reason))
-        else {
+            .map(|p| p.build_moderation_commands(&raw_reason))
+            .unwrap_or_default();
+        if cmds.is_empty() {
             return;
-        };
+        }
         self.member_action_popover = None;
         self.member_moderation_reason_input
             .update(cx, |inp, cx| inp.clear(cx));
-        self.dispatch(cmd);
+        for cmd in cmds {
+            self.dispatch(cmd);
+        }
         self.restore_workspace_focus(window, cx);
         cx.notify();
     }
@@ -1766,7 +1803,7 @@ impl RatrixShell {
         let space_id = self.space_settings_form.logic.space_id.clone();
         let busy = is_space_settings_busy(self.state.space_settings_for(&space_id));
         let children = self.joined_child_room_ids_for_space(&space_id);
-        if let Ok(cmd) = self
+        if let Ok(cmds) = self
             .space_settings_form
             .logic
             .confirm_pending_member_action(children, busy)
@@ -1774,6 +1811,296 @@ impl RatrixShell {
             self.space_settings_form
                 .custom_pl_input
                 .update(cx, |inp, cx| inp.clear(cx));
+            for cmd in cmds {
+                self.dispatch(cmd);
+            }
+        }
+        cx.notify();
+    }
+
+    fn power_levels_owner_context(&self, owner: PowerLevelsEditorOwner) -> (String, i64, bool) {
+        match owner {
+            PowerLevelsEditorOwner::RoomSettings => {
+                let room_id = self.room_settings_form.logic.room_id.clone();
+                let local_pl = self
+                    .state
+                    .room_settings_for(&room_id)
+                    .map(|s| s.local_power_level)
+                    .or_else(|| {
+                        self.state
+                            .room_members_for(&room_id)
+                            .map(|m| m.local_power_level)
+                    })
+                    .unwrap_or(0);
+                let busy = self.state.loading_room_settings_id.as_deref() == Some(room_id.as_str());
+                (room_id, local_pl, busy)
+            }
+            PowerLevelsEditorOwner::SpaceSettings => {
+                let space_id = self.space_settings_form.logic.space_id.clone();
+                let snap = self.state.space_settings_for(&space_id);
+                let local_pl = snap
+                    .map(|s| s.local_power_level)
+                    .or_else(|| {
+                        self.state
+                            .room_members_for(&space_id)
+                            .map(|m| m.local_power_level)
+                    })
+                    .unwrap_or(0);
+                let busy = is_space_settings_busy(snap);
+                (space_id, local_pl, busy)
+            }
+        }
+    }
+
+    pub fn set_power_levels_row_preset(
+        &mut self,
+        owner: PowerLevelsEditorOwner,
+        target: PowerLevelRowTarget,
+        level: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let (_, local_pl, busy) = self.power_levels_owner_context(owner);
+        if busy {
+            return;
+        }
+        match owner {
+            PowerLevelsEditorOwner::RoomSettings => {
+                let _ = self
+                    .room_settings_form
+                    .logic
+                    .power_levels_editor
+                    .set_row_value(target, level, local_pl);
+                self.room_settings_form
+                    .custom_policy_pl_input
+                    .update(cx, |inp, cx| inp.clear(cx));
+            }
+            PowerLevelsEditorOwner::SpaceSettings => {
+                let _ = self
+                    .space_settings_form
+                    .logic
+                    .power_levels_editor
+                    .set_row_value(target, level, local_pl);
+                self.space_settings_form
+                    .custom_policy_pl_input
+                    .update(cx, |inp, cx| inp.clear(cx));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_power_levels_announcement(
+        &mut self,
+        owner: PowerLevelsEditorOwner,
+        cx: &mut Context<Self>,
+    ) {
+        let (_, local_pl, busy) = self.power_levels_owner_context(owner);
+        if busy {
+            return;
+        }
+        match owner {
+            PowerLevelsEditorOwner::RoomSettings => {
+                let _ = self
+                    .room_settings_form
+                    .logic
+                    .power_levels_editor
+                    .toggle_announcement_read_only(local_pl);
+            }
+            PowerLevelsEditorOwner::SpaceSettings => {
+                let _ = self
+                    .space_settings_form
+                    .logic
+                    .power_levels_editor
+                    .toggle_announcement_read_only(local_pl);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn open_power_levels_custom_input(
+        &mut self,
+        owner: PowerLevelsEditorOwner,
+        target: PowerLevelRowTarget,
+        current_value: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = current_value.to_string();
+        match owner {
+            PowerLevelsEditorOwner::RoomSettings => {
+                self.room_settings_form
+                    .logic
+                    .power_levels_editor
+                    .editing_custom_target = Some(target);
+                self.room_settings_form.logic.power_levels_editor.error = None;
+                self.room_settings_form
+                    .custom_policy_pl_input
+                    .update(cx, |inp, cx| {
+                        inp.set_text(text, cx);
+                        inp.focus(window, cx);
+                    });
+            }
+            PowerLevelsEditorOwner::SpaceSettings => {
+                self.space_settings_form
+                    .logic
+                    .power_levels_editor
+                    .editing_custom_target = Some(target);
+                self.space_settings_form.logic.power_levels_editor.error = None;
+                self.space_settings_form
+                    .custom_policy_pl_input
+                    .update(cx, |inp, cx| {
+                        inp.set_text(text, cx);
+                        inp.focus(window, cx);
+                    });
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn submit_power_levels_custom_input(
+        &mut self,
+        owner: PowerLevelsEditorOwner,
+        cx: &mut Context<Self>,
+    ) {
+        let (_, local_pl, busy) = self.power_levels_owner_context(owner);
+        if busy {
+            return;
+        }
+        match owner {
+            PowerLevelsEditorOwner::RoomSettings => {
+                let Some(target) = self
+                    .room_settings_form
+                    .logic
+                    .power_levels_editor
+                    .editing_custom_target
+                else {
+                    return;
+                };
+                let raw = self
+                    .room_settings_form
+                    .custom_policy_pl_input
+                    .read(cx)
+                    .text()
+                    .to_owned();
+                if self
+                    .room_settings_form
+                    .logic
+                    .power_levels_editor
+                    .apply_custom_value(target, &raw, local_pl)
+                    .is_ok()
+                {
+                    self.room_settings_form
+                        .custom_policy_pl_input
+                        .update(cx, |inp, cx| inp.clear(cx));
+                }
+            }
+            PowerLevelsEditorOwner::SpaceSettings => {
+                let Some(target) = self
+                    .space_settings_form
+                    .logic
+                    .power_levels_editor
+                    .editing_custom_target
+                else {
+                    return;
+                };
+                let raw = self
+                    .space_settings_form
+                    .custom_policy_pl_input
+                    .read(cx)
+                    .text()
+                    .to_owned();
+                if self
+                    .space_settings_form
+                    .logic
+                    .power_levels_editor
+                    .apply_custom_value(target, &raw, local_pl)
+                    .is_ok()
+                {
+                    self.space_settings_form
+                        .custom_policy_pl_input
+                        .update(cx, |inp, cx| inp.clear(cx));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_power_levels_custom_input(
+        &mut self,
+        owner: PowerLevelsEditorOwner,
+        cx: &mut Context<Self>,
+    ) {
+        match owner {
+            PowerLevelsEditorOwner::RoomSettings => {
+                self.room_settings_form
+                    .logic
+                    .power_levels_editor
+                    .editing_custom_target = None;
+                self.room_settings_form.logic.power_levels_editor.error = None;
+                self.room_settings_form
+                    .custom_policy_pl_input
+                    .update(cx, |inp, cx| inp.clear(cx));
+            }
+            PowerLevelsEditorOwner::SpaceSettings => {
+                self.space_settings_form
+                    .logic
+                    .power_levels_editor
+                    .editing_custom_target = None;
+                self.space_settings_form.logic.power_levels_editor.error = None;
+                self.space_settings_form
+                    .custom_policy_pl_input
+                    .update(cx, |inp, cx| inp.clear(cx));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn reset_power_levels_editor(
+        &mut self,
+        owner: PowerLevelsEditorOwner,
+        cx: &mut Context<Self>,
+    ) {
+        match owner {
+            PowerLevelsEditorOwner::RoomSettings => {
+                self.room_settings_form
+                    .logic
+                    .power_levels_editor
+                    .revert_to_baseline();
+                self.room_settings_form
+                    .custom_policy_pl_input
+                    .update(cx, |inp, cx| inp.clear(cx));
+            }
+            PowerLevelsEditorOwner::SpaceSettings => {
+                self.space_settings_form
+                    .logic
+                    .power_levels_editor
+                    .revert_to_baseline();
+                self.space_settings_form
+                    .custom_policy_pl_input
+                    .update(cx, |inp, cx| inp.clear(cx));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn submit_power_levels_policy(
+        &mut self,
+        owner: PowerLevelsEditorOwner,
+        cx: &mut Context<Self>,
+    ) {
+        let (room_id, local_pl, busy) = self.power_levels_owner_context(owner);
+        let res = match owner {
+            PowerLevelsEditorOwner::RoomSettings => self
+                .room_settings_form
+                .logic
+                .power_levels_editor
+                .prepare_save_command(&room_id, local_pl, busy),
+            PowerLevelsEditorOwner::SpaceSettings => self
+                .space_settings_form
+                .logic
+                .power_levels_editor
+                .prepare_save_command(&room_id, local_pl, busy),
+        };
+        if let Ok(cmd) = res {
             self.dispatch(cmd);
         }
         cx.notify();
@@ -2194,6 +2521,7 @@ impl RatrixShell {
             remote_stream_context_menu_open: self.remote_stream_context_menu.is_some(),
             member_moderation_confirm_open: self.member_action_popover.as_ref().is_some_and(|p| {
                 p.pending_moderation.is_some()
+                    || p.pending_bulk_redact_confirm
                     || p.pending_self_demote_level.is_some()
                     || p.editing_custom_pl
             }),

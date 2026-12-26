@@ -221,6 +221,9 @@ impl MatrixBackend for V030MockBackend {
             children: Vec::new(),
             can_edit_profile: true,
             can_manage_children: true,
+            can_edit_power_levels: true,
+            local_power_level: 100,
+            power_levels: ratrix_core::RoomPowerLevelsPolicy::default(),
             busy: false,
             last_error: None,
         })
