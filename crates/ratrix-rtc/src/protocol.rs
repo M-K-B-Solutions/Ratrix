@@ -59,6 +59,25 @@ pub fn create_rtc_bridge() -> (RtcUiBridge, RtcWorkerEndpoints) {
     )
 }
 
+/// Authoritative Matrix room membership / power-level update delivered to `RtcActor`
+/// for immediate mid-call enforcement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RtcRoomModerationEvent {
+    /// Local user's `m.room.member` in `room_id` transitioned to `Leave` or `Ban`.
+    MembershipRevoked {
+        room_id: String,
+        banned: bool,
+        reason: Option<String>,
+    },
+    /// Authoritative local power levels updated in `room_id`.
+    PowerLevelsUpdated {
+        room_id: String,
+        local_power_level: i64,
+        events_default: i64,
+        call_member_level: i64,
+    },
+}
+
 /// Commands dispatched non-blockingly from `ratrix-ui` (or tests) into `RtcActor`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RtcCommand {
@@ -159,6 +178,9 @@ pub enum RtcCommand {
     /// lazily reconciled them against the `libwebrtc` runtime encoder list (P01 T1-1), so later
     /// screenshare validation sees exactly the startup-era reconciled capabilities.
     UpdateHardwareCapabilities(ratrix_media::HardwareCapabilities),
+    /// Enforces Matrix room membership or power-level moderation changes immediately on the
+    /// active LiveKit call and rejoin gating state.
+    EnforceRoomModeration(RtcRoomModerationEvent),
     Shutdown,
 }
 
@@ -283,6 +305,10 @@ pub enum RtcEffect {
         force_takeover: bool,
     },
     LeaveRoomCall,
+    ForceDisconnectCall {
+        room_id: String,
+        notice: String,
+    },
     UpdateMicrophoneProcessing {
         profile: VoiceProfile,
     },

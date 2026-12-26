@@ -477,6 +477,15 @@ pub trait MatrixBackend: Send + Sync + 'static {
         async { Err(BackendError::NotAuthenticated) }
     }
 
+    fn moderate_call_power_level(
+        &self,
+        _room_id: &str,
+        _user_id: &str,
+        _action: crate::domain::CallPowerLevelModerationAction,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
     fn redact_user_recent_messages(
         &self,
         room_id: &str,

@@ -24,16 +24,16 @@ use crate::{
         validate_matrix_user_id, validate_room_alias, validate_room_id, validate_room_server_acl,
         validate_space_avatar_bytes, validate_space_invite_list, AccountDeviceItem,
         AccountProfileSnapshot, ActiveVerificationState, AuthState, BulkRedactReport,
-        DeliveryState, DmPeerStatus, E2eeBannerState, HomeserverAuthDiscovery, LayoutMode,
-        PendingEdit, PendingInvite, PendingKnockPrompt, ReactionGroup, RecoveryState,
-        RecoveryStateKind, RecoveryStatusSnapshot, ReplyPreview, RoomAliasAction, RoomDraft,
-        RoomHistoryVisibility, RoomItem, RoomJoinRuleMode, RoomKind, RoomMemberMembership,
-        RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomPowerLevelsPolicy,
-        RoomReadState, RoomSearchState, RoomServerAcl, RoomSettingsSnapshot, RoomTimelineState,
-        SecretString, SpaceCascadeReport, SpaceChildPreview, SpaceItem, SpaceModerationAction,
-        SpaceSettingsSnapshot, StickerMeta, SyncLifecycle, SystemSettings, ThreadSummary,
-        TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult, VerificationPhase,
-        VerificationSession, VerificationStage, DEFAULT_BULK_REDACT_LIMIT,
+        CallPowerLevelModerationAction, DeliveryState, DmPeerStatus, E2eeBannerState,
+        HomeserverAuthDiscovery, LayoutMode, PendingEdit, PendingInvite, PendingKnockPrompt,
+        ReactionGroup, RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, ReplyPreview,
+        RoomAliasAction, RoomDraft, RoomHistoryVisibility, RoomItem, RoomJoinRuleMode, RoomKind,
+        RoomMemberMembership, RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot,
+        RoomPowerLevelsPolicy, RoomReadState, RoomSearchState, RoomServerAcl, RoomSettingsSnapshot,
+        RoomTimelineState, SecretString, SpaceCascadeReport, SpaceChildPreview, SpaceItem,
+        SpaceModerationAction, SpaceSettingsSnapshot, StickerMeta, SyncLifecycle, SystemSettings,
+        ThreadSummary, TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult,
+        VerificationPhase, VerificationSession, VerificationStage, DEFAULT_BULK_REDACT_LIMIT,
         DEFAULT_USER_SEARCH_LIMIT, MAX_BULK_REDACT_LIMIT, MAX_ROOM_DRAFTS, MAX_USER_SEARCH_LIMIT,
         SYNTHETIC_DM_SPACE_ID,
     },
@@ -2961,6 +2961,80 @@ impl AppState {
                     },
                 )
             }
+            CoreCommand::ModerateCallPowerLevel {
+                room_id,
+                user_id,
+                action,
+            } => {
+                let trimmed_room_id = room_id.trim().to_owned();
+                if trimmed_room_id.is_empty() || trimmed_room_id == SYNTHETIC_DM_SPACE_ID {
+                    return self.reject_invalid_input(
+                        "moderate_call_power_level",
+                        "Room ID cannot be empty.",
+                    );
+                }
+                let trimmed_user_id = match validate_matrix_user_id(&user_id) {
+                    Ok(uid) => uid,
+                    Err(reason) => {
+                        return self.reject_invalid_input("moderate_call_power_level", reason);
+                    }
+                };
+                let local_uid = self.auth.user_id();
+                if local_uid == Some(trimmed_user_id.as_str()) {
+                    return self.reject_invalid_input(
+                        "moderate_call_power_level",
+                        "You cannot apply call moderation to yourself.",
+                    );
+                }
+                if let Some(snap) = self.room_members.get(&trimmed_room_id) {
+                    if let Some(target) = snap.members.iter().find(|m| m.user_id == trimmed_user_id)
+                    {
+                        let allowed = match action {
+                            CallPowerLevelModerationAction::DisconnectFromCall => {
+                                snap.can_disconnect_via_power_level(local_uid, target)
+                            }
+                            CallPowerLevelModerationAction::MuteInCall => {
+                                snap.can_mute_in_call(local_uid, target)
+                            }
+                            CallPowerLevelModerationAction::UnmuteInCall => {
+                                snap.can_unmute_member(local_uid, target)
+                            }
+                        };
+                        if !allowed {
+                            return self.reject_invalid_input(
+                                "moderate_call_power_level",
+                                "You do not have permission to moderate this participant.",
+                            );
+                        }
+                    } else if !snap.can_edit_power_levels() {
+                        return self.reject_invalid_input(
+                            "moderate_call_power_level",
+                            format!(
+                                "You need power level {} or higher to moderate call permissions.",
+                                snap.power_levels_event_level
+                            ),
+                        );
+                    }
+                }
+                self.last_error = None;
+                self.set_pending_action_status(match action {
+                    CallPowerLevelModerationAction::DisconnectFromCall => {
+                        "Disconnecting participant..."
+                    }
+                    CallPowerLevelModerationAction::MuteInCall => "Muting participant in call...",
+                    CallPowerLevelModerationAction::UnmuteInCall => {
+                        "Unmuting participant in call..."
+                    }
+                });
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::ModerateCallPowerLevel {
+                        room_id: trimmed_room_id,
+                        user_id: trimmed_user_id,
+                        action,
+                    },
+                )
+            }
             CoreCommand::RedactUserRecentMessages {
                 room_id,
                 user_id,
@@ -5779,6 +5853,9 @@ impl AppState {
                             | "Banning user..."
                             | "Unbanning user..."
                             | "Updating power level..."
+                            | "Disconnecting participant..."
+                            | "Muting participant in call..."
+                            | "Unmuting participant in call..."
                             | "Kicking user from space..."
                             | "Banning user from space..."
                             | "Unbanning user in space..."
@@ -5873,6 +5950,10 @@ impl AppState {
                 self.pending_action_status = None;
                 self.last_error = None;
                 self.reconcile_loading_toast();
+                ReduceOutcome::changed()
+            }
+            BackendEvent::LocalRoomMembershipRevoked { room_id, .. } => {
+                Arc::make_mut(&mut self.room_members).remove(&room_id);
                 ReduceOutcome::changed()
             }
             BackendEvent::RoomSettingsUpdated { room_id, snapshot } => {
@@ -7447,6 +7528,7 @@ impl AppState {
                         | "ban_user"
                         | "unban_user"
                         | "set_user_power_level"
+                        | "moderate_call_power_level"
                         | "space_moderate_user"
                 ) {
                     self.loading_members_room_id = None;

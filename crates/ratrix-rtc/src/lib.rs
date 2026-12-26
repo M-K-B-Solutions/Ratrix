@@ -71,8 +71,8 @@ pub use mixer::{
 };
 pub use protocol::{
     create_rtc_bridge, RtcCommand, RtcEffect, RtcEvent, RtcInternalEvent, RtcReduceOutcome,
-    RtcUiBridge, RtcWorkerEndpoints, RTC_COMMAND_CHANNEL_CAPACITY, RTC_EVENT_CHANNEL_CAPACITY,
-    RTC_INTERNAL_EVENT_CAPACITY,
+    RtcRoomModerationEvent, RtcUiBridge, RtcWorkerEndpoints, RTC_COMMAND_CHANNEL_CAPACITY,
+    RTC_EVENT_CHANNEL_CAPACITY, RTC_INTERNAL_EVENT_CAPACITY,
 };
 pub use signalling::{
     build_well_known_client_urls, derive_sfu_identity, detect_same_user_call_takeover,

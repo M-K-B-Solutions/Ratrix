@@ -140,25 +140,26 @@ use crate::{
     cache::MAX_PUBLIC_SINGLE_ASSET_BYTES,
     domain::{
         apply_power_levels_policy_update, can_user_pin_events, classify_member_role,
-        compute_room_settings_permissions, compute_space_settings_permissions, diff_pinned_events,
-        extract_mentioned_user_ids, format_display_label, normalize_user_search_query,
-        parse_matrix_join_target, sort_account_devices, sort_banned_members, sort_knocked_members,
-        sort_room_members, validate_assignable_power_level, validate_join_rule_for_room_version,
+        compute_call_moderation_power_levels, compute_room_settings_permissions,
+        compute_space_settings_permissions, diff_pinned_events, extract_mentioned_user_ids,
+        format_display_label, normalize_user_search_query, parse_matrix_join_target,
+        sort_account_devices, sort_banned_members, sort_knocked_members, sort_room_members,
+        validate_assignable_power_level, validate_join_rule_for_room_version,
         validate_matrix_user_id, validate_room_alias, validate_room_server_acl,
         validate_space_avatar_bytes, validate_space_invite_list, AccountDeviceItem,
         AccountProfileSnapshot, ActiveVerificationState, AttachmentMeta, BannedMemberItem,
-        BulkRedactReport, DeliveryState, DmPeerStatus, HomeserverAuthDiscovery, KnockedMemberItem,
-        PendingInvite, PinnedMessageItem, RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot,
-        RedactedSecret, ReplyPreview, RoomAliasAction, RoomHistoryVisibility, RoomItem,
-        RoomJoinRuleMode, RoomKind, RoomMemberItem, RoomMemberMembership, RoomMembersSnapshot,
-        RoomNotificationMode, RoomPinnedSnapshot, RoomPowerLevelsPolicy,
-        RoomPowerLevelsPolicyUpdate, RoomSearchResult, RoomSearchSource, RoomServerAcl,
-        RoomSettingsSnapshot, SasEmoji, SecretString, SessionMeta, SpaceCascadeFailure,
-        SpaceCascadeReport, SpaceChannelAccess, SpaceChildInfo, SpaceChildPreview, SpaceItem,
-        SpaceModerationAction, SpaceSettingsSnapshot, StickerMeta, SyncLifecycle,
-        TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult, VerificationPhase,
-        DEFAULT_USER_SEARCH_LIMIT, MAX_BULK_REDACT_LIMIT, MAX_SPACE_AVATAR_BYTES,
-        MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
+        BulkRedactReport, CallPowerLevelModerationAction, DeliveryState, DmPeerStatus,
+        HomeserverAuthDiscovery, KnockedMemberItem, PendingInvite, PinnedMessageItem,
+        RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot, RedactedSecret, ReplyPreview,
+        RoomAliasAction, RoomHistoryVisibility, RoomItem, RoomJoinRuleMode, RoomKind,
+        RoomMemberItem, RoomMemberMembership, RoomMembersSnapshot, RoomNotificationMode,
+        RoomPinnedSnapshot, RoomPowerLevelsPolicy, RoomPowerLevelsPolicyUpdate, RoomSearchResult,
+        RoomSearchSource, RoomServerAcl, RoomSettingsSnapshot, SasEmoji, SecretString, SessionMeta,
+        SpaceCascadeFailure, SpaceCascadeReport, SpaceChannelAccess, SpaceChildInfo,
+        SpaceChildPreview, SpaceItem, SpaceModerationAction, SpaceSettingsSnapshot, StickerMeta,
+        SyncLifecycle, TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult,
+        VerificationPhase, DEFAULT_USER_SEARCH_LIMIT, MAX_BULK_REDACT_LIMIT,
+        MAX_SPACE_AVATAR_BYTES, MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
         extract_html_inline_emotes, parse_account_pack_rooms_json, parse_image_pack_json,
@@ -4442,6 +4443,24 @@ impl MatrixBackend for MatrixSdkBackend {
         .await
     }
 
+    async fn moderate_call_power_level(
+        &self,
+        room_id: &str,
+        user_id: &str,
+        action: CallPowerLevelModerationAction,
+    ) -> Result<(), BackendError> {
+        let (parsed_room, parsed_user) = parse_room_and_user_ids(room_id, user_id)?;
+        let room_id_owned = parsed_room.to_string();
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let room = client
+                .get_room(&parsed_room)
+                .filter(|r| r.state() == RoomState::Joined)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+            apply_call_moderation_power_level_to_room(&client, &room, &parsed_user, action).await
+        })
+        .await
+    }
+
     async fn redact_user_recent_messages(
         &self,
         room_id: &str,
@@ -8194,6 +8213,30 @@ fn register_client_handlers(
                         || prev_membership == Some(&MembershipState::Knock);
                     let touches_ban = ev.content.membership == MembershipState::Ban
                         || prev_membership == Some(&MembershipState::Ban);
+
+                    if is_own_member
+                        && !room.is_space()
+                        && matches!(
+                            ev.content.membership,
+                            MembershipState::Leave | MembershipState::Ban
+                        )
+                    {
+                        let banned = ev.content.membership == MembershipState::Ban;
+                        let reason = ev
+                            .content
+                            .reason
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        let _ = evt_tx
+                            .send_async(BackendEvent::LocalRoomMembershipRevoked {
+                                room_id: room_id_str.clone(),
+                                banned,
+                                reason,
+                            })
+                            .await;
+                    }
 
                     if room.is_space() {
                         if is_own_member && (membership_changed || touches_knock) {
@@ -12238,6 +12281,69 @@ async fn apply_power_levels_policy_update_to_room(
     Ok(())
 }
 
+async fn apply_call_moderation_power_level_to_room(
+    client: &Client,
+    room: &Room,
+    target_user: &UserId,
+    action: CallPowerLevelModerationAction,
+) -> Result<(), BackendError> {
+    let me = client.user_id().ok_or(BackendError::NotAuthenticated)?;
+    let mut power_levels = fetch_latest_power_levels_for_write(client, room).await;
+    let current_policy = power_levels_to_policy(&power_levels);
+    let local_i64 = user_power_level_to_i64(power_levels.for_user(me));
+    let target_i64 = user_power_level_to_i64(power_levels.for_user(target_user));
+
+    let plan = compute_call_moderation_power_levels(
+        &current_policy,
+        me.as_str(),
+        local_i64,
+        target_user.as_str(),
+        target_i64,
+        action,
+    )
+    .map_err(BackendError::Forbidden)?;
+
+    let new_int = i64_to_ruma_int(plan.target_power_level)?;
+    if new_int == power_levels.users_default {
+        power_levels.users.remove(target_user);
+    } else {
+        power_levels.users.insert(target_user.to_owned(), new_int);
+    }
+
+    if let Some(threshold) = plan.call_member_threshold {
+        let threshold_int = i64_to_ruma_int(threshold)?;
+        power_levels.events.insert(
+            TimelineEventType::from(CALL_MEMBER_MSC3401_EVENT_TYPE),
+            threshold_int,
+        );
+        power_levels.events.insert(
+            TimelineEventType::from(CALL_MEMBER_STABLE_EVENT_TYPE),
+            threshold_int,
+        );
+        power_levels.events.insert(
+            TimelineEventType::from(RTC_MEMBER_EVENT_TYPE),
+            threshold_int,
+        );
+    }
+
+    // Room v12 invariant: privileged creators must never appear in `users` map.
+    if let Some(creators) = room.creators() {
+        let rules = room.clone_info().room_version_rules_or_default();
+        if rules.authorization.explicitly_privilege_room_creators {
+            for creator in creators {
+                power_levels.users.remove(&creator);
+            }
+        }
+    }
+
+    let content = RoomPowerLevelsEventContent::try_from(power_levels)
+        .map_err(|e| BackendError::Protocol(format!("invalid power levels state: {e}")))?;
+    room.send_state_event(content)
+        .await
+        .map_err(|e| BackendError::Protocol(e.to_string()))?;
+    Ok(())
+}
+
 async fn apply_power_level_update_to_room(
     client: &Client,
     room: &Room,
@@ -12483,6 +12589,23 @@ async fn build_room_members_snapshot_inner(
     let power_levels_event_level =
         i64::from(power_levels.for_state(StateEventType::RoomPowerLevels));
     let space_child_event_level = i64::from(power_levels.for_state(StateEventType::SpaceChild));
+    let call_member_explicit_val = power_levels
+        .events
+        .get(&TimelineEventType::from(CALL_MEMBER_STABLE_EVENT_TYPE))
+        .or_else(|| {
+            power_levels
+                .events
+                .get(&TimelineEventType::from(CALL_MEMBER_MSC3401_EVENT_TYPE))
+        })
+        .or_else(|| {
+            power_levels
+                .events
+                .get(&TimelineEventType::from(RTC_MEMBER_EVENT_TYPE))
+        })
+        .map(|v| i64::from(*v));
+    let call_member_explicit = call_member_explicit_val.is_some();
+    let call_member_level =
+        call_member_explicit_val.unwrap_or_else(|| i64::from(power_levels.state_default));
 
     Ok(RoomMembersSnapshot {
         members,
@@ -12498,6 +12621,8 @@ async fn build_room_members_snapshot_inner(
         users_default: i64::from(power_levels.users_default),
         power_levels_event_level,
         space_child_event_level,
+        call_member_level,
+        call_member_explicit,
     })
 }
 

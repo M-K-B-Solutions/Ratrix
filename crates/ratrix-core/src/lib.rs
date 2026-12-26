@@ -21,8 +21,9 @@ pub mod state;
 
 pub use actor::{
     create_bridge, run_core_actor, run_core_actor_with_cache,
-    run_core_actor_with_cache_and_draft_sink, run_core_actor_with_sinks, CoreWorkerEndpoints,
-    UiBridge, BACKEND_EVENT_CAPACITY, BOUNDED_CHANNEL_CAPACITY,
+    run_core_actor_with_cache_and_draft_sink, run_core_actor_with_sinks,
+    run_core_actor_with_sinks_and_call_mod, CoreWorkerEndpoints, UiBridge, BACKEND_EVENT_CAPACITY,
+    BOUNDED_CHANNEL_CAPACITY,
 };
 pub use avatar_convert::{
     convert_avatar_bytes, convert_avatar_file, frame_square_rgba, normalize_local_file_path,
@@ -47,9 +48,10 @@ pub use cache::{
 };
 pub use domain::{
     apply_power_levels_policy_update, can_user_pin_events, classify_member_role,
-    collect_recent_redactable_event_ids, compute_room_settings_permissions,
-    compute_space_settings_permissions, diff_pinned_events, extract_mentioned_user_ids,
-    extract_server_name_from_user_id, format_display_label, format_pin_permission_error,
+    collect_recent_redactable_event_ids, compute_call_moderation_power_levels,
+    compute_room_settings_permissions, compute_space_settings_permissions, diff_pinned_events,
+    extract_mentioned_user_ids, extract_server_name_from_user_id, format_display_label,
+    format_pin_permission_error,
     format_typing_summary, format_user_facing_error, is_privileged_creator_power_level,
     merge_room_search_results, message_mentions_user, mxid_localpart, normalize_user_search_query,
     parse_custom_power_level, parse_matrix_join_target, parse_server_acl_patterns,
@@ -61,9 +63,11 @@ pub use domain::{
     validate_room_id, validate_room_server_acl, validate_space_avatar_bytes,
     validate_space_invite_list, zeroize_string, AccountDeviceItem, AccountProfileSnapshot,
     ActiveVerificationState, AttachmentMeta, AuthState, BannedMemberItem, BulkRedactReport,
+    CallDisconnectStrategy, CallModerationPowerLevelPlan, CallPowerLevelModerationAction,
     DeliveryState, DmPeerStatus, E2eeBannerState, HomeserverAuthDiscovery, KnockedMemberItem,
-    LayoutMode, ParsedMatrixJoinTarget, PendingEdit, PendingInvite, PendingKnockPrompt,
-    PinnedEventsDiff, PinnedMessageItem, ReactionGroup, RecoveryState, RecoveryStateKind,
+    LayoutMode, LocalCallModerationUpdate, ParsedMatrixJoinTarget, PendingEdit, PendingInvite,
+    PendingKnockPrompt, PinnedEventsDiff, PinnedMessageItem, ReactionGroup, RecoveryState,
+    RecoveryStateKind,
     RecoveryStatusSnapshot, RedactedSecret, ReplyPreview, RoomAliasAction, RoomDraft,
     RoomHistoryVisibility, RoomItem, RoomJoinRuleMode, RoomKind, RoomMemberItem,
     RoomMemberMembership, RoomMemberRole, RoomMembersSnapshot, RoomNotificationMode,
@@ -74,9 +78,10 @@ pub use domain::{
     SpaceChildPreview, SpaceItem, SpaceModerationAction, SpaceSettingsSnapshot, StickerMeta,
     SyncLifecycle, SystemSettings, ThreadSummary, TimelineEventItem, TimelinePayload, TypingUser,
     UserSearchResult, VerificationPhase, VerificationSession, VerificationStage,
-    CALL_MEMBER_MSC3401_EVENT_TYPE, CALL_MEMBER_STABLE_EVENT_TYPE, DEFAULT_BULK_REDACT_LIMIT,
-    DEFAULT_USER_SEARCH_LIMIT, MAX_BULK_REDACT_LIMIT, MAX_MXID_LEN, MAX_ROOM_DRAFTS,
-    MAX_ROOM_DRAFT_BODY_BYTES, MAX_SAFE_POWER_LEVEL, MAX_SPACE_AVATAR_BYTES, MAX_USER_SEARCH_LIMIT,
+    CALL_DISCONNECT_KICK_REASON, CALL_MEMBER_MSC3401_EVENT_TYPE, CALL_MEMBER_RTC_EVENT_TYPE,
+    CALL_MEMBER_STABLE_EVENT_TYPE, DEFAULT_BULK_REDACT_LIMIT, DEFAULT_USER_SEARCH_LIMIT,
+    MAX_BULK_REDACT_LIMIT, MAX_MXID_LEN, MAX_ROOM_DRAFTS, MAX_ROOM_DRAFT_BODY_BYTES,
+    MAX_SAFE_POWER_LEVEL, MAX_SPACE_AVATAR_BYTES, MAX_USER_SEARCH_LIMIT,
     MAX_USER_SEARCH_QUERY_CHARS, MIN_SAFE_POWER_LEVEL, PRIVILEGED_CREATOR_POWER_LEVEL,
     ROOM_POLICY_EVENT_TYPES, SPACE_CHILD_EVENT_TYPE, SYNTHETIC_DM_SPACE_ID,
 };

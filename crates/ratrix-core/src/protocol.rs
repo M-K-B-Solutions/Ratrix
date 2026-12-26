@@ -13,14 +13,14 @@ use crate::{
     cache::{CacheStats, PrivateCacheMode},
     domain::{
         AccountDeviceItem, AccountProfileSnapshot, ActiveVerificationState, BulkRedactReport,
-        DmPeerStatus, HomeserverAuthDiscovery, LayoutMode, PendingInvite, RecoveryState,
-        RecoveryStatusSnapshot, RedactedSecret, RoomAliasAction, RoomDraft, RoomHistoryVisibility,
-        RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomNotificationMode,
-        RoomPinnedSnapshot, RoomPowerLevelsPolicyUpdate, RoomSearchResult, RoomServerAcl,
-        RoomSettingsSnapshot, SecretString, SessionMeta, SpaceCascadeReport, SpaceChannelAccess,
-        SpaceChannelKind, SpaceChildPreview, SpaceItem, SpaceModerationAction,
-        SpaceSettingsSnapshot, SyncLifecycle, TimelineEventItem, TypingUser, UserSearchResult,
-        VerificationSession,
+        CallPowerLevelModerationAction, DmPeerStatus, HomeserverAuthDiscovery, LayoutMode,
+        PendingInvite, RecoveryState, RecoveryStatusSnapshot, RedactedSecret, RoomAliasAction,
+        RoomDraft, RoomHistoryVisibility, RoomItem, RoomJoinRuleMode, RoomKind,
+        RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomPowerLevelsPolicyUpdate,
+        RoomSearchResult, RoomServerAcl, RoomSettingsSnapshot, SecretString, SessionMeta,
+        SpaceCascadeReport, SpaceChannelAccess, SpaceChannelKind, SpaceChildPreview, SpaceItem,
+        SpaceModerationAction, SpaceSettingsSnapshot, SyncLifecycle, TimelineEventItem, TypingUser,
+        UserSearchResult, VerificationSession,
     },
     image_pack::{ImagePack, ImagePackUsage},
     soundboard_pack::SoundboardPack,
@@ -224,6 +224,11 @@ pub enum CoreCommand {
     UpdateRoomPowerLevelsPolicy {
         room_id: String,
         policy: RoomPowerLevelsPolicyUpdate,
+    },
+    ModerateCallPowerLevel {
+        room_id: String,
+        user_id: String,
+        action: CallPowerLevelModerationAction,
     },
     RedactUserRecentMessages {
         room_id: String,
@@ -616,6 +621,11 @@ pub enum BackendEvent {
         room_id: String,
         snapshot: RoomMembersSnapshot,
     },
+    LocalRoomMembershipRevoked {
+        room_id: String,
+        banned: bool,
+        reason: Option<String>,
+    },
     RoomSettingsUpdated {
         room_id: String,
         snapshot: RoomSettingsSnapshot,
@@ -961,6 +971,11 @@ pub enum BackendEffect {
     UpdateRoomPowerLevelsPolicy {
         room_id: String,
         policy: RoomPowerLevelsPolicyUpdate,
+    },
+    ModerateCallPowerLevel {
+        room_id: String,
+        user_id: String,
+        action: CallPowerLevelModerationAction,
     },
     RedactUserRecentMessages {
         room_id: String,

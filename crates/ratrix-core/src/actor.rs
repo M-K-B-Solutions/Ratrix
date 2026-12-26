@@ -19,7 +19,7 @@ use crate::{
         SendMessageRequest, SendStickerRequest, SendVoiceNoteRequest,
     },
     cache::SplitMediaCache,
-    domain::RoomDraft,
+    domain::{LocalCallModerationUpdate, RoomDraft},
     image_pack::{ImagePack, ImagePackEntry},
     protocol::{BackendEffect, BackendEvent, CoreCommand, CoreEvent, ReduceOutcome},
     soundboard_pack::{SoundboardClipEntry, SoundboardPack},
@@ -183,12 +183,35 @@ pub async fn run_core_actor_with_cache_and_draft_sink<B: MatrixBackend>(
 /// `watch::Sender`s notified whenever `state.room_drafts` or
 /// `state.system.minimize_to_tray_on_close` changes for persistence.
 pub async fn run_core_actor_with_sinks<B: MatrixBackend>(
+    state: AppState,
+    backend: Arc<B>,
+    media_cache: Arc<SplitMediaCache>,
+    endpoints: CoreWorkerEndpoints,
+    draft_sink: Option<watch::Sender<BTreeMap<String, RoomDraft>>>,
+    minimize_to_tray_sink: Option<watch::Sender<bool>>,
+) {
+    run_core_actor_with_sinks_and_call_mod(
+        state,
+        backend,
+        media_cache,
+        endpoints,
+        draft_sink,
+        minimize_to_tray_sink,
+        None,
+    )
+    .await;
+}
+
+/// Runs the background core actor loop with persistence sinks plus an optional bounded
+/// `call_mod_sink` delivering immediate local membership/power-level updates to `ratrix-rtc`.
+pub async fn run_core_actor_with_sinks_and_call_mod<B: MatrixBackend>(
     mut state: AppState,
     backend: Arc<B>,
     media_cache: Arc<SplitMediaCache>,
     endpoints: CoreWorkerEndpoints,
     draft_sink: Option<watch::Sender<BTreeMap<String, RoomDraft>>>,
     minimize_to_tray_sink: Option<watch::Sender<bool>>,
+    call_mod_sink: Option<flume::Sender<LocalCallModerationUpdate>>,
 ) {
     let CoreWorkerEndpoints {
         cmd_rx,
@@ -252,6 +275,7 @@ pub async fn run_core_actor_with_sinks<B: MatrixBackend>(
                         bevt,
                         &mut pack_coord,
                         &mut suppress_draft_sink,
+                        call_mod_sink.as_ref(),
                     ),
                     Err(_) => continue,
                 }
@@ -301,6 +325,7 @@ pub async fn run_core_actor_with_sinks<B: MatrixBackend>(
             outcome,
             &mut pack_coord,
             &mut suppress_draft_sink,
+            call_mod_sink.as_ref(),
         );
 
         if state.room_drafts != last_synced_drafts {
@@ -356,6 +381,7 @@ fn coalesce_queued_backend_events(
     mut outcome: ReduceOutcome,
     pack_coord: &mut PackCoordinator,
     suppress_draft_sink: &mut bool,
+    call_mod_sink: Option<&flume::Sender<LocalCallModerationUpdate>>,
 ) -> ReduceOutcome {
     if outcome_has_shutdown_effect(&outcome) {
         return outcome;
@@ -366,7 +392,8 @@ fn coalesce_queued_backend_events(
             break;
         };
         drained += 1;
-        let next = reduce_actor_backend_event(state, bevt, pack_coord, suppress_draft_sink);
+        let next =
+            reduce_actor_backend_event(state, bevt, pack_coord, suppress_draft_sink, call_mod_sink);
         outcome.state_changed |= next.state_changed;
         let shutdown = outcome_has_shutdown_effect(&next);
         outcome.edge_events.extend(next.edge_events);
@@ -390,7 +417,32 @@ fn reduce_actor_backend_event(
     bevt: BackendEvent,
     pack_coord: &mut PackCoordinator,
     suppress_draft_sink: &mut bool,
+    call_mod_sink: Option<&flume::Sender<LocalCallModerationUpdate>>,
 ) -> ReduceOutcome {
+    if let Some(sink) = call_mod_sink {
+        match &bevt {
+            BackendEvent::LocalRoomMembershipRevoked {
+                room_id,
+                banned,
+                reason,
+            } => {
+                let _ = sink.try_send(LocalCallModerationUpdate::MembershipRevoked {
+                    room_id: room_id.clone(),
+                    banned: *banned,
+                    reason: reason.clone(),
+                });
+            }
+            BackendEvent::RoomMembersUpdated { room_id, snapshot } => {
+                let _ = sink.try_send(LocalCallModerationUpdate::PowerLevelsUpdated {
+                    room_id: room_id.clone(),
+                    local_power_level: snapshot.local_power_level,
+                    events_default: snapshot.events_default,
+                    call_member_level: snapshot.call_member_level,
+                });
+            }
+            _ => {}
+        }
+    }
     if let BackendEvent::SyncLifecycleChanged(next_sync) = &bevt {
         if state.sync != *next_sync {
             tracing::info!(
@@ -1751,6 +1803,37 @@ fn spawn_backend_effect<B: MatrixBackend>(
                         let _ = evt_tx
                             .send_async(BackendEvent::Error {
                                 scope: "update_room_power_levels_policy".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::ModerateCallPowerLevel {
+                room_id,
+                user_id,
+                action,
+            } => {
+                match backend
+                    .moderate_call_power_level(&room_id, &user_id, action)
+                    .await
+                {
+                    Ok(()) => {
+                        refresh_and_emit_room_members(backend.as_ref(), &evt_tx, room_id.clone())
+                            .await;
+                        if let Ok(snap) = backend.fetch_room_settings(&room_id).await {
+                            let _ = evt_tx
+                                .send_async(BackendEvent::RoomSettingsUpdated {
+                                    room_id,
+                                    snapshot: snap,
+                                })
+                                .await;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "moderate_call_power_level".to_owned(),
                                 message: err.to_string(),
                             })
                             .await;
@@ -8282,5 +8365,61 @@ mod tests {
 
         bridge.send(CoreCommand::Shutdown);
         let _ = actor_handle.await;
+    }
+
+    #[test]
+    fn reduce_actor_backend_event_forwards_call_moderation_updates_to_sink() {
+        use super::{reduce_actor_backend_event, LocalCallModerationUpdate};
+
+        let mut state = AppState::empty_logged_out();
+        let mut pack_coord = PackCoordinator::default();
+        let mut suppress_draft_sink = false;
+        let (tx, rx) = flume::bounded::<LocalCallModerationUpdate>(8);
+
+        let _ = reduce_actor_backend_event(
+            &mut state,
+            BackendEvent::RoomMembersUpdated {
+                room_id: "!voice:hs".to_owned(),
+                snapshot: crate::domain::RoomMembersSnapshot {
+                    local_power_level: -1,
+                    events_default: 0,
+                    call_member_level: -1,
+                    call_member_explicit: true,
+                    ..Default::default()
+                },
+            },
+            &mut pack_coord,
+            &mut suppress_draft_sink,
+            Some(&tx),
+        );
+        assert_eq!(
+            rx.try_recv().expect("PowerLevelsUpdated forwarded"),
+            LocalCallModerationUpdate::PowerLevelsUpdated {
+                room_id: "!voice:hs".to_owned(),
+                local_power_level: -1,
+                events_default: 0,
+                call_member_level: -1,
+            }
+        );
+
+        let _ = reduce_actor_backend_event(
+            &mut state,
+            BackendEvent::LocalRoomMembershipRevoked {
+                room_id: "!voice:hs".to_owned(),
+                banned: true,
+                reason: Some("Removed by moderator".to_owned()),
+            },
+            &mut pack_coord,
+            &mut suppress_draft_sink,
+            Some(&tx),
+        );
+        assert_eq!(
+            rx.try_recv().expect("MembershipRevoked forwarded"),
+            LocalCallModerationUpdate::MembershipRevoked {
+                room_id: "!voice:hs".to_owned(),
+                banned: true,
+                reason: Some("Removed by moderator".to_owned()),
+            }
+        );
     }
 }

@@ -176,7 +176,8 @@ pub fn render_bottom_user_bar(
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let rtc = shell.rtc_state();
-    let mic_muted = rtc.mic_muted;
+    let mic_force_muted = rtc.mic_force_muted_by_room;
+    let mic_muted = rtc.mic_muted || mic_force_muted;
     let deafened = rtc.deafened;
     let call_active = rtc.connection.is_active();
     let is_sharing = rtc.active_screenshare.is_some();
@@ -220,7 +221,13 @@ pub fn render_bottom_user_bar(
     let profile_mxid = own_mxid.clone();
     let profile_name = handle_str.clone();
 
-    let mic_label = if mic_muted { "Muted" } else { "Mic" };
+    let mic_label = if mic_force_muted {
+        "Muted (Mod)"
+    } else if mic_muted {
+        "Muted"
+    } else {
+        "Mic"
+    };
     let deaf_label = if deafened { "Deaf" } else { "Deafen" };
 
     div()
@@ -486,11 +493,11 @@ pub fn render_bottom_user_bar(
                                     mic_label,
                                     mic_muted,
                                 )
-                                .on_click(cx.listener(
-                                    move |this, _, _, _| {
+                                .when(!mic_force_muted, |btn| {
+                                    btn.on_click(cx.listener(move |this, _, _, _| {
                                         this.dispatch_rtc(RtcViewCommand::SetMicMuted(!mic_muted));
-                                    },
-                                )),
+                                    }))
+                                }),
                             )
                             .child(
                                 semantic_danger_toggle_button(

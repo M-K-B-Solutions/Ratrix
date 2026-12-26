@@ -1640,6 +1640,12 @@ pub const CALL_MEMBER_MSC3401_EVENT_TYPE: &str = "org.matrix.msc3401.call.member
 /// Standard stable MatrixRTC call membership state event type.
 pub const CALL_MEMBER_STABLE_EVENT_TYPE: &str = "m.call.member";
 
+/// MatrixRTC v2 / MSC4143 call membership state event type.
+pub const CALL_MEMBER_RTC_EVENT_TYPE: &str = "m.rtc.member";
+
+/// Reason string sent when kicking a participant from a voice channel via `[DISCONNECT]`.
+pub const CALL_DISCONNECT_KICK_REASON: &str = "Disconnected from call";
+
 /// Standard Matrix Space child link state event type.
 pub const SPACE_CHILD_EVENT_TYPE: &str = "m.space.child";
 
@@ -1719,14 +1725,23 @@ impl RoomPowerLevelsPolicy {
     }
 
     /// Resolves the effective power level for MatrixRTC voice/call participation
-    /// (`m.call.member` / `org.matrix.msc3401.call.member`).
+    /// (`m.call.member` / `org.matrix.msc3401.call.member` / `m.rtc.member`).
     #[inline]
     pub fn effective_call_member_level(&self) -> i64 {
         self.events
             .get(CALL_MEMBER_STABLE_EVENT_TYPE)
             .or_else(|| self.events.get(CALL_MEMBER_MSC3401_EVENT_TYPE))
+            .or_else(|| self.events.get(CALL_MEMBER_RTC_EVENT_TYPE))
             .copied()
             .unwrap_or(self.state_default)
+    }
+
+    /// Returns `true` when any MatrixRTC `call.member` event threshold is explicitly configured.
+    #[inline]
+    pub fn has_explicit_call_member_level(&self) -> bool {
+        self.events.contains_key(CALL_MEMBER_STABLE_EVENT_TYPE)
+            || self.events.contains_key(CALL_MEMBER_MSC3401_EVENT_TYPE)
+            || self.events.contains_key(CALL_MEMBER_RTC_EVENT_TYPE)
     }
 
     /// Returns `true` when `local_power_level` can edit `m.room.power_levels`.
@@ -1891,7 +1906,10 @@ pub fn apply_power_levels_policy_update(
         if key.is_empty() {
             return Err("Event type key in power levels cannot be empty.".to_owned());
         }
-        if key == CALL_MEMBER_MSC3401_EVENT_TYPE || key == CALL_MEMBER_STABLE_EVENT_TYPE {
+        if key == CALL_MEMBER_MSC3401_EVENT_TYPE
+            || key == CALL_MEMBER_STABLE_EVENT_TYPE
+            || key == CALL_MEMBER_RTC_EVENT_TYPE
+        {
             if synced_call_level.is_none() {
                 synced_call_level = Some(new_val);
             }
@@ -1908,6 +1926,7 @@ pub fn apply_power_levels_policy_update(
     if let Some(call_level) = synced_call_level {
         let old_msc = current.effective_state_event_level(CALL_MEMBER_MSC3401_EVENT_TYPE);
         let old_stable = current.effective_state_event_level(CALL_MEMBER_STABLE_EVENT_TYPE);
+        let old_rtc = current.effective_state_event_level(CALL_MEMBER_RTC_EVENT_TYPE);
         validate_threshold_change(
             CALL_MEMBER_MSC3401_EVENT_TYPE,
             old_msc,
@@ -1920,17 +1939,189 @@ pub fn apply_power_levels_policy_update(
             call_level,
             local_power_level,
         )?;
-        let either_explicit = current.events.contains_key(CALL_MEMBER_MSC3401_EVENT_TYPE)
-            || current.events.contains_key(CALL_MEMBER_STABLE_EVENT_TYPE);
-        if either_explicit || call_level != next.state_default {
+        validate_threshold_change(
+            CALL_MEMBER_RTC_EVENT_TYPE,
+            old_rtc,
+            call_level,
+            local_power_level,
+        )?;
+        let any_explicit = current.has_explicit_call_member_level();
+        if any_explicit || call_level != next.state_default {
             next.events
                 .insert(CALL_MEMBER_MSC3401_EVENT_TYPE.to_owned(), call_level);
             next.events
                 .insert(CALL_MEMBER_STABLE_EVENT_TYPE.to_owned(), call_level);
+            next.events
+                .insert(CALL_MEMBER_RTC_EVENT_TYPE.to_owned(), call_level);
         }
     }
 
     Ok(next)
+}
+
+/// Power-level moderation action executed on a call participant via `m.room.power_levels`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallPowerLevelModerationAction {
+    /// Drop target power level strictly below the room's `call.member` threshold
+    /// (initializing `call.member` thresholds in `m.room.power_levels` if needed).
+    DisconnectFromCall,
+    /// Apply standard Matrix PL mute (`events_default - 1`) while keeping `call.member <= events_default - 1`
+    /// so the target remains permitted to stay in the call (force-muted, not disconnected).
+    MuteInCall,
+    /// Restore a call-muted target's power level to `users_default`.
+    UnmuteInCall,
+}
+
+/// Strategy resolved for `[DISCONNECT]` on a remote call participant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallDisconnectStrategy {
+    /// Voice channel + moderator has `can_kick` over target -> kick from the voice channel.
+    KickFromVoiceChannel { reason: String },
+    /// General chat room or moderator holds `can_change_power_level` without `can_kick` ->
+    /// drop target power level strictly below `call.member`.
+    DropPowerLevelBelowCallMember {
+        target_power_level: i64,
+        call_member_threshold: i64,
+    },
+}
+
+/// Validated atomic `m.room.power_levels` mutation plan for a call moderation action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallModerationPowerLevelPlan {
+    pub target_power_level: i64,
+    /// Synchronized threshold to write to `org.matrix.msc3401.call.member`, `m.call.member`,
+    /// and `m.rtc.member`, if `call.member` thresholds must be initialized or adjusted.
+    pub call_member_threshold: Option<i64>,
+}
+
+/// Authoritative local membership / power-level update forwarded from `ratrix-core` to `ratrix-rtc`
+/// for immediate mid-call enforcement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LocalCallModerationUpdate {
+    /// Local user's `m.room.member` in `room_id` transitioned to `Leave` or `Ban`.
+    MembershipRevoked {
+        room_id: String,
+        banned: bool,
+        reason: Option<String>,
+    },
+    /// Authoritative local power levels updated in `room_id`.
+    PowerLevelsUpdated {
+        room_id: String,
+        local_power_level: i64,
+        events_default: i64,
+        call_member_level: i64,
+    },
+}
+
+/// Computes and validates the atomic `m.room.power_levels` update for a call moderation action.
+pub fn compute_call_moderation_power_levels(
+    current: &RoomPowerLevelsPolicy,
+    local_user_id: &str,
+    local_power_level: i64,
+    target_user_id: &str,
+    target_power_level: i64,
+    action: CallPowerLevelModerationAction,
+) -> Result<CallModerationPowerLevelPlan, String> {
+    if local_user_id == target_user_id {
+        return Err("You cannot apply call moderation to yourself.".to_owned());
+    }
+    if is_privileged_creator_power_level(target_power_level) {
+        return Err("Room creator power levels cannot be modified.".to_owned());
+    }
+    let required_pl = current.power_levels_event_level();
+    if local_power_level < required_pl {
+        return Err(format!(
+            "You need power level {required_pl} or higher to moderate call permissions."
+        ));
+    }
+    if local_power_level <= target_power_level {
+        return Err("You cannot moderate a member with equal or higher permissions.".to_owned());
+    }
+
+    let validate_call_member_threshold = |threshold: i64| -> Result<(), String> {
+        let old_msc = current.effective_state_event_level(CALL_MEMBER_MSC3401_EVENT_TYPE);
+        let old_stable = current.effective_state_event_level(CALL_MEMBER_STABLE_EVENT_TYPE);
+        let old_rtc = current.effective_state_event_level(CALL_MEMBER_RTC_EVENT_TYPE);
+        validate_threshold_change(
+            CALL_MEMBER_MSC3401_EVENT_TYPE,
+            old_msc,
+            threshold,
+            local_power_level,
+        )?;
+        validate_threshold_change(
+            CALL_MEMBER_STABLE_EVENT_TYPE,
+            old_stable,
+            threshold,
+            local_power_level,
+        )?;
+        validate_threshold_change(
+            CALL_MEMBER_RTC_EVENT_TYPE,
+            old_rtc,
+            threshold,
+            local_power_level,
+        )?;
+        Ok(())
+    };
+
+    match action {
+        CallPowerLevelModerationAction::DisconnectFromCall => {
+            let threshold = if current.has_explicit_call_member_level() {
+                current.effective_call_member_level()
+            } else if target_power_level < current.state_default {
+                current.users_default.min(target_power_level)
+            } else {
+                current.state_default
+            };
+            let new_target_pl = threshold.saturating_sub(1);
+            validate_assignable_power_level(new_target_pl)?;
+            if !is_privileged_creator_power_level(local_power_level)
+                && new_target_pl > local_power_level
+            {
+                return Err("Cannot assign a power level higher than your own.".to_owned());
+            }
+            validate_call_member_threshold(threshold)?;
+            Ok(CallModerationPowerLevelPlan {
+                target_power_level: new_target_pl,
+                call_member_threshold: Some(threshold),
+            })
+        }
+        CallPowerLevelModerationAction::MuteInCall => {
+            let mute_pl = current.events_default.saturating_sub(1);
+            validate_assignable_power_level(mute_pl)?;
+            if !is_privileged_creator_power_level(local_power_level) && mute_pl > local_power_level
+            {
+                return Err("Cannot assign a power level higher than your own.".to_owned());
+            }
+            let effective_call_pl = current.effective_call_member_level();
+            let call_threshold =
+                if !current.has_explicit_call_member_level() || effective_call_pl > mute_pl {
+                    let synced = effective_call_pl.min(mute_pl);
+                    validate_call_member_threshold(synced)?;
+                    Some(synced)
+                } else {
+                    // Keep all three call.member keys synchronized at the existing threshold (<= mute_pl).
+                    validate_call_member_threshold(effective_call_pl)?;
+                    Some(effective_call_pl)
+                };
+            Ok(CallModerationPowerLevelPlan {
+                target_power_level: mute_pl,
+                call_member_threshold: call_threshold,
+            })
+        }
+        CallPowerLevelModerationAction::UnmuteInCall => {
+            let unmute_pl = current.users_default;
+            validate_assignable_power_level(unmute_pl)?;
+            if !is_privileged_creator_power_level(local_power_level)
+                && unmute_pl > local_power_level
+            {
+                return Err("Cannot assign a power level higher than your own.".to_owned());
+            }
+            Ok(CallModerationPowerLevelPlan {
+                target_power_level: unmute_pl,
+                call_member_threshold: None,
+            })
+        }
+    }
 }
 
 /// Aggregated result of a bounded bulk redaction (`CoreCommand::RedactUserRecentMessages`).
@@ -2044,6 +2235,10 @@ pub struct RoomMembersSnapshot {
     pub power_levels_event_level: i64,
     #[serde(default = "default_state_power_level")]
     pub space_child_event_level: i64,
+    #[serde(default = "default_state_power_level")]
+    pub call_member_level: i64,
+    #[serde(default)]
+    pub call_member_explicit: bool,
 }
 
 impl Default for RoomMembersSnapshot {
@@ -2062,6 +2257,8 @@ impl Default for RoomMembersSnapshot {
             users_default: 0,
             power_levels_event_level: 100,
             space_child_event_level: 50,
+            call_member_level: 50,
+            call_member_explicit: false,
         }
     }
 }
@@ -2131,6 +2328,110 @@ impl RoomMembersSnapshot {
     #[inline]
     pub fn can_local_send_messages(&self) -> bool {
         self.is_local_privileged_creator() || self.local_power_level >= self.events_default
+    }
+
+    /// Returns `true` if the local user has sufficient power level to join/remain in a MatrixRTC call
+    /// (`local_power_level >= call_member_level` or Room v12+ creator).
+    #[inline]
+    pub fn can_local_join_call(&self) -> bool {
+        self.is_local_privileged_creator() || self.local_power_level >= self.call_member_level
+    }
+
+    /// Returns `true` if the local user is allowed to speak in an active call
+    /// (`local_power_level >= events_default` or Room v12+ creator).
+    #[inline]
+    pub fn can_local_speak_in_call(&self) -> bool {
+        self.can_local_send_messages()
+    }
+
+    /// Resolves the disconnect threshold for `DropPowerLevelBelowCallMember` without modifying state.
+    #[inline]
+    pub fn resolved_call_disconnect_threshold(&self, target_power_level: i64) -> i64 {
+        if self.call_member_explicit {
+            self.call_member_level
+        } else if target_power_level < self.state_default {
+            self.users_default.min(target_power_level)
+        } else {
+            self.state_default
+        }
+    }
+
+    /// Returns `true` if the local user can disconnect `target` by dropping their power level
+    /// strictly below the room's `call.member` threshold.
+    pub fn can_disconnect_via_power_level(
+        &self,
+        local_user_id: Option<&str>,
+        target: &RoomMemberItem,
+    ) -> bool {
+        if local_user_id == Some(target.user_id.as_str()) || target.is_privileged_creator() {
+            return false;
+        }
+        if !self.can_change_power_level(local_user_id, target) {
+            return false;
+        }
+        let threshold = self.resolved_call_disconnect_threshold(target.power_level);
+        let drop_pl = threshold.saturating_sub(1);
+        if validate_assignable_power_level(threshold).is_err()
+            || validate_assignable_power_level(drop_pl).is_err()
+        {
+            return false;
+        }
+        if !self.is_local_privileged_creator()
+            && (self.call_member_level > self.local_power_level
+                || threshold > self.local_power_level
+                || drop_pl > self.local_power_level)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Resolves how `[DISCONNECT]` should operate on `target`, or `None` if the local user
+    /// lacks permission (including self-targeting and Room v12+ creator immutability).
+    pub fn resolve_call_disconnect_strategy(
+        &self,
+        local_user_id: Option<&str>,
+        target: &RoomMemberItem,
+        is_voice_channel: bool,
+    ) -> Option<CallDisconnectStrategy> {
+        if local_user_id == Some(target.user_id.as_str()) || target.is_privileged_creator() {
+            return None;
+        }
+        if is_voice_channel && self.can_kick(local_user_id, target) {
+            return Some(CallDisconnectStrategy::KickFromVoiceChannel {
+                reason: CALL_DISCONNECT_KICK_REASON.to_owned(),
+            });
+        }
+        if self.can_disconnect_via_power_level(local_user_id, target) {
+            let threshold = self.resolved_call_disconnect_threshold(target.power_level);
+            return Some(CallDisconnectStrategy::DropPowerLevelBelowCallMember {
+                target_power_level: threshold.saturating_sub(1),
+                call_member_threshold: threshold,
+            });
+        }
+        None
+    }
+
+    /// Returns `true` if the local user can mute `target` in an active call (`events_default - 1`)
+    /// while ensuring `call.member <= events_default - 1` so the target stays in the call force-muted.
+    pub fn can_mute_in_call(&self, local_user_id: Option<&str>, target: &RoomMemberItem) -> bool {
+        if !self.can_mute_member(local_user_id, target) {
+            return false;
+        }
+        let mute_pl = self.mute_power_level();
+        if !self.call_member_explicit || self.call_member_level > mute_pl {
+            let synced_call_pl = self.call_member_level.min(mute_pl);
+            if validate_assignable_power_level(synced_call_pl).is_err() {
+                return false;
+            }
+            if !self.is_local_privileged_creator()
+                && (self.call_member_level > self.local_power_level
+                    || synced_call_pl > self.local_power_level)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Returns `true` if the local user can redact messages sent by other users (`local_power_level >= redact_level`).
@@ -4483,6 +4784,7 @@ mod tests {
             users_default: 0,
             power_levels_event_level: 100,
             space_child_event_level: 50,
+            ..Default::default()
         };
 
         assert!(!admin_snap.is_local_privileged_creator());
@@ -4983,5 +5285,188 @@ mod tests {
         assert!(!member_snap.can_approve_knock(Some("@user:hs"), &requester));
         assert!(!member_snap.can_deny_knock(Some("@user:hs"), &requester));
         assert!(!member_snap.can_ban_knock(Some("@user:hs"), &requester));
+    }
+
+    #[test]
+    fn call_moderation_disconnect_strategy_and_pl_math_non_overlap() {
+        let regular = RoomMemberItem {
+            user_id: "@bob:hs".to_owned(),
+            display_name: "Bob".to_owned(),
+            avatar_url: None,
+            membership: RoomMemberMembership::Joined,
+            power_level: 0,
+            role: RoomMemberRole::Member,
+        };
+        let creator = RoomMemberItem {
+            user_id: "@creator:hs".to_owned(),
+            display_name: "Creator".to_owned(),
+            avatar_url: None,
+            membership: RoomMemberMembership::Joined,
+            power_level: PRIVILEGED_CREATOR_POWER_LEVEL,
+            role: RoomMemberRole::Admin,
+        };
+
+        // 1. Voice channel + can_kick -> KickFromVoiceChannel("Disconnected from call").
+        let mod_kick_only = RoomMembersSnapshot {
+            members: vec![regular.clone(), creator.clone()],
+            local_power_level: 50,
+            kick_level: 50,
+            power_levels_event_level: 100,
+            events_default: 0,
+            call_member_level: 0,
+            call_member_explicit: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            mod_kick_only.resolve_call_disconnect_strategy(Some("@mod:hs"), &regular, true),
+            Some(CallDisconnectStrategy::KickFromVoiceChannel {
+                reason: CALL_DISCONNECT_KICK_REASON.to_owned(),
+            })
+        );
+        // Same mod in general text room cannot kick text-room membership and cannot edit PL.
+        assert_eq!(
+            mod_kick_only.resolve_call_disconnect_strategy(Some("@mod:hs"), &regular, false),
+            None
+        );
+        assert!(!mod_kick_only.can_mute_in_call(Some("@mod:hs"), &regular));
+
+        // 2. Admin in general text room -> drops PL strictly below call.member (never kicks).
+        let admin_snap = RoomMembersSnapshot {
+            members: vec![regular.clone(), creator.clone()],
+            local_power_level: 100,
+            kick_level: 50,
+            power_levels_event_level: 100,
+            events_default: 0,
+            users_default: 0,
+            call_member_level: 0,
+            call_member_explicit: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            admin_snap.resolve_call_disconnect_strategy(Some("@admin:hs"), &regular, false),
+            Some(CallDisconnectStrategy::DropPowerLevelBelowCallMember {
+                target_power_level: -1,
+                call_member_threshold: 0,
+            })
+        );
+        assert!(admin_snap.can_mute_in_call(Some("@admin:hs"), &regular));
+
+        // 3. Moderator with can_change_power_level but WITHOUT can_kick in a voice channel -> PL drop.
+        let mod_pl_no_kick = RoomMembersSnapshot {
+            members: vec![regular.clone(), creator.clone()],
+            local_power_level: 50,
+            kick_level: 100,
+            power_levels_event_level: 50,
+            events_default: 0,
+            users_default: 0,
+            call_member_level: 0,
+            call_member_explicit: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            mod_pl_no_kick.resolve_call_disconnect_strategy(Some("@mod:hs"), &regular, true),
+            Some(CallDisconnectStrategy::DropPowerLevelBelowCallMember {
+                target_power_level: -1,
+                call_member_threshold: 0,
+            })
+        );
+
+        // 4. Room v12+ creator immutability blocks both disconnect and mute even for PL 100 admin.
+        assert_eq!(
+            admin_snap.resolve_call_disconnect_strategy(Some("@admin:hs"), &creator, true),
+            None
+        );
+        assert_eq!(
+            admin_snap.resolve_call_disconnect_strategy(Some("@admin:hs"), &creator, false),
+            None
+        );
+        assert!(!admin_snap.can_mute_in_call(Some("@admin:hs"), &creator));
+
+        // 5. Pure PL calculation: MuteInCall keeps call.member <= target_pl < events_default (no disconnect!),
+        // while DisconnectFromCall puts target_pl < call.member (disconnect!).
+        let mut policy = RoomPowerLevelsPolicy::default();
+        policy
+            .events
+            .insert(CALL_MEMBER_MSC3401_EVENT_TYPE.to_owned(), 0);
+        policy
+            .events
+            .insert(CALL_MEMBER_STABLE_EVENT_TYPE.to_owned(), 0);
+        policy
+            .events
+            .insert(CALL_MEMBER_RTC_EVENT_TYPE.to_owned(), 0);
+
+        let mute_plan = compute_call_moderation_power_levels(
+            &policy,
+            "@admin:hs",
+            100,
+            "@bob:hs",
+            0,
+            CallPowerLevelModerationAction::MuteInCall,
+        )
+        .expect("mute plan");
+        assert_eq!(mute_plan.target_power_level, -1);
+        assert_eq!(mute_plan.call_member_threshold, Some(-1));
+        assert!(mute_plan.target_power_level >= mute_plan.call_member_threshold.unwrap());
+        assert!(mute_plan.target_power_level < policy.events_default);
+
+        // Subsequent DisconnectFromCall on the muted room drops strictly below call.member (-1 -> -2).
+        let mut muted_policy = policy.clone();
+        muted_policy
+            .events
+            .insert(CALL_MEMBER_MSC3401_EVENT_TYPE.to_owned(), -1);
+        muted_policy
+            .events
+            .insert(CALL_MEMBER_STABLE_EVENT_TYPE.to_owned(), -1);
+        muted_policy
+            .events
+            .insert(CALL_MEMBER_RTC_EVENT_TYPE.to_owned(), -1);
+        let disc_after_mute = compute_call_moderation_power_levels(
+            &muted_policy,
+            "@admin:hs",
+            100,
+            "@bob:hs",
+            -1,
+            CallPowerLevelModerationAction::DisconnectFromCall,
+        )
+        .expect("disconnect after mute");
+        assert_eq!(disc_after_mute.call_member_threshold, Some(-1));
+        assert_eq!(disc_after_mute.target_power_level, -2);
+        assert!(
+            disc_after_mute.target_power_level < disc_after_mute.call_member_threshold.unwrap()
+        );
+
+        // DisconnectFromCall when call.member keys are uninitialized initializes threshold=0 and drops to -1.
+        let uninit_policy = RoomPowerLevelsPolicy::default();
+        let uninit_disc = compute_call_moderation_power_levels(
+            &uninit_policy,
+            "@admin:hs",
+            100,
+            "@bob:hs",
+            0,
+            CallPowerLevelModerationAction::DisconnectFromCall,
+        )
+        .expect("uninit disconnect");
+        assert_eq!(uninit_disc.call_member_threshold, Some(0));
+        assert_eq!(uninit_disc.target_power_level, -1);
+
+        // Creator immutability enforced in compute_call_moderation_power_levels.
+        assert!(compute_call_moderation_power_levels(
+            &policy,
+            "@admin:hs",
+            100,
+            "@creator:hs",
+            PRIVILEGED_CREATOR_POWER_LEVEL,
+            CallPowerLevelModerationAction::MuteInCall,
+        )
+        .is_err());
+        assert!(compute_call_moderation_power_levels(
+            &policy,
+            "@admin:hs",
+            100,
+            "@creator:hs",
+            PRIVILEGED_CREATOR_POWER_LEVEL,
+            CallPowerLevelModerationAction::DisconnectFromCall,
+        )
+        .is_err());
     }
 }

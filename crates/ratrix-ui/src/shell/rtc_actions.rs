@@ -8,7 +8,8 @@ use std::{
 use gpui::{App, Context, PathPromptOptions, Window};
 use ratrix_core::{
     sniff_audio_mime, state::CallNotificationType, validate_soundboard_audio_mime, AuthState,
-    CoreCommand, LayoutMode, MAX_SOUNDBOARD_UPLOAD_BYTES,
+    CallDisconnectStrategy, CallPowerLevelModerationAction, CoreCommand, LayoutMode, RoomKind,
+    MAX_SOUNDBOARD_UPLOAD_BYTES,
 };
 
 use crate::{
@@ -26,7 +27,8 @@ use crate::{
     },
     views::{
         call_stage::{
-            build_toggle_screenshare_audio_command, CallStageOverride, RemoteStreamContextMenuState,
+            build_toggle_screenshare_audio_command, can_local_join_call_in_room, CallStageOverride,
+            RemoteStreamContextMenuState,
         },
         encoder_rack::{should_refresh_targets_on_encoder_rack_action, EncoderRackTab},
         participant_mixer::{
@@ -43,6 +45,18 @@ impl RatrixShell {
     pub fn join_call_in_room(&mut self, room_id: String) {
         if room_id.trim().is_empty() || self.rtc_state.connection.is_active() {
             return;
+        }
+        if !can_local_join_call_in_room(&self.state, &self.rtc_state, &room_id) {
+            Arc::make_mut(&mut self.rtc_state).call_notice = Some(
+                "Cannot join call: your room permissions do not allow joining voice calls."
+                    .to_owned(),
+            );
+            return;
+        }
+        if self.state.room_members_for(&room_id).is_none() {
+            self.dispatch(CoreCommand::FetchRoomMembers {
+                room_id: room_id.clone(),
+            });
         }
         if self
             .state
@@ -965,11 +979,96 @@ impl RatrixShell {
         self.pinned_popover = None;
         self.member_action_popover = None;
         self.local_preview.close_context_menu();
+        if let Some(active_room_id) = self.rtc_state.active_room_id.clone() {
+            if self.state.room_members_for(&active_room_id).is_none() {
+                self.dispatch(CoreCommand::FetchRoomMembers {
+                    room_id: active_room_id,
+                });
+            }
+        }
         self.participant_mixer_popover = Some(ParticipantMixerPopoverState {
             participant_id,
             anchor_pos: (x, y),
         });
         cx.notify();
+    }
+
+    pub fn disconnect_call_participant(
+        &mut self,
+        room_id: String,
+        target_user_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snap) = self.state.room_members_for(&room_id) else {
+            return;
+        };
+        let Some(target) = snap.members.iter().find(|m| m.user_id == target_user_id) else {
+            return;
+        };
+        let is_voice_channel = self
+            .state
+            .rooms
+            .iter()
+            .find(|r| r.id == room_id)
+            .is_some_and(|r| r.kind == RoomKind::Voice);
+        let Some(strategy) = snap.resolve_call_disconnect_strategy(
+            self.state.auth.user_id(),
+            target,
+            is_voice_channel,
+        ) else {
+            return;
+        };
+        match strategy {
+            CallDisconnectStrategy::KickFromVoiceChannel { reason } => {
+                self.dispatch(CoreCommand::KickUser {
+                    room_id,
+                    user_id: target_user_id,
+                    reason: Some(reason),
+                });
+            }
+            CallDisconnectStrategy::DropPowerLevelBelowCallMember { .. } => {
+                self.dispatch(CoreCommand::ModerateCallPowerLevel {
+                    room_id,
+                    user_id: target_user_id,
+                    action: CallPowerLevelModerationAction::DisconnectFromCall,
+                });
+            }
+        }
+        self.close_participant_volume_mixer(cx);
+    }
+
+    pub fn mute_call_participant(
+        &mut self,
+        room_id: String,
+        target_user_id: String,
+        mute: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snap) = self.state.room_members_for(&room_id) else {
+            return;
+        };
+        let Some(target) = snap.members.iter().find(|m| m.user_id == target_user_id) else {
+            return;
+        };
+        let local_uid = self.state.auth.user_id();
+        let allowed = if mute {
+            snap.can_mute_in_call(local_uid, target)
+        } else {
+            snap.can_unmute_member(local_uid, target)
+        };
+        if !allowed {
+            return;
+        }
+        self.dispatch(CoreCommand::ModerateCallPowerLevel {
+            room_id,
+            user_id: target_user_id,
+            action: if mute {
+                CallPowerLevelModerationAction::MuteInCall
+            } else {
+                CallPowerLevelModerationAction::UnmuteInCall
+            },
+        });
+        self.close_participant_volume_mixer(cx);
     }
 
     pub fn toggle_participant_volume_mixer(

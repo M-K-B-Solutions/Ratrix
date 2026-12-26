@@ -680,6 +680,26 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                     stop_ptt(&mut ptt_session).await;
                                     schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY, HeapTrimScope::IdleOrTray);
                                 }
+                                RtcEffect::ForceDisconnectCall { room_id, notice } => {
+                                    tracing::info!(
+                                        room_id = %room_id,
+                                        notice = %notice,
+                                        "ForceDisconnectCall triggered by room moderation"
+                                    );
+                                    teardown_active_call(&mut active, &signalling, &shared_mixer, &endpoints.evt_tx, &mut telemetry_agg).await;
+                                    telemetry_tick = None;
+                                    telemetry_log_tick = 0;
+                                    soundboard_limiter.clear();
+                                    stop_ptt(&mut ptt_session).await;
+                                    let _ = endpoints
+                                        .evt_tx
+                                        .send_async(RtcEvent::CallNotice {
+                                            room_id,
+                                            message: notice,
+                                        })
+                                        .await;
+                                    schedule_delayed_heap_trim(&mut delayed_heap_trim, DELAYED_HEAP_TRIM_DELAY, HeapTrimScope::IdleOrTray);
+                                }
                                 RtcEffect::ApplyLocalMuteDeafen { mic_muted, deafened } => {
                                     *lock_unpoisoned(&mute_deafen) = (mic_muted, deafened);
                                     shared_mixer.set_deafened(deafened);

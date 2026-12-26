@@ -774,6 +774,23 @@ pub fn format_active_call_participants_summary(
     }
 }
 
+/// Returns `true` when the local user is permitted by room power levels to join a call in `room_id`.
+pub fn can_local_join_call_in_room(state: &AppState, rtc: &UiRtcState, room_id: &str) -> bool {
+    let trimmed = room_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if rtc.call_join_blocked_rooms.contains(trimmed) {
+        return false;
+    }
+    if let Some(snap) = state.room_members_for(trimmed) {
+        if !snap.can_local_join_call() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Resolves whether the chat pane should display an active-call banner for `room`.
 ///
 /// Shown whenever `room` is a joined room with `>= 1` active call participants and the local
@@ -802,12 +819,13 @@ pub fn resolve_chat_pane_active_call_banner(
     }
     let summary_text = format_active_call_participants_summary(&participants, participant_count);
     let in_another_call = rtc.connection.is_active();
+    let can_join = !in_another_call && can_local_join_call_in_room(state, rtc, &room.id);
     Some(ChatPaneActiveCallBanner {
         room_id: room.id.clone(),
         participants,
         participant_count,
         summary_text,
-        can_join: !in_another_call,
+        can_join,
         in_another_call,
     })
 }
@@ -2037,7 +2055,8 @@ pub fn render_call_stage(
             .into_any_element()
     } else {
         let join_room_id = active_room_id.clone();
-        let can_join = crate::layouts::shared::can_join_call_in_room(is_active, &join_room_id);
+        let can_join = crate::layouts::shared::can_join_call_in_room(is_active, &join_room_id)
+            && can_local_join_call_in_room(app_state, &rtc, &join_room_id);
         div()
             .flex_1()
             .min_h(px(136.0))
@@ -2604,16 +2623,43 @@ pub fn render_call_stage(
                 .gap(px(spacing::SPACE_1))
                 .min_w_0()
                 .when(show_primary_call_controls, |row| {
+                    let mod_muted = rtc.mic_force_muted_by_room;
+                    let mic_muted_effective = rtc.mic_muted || mod_muted;
                     row.child(
                         semantic_danger_toggle_button(
                             "stage-mic-btn",
-                            if rtc.mic_muted { "Muted" } else { "Mic" },
-                            rtc.mic_muted,
+                            if mod_muted {
+                                "Muted (Mod)"
+                            } else if rtc.mic_muted {
+                                "Muted"
+                            } else {
+                                "Mic"
+                            },
+                            mic_muted_effective,
                         )
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.dispatch_rtc(RtcViewCommand::SetMicMuted(!rtc.mic_muted));
-                        })),
+                        .when(!mod_muted, |btn| {
+                            btn.on_click(cx.listener(move |this, _, _, _| {
+                                this.dispatch_rtc(RtcViewCommand::SetMicMuted(!rtc.mic_muted));
+                            }))
+                        }),
                     )
+                    .when(mod_muted, |r| {
+                        r.child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(spacing::SPACE_1))
+                                .py(px(2.0))
+                                .bg(semantic_rgb(semantic::DANGER_BG))
+                                .border_1()
+                                .border_color(semantic_rgb(semantic::DANGER_BORDER))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(semantic_rgb(semantic::DANGER_FG))
+                                .child("[MOD MUTED]"),
+                        )
+                    })
                     .when(rtc.mic_unavailable_warning.is_some(), |r| {
                         r.child(
                             div()
@@ -2641,7 +2687,7 @@ pub fn render_call_stage(
                             this.dispatch_rtc(RtcViewCommand::SetDeafened(!rtc.deafened));
                         })),
                     )
-                    .when(is_ptt, |row| {
+                    .when(is_ptt && !mod_muted, |row| {
                         row.child(
                             mono_toggle_button(
                                 "stage-ptt-hold-btn",
@@ -2744,7 +2790,8 @@ pub fn render_call_stage(
                     .into_any_element()
             } else {
                 let can_join =
-                    crate::layouts::shared::can_join_call_in_room(is_active, &join_room_for_bar);
+                    crate::layouts::shared::can_join_call_in_room(is_active, &join_room_for_bar)
+                        && can_local_join_call_in_room(app_state, &rtc, &join_room_for_bar);
                 mono_cta_button("stage-join-btn", "Join Call", can_join)
                     .when(can_join, |btn| {
                         btn.on_click(cx.listener(move |this, _, _, _| {
@@ -3795,5 +3842,59 @@ mod tests {
         );
         assert!(x + REMOTE_STREAM_CONTEXT_MENU_WIDTH <= 1280.0);
         assert!(y + remote_stream_context_menu_height(true) <= 800.0);
+    }
+
+    #[test]
+    fn call_rejoin_gating_respects_blocked_rooms_and_snapshot_power_levels() {
+        use std::sync::Arc;
+
+        use ratrix_core::{AppState, RoomMembersSnapshot, PRIVILEGED_CREATOR_POWER_LEVEL};
+
+        use super::can_local_join_call_in_room;
+
+        let mut app = AppState::empty_logged_out();
+        let mut rtc = UiRtcState::default();
+        assert!(can_local_join_call_in_room(&app, &rtc, "!room:hs"));
+
+        // Blocked by rtc_state enforcement.
+        rtc.call_join_blocked_rooms.insert("!room:hs".to_owned());
+        assert!(!can_local_join_call_in_room(&app, &rtc, "!room:hs"));
+
+        // Cleared in rtc_state, but RoomMembersSnapshot shows PL < call.member -> still gated.
+        rtc.call_join_blocked_rooms.clear();
+        Arc::make_mut(&mut app.room_members).insert(
+            "!room:hs".to_owned(),
+            Arc::new(RoomMembersSnapshot {
+                local_power_level: -1,
+                call_member_level: 0,
+                call_member_explicit: true,
+                ..Default::default()
+            }),
+        );
+        assert!(!can_local_join_call_in_room(&app, &rtc, "!room:hs"));
+
+        // PL restored >= call.member -> allowed again.
+        Arc::make_mut(&mut app.room_members).insert(
+            "!room:hs".to_owned(),
+            Arc::new(RoomMembersSnapshot {
+                local_power_level: 0,
+                call_member_level: 0,
+                call_member_explicit: true,
+                ..Default::default()
+            }),
+        );
+        assert!(can_local_join_call_in_room(&app, &rtc, "!room:hs"));
+
+        // Room v12+ creator is always permitted.
+        Arc::make_mut(&mut app.room_members).insert(
+            "!room:hs".to_owned(),
+            Arc::new(RoomMembersSnapshot {
+                local_power_level: PRIVILEGED_CREATOR_POWER_LEVEL,
+                call_member_level: 100,
+                call_member_explicit: true,
+                ..Default::default()
+            }),
+        );
+        assert!(can_local_join_call_in_room(&app, &rtc, "!room:hs"));
     }
 }

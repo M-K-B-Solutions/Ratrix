@@ -20,7 +20,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use ratrix_core::{MatrixBackend, MatrixSdkBackend, RoomDraft, SplitMediaCache};
+use ratrix_core::{
+    LocalCallModerationUpdate, MatrixBackend, MatrixSdkBackend, RoomDraft, SplitMediaCache,
+};
 use ratrix_media::{
     decode_soundboard_audio, start_platform_audio_device_watcher, AudioDeviceDirection,
     AudioDeviceWatcherHandle, GlobalPttSession, HardwareCapabilities, PttEvent,
@@ -30,8 +32,9 @@ use ratrix_rtc::{
     create_rtc_bridge, probe_livekit_runtime_encoders, run_rtc_actor, sender_audio_key,
     validate_mic_input_gain, validate_soundboard_volume, AudioDeviceSelection, AudioTrackRole,
     CpalAudioDevice, LiveKitTransport, MatrixSdkSignalling, NoopPttBackend, ReqwestJwtExchanger,
-    RtcActorOptions, RtcCommand, RtcError, RtcEvent, RtcUiBridge, SoundboardPlaybackHandle,
-    SoundboardReverseTap, VoiceGate, VoiceInputMode, DEFAULT_MIC_INPUT_GAIN,
+    RtcActorOptions, RtcCommand, RtcError, RtcEvent, RtcRoomModerationEvent, RtcUiBridge,
+    SoundboardPlaybackHandle, SoundboardReverseTap, VoiceGate, VoiceInputMode,
+    DEFAULT_MIC_INPUT_GAIN,
 };
 use ratrix_ui::{
     create_rtc_view_bridge, create_ui_video_slot, rtc_bridge::UiAudioStreamKind, RtcViewBridge,
@@ -131,6 +134,7 @@ pub fn start_rtc_host(
     media_cache: Arc<SplitMediaCache>,
     draft_watch_rx: tokio::sync::watch::Receiver<BTreeMap<String, RoomDraft>>,
     tray_watch_rx: tokio::sync::watch::Receiver<bool>,
+    call_mod_rx: flume::Receiver<LocalCallModerationUpdate>,
 ) -> (RtcViewBridge, UiRtcState, JoinHandle<()>) {
     // P01 T1-1: the libwebrtc runtime encoder probe (CUDA/NVENC/VA-API) is deferred to the first
     // call/screenshare/encoder-settings use; startup only logs the OS hardware probe result.
@@ -200,6 +204,7 @@ pub fn start_rtc_host(
         media_cache,
         draft_watch_rx,
         tray_watch_rx,
+        call_mod_rx,
     ));
 
     (view_bridge, initial_ui_state, handle)
@@ -218,6 +223,7 @@ async fn run_rtc_host_loop(
     media_cache: Arc<SplitMediaCache>,
     mut draft_watch_rx: tokio::sync::watch::Receiver<BTreeMap<String, RoomDraft>>,
     mut tray_watch_rx: tokio::sync::watch::Receiver<bool>,
+    call_mod_rx: flume::Receiver<LocalCallModerationUpdate>,
 ) {
     let (rtc_bridge, rtc_endpoints) = create_rtc_bridge();
     let selection = Arc::new(StdMutex::new(CaptureSelectionState::default()));
@@ -318,6 +324,8 @@ async fn run_rtc_host_loop(
     let mut volume_prefs_flush_deadline: Option<tokio::time::Instant> = None;
     let mut draft_watch_closed = false;
     let mut tray_watch_closed = false;
+    let mut call_mod_rx_closed = false;
+    let mut cached_room_power_levels: HashMap<String, (i64, i64, i64)> = HashMap::new();
 
     let mut audio_device_watch_state = AudioDeviceWatchState::from_devices(
         &hardware_caps.audio_inputs,
@@ -404,7 +412,21 @@ async fn run_rtc_host_loop(
                                 overrides: prefs.rtc_volume_overrides(),
                             });
                         }
-                        rtc_bridge.send(RtcCommand::JoinCall { room_id });
+                        rtc_bridge.send(RtcCommand::JoinCall {
+                            room_id: room_id.clone(),
+                        });
+                        if let Some(&(local_power_level, events_default, call_member_level)) =
+                            cached_room_power_levels.get(&room_id)
+                        {
+                            rtc_bridge.send(RtcCommand::EnforceRoomModeration(
+                                RtcRoomModerationEvent::PowerLevelsUpdated {
+                                    room_id,
+                                    local_power_level,
+                                    events_default,
+                                    call_member_level,
+                                },
+                            ));
+                        }
                         sync_host_ptt_session(
                             prefs.voice_input_mode,
                             true,
@@ -431,7 +453,21 @@ async fn run_rtc_host_loop(
                                 overrides: prefs.rtc_volume_overrides(),
                             });
                         }
-                        rtc_bridge.send(RtcCommand::ForceJoinCall { room_id });
+                        rtc_bridge.send(RtcCommand::ForceJoinCall {
+                            room_id: room_id.clone(),
+                        });
+                        if let Some(&(local_power_level, events_default, call_member_level)) =
+                            cached_room_power_levels.get(&room_id)
+                        {
+                            rtc_bridge.send(RtcCommand::EnforceRoomModeration(
+                                RtcRoomModerationEvent::PowerLevelsUpdated {
+                                    room_id,
+                                    local_power_level,
+                                    events_default,
+                                    call_member_level,
+                                },
+                            ));
+                        }
                         sync_host_ptt_session(
                             prefs.voice_input_mode,
                             true,
@@ -1444,6 +1480,46 @@ async fn run_rtc_host_loop(
                         }
                     }
                     let _ = endpoints.evt_tx.try_send(RtcViewEvent::StateChanged(Arc::new(ui_state.clone())));
+                }
+            }
+            mod_res = call_mod_rx.recv_async(), if !call_mod_rx_closed => {
+                match mod_res {
+                    Ok(LocalCallModerationUpdate::MembershipRevoked {
+                        room_id,
+                        banned,
+                        reason,
+                    }) => {
+                        cached_room_power_levels.remove(&room_id);
+                        rtc_bridge.send(RtcCommand::EnforceRoomModeration(
+                            RtcRoomModerationEvent::MembershipRevoked {
+                                room_id,
+                                banned,
+                                reason,
+                            },
+                        ));
+                    }
+                    Ok(LocalCallModerationUpdate::PowerLevelsUpdated {
+                        room_id,
+                        local_power_level,
+                        events_default,
+                        call_member_level,
+                    }) => {
+                        cached_room_power_levels.insert(
+                            room_id.clone(),
+                            (local_power_level, events_default, call_member_level),
+                        );
+                        rtc_bridge.send(RtcCommand::EnforceRoomModeration(
+                            RtcRoomModerationEvent::PowerLevelsUpdated {
+                                room_id,
+                                local_power_level,
+                                events_default,
+                                call_member_level,
+                            },
+                        ));
+                    }
+                    Err(_) => {
+                        call_mod_rx_closed = true;
+                    }
                 }
             }
             meter_res = idle_meter_rx.recv_async() => {

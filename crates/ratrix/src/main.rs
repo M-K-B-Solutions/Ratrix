@@ -36,8 +36,8 @@ use std::{
 };
 
 use ratrix_core::{
-    create_bridge, run_core_actor_with_sinks, AppState, CoreCommand, MatrixSdkBackend,
-    SplitMediaCache,
+    create_bridge, run_core_actor_with_sinks_and_call_mod, AppState, CoreCommand,
+    LocalCallModerationUpdate, MatrixSdkBackend, SplitMediaCache,
 };
 use ratrix_media::{HardwareProbe, PlatformHardwareProbe};
 use ratrix_ui::{
@@ -309,14 +309,16 @@ fn main() {
     let matrix_backend = Arc::new(MatrixSdkBackend::new());
     let (draft_watch_tx, draft_watch_rx) = tokio::sync::watch::channel(initial_drafts.clone());
     let (tray_watch_tx, tray_watch_rx) = tokio::sync::watch::channel(initial_minimize_to_tray);
+    let (call_mod_tx, call_mod_rx) = flume::bounded::<LocalCallModerationUpdate>(128);
 
-    let actor_handle = bg_runtime.spawn(run_core_actor_with_sinks(
+    let actor_handle = bg_runtime.spawn(run_core_actor_with_sinks_and_call_mod(
         initial_state.clone(),
         Arc::clone(&matrix_backend),
         Arc::clone(&media_cache),
         worker_endpoints,
         Some(draft_watch_tx),
         Some(tray_watch_tx),
+        Some(call_mod_tx),
     ));
     if !initial_drafts.is_empty() {
         ui_bridge.send(CoreCommand::HydrateRoomDrafts {
@@ -335,6 +337,7 @@ fn main() {
         media_cache,
         draft_watch_rx,
         tray_watch_rx,
+        call_mod_rx,
     );
 
     if let Some(restore_cmd) = bootstrap.startup_restore {

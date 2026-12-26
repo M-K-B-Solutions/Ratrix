@@ -146,7 +146,7 @@ pub const SPACE_CHILD_PERMISSION_ROW: PowerLevelRowSpec = PowerLevelRowSpec {
 pub const CALL_MEMBER_PERMISSION_ROW: PowerLevelRowSpec = PowerLevelRowSpec {
     target: PowerLevelRowTarget::CallMember,
     label: "Start / Join Voice Calls",
-    key_hint: "m.call.member + org.matrix.msc3401.call.member",
+    key_hint: "m.call.member + org.matrix.msc3401.call.member + m.rtc.member",
 };
 
 /// Preset power-level choices matching Element Web (`Default (0)`, `Moderator (50)`, `Admin (100)`).

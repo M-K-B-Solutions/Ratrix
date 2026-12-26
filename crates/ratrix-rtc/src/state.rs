@@ -28,6 +28,20 @@ pub const CALL_MOVED_TO_OTHER_DEVICE_NOTICE: &str = "Call moved to another devic
 pub const CALL_ACTIVE_ON_OTHER_DEVICE_WARNING: &str =
     "Your account is already in this call on another device.";
 
+/// Inline notice surfaced when a moderator mutes the local user via Matrix power levels mid-call.
+pub const CALL_MUTED_BY_MODERATOR_NOTICE: &str =
+    "You have been muted in this call by a room moderator.";
+
+/// Inline notice surfaced when the local user's PL drops below `call.member` mid-call.
+pub const CALL_DISCONNECTED_INSUFFICIENT_PL_NOTICE: &str =
+    "Disconnected from call: your room permissions no longer allow joining voice calls.";
+
+/// Inline notice surfaced when the local user attempts to join a call while `PL < call.member`.
+pub const CALL_JOIN_BLOCKED_INSUFFICIENT_PL_NOTICE: &str =
+    "Cannot join call: your room permissions do not allow joining voice calls.";
+
+const PRIVILEGED_CREATOR_POWER_LEVEL: i64 = i64::MAX;
+
 /// Pending confirmation payload when joining a call already active on another own device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallTakeoverPrompt {
@@ -113,8 +127,10 @@ pub struct RtcState {
     pub active_focus: Option<LivekitFocusSpec>,
     pub local_participant_id: Option<String>,
     pub mic_muted: bool,
+    pub mic_force_muted_by_room: bool,
     pub deafened: bool,
     pub mic_muted_before_deafen: Option<bool>,
+    pub call_join_blocked_rooms: BTreeSet<String>,
     pub voice_profile: VoiceProfile,
     pub voice_input_mode: VoiceInputMode,
     pub ptt_pressed: bool,
@@ -142,8 +158,10 @@ impl RtcState {
             active_focus: None,
             local_participant_id: None,
             mic_muted: false,
+            mic_force_muted_by_room: false,
             deafened: false,
             mic_muted_before_deafen: None,
+            call_join_blocked_rooms: BTreeSet::new(),
             voice_profile: VoiceProfile::default(),
             voice_input_mode: VoiceInputMode::default(),
             ptt_pressed: false,
@@ -229,6 +247,20 @@ impl RtcState {
                 RtcReduceOutcome::with_effect(true, RtcEffect::LeaveRoomCall)
             }
             RtcCommand::SetMicMuted(muted) => {
+                if !muted && self.mic_force_muted_by_room {
+                    // Unmute is locked by room power levels until moderator restores PL >= events_default.
+                    if !self.mic_muted {
+                        self.mic_muted = true;
+                        return RtcReduceOutcome::with_effect(
+                            true,
+                            RtcEffect::ApplyLocalMuteDeafen {
+                                mic_muted: true,
+                                deafened: self.deafened,
+                            },
+                        );
+                    }
+                    return RtcReduceOutcome::noop();
+                }
                 if !muted && self.deafened {
                     self.mic_muted = false;
                     self.deafened = false;
@@ -268,7 +300,12 @@ impl RtcState {
                     self.ptt_pressed = false;
                 } else {
                     self.deafened = false;
-                    self.mic_muted = self.mic_muted_before_deafen.take().unwrap_or(false);
+                    self.mic_muted = if self.mic_force_muted_by_room {
+                        self.mic_muted_before_deafen = None;
+                        true
+                    } else {
+                        self.mic_muted_before_deafen.take().unwrap_or(false)
+                    };
                 }
                 RtcReduceOutcome {
                     state_changed: true,
@@ -330,6 +367,9 @@ impl RtcState {
                 }
             }
             RtcCommand::SetPttPressed(pressed) => {
+                if pressed && self.mic_force_muted_by_room {
+                    return RtcReduceOutcome::noop();
+                }
                 if self.ptt_pressed == pressed {
                     return RtcReduceOutcome::noop();
                 }
@@ -601,6 +641,7 @@ impl RtcState {
                 self.update_hardware_capabilities(hardware);
                 RtcReduceOutcome::noop()
             }
+            RtcCommand::EnforceRoomModeration(ev) => self.reduce_room_moderation(ev),
             RtcCommand::Shutdown => {
                 self.call_notice = None;
                 self.pending_takeover_prompt = None;
@@ -948,6 +989,10 @@ impl RtcState {
         if trimmed.is_empty() {
             return self.fail_validation("join_call", "room_id must not be empty");
         }
+        if self.call_join_blocked_rooms.contains(trimmed) {
+            self.call_notice = Some(CALL_JOIN_BLOCKED_INSUFFICIENT_PL_NOTICE.to_owned());
+            return self.fail_validation("join_call", CALL_JOIN_BLOCKED_INSUFFICIENT_PL_NOTICE);
+        }
         if self.connection.is_active() {
             if self.active_room_id.as_deref() == Some(trimmed) {
                 return RtcReduceOutcome::noop();
@@ -1209,11 +1254,154 @@ impl RtcState {
         self.telemetry.encoder_implementation = None;
     }
 
+    fn reduce_room_moderation(
+        &mut self,
+        event: crate::protocol::RtcRoomModerationEvent,
+    ) -> RtcReduceOutcome {
+        use crate::protocol::RtcRoomModerationEvent;
+
+        match event {
+            RtcRoomModerationEvent::MembershipRevoked {
+                room_id,
+                banned,
+                reason,
+            } => {
+                let trimmed = room_id.trim();
+                if trimmed.is_empty() {
+                    return RtcReduceOutcome::noop();
+                }
+                let blocked_changed = self.call_join_blocked_rooms.remove(trimmed);
+                let in_target_call =
+                    self.connection.is_active() && self.active_room_id.as_deref() == Some(trimmed);
+                if !in_target_call {
+                    return if blocked_changed {
+                        RtcReduceOutcome::changed()
+                    } else {
+                        RtcReduceOutcome::noop()
+                    };
+                }
+                let base = if banned {
+                    "Disconnected from call: you were banned from this room."
+                } else {
+                    "Disconnected from call: you were removed from this room."
+                };
+                let notice = match reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(r) => format!("{base} ({r})"),
+                    None => base.to_owned(),
+                };
+                self.reset_to_idle();
+                self.call_notice = Some(notice.clone());
+                RtcReduceOutcome::with_effect(
+                    true,
+                    RtcEffect::ForceDisconnectCall {
+                        room_id: trimmed.to_owned(),
+                        notice,
+                    },
+                )
+            }
+            RtcRoomModerationEvent::PowerLevelsUpdated {
+                room_id,
+                local_power_level,
+                events_default,
+                call_member_level,
+            } => {
+                let trimmed = room_id.trim();
+                if trimmed.is_empty() {
+                    return RtcReduceOutcome::noop();
+                }
+                let is_creator = local_power_level == PRIVILEGED_CREATOR_POWER_LEVEL;
+                let can_be_in_call = is_creator || local_power_level >= call_member_level;
+                let can_speak = is_creator || local_power_level >= events_default;
+
+                let mut state_changed = if !can_be_in_call {
+                    self.call_join_blocked_rooms.insert(trimmed.to_owned())
+                } else {
+                    self.call_join_blocked_rooms.remove(trimmed)
+                };
+
+                let in_target_call =
+                    self.connection.is_active() && self.active_room_id.as_deref() == Some(trimmed);
+                if !in_target_call {
+                    if can_be_in_call
+                        && self.call_notice.as_deref()
+                            == Some(CALL_JOIN_BLOCKED_INSUFFICIENT_PL_NOTICE)
+                    {
+                        self.call_notice = None;
+                        state_changed = true;
+                    }
+                    return if state_changed {
+                        RtcReduceOutcome::changed()
+                    } else {
+                        RtcReduceOutcome::noop()
+                    };
+                }
+
+                if !can_be_in_call {
+                    let notice = CALL_DISCONNECTED_INSUFFICIENT_PL_NOTICE.to_owned();
+                    self.reset_to_idle();
+                    self.call_notice = Some(notice.clone());
+                    return RtcReduceOutcome::with_effect(
+                        true,
+                        RtcEffect::ForceDisconnectCall {
+                            room_id: trimmed.to_owned(),
+                            notice,
+                        },
+                    );
+                }
+
+                if !can_speak {
+                    let newly_locked = !self.mic_force_muted_by_room;
+                    let mic_changed = !self.mic_muted;
+                    let ptt_changed = self.ptt_pressed;
+                    self.mic_force_muted_by_room = true;
+                    self.mic_muted = true;
+                    self.ptt_pressed = false;
+                    if newly_locked {
+                        self.call_notice = Some(CALL_MUTED_BY_MODERATOR_NOTICE.to_owned());
+                    }
+                    let mut effects = Vec::new();
+                    if newly_locked || mic_changed {
+                        effects.push(RtcEffect::ApplyLocalMuteDeafen {
+                            mic_muted: true,
+                            deafened: self.deafened,
+                        });
+                    }
+                    if ptt_changed {
+                        effects.push(RtcEffect::SetPttGate { pressed: false });
+                    }
+                    if state_changed || newly_locked || mic_changed || ptt_changed {
+                        return RtcReduceOutcome {
+                            state_changed: true,
+                            effects,
+                            edge_events: Vec::new(),
+                        };
+                    }
+                    return RtcReduceOutcome::noop();
+                }
+
+                // PL recovered (`can_be_in_call && can_speak`): unlock unmute controls.
+                if self.mic_force_muted_by_room {
+                    self.mic_force_muted_by_room = false;
+                    if self.call_notice.as_deref() == Some(CALL_MUTED_BY_MODERATOR_NOTICE) {
+                        self.call_notice = None;
+                    }
+                    state_changed = true;
+                }
+                if state_changed {
+                    RtcReduceOutcome::changed()
+                } else {
+                    RtcReduceOutcome::noop()
+                }
+            }
+        }
+    }
+
     fn reset_to_idle(&mut self) {
         self.connection = CallConnectionState::Idle;
         self.active_room_id = None;
         self.active_focus = None;
         self.local_participant_id = None;
+        self.mic_force_muted_by_room = false;
         self.ptt_pressed = false;
         self.active_screenshare = None;
         self.local_screenshare_audio_active = false;
@@ -1904,5 +2092,167 @@ mod tests {
             [RtcEffect::StartOrUpdateScreenshare { restart: true, .. }]
         ));
         assert!(!state.local_screenshare_audio_active);
+    }
+
+    #[test]
+    fn mid_call_enforcement_leave_ban_pl_drop_force_mute_and_recovery() {
+        use crate::protocol::RtcRoomModerationEvent;
+
+        let connect_to = |state: &mut RtcState, room_id: &str| {
+            let _ = state.reduce_command(RtcCommand::JoinCall {
+                room_id: room_id.to_owned(),
+            });
+            state.reduce_internal_event(RtcInternalEvent::TransportConnected {
+                room_id: room_id.to_owned(),
+                local_participant_id: "p-local".to_owned(),
+                e2ee_status: CallE2eeStatus::Unencrypted,
+            });
+            assert_eq!(state.connection, CallConnectionState::Connected);
+        };
+
+        // 1. Leave (kick) mid-call -> immediate disconnect + inline notice.
+        let mut s = test_state();
+        connect_to(&mut s, "!voice:hs");
+        let leave_out = s.reduce_command(RtcCommand::EnforceRoomModeration(
+            RtcRoomModerationEvent::MembershipRevoked {
+                room_id: "!voice:hs".to_owned(),
+                banned: false,
+                reason: Some("Disconnected from call".to_owned()),
+            },
+        ));
+        assert_eq!(s.connection, CallConnectionState::Idle);
+        assert!(s.call_notice.as_deref().unwrap_or("").contains("removed"));
+        assert!(matches!(
+            leave_out.effects.as_slice(),
+            [RtcEffect::ForceDisconnectCall { room_id, .. }] if room_id == "!voice:hs"
+        ));
+
+        // 2. Ban mid-call -> immediate disconnect + banned inline notice.
+        connect_to(&mut s, "!voice:hs");
+        let ban_out = s.reduce_command(RtcCommand::EnforceRoomModeration(
+            RtcRoomModerationEvent::MembershipRevoked {
+                room_id: "!voice:hs".to_owned(),
+                banned: true,
+                reason: None,
+            },
+        ));
+        assert_eq!(s.connection, CallConnectionState::Idle);
+        assert!(s.call_notice.as_deref().unwrap_or("").contains("banned"));
+        assert!(matches!(
+            ban_out.effects.as_slice(),
+            [RtcEffect::ForceDisconnectCall { room_id, .. }] if room_id == "!voice:hs"
+        ));
+
+        // 3. PL < call.member mid-call -> immediate disconnect + rejoin gated until PL restored.
+        connect_to(&mut s, "!chat:hs");
+        let drop_out = s.reduce_command(RtcCommand::EnforceRoomModeration(
+            RtcRoomModerationEvent::PowerLevelsUpdated {
+                room_id: "!chat:hs".to_owned(),
+                local_power_level: -1,
+                events_default: 0,
+                call_member_level: 0,
+            },
+        ));
+        assert_eq!(s.connection, CallConnectionState::Idle);
+        assert!(s.call_join_blocked_rooms.contains("!chat:hs"));
+        assert_eq!(
+            s.call_notice.as_deref(),
+            Some(CALL_DISCONNECTED_INSUFFICIENT_PL_NOTICE)
+        );
+        assert!(matches!(
+            drop_out.effects.as_slice(),
+            [RtcEffect::ForceDisconnectCall { room_id, .. }] if room_id == "!chat:hs"
+        ));
+
+        // Attempting to rejoin while PL < call.member is blocked.
+        let blocked_join = s.reduce_command(RtcCommand::JoinCall {
+            room_id: "!chat:hs".to_owned(),
+        });
+        assert_eq!(s.connection, CallConnectionState::Idle);
+        assert!(blocked_join.effects.is_empty());
+
+        // Restoring PL >= call.member unlocks rejoin.
+        let _ = s.reduce_command(RtcCommand::EnforceRoomModeration(
+            RtcRoomModerationEvent::PowerLevelsUpdated {
+                room_id: "!chat:hs".to_owned(),
+                local_power_level: 0,
+                events_default: 0,
+                call_member_level: 0,
+            },
+        ));
+        assert!(!s.call_join_blocked_rooms.contains("!chat:hs"));
+        connect_to(&mut s, "!chat:hs");
+
+        // 4. call.member <= PL < events_default -> stay connected, force-mute + lock unmute/PTT.
+        let _ = s.reduce_command(RtcCommand::SetPttPressed(true));
+        let mute_out = s.reduce_command(RtcCommand::EnforceRoomModeration(
+            RtcRoomModerationEvent::PowerLevelsUpdated {
+                room_id: "!chat:hs".to_owned(),
+                local_power_level: -1,
+                events_default: 0,
+                call_member_level: -1,
+            },
+        ));
+        assert_eq!(s.connection, CallConnectionState::Connected);
+        assert!(s.mic_force_muted_by_room);
+        assert!(s.mic_muted);
+        assert!(!s.ptt_pressed);
+        assert_eq!(
+            s.call_notice.as_deref(),
+            Some(CALL_MUTED_BY_MODERATOR_NOTICE)
+        );
+        assert!(mute_out.effects.contains(&RtcEffect::ApplyLocalMuteDeafen {
+            mic_muted: true,
+            deafened: false,
+        }));
+
+        // Unmute and PTT attempts are locked while force-muted.
+        let unmute_attempt = s.reduce_command(RtcCommand::SetMicMuted(false));
+        assert!(s.mic_muted);
+        assert!(unmute_attempt.effects.is_empty());
+        let ptt_attempt = s.reduce_command(RtcCommand::SetPttPressed(true));
+        assert!(!s.ptt_pressed);
+        assert!(ptt_attempt.effects.is_empty());
+
+        // Deafen -> undeafen keeps mic muted while force-muted.
+        let _ = s.reduce_command(RtcCommand::SetDeafened(true));
+        let _ = s.reduce_command(RtcCommand::SetDeafened(false));
+        assert!(!s.deafened);
+        assert!(s.mic_muted);
+
+        // 5. PL recovery (>= events_default) unlocks unmute controls.
+        let recover_out = s.reduce_command(RtcCommand::EnforceRoomModeration(
+            RtcRoomModerationEvent::PowerLevelsUpdated {
+                room_id: "!chat:hs".to_owned(),
+                local_power_level: 0,
+                events_default: 0,
+                call_member_level: -1,
+            },
+        ));
+        assert!(recover_out.state_changed);
+        assert!(!s.mic_force_muted_by_room);
+        assert!(s.call_notice.is_none());
+        let unmute_ok = s.reduce_command(RtcCommand::SetMicMuted(false));
+        assert!(!s.mic_muted);
+        assert_eq!(
+            unmute_ok.effects,
+            vec![RtcEffect::ApplyLocalMuteDeafen {
+                mic_muted: false,
+                deafened: false,
+            }]
+        );
+
+        // 6. Room v12+ creator (i64::MAX) is never force-muted or disconnected.
+        let creator_out = s.reduce_command(RtcCommand::EnforceRoomModeration(
+            RtcRoomModerationEvent::PowerLevelsUpdated {
+                room_id: "!chat:hs".to_owned(),
+                local_power_level: PRIVILEGED_CREATOR_POWER_LEVEL,
+                events_default: 100,
+                call_member_level: 100,
+            },
+        ));
+        assert!(!creator_out.state_changed);
+        assert_eq!(s.connection, CallConnectionState::Connected);
+        assert!(!s.mic_force_muted_by_room);
     }
 }

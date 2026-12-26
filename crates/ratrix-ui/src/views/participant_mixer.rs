@@ -4,6 +4,7 @@ use gpui::{
     div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent,
     MouseMoveEvent, SharedString, Window,
 };
+use ratrix_core::{RoomKind, RoomMembersSnapshot};
 use ratrix_theme::{palette, semantic, spacing, typography};
 
 use crate::{
@@ -15,7 +16,7 @@ use crate::{
     shell::RatrixShell,
     style::{
         mono_ghost_button, mono_hairline_h, mono_inline_audio_badge, mono_rgb,
-        mono_screenshare_audio_badge, mono_toggle_button, semantic_rgb,
+        mono_screenshare_audio_badge, mono_toggle_button, semantic_danger_button, semantic_rgb,
     },
     views::call_stage::{
         clamp_context_menu_position, resolve_remote_video_watch_action, CallParticipantBadge,
@@ -30,6 +31,64 @@ pub const PARTICIPANT_MIXER_SEGMENTS: usize = 20;
 pub const PARTICIPANT_MIXER_WIDTH: f32 = 344.0;
 pub const PARTICIPANT_MIXER_HEIGHT_VOICE_ONLY: f32 = 152.0;
 pub const PARTICIPANT_MIXER_HEIGHT_WITH_STREAM: f32 = 236.0;
+pub const PARTICIPANT_MIXER_MODERATION_EXTRA_HEIGHT: f32 = 58.0;
+
+/// Permission-gated voice call moderation capabilities for a specific remote participant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CallParticipantModerationPermissions {
+    pub can_disconnect: bool,
+    pub disconnect_uses_kick: bool,
+    pub can_mute_in_call: bool,
+    pub can_unmute_in_call: bool,
+}
+
+impl CallParticipantModerationPermissions {
+    #[inline]
+    pub const fn has_any(self) -> bool {
+        self.can_disconnect || self.can_mute_in_call || self.can_unmute_in_call
+    }
+}
+
+/// Resolves permission-gated call moderation actions for `target_user_id` strictly from
+/// `RoomMembersSnapshot`, enforcing Room v12+ creator immutability and hiding all controls
+/// when the local user lacks permission or the target cannot be verified in the snapshot.
+pub fn resolve_call_participant_moderation_permissions(
+    snapshot: Option<&RoomMembersSnapshot>,
+    local_user_id: Option<&str>,
+    target_user_id: &str,
+    is_voice_channel: bool,
+) -> CallParticipantModerationPermissions {
+    let (Some(snap), Some(local_uid)) = (snapshot, local_user_id) else {
+        return CallParticipantModerationPermissions::default();
+    };
+    let target_uid = target_user_id.trim();
+    if target_uid.is_empty() || local_uid == target_uid {
+        return CallParticipantModerationPermissions::default();
+    }
+    let Some(target) = snap.members.iter().find(|m| m.user_id == target_uid) else {
+        return CallParticipantModerationPermissions::default();
+    };
+    if target.is_privileged_creator() {
+        return CallParticipantModerationPermissions::default();
+    }
+
+    let disconnect_strategy =
+        snap.resolve_call_disconnect_strategy(Some(local_uid), target, is_voice_channel);
+    let can_disconnect = disconnect_strategy.is_some();
+    let disconnect_uses_kick = matches!(
+        disconnect_strategy,
+        Some(ratrix_core::CallDisconnectStrategy::KickFromVoiceChannel { .. })
+    );
+    let can_mute_in_call = snap.can_mute_in_call(Some(local_uid), target);
+    let can_unmute_in_call = !can_mute_in_call && snap.can_unmute_member(Some(local_uid), target);
+
+    CallParticipantModerationPermissions {
+        can_disconnect,
+        disconnect_uses_kick,
+        can_mute_in_call,
+        can_unmute_in_call,
+    }
+}
 
 /// Transient state for the floating per-user Volume Mixer popover.
 #[derive(Debug, Clone, PartialEq)]
@@ -522,11 +581,34 @@ pub fn render_participant_volume_mixer_popover(
         return None;
     }
 
+    let active_call_room_id = rtc.active_room_id.clone();
+    let is_voice_channel = active_call_room_id.as_deref().is_some_and(|rid| {
+        shell
+            .state()
+            .rooms
+            .iter()
+            .find(|r| r.id == rid)
+            .is_some_and(|r| r.kind == RoomKind::Voice)
+    });
+    let room_members_snap = active_call_room_id
+        .as_deref()
+        .and_then(|rid| shell.state().room_members_for(rid));
+    let mod_perms = resolve_call_participant_moderation_permissions(
+        room_members_snap,
+        own_user_id,
+        &participant.user_id,
+        is_voice_channel,
+    );
+
     let show_stream = should_show_screenshare_audio_row(participant);
-    let popover_h = if show_stream {
+    let popover_h = (if show_stream {
         PARTICIPANT_MIXER_HEIGHT_WITH_STREAM
     } else {
         PARTICIPANT_MIXER_HEIGHT_VOICE_ONLY
+    }) + if mod_perms.has_any() {
+        PARTICIPANT_MIXER_MODERATION_EXTRA_HEIGHT
+    } else {
+        0.0
     };
     let (raw_x, raw_y) = popover.anchor_pos;
     let viewport = window.viewport_size();
@@ -700,6 +782,106 @@ pub fn render_participant_volume_mixer_popover(
                             .child(voice_row)
                             .when_some(stream_row, |body, row| {
                                 body.child(mono_hairline_h()).child(row)
+                            })
+                            .when(mod_perms.has_any(), |body| {
+                                let room_for_mute = active_call_room_id.clone().unwrap_or_default();
+                                let room_for_disc = room_for_mute.clone();
+                                let uid_for_mute = participant.user_id.clone();
+                                let uid_for_disc = participant.user_id.clone();
+                                body.child(mono_hairline_h()).child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(spacing::SPACE_1))
+                                        .child(
+                                            div()
+                                                .font_family(typography::FONT_TABULAR_MONO)
+                                                .text_size(px(typography::TEXT_2XS))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                                .child("CALL MODERATION"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(spacing::SPACE_2))
+                                                .when(mod_perms.can_mute_in_call, |row| {
+                                                    let rid = room_for_mute.clone();
+                                                    let uid = uid_for_mute.clone();
+                                                    row.child(
+                                                        mono_ghost_button(
+                                                            "pop-mix-mod-mute-btn",
+                                                            "[MUTE IN CALL]",
+                                                        )
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .text_color(semantic_rgb(semantic::WARN_FG))
+                                                        .border_1()
+                                                        .border_color(semantic_rgb(
+                                                            semantic::WARN_BORDER,
+                                                        ))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.mute_call_participant(
+                                                                    rid.clone(),
+                                                                    uid.clone(),
+                                                                    true,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                })
+                                                .when(mod_perms.can_unmute_in_call, |row| {
+                                                    let rid = room_for_mute.clone();
+                                                    let uid = uid_for_mute.clone();
+                                                    row.child(
+                                                        mono_ghost_button(
+                                                            "pop-mix-mod-unmute-btn",
+                                                            "[UNMUTE IN CALL]",
+                                                        )
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.mute_call_participant(
+                                                                    rid.clone(),
+                                                                    uid.clone(),
+                                                                    false,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                })
+                                                .when(mod_perms.can_disconnect, |row| {
+                                                    let rid = room_for_disc.clone();
+                                                    let uid = uid_for_disc.clone();
+                                                    row.child(
+                                                        semantic_danger_button(
+                                                            "pop-mix-mod-disconnect-btn",
+                                                            "[DISCONNECT]",
+                                                            true,
+                                                        )
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.disconnect_call_participant(
+                                                                    rid.clone(),
+                                                                    uid.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                }),
+                                        ),
+                                )
                             }),
                     ),
             )
@@ -1414,5 +1596,141 @@ mod tests {
         let mut local_sharing = remote_watching;
         local_sharing.is_local = true;
         assert!(!sidebar_participant_status_badges(&local_sharing).watch_action);
+    }
+
+    #[test]
+    fn participant_menu_moderation_gating_enforces_pl_and_creator_immutability() {
+        use ratrix_core::{
+            RoomMemberItem, RoomMemberMembership, RoomMemberRole, PRIVILEGED_CREATOR_POWER_LEVEL,
+        };
+
+        let regular = RoomMemberItem {
+            user_id: "@bob:hs".to_owned(),
+            display_name: "Bob".to_owned(),
+            avatar_url: None,
+            membership: RoomMemberMembership::Joined,
+            power_level: 0,
+            role: RoomMemberRole::Member,
+        };
+        let muted_regular = RoomMemberItem {
+            user_id: "@muted:hs".to_owned(),
+            display_name: "Muted".to_owned(),
+            avatar_url: None,
+            membership: RoomMemberMembership::Joined,
+            power_level: -1,
+            role: RoomMemberRole::Member,
+        };
+        let creator = RoomMemberItem {
+            user_id: "@creator:hs".to_owned(),
+            display_name: "Creator".to_owned(),
+            avatar_url: None,
+            membership: RoomMemberMembership::Joined,
+            power_level: PRIVILEGED_CREATOR_POWER_LEVEL,
+            role: RoomMemberRole::Admin,
+        };
+
+        // Missing snapshot -> hidden.
+        assert!(!resolve_call_participant_moderation_permissions(
+            None,
+            Some("@admin:hs"),
+            "@bob:hs",
+            true
+        )
+        .has_any());
+
+        // Regular member -> hidden.
+        let regular_snap = RoomMembersSnapshot {
+            members: vec![regular.clone(), creator.clone()],
+            local_power_level: 0,
+            kick_level: 50,
+            power_levels_event_level: 100,
+            call_member_level: 0,
+            call_member_explicit: true,
+            ..Default::default()
+        };
+        assert!(!resolve_call_participant_moderation_permissions(
+            Some(&regular_snap),
+            Some("@alice:hs"),
+            "@bob:hs",
+            true
+        )
+        .has_any());
+
+        // Voice-channel mod (can_kick, cannot change PL) -> disconnect via kick only.
+        let mod_snap = RoomMembersSnapshot {
+            members: vec![regular.clone(), creator.clone()],
+            local_power_level: 50,
+            kick_level: 50,
+            power_levels_event_level: 100,
+            call_member_level: 0,
+            call_member_explicit: true,
+            ..Default::default()
+        };
+        let mod_voice = resolve_call_participant_moderation_permissions(
+            Some(&mod_snap),
+            Some("@mod:hs"),
+            "@bob:hs",
+            true,
+        );
+        assert!(mod_voice.can_disconnect);
+        assert!(mod_voice.disconnect_uses_kick);
+        assert!(!mod_voice.can_mute_in_call);
+        // In a text room, that same mod gets zero controls (no text-room kick, no PL edit).
+        assert!(!resolve_call_participant_moderation_permissions(
+            Some(&mod_snap),
+            Some("@mod:hs"),
+            "@bob:hs",
+            false
+        )
+        .has_any());
+
+        // Admin in text room -> disconnect via PL drop + mute in call; muted target shows unmute.
+        let admin_snap = RoomMembersSnapshot {
+            members: vec![regular.clone(), muted_regular.clone(), creator.clone()],
+            local_power_level: 100,
+            kick_level: 50,
+            power_levels_event_level: 100,
+            events_default: 0,
+            users_default: 0,
+            call_member_level: -1,
+            call_member_explicit: true,
+            ..Default::default()
+        };
+        let admin_text = resolve_call_participant_moderation_permissions(
+            Some(&admin_snap),
+            Some("@admin:hs"),
+            "@bob:hs",
+            false,
+        );
+        assert!(admin_text.can_disconnect);
+        assert!(!admin_text.disconnect_uses_kick);
+        assert!(admin_text.can_mute_in_call);
+        assert!(!admin_text.can_unmute_in_call);
+
+        let admin_muted = resolve_call_participant_moderation_permissions(
+            Some(&admin_snap),
+            Some("@admin:hs"),
+            "@muted:hs",
+            false,
+        );
+        assert!(admin_muted.can_disconnect);
+        assert!(!admin_muted.can_mute_in_call);
+        assert!(admin_muted.can_unmute_in_call);
+
+        // Room v12+ creator target -> completely hidden even for PL 100 admin.
+        assert!(!resolve_call_participant_moderation_permissions(
+            Some(&admin_snap),
+            Some("@admin:hs"),
+            "@creator:hs",
+            true
+        )
+        .has_any());
+        assert!(!resolve_call_participant_moderation_permissions(
+            Some(&admin_snap),
+            Some("@admin:hs"),
+            "@creator:hs",
+            false
+        )
+        .has_any());
     }
 }

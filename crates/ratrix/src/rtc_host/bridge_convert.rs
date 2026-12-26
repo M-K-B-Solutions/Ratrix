@@ -33,7 +33,9 @@ pub(super) fn merge_core_rtc_state(
     ui.active_room_id = core.active_room_id.clone();
     ui.local_participant_id = core.local_participant_id.clone();
     ui.mic_muted = core.mic_muted;
+    ui.mic_force_muted_by_room = core.mic_force_muted_by_room;
     ui.deafened = core.deafened;
+    ui.call_join_blocked_rooms = core.call_join_blocked_rooms.clone();
     ui.voice_profile = from_voice_profile(core.voice_profile);
     ui.voice_input_mode = from_voice_input_mode(core.voice_input_mode);
     if let UiVoiceInputMode::VoiceActivity {
