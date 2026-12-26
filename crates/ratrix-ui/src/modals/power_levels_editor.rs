@@ -197,14 +197,14 @@ impl PowerLevelsEditorState {
     }
 
     /// Hydrates from a fresh authoritative `RoomPowerLevelsPolicy` snapshot.
-    /// Preserves unsaved local draft edits while `dirty` is true.
+    /// Preserves unsaved local draft edits while `dirty` is true, and preserves an
+    /// active inline `[CUSTOM]` input across background syncs even before the row is dirty.
     pub fn hydrate_from_policy(&mut self, policy: &RoomPowerLevelsPolicy) {
         self.baseline = policy.clone();
         if !self.hydrated || !self.dirty {
             self.draft = policy.to_update(self.is_space);
             self.hydrated = true;
             self.dirty = false;
-            self.editing_custom_target = None;
             self.notice = None;
         }
     }
@@ -998,5 +998,66 @@ mod tests {
         editor.revert_to_baseline();
         assert!(!editor.dirty);
         assert_eq!(editor.draft.invite, 50);
+    }
+
+    #[test]
+    fn power_levels_editor_keeps_custom_input_open_across_background_hydration() {
+        let mut editor = PowerLevelsEditorState::new(false);
+        let initial = RoomPowerLevelsPolicy::default();
+        editor.hydrate_from_policy(&initial);
+        assert!(!editor.dirty);
+
+        // User clicks [CUSTOM] on Kick row without modifying any value yet (editor remains clean).
+        editor.editing_custom_target = Some(PowerLevelRowTarget::Kick);
+        assert!(!editor.dirty);
+
+        // Repeated background hydrations with identical policy must not close the active input.
+        editor.hydrate_from_policy(&initial);
+        assert_eq!(
+            editor.editing_custom_target,
+            Some(PowerLevelRowTarget::Kick)
+        );
+        assert!(!editor.dirty);
+
+        // Background hydration with an updated remote policy still keeps the custom input open
+        // while refreshing baseline/draft values.
+        let updated = RoomPowerLevelsPolicy {
+            invite: 25,
+            ..RoomPowerLevelsPolicy::default()
+        };
+        editor.hydrate_from_policy(&updated);
+        assert_eq!(
+            editor.editing_custom_target,
+            Some(PowerLevelRowTarget::Kick)
+        );
+        assert_eq!(editor.draft.invite, 25);
+
+        // Invalid or above-own-PL custom values fail with an inline error and keep the input open.
+        assert!(editor
+            .apply_custom_value(PowerLevelRowTarget::Kick, "abc", 50)
+            .is_err());
+        assert!(editor.error.is_some());
+        assert_eq!(
+            editor.editing_custom_target,
+            Some(PowerLevelRowTarget::Kick)
+        );
+
+        assert!(editor
+            .apply_custom_value(PowerLevelRowTarget::Kick, "100", 50)
+            .is_err());
+        assert!(editor.error.is_some());
+        assert_eq!(
+            editor.editing_custom_target,
+            Some(PowerLevelRowTarget::Kick)
+        );
+
+        // Applying a valid custom integer succeeds, marks dirty, clears error, and closes input.
+        assert!(editor
+            .apply_custom_value(PowerLevelRowTarget::Kick, "25", 50)
+            .is_ok());
+        assert!(editor.dirty);
+        assert!(editor.error.is_none());
+        assert_eq!(editor.editing_custom_target, None);
+        assert_eq!(editor.draft_value(PowerLevelRowTarget::Kick), 25);
     }
 }

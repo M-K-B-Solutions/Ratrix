@@ -4604,4 +4604,33 @@ mod tests {
         assert!(!form.server_acl_dirty);
         assert!(form.server_acl_error.is_none());
     }
+
+    #[test]
+    fn space_settings_hydrate_preserves_open_custom_power_level_input() {
+        let mut form = SpaceSettingsFormState::default();
+        let snap = make_snapshot("!ops:hs", true, true, false);
+        form.open_for_space(
+            "!ops:hs".to_owned(),
+            SpaceSettingsTab::Permissions,
+            None,
+            "",
+            Some(&snap),
+        );
+        form.power_levels_editor.editing_custom_target = Some(
+            crate::modals::power_levels_editor::PowerLevelRowTarget::StateEvent("m.space.child"),
+        );
+        assert!(!form.power_levels_editor.dirty);
+
+        // Simulate repeated background state sync hydration while clean.
+        form.hydrate_from_snapshot(&snap);
+        form.hydrate_from_snapshot(&snap);
+        assert_eq!(
+            form.power_levels_editor.editing_custom_target,
+            Some(
+                crate::modals::power_levels_editor::PowerLevelRowTarget::StateEvent(
+                    "m.space.child",
+                )
+            )
+        );
+    }
 }

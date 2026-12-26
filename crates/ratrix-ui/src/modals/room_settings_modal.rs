@@ -3035,4 +3035,23 @@ mod tests {
         assert!(form.history_visibility_notice.is_none());
         assert!(form.guest_access_notice.is_none());
     }
+
+    #[test]
+    fn room_settings_hydrate_preserves_open_custom_power_level_input() {
+        let mut form = RoomSettingsFormState::default();
+        let snap = sample_snapshot("!r1:matrix.org");
+        form.open_for_room("!r1:matrix.org".to_owned(), None, Some(&snap), &[]);
+        form.active_tab = RoomSettingsTab::Permissions;
+        form.power_levels_editor.editing_custom_target =
+            Some(crate::modals::power_levels_editor::PowerLevelRowTarget::Invite);
+        assert!(!form.power_levels_editor.dirty);
+
+        // Simulate repeated background state sync hydration while clean.
+        form.hydrate_from_snapshot(&snap, "");
+        form.hydrate_from_snapshot(&snap, "");
+        assert_eq!(
+            form.power_levels_editor.editing_custom_target,
+            Some(crate::modals::power_levels_editor::PowerLevelRowTarget::Invite)
+        );
+    }
 }

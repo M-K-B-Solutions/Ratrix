@@ -2123,6 +2123,26 @@ impl RatrixShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let already_open = match owner {
+            PowerLevelsEditorOwner::RoomSettings => {
+                self.room_settings_form
+                    .logic
+                    .power_levels_editor
+                    .editing_custom_target
+                    == Some(target)
+            }
+            PowerLevelsEditorOwner::SpaceSettings => {
+                self.space_settings_form
+                    .logic
+                    .power_levels_editor
+                    .editing_custom_target
+                    == Some(target)
+            }
+        };
+        if already_open {
+            self.cancel_power_levels_custom_input(owner, cx);
+            return;
+        }
         let text = current_value.to_string();
         match owner {
             PowerLevelsEditorOwner::RoomSettings => {
@@ -2819,6 +2839,28 @@ impl RatrixShell {
         if self.rtc_state.pending_takeover_prompt.is_some() {
             self.cancel_takeover_call(cx);
             self.restore_workspace_focus(window, cx);
+            return;
+        }
+        if self.active_modal == Some(ActiveModal::RoomSettings)
+            && self
+                .room_settings_form
+                .logic
+                .power_levels_editor
+                .editing_custom_target
+                .is_some()
+        {
+            self.cancel_power_levels_custom_input(PowerLevelsEditorOwner::RoomSettings, cx);
+            return;
+        }
+        if self.active_modal == Some(ActiveModal::SpaceSettings)
+            && self
+                .space_settings_form
+                .logic
+                .power_levels_editor
+                .editing_custom_target
+                .is_some()
+        {
+            self.cancel_power_levels_custom_input(PowerLevelsEditorOwner::SpaceSettings, cx);
             return;
         }
         let autocomplete_open = self
