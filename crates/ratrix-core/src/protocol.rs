@@ -14,12 +14,13 @@ use crate::{
     domain::{
         AccountDeviceItem, AccountProfileSnapshot, ActiveVerificationState, BulkRedactReport,
         DmPeerStatus, HomeserverAuthDiscovery, LayoutMode, PendingInvite, RecoveryState,
-        RecoveryStatusSnapshot, RedactedSecret, RoomAliasAction, RoomDraft, RoomItem,
-        RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot,
-        RoomPowerLevelsPolicyUpdate, RoomSearchResult, RoomSettingsSnapshot, SecretString,
-        SessionMeta, SpaceCascadeReport, SpaceChannelAccess, SpaceChannelKind, SpaceChildPreview,
-        SpaceItem, SpaceModerationAction, SpaceSettingsSnapshot, SyncLifecycle, TimelineEventItem,
-        TypingUser, UserSearchResult, VerificationSession,
+        RecoveryStatusSnapshot, RedactedSecret, RoomAliasAction, RoomDraft, RoomHistoryVisibility,
+        RoomItem, RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomNotificationMode,
+        RoomPinnedSnapshot, RoomPowerLevelsPolicyUpdate, RoomSearchResult, RoomServerAcl,
+        RoomSettingsSnapshot, SecretString, SessionMeta, SpaceCascadeReport, SpaceChannelAccess,
+        SpaceChannelKind, SpaceChildPreview, SpaceItem, SpaceModerationAction,
+        SpaceSettingsSnapshot, SyncLifecycle, TimelineEventItem, TypingUser, UserSearchResult,
+        VerificationSession,
     },
     image_pack::{ImagePack, ImagePackUsage},
     soundboard_pack::SoundboardPack,
@@ -165,6 +166,12 @@ pub enum CoreCommand {
         room_id: String,
         via: Vec<String>,
     },
+    KnockRoom {
+        room_id_or_alias: String,
+        via: Vec<String>,
+        reason: Option<String>,
+    },
+    DismissKnockPrompt,
     LeaveRoom {
         room_id: String,
     },
@@ -253,6 +260,20 @@ pub enum CoreCommand {
     UpdateRoomJoinRule {
         room_id: String,
         join_rule: RoomJoinRuleMode,
+    },
+    UpdateRoomHistoryVisibility {
+        room_id: String,
+        history_visibility: RoomHistoryVisibility,
+    },
+    UpdateRoomGuestAccess {
+        room_id: String,
+        guest_access: bool,
+    },
+    UpdateRoomServerAcl {
+        room_id: String,
+        allow: Vec<String>,
+        deny: Vec<String>,
+        allow_ip_literals: bool,
     },
     ManageRoomAlias {
         room_id: String,
@@ -579,6 +600,18 @@ pub enum BackendEvent {
     RoomEntered {
         room_id: String,
     },
+    RoomKnocked {
+        room_id: String,
+        target: String,
+    },
+    KnockedRoomsUpdated {
+        room_ids: BTreeSet<String>,
+    },
+    JoinRequiresKnock {
+        target: String,
+        via: Vec<String>,
+        message: String,
+    },
     RoomMembersUpdated {
         room_id: String,
         snapshot: RoomMembersSnapshot,
@@ -865,6 +898,11 @@ pub enum BackendEffect {
         room_id: String,
         via: Vec<String>,
     },
+    KnockRoom {
+        room_id_or_alias: String,
+        via: Vec<String>,
+        reason: Option<String>,
+    },
     LeaveRoom {
         room_id: String,
     },
@@ -954,6 +992,18 @@ pub enum BackendEffect {
     UpdateRoomJoinRule {
         room_id: String,
         join_rule: RoomJoinRuleMode,
+    },
+    UpdateRoomHistoryVisibility {
+        room_id: String,
+        history_visibility: RoomHistoryVisibility,
+    },
+    UpdateRoomGuestAccess {
+        room_id: String,
+        guest_access: bool,
+    },
+    UpdateRoomServerAcl {
+        room_id: String,
+        acl: RoomServerAcl,
     },
     ManageRoomAlias {
         room_id: String,

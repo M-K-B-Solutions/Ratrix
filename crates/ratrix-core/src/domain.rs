@@ -673,6 +673,8 @@ pub struct SpaceChildPreview {
     pub is_voice: bool,
     pub via: Vec<String>,
     pub member_count: Option<u64>,
+    #[serde(default)]
+    pub join_rule: Option<RoomJoinRuleMode>,
 }
 
 /// Active `m.space.child` entry surfaced in [`SpaceSettingsSnapshot`].
@@ -684,6 +686,10 @@ pub struct SpaceChildInfo {
     pub order: Option<String>,
     pub suggested: bool,
     pub via: Vec<String>,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Cached per-Space settings & child channel organization snapshot for Space Settings UI.
@@ -701,6 +707,28 @@ pub struct SpaceSettingsSnapshot {
     pub local_power_level: i64,
     #[serde(default)]
     pub power_levels: RoomPowerLevelsPolicy,
+    #[serde(default)]
+    pub join_rule: RoomJoinRuleMode,
+    #[serde(default)]
+    pub can_edit_join_rules: bool,
+    #[serde(default)]
+    pub history_visibility: RoomHistoryVisibility,
+    #[serde(default)]
+    pub can_edit_history_visibility: bool,
+    #[serde(default)]
+    pub guest_access: bool,
+    #[serde(default)]
+    pub can_edit_guest_access: bool,
+    #[serde(default)]
+    pub server_acl: Option<RoomServerAcl>,
+    #[serde(default)]
+    pub can_edit_server_acl: bool,
+    #[serde(default)]
+    pub room_version: Option<String>,
+    #[serde(default = "default_true")]
+    pub supports_knock: bool,
+    #[serde(default = "default_true")]
+    pub supports_knock_restricted: bool,
     pub children: Vec<SpaceChildInfo>,
     pub busy: bool,
     pub last_error: Option<String>,
@@ -1573,6 +1601,35 @@ pub fn sort_banned_members(members: &mut [BannedMemberItem]) {
     });
 }
 
+/// Cached pending join-request user entry (`m.room.member` with `membership == "knock"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnockedMemberItem {
+    pub user_id: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub reason: Option<String>,
+    pub power_level: i64,
+}
+
+/// Sorts pending knock requests deterministically by case-insensitive display name, then user ID.
+pub fn sort_knocked_members(members: &mut [KnockedMemberItem]) {
+    members.sort_by(|a, b| {
+        a.display_name
+            .to_lowercase()
+            .cmp(&b.display_name.to_lowercase())
+            .then_with(|| a.user_id.cmp(&b.user_id))
+    });
+}
+
+/// Prompt surfaced when joining a `knock` / `knock_restricted` room fails with `M_FORBIDDEN`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingKnockPrompt {
+    pub target: String,
+    #[serde(default)]
+    pub via: Vec<String>,
+    pub message: String,
+}
+
 /// Standard MatrixRTC MSC3401 call membership state event type.
 pub const CALL_MEMBER_MSC3401_EVENT_TYPE: &str = "org.matrix.msc3401.call.member";
 
@@ -1959,12 +2016,14 @@ pub fn collect_recent_redactable_event_ids(
     out
 }
 
-/// Cached room/space members list, banned users, and power-level thresholds for permission gating.
+/// Cached room/space members list, banned users, pending knock requests, and power-level thresholds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomMembersSnapshot {
     pub members: Vec<RoomMemberItem>,
     #[serde(default)]
     pub banned_members: Vec<BannedMemberItem>,
+    #[serde(default)]
+    pub knocked_members: Vec<KnockedMemberItem>,
     pub local_power_level: i64,
     pub invite_level: i64,
     pub kick_level: i64,
@@ -1988,6 +2047,7 @@ impl Default for RoomMembersSnapshot {
         Self {
             members: Vec::new(),
             banned_members: Vec::new(),
+            knocked_members: Vec::new(),
             local_power_level: 0,
             invite_level: 0,
             kick_level: 50,
@@ -2166,6 +2226,37 @@ impl RoomMembersSnapshot {
         )
     }
 
+    /// Returns `true` if the local user can approve a join request (sends `invite`, requires `can_invite`).
+    pub fn can_approve_knock(
+        &self,
+        local_user_id: Option<&str>,
+        target: &KnockedMemberItem,
+    ) -> bool {
+        local_user_id != Some(target.user_id.as_str()) && self.can_invite()
+    }
+
+    /// Returns `true` if the local user can deny a join request (sends `kick`, requires `can_kick`
+    /// and strictly higher power level than `target`).
+    pub fn can_deny_knock(&self, local_user_id: Option<&str>, target: &KnockedMemberItem) -> bool {
+        self.can_moderate_target_pl(
+            local_user_id,
+            &target.user_id,
+            target.power_level,
+            self.kick_level,
+        )
+    }
+
+    /// Returns `true` if the local user can ban a knocking user (requires `can_ban` and strictly
+    /// higher power level than `target`).
+    pub fn can_ban_knock(&self, local_user_id: Option<&str>, target: &KnockedMemberItem) -> bool {
+        self.can_moderate_target_pl(
+            local_user_id,
+            &target.user_id,
+            target.power_level,
+            self.ban_level,
+        )
+    }
+
     /// Returns `true` if the local user is allowed to edit `target`'s power level at all.
     ///
     /// - Requires `local_power_level >= power_levels_event_level`.
@@ -2236,13 +2327,309 @@ impl RoomMembersSnapshot {
 }
 
 /// Matrix room join rule mode exposed in the Room Settings modal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RoomJoinRuleMode {
+    #[default]
     Invite,
     Public,
-    Restricted { allow_space_id: String },
+    Restricted {
+        allow_space_id: String,
+    },
     Knock,
+    KnockRestricted {
+        allow_space_id: String,
+    },
     Other(String),
+}
+
+/// Matrix `m.room.history_visibility` policy (`world_readable`, `shared`, `invited`, `joined`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RoomHistoryVisibility {
+    WorldReadable,
+    #[default]
+    Shared,
+    Invited,
+    Joined,
+}
+
+impl RoomHistoryVisibility {
+    pub const ALL: [Self; 4] = [
+        Self::WorldReadable,
+        Self::Shared,
+        Self::Invited,
+        Self::Joined,
+    ];
+
+    /// Element-parity notice explaining that history visibility only affects future messages.
+    pub const FUTURE_MESSAGES_NOTE: &'static str =
+        "Changes to who can read history will only apply to future messages in this room. The visibility of existing history will be unchanged.";
+
+    /// Element-parity option label for Room Settings -> Security & Privacy.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::WorldReadable => "Anyone",
+            Self::Shared => "Members only (since room creation)",
+            Self::Invited => "Members only (since they were invited)",
+            Self::Joined => "Members only (since they joined)",
+        }
+    }
+
+    /// Canonical Matrix spec wire value.
+    #[inline]
+    pub const fn as_spec_str(self) -> &'static str {
+        match self {
+            Self::WorldReadable => "world_readable",
+            Self::Shared => "shared",
+            Self::Invited => "invited",
+            Self::Joined => "joined",
+        }
+    }
+}
+
+/// Matrix `m.room.server_acl` federation policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomServerAcl {
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+    pub allow_ip_literals: bool,
+}
+
+impl RoomServerAcl {
+    /// Safe default for creating a new Server ACL (`allow: ["*"]`, no denials, IP literals allowed).
+    pub fn default_allow_all() -> Self {
+        Self {
+            allow: vec!["*".to_owned()],
+            deny: Vec::new(),
+            allow_ip_literals: true,
+        }
+    }
+}
+
+impl Default for RoomServerAcl {
+    fn default() -> Self {
+        Self::default_allow_all()
+    }
+}
+
+/// Extracts the homeserver name (`host[:port]`) from a Matrix User ID (`@localpart:server[:port]`).
+pub fn extract_server_name_from_user_id(user_id: &str) -> Option<&str> {
+    let rest = user_id.trim().strip_prefix('@')?;
+    let (localpart, server) = rest.split_once(':')?;
+    if localpart.is_empty() || server.is_empty() {
+        return None;
+    }
+    Some(server)
+}
+
+/// Splits a comma-, semicolon-, or newline-delimited list of Server ACL glob patterns into
+/// trimmed, non-empty, deduplicated entries preserving first-seen order.
+pub fn parse_server_acl_patterns(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for entry in raw.split([',', ';', '\n', '\r']) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+fn server_name_host_and_is_ip(server_name: &str) -> (&str, bool) {
+    let trimmed = server_name.trim();
+    if let Some(end_bracket) = trimmed.find(']') {
+        let host = &trimmed[..=end_bracket];
+        return (host, trimmed.starts_with('['));
+    }
+    // Unbracketed bare IPv6 literal (e.g. `2001:db8::1`) has >= 2 colons.
+    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        return (trimmed, true);
+    }
+    let host = match trimmed.find(':') {
+        Some(idx) => &trimmed[..idx],
+        None => trimmed,
+    };
+    let is_ip = host.parse::<std::net::Ipv4Addr>().is_ok();
+    (host, is_ip)
+}
+
+/// Pure, non-backtracking Matrix Server ACL glob matcher (`*` matches 0+ chars, `?` matches 1 char,
+/// case-insensitive ASCII hostname matching).
+pub fn server_acl_glob_matches(pattern: &str, host: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let txt: Vec<char> = host.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let (mut p_idx, mut t_idx) = (0usize, 0usize);
+    let mut star_pat: Option<usize> = None;
+    let mut star_txt: usize = 0;
+
+    while t_idx < txt.len() {
+        if p_idx < pat.len() && (pat[p_idx] == '?' || pat[p_idx] == txt[t_idx]) {
+            p_idx += 1;
+            t_idx += 1;
+        } else if p_idx < pat.len() && pat[p_idx] == '*' {
+            star_pat = Some(p_idx);
+            star_txt = t_idx;
+            p_idx += 1;
+        } else if let Some(sp) = star_pat {
+            p_idx = sp + 1;
+            star_txt += 1;
+            t_idx = star_txt;
+        } else {
+            return false;
+        }
+    }
+    while p_idx < pat.len() && pat[p_idx] == '*' {
+        p_idx += 1;
+    }
+    p_idx == pat.len()
+}
+
+/// Evaluates whether `server_name` (`host[:port]`) is permitted by `acl` per the Matrix
+/// `m.room.server_acl` specification:
+/// - Strips any `:port` before matching hostnames case-insensitively.
+/// - Rejects IPv4/IPv6 literals when `!acl.allow_ip_literals`.
+/// - `deny` rules take precedence over `allow` rules.
+/// - Returns `false` if no `allow` pattern matches (including when `allow` is empty).
+pub fn server_acl_allows_server(acl: &RoomServerAcl, server_name: &str) -> bool {
+    let trimmed = server_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let (host, is_ip) = server_name_host_and_is_ip(trimmed);
+    if host.is_empty() {
+        return false;
+    }
+    if !acl.allow_ip_literals && is_ip {
+        return false;
+    }
+    if acl
+        .deny
+        .iter()
+        .any(|pattern| !pattern.trim().is_empty() && server_acl_glob_matches(pattern.trim(), host))
+    {
+        return false;
+    }
+    acl.allow
+        .iter()
+        .any(|pattern| !pattern.trim().is_empty() && server_acl_glob_matches(pattern.trim(), host))
+}
+
+/// Validates and normalizes a proposed `m.room.server_acl` with the mandatory self-lockout guard:
+/// - Rejects empty `allow` lists (Matrix spec: permanently bricks the room for every server).
+/// - Rejects any ACL where `!server_acl_allows_server(&normalized, own_homeserver_name)`.
+pub fn validate_room_server_acl(
+    proposed: &RoomServerAcl,
+    own_homeserver_name: &str,
+) -> Result<RoomServerAcl, String> {
+    let normalize = |entries: &[String]| -> Vec<String> {
+        let mut out = Vec::with_capacity(entries.len());
+        let mut seen = BTreeSet::new();
+        for raw in entries {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(trimmed.to_ascii_lowercase()) {
+                out.push(trimmed.to_owned());
+            }
+        }
+        out
+    };
+    let normalized = RoomServerAcl {
+        allow: normalize(&proposed.allow),
+        deny: normalize(&proposed.deny),
+        allow_ip_literals: proposed.allow_ip_literals,
+    };
+
+    if normalized.allow.is_empty() {
+        return Err(
+            "Server ACL `allow` list cannot be empty — an empty allow list permanently bricks the room for every server, including your own. Include `*` or your homeserver domain."
+                .to_owned(),
+        );
+    }
+
+    let own = own_homeserver_name.trim();
+    if own.is_empty() {
+        return Err(
+            "Cannot validate Server ACL: unable to determine your own homeserver name.".to_owned(),
+        );
+    }
+    if !server_acl_allows_server(&normalized, own) {
+        return Err(format!(
+            "Refused to save Server ACL: your own homeserver `{own}` would be blocked by these rules, which would permanently lock you out of this room."
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Returns `true` when a Matrix room version string supports the `knock` join rule (room v7+).
+pub fn room_version_supports_knock(version: &str) -> bool {
+    let trimmed = version.trim();
+    if let Ok(num) = trimmed.parse::<u32>() {
+        return num >= 7;
+    }
+    // Known MSC / Hydra experimental versions based on v10+ / v12+.
+    trimmed.starts_with("org.matrix.hydra.") || trimmed.starts_with("org.matrix.msc3787")
+}
+
+/// Returns `true` when a Matrix room version string supports `knock_restricted` (room v10+).
+pub fn room_version_supports_knock_restricted(version: &str) -> bool {
+    let trimmed = version.trim();
+    if let Ok(num) = trimmed.parse::<u32>() {
+        return num >= 10;
+    }
+    trimmed.starts_with("org.matrix.hydra.") || trimmed.starts_with("org.matrix.msc3787")
+}
+
+/// Validates a desired [`RoomJoinRuleMode`] against room-version capabilities and Space ID format.
+pub fn validate_join_rule_for_room_version(
+    join_rule: RoomJoinRuleMode,
+    room_version: Option<&str>,
+    supports_knock: bool,
+    supports_knock_restricted: bool,
+) -> Result<RoomJoinRuleMode, String> {
+    let version_suffix = room_version
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| format!(" (room version v{v})"))
+        .unwrap_or_default();
+    match join_rule {
+        RoomJoinRuleMode::Invite => Ok(RoomJoinRuleMode::Invite),
+        RoomJoinRuleMode::Public => Ok(RoomJoinRuleMode::Public),
+        RoomJoinRuleMode::Restricted { allow_space_id } => {
+            let valid_space_id = validate_room_id(&allow_space_id)?;
+            Ok(RoomJoinRuleMode::Restricted {
+                allow_space_id: valid_space_id,
+            })
+        }
+        RoomJoinRuleMode::Knock => {
+            if !supports_knock {
+                return Err(format!(
+                    "Ask to Join (`knock`) is not supported by this room{version_suffix}. Matrix room version 7 or newer is required."
+                ));
+            }
+            Ok(RoomJoinRuleMode::Knock)
+        }
+        RoomJoinRuleMode::KnockRestricted { allow_space_id } => {
+            if !supports_knock_restricted {
+                return Err(format!(
+                    "Space-restricted Ask to Join (`knock_restricted`) is not supported by this room{version_suffix}. Matrix room version 10 or newer is required."
+                ));
+            }
+            let valid_space_id = validate_room_id(&allow_space_id)?;
+            Ok(RoomJoinRuleMode::KnockRestricted {
+                allow_space_id: valid_space_id,
+            })
+        }
+        RoomJoinRuleMode::Other(_) => Err(
+            "Unsupported join rule: choose Invite-only, Ask to Join, Space-restricted, Space-restricted + Ask to Join, or Public."
+                .to_owned(),
+        ),
+    }
 }
 
 /// Action requested against a room's directory aliases or `m.room.canonical_alias` state.
@@ -2264,6 +2651,12 @@ pub struct RoomSettingsPermissions {
     pub can_enable_encryption: bool,
     #[serde(default)]
     pub can_edit_power_levels: bool,
+    #[serde(default)]
+    pub can_edit_history_visibility: bool,
+    #[serde(default)]
+    pub can_edit_guest_access: bool,
+    #[serde(default)]
+    pub can_edit_server_acl: bool,
 }
 
 /// Cached per-room settings snapshot fetched from the Matrix SDK / homeserver.
@@ -2277,11 +2670,40 @@ pub struct RoomSettingsSnapshot {
     pub canonical_alias: Option<String>,
     pub alt_aliases: Vec<String>,
     pub is_encrypted: bool,
+    #[serde(default)]
+    pub history_visibility: RoomHistoryVisibility,
+    #[serde(default)]
+    pub guest_access: bool,
+    #[serde(default)]
+    pub server_acl: Option<RoomServerAcl>,
+    #[serde(default)]
+    pub room_version: Option<String>,
+    #[serde(default = "default_true")]
+    pub supports_knock: bool,
+    #[serde(default = "default_true")]
+    pub supports_knock_restricted: bool,
     pub permissions: RoomSettingsPermissions,
     #[serde(default)]
     pub local_power_level: i64,
     #[serde(default)]
     pub power_levels: RoomPowerLevelsPolicy,
+}
+
+impl RoomSettingsSnapshot {
+    #[inline]
+    pub const fn can_edit_history_visibility(&self) -> bool {
+        self.permissions.can_edit_history_visibility
+    }
+
+    #[inline]
+    pub const fn can_edit_guest_access(&self) -> bool {
+        self.permissions.can_edit_guest_access
+    }
+
+    #[inline]
+    pub const fn can_edit_server_acl(&self) -> bool {
+        self.permissions.can_edit_server_acl
+    }
 }
 
 fn validate_sigil_matrix_id(
@@ -2353,6 +2775,9 @@ pub fn compute_room_settings_permissions(
         can_edit_aliases: can_send_state("m.room.canonical_alias"),
         can_enable_encryption: can_send_state("m.room.encryption"),
         can_edit_power_levels: can_send_state("m.room.power_levels"),
+        can_edit_history_visibility: can_send_state("m.room.history_visibility"),
+        can_edit_guest_access: can_send_state("m.room.guest_access"),
+        can_edit_server_acl: can_send_state("m.room.server_acl"),
     }
 }
 
@@ -3426,6 +3851,16 @@ mod tests {
             canonical_alias: Some("#general:matrix.org".to_owned()),
             alt_aliases: vec!["#alt:matrix.org".to_owned()],
             is_encrypted: true,
+            history_visibility: RoomHistoryVisibility::Invited,
+            guest_access: false,
+            server_acl: Some(RoomServerAcl {
+                allow: vec!["*".to_owned()],
+                deny: vec!["bad.example".to_owned()],
+                allow_ip_literals: false,
+            }),
+            room_version: Some("11".to_owned()),
+            supports_knock: true,
+            supports_knock_restricted: true,
             permissions: RoomSettingsPermissions {
                 can_edit_name: true,
                 can_edit_topic: true,
@@ -3434,6 +3869,9 @@ mod tests {
                 can_edit_aliases: false,
                 can_enable_encryption: true,
                 can_edit_power_levels: true,
+                can_edit_history_visibility: true,
+                can_edit_guest_access: true,
+                can_edit_server_acl: true,
             },
             local_power_level: 100,
             power_levels: RoomPowerLevelsPolicy::default(),
@@ -3477,6 +3915,17 @@ mod tests {
             can_edit_power_levels: true,
             local_power_level: 100,
             power_levels: RoomPowerLevelsPolicy::default(),
+            join_rule: RoomJoinRuleMode::Invite,
+            can_edit_join_rules: true,
+            history_visibility: RoomHistoryVisibility::Shared,
+            can_edit_history_visibility: true,
+            guest_access: false,
+            can_edit_guest_access: true,
+            server_acl: None,
+            can_edit_server_acl: true,
+            room_version: Some("11".to_owned()),
+            supports_knock: true,
+            supports_knock_restricted: true,
             children: vec![SpaceChildInfo {
                 room_id: "!general:matrix.org".to_owned(),
                 name: "general".to_owned(),
@@ -3915,6 +4364,7 @@ mod tests {
                 member.clone(),
             ],
             banned_members: vec![banned_bob.clone(), banned_creator.clone()],
+            knocked_members: Vec::new(),
             local_power_level: 100,
             invite_level: 0,
             kick_level: 50,
@@ -4208,5 +4658,222 @@ mod tests {
         assert_eq!(partial.failed, 2);
         assert!(partial.has_failures());
         assert!(partial.summary.contains("Removed 3 of 5 messages"));
+    }
+
+    #[test]
+    fn server_acl_glob_rules_ip_literals_deny_precedence_and_self_lockout_guard() {
+        // 1. Default allow-all permits regular domains and IP literals.
+        let default_acl = RoomServerAcl::default_allow_all();
+        assert_eq!(default_acl.allow, vec!["*".to_owned()]);
+        assert!(default_acl.deny.is_empty());
+        assert!(default_acl.allow_ip_literals);
+        assert!(server_acl_allows_server(&default_acl, "matrix.org"));
+        assert!(server_acl_allows_server(&default_acl, "127.0.0.1:8008"));
+        assert!(server_acl_allows_server(&default_acl, "[2001:db8::1]:8448"));
+
+        // 2. Glob matching (`*`, `?`, exact, case-insensitive, port stripping) + deny overrides allow.
+        let acl = RoomServerAcl {
+            allow: vec![
+                "*.example.org".to_owned(),
+                "node?.matrix.net".to_owned(),
+                "Exact.Host".to_owned(),
+            ],
+            deny: vec![
+                "evil.example.org".to_owned(),
+                "*.spam.example.org".to_owned(),
+            ],
+            allow_ip_literals: false,
+        };
+        assert!(server_acl_allows_server(&acl, "chat.example.org:8448"));
+        assert!(server_acl_allows_server(&acl, "CHAT.EXAMPLE.ORG"));
+        assert!(server_acl_allows_server(&acl, "node1.matrix.net"));
+        assert!(!server_acl_allows_server(&acl, "node12.matrix.net")); // `?` matches 1 char only
+        assert!(server_acl_allows_server(&acl, "exact.host:443"));
+        assert!(!server_acl_allows_server(&acl, "evil.example.org")); // deny overrides allow
+        assert!(!server_acl_allows_server(&acl, "EVIL.EXAMPLE.ORG:8448"));
+        assert!(!server_acl_allows_server(&acl, "bot.spam.example.org"));
+        assert!(!server_acl_allows_server(&acl, "other.org"));
+
+        // 3. IP literals blocked when `allow_ip_literals == false` even if `allow` contains `*`.
+        let no_ip_acl = RoomServerAcl {
+            allow: vec!["*".to_owned()],
+            deny: Vec::new(),
+            allow_ip_literals: false,
+        };
+        assert!(server_acl_allows_server(&no_ip_acl, "matrix.org"));
+        assert!(!server_acl_allows_server(&no_ip_acl, "127.0.0.1"));
+        assert!(!server_acl_allows_server(&no_ip_acl, "127.0.0.1:8008"));
+        assert!(!server_acl_allows_server(&no_ip_acl, "[::1]:8008"));
+        assert!(!server_acl_allows_server(&no_ip_acl, "2001:db8::1"));
+
+        // 4. Empty allow rejects EVERY server (Matrix spec footgun).
+        let empty_allow = RoomServerAcl {
+            allow: Vec::new(),
+            deny: Vec::new(),
+            allow_ip_literals: true,
+        };
+        assert!(!server_acl_allows_server(&empty_allow, "matrix.org"));
+        let err_empty = validate_room_server_acl(&empty_allow, "matrix.org").unwrap_err();
+        assert!(err_empty.to_ascii_lowercase().contains("empty"));
+
+        // 5. Hard self-lockout guard rejects ACLs that block own homeserver (via allow, deny, or IP rule).
+        let blocked_by_allow = RoomServerAcl {
+            allow: vec!["other.org".to_owned()],
+            deny: Vec::new(),
+            allow_ip_literals: true,
+        };
+        assert!(validate_room_server_acl(&blocked_by_allow, "matrix.org").is_err());
+
+        let blocked_by_deny = RoomServerAcl {
+            allow: vec!["*".to_owned()],
+            deny: vec!["*.matrix.org".to_owned(), "matrix.org".to_owned()],
+            allow_ip_literals: true,
+        };
+        assert!(validate_room_server_acl(&blocked_by_deny, "matrix.org:8448").is_err());
+
+        assert!(validate_room_server_acl(&no_ip_acl, "127.0.0.1:8008").is_err());
+
+        // 6. Valid ACL normalizes, trims, and deduplicates case-insensitively.
+        let valid = RoomServerAcl {
+            allow: vec![" * ".to_owned(), "".to_owned(), "*".to_owned()],
+            deny: vec![
+                " bad.org ".to_owned(),
+                "BAD.ORG".to_owned(),
+                "*.spam.net".to_owned(),
+            ],
+            allow_ip_literals: false,
+        };
+        let normalized = validate_room_server_acl(&valid, "matrix.org").expect("valid ACL");
+        assert_eq!(normalized.allow, vec!["*".to_owned()]);
+        assert_eq!(
+            normalized.deny,
+            vec!["bad.org".to_owned(), "*.spam.net".to_owned()]
+        );
+        assert!(!normalized.allow_ip_literals);
+
+        assert_eq!(
+            extract_server_name_from_user_id("@alice:matrix.org:8448"),
+            Some("matrix.org:8448")
+        );
+        assert_eq!(
+            parse_server_acl_patterns(" *, *.org;\nBAD.ORG, * "),
+            vec!["*".to_owned(), "*.org".to_owned(), "BAD.ORG".to_owned()]
+        );
+    }
+
+    #[test]
+    fn join_rule_room_version_validation_gates_knock_and_knock_restricted() {
+        assert!(!room_version_supports_knock("6"));
+        assert!(room_version_supports_knock("7"));
+        assert!(room_version_supports_knock("11"));
+        assert!(!room_version_supports_knock_restricted("9"));
+        assert!(room_version_supports_knock_restricted("10"));
+        assert!(room_version_supports_knock_restricted("12"));
+
+        // v6 rejects both knock and knock_restricted
+        assert!(validate_join_rule_for_room_version(
+            RoomJoinRuleMode::Knock,
+            Some("6"),
+            false,
+            false
+        )
+        .is_err());
+        assert!(validate_join_rule_for_room_version(
+            RoomJoinRuleMode::KnockRestricted {
+                allow_space_id: "!space:matrix.org".to_owned(),
+            },
+            Some("6"),
+            false,
+            false
+        )
+        .is_err());
+
+        // v9 allows knock, rejects knock_restricted
+        assert_eq!(
+            validate_join_rule_for_room_version(RoomJoinRuleMode::Knock, Some("9"), true, false),
+            Ok(RoomJoinRuleMode::Knock)
+        );
+        assert!(validate_join_rule_for_room_version(
+            RoomJoinRuleMode::KnockRestricted {
+                allow_space_id: "!space:matrix.org".to_owned(),
+            },
+            Some("9"),
+            true,
+            false
+        )
+        .is_err());
+
+        // v10+ allows knock_restricted with valid space ID, rejects invalid space ID
+        assert!(validate_join_rule_for_room_version(
+            RoomJoinRuleMode::KnockRestricted {
+                allow_space_id: "#not-a-room-id:matrix.org".to_owned(),
+            },
+            Some("10"),
+            true,
+            true
+        )
+        .is_err());
+        assert_eq!(
+            validate_join_rule_for_room_version(
+                RoomJoinRuleMode::KnockRestricted {
+                    allow_space_id: " !space:matrix.org ".to_owned(),
+                },
+                Some("11"),
+                true,
+                true
+            ),
+            Ok(RoomJoinRuleMode::KnockRestricted {
+                allow_space_id: "!space:matrix.org".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn knock_permissions_and_settings_permissions_cover_security_state_events() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("m.room.history_visibility".to_owned(), 50);
+        overrides.insert("m.room.guest_access".to_owned(), 50);
+        overrides.insert("m.room.server_acl".to_owned(), 100);
+
+        let mod_perms = compute_room_settings_permissions(50, 50, &overrides);
+        assert!(mod_perms.can_edit_history_visibility);
+        assert!(mod_perms.can_edit_guest_access);
+        assert!(!mod_perms.can_edit_server_acl);
+
+        let admin_perms = compute_room_settings_permissions(100, 50, &overrides);
+        assert!(admin_perms.can_edit_history_visibility);
+        assert!(admin_perms.can_edit_guest_access);
+        assert!(admin_perms.can_edit_server_acl);
+
+        let requester = KnockedMemberItem {
+            user_id: "@guest:other.org".to_owned(),
+            display_name: "Guest".to_owned(),
+            avatar_url: None,
+            reason: Some("Let me in please".to_owned()),
+            power_level: 0,
+        };
+        let mod_snap = RoomMembersSnapshot {
+            knocked_members: vec![requester.clone()],
+            local_power_level: 50,
+            invite_level: 50,
+            kick_level: 50,
+            ban_level: 75,
+            ..Default::default()
+        };
+        assert!(mod_snap.can_approve_knock(Some("@mod:hs"), &requester));
+        assert!(mod_snap.can_deny_knock(Some("@mod:hs"), &requester));
+        assert!(!mod_snap.can_ban_knock(Some("@mod:hs"), &requester));
+
+        let member_snap = RoomMembersSnapshot {
+            knocked_members: vec![requester.clone()],
+            local_power_level: 0,
+            invite_level: 50,
+            kick_level: 50,
+            ban_level: 50,
+            ..Default::default()
+        };
+        assert!(!member_snap.can_approve_knock(Some("@user:hs"), &requester));
+        assert!(!member_snap.can_deny_knock(Some("@user:hs"), &requester));
+        assert!(!member_snap.can_ban_knock(Some("@user:hs"), &requester));
     }
 }

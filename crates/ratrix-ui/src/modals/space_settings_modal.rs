@@ -5,12 +5,14 @@ use gpui::{
     SharedString, Window,
 };
 use ratrix_core::{
-    parse_custom_power_level, validate_room_id, BannedMemberItem, CoreCommand, RoomItem, RoomKind,
-    RoomMemberItem, RoomMemberMembership, RoomMemberRole, RoomMembersSnapshot, SpaceCascadeReport,
-    SpaceChannelAccess, SpaceChannelKind, SpaceChildInfo, SpaceItem, SpaceModerationAction,
-    SpaceSettingsSnapshot, SYNTHETIC_DM_SPACE_ID,
+    extract_server_name_from_user_id, parse_custom_power_level, parse_server_acl_patterns,
+    server_acl_allows_server, validate_join_rule_for_room_version, validate_room_id,
+    validate_room_server_acl, BannedMemberItem, CoreCommand, RoomHistoryVisibility, RoomItem,
+    RoomJoinRuleMode, RoomKind, RoomMemberItem, RoomMemberMembership, RoomMemberRole,
+    RoomMembersSnapshot, RoomServerAcl, SpaceCascadeReport, SpaceChannelAccess, SpaceChannelKind,
+    SpaceChildInfo, SpaceItem, SpaceModerationAction, SpaceSettingsSnapshot, SYNTHETIC_DM_SPACE_ID,
 };
-use ratrix_theme::{palette, spacing, typography, SemanticHue};
+use ratrix_theme::{palette, semantic, spacing, typography, SemanticHue};
 
 use crate::{
     components::{
@@ -18,14 +20,17 @@ use crate::{
         text_input::{InputEvent, MonoTextInput},
     },
     layouts::shared::render_avatar_or_monogram,
-    modals::power_levels_editor::{
-        render_power_levels_editor, PowerLevelsEditorOwner, PowerLevelsEditorState,
+    modals::{
+        power_levels_editor::{
+            render_power_levels_editor, PowerLevelsEditorOwner, PowerLevelsEditorState,
+        },
+        room_settings_modal::{format_join_rule_label, format_server_acl_list},
     },
     shell::RatrixShell,
     style::{
         modal_scrim_bg, mono_cta_button, mono_framed_action_button, mono_ghost_button,
         mono_hairline_h, mono_modal_header, mono_rgb, mono_section_overline, mono_toggle_button,
-        semantic_badge,
+        semantic_badge, semantic_rgb,
     },
     views::members_panel::group_room_members,
 };
@@ -43,14 +48,16 @@ pub enum SpaceSettingsTab {
     Profile,
     Channels,
     Members,
+    Security,
     Permissions,
 }
 
 impl SpaceSettingsTab {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Profile,
         Self::Channels,
         Self::Members,
+        Self::Security,
         Self::Permissions,
     ];
 
@@ -60,6 +67,7 @@ impl SpaceSettingsTab {
             Self::Profile => "Profile & Avatar",
             Self::Channels => "Channels",
             Self::Members => "Members & Roles",
+            Self::Security => "Security & Privacy",
             Self::Permissions => "Roles & Permissions",
         }
     }
@@ -197,6 +205,13 @@ pub struct SpaceSettingsFormState {
     pub custom_pl_target_user_id: Option<String>,
     pub pending_member_action: Option<PendingSpaceMemberAction>,
     pub members_error: Option<String>,
+    pub server_acl_hydrated_from_snapshot: bool,
+    pub server_acl_allow_ip_literals: bool,
+    pub server_acl_dirty: bool,
+    pub server_acl_error: Option<String>,
+    pub server_acl_notice: Option<String>,
+    pub security_error: Option<String>,
+    pub security_notice: Option<String>,
     pub power_levels_editor: PowerLevelsEditorState,
 }
 
@@ -226,6 +241,13 @@ impl Default for SpaceSettingsFormState {
             custom_pl_target_user_id: None,
             pending_member_action: None,
             members_error: None,
+            server_acl_hydrated_from_snapshot: false,
+            server_acl_allow_ip_literals: true,
+            server_acl_dirty: false,
+            server_acl_error: None,
+            server_acl_notice: None,
+            security_error: None,
+            security_notice: None,
             power_levels_editor: PowerLevelsEditorState::new(true),
         }
     }
@@ -250,6 +272,11 @@ impl SpaceSettingsFormState {
             self.profile_hydrated_from_snapshot = !snap.busy;
             self.initial_name = snap.name.trim().to_owned();
             self.initial_topic = snap.topic.trim().to_owned();
+            self.server_acl_hydrated_from_snapshot = !snap.busy;
+            self.server_acl_allow_ip_literals = snap
+                .server_acl
+                .as_ref()
+                .is_none_or(|acl| acl.allow_ip_literals);
             if !snap.busy {
                 self.power_levels_editor
                     .hydrate_from_policy(&snap.power_levels);
@@ -258,6 +285,8 @@ impl SpaceSettingsFormState {
             self.profile_hydrated_from_snapshot = false;
             self.initial_name = space.map(|s| s.name.trim().to_owned()).unwrap_or_default();
             self.initial_topic = space_topic.trim().to_owned();
+            self.server_acl_hydrated_from_snapshot = false;
+            self.server_acl_allow_ip_literals = true;
         }
 
         (self.initial_name.clone(), self.initial_topic.clone())
@@ -290,10 +319,22 @@ impl SpaceSettingsFormState {
             // Server rejected a mutation — clear optimistic "sent" notices and keep drafts intact.
             self.profile_notice = None;
             self.avatar_notice = None;
+            self.server_acl_notice = None;
+            self.security_notice = None;
             self.awaiting_channel_create_clear = false;
             self.power_levels_editor.on_server_error();
             return None;
         }
+
+        if !self.server_acl_hydrated_from_snapshot || !self.server_acl_dirty {
+            self.server_acl_hydrated_from_snapshot = true;
+            self.server_acl_allow_ip_literals = snapshot
+                .server_acl
+                .as_ref()
+                .is_none_or(|acl| acl.allow_ip_literals);
+            self.server_acl_notice = None;
+        }
+        self.security_notice = None;
 
         self.power_levels_editor
             .hydrate_from_policy(&snapshot.power_levels);
@@ -323,7 +364,121 @@ impl SpaceSettingsFormState {
         self.create_channel_error = None;
         self.add_existing_error = None;
         self.members_error = None;
+        self.server_acl_error = None;
+        self.server_acl_notice = None;
+        self.security_error = None;
+        self.security_notice = None;
         self.power_levels_editor.editing_custom_target = None;
+    }
+
+    /// Marks Space Server ACL inputs as user-edited.
+    pub fn on_server_acl_field_changed(&mut self) {
+        self.server_acl_dirty = true;
+        self.server_acl_error = None;
+        self.server_acl_notice = None;
+    }
+
+    /// Validates Space join rule update (Invite / Knock / Public) with room-version awareness.
+    pub fn prepare_update_join_rule(
+        &mut self,
+        join_rule: RoomJoinRuleMode,
+        snapshot: Option<&SpaceSettingsSnapshot>,
+        busy: bool,
+    ) -> Result<CoreCommand, String> {
+        if busy {
+            let err = "Wait for the current Space operation to finish.".to_owned();
+            self.security_error = Some(err.clone());
+            self.security_notice = None;
+            return Err(err);
+        }
+        let Some(snap) = snapshot else {
+            let err = "Space settings are still loading.".to_owned();
+            self.security_error = Some(err.clone());
+            return Err(err);
+        };
+        if !snap.can_edit_join_rules {
+            let err = "You do not have permission to edit Space join rules.".to_owned();
+            self.security_error = Some(err.clone());
+            self.security_notice = None;
+            return Err(err);
+        }
+        let validated = match validate_join_rule_for_room_version(
+            join_rule,
+            snap.room_version.as_deref(),
+            snap.supports_knock,
+            snap.supports_knock_restricted,
+        ) {
+            Ok(rule) => rule,
+            Err(err) => {
+                self.security_error = Some(err.clone());
+                self.security_notice = None;
+                return Err(err);
+            }
+        };
+        self.security_error = None;
+        self.security_notice = Some("Space join rule update sent.".to_owned());
+        Ok(CoreCommand::UpdateRoomJoinRule {
+            room_id: self.space_id.clone(),
+            join_rule: validated,
+        })
+    }
+
+    /// Validates Space Server ACLs with the mandatory self-lockout guard.
+    pub fn prepare_apply_server_acl(
+        &mut self,
+        allow_raw: &str,
+        deny_raw: &str,
+        own_user_id: Option<&str>,
+        can_edit: bool,
+        busy: bool,
+    ) -> Result<CoreCommand, String> {
+        if busy {
+            let err = "Wait for the current Space operation to finish.".to_owned();
+            self.server_acl_error = Some(err.clone());
+            self.server_acl_notice = None;
+            return Err(err);
+        }
+        if !can_edit {
+            let err = "You do not have permission to edit Server ACLs in this Space.".to_owned();
+            self.server_acl_error = Some(err.clone());
+            self.server_acl_notice = None;
+            return Err(err);
+        }
+        if self.space_id.trim().is_empty() || self.space_id == SYNTHETIC_DM_SPACE_ID {
+            let err = "Select a valid Matrix Space.".to_owned();
+            self.server_acl_error = Some(err.clone());
+            self.server_acl_notice = None;
+            return Err(err);
+        }
+        let Some(own_server) = own_user_id.and_then(extract_server_name_from_user_id) else {
+            let err = "Unable to verify your own homeserver name — refusing to save Server ACL."
+                .to_owned();
+            self.server_acl_error = Some(err.clone());
+            self.server_acl_notice = None;
+            return Err(err);
+        };
+        let proposed = RoomServerAcl {
+            allow: parse_server_acl_patterns(allow_raw),
+            deny: parse_server_acl_patterns(deny_raw),
+            allow_ip_literals: self.server_acl_allow_ip_literals,
+        };
+        let validated = match validate_room_server_acl(&proposed, own_server) {
+            Ok(acl) => acl,
+            Err(err) => {
+                self.server_acl_error = Some(err.clone());
+                self.server_acl_notice = None;
+                return Err(err);
+            }
+        };
+        self.server_acl_dirty = false;
+        self.server_acl_error = None;
+        self.server_acl_notice = Some("Space Server ACL update sent.".to_owned());
+        Ok(CoreCommand::UpdateRoomServerAcl {
+            room_id: self.space_id.clone(),
+            allow: validated.allow,
+            deny: validated.deny,
+            allow_ip_literals: validated.allow_ip_literals,
+        })
     }
 
     /// Resets all form, confirmation, and validation state.
@@ -736,6 +891,8 @@ pub struct SpaceSettingsModalState {
     pub add_room_id_input: Entity<MonoTextInput>,
     pub custom_pl_input: Entity<MonoTextInput>,
     pub custom_policy_pl_input: Entity<MonoTextInput>,
+    pub acl_allow_input: Entity<MonoTextInput>,
+    pub acl_deny_input: Entity<MonoTextInput>,
 }
 
 impl SpaceSettingsModalState {
@@ -754,6 +911,10 @@ impl SpaceSettingsModalState {
                 .new(|cx| MonoTextInput::new("PL (e.g. 25, 50, 100)", false, true, cx)),
             custom_policy_pl_input: cx
                 .new(|cx| MonoTextInput::new("Custom PL (e.g. 25, 50, 100)", false, true, cx)),
+            acl_allow_input: cx
+                .new(|cx| MonoTextInput::new("* (comma-separated globs)", false, true, cx)),
+            acl_deny_input: cx
+                .new(|cx| MonoTextInput::new("bad.server.org, *.spam.net", false, true, cx)),
         }
     }
 
@@ -770,6 +931,12 @@ impl SpaceSettingsModalState {
         let (name, topic) =
             self.logic
                 .open_for_space(space_id, initial_tab, space, space_topic, snapshot);
+        let default_acl = RoomServerAcl::default_allow_all();
+        let acl = snapshot
+            .and_then(|s| s.server_acl.as_ref())
+            .unwrap_or(&default_acl);
+        let allow_text = format_server_acl_list(&acl.allow);
+        let deny_text = format_server_acl_list(&acl.deny);
         self.name_input.update(cx, |inp, cx| inp.set_text(name, cx));
         self.topic_input
             .update(cx, |inp, cx| inp.set_text(topic, cx));
@@ -781,6 +948,10 @@ impl SpaceSettingsModalState {
         self.custom_pl_input.update(cx, |inp, cx| inp.clear(cx));
         self.custom_policy_pl_input
             .update(cx, |inp, cx| inp.clear(cx));
+        self.acl_allow_input
+            .update(cx, |inp, cx| inp.set_text(allow_text, cx));
+        self.acl_deny_input
+            .update(cx, |inp, cx| inp.set_text(deny_text, cx));
     }
 
     pub fn hydrate_from_snapshot(
@@ -791,10 +962,23 @@ impl SpaceSettingsModalState {
         let clear_new_channel_inputs = self.logic.awaiting_channel_create_clear
             && !snapshot.busy
             && snapshot.last_error.is_none();
+        let should_hydrate_acl = !snapshot.busy
+            && snapshot.last_error.is_none()
+            && (!self.logic.server_acl_hydrated_from_snapshot || !self.logic.server_acl_dirty);
         if let Some((name, topic)) = self.logic.hydrate_from_snapshot(snapshot) {
             self.name_input.update(cx, |inp, cx| inp.set_text(name, cx));
             self.topic_input
                 .update(cx, |inp, cx| inp.set_text(topic, cx));
+        }
+        if should_hydrate_acl {
+            let default_acl = RoomServerAcl::default_allow_all();
+            let acl = snapshot.server_acl.as_ref().unwrap_or(&default_acl);
+            let allow_text = format_server_acl_list(&acl.allow);
+            let deny_text = format_server_acl_list(&acl.deny);
+            self.acl_allow_input
+                .update(cx, |inp, cx| inp.set_text(allow_text, cx));
+            self.acl_deny_input
+                .update(cx, |inp, cx| inp.set_text(deny_text, cx));
         }
         if clear_new_channel_inputs {
             self.logic.awaiting_channel_create_clear = false;
@@ -828,6 +1012,8 @@ impl SpaceSettingsModalState {
         self.custom_pl_input.update(cx, |inp, cx| inp.clear(cx));
         self.custom_policy_pl_input
             .update(cx, |inp, cx| inp.clear(cx));
+        self.acl_allow_input.update(cx, |inp, cx| inp.clear(cx));
+        self.acl_deny_input.update(cx, |inp, cx| inp.clear(cx));
     }
 
     pub fn handle_profile_field_event(
@@ -960,7 +1146,7 @@ pub fn render_space_settings_modal(
                                 this.dispatch(CoreCommand::FetchRoomMembers { room_id: sid });
                             }
                         }
-                        SpaceSettingsTab::Permissions => {
+                        SpaceSettingsTab::Security | SpaceSettingsTab::Permissions => {
                             let sid = this.space_settings_form.logic.space_id.clone();
                             if !sid.is_empty() && this.state().space_settings_for(&sid).is_none() {
                                 this.dispatch(CoreCommand::FetchSpaceSettings { space_id: sid });
@@ -998,6 +1184,13 @@ pub fn render_space_settings_modal(
             shell,
             &shell.space_settings_form,
             members_snapshot.as_ref(),
+            busy,
+            cx,
+        ),
+        SpaceSettingsTab::Security => render_security_tab(
+            shell,
+            &shell.space_settings_form,
+            snapshot.as_ref(),
             busy,
             cx,
         ),
@@ -2433,6 +2626,205 @@ fn render_members_tab(
             )
         });
 
+    if !snap.knocked_members.is_empty() {
+        let knock_rows: Vec<AnyElement> = snap
+            .knocked_members
+            .iter()
+            .enumerate()
+            .map(|(row_idx, knocked)| {
+                let can_approve = snap.can_approve_knock(own_user_id, knocked);
+                let can_deny = snap.can_deny_knock(own_user_id, knocked);
+                let can_ban = snap.can_ban_knock(own_user_id, knocked);
+                let sid_approve = space_id.clone();
+                let uid_approve = knocked.user_id.clone();
+                let sid_deny = space_id.clone();
+                let uid_deny = knocked.user_id.clone();
+                let sid_ban = space_id.clone();
+                let uid_ban = knocked.user_id.clone();
+                div()
+                    .id(SharedString::from(format!("space-knock-row-{row_idx}")))
+                    .px(px(spacing::SPACE_2))
+                    .py(px(spacing::SPACE_2))
+                    .border_b_1()
+                    .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::SPACE_1))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_XS))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(mono_rgb(palette::PURE_WHITE))
+                                            .child(SharedString::from(
+                                                knocked.display_name.clone(),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family(typography::FONT_TABULAR_MONO)
+                                            .text_size(px(typography::TEXT_2XS))
+                                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                                            .child(SharedString::from(knocked.user_id.clone())),
+                                    ),
+                            )
+                            .child(semantic_badge("KNOCK", SemanticHue::Warn)),
+                    )
+                    .when_some(knocked.reason.clone(), |col, reason| {
+                        col.child(
+                            div()
+                                .font_family(typography::FONT_UI_SANS)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                .child(SharedString::from(format!("Reason: {reason}"))),
+                        )
+                    })
+                    .when(can_approve || can_deny || can_ban, |col| {
+                        col.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(spacing::SPACE_1))
+                                .when(can_approve, |row| {
+                                    row.child(
+                                        mono_cta_button(
+                                            SharedString::from(format!(
+                                                "space-knock-approve-{row_idx}"
+                                            )),
+                                            "[APPROVE]",
+                                            !busy,
+                                        )
+                                        .when(
+                                            !busy,
+                                            |btn| {
+                                                btn.on_click(cx.listener(move |this, _, _, _| {
+                                                    let cascade_ids = if this
+                                                        .space_settings_form
+                                                        .logic
+                                                        .cascade_to_children
+                                                    {
+                                                        this.state()
+                                                            .rooms
+                                                            .iter()
+                                                            .filter(|r| {
+                                                                !r.is_direct
+                                                                    && !r.is_invited
+                                                                    && r.space_id == sid_approve
+                                                            })
+                                                            .map(|r| r.id.clone())
+                                                            .collect()
+                                                    } else {
+                                                        Vec::new()
+                                                    };
+                                                    if cascade_ids.is_empty() {
+                                                        this.dispatch(
+                                                            CoreCommand::InviteUserToRoom {
+                                                                room_id: sid_approve.clone(),
+                                                                user_id: uid_approve.clone(),
+                                                            },
+                                                        );
+                                                    } else {
+                                                        this.dispatch(
+                                                            CoreCommand::InviteUserToSpace {
+                                                                space_id: sid_approve.clone(),
+                                                                user_id: uid_approve.clone(),
+                                                                child_room_ids: cascade_ids,
+                                                            },
+                                                        );
+                                                    }
+                                                }))
+                                            },
+                                        ),
+                                    )
+                                })
+                                .when(can_deny, |row| {
+                                    row.child(
+                                        mono_framed_action_button(
+                                            SharedString::from(format!(
+                                                "space-knock-deny-{row_idx}"
+                                            )),
+                                            "[DENY]",
+                                        )
+                                        .when(
+                                            !busy,
+                                            |btn| {
+                                                btn.on_click(cx.listener(move |this, _, _, _| {
+                                                    this.dispatch(CoreCommand::KickUser {
+                                                        room_id: sid_deny.clone(),
+                                                        user_id: uid_deny.clone(),
+                                                        reason: Some(
+                                                            "Join request denied".to_owned(),
+                                                        ),
+                                                    });
+                                                }))
+                                            },
+                                        ),
+                                    )
+                                })
+                                .when(can_ban, |row| {
+                                    row.child(
+                                        mono_ghost_button(
+                                            SharedString::from(format!(
+                                                "space-knock-ban-{row_idx}"
+                                            )),
+                                            "[BAN]",
+                                        )
+                                        .when(
+                                            !busy,
+                                            |btn| {
+                                                btn.on_click(cx.listener(move |this, _, _, _| {
+                                                    this.dispatch(CoreCommand::BanUser {
+                                                        room_id: sid_ban.clone(),
+                                                        user_id: uid_ban.clone(),
+                                                        reason: None,
+                                                    });
+                                                }))
+                                            },
+                                        ),
+                                    )
+                                }),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        content = content.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_1))
+                .child(mono_section_overline(format!(
+                    "JOIN REQUESTS — {}",
+                    snap.knocked_members.len()
+                )))
+                .child(
+                    div()
+                        .bg(mono_rgb(palette::BG_BASE))
+                        .border_1()
+                        .border_color(mono_rgb(palette::BORDER_STRONG))
+                        .flex()
+                        .flex_col()
+                        .children(knock_rows),
+                ),
+        );
+    }
+
     let sections: [(&str, &[&RoomMemberItem]); 4] = [
         ("CREATORS & ADMINS", &grouped.admins),
         ("MODERATORS", &grouped.moderators),
@@ -2994,6 +3386,449 @@ fn render_space_banned_section(
         .into_any_element()
 }
 
+fn render_security_tab(
+    shell: &RatrixShell,
+    form: &SpaceSettingsModalState,
+    snapshot: Option<&SpaceSettingsSnapshot>,
+    busy: bool,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let state = shell.state();
+    let own_user_id = state.auth.user_id();
+    let own_server = own_user_id.and_then(extract_server_name_from_user_id);
+
+    let Some(snap) = snapshot else {
+        return div()
+            .flex()
+            .flex_col()
+            .gap(px(spacing::SPACE_3))
+            .child(mono_section_overline("SPACE SECURITY & PRIVACY"))
+            .child(render_status_notice_box(
+                "Loading Space security settings from homeserver...".to_owned(),
+            ))
+            .into_any_element();
+    };
+
+    let current_join_label = format_join_rule_label(&snap.join_rule);
+    let version_tag = snap
+        .room_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| format!(" · Room v{v}"))
+        .unwrap_or_default();
+
+    let allow_ip_literals = form.logic.server_acl_allow_ip_literals;
+    let allow_text = form.acl_allow_input.read(cx).text().to_owned();
+    let deny_text = form.acl_deny_input.read(cx).text().to_owned();
+    let parsed_allow = parse_server_acl_patterns(&allow_text);
+    let parsed_deny = parse_server_acl_patterns(&deny_text);
+    let proposed = RoomServerAcl {
+        allow: parsed_allow.clone(),
+        deny: parsed_deny.clone(),
+        allow_ip_literals,
+    };
+    let lockout_warning = if parsed_allow.is_empty() {
+        Some(
+            "LOCKOUT GUARD: `allow` list is empty — saving is blocked because an empty allow list permanently bricks the Space for every server."
+                .to_owned(),
+        )
+    } else if let Some(hs) = own_server {
+        if !server_acl_allows_server(&proposed, hs) {
+            Some(format!(
+                "LOCKOUT GUARD: Your own homeserver `{hs}` would be blocked by these ACL rules — saving is refused."
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let current_acl_summary = match snap.server_acl.as_ref() {
+        Some(acl) => format!(
+            "Active ACL · allow: [{}] · deny: [{}] · IP literals: {}",
+            if acl.allow.is_empty() {
+                "none".to_owned()
+            } else {
+                acl.allow.join(", ")
+            },
+            if acl.deny.is_empty() {
+                "none".to_owned()
+            } else {
+                acl.deny.join(", ")
+            },
+            if acl.allow_ip_literals {
+                "allowed"
+            } else {
+                "blocked"
+            }
+        ),
+        None => {
+            "No Server ACL set (all federated servers allowed · new ACL defaults to allow: [\"*\"])"
+                .to_owned()
+        }
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(spacing::SPACE_3))
+        // 1. Space Access / Join Rules
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_2))
+                        .child(mono_section_overline("SPACE ACCESS / JOIN RULES"))
+                        .child(
+                            div()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                                .child(SharedString::from(format!(
+                                    "Current: {current_join_label}{version_tag}"
+                                ))),
+                        ),
+                )
+                .when(snap.can_edit_join_rules, |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                mono_toggle_button(
+                                    "space-settings-join-invite-btn",
+                                    "[INVITE ONLY]",
+                                    snap.join_rule == RoomJoinRuleMode::Invite,
+                                )
+                                .when(!busy, |btn| {
+                                    btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_space_settings_join_rule(
+                                            RoomJoinRuleMode::Invite,
+                                            cx,
+                                        );
+                                    }))
+                                }),
+                            )
+                            .child(
+                                mono_toggle_button(
+                                    "space-settings-join-knock-btn",
+                                    if snap.supports_knock {
+                                        "[ASK TO JOIN]"
+                                    } else {
+                                        "[ASK TO JOIN · v7+]"
+                                    },
+                                    snap.join_rule == RoomJoinRuleMode::Knock,
+                                )
+                                .when(!busy, |btn| {
+                                    btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_space_settings_join_rule(
+                                            RoomJoinRuleMode::Knock,
+                                            cx,
+                                        );
+                                    }))
+                                }),
+                            )
+                            .child(
+                                mono_toggle_button(
+                                    "space-settings-join-public-btn",
+                                    "[PUBLIC]",
+                                    snap.join_rule == RoomJoinRuleMode::Public,
+                                )
+                                .when(!busy, |btn| {
+                                    btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_space_settings_join_rule(
+                                            RoomJoinRuleMode::Public,
+                                            cx,
+                                        );
+                                    }))
+                                }),
+                            ),
+                    )
+                })
+                .when(!snap.can_edit_join_rules, |col| {
+                    col.child(render_readonly_field_box(
+                        "Requires Space permission (`m.room.join_rules`) to change.",
+                    ))
+                })
+                .when_some(form.logic.security_error.clone(), |col, err| {
+                    col.child(render_error_banner(err))
+                })
+                .when_some(form.logic.security_notice.clone(), |col, notice| {
+                    col.child(render_status_notice_box(notice))
+                }),
+        )
+        // 2. Guest Access (shown when Space is Public)
+        .when(snap.join_rule == RoomJoinRuleMode::Public, |col| {
+            col.child(mono_hairline_h()).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(spacing::SPACE_2))
+                    .child(mono_section_overline("GUEST ACCESS"))
+                    .when(snap.can_edit_guest_access, |box_el| {
+                        box_el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(spacing::SPACE_2))
+                                .child(
+                                    mono_toggle_button(
+                                        "space-settings-guest-allow-btn",
+                                        "[ALLOW GUESTS]",
+                                        snap.guest_access,
+                                    )
+                                    .when(!busy, |btn| {
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_space_settings_guest_access(true, cx);
+                                        }))
+                                    }),
+                                )
+                                .child(
+                                    mono_toggle_button(
+                                        "space-settings-guest-forbid-btn",
+                                        "[FORBID GUESTS]",
+                                        !snap.guest_access,
+                                    )
+                                    .when(!busy, |btn| {
+                                        btn.on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_space_settings_guest_access(false, cx);
+                                        }))
+                                    }),
+                                ),
+                        )
+                    })
+                    .when(!snap.can_edit_guest_access, |box_el| {
+                        box_el.child(render_readonly_field_box(if snap.guest_access {
+                            "Guests can join (Read-only)"
+                        } else {
+                            "Guests forbidden (Read-only)"
+                        }))
+                    }),
+            )
+        })
+        .child(mono_hairline_h())
+        // 3. Space History Visibility
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_2))
+                .child(mono_section_overline("HISTORY VISIBILITY"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(spacing::SPACE_1))
+                        .children(RoomHistoryVisibility::ALL.into_iter().map(|vis| {
+                            let active = vis == snap.history_visibility;
+                            if snap.can_edit_history_visibility {
+                                mono_toggle_button(
+                                    SharedString::from(format!("space-settings-history-{vis:?}")),
+                                    vis.label(),
+                                    active,
+                                )
+                                .when(!busy, |btn| {
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.submit_space_settings_history_visibility(vis, cx);
+                                    }))
+                                })
+                                .into_any_element()
+                            } else {
+                                render_readonly_field_box(if active {
+                                    vis.label()
+                                } else {
+                                    ""
+                                })
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .font_family(typography::FONT_UI_SANS)
+                        .text_size(px(typography::TEXT_2XS))
+                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                        .child(RoomHistoryVisibility::FUTURE_MESSAGES_NOTE),
+                ),
+        )
+        .child(mono_hairline_h())
+        // 4. Space Server ACLs (`m.room.server_acl`)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(spacing::SPACE_2))
+                        .child(mono_section_overline("SERVER ACLs (m.room.server_acl)"))
+                        .when_some(own_server, |row, hs| {
+                            row.child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child(SharedString::from(format!("Own server: {hs}"))),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .pl(px(spacing::SPACE_3))
+                        .pr(px(spacing::SPACE_2))
+                        .py(px(spacing::SPACE_2))
+                        .bg(mono_rgb(palette::BG_BASE))
+                        .border_l_2()
+                        .border_color(semantic_rgb(semantic::WARN_BORDER))
+                        .flex()
+                        .items_start()
+                        .gap(px(spacing::SPACE_2))
+                        .child(semantic_badge("WARN", SemanticHue::Warn))
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_family(typography::FONT_UI_SANS)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                .child("WARNING: Misconfigured Server ACLs can permanently sever federation or lock servers out of this Space. New ACLs default to allow: [\"*\"]."),
+                        ),
+                )
+                .child(render_readonly_field_box(&current_acl_summary))
+                .when(snap.can_edit_server_acl, |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(spacing::SPACE_1))
+                            .child(render_field_label(
+                                "ALLOW SERVERS (comma or newline separated; default `*`)",
+                            ))
+                            .child(form.acl_allow_input.clone())
+                            .child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child(SharedString::from(if parsed_allow.is_empty() {
+                                        "Parsed allow: (empty)".to_owned()
+                                    } else {
+                                        format!("Parsed allow: {}", parsed_allow.join(" · "))
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(spacing::SPACE_1))
+                            .child(render_field_label(
+                                "DENY SERVERS (comma or newline separated; overrides allow)",
+                            ))
+                            .child(form.acl_deny_input.clone())
+                            .child(
+                                div()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child(SharedString::from(if parsed_deny.is_empty() {
+                                        "Parsed deny: (empty)".to_owned()
+                                    } else {
+                                        format!("Parsed deny: {}", parsed_deny.join(" · "))
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(spacing::SPACE_2))
+                            .child(
+                                mono_toggle_button(
+                                    "space-settings-acl-ip-toggle",
+                                    if allow_ip_literals {
+                                        "[ALLOW IP LITERALS: ON]"
+                                    } else {
+                                        "[ALLOW IP LITERALS: OFF]"
+                                    },
+                                    allow_ip_literals,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.space_settings_form.logic.server_acl_allow_ip_literals =
+                                        !this
+                                            .space_settings_form
+                                            .logic
+                                            .server_acl_allow_ip_literals;
+                                    this.space_settings_form
+                                        .logic
+                                        .on_server_acl_field_changed();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                mono_cta_button(
+                                    "space-settings-save-acl-btn",
+                                    "[SAVE SERVER ACL]",
+                                    !busy && lockout_warning.is_none(),
+                                )
+                                .when(!busy && lockout_warning.is_none(), |btn| {
+                                    btn.on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_space_settings_server_acl(cx);
+                                    }))
+                                }),
+                            ),
+                    )
+                    .when_some(lockout_warning, |col, warn| {
+                        col.child(
+                            div()
+                                .pl(px(spacing::SPACE_3))
+                                .pr(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_2))
+                                .bg(mono_rgb(palette::BG_BASE))
+                                .border_l_2()
+                                .border_color(semantic_rgb(semantic::DANGER_BORDER))
+                                .flex()
+                                .items_start()
+                                .gap(px(spacing::SPACE_2))
+                                .child(semantic_badge("BLOCKED", SemanticHue::Danger))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .child(SharedString::from(warn)),
+                                ),
+                        )
+                    })
+                })
+                .when(!snap.can_edit_server_acl, |col| {
+                    col.child(render_readonly_field_box(
+                        "Requires Space permission (`m.room.server_acl`) to modify.",
+                    ))
+                })
+                .when_some(form.logic.server_acl_error.clone(), |col, err| {
+                    col.child(render_error_banner(err))
+                })
+                .when_some(form.logic.server_acl_notice.clone(), |col, notice| {
+                    col.child(render_status_notice_box(notice))
+                }),
+        )
+        .into_any_element()
+}
+
 fn render_nav_tab_item(
     id: SharedString,
     label: String,
@@ -3179,6 +4014,17 @@ mod tests {
             can_edit_power_levels: can_edit_profile,
             local_power_level: if can_edit_profile { 100 } else { 0 },
             power_levels: ratrix_core::RoomPowerLevelsPolicy::default(),
+            join_rule: RoomJoinRuleMode::Invite,
+            can_edit_join_rules: can_edit_profile,
+            history_visibility: RoomHistoryVisibility::Shared,
+            can_edit_history_visibility: can_edit_profile,
+            guest_access: false,
+            can_edit_guest_access: can_edit_profile,
+            server_acl: None,
+            can_edit_server_acl: can_edit_profile,
+            room_version: Some("11".to_owned()),
+            supports_knock: true,
+            supports_knock_restricted: true,
             children: vec![make_child("!gen:hs", "general", false, true)],
             busy,
             last_error: None,
@@ -3235,6 +4081,17 @@ mod tests {
             can_edit_power_levels: false,
             local_power_level: 0,
             power_levels: ratrix_core::RoomPowerLevelsPolicy::default(),
+            join_rule: RoomJoinRuleMode::Invite,
+            can_edit_join_rules: false,
+            history_visibility: RoomHistoryVisibility::Shared,
+            can_edit_history_visibility: false,
+            guest_access: false,
+            can_edit_guest_access: false,
+            server_acl: None,
+            can_edit_server_acl: false,
+            room_version: None,
+            supports_knock: true,
+            supports_knock_restricted: true,
             children: Vec::new(),
             busy: true,
             last_error: None,
@@ -3665,5 +4522,68 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn space_settings_security_tab_validates_knock_and_server_acl_lockout() {
+        let mut form = SpaceSettingsFormState::default();
+        let mut snap = make_snapshot("!ops:hs", true, true, false);
+        snap.room_version = Some("6".to_owned());
+        snap.supports_knock = false;
+        form.open_for_space(
+            "!ops:hs".to_owned(),
+            SpaceSettingsTab::Security,
+            None,
+            "",
+            Some(&snap),
+        );
+
+        // v6 rejects Knock on Space.
+        assert!(form
+            .prepare_update_join_rule(RoomJoinRuleMode::Knock, Some(&snap), false)
+            .is_err());
+
+        // v11 accepts Knock on Space.
+        snap.room_version = Some("11".to_owned());
+        snap.supports_knock = true;
+        assert_eq!(
+            form.prepare_update_join_rule(RoomJoinRuleMode::Knock, Some(&snap), false)
+                .expect("space knock"),
+            CoreCommand::UpdateRoomJoinRule {
+                room_id: "!ops:hs".to_owned(),
+                join_rule: RoomJoinRuleMode::Knock,
+            }
+        );
+
+        // Server ACL guard blocks empty allow and self-lockout, permits safe ACL.
+        assert!(form
+            .prepare_apply_server_acl("", "", Some("@alice:hs"), true, false)
+            .is_err());
+        assert!(form
+            .prepare_apply_server_acl("*", "hs", Some("@alice:hs"), true, false)
+            .is_err());
+        let acl_cmd = form
+            .prepare_apply_server_acl(
+                "*, *.partner.org",
+                "bad.org",
+                Some("@alice:hs"),
+                true,
+                false,
+            )
+            .expect("safe space ACL");
+        assert_eq!(
+            acl_cmd,
+            CoreCommand::UpdateRoomServerAcl {
+                room_id: "!ops:hs".to_owned(),
+                allow: vec!["*".to_owned(), "*.partner.org".to_owned()],
+                deny: vec!["bad.org".to_owned()],
+                allow_ip_literals: true,
+            }
+        );
+
+        form.reset();
+        assert_eq!(form.active_tab, SpaceSettingsTab::Profile);
+        assert!(!form.server_acl_dirty);
+        assert!(form.server_acl_error.is_none());
     }
 }

@@ -1412,6 +1412,20 @@ fn spawn_backend_effect<B: MatrixBackend>(
                             })
                             .await;
                     }
+                    Err(BackendError::KnockRequired {
+                        target,
+                        via,
+                        message,
+                    }) => {
+                        tracing::info!(target = %target, "Join requires knock; prompting user");
+                        let _ = evt_tx
+                            .send_async(BackendEvent::JoinRequiresKnock {
+                                target,
+                                via,
+                                message,
+                            })
+                            .await;
+                    }
                     Err(err) => {
                         tracing::warn!(room_id = %room_id, error = %err, "Failed joining Matrix room");
                         let _ = evt_tx
@@ -1434,11 +1448,52 @@ fn spawn_backend_effect<B: MatrixBackend>(
                             })
                             .await;
                     }
+                    Err(BackendError::KnockRequired {
+                        target,
+                        via,
+                        message,
+                    }) => {
+                        tracing::info!(target = %target, "Space room join requires knock; prompting user");
+                        let _ = evt_tx
+                            .send_async(BackendEvent::JoinRequiresKnock {
+                                target,
+                                via,
+                                message,
+                            })
+                            .await;
+                    }
                     Err(err) => {
                         tracing::warn!(room_id = %room_id, error = %err, "Failed joining Matrix space room");
                         let _ = evt_tx
                             .send_async(BackendEvent::Error {
                                 scope: "join_space_room".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::KnockRoom {
+                room_id_or_alias,
+                via,
+                reason,
+            } => {
+                tracing::info!(target = %room_id_or_alias, via_count = via.len(), "Knocking on Matrix room");
+                match backend.knock_room(&room_id_or_alias, &via, reason).await {
+                    Ok(knocked_room_id) => {
+                        tracing::info!(room_id = %knocked_room_id, "Sent knock request for Matrix room");
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomKnocked {
+                                room_id: knocked_room_id,
+                                target: room_id_or_alias,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(target = %room_id_or_alias, error = %err, "Failed knocking on Matrix room");
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "knock_room".to_owned(),
                                 message: err.to_string(),
                             })
                             .await;
@@ -1803,12 +1858,73 @@ fn spawn_backend_effect<B: MatrixBackend>(
             BackendEffect::UpdateRoomJoinRule { room_id, join_rule } => {
                 match backend.update_room_join_rule(&room_id, join_rule).await {
                     Ok(()) => {
-                        refresh_and_emit_room_settings(backend.as_ref(), &evt_tx, room_id).await;
+                        refresh_and_emit_room_or_space_settings(backend.as_ref(), &evt_tx, room_id)
+                            .await;
                     }
                     Err(err) => {
                         let _ = evt_tx
                             .send_async(BackendEvent::Error {
                                 scope: "update_room_join_rule".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::UpdateRoomHistoryVisibility {
+                room_id,
+                history_visibility,
+            } => {
+                match backend
+                    .update_room_history_visibility(&room_id, history_visibility)
+                    .await
+                {
+                    Ok(()) => {
+                        refresh_and_emit_room_or_space_settings(backend.as_ref(), &evt_tx, room_id)
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "update_room_history_visibility".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::UpdateRoomGuestAccess {
+                room_id,
+                guest_access,
+            } => {
+                match backend
+                    .update_room_guest_access(&room_id, guest_access)
+                    .await
+                {
+                    Ok(()) => {
+                        refresh_and_emit_room_or_space_settings(backend.as_ref(), &evt_tx, room_id)
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "update_room_guest_access".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::UpdateRoomServerAcl { room_id, acl } => {
+                match backend.update_room_server_acl(&room_id, acl).await {
+                    Ok(()) => {
+                        refresh_and_emit_room_or_space_settings(backend.as_ref(), &evt_tx, room_id)
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "update_room_server_acl".to_owned(),
                                 message: err.to_string(),
                             })
                             .await;
@@ -3200,6 +3316,20 @@ async fn refresh_and_emit_space_settings<B: MatrixBackend>(
     }
 }
 
+async fn refresh_and_emit_room_or_space_settings<B: MatrixBackend>(
+    backend: &B,
+    evt_tx: &flume::Sender<BackendEvent>,
+    room_id: String,
+) {
+    if let Ok(snap) = backend.fetch_space_settings(&room_id).await {
+        let _ = evt_tx
+            .send_async(BackendEvent::SpaceSettingsLoaded(snap))
+            .await;
+    } else {
+        refresh_and_emit_room_settings(backend, evt_tx, room_id).await;
+    }
+}
+
 async fn refresh_and_emit_pinned_messages<B: MatrixBackend>(
     backend: &B,
     evt_tx: &flume::Sender<BackendEvent>,
@@ -3317,6 +3447,7 @@ mod tests {
 
     type MockSearchResultsMap =
         std::collections::HashMap<(String, String), (Vec<crate::domain::RoomSearchResult>, bool)>;
+    type MockKnockRecord = (String, Vec<String>, Option<String>);
 
     #[derive(Default)]
     struct MockMatrixBackend {
@@ -3335,6 +3466,8 @@ mod tests {
         mock_hierarchy_responses:
             StdMutex<std::collections::HashMap<String, Vec<crate::domain::SpaceChildPreview>>>,
         recorded_joined_space_rooms: StdMutex<Vec<(String, Vec<String>)>>,
+        knock_required_rooms: StdMutex<std::collections::HashSet<String>>,
+        recorded_knocks: StdMutex<Vec<MockKnockRecord>>,
         mock_room_members:
             StdMutex<std::collections::HashMap<String, crate::domain::RoomMembersSnapshot>>,
         recorded_moderation_ops: StdMutex<Vec<String>>,
@@ -3553,23 +3686,42 @@ mod tests {
                 .mock_space_settings
                 .lock()
                 .expect("lock mock_space_settings");
-            Ok(map
-                .get(space_id)
-                .cloned()
-                .unwrap_or_else(|| crate::domain::SpaceSettingsSnapshot {
-                    space_id: space_id.to_owned(),
-                    name: "Mock Space".to_owned(),
-                    topic: String::new(),
-                    avatar_url: None,
-                    can_edit_profile: true,
-                    can_manage_children: true,
-                    can_edit_power_levels: true,
-                    local_power_level: 100,
-                    power_levels: crate::domain::RoomPowerLevelsPolicy::default(),
-                    children: Vec::new(),
-                    busy: false,
-                    last_error: None,
-                }))
+            if let Some(snap) = map.get(space_id).cloned() {
+                return Ok(snap);
+            }
+            if self
+                .mock_room_settings
+                .lock()
+                .expect("lock mock_room_settings")
+                .contains_key(space_id)
+            {
+                return Err(BackendError::RoomNotFound(space_id.to_owned()));
+            }
+            Ok(crate::domain::SpaceSettingsSnapshot {
+                space_id: space_id.to_owned(),
+                name: "Mock Space".to_owned(),
+                topic: String::new(),
+                avatar_url: None,
+                can_edit_profile: true,
+                can_manage_children: true,
+                can_edit_power_levels: true,
+                local_power_level: 100,
+                power_levels: crate::domain::RoomPowerLevelsPolicy::default(),
+                join_rule: crate::domain::RoomJoinRuleMode::Invite,
+                can_edit_join_rules: true,
+                history_visibility: crate::domain::RoomHistoryVisibility::Shared,
+                can_edit_history_visibility: true,
+                guest_access: false,
+                can_edit_guest_access: true,
+                server_acl: None,
+                can_edit_server_acl: true,
+                room_version: Some("11".to_owned()),
+                supports_knock: true,
+                supports_knock_restricted: true,
+                children: Vec::new(),
+                busy: false,
+                last_error: None,
+            })
         }
 
         async fn update_space_avatar(
@@ -3638,6 +3790,17 @@ mod tests {
                     can_edit_power_levels: true,
                     local_power_level: 100,
                     power_levels: crate::domain::RoomPowerLevelsPolicy::default(),
+                    join_rule: crate::domain::RoomJoinRuleMode::Invite,
+                    can_edit_join_rules: true,
+                    history_visibility: crate::domain::RoomHistoryVisibility::Shared,
+                    can_edit_history_visibility: true,
+                    guest_access: false,
+                    can_edit_guest_access: true,
+                    server_acl: None,
+                    can_edit_server_acl: true,
+                    room_version: Some("11".to_owned()),
+                    supports_knock: true,
+                    supports_knock_restricted: true,
                     children: Vec::new(),
                     busy: false,
                     last_error: None,
@@ -3689,6 +3852,17 @@ mod tests {
                     can_edit_power_levels: true,
                     local_power_level: 100,
                     power_levels: crate::domain::RoomPowerLevelsPolicy::default(),
+                    join_rule: crate::domain::RoomJoinRuleMode::Invite,
+                    can_edit_join_rules: true,
+                    history_visibility: crate::domain::RoomHistoryVisibility::Shared,
+                    can_edit_history_visibility: true,
+                    guest_access: false,
+                    can_edit_guest_access: true,
+                    server_acl: None,
+                    can_edit_server_acl: true,
+                    room_version: Some("11".to_owned()),
+                    supports_knock: true,
+                    supports_knock_restricted: true,
                     children: Vec::new(),
                     busy: false,
                     last_error: None,
@@ -3836,6 +4010,18 @@ mod tests {
         }
 
         async fn join_room(&self, room_id_or_alias: &str) -> Result<String, BackendError> {
+            if self
+                .knock_required_rooms
+                .lock()
+                .expect("lock knock_required_rooms")
+                .contains(room_id_or_alias)
+            {
+                return Err(BackendError::KnockRequired {
+                    target: room_id_or_alias.to_owned(),
+                    via: vec!["localhost:8008".to_owned()],
+                    message: "Ask to join this room.".to_owned(),
+                });
+            }
             Ok(room_id_or_alias.to_owned())
         }
 
@@ -3848,7 +4034,32 @@ mod tests {
                 .lock()
                 .expect("lock recorded_joined_space_rooms")
                 .push((room_id.to_owned(), via.to_vec()));
+            if self
+                .knock_required_rooms
+                .lock()
+                .expect("lock knock_required_rooms")
+                .contains(room_id)
+            {
+                return Err(BackendError::KnockRequired {
+                    target: room_id.to_owned(),
+                    via: via.to_vec(),
+                    message: "Ask to join this Space channel.".to_owned(),
+                });
+            }
             Ok(room_id.to_owned())
+        }
+
+        async fn knock_room(
+            &self,
+            room_id_or_alias: &str,
+            via: &[String],
+            reason: Option<String>,
+        ) -> Result<String, BackendError> {
+            self.recorded_knocks
+                .lock()
+                .expect("lock recorded_knocks")
+                .push((room_id_or_alias.to_owned(), via.to_vec(), reason));
+            Ok(room_id_or_alias.to_owned())
         }
 
         async fn leave_room(&self, room_id: &str) -> Result<(), BackendError> {
@@ -3919,6 +4130,7 @@ mod tests {
                 .lock()
                 .expect("lock mock_room_members");
             let snap = map.entry(room_id.to_owned()).or_default();
+            snap.knocked_members.retain(|k| k.user_id != user_id);
             snap.members.push(crate::domain::RoomMemberItem {
                 user_id: user_id.to_owned(),
                 display_name: crate::domain::format_display_label(None, user_id),
@@ -3950,6 +4162,7 @@ mod tests {
                 .expect("lock mock_room_members");
             if let Some(snap) = map.get_mut(room_id) {
                 snap.members.retain(|m| m.user_id != user_id);
+                snap.knocked_members.retain(|k| k.user_id != user_id);
             }
             Ok(())
         }
@@ -3973,6 +4186,7 @@ mod tests {
                 .expect("lock mock_room_members");
             if let Some(snap) = map.get_mut(room_id) {
                 snap.members.retain(|m| m.user_id != user_id);
+                snap.knocked_members.retain(|k| k.user_id != user_id);
             }
             Ok(())
         }
@@ -4005,6 +4219,12 @@ mod tests {
                     canonical_alias: None,
                     alt_aliases: Vec::new(),
                     is_encrypted: false,
+                    history_visibility: crate::domain::RoomHistoryVisibility::Shared,
+                    guest_access: false,
+                    server_acl: None,
+                    room_version: Some("11".to_owned()),
+                    supports_knock: true,
+                    supports_knock_restricted: true,
                     permissions: crate::domain::RoomSettingsPermissions::default(),
                     local_power_level: 100,
                     power_levels: crate::domain::RoomPowerLevelsPolicy::default(),
@@ -4040,6 +4260,12 @@ mod tests {
                     canonical_alias: None,
                     alt_aliases: Vec::new(),
                     is_encrypted: false,
+                    history_visibility: crate::domain::RoomHistoryVisibility::Shared,
+                    guest_access: false,
+                    server_acl: None,
+                    room_version: Some("11".to_owned()),
+                    supports_knock: true,
+                    supports_knock_restricted: true,
                     permissions: crate::domain::RoomSettingsPermissions::default(),
                     local_power_level: 100,
                     power_levels: crate::domain::RoomPowerLevelsPolicy::default(),
@@ -4096,6 +4322,54 @@ mod tests {
                 .expect("lock mock_room_settings");
             if let Some(entry) = map.get_mut(room_id) {
                 entry.join_rule = join_rule;
+            }
+            Ok(())
+        }
+
+        async fn update_room_history_visibility(
+            &self,
+            room_id: &str,
+            history_visibility: crate::domain::RoomHistoryVisibility,
+        ) -> Result<(), BackendError> {
+            if let Some(entry) = self
+                .mock_room_settings
+                .lock()
+                .expect("lock mock_room_settings")
+                .get_mut(room_id)
+            {
+                entry.history_visibility = history_visibility;
+            }
+            Ok(())
+        }
+
+        async fn update_room_guest_access(
+            &self,
+            room_id: &str,
+            guest_access: bool,
+        ) -> Result<(), BackendError> {
+            if let Some(entry) = self
+                .mock_room_settings
+                .lock()
+                .expect("lock mock_room_settings")
+                .get_mut(room_id)
+            {
+                entry.guest_access = guest_access;
+            }
+            Ok(())
+        }
+
+        async fn update_room_server_acl(
+            &self,
+            room_id: &str,
+            acl: crate::domain::RoomServerAcl,
+        ) -> Result<(), BackendError> {
+            if let Some(entry) = self
+                .mock_room_settings
+                .lock()
+                .expect("lock mock_room_settings")
+                .get_mut(room_id)
+            {
+                entry.server_acl = Some(acl);
             }
             Ok(())
         }
@@ -5838,6 +6112,7 @@ mod tests {
                         is_voice: true,
                         via: voice_via.clone(),
                         member_count: Some(4),
+                        join_rule: None,
                     },
                     crate::domain::SpaceChildPreview {
                         room_id: text_room_id.clone(),
@@ -5847,6 +6122,7 @@ mod tests {
                         is_voice: false,
                         via: vec!["localhost:8008".to_owned()],
                         member_count: Some(12),
+                        join_rule: None,
                     },
                 ],
             );
@@ -6104,6 +6380,12 @@ mod tests {
                 canonical_alias: None,
                 alt_aliases: Vec::new(),
                 is_encrypted: false,
+                history_visibility: crate::domain::RoomHistoryVisibility::Shared,
+                guest_access: false,
+                server_acl: None,
+                room_version: Some("11".to_owned()),
+                supports_knock: true,
+                supports_knock_restricted: true,
                 permissions: RoomSettingsPermissions {
                     can_edit_name: true,
                     can_edit_topic: true,
@@ -6112,6 +6394,9 @@ mod tests {
                     can_edit_aliases: true,
                     can_enable_encryption: true,
                     can_edit_power_levels: true,
+                    can_edit_history_visibility: true,
+                    can_edit_guest_access: true,
+                    can_edit_server_acl: true,
                 },
                 local_power_level: 100,
                 power_levels: crate::domain::RoomPowerLevelsPolicy::default(),
@@ -6873,6 +7158,17 @@ mod tests {
                 can_edit_power_levels: true,
                 local_power_level: 100,
                 power_levels: crate::domain::RoomPowerLevelsPolicy::default(),
+                join_rule: crate::domain::RoomJoinRuleMode::Invite,
+                can_edit_join_rules: true,
+                history_visibility: crate::domain::RoomHistoryVisibility::Shared,
+                can_edit_history_visibility: true,
+                guest_access: false,
+                can_edit_guest_access: true,
+                server_acl: None,
+                can_edit_server_acl: true,
+                room_version: Some("11".to_owned()),
+                supports_knock: true,
+                supports_knock_restricted: true,
                 children: Vec::new(),
                 busy: false,
                 last_error: None,
@@ -7766,6 +8062,210 @@ mod tests {
         assert!(matches!(tl[0].payload, TimelinePayload::Redacted));
         assert!(matches!(tl[1].payload, TimelinePayload::Redacted));
         assert!(!matches!(tl[2].payload, TimelinePayload::Redacted));
+
+        bridge.send(CoreCommand::Shutdown);
+        let _ = actor_handle.await;
+    }
+
+    #[tokio::test]
+    async fn actor_security_privacy_round_trip_history_guest_acl_and_knock_queue() {
+        use crate::domain::{
+            KnockedMemberItem, RoomHistoryVisibility, RoomJoinRuleMode, RoomMembersSnapshot,
+            RoomServerAcl, RoomSettingsPermissions, RoomSettingsSnapshot,
+        };
+
+        let room_id = "!sec-room:localhost:8008".to_owned();
+        let backend = Arc::new(MockMatrixBackend::default());
+        backend.mock_room_settings.lock().expect("lock").insert(
+            room_id.clone(),
+            RoomSettingsSnapshot {
+                room_id: room_id.clone(),
+                name: "Security".to_owned(),
+                topic: String::new(),
+                avatar_url: None,
+                join_rule: RoomJoinRuleMode::Public,
+                canonical_alias: None,
+                alt_aliases: Vec::new(),
+                is_encrypted: false,
+                history_visibility: RoomHistoryVisibility::Shared,
+                guest_access: false,
+                server_acl: None,
+                room_version: Some("11".to_owned()),
+                supports_knock: true,
+                supports_knock_restricted: true,
+                permissions: RoomSettingsPermissions {
+                    can_edit_name: true,
+                    can_edit_topic: true,
+                    can_edit_avatar: true,
+                    can_edit_join_rules: true,
+                    can_edit_aliases: true,
+                    can_enable_encryption: true,
+                    can_edit_power_levels: true,
+                    can_edit_history_visibility: true,
+                    can_edit_guest_access: true,
+                    can_edit_server_acl: true,
+                },
+                local_power_level: 100,
+                power_levels: crate::domain::RoomPowerLevelsPolicy::default(),
+            },
+        );
+        backend.mock_room_members.lock().expect("lock").insert(
+            room_id.clone(),
+            RoomMembersSnapshot {
+                knocked_members: vec![
+                    KnockedMemberItem {
+                        user_id: "@approveme:localhost:8008".to_owned(),
+                        display_name: "Approve Me".to_owned(),
+                        avatar_url: None,
+                        reason: Some("Colleague".to_owned()),
+                        power_level: 0,
+                    },
+                    KnockedMemberItem {
+                        user_id: "@denyme:localhost:8008".to_owned(),
+                        display_name: "Deny Me".to_owned(),
+                        avatar_url: None,
+                        reason: Some("Spam".to_owned()),
+                        power_level: 0,
+                    },
+                ],
+                local_power_level: 100,
+                invite_level: 0,
+                kick_level: 50,
+                ban_level: 50,
+                ..Default::default()
+            },
+        );
+        backend
+            .knock_required_rooms
+            .lock()
+            .expect("lock")
+            .insert("#knock-only:localhost:8008".to_owned());
+
+        let mut initial = AppState::empty_logged_out();
+        initial.auth = AuthState::LoggedIn(SessionMeta {
+            homeserver_url: "https://localhost:8008".to_owned(),
+            user_id: "@admin:localhost:8008".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: true,
+        });
+
+        let (bridge, endpoints) = create_bridge();
+        let actor_handle = tokio::spawn(run_core_actor(initial, Arc::clone(&backend), endpoints));
+
+        // 1. UpdateRoomHistoryVisibility, UpdateRoomGuestAccess, UpdateRoomServerAcl round-trip.
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::UpdateRoomHistoryVisibility {
+                room_id: room_id.clone(),
+                history_visibility: RoomHistoryVisibility::Joined,
+            })
+            .await
+            .unwrap();
+        wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_settings_for(&room_id)
+                .is_some_and(|snap| snap.history_visibility == RoomHistoryVisibility::Joined)
+        })
+        .await;
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::UpdateRoomGuestAccess {
+                room_id: room_id.clone(),
+                guest_access: true,
+            })
+            .await
+            .unwrap();
+        wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_settings_for(&room_id)
+                .is_some_and(|snap| snap.guest_access)
+        })
+        .await;
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::UpdateRoomServerAcl {
+                room_id: room_id.clone(),
+                allow: vec!["*".to_owned()],
+                deny: vec!["evil.example".to_owned()],
+                allow_ip_literals: true,
+            })
+            .await
+            .unwrap();
+        wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_settings_for(&room_id).is_some_and(|snap| {
+                snap.server_acl
+                    == Some(RoomServerAcl {
+                        allow: vec!["*".to_owned()],
+                        deny: vec!["evil.example".to_owned()],
+                        allow_ip_literals: true,
+                    })
+            })
+        })
+        .await;
+
+        // 2. Knock queue approve (invite) & deny (kick) remove users from knocked_members live.
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::InviteUserToRoom {
+                room_id: room_id.clone(),
+                user_id: "@approveme:localhost:8008".to_owned(),
+            })
+            .await
+            .unwrap();
+        wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_members_for(&room_id)
+                .is_some_and(|snap| snap.knocked_members.len() == 1)
+        })
+        .await;
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::KickUser {
+                room_id: room_id.clone(),
+                user_id: "@denyme:localhost:8008".to_owned(),
+                reason: Some("Join request denied".to_owned()),
+            })
+            .await
+            .unwrap();
+        wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.room_members_for(&room_id)
+                .is_some_and(|snap| snap.knocked_members.is_empty())
+        })
+        .await;
+
+        // 3. Requester JoinRoom -> KnockRequired -> KnockRoom -> knocked_room_ids.
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::JoinRoom {
+                room_id: "#knock-only:localhost:8008".to_owned(),
+            })
+            .await
+            .unwrap();
+        let prompted = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.pending_knock_prompt
+                .as_ref()
+                .is_some_and(|p| p.target == "#knock-only:localhost:8008")
+        })
+        .await;
+        assert!(prompted.pending_knock_prompt.is_some());
+
+        bridge
+            .cmd_tx
+            .send_async(CoreCommand::KnockRoom {
+                room_id_or_alias: "#knock-only:localhost:8008".to_owned(),
+                via: vec!["localhost:8008".to_owned()],
+                reason: Some("Please add me".to_owned()),
+            })
+            .await
+            .unwrap();
+        let knocked = wait_for_actor_state(&bridge.evt_rx, |s| {
+            s.knocked_room_ids.contains("#knock-only:localhost:8008")
+                && s.pending_knock_prompt.is_none()
+        })
+        .await;
+        assert!(knocked
+            .knocked_room_ids
+            .contains("#knock-only:localhost:8008"));
 
         bridge.send(CoreCommand::Shutdown);
         let _ = actor_handle.await;

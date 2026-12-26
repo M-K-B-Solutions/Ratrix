@@ -1,7 +1,7 @@
 //! `matrix-sdk` (`0.20`) + `vodozemac` + encrypted SQLite implementation of [`MatrixBackend`].
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io::Read as _,
     path::{Path, PathBuf},
     pin::pin,
@@ -81,6 +81,8 @@ use matrix_sdk::{
                 canonical_alias::RoomCanonicalAliasEventContent,
                 encrypted::OriginalSyncRoomEncryptedEvent,
                 encryption::RoomEncryptionEventContent,
+                guest_access::{GuestAccess, RoomGuestAccessEventContent},
+                history_visibility::{HistoryVisibility, RoomHistoryVisibilityEventContent},
                 join_rules::{AllowRule, JoinRule, RoomJoinRulesEventContent},
                 member::{MembershipState, OriginalSyncRoomMemberEvent},
                 message::{
@@ -94,6 +96,7 @@ use matrix_sdk::{
                     UserPowerLevel,
                 },
                 redaction::{OriginalSyncRoomRedactionEvent, SyncRoomRedactionEvent},
+                server_acl::RoomServerAclEventContent,
                 ImageInfo, MediaSource,
             },
             space::{child::SpaceChildEventContent, parent::SpaceParentEventContent},
@@ -106,7 +109,7 @@ use matrix_sdk::{
             GlobalAccountDataEventType, InitialStateEvent, Mentions, StateEventType,
             SyncEphemeralRoomEvent, TimelineEventType,
         },
-        room::RoomType,
+        room::{JoinRuleSummary, RoomType},
         serde::Raw,
         DirectUserIdentifier, EventId, Int, MxcUri, OwnedDeviceId, OwnedEventId, OwnedRoomAliasId,
         OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, RoomOrAliasId,
@@ -140,21 +143,23 @@ use crate::{
         apply_power_levels_policy_update, can_user_pin_events, classify_member_role,
         compute_room_settings_permissions, compute_space_settings_permissions,
         extract_mentioned_user_ids, format_display_label, normalize_user_search_query,
-        parse_matrix_join_target, sort_account_devices, sort_banned_members, sort_room_members,
-        validate_assignable_power_level, validate_matrix_user_id, validate_room_alias,
-        validate_room_id, validate_space_avatar_bytes, validate_space_invite_list,
-        AccountDeviceItem, AccountProfileSnapshot, ActiveVerificationState, AttachmentMeta,
-        BannedMemberItem, BulkRedactReport, DeliveryState, DmPeerStatus, HomeserverAuthDiscovery,
+        parse_matrix_join_target, sort_account_devices, sort_banned_members, sort_knocked_members,
+        sort_room_members, validate_assignable_power_level, validate_join_rule_for_room_version,
+        validate_matrix_user_id, validate_room_alias, validate_room_server_acl,
+        validate_space_avatar_bytes, validate_space_invite_list, AccountDeviceItem,
+        AccountProfileSnapshot, ActiveVerificationState, AttachmentMeta, BannedMemberItem,
+        BulkRedactReport, DeliveryState, DmPeerStatus, HomeserverAuthDiscovery, KnockedMemberItem,
         PendingInvite, PinnedMessageItem, RecoveryState, RecoveryStateKind, RecoveryStatusSnapshot,
-        RedactedSecret, ReplyPreview, RoomAliasAction, RoomItem, RoomJoinRuleMode, RoomKind,
-        RoomMemberItem, RoomMemberMembership, RoomMembersSnapshot, RoomNotificationMode,
-        RoomPinnedSnapshot, RoomPowerLevelsPolicy, RoomPowerLevelsPolicyUpdate, RoomSearchResult,
-        RoomSearchSource, RoomSettingsSnapshot, SasEmoji, SecretString, SessionMeta,
-        SpaceCascadeFailure, SpaceCascadeReport, SpaceChannelAccess, SpaceChildInfo,
-        SpaceChildPreview, SpaceItem, SpaceModerationAction, SpaceSettingsSnapshot, StickerMeta,
-        SyncLifecycle, TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult,
-        VerificationPhase, DEFAULT_USER_SEARCH_LIMIT, MAX_BULK_REDACT_LIMIT,
-        MAX_SPACE_AVATAR_BYTES, MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
+        RedactedSecret, ReplyPreview, RoomAliasAction, RoomHistoryVisibility, RoomItem,
+        RoomJoinRuleMode, RoomKind, RoomMemberItem, RoomMemberMembership, RoomMembersSnapshot,
+        RoomNotificationMode, RoomPinnedSnapshot, RoomPowerLevelsPolicy,
+        RoomPowerLevelsPolicyUpdate, RoomSearchResult, RoomSearchSource, RoomServerAcl,
+        RoomSettingsSnapshot, SasEmoji, SecretString, SessionMeta, SpaceCascadeFailure,
+        SpaceCascadeReport, SpaceChannelAccess, SpaceChildInfo, SpaceChildPreview, SpaceItem,
+        SpaceModerationAction, SpaceSettingsSnapshot, StickerMeta, SyncLifecycle,
+        TimelineEventItem, TimelinePayload, TypingUser, UserSearchResult, VerificationPhase,
+        DEFAULT_USER_SEARCH_LIMIT, MAX_BULK_REDACT_LIMIT, MAX_SPACE_AVATAR_BYTES,
+        MAX_USER_SEARCH_LIMIT, SYNTHETIC_DM_SPACE_ID,
     },
     image_pack::{
         extract_html_inline_emotes, parse_account_pack_rooms_json, parse_image_pack_json,
@@ -2826,6 +2831,7 @@ impl MatrixBackend for MatrixSdkBackend {
                                 is_voice,
                                 via,
                                 member_count,
+                                join_rule: Some(map_sdk_join_rule_summary(&summary.join_rule)),
                             },
                         );
                     }
@@ -3644,27 +3650,41 @@ impl MatrixBackend for MatrixSdkBackend {
                     false
                 };
 
-                if is_local_invite {
-                    client
-                        .join_room_by_id(&room_id)
-                        .await
-                        .map_err(|e| BackendError::Protocol(e.to_string()))?
+                let join_res = if is_local_invite {
+                    client.join_room_by_id(&room_id).await
                 } else {
                     if let Some(server) = room_id.server_name() {
                         if seen_via.insert(server.to_string()) {
                             via.push(server.to_owned());
                         }
                     }
-                    client
-                        .join_room_by_id_or_alias(&parsed, &via)
-                        .await
-                        .map_err(|e| BackendError::Protocol(e.to_string()))?
+                    client.join_room_by_id_or_alias(&parsed, &via).await
+                };
+                match join_res {
+                    Ok(room) => room,
+                    Err(err) => {
+                        return Err(classify_join_error_or_knock(
+                            &client,
+                            &parsed,
+                            &via,
+                            err,
+                        )
+                        .await);
+                    }
                 }
             } else {
-                client
-                    .join_room_by_id_or_alias(&parsed, &via)
-                    .await
-                    .map_err(|e| BackendError::Protocol(e.to_string()))?
+                match client.join_room_by_id_or_alias(&parsed, &via).await {
+                    Ok(room) => room,
+                    Err(err) => {
+                        return Err(classify_join_error_or_knock(
+                            &client,
+                            &parsed,
+                            &via,
+                            err,
+                        )
+                        .await);
+                    }
+                }
             };
 
             let joined_id = joined_room.room_id().to_string();
@@ -3701,23 +3721,83 @@ impl MatrixBackend for MatrixSdkBackend {
                 }
             }
 
-            let joined_room = if via_servers.is_empty() {
-                client
-                    .join_room_by_id(&parsed_room_id)
-                    .await
-                    .map_err(|e| BackendError::Protocol(e.to_string()))?
+            let room_or_alias: &RoomOrAliasId = (&*parsed_room_id).into();
+            let join_res = if via_servers.is_empty() {
+                client.join_room_by_id(&parsed_room_id).await
             } else {
-                let room_or_alias: &RoomOrAliasId = (&*parsed_room_id).into();
                 client
                     .join_room_by_id_or_alias(room_or_alias, &via_servers)
                     .await
-                    .map_err(|e| BackendError::Protocol(e.to_string()))?
+            };
+            let joined_room = match join_res {
+                Ok(room) => room,
+                Err(err) => {
+                    return Err(classify_join_error_or_knock(
+                        &client,
+                        room_or_alias,
+                        &via_servers,
+                        err,
+                    )
+                    .await);
+                }
             };
 
             let joined_id = joined_room.room_id().to_string();
             lock_maps(&maps).invalidate_all_space_hierarchies();
             emit_topology_snapshot(&client, &maps, &evt_tx).await;
             Ok(joined_id)
+        })
+        .await
+    }
+
+    async fn knock_room(
+        &self,
+        room_id_or_alias: &str,
+        via: &[String],
+        reason: Option<String>,
+    ) -> Result<String, BackendError> {
+        let parsed_target =
+            parse_matrix_join_target(room_id_or_alias).map_err(BackendError::InvalidInput)?;
+        let via_extra: Vec<String> = via.to_vec();
+        let reason_clean = reason
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty());
+        self.with_client(|client, maps, evt_tx, _hs| async move {
+            let parsed = RoomOrAliasId::parse(&parsed_target.room_id_or_alias).map_err(|e| {
+                BackendError::InvalidInput(format!(
+                    "invalid room ID or alias `{}`: {e}",
+                    parsed_target.room_id_or_alias
+                ))
+            })?;
+
+            let mut via_servers: Vec<OwnedServerName> =
+                Vec::with_capacity(via_extra.len() + parsed_target.via_servers.len() + 1);
+            let mut seen_via = HashSet::new();
+            for raw_server in via_extra.iter().chain(parsed_target.via_servers.iter()) {
+                let trimmed = raw_server.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(server) = ServerName::parse(trimmed) {
+                    if seen_via.insert(server.to_string()) {
+                        via_servers.push(server);
+                    }
+                }
+            }
+            if let Some(server) = parsed.server_name() {
+                if seen_via.insert(server.to_string()) {
+                    via_servers.push(server.to_owned());
+                }
+            }
+
+            let knocked_room = client
+                .knock(parsed, reason_clean, via_servers)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            let knocked_id = knocked_room.room_id().to_string();
+            lock_maps(&maps).invalidate_all_space_hierarchies();
+            emit_topology_snapshot(&client, &maps, &evt_tx).await;
+            Ok(knocked_id)
         })
         .await
     }
@@ -4688,26 +4768,6 @@ impl MatrixBackend for MatrixSdkBackend {
                 "room_id cannot be empty".to_owned(),
             ));
         }
-        let content = match join_rule {
-            RoomJoinRuleMode::Invite => RoomJoinRulesEventContent::new(JoinRule::Invite),
-            RoomJoinRuleMode::Public => RoomJoinRulesEventContent::new(JoinRule::Public),
-            RoomJoinRuleMode::Restricted { allow_space_id } => {
-                let valid_space_id =
-                    validate_room_id(&allow_space_id).map_err(BackendError::InvalidInput)?;
-                let parsed_space_id = RoomId::parse(&valid_space_id).map_err(|e| {
-                    BackendError::InvalidInput(format!("invalid Space ID `{valid_space_id}`: {e}"))
-                })?;
-                RoomJoinRulesEventContent::restricted(vec![AllowRule::room_membership(
-                    parsed_space_id,
-                )])
-            }
-            RoomJoinRuleMode::Knock | RoomJoinRuleMode::Other(_) => {
-                return Err(BackendError::InvalidInput(
-                    "Unsupported join rule: choose Invite-only, Space-restricted, or Public."
-                        .to_owned(),
-                ));
-            }
-        };
 
         self.with_client(|client, _maps, _evt_tx, _hs| async move {
             let parsed = RoomId::parse(&room_id_owned).map_err(|e| {
@@ -4718,6 +4778,153 @@ impl MatrixBackend for MatrixSdkBackend {
                 .filter(|r| r.state() == RoomState::Joined)
                 .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
 
+            let info = room.clone_info();
+            let room_version = info.room_version().map(|v| v.as_str().to_owned());
+            let rules = info.room_version_rules_or_default();
+            let validated_rule = validate_join_rule_for_room_version(
+                join_rule,
+                room_version.as_deref(),
+                rules.authorization.knocking,
+                rules.authorization.knock_restricted_join_rule,
+            )
+            .map_err(BackendError::InvalidInput)?;
+
+            let content = match validated_rule {
+                RoomJoinRuleMode::Invite => RoomJoinRulesEventContent::new(JoinRule::Invite),
+                RoomJoinRuleMode::Public => RoomJoinRulesEventContent::new(JoinRule::Public),
+                RoomJoinRuleMode::Knock => RoomJoinRulesEventContent::new(JoinRule::Knock),
+                RoomJoinRuleMode::Restricted { allow_space_id } => {
+                    let parsed_space_id = RoomId::parse(&allow_space_id).map_err(|e| {
+                        BackendError::InvalidInput(format!(
+                            "invalid Space ID `{allow_space_id}`: {e}"
+                        ))
+                    })?;
+                    RoomJoinRulesEventContent::restricted(vec![AllowRule::room_membership(
+                        parsed_space_id,
+                    )])
+                }
+                RoomJoinRuleMode::KnockRestricted { allow_space_id } => {
+                    let parsed_space_id = RoomId::parse(&allow_space_id).map_err(|e| {
+                        BackendError::InvalidInput(format!(
+                            "invalid Space ID `{allow_space_id}`: {e}"
+                        ))
+                    })?;
+                    RoomJoinRulesEventContent::knock_restricted(vec![AllowRule::room_membership(
+                        parsed_space_id,
+                    )])
+                }
+                RoomJoinRuleMode::Other(_) => {
+                    return Err(BackendError::InvalidInput(
+                        "Unsupported join rule.".to_owned(),
+                    ));
+                }
+            };
+
+            room.send_state_event(content)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn update_room_history_visibility(
+        &self,
+        room_id: &str,
+        history_visibility: RoomHistoryVisibility,
+    ) -> Result<(), BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        if room_id_owned.is_empty() {
+            return Err(BackendError::InvalidInput(
+                "room_id cannot be empty".to_owned(),
+            ));
+        }
+        let sdk_visibility = match history_visibility {
+            RoomHistoryVisibility::WorldReadable => HistoryVisibility::WorldReadable,
+            RoomHistoryVisibility::Shared => HistoryVisibility::Shared,
+            RoomHistoryVisibility::Invited => HistoryVisibility::Invited,
+            RoomHistoryVisibility::Joined => HistoryVisibility::Joined,
+        };
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let parsed = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed)
+                .filter(|r| r.state() == RoomState::Joined)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+            room.send_state_event(RoomHistoryVisibilityEventContent::new(sdk_visibility))
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn update_room_guest_access(
+        &self,
+        room_id: &str,
+        guest_access: bool,
+    ) -> Result<(), BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        if room_id_owned.is_empty() {
+            return Err(BackendError::InvalidInput(
+                "room_id cannot be empty".to_owned(),
+            ));
+        }
+        let sdk_guest_access = if guest_access {
+            GuestAccess::CanJoin
+        } else {
+            GuestAccess::Forbidden
+        };
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let parsed = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed)
+                .filter(|r| r.state() == RoomState::Joined)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+            room.send_state_event(RoomGuestAccessEventContent::new(sdk_guest_access))
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn update_room_server_acl(
+        &self,
+        room_id: &str,
+        acl: RoomServerAcl,
+    ) -> Result<(), BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        if room_id_owned.is_empty() {
+            return Err(BackendError::InvalidInput(
+                "room_id cannot be empty".to_owned(),
+            ));
+        }
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            let own_server = client
+                .user_id()
+                .map(|u| u.server_name().as_str().to_owned())
+                .ok_or(BackendError::NotAuthenticated)?;
+            let validated =
+                validate_room_server_acl(&acl, &own_server).map_err(BackendError::InvalidInput)?;
+
+            let parsed = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed)
+                .filter(|r| r.state() == RoomState::Joined)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+
+            let content = RoomServerAclEventContent::new(
+                validated.allow_ip_literals,
+                validated.allow,
+                validated.deny,
+            );
             room.send_state_event(content)
                 .await
                 .map_err(|e| BackendError::Protocol(e.to_string()))?;
@@ -7599,6 +7806,9 @@ fn register_client_handlers(
                                 | "m.room.topic"
                                 | "m.room.avatar"
                                 | "m.room.join_rules"
+                                | "m.room.history_visibility"
+                                | "m.room.guest_access"
+                                | "m.room.server_acl"
                                 | "m.room.canonical_alias"
                                 | "m.room.encryption"
                         ) {
@@ -7924,12 +8134,16 @@ fn register_client_handlers(
                         .is_some_and(|me| me.as_str() == ev.state_key.as_str());
                     let prev_membership = ev.unsigned.prev_content.as_ref().map(|c| &c.membership);
                     let membership_changed = prev_membership != Some(&ev.content.membership);
+                    let touches_knock = ev.content.membership == MembershipState::Knock
+                        || prev_membership == Some(&MembershipState::Knock);
 
                     if room.is_space() {
-                        if is_own_member && membership_changed {
+                        if is_own_member && (membership_changed || touches_knock) {
                             notify_topology_refresh(&maps);
                         }
-                        if room.state() == RoomState::Joined && membership_changed {
+                        if room.state() == RoomState::Joined
+                            && (membership_changed || touches_knock)
+                        {
                             let client_bg = client.clone();
                             let room_bg = room.clone();
                             let evt_bg = evt_tx.clone();
@@ -7968,10 +8182,10 @@ fn register_client_handlers(
                             Instant::now(),
                         )
                     };
-                    if should_refresh {
+                    if should_refresh || (is_own_member && touches_knock) {
                         notify_topology_refresh(&maps);
                     }
-                    if room.state() == RoomState::Joined && membership_changed {
+                    if room.state() == RoomState::Joined && (membership_changed || touches_knock) {
                         let client_bg = client.clone();
                         let room_bg = room.clone();
                         let evt_bg = evt_tx.clone();
@@ -8594,6 +8808,9 @@ fn build_native_sliding_sync_required_state() -> Vec<(StateEventType, String)> {
         (StateEventType::RoomTopic, String::new()),
         (StateEventType::RoomAvatar, String::new()),
         (StateEventType::RoomJoinRules, String::new()),
+        (StateEventType::RoomHistoryVisibility, String::new()),
+        (StateEventType::RoomGuestAccess, String::new()),
+        (StateEventType::RoomServerAcl, String::new()),
         (StateEventType::RoomCanonicalAlias, String::new()),
         (StateEventType::RoomPowerLevels, String::new()),
         (StateEventType::RoomTombstone, String::new()),
@@ -8675,6 +8892,7 @@ fn build_local_space_child_preview(
         is_voice,
         via: via_servers,
         member_count: None,
+        join_rule: Some(map_sdk_join_rule(child_room.join_rule())),
     })
 }
 
@@ -9435,6 +9653,16 @@ async fn emit_topology_snapshot(
         })
         .await;
     emit_pending_invites_snapshot(client, evt_tx).await;
+    let knocked_room_ids: BTreeSet<String> = all_rooms
+        .iter()
+        .filter(|r| r.state() == RoomState::Knocked)
+        .map(|r| r.room_id().to_string())
+        .collect();
+    let _ = evt_tx
+        .send_async(BackendEvent::KnockedRoomsUpdated {
+            room_ids: knocked_room_ids,
+        })
+        .await;
 }
 
 async fn emit_pending_invites_snapshot(client: &Client, evt_tx: &flume::Sender<BackendEvent>) {
@@ -11868,6 +12096,10 @@ async fn build_room_members_snapshot_inner(
         .members_no_sync(RoomMemberships::BAN)
         .await
         .unwrap_or_default();
+    let raw_knocked = room
+        .members_no_sync(RoomMemberships::KNOCK)
+        .await
+        .unwrap_or_default();
 
     let power_levels = fetch_authoritative_power_levels(client, room).await;
     let local_power_level = client
@@ -11920,8 +12152,32 @@ async fn build_room_members_snapshot_inner(
         })
         .collect();
 
+    let mut knocked_members: Vec<KnockedMemberItem> = raw_knocked
+        .into_iter()
+        .map(|member| {
+            let power_level = user_power_level_to_i64(power_levels.for_user(member.user_id()));
+            let reason = member
+                .event()
+                .reason()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(ToOwned::to_owned);
+            KnockedMemberItem {
+                user_id: member.user_id().to_string(),
+                display_name: format_display_label(
+                    member.display_name(),
+                    member.user_id().as_str(),
+                ),
+                avatar_url: member.avatar_url().map(ToString::to_string),
+                reason,
+                power_level,
+            }
+        })
+        .collect();
+
     sort_room_members(&mut members);
     sort_banned_members(&mut banned_members);
+    sort_knocked_members(&mut knocked_members);
 
     let power_levels_event_level =
         i64::from(power_levels.for_state(StateEventType::RoomPowerLevels));
@@ -11930,6 +12186,7 @@ async fn build_room_members_snapshot_inner(
     Ok(RoomMembersSnapshot {
         members,
         banned_members,
+        knocked_members,
         local_power_level,
         invite_level: i64::from(power_levels.invite),
         kick_level: i64::from(power_levels.kick),
@@ -11957,6 +12214,30 @@ async fn build_room_members_snapshot_no_sync(
     build_room_members_snapshot_inner(client, room, false).await
 }
 
+async fn fetch_room_server_acl(room: &Room) -> Option<RoomServerAcl> {
+    let raw = room
+        .get_state_event_static::<RoomServerAclEventContent>()
+        .await
+        .ok()??;
+    let ev = raw.deserialize().ok()?;
+    let content = ev.as_sync()?.as_original()?.content.clone();
+    Some(RoomServerAcl {
+        allow: content.allow,
+        deny: content.deny,
+        allow_ip_literals: content.allow_ip_literals,
+    })
+}
+
+fn map_sdk_history_visibility(vis: HistoryVisibility) -> RoomHistoryVisibility {
+    match vis {
+        HistoryVisibility::WorldReadable => RoomHistoryVisibility::WorldReadable,
+        HistoryVisibility::Shared => RoomHistoryVisibility::Shared,
+        HistoryVisibility::Invited => RoomHistoryVisibility::Invited,
+        HistoryVisibility::Joined => RoomHistoryVisibility::Joined,
+        _ => RoomHistoryVisibility::Shared,
+    }
+}
+
 async fn build_room_settings_snapshot(client: &Client, room: &Room) -> RoomSettingsSnapshot {
     let room_id_owned = room.room_id().to_string();
     let name = room
@@ -11973,6 +12254,14 @@ async fn build_room_settings_snapshot(client: &Client, room: &Room) -> RoomSetti
         .into_iter()
         .map(|a| a.to_string())
         .collect();
+    let history_visibility = map_sdk_history_visibility(room.history_visibility_or_default());
+    let guest_access = matches!(room.guest_access(), GuestAccess::CanJoin);
+    let server_acl = fetch_room_server_acl(room).await;
+    let info = room.clone_info();
+    let room_version = info.room_version().map(|v| v.as_str().to_owned());
+    let rules = info.room_version_rules_or_default();
+    let supports_knock = rules.authorization.knocking;
+    let supports_knock_restricted = rules.authorization.knock_restricted_join_rule;
 
     let power_levels = fetch_authoritative_power_levels(client, room).await;
     let local_power_level = client
@@ -11992,6 +12281,12 @@ async fn build_room_settings_snapshot(client: &Client, room: &Room) -> RoomSetti
         canonical_alias,
         alt_aliases,
         is_encrypted,
+        history_visibility,
+        guest_access,
+        server_acl,
+        room_version,
+        supports_knock,
+        supports_knock_restricted,
         permissions,
         local_power_level,
         power_levels: policy,
@@ -12077,7 +12372,18 @@ async fn build_space_settings_snapshot(
     let policy = power_levels_to_policy(&power_levels);
     let (can_edit_profile, can_manage_children) =
         compute_space_settings_permissions(local_power_level, policy.state_default, &policy.events);
+    let room_perms =
+        compute_room_settings_permissions(local_power_level, policy.state_default, &policy.events);
     let can_edit_power_levels = policy.can_edit_power_levels(local_power_level);
+    let join_rule = map_sdk_join_rule(space_room.join_rule());
+    let history_visibility = map_sdk_history_visibility(space_room.history_visibility_or_default());
+    let guest_access = matches!(space_room.guest_access(), GuestAccess::CanJoin);
+    let server_acl = fetch_room_server_acl(space_room).await;
+    let info = space_room.clone_info();
+    let room_version = info.room_version().map(|v| v.as_str().to_owned());
+    let rules = info.room_version_rules_or_default();
+    let supports_knock = rules.authorization.knocking;
+    let supports_knock_restricted = rules.authorization.knock_restricted_join_rule;
     let children = collect_space_children(client, maps, space_room).await;
 
     SpaceSettingsSnapshot {
@@ -12090,6 +12396,17 @@ async fn build_space_settings_snapshot(
         can_edit_power_levels,
         local_power_level,
         power_levels: policy,
+        join_rule,
+        can_edit_join_rules: room_perms.can_edit_join_rules,
+        history_visibility,
+        can_edit_history_visibility: room_perms.can_edit_history_visibility,
+        guest_access,
+        can_edit_guest_access: room_perms.can_edit_guest_access,
+        server_acl,
+        can_edit_server_acl: room_perms.can_edit_server_acl,
+        room_version,
+        supports_knock,
+        supports_knock_restricted,
         children,
         busy: false,
         last_error: None,
@@ -12141,8 +12458,74 @@ fn map_sdk_join_rule(rule: Option<JoinRule>) -> RoomJoinRuleMode {
                 _ => None,
             })
             .unwrap_or_else(|| RoomJoinRuleMode::Other("restricted".to_owned())),
+        Some(JoinRule::KnockRestricted(restricted)) => restricted
+            .allow
+            .into_iter()
+            .find_map(|allow| match allow {
+                AllowRule::RoomMembership(membership) => Some(RoomJoinRuleMode::KnockRestricted {
+                    allow_space_id: membership.room_id.to_string(),
+                }),
+                _ => None,
+            })
+            .unwrap_or_else(|| RoomJoinRuleMode::Other("knock_restricted".to_owned())),
         Some(other) => RoomJoinRuleMode::Other(other.as_str().to_owned()),
     }
+}
+
+fn map_sdk_join_rule_summary(summary: &JoinRuleSummary) -> RoomJoinRuleMode {
+    match summary {
+        JoinRuleSummary::Invite => RoomJoinRuleMode::Invite,
+        JoinRuleSummary::Public => RoomJoinRuleMode::Public,
+        JoinRuleSummary::Knock => RoomJoinRuleMode::Knock,
+        JoinRuleSummary::Restricted(restricted) => restricted
+            .allowed_room_ids
+            .first()
+            .map(|rid| RoomJoinRuleMode::Restricted {
+                allow_space_id: rid.to_string(),
+            })
+            .unwrap_or_else(|| RoomJoinRuleMode::Other("restricted".to_owned())),
+        JoinRuleSummary::KnockRestricted(restricted) => restricted
+            .allowed_room_ids
+            .first()
+            .map(|rid| RoomJoinRuleMode::KnockRestricted {
+                allow_space_id: rid.to_string(),
+            })
+            .unwrap_or_else(|| RoomJoinRuleMode::Other("knock_restricted".to_owned())),
+        other => RoomJoinRuleMode::Other(other.kind().as_str().to_owned()),
+    }
+}
+
+async fn classify_join_error_or_knock(
+    client: &Client,
+    target: &RoomOrAliasId,
+    via: &[OwnedServerName],
+    err: matrix_sdk::Error,
+) -> BackendError {
+    let err_str = err.to_string();
+    let is_forbidden = matches!(err.client_api_error_kind(), Some(ErrorKind::Forbidden))
+        || err_str.to_ascii_lowercase().contains("m_forbidden");
+    if is_forbidden {
+        let preview_knockable = match client.get_room_preview(target, via.to_vec()).await {
+            Ok(preview) => matches!(
+                preview.join_rule,
+                Some(JoinRuleSummary::Knock | JoinRuleSummary::KnockRestricted(_))
+            ),
+            Err(_) => {
+                let lower = err_str.to_ascii_lowercase();
+                lower.contains("knock") || lower.contains("not invited")
+            }
+        };
+        if preview_knockable {
+            return BackendError::KnockRequired {
+                target: target.to_string(),
+                via: via.iter().map(ToString::to_string).collect(),
+                message:
+                    "This room requires approval to join. You can send a join request (knock)."
+                        .to_owned(),
+            };
+        }
+    }
+    BackendError::Protocol(err_str)
 }
 
 fn apply_canonical_alias_action(
@@ -12677,6 +13060,7 @@ mod tests {
             is_voice: true,
             via: vec!["matrix.org".to_owned()],
             member_count: Some(3),
+            join_rule: None,
         };
         maps.set_cached_space_hierarchy(
             "!ops:matrix.org".to_owned(),
@@ -14081,5 +14465,46 @@ mod tests {
             Some(&Int::from(25))
         );
         assert_eq!(out.events_default, Int::from(50));
+    }
+
+    #[test]
+    fn sliding_sync_required_state_and_sdk_mappers_cover_security_and_knock_restricted() {
+        let required = build_native_sliding_sync_required_state();
+        assert!(required.contains(&(StateEventType::RoomHistoryVisibility, String::new())));
+        assert!(required.contains(&(StateEventType::RoomGuestAccess, String::new())));
+        assert!(required.contains(&(StateEventType::RoomServerAcl, String::new())));
+        assert!(required.contains(&(StateEventType::RoomJoinRules, String::new())));
+
+        let space_id = RoomId::parse("!space:matrix.org").unwrap();
+        assert_eq!(
+            map_sdk_join_rule(Some(JoinRule::KnockRestricted(
+                matrix_sdk::ruma::events::room::join_rules::Restricted::new(vec![
+                    AllowRule::room_membership(space_id.clone())
+                ])
+            ))),
+            RoomJoinRuleMode::KnockRestricted {
+                allow_space_id: "!space:matrix.org".to_owned(),
+            }
+        );
+        assert_eq!(
+            map_sdk_join_rule_summary(&JoinRuleSummary::Knock),
+            RoomJoinRuleMode::Knock
+        );
+        assert_eq!(
+            map_sdk_history_visibility(HistoryVisibility::WorldReadable),
+            RoomHistoryVisibility::WorldReadable
+        );
+        assert_eq!(
+            map_sdk_history_visibility(HistoryVisibility::Shared),
+            RoomHistoryVisibility::Shared
+        );
+        assert_eq!(
+            map_sdk_history_visibility(HistoryVisibility::Invited),
+            RoomHistoryVisibility::Invited
+        );
+        assert_eq!(
+            map_sdk_history_visibility(HistoryVisibility::Joined),
+            RoomHistoryVisibility::Joined
+        );
     }
 }

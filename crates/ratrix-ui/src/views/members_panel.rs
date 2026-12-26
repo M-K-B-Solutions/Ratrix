@@ -5,8 +5,8 @@ use gpui::{
     SharedString, Window,
 };
 use ratrix_core::{
-    parse_custom_power_level, CoreCommand, RoomMemberItem, RoomMemberMembership, RoomMemberRole,
-    RoomMembersSnapshot,
+    parse_custom_power_level, CoreCommand, KnockedMemberItem, RoomMemberItem, RoomMemberMembership,
+    RoomMemberRole, RoomMembersSnapshot,
 };
 use ratrix_theme::{palette, spacing, typography, SemanticHue};
 
@@ -530,6 +530,14 @@ pub fn render_members_panel(
                 .when(snapshot.is_some(), |body| {
                     let mut list = body;
                     let snap_ref = snapshot.as_ref().expect("snapshot checked");
+                    if !snap_ref.knocked_members.is_empty() {
+                        list = list.child(render_join_requests_section(
+                            snap_ref,
+                            &active_room_id,
+                            own_user_id.as_deref(),
+                            cx,
+                        ));
+                    }
                     if !grouped.admins.is_empty() {
                         list = list.child(render_member_section(
                             format!("ADMINS — {}", grouped.admins.len()),
@@ -740,6 +748,177 @@ fn render_member_section(
     }
 
     section.into_any_element()
+}
+
+fn render_join_requests_section(
+    snap: &RoomMembersSnapshot,
+    room_id: &str,
+    own_user_id: Option<&str>,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let mut section = div().flex().flex_col().gap(px(spacing::SPACE_1)).child(
+        mono_section_overline(format!("JOIN REQUESTS — {}", snap.knocked_members.len()))
+            .px(px(spacing::SPACE_1)),
+    );
+
+    for (ix, knocked) in snap.knocked_members.iter().enumerate() {
+        let can_approve = snap.can_approve_knock(own_user_id, knocked);
+        let can_deny = snap.can_deny_knock(own_user_id, knocked);
+        let can_ban = snap.can_ban_knock(own_user_id, knocked);
+        let rid_approve = room_id.to_owned();
+        let uid_approve = knocked.user_id.clone();
+        let rid_deny = room_id.to_owned();
+        let uid_deny = knocked.user_id.clone();
+        let rid_ban = room_id.to_owned();
+        let uid_ban = knocked.user_id.clone();
+
+        section = section.child(
+            div()
+                .id(SharedString::from(format!("member-knock-row-{ix}")))
+                .px(px(spacing::SPACE_1))
+                .py(px(spacing::SPACE_1))
+                .bg(mono_rgb(palette::BG_BASE))
+                .border_1()
+                .border_color(mono_rgb(palette::BORDER_STRONG))
+                .flex()
+                .flex_col()
+                .gap(px(spacing::SPACE_1))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .child(mono_avatar_tile(
+                            derive_monogram_initials(&knocked.display_name),
+                            24.0,
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(typography::FONT_UI_SANS)
+                                        .text_size(px(typography::TEXT_SM))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(mono_rgb(palette::PURE_WHITE))
+                                        .child(SharedString::from(knocked.display_name.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_2XS))
+                                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                                        .child(SharedString::from(knocked.user_id.clone())),
+                                ),
+                        )
+                        .child(semantic_badge("KNOCK", SemanticHue::Warn)),
+                )
+                .when_some(knocked.reason.clone(), |col, reason| {
+                    col.child(
+                        div()
+                            .px(px(spacing::SPACE_1))
+                            .font_family(typography::FONT_UI_SANS)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                            .child(SharedString::from(format!("Reason: {reason}"))),
+                    )
+                })
+                .when(can_approve || can_deny || can_ban, |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(spacing::SPACE_1))
+                            .when(can_approve, |row| {
+                                row.child(
+                                    mono_cta_button(
+                                        SharedString::from(format!("member-knock-approve-{ix}")),
+                                        "[APPROVE]",
+                                        true,
+                                    )
+                                    .px(px(spacing::SPACE_1))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            this.dispatch(CoreCommand::InviteUserToRoom {
+                                                room_id: rid_approve.clone(),
+                                                user_id: uid_approve.clone(),
+                                            });
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(can_deny, |row| {
+                                row.child(
+                                    mono_framed_action_button(
+                                        SharedString::from(format!("member-knock-deny-{ix}")),
+                                        "[DENY]",
+                                    )
+                                    .px(px(spacing::SPACE_1))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            this.dispatch(CoreCommand::KickUser {
+                                                room_id: rid_deny.clone(),
+                                                user_id: uid_deny.clone(),
+                                                reason: Some("Join request denied".to_owned()),
+                                            });
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(can_ban, |row| {
+                                row.child(
+                                    mono_ghost_button(
+                                        SharedString::from(format!("member-knock-ban-{ix}")),
+                                        "[BAN]",
+                                    )
+                                    .px(px(spacing::SPACE_1))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            this.dispatch(CoreCommand::BanUser {
+                                                room_id: rid_ban.clone(),
+                                                user_id: uid_ban.clone(),
+                                                reason: None,
+                                            });
+                                        },
+                                    )),
+                                )
+                            }),
+                    )
+                }),
+        );
+    }
+
+    section.into_any_element()
+}
+
+/// Computes available moderation actions for a pending knock request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnockActionPermissions {
+    pub can_approve: bool,
+    pub can_deny: bool,
+    pub can_ban: bool,
+}
+
+impl KnockActionPermissions {
+    pub fn compute(
+        snapshot: &RoomMembersSnapshot,
+        local_user_id: Option<&str>,
+        target: &KnockedMemberItem,
+    ) -> Self {
+        Self {
+            can_approve: snapshot.can_approve_knock(local_user_id, target),
+            can_deny: snapshot.can_deny_knock(local_user_id, target),
+            can_ban: snapshot.can_ban_knock(local_user_id, target),
+        }
+    }
 }
 
 fn render_banned_section(
@@ -1841,5 +2020,41 @@ mod tests {
                 reason: Some("cleanup".to_owned()),
             })
         );
+    }
+
+    #[test]
+    fn knock_action_permissions_gate_approve_deny_and_ban() {
+        let requester = KnockedMemberItem {
+            user_id: "@newbie:m.org".to_owned(),
+            display_name: "Newbie".to_owned(),
+            avatar_url: None,
+            reason: Some("Would love to join".to_owned()),
+            power_level: 0,
+        };
+        let inviter_only = RoomMembersSnapshot {
+            knocked_members: vec![requester.clone()],
+            local_power_level: 10,
+            invite_level: 0,
+            kick_level: 50,
+            ban_level: 50,
+            ..Default::default()
+        };
+        let p1 = KnockActionPermissions::compute(&inviter_only, Some("@helper:m.org"), &requester);
+        assert!(p1.can_approve);
+        assert!(!p1.can_deny);
+        assert!(!p1.can_ban);
+
+        let full_mod = RoomMembersSnapshot {
+            knocked_members: vec![requester.clone()],
+            local_power_level: 50,
+            invite_level: 0,
+            kick_level: 50,
+            ban_level: 50,
+            ..Default::default()
+        };
+        let p2 = KnockActionPermissions::compute(&full_mod, Some("@mod:m.org"), &requester);
+        assert!(p2.can_approve);
+        assert!(p2.can_deny);
+        assert!(p2.can_ban);
     }
 }

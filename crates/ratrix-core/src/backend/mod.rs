@@ -10,11 +10,12 @@ use thiserror::Error;
 use crate::{
     domain::{
         AccountDeviceItem, AccountProfileSnapshot, BulkRedactReport, HomeserverAuthDiscovery,
-        RecoveryStatusSnapshot, RedactedSecret, RoomAliasAction, RoomJoinRuleMode, RoomKind,
-        RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot, RoomPowerLevelsPolicyUpdate,
-        RoomSearchResult, RoomSettingsSnapshot, SecretString, SessionMeta, SpaceCascadeReport,
-        SpaceChannelAccess, SpaceChannelKind, SpaceChildPreview, SpaceModerationAction,
-        SpaceSettingsSnapshot, TimelineEventItem, UserSearchResult,
+        RecoveryStatusSnapshot, RedactedSecret, RoomAliasAction, RoomHistoryVisibility,
+        RoomJoinRuleMode, RoomKind, RoomMembersSnapshot, RoomNotificationMode, RoomPinnedSnapshot,
+        RoomPowerLevelsPolicyUpdate, RoomSearchResult, RoomServerAcl, RoomSettingsSnapshot,
+        SecretString, SessionMeta, SpaceCascadeReport, SpaceChannelAccess, SpaceChannelKind,
+        SpaceChildPreview, SpaceModerationAction, SpaceSettingsSnapshot, TimelineEventItem,
+        UserSearchResult,
     },
     image_pack::ImagePack,
     protocol::BackendEvent,
@@ -77,6 +78,12 @@ pub enum BackendError {
     AttachmentNotFound(String),
     #[error("insufficient permissions: {0}")]
     Forbidden(String),
+    #[error("knock required to join `{target}`: {message}")]
+    KnockRequired {
+        target: String,
+        via: Vec<String>,
+        message: String,
+    },
     #[error("invalid parameter: {0}")]
     InvalidInput(String),
     #[error("operation cancelled")]
@@ -342,6 +349,15 @@ pub trait MatrixBackend: Send + Sync + 'static {
         via: &[String],
     ) -> impl Future<Output = Result<String, BackendError>> + Send;
 
+    fn knock_room(
+        &self,
+        _room_id_or_alias: &str,
+        _via: &[String],
+        _reason: Option<String>,
+    ) -> impl Future<Output = Result<String, BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
     fn leave_room(&self, room_id: &str) -> impl Future<Output = Result<(), BackendError>> + Send;
 
     fn search_users(
@@ -596,6 +612,30 @@ pub trait MatrixBackend: Send + Sync + 'static {
         room_id: &str,
         join_rule: RoomJoinRuleMode,
     ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    fn update_room_history_visibility(
+        &self,
+        _room_id: &str,
+        _history_visibility: RoomHistoryVisibility,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn update_room_guest_access(
+        &self,
+        _room_id: &str,
+        _guest_access: bool,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn update_room_server_acl(
+        &self,
+        _room_id: &str,
+        _acl: RoomServerAcl,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
 
     fn manage_room_alias(
         &self,

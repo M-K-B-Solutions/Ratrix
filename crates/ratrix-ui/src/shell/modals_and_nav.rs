@@ -2492,11 +2492,167 @@ impl RatrixShell {
             .read(cx)
             .text()
             .to_owned();
+        let room_id = self.room_settings_form.logic.room_id.clone();
+        let snapshot = self.state.room_settings_for(&room_id).cloned();
         if let Ok(cmd) = self
             .room_settings_form
             .logic
-            .prepare_apply_join_rule(&fallback_raw)
+            .prepare_apply_join_rule(&fallback_raw, snapshot.as_ref())
         {
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn submit_room_settings_history_visibility(
+        &mut self,
+        history_visibility: ratrix_core::RoomHistoryVisibility,
+        cx: &mut Context<Self>,
+    ) {
+        let room_id = self.room_settings_form.logic.room_id.clone();
+        let can_edit = self
+            .state
+            .room_settings_for(&room_id)
+            .is_some_and(|s| s.permissions.can_edit_history_visibility);
+        if let Ok(cmd) = self
+            .room_settings_form
+            .logic
+            .prepare_update_history_visibility(history_visibility, can_edit)
+        {
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn submit_room_settings_guest_access(
+        &mut self,
+        guest_access: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let room_id = self.room_settings_form.logic.room_id.clone();
+        let can_edit = self
+            .state
+            .room_settings_for(&room_id)
+            .is_some_and(|s| s.permissions.can_edit_guest_access);
+        if let Ok(cmd) = self
+            .room_settings_form
+            .logic
+            .prepare_update_guest_access(guest_access, can_edit)
+        {
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn submit_room_settings_server_acl(&mut self, cx: &mut Context<Self>) {
+        let room_id = self.room_settings_form.logic.room_id.clone();
+        let can_edit = self
+            .state
+            .room_settings_for(&room_id)
+            .is_some_and(|s| s.permissions.can_edit_server_acl);
+        let own_user_id = self.state.auth.user_id().map(str::to_owned);
+        let allow_raw = self
+            .room_settings_form
+            .acl_allow_input
+            .read(cx)
+            .text()
+            .to_owned();
+        let deny_raw = self
+            .room_settings_form
+            .acl_deny_input
+            .read(cx)
+            .text()
+            .to_owned();
+        if let Ok(cmd) = self.room_settings_form.logic.prepare_apply_server_acl(
+            &allow_raw,
+            &deny_raw,
+            own_user_id.as_deref(),
+            can_edit,
+        ) {
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn submit_space_settings_join_rule(
+        &mut self,
+        join_rule: ratrix_core::RoomJoinRuleMode,
+        cx: &mut Context<Self>,
+    ) {
+        let space_id = self.space_settings_form.logic.space_id.clone();
+        let snapshot = self.state.space_settings_for(&space_id).cloned();
+        let busy = is_space_settings_busy(snapshot.as_ref());
+        if let Ok(cmd) = self.space_settings_form.logic.prepare_update_join_rule(
+            join_rule,
+            snapshot.as_ref(),
+            busy,
+        ) {
+            self.dispatch(cmd);
+        }
+        cx.notify();
+    }
+
+    pub fn submit_space_settings_history_visibility(
+        &mut self,
+        history_visibility: ratrix_core::RoomHistoryVisibility,
+        cx: &mut Context<Self>,
+    ) {
+        let space_id = self.space_settings_form.logic.space_id.clone();
+        let snapshot = self.state.space_settings_for(&space_id);
+        let busy = is_space_settings_busy(snapshot);
+        if busy || !snapshot.is_some_and(|s| s.can_edit_history_visibility) {
+            return;
+        }
+        self.dispatch(CoreCommand::UpdateRoomHistoryVisibility {
+            room_id: space_id,
+            history_visibility,
+        });
+        cx.notify();
+    }
+
+    pub fn submit_space_settings_guest_access(
+        &mut self,
+        guest_access: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let space_id = self.space_settings_form.logic.space_id.clone();
+        let snapshot = self.state.space_settings_for(&space_id);
+        let busy = is_space_settings_busy(snapshot);
+        if busy || !snapshot.is_some_and(|s| s.can_edit_guest_access) {
+            return;
+        }
+        self.dispatch(CoreCommand::UpdateRoomGuestAccess {
+            room_id: space_id,
+            guest_access,
+        });
+        cx.notify();
+    }
+
+    pub fn submit_space_settings_server_acl(&mut self, cx: &mut Context<Self>) {
+        let space_id = self.space_settings_form.logic.space_id.clone();
+        let snapshot = self.state.space_settings_for(&space_id);
+        let busy = is_space_settings_busy(snapshot);
+        let can_edit = snapshot.is_some_and(|s| s.can_edit_server_acl);
+        let own_user_id = self.state.auth.user_id().map(str::to_owned);
+        let allow_raw = self
+            .space_settings_form
+            .acl_allow_input
+            .read(cx)
+            .text()
+            .to_owned();
+        let deny_raw = self
+            .space_settings_form
+            .acl_deny_input
+            .read(cx)
+            .text()
+            .to_owned();
+        if let Ok(cmd) = self.space_settings_form.logic.prepare_apply_server_acl(
+            &allow_raw,
+            &deny_raw,
+            own_user_id.as_deref(),
+            can_edit,
+            busy,
+        ) {
             self.dispatch(cmd);
         }
         cx.notify();

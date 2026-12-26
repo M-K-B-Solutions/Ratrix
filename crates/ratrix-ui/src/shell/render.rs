@@ -851,6 +851,110 @@ impl Render for RatrixShell {
                     }
                 }
             })
+            // Inline Ask-to-Join (knock) prompt banner when joining a knock-enabled room returned M_FORBIDDEN
+            .when_some(
+                self.state
+                    .pending_knock_prompt
+                    .clone()
+                    .filter(|_| self.active_modal != Some(ActiveModal::RoomManager)),
+                |shell_div, prompt| {
+                    let target_knock = prompt.target.clone();
+                    let via_knock = prompt.via.clone();
+                    shell_div.child(
+                        div()
+                            .id("top-knock-prompt-banner")
+                            .h(px(spacing::RECOVERY_BANNER_HEIGHT))
+                            .flex_shrink_0()
+                            .bg(semantic_rgb(semantic::WARN_BG))
+                            .border_b_1()
+                            .border_color(semantic_rgb(semantic::WARN_BORDER))
+                            .child(
+                                div()
+                                    .size_full()
+                                    .pl(px(spacing::SPACE_3 - 2.0))
+                                    .pr(px(spacing::SPACE_3))
+                                    .border_l_2()
+                                    .border_color(semantic_rgb(semantic::WARN_FG))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(spacing::SPACE_3))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(spacing::SPACE_2))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_XS))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(semantic_rgb(semantic::WARN_FG))
+                                                    .child("ASK TO JOIN"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(typography::FONT_UI_SANS)
+                                                    .text_size(px(typography::TEXT_XS))
+                                                    .text_color(mono_rgb(palette::TEXT_PRIMARY))
+                                                    .overflow_hidden()
+                                                    .child(SharedString::from(format!(
+                                                        "{} — {}",
+                                                        prompt.target, prompt.message
+                                                    ))),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(spacing::SPACE_2))
+                                            .flex_shrink_0()
+                                            .child(
+                                                mono_cta_button(
+                                                    "top-knock-ask-btn",
+                                                    "[ASK TO JOIN]",
+                                                    true,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                    this.dispatch(CoreCommand::KnockRoom {
+                                                        room_id_or_alias: target_knock.clone(),
+                                                        via: via_knock.clone(),
+                                                        reason: None,
+                                                    });
+                                                })),
+                                            )
+                                            .child(
+                                                mono_ghost_button(
+                                                    "top-knock-with-reason-btn",
+                                                    "[ADD REASON]",
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.room_modal_form.tab =
+                                                        crate::modals::room_modal::RoomModalTab::Join;
+                                                    this.active_modal =
+                                                        Some(ActiveModal::RoomManager);
+                                                    this.room_modal_form
+                                                        .focus_active_tab(window, cx);
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                mono_ghost_button(
+                                                    "top-knock-dismiss-btn",
+                                                    "[DISMISS]",
+                                                )
+                                                .on_click(cx.listener(|this, _, _, _| {
+                                                    this.dispatch(CoreCommand::DismissKnockPrompt);
+                                                })),
+                                            ),
+                                    ),
+                            ),
+                    )
+                },
+            )
             // Login view OR active switchable layout container
             .child(body_element)
             // Floating bottom-right monochrome toast stack (call/update/error toast above loading toast)

@@ -383,8 +383,10 @@ pub fn render_layout_b(
                     .map(|room| render_compact_room(room, cx))
                     .collect();
                 rows.extend(section.unjoined.into_iter().map(|preview| {
+                    let is_knocked = state.knocked_room_ids.contains(&preview.room_id);
                     render_unjoined_space_room_row(
                         preview,
+                        is_knocked,
                         "layout-b",
                         typography::TEXT_XS,
                         spacing::SPACE_1,

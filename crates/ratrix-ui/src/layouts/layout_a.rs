@@ -10,8 +10,8 @@ use gpui::{
     MouseButton, MouseDownEvent, ObjectFit, SharedString, Window,
 };
 use ratrix_core::{
-    mxid_localpart, CoreCommand, RoomItem, RoomKind, RoomNotificationMode, SpaceChildPreview,
-    SpaceItem, SYNTHETIC_DM_SPACE_ID,
+    mxid_localpart, CoreCommand, RoomItem, RoomJoinRuleMode, RoomKind, RoomNotificationMode,
+    SpaceChildPreview, SpaceItem, SYNTHETIC_DM_SPACE_ID,
 };
 use ratrix_theme::{palette, spacing, typography};
 
@@ -341,8 +341,10 @@ pub fn render_layout_a(
                     })
                     .collect();
                 rows.extend(section.unjoined.into_iter().map(|preview| {
+                    let is_knocked = state.knocked_room_ids.contains(&preview.room_id);
                     render_unjoined_space_room_row(
                         preview,
+                        is_knocked,
                         "layout-a",
                         typography::TEXT_SM,
                         spacing::SPACE_2,
@@ -1193,6 +1195,7 @@ fn render_voice_room_row(
 
 pub(crate) fn render_unjoined_space_room_row(
     preview: &SpaceChildPreview,
+    is_knocked: bool,
     id_prefix: &'static str,
     label_text_size: f32,
     row_gap: f32,
@@ -1202,33 +1205,51 @@ pub(crate) fn render_unjoined_space_room_row(
     let via_row = preview.via.clone();
     let room_id_btn = preview.room_id.clone();
     let via_btn = preview.via.clone();
+    let is_knock_only = matches!(preview.join_rule, Some(RoomJoinRuleMode::Knock));
     let label = format_unjoined_preview_label(preview);
+    let badge_text = if is_knocked {
+        "[REQUESTED]"
+    } else if is_knock_only {
+        "[ASK TO JOIN]"
+    } else {
+        "[JOIN]"
+    };
 
     div()
         .id(SharedString::from(format!(
             "{id_prefix}-unjoined-{}",
             preview.room_id
         )))
-        .cursor_pointer()
+        .when(!is_knocked, |el| el.cursor_pointer())
         .px(px(spacing::SPACE_2))
         .py(px(spacing::SPACE_1))
         .bg(mono_rgb(palette::BG_ELEVATED))
         .text_color(mono_rgb(palette::TEXT_MUTED))
-        .hover(|s| {
-            s.bg(mono_rgb(palette::BG_HOVER))
-                .text_color(mono_rgb(palette::PURE_WHITE))
+        .when(!is_knocked, |el| {
+            el.hover(|s| {
+                s.bg(mono_rgb(palette::BG_HOVER))
+                    .text_color(mono_rgb(palette::PURE_WHITE))
+            })
+            .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
+            .on_click(cx.listener(move |this, _, _, _| {
+                if is_knock_only {
+                    this.dispatch(CoreCommand::KnockRoom {
+                        room_id_or_alias: room_id_row.clone(),
+                        via: via_row.clone(),
+                        reason: None,
+                    });
+                } else {
+                    this.dispatch(CoreCommand::JoinSpaceRoom {
+                        room_id: room_id_row.clone(),
+                        via: via_row.clone(),
+                    });
+                }
+            }))
         })
-        .active(|s| s.bg(mono_rgb(palette::BG_BASE)))
         .flex()
         .items_center()
         .justify_between()
         .gap(px(row_gap))
-        .on_click(cx.listener(move |this, _, _, _| {
-            this.dispatch(CoreCommand::JoinSpaceRoom {
-                room_id: room_id_row.clone(),
-                via: via_row.clone(),
-            });
-        }))
         .child(
             div()
                 .min_w_0()
@@ -1245,29 +1266,43 @@ pub(crate) fn render_unjoined_space_room_row(
                     preview.room_id
                 )))
                 .flex_shrink_0()
-                .cursor_pointer()
+                .when(!is_knocked, |el| el.cursor_pointer())
                 .px(px(spacing::SPACE_1))
                 .py(px(1.0))
                 .bg(mono_rgb(palette::BG_BASE))
-                .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                .text_color(mono_rgb(if is_knocked {
+                    palette::TEXT_MUTED
+                } else {
+                    palette::TEXT_SECONDARY
+                }))
                 .border_1()
                 .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                .hover(|s| {
-                    s.bg(mono_rgb(palette::BG_HOVER))
-                        .text_color(mono_rgb(palette::PURE_WHITE))
-                        .border_color(mono_rgb(palette::BORDER_STRONG))
+                .when(!is_knocked, |el| {
+                    el.hover(|s| {
+                        s.bg(mono_rgb(palette::BG_HOVER))
+                            .text_color(mono_rgb(palette::PURE_WHITE))
+                            .border_color(mono_rgb(palette::BORDER_STRONG))
+                    })
+                    .active(|s| {
+                        s.bg(mono_rgb(palette::BG_VOID))
+                            .border_color(mono_rgb(palette::BORDER_STRONG))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if is_knock_only {
+                            this.dispatch(CoreCommand::KnockRoom {
+                                room_id_or_alias: room_id_btn.clone(),
+                                via: via_btn.clone(),
+                                reason: None,
+                            });
+                        } else {
+                            this.dispatch(CoreCommand::JoinSpaceRoom {
+                                room_id: room_id_btn.clone(),
+                                via: via_btn.clone(),
+                            });
+                        }
+                    }))
                 })
-                .active(|s| {
-                    s.bg(mono_rgb(palette::BG_VOID))
-                        .border_color(mono_rgb(palette::BORDER_STRONG))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.dispatch(CoreCommand::JoinSpaceRoom {
-                        room_id: room_id_btn.clone(),
-                        via: via_btn.clone(),
-                    });
-                }))
                 .child(
                     div()
                         .font_family(typography::FONT_TABULAR_MONO)
@@ -1275,7 +1310,7 @@ pub(crate) fn render_unjoined_space_room_row(
                         .font_weight(FontWeight::BOLD)
                         .line_height(px(typography::LINE_HEIGHT_COMPACT))
                         .whitespace_nowrap()
-                        .child("[JOIN]"),
+                        .child(badge_text),
                 ),
         )
         .into_any_element()
@@ -1320,6 +1355,7 @@ mod tests {
             is_voice,
             via: vec!["example.org".to_owned()],
             member_count: Some(3),
+            join_rule: None,
         }
     }
 

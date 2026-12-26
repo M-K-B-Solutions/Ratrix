@@ -855,6 +855,25 @@ impl RatrixShell {
                 _ => {}
             },
         ));
+        for ent in [
+            space_settings_form.acl_allow_input.clone(),
+            space_settings_form.acl_deny_input.clone(),
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                &ent,
+                window,
+                |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::Changed => {
+                        this.space_settings_form.logic.on_server_acl_field_changed();
+                        cx.notify();
+                    }
+                    InputEvent::Submit => {
+                        this.submit_space_settings_server_acl(cx);
+                    }
+                    _ => {}
+                },
+            ));
+        }
         subscriptions.push(cx.subscribe_in(
             &room_settings_form.custom_policy_pl_input,
             window,
@@ -957,6 +976,25 @@ impl RatrixShell {
                 _ => {}
             },
         ));
+        for ent in [
+            room_settings_form.acl_allow_input.clone(),
+            room_settings_form.acl_deny_input.clone(),
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                &ent,
+                window,
+                |this, _, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Changed => {
+                        this.room_settings_form.logic.on_server_acl_field_changed();
+                        cx.notify();
+                    }
+                    InputEvent::Submit => {
+                        this.submit_room_settings_server_acl(cx);
+                    }
+                    _ => {}
+                },
+            ));
+        }
 
         // Account Settings (Profile display name, Device-revoke password, Ignored users)
         subscriptions.push(cx.subscribe_in(
