@@ -306,6 +306,7 @@ impl RatrixShell {
             self.composer_runtime.typing_idle.cancel();
             self.composer_error_notice = None;
             self.main_mention_autocomplete = AutocompleteState::default();
+            self.thread_mention_autocomplete = AutocompleteState::default();
             self.inline_edit_target = None;
             self.pending_redact_target = None;
             self.reaction_picker_target = None;
@@ -794,6 +795,7 @@ impl RatrixShell {
             self.main_autocomplete = AutocompleteState::default();
             self.main_mention_autocomplete = AutocompleteState::default();
             self.thread_autocomplete = AutocompleteState::default();
+            self.thread_mention_autocomplete = AutocompleteState::default();
             self.composer_runtime.mention_members_fetched_rooms.clear();
             self.composer_runtime.avatar_members_fetched_rooms.clear();
             self.timeline_sync.auto_read_generation =

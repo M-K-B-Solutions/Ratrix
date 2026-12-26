@@ -4,15 +4,16 @@ use std::collections::BTreeMap;
 
 use gpui::{div, prelude::*, px, AnyElement, ClipboardItem, Context, FontWeight, SharedString};
 use ratrix_core::{
-    is_safe_https_url, message_mentions_user, parse_message_markdown, validate_matrix_user_id,
-    validate_shortcode, InlineSpan, MarkdownBlock, ResolvedPackEntry,
+    is_safe_https_url, message_mentions_user, mxid_localpart, parse_message_markdown,
+    validate_matrix_user_id, validate_shortcode, InlineSpan, MarkdownBlock, ResolvedPackEntry,
+    RoomMembersSnapshot,
 };
-use ratrix_theme::{palette, spacing, typography};
+use ratrix_theme::{palette, semantic, spacing, typography};
 
 use crate::{
     layouts::shared::render_mxc_image_box,
     shell::RatrixShell,
-    style::{mono_ghost_button, mono_rgb},
+    style::{mono_ghost_button, mono_rgb, semantic_rgb},
 };
 
 /// Single visual token within a line of a timeline message.
@@ -153,11 +154,17 @@ fn push_wrap_tokens(text: &str, out: &mut Vec<InlineSegment>) {
     }
 }
 
-/// Part of a plain-text span after splitting out `@user:server` or `@localpart` mentions.
+/// Part of a plain-text span after splitting out `@user:server`, `@localpart`, or `@room` mentions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MentionTextPart {
     Plain(String),
-    Mention { text: String, is_self: bool },
+    Mention {
+        text: String,
+        display_label: String,
+        resolved_user_id: Option<String>,
+        is_self: bool,
+        is_room: bool,
+    },
 }
 
 #[inline]
@@ -191,12 +198,79 @@ fn is_valid_mention_token(candidate: &str) -> bool {
     has_alnum
 }
 
+fn resolve_mention_target(
+    candidate: &str,
+    own_user_id: Option<&str>,
+    own_display_name: Option<&str>,
+    room_members: Option<&RoomMembersSnapshot>,
+    sender_can_notify_room: bool,
+) -> (String, Option<String>, bool, bool) {
+    if candidate.eq_ignore_ascii_case("@room") {
+        return ("@room".to_owned(), None, sender_can_notify_room, true);
+    }
+
+    if let Ok(valid_uid) = validate_matrix_user_id(candidate) {
+        let display_label = room_members
+            .and_then(|snap| {
+                snap.members
+                    .iter()
+                    .find(|m| m.user_id.eq_ignore_ascii_case(&valid_uid))
+            })
+            .map(|m| m.display_name.trim())
+            .filter(|dn| !dn.is_empty())
+            .map(|dn| format!("@{dn}"))
+            .unwrap_or_else(|| valid_uid.clone());
+        let is_self =
+            own_user_id.is_some_and(|uid| message_mentions_user(candidate, uid, own_display_name));
+        return (display_label, Some(valid_uid), is_self, false);
+    }
+
+    let bare = candidate.trim_start_matches('@');
+    if let Some(member) = room_members.and_then(|snap| {
+        snap.members.iter().find(|m| {
+            mxid_localpart(&m.user_id).eq_ignore_ascii_case(bare)
+                || m.display_name.trim().eq_ignore_ascii_case(bare)
+        })
+    }) {
+        let display_label = if member.display_name.trim().is_empty() {
+            candidate.to_owned()
+        } else {
+            format!("@{}", member.display_name.trim())
+        };
+        let is_self = own_user_id.is_some_and(|uid| uid.eq_ignore_ascii_case(&member.user_id))
+            || own_user_id
+                .is_some_and(|uid| message_mentions_user(candidate, uid, own_display_name));
+        return (display_label, Some(member.user_id.clone()), is_self, false);
+    }
+
+    let is_self =
+        own_user_id.is_some_and(|uid| message_mentions_user(candidate, uid, own_display_name));
+    let resolved_uid = if is_self {
+        own_user_id.map(str::to_owned)
+    } else {
+        None
+    };
+    (candidate.to_owned(), resolved_uid, is_self, false)
+}
+
 /// Splits `text` into plain runs and `@mention` tokens, rejecting email addresses like `user@example.com`
 /// and preserving trailing sentence punctuation (`@alice:hs,`).
 pub fn split_text_with_mentions(
     text: &str,
     own_user_id: Option<&str>,
     own_display_name: Option<&str>,
+) -> Vec<MentionTextPart> {
+    split_text_with_mentions_for_room(text, own_user_id, own_display_name, None, false)
+}
+
+/// Splits `text` into plain runs and resolved `@mention` pills using room membership metadata
+/// (for clickable user profile links and display-name labels) and `@room` permission context.
+pub fn split_text_with_mentions_for_room(
+    text: &str,
+    own_user_id: Option<&str>,
+    own_display_name: Option<&str>,
+    room_members: Option<&RoomMembersSnapshot>,
+    sender_can_notify_room: bool,
 ) -> Vec<MentionTextPart> {
     if !text.contains('@') {
         return if text.is_empty() {
@@ -244,11 +318,20 @@ pub fn split_text_with_mentions(
                     if cursor > plain_start {
                         out.push(MentionTextPart::Plain(text[plain_start..cursor].to_owned()));
                     }
-                    let is_self = own_user_id
-                        .is_some_and(|uid| message_mentions_user(candidate, uid, own_display_name));
+                    let (display_label, resolved_user_id, is_self, is_room) =
+                        resolve_mention_target(
+                            candidate,
+                            own_user_id,
+                            own_display_name,
+                            room_members,
+                            sender_can_notify_room,
+                        );
                     out.push(MentionTextPart::Mention {
                         text: candidate.to_owned(),
+                        display_label,
+                        resolved_user_id,
                         is_self,
+                        is_room,
                     });
                     cursor += candidate.len();
                     plain_start = cursor;
@@ -282,8 +365,10 @@ enum FlatInlineToken {
         italic: bool,
     },
     Mention {
-        text: String,
+        display_label: String,
+        resolved_user_id: Option<String>,
         is_self: bool,
+        is_room: bool,
         italic: bool,
     },
     InlineCode(String),
@@ -327,27 +412,44 @@ fn push_plain_word_chunks(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_text_with_newlines(
     s: &str,
     bold: bool,
     italic: bool,
     own_user_id: Option<&str>,
     own_display_name: Option<&str>,
+    room_members: Option<&RoomMembersSnapshot>,
+    sender_can_notify_room: bool,
     lines: &mut Vec<Vec<FlatInlineToken>>,
 ) {
     let mut parts = s.split('\n').peekable();
     while let Some(part) = parts.next() {
         if !part.is_empty() {
             let line_tokens = lines.last_mut().unwrap();
-            for seg in split_text_with_mentions(part, own_user_id, own_display_name) {
+            for seg in split_text_with_mentions_for_room(
+                part,
+                own_user_id,
+                own_display_name,
+                room_members,
+                sender_can_notify_room,
+            ) {
                 match seg {
                     MentionTextPart::Plain(plain) => {
                         push_plain_word_chunks(&plain, bold, italic, line_tokens);
                     }
-                    MentionTextPart::Mention { text, is_self } => {
+                    MentionTextPart::Mention {
+                        display_label,
+                        resolved_user_id,
+                        is_self,
+                        is_room,
+                        ..
+                    } => {
                         line_tokens.push(FlatInlineToken::Mention {
-                            text,
+                            display_label,
+                            resolved_user_id,
                             is_self,
+                            is_room,
                             italic,
                         });
                     }
@@ -360,25 +462,49 @@ fn push_text_with_newlines(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flatten_inline_spans(
     spans: &[InlineSpan],
     bold: bool,
     italic: bool,
     own_user_id: Option<&str>,
     own_display_name: Option<&str>,
+    room_members: Option<&RoomMembersSnapshot>,
+    sender_can_notify_room: bool,
     lines: &mut Vec<Vec<FlatInlineToken>>,
 ) {
     for span in spans {
         match span {
-            InlineSpan::Text(t) => {
-                push_text_with_newlines(t, bold, italic, own_user_id, own_display_name, lines)
-            }
-            InlineSpan::Bold(inner) => {
-                flatten_inline_spans(inner, true, italic, own_user_id, own_display_name, lines)
-            }
-            InlineSpan::Italic(inner) => {
-                flatten_inline_spans(inner, bold, true, own_user_id, own_display_name, lines)
-            }
+            InlineSpan::Text(t) => push_text_with_newlines(
+                t,
+                bold,
+                italic,
+                own_user_id,
+                own_display_name,
+                room_members,
+                sender_can_notify_room,
+                lines,
+            ),
+            InlineSpan::Bold(inner) => flatten_inline_spans(
+                inner,
+                true,
+                italic,
+                own_user_id,
+                own_display_name,
+                room_members,
+                sender_can_notify_room,
+                lines,
+            ),
+            InlineSpan::Italic(inner) => flatten_inline_spans(
+                inner,
+                bold,
+                true,
+                own_user_id,
+                own_display_name,
+                room_members,
+                sender_can_notify_room,
+                lines,
+            ),
             InlineSpan::InlineCode(code) => {
                 lines
                     .last_mut()
@@ -413,6 +539,8 @@ pub fn render_markdown_message(
     room_emoticons: &BTreeMap<String, ResolvedPackEntry>,
     own_user_id: Option<&str>,
     own_display_name: Option<&str>,
+    room_members: Option<&RoomMembersSnapshot>,
+    sender_can_notify_room: bool,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let parsed = parse_message_markdown(body, inline_emotes, room_emoticons);
@@ -504,6 +632,8 @@ pub fn render_markdown_message(
                     false,
                     own_user_id,
                     own_display_name,
+                    room_members,
+                    sender_can_notify_room,
                     &mut lines,
                 );
                 for (line_idx, tokens) in lines.into_iter().enumerate() {
@@ -532,31 +662,71 @@ pub fn render_markdown_message(
                                 );
                             }
                             FlatInlineToken::Mention {
-                                text,
+                                display_label,
+                                resolved_user_id,
                                 is_self,
+                                is_room,
                                 italic,
                             } => {
-                                let chip = if is_self {
+                                let base_pill = if is_room && is_self {
                                     div()
                                         .px(px(spacing::SPACE_1))
+                                        .rounded(px(2.0))
+                                        .bg(semantic_rgb(semantic::WARN_BG))
+                                        .border_1()
+                                        .border_color(semantic_rgb(semantic::WARN_BORDER))
+                                        .text_color(semantic_rgb(semantic::WARN_FG))
+                                } else if is_self {
+                                    div()
+                                        .px(px(spacing::SPACE_1))
+                                        .rounded(px(2.0))
                                         .bg(mono_rgb(palette::PURE_WHITE))
+                                        .border_1()
+                                        .border_color(mono_rgb(palette::PURE_WHITE))
                                         .text_color(mono_rgb(palette::INVERT_FG))
                                 } else {
                                     div()
                                         .px(px(spacing::SPACE_1))
+                                        .rounded(px(2.0))
                                         .bg(mono_rgb(palette::BG_ELEVATED))
                                         .border_1()
                                         .border_color(mono_rgb(palette::BORDER_STRONG))
                                         .text_color(mono_rgb(palette::PURE_WHITE))
                                 };
-                                row_els.push(
-                                    chip.font_family(typography::FONT_TABULAR_MONO)
-                                        .text_size(px(typography::TEXT_SM))
-                                        .font_weight(FontWeight::BOLD)
-                                        .when(italic, |d| d.italic())
-                                        .child(SharedString::from(text))
-                                        .into_any_element(),
-                                );
+                                let styled = base_pill
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_SM))
+                                    .font_weight(FontWeight::BOLD)
+                                    .when(italic, |d| d.italic())
+                                    .child(SharedString::from(display_label.clone()));
+
+                                if let Some(target_uid) = resolved_user_id {
+                                    let target_display = display_label
+                                        .strip_prefix('@')
+                                        .filter(|s| !s.is_empty() && *s != target_uid.as_str())
+                                        .map(str::to_owned);
+                                    row_els.push(
+                                        styled
+                                            .id(SharedString::from(format!(
+                                                "mnt-{scope_prefix}-{event_id}-{block_idx}-{line_idx}-{tok_idx}"
+                                            )))
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.border_color(mono_rgb(palette::BORDER_BRIGHT))
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_user_profile(
+                                                    target_uid.clone(),
+                                                    target_display.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .into_any_element(),
+                                    );
+                                } else {
+                                    row_els.push(styled.into_any_element());
+                                }
                             }
                             FlatInlineToken::InlineCode(code) => {
                                 row_els.push(
@@ -720,12 +890,18 @@ mod tests {
                 MentionTextPart::Plain("hi ".to_owned()),
                 MentionTextPart::Mention {
                     text: "@alice:hs".to_owned(),
+                    display_label: "@alice:hs".to_owned(),
+                    resolved_user_id: Some("@alice:hs".to_owned()),
                     is_self: true,
+                    is_room: false,
                 },
                 MentionTextPart::Plain(", ping ".to_owned()),
                 MentionTextPart::Mention {
                     text: "@bob".to_owned(),
+                    display_label: "@bob".to_owned(),
+                    resolved_user_id: None,
                     is_self: false,
+                    is_room: false,
                 },
                 MentionTextPart::Plain(" and user@example.com!".to_owned()),
             ]
@@ -739,9 +915,77 @@ mod tests {
                 MentionTextPart::Plain("hello ".to_owned()),
                 MentionTextPart::Mention {
                     text: "@alice".to_owned(),
+                    display_label: "@alice".to_owned(),
+                    resolved_user_id: Some("@alice:hs".to_owned()),
                     is_self: true,
+                    is_room: false,
                 },
                 MentionTextPart::Plain("!".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn split_text_with_mentions_for_room_resolves_clickable_profiles_and_room_broadcast() {
+        use ratrix_core::{
+            RoomMemberItem, RoomMemberMembership, RoomMemberRole, RoomMembersSnapshot,
+        };
+
+        let members = RoomMembersSnapshot {
+            members: vec![
+                RoomMemberItem {
+                    user_id: "@alice:hs".to_owned(),
+                    display_name: "Alice".to_owned(),
+                    avatar_url: None,
+                    membership: RoomMemberMembership::Joined,
+                    power_level: 0,
+                    role: RoomMemberRole::Member,
+                },
+                RoomMemberItem {
+                    user_id: "@bob:hs".to_owned(),
+                    display_name: "Bob".to_owned(),
+                    avatar_url: None,
+                    membership: RoomMemberMembership::Joined,
+                    power_level: 50,
+                    role: RoomMemberRole::Moderator,
+                },
+            ],
+            ..RoomMembersSnapshot::default()
+        };
+
+        let parts = super::split_text_with_mentions_for_room(
+            "@room cc @alice:hs and @bob",
+            Some("@alice:hs"),
+            Some("Alice"),
+            Some(&members),
+            true,
+        );
+        assert_eq!(
+            parts,
+            vec![
+                MentionTextPart::Mention {
+                    text: "@room".to_owned(),
+                    display_label: "@room".to_owned(),
+                    resolved_user_id: None,
+                    is_self: true,
+                    is_room: true,
+                },
+                MentionTextPart::Plain(" cc ".to_owned()),
+                MentionTextPart::Mention {
+                    text: "@alice:hs".to_owned(),
+                    display_label: "@Alice".to_owned(),
+                    resolved_user_id: Some("@alice:hs".to_owned()),
+                    is_self: true,
+                    is_room: false,
+                },
+                MentionTextPart::Plain(" and ".to_owned()),
+                MentionTextPart::Mention {
+                    text: "@bob".to_owned(),
+                    display_label: "@Bob".to_owned(),
+                    resolved_user_id: Some("@bob:hs".to_owned()),
+                    is_self: false,
+                    is_room: false,
+                },
             ]
         );
     }

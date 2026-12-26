@@ -4,10 +4,10 @@ use gpui::{
     div, img, prelude::*, px, AnyElement, Context, FontWeight, ImageSource, ObjectFit, SharedString,
 };
 use ratrix_core::{
-    CoreCommand, DeliveryState, LightboxMediaSource, RecoveryState, TimelineEventItem,
-    TimelinePayload,
+    body_contains_room_mention, message_mentions_user, CoreCommand, DeliveryState,
+    LightboxMediaSource, RecoveryState, TimelineEventItem, TimelinePayload,
 };
-use ratrix_theme::{borders, palette, spacing, typography};
+use ratrix_theme::{borders, palette, semantic, spacing, typography};
 
 use crate::{
     inline_content::render_markdown_message,
@@ -17,7 +17,8 @@ use crate::{
     },
     shell::{private_asset_key, AttachmentDownloadStatus, RatrixShell},
     style::{
-        mono_cta_button, mono_ghost_button, mono_inline_action, mono_rgb, tactile_hard_shadow,
+        mono_cta_button, mono_ghost_button, mono_inline_action, mono_rgb, semantic_rgb,
+        tactile_hard_shadow,
     },
     timeline_state::{
         can_retry_decryption_for_message, derive_monogram_initials, format_byte_size,
@@ -27,6 +28,42 @@ use crate::{
 };
 
 use super::*;
+
+/// Visual emphasis tier for incoming timeline messages that mention the local user or `@room`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MentionRowHighlight {
+    None,
+    SelfMention,
+    RoomMention,
+}
+
+/// Classifies whether `msg` should receive inbound mention row emphasis for `own_user_id`.
+///
+/// Self-authored messages and non-text/redacted payloads are never highlighted.
+/// `@room` highlights only when `sender_can_notify_room` is true (per `notifications.room` PL).
+pub fn classify_timeline_mention_highlight(
+    msg: &TimelineEventItem,
+    own_user_id: Option<&str>,
+    own_display_name: Option<&str>,
+    sender_can_notify_room: bool,
+) -> MentionRowHighlight {
+    let Some(me) = own_user_id else {
+        return MentionRowHighlight::None;
+    };
+    if msg.sender == me {
+        return MentionRowHighlight::None;
+    }
+    let TimelinePayload::Text { body, .. } = &msg.payload else {
+        return MentionRowHighlight::None;
+    };
+    if message_mentions_user(body, me, own_display_name) {
+        MentionRowHighlight::SelfMention
+    } else if sender_can_notify_room && body_contains_room_mention(body) {
+        MentionRowHighlight::RoomMention
+    } else {
+        MentionRowHighlight::None
+    }
+}
 
 fn render_compact_failed_action_button(
     id: SharedString,
@@ -310,6 +347,26 @@ pub(super) fn render_timeline_event_row_inner(
     );
     let pending_pin_state = shell.state().pending_pin_for(&msg.room_id, &msg.event_id);
     let recovery_incomplete = shell.state().recovery_state == RecoveryState::Incomplete;
+    let room_members_snapshot = shell.state().room_members_for(&msg.room_id).cloned();
+    let own_display_name = own_user_id.and_then(|uid| {
+        room_members_snapshot
+            .as_ref()
+            .and_then(|snap| snap.members.iter().find(|m| m.user_id == uid))
+            .map(|m| m.display_name.clone())
+    });
+    let sender_can_notify_room = shell
+        .state()
+        .can_user_notify_room(&msg.room_id, &msg.sender);
+    let mention_highlight = if hide_ignored {
+        MentionRowHighlight::None
+    } else {
+        classify_timeline_mention_highlight(
+            msg,
+            own_user_id,
+            own_display_name.as_deref(),
+            sender_can_notify_room,
+        )
+    };
 
     let mut media_rendered_width_px: Option<f32> = None;
     let body_el: AnyElement = if hide_ignored {
@@ -387,13 +444,6 @@ pub(super) fn render_timeline_event_row_inner(
                         )
                         .into_any_element()
                 } else {
-                    let own_display_name = own_user_id.and_then(|uid| {
-                        shell
-                            .state()
-                            .room_members_for(&msg.room_id)
-                            .and_then(|snap| snap.members.iter().find(|m| m.user_id == uid))
-                            .map(|m| m.display_name.clone())
-                    });
                     render_markdown_message(
                         shell,
                         &msg.event_id,
@@ -403,6 +453,8 @@ pub(super) fn render_timeline_event_row_inner(
                         &resolved_packs.emoticons,
                         own_user_id,
                         own_display_name.as_deref(),
+                        room_members_snapshot.as_ref(),
+                        sender_can_notify_room,
                         cx,
                     )
                 }
@@ -1275,9 +1327,28 @@ pub(super) fn render_timeline_event_row_inner(
                 .border_b_1()
                 .border_color(mono_rgb(palette::BORDER_BRIGHT))
         })
-        .when(!is_highlighted, |el| {
-            el.hover(|s| s.bg(mono_rgb(palette::BG_ELEVATED)))
-        });
+        .when(
+            !is_highlighted && mention_highlight == MentionRowHighlight::SelfMention,
+            |el| {
+                el.bg(mono_rgb(palette::BG_ELEVATED))
+                    .border_l_2()
+                    .border_color(mono_rgb(palette::PURE_WHITE))
+                    .hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
+            },
+        )
+        .when(
+            !is_highlighted && mention_highlight == MentionRowHighlight::RoomMention,
+            |el| {
+                el.bg(semantic_rgb(semantic::WARN_BG))
+                    .border_l_2()
+                    .border_color(semantic_rgb(semantic::WARN_BORDER))
+                    .hover(|s| s.bg(semantic_rgb(semantic::WARN_BG_HOVER)))
+            },
+        )
+        .when(
+            !is_highlighted && mention_highlight == MentionRowHighlight::None,
+            |el| el.hover(|s| s.bg(mono_rgb(palette::BG_ELEVATED))),
+        );
 
     row = match grouping {
         TimelineRowGrouping::FirstRow => row.pt(px(spacing::SPACE_1)).pb(px(spacing::SPACE_MICRO)),
@@ -1887,5 +1958,88 @@ mod pin_row_tests {
         assert_eq!(format_pin_action_label(true, None), "Unpin");
         assert_eq!(format_pin_action_label(false, Some(true)), "Pinning...");
         assert_eq!(format_pin_action_label(true, Some(false)), "Unpinning...");
+    }
+}
+
+#[cfg(test)]
+mod mention_highlight_tests {
+    use std::collections::BTreeMap;
+
+    use ratrix_core::{DeliveryState, TimelineEventItem, TimelinePayload};
+
+    use super::{classify_timeline_mention_highlight, MentionRowHighlight};
+
+    fn text_event(sender: &str, body: &str) -> TimelineEventItem {
+        TimelineEventItem {
+            event_id: "$ev".to_owned(),
+            room_id: "!r:hs".to_owned(),
+            sender: sender.to_owned(),
+            sender_display_name: None,
+            timestamp_ms: 1_000,
+            formatted_time: "00:00:01".to_owned(),
+            payload: TimelinePayload::Text {
+                body: body.to_owned(),
+                inline_emotes: BTreeMap::new(),
+            },
+            in_reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: Vec::new(),
+            is_encrypted: false,
+            delivery: DeliveryState::Sent,
+            is_edited: false,
+            latest_edit_ts_ms: None,
+        }
+    }
+
+    #[test]
+    fn classify_timeline_mention_highlight_covers_self_room_unprivileged_and_own_msgs() {
+        let direct_mxid = text_event("@bob:hs", "Hey @alice:hs!");
+        assert_eq!(
+            classify_timeline_mention_highlight(
+                &direct_mxid,
+                Some("@alice:hs"),
+                Some("Alice"),
+                false
+            ),
+            MentionRowHighlight::SelfMention
+        );
+
+        let room_privileged = text_event("@mod:hs", "@room meeting now");
+        assert_eq!(
+            classify_timeline_mention_highlight(
+                &room_privileged,
+                Some("@alice:hs"),
+                Some("Alice"),
+                true
+            ),
+            MentionRowHighlight::RoomMention
+        );
+
+        // Unprivileged sender cannot trigger @room highlight.
+        assert_eq!(
+            classify_timeline_mention_highlight(
+                &room_privileged,
+                Some("@alice:hs"),
+                Some("Alice"),
+                false
+            ),
+            MentionRowHighlight::None
+        );
+
+        // Self-authored messages never highlight.
+        let own_msg = text_event("@alice:hs", "@room and @alice:hs");
+        assert_eq!(
+            classify_timeline_mention_highlight(&own_msg, Some("@alice:hs"), Some("Alice"), true),
+            MentionRowHighlight::None
+        );
+
+        // Redacted messages never highlight.
+        let mut redacted = direct_mxid;
+        redacted.payload = TimelinePayload::Redacted;
+        assert_eq!(
+            classify_timeline_mention_highlight(&redacted, Some("@alice:hs"), Some("Alice"), true),
+            MentionRowHighlight::None
+        );
     }
 }

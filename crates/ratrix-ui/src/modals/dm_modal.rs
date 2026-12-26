@@ -1,23 +1,25 @@
 //! Sharp `0px` monochrome New Direct Message / Add Friend Modal (`@user:server` + User Directory Search).
 
 use gpui::{
-    div, prelude::*, px, AnyElement, App, Context, Entity, Focusable, FontWeight, MouseButton,
-    SharedString, Window,
+    div, prelude::*, px, AnyElement, App, Context, Entity, Focusable, MouseButton, SharedString,
+    Window,
 };
 use ratrix_core::{
-    normalize_user_search_query, validate_matrix_user_id, CoreCommand, UserSearchResult,
-    DEFAULT_USER_SEARCH_LIMIT,
+    build_people_exclude_set, normalize_user_search_query, resolve_direct_mxid_candidate,
+    validate_matrix_user_id, CoreCommand, DEFAULT_PEOPLE_PICKER_LIMIT, DEFAULT_USER_SEARCH_LIMIT,
 };
 use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
-    components::text_input::{InputEvent, MonoTextInput},
+    components::{
+        people_picker::{render_people_picker_results, PeoplePickerViewConfig},
+        text_input::{InputEvent, MonoTextInput},
+    },
     shell::RatrixShell,
     style::{
-        modal_scrim_bg, mono_avatar_tile, mono_cta_button, mono_framed_action_button,
-        mono_ghost_button, mono_hairline_h, mono_modal_header, mono_rgb, mono_section_overline,
+        modal_scrim_bg, mono_cta_button, mono_framed_action_button, mono_ghost_button,
+        mono_hairline_h, mono_modal_header, mono_rgb, mono_section_overline,
     },
-    timeline_state::derive_monogram_initials,
 };
 
 /// Pure, GPUI-free state transitions for the New Direct Message / Add Friend modal.
@@ -128,28 +130,54 @@ pub fn render_dm_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> An
     let state = shell.state();
     let form = &shell.dm_modal_form;
     let current_input = form.query_input.read(cx).text().to_owned();
-    let direct_mxid = validate_dm_user_id(&current_input).ok();
     let is_loading = state.user_search_loading;
-    let active_query = state.user_search_query.clone();
-    let results = &state.user_search_results;
-    let has_searched = form.logic.has_searched || !active_query.is_empty();
-
-    let status_tag = if is_loading {
-        "Searching...".to_owned()
-    } else if !results.is_empty() {
-        format!("{} found", results.len())
-    } else if has_searched {
-        "0 found".to_owned()
-    } else {
-        String::new()
+    let excluded = build_people_exclude_set(state, std::iter::empty());
+    let candidates = state.search_known_and_directory_people(
+        &current_input,
+        std::iter::empty(),
+        DEFAULT_PEOPLE_PICKER_LIMIT,
+    );
+    let direct_mxid = resolve_direct_mxid_candidate(&current_input, &excluded, &candidates);
+    let empty_with_query = format!(
+        "No matching people or directory hits for \"{}\". You can still enter a full @user:server ID above.",
+        current_input.trim()
+    );
+    let picker_cfg = PeoplePickerViewConfig {
+        id_prefix: "dm-modal",
+        section_title: "People · Known & Directory",
+        query: &current_input,
+        is_directory_loading: is_loading,
+        max_list_height_px: 260.0,
+        direct_mxid_subtitle: "Direct encrypted 1:1 DM",
+        empty_no_query_text: "Type a display name, localpart, or @user:server to search.",
+        empty_with_query_text: &empty_with_query,
     };
-
-    let result_rows: Vec<AnyElement> = results
-        .iter()
-        .enumerate()
-        .map(|(idx, user)| render_search_result_row(idx, user, cx))
-        .collect();
-    let has_results = !result_rows.is_empty();
+    let people_picker_el = render_people_picker_results(
+        &picker_cfg,
+        &candidates,
+        direct_mxid,
+        |mxid, cx| {
+            let uid_for_click = mxid.to_owned();
+            mono_cta_button("dm-modal-direct-start-btn", "Message", true)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.start_dm_with_user_id(uid_for_click.clone(), window, cx);
+                }))
+                .into_any_element()
+        },
+        |cand, idx, cx| {
+            let user_id_action = cand.user_id.clone();
+            mono_cta_button(
+                SharedString::from(format!("dm-search-start-{idx}")),
+                "Message",
+                true,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.start_dm_with_user_id(user_id_action.clone(), window, cx);
+            }))
+            .into_any_element()
+        },
+        cx,
+    );
 
     div()
         .id("dm-modal-backdrop")
@@ -227,146 +255,14 @@ pub fn render_dm_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> An
                                         .font_family(typography::FONT_UI_SANS)
                                         .text_size(px(typography::TEXT_XS))
                                         .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                        .child("Search your homeserver user directory or enter a full @user:server ID to start an encrypted 1:1 DM."),
+                                        .child("Fuzzy-matches known contacts and searches your homeserver user directory, or enter a full @user:server ID."),
                                 ),
                         )
-                        // Direct @user:server quick-start card when input is a valid MXID
-                        .when_some(direct_mxid, |col, valid_mxid| {
-                            let uid_for_click = valid_mxid.clone();
-                            col.child(
-                                div()
-                                    .p(px(spacing::SPACE_2))
-                                    .bg(mono_rgb(palette::BG_BASE))
-                                    .border_1()
-                                    .border_color(mono_rgb(palette::BORDER_STRONG))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(spacing::SPACE_2))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(spacing::SPACE_2))
-                                            .child(mono_avatar_tile(
-                                                derive_monogram_initials(&valid_mxid),
-                                                28.0,
-                                            ))
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(spacing::SPACE_MICRO))
-                                                    .child(
-                                                        div()
-                                                            .font_family(
-                                                                typography::FONT_TABULAR_MONO,
-                                                            )
-                                                            .text_size(px(typography::TEXT_SM))
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(mono_rgb(
-                                                                palette::PURE_WHITE,
-                                                            ))
-                                                            .truncate()
-                                                            .child(SharedString::from(valid_mxid)),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .font_family(
-                                                                typography::FONT_TABULAR_MONO,
-                                                            )
-                                                            .text_size(px(typography::TEXT_2XS))
-                                                            .text_color(mono_rgb(
-                                                                palette::TEXT_MUTED,
-                                                            ))
-                                                            .child("Direct encrypted 1:1 DM"),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        mono_cta_button(
-                                            "dm-modal-direct-start-btn",
-                                            "Message",
-                                            true,
-                                        )
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.start_dm_with_user_id(
-                                                uid_for_click.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                    ),
-                            )
-                        })
                         .when_some(form.logic.validation_error.clone(), |col, err_msg| {
                             col.child(render_validation_error_box(err_msg))
                         })
                         .child(mono_hairline_h())
-                        // Scrollable user search results
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(spacing::SPACE_2))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(mono_section_overline("Directory Results"))
-                                        .when(!status_tag.is_empty(), |hdr| {
-                                            hdr.child(
-                                                div()
-                                                    .font_family(typography::FONT_TABULAR_MONO)
-                                                    .text_size(px(typography::TEXT_2XS))
-                                                    .text_color(mono_rgb(palette::TEXT_MUTED))
-                                                    .child(SharedString::from(status_tag)),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .id("dm-modal-results-scroll")
-                                        .max_h(px(260.0))
-                                        .overflow_y_scroll()
-                                        .flex()
-                                        .flex_col()
-                                        .when(is_loading, |list| {
-                                            list.child(render_empty_results_note(
-                                                "Searching user directory...".to_owned(),
-                                            ))
-                                        })
-                                        .when(!is_loading && has_results, |list| {
-                                            list.children(result_rows)
-                                        })
-                                        .when(
-                                            !is_loading && !has_results && has_searched,
-                                            |list| {
-                                                let shown_query = form
-                                                    .logic
-                                                    .last_submitted_query
-                                                    .as_deref()
-                                                    .filter(|q| !q.is_empty())
-                                                    .unwrap_or(&active_query);
-                                                list.child(render_empty_results_note(format!(
-                                                    "No directory matches for \"{shown_query}\". You can still enter a full @user:server ID above."
-                                                )))
-                                            },
-                                        )
-                                        .when(
-                                            !is_loading && !has_results && !has_searched,
-                                            |list| {
-                                                list.child(render_empty_results_note(
-                                                    "Type a name or @user:server and press Search."
-                                                        .to_owned(),
-                                                ))
-                                            },
-                                        ),
-                                ),
-                        )
+                        .child(people_picker_el)
                         // Footer actions
                         .child(
                             div()
@@ -393,84 +289,6 @@ pub fn render_dm_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> An
                         ),
                 ),
         )
-        .into_any_element()
-}
-
-fn render_search_result_row(
-    idx: usize,
-    user: &UserSearchResult,
-    cx: &mut Context<RatrixShell>,
-) -> AnyElement {
-    let label = user.display_label();
-    let initials = derive_monogram_initials(&label);
-    let user_id_display = user.user_id.clone();
-    let user_id_action = user.user_id.clone();
-
-    div()
-        .id(SharedString::from(format!("dm-search-result-{idx}")))
-        .py(px(spacing::SPACE_2))
-        .px(px(spacing::SPACE_2))
-        .border_b_1()
-        .border_color(mono_rgb(palette::BORDER_SUBTLE))
-        .hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(spacing::SPACE_2))
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .flex()
-                .items_center()
-                .gap(px(spacing::SPACE_2))
-                .child(mono_avatar_tile(initials, 28.0))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(spacing::SPACE_MICRO))
-                        .child(
-                            div()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_SM))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(mono_rgb(palette::PURE_WHITE))
-                                .truncate()
-                                .child(SharedString::from(label)),
-                        )
-                        .child(
-                            div()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_XS))
-                                .text_color(mono_rgb(palette::TEXT_MUTED))
-                                .truncate()
-                                .child(SharedString::from(user_id_display)),
-                        ),
-                ),
-        )
-        .child(
-            mono_cta_button(
-                SharedString::from(format!("dm-search-start-{idx}")),
-                "Message",
-                true,
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.start_dm_with_user_id(user_id_action.clone(), window, cx);
-            })),
-        )
-        .into_any_element()
-}
-
-fn render_empty_results_note(text: String) -> AnyElement {
-    div()
-        .py(px(spacing::SPACE_2))
-        .font_family(typography::FONT_TABULAR_MONO)
-        .text_size(px(typography::TEXT_XS))
-        .text_color(mono_rgb(palette::TEXT_MUTED))
-        .child(SharedString::from(text))
         .into_any_element()
 }
 

@@ -4,11 +4,17 @@ use gpui::{
     div, prelude::*, px, AnyElement, App, Context, Entity, Focusable, FontWeight, MouseButton,
     SharedString, Window,
 };
-use ratrix_core::{CoreCommand, PendingInvite, PendingKnockPrompt, RoomKind};
+use ratrix_core::{
+    build_people_exclude_set, resolve_direct_mxid_candidate, validate_matrix_user_id, CoreCommand,
+    PendingInvite, PendingKnockPrompt, RoomKind, DEFAULT_PEOPLE_PICKER_LIMIT,
+};
 use ratrix_theme::{palette, spacing, typography, SemanticHue};
 
 use crate::{
-    components::text_input::{InputEvent, MonoTextInput},
+    components::{
+        people_picker::{render_people_picker_results, PeoplePickerViewConfig},
+        text_input::{InputEvent, MonoTextInput},
+    },
     shell::RatrixShell,
     style::{
         modal_scrim_bg, mono_cta_button, mono_framed_action_button, mono_ghost_button,
@@ -32,6 +38,7 @@ pub struct RoomModalFormState {
     pub encrypted: bool,
     pub kind: RoomKind,
     pub invites_input: Entity<MonoTextInput>,
+    pub selected_invite_user_ids: Vec<String>,
     pub join_target_input: Entity<MonoTextInput>,
     pub knock_reason_input: Entity<MonoTextInput>,
     pub validation_error: Option<String>,
@@ -46,13 +53,9 @@ impl RoomModalFormState {
             encrypted: true,
             kind: RoomKind::Text,
             invites_input: cx.new(|cx| {
-                MonoTextInput::new(
-                    "Optional: @bob:matrix.org, @carol:example.org",
-                    false,
-                    true,
-                    cx,
-                )
+                MonoTextInput::new("Search people or enter @user:server...", false, true, cx)
             }),
+            selected_invite_user_ids: Vec::new(),
             join_target_input: cx
                 .new(|cx| MonoTextInput::new("!room_id:server or #alias:server", false, true, cx)),
             knock_reason_input: cx
@@ -74,10 +77,29 @@ impl RoomModalFormState {
         self.encrypted = true;
         self.kind = RoomKind::Text;
         self.validation_error = None;
+        self.selected_invite_user_ids.clear();
         self.room_name_input.update(cx, |inp, cx| inp.clear(cx));
         self.invites_input.update(cx, |inp, cx| inp.clear(cx));
         self.join_target_input.update(cx, |inp, cx| inp.clear(cx));
         self.knock_reason_input.update(cx, |inp, cx| inp.clear(cx));
+    }
+
+    pub fn add_invite_user_id(&mut self, raw: String) {
+        if let Ok(valid) = validate_matrix_user_id(&raw) {
+            if !self
+                .selected_invite_user_ids
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&valid))
+            {
+                self.selected_invite_user_ids.push(valid);
+            }
+            self.validation_error = None;
+        }
+    }
+
+    pub fn remove_invite_user_id(&mut self, user_id: &str) {
+        self.selected_invite_user_ids
+            .retain(|existing| !existing.eq_ignore_ascii_case(user_id));
     }
 
     pub fn handle_create_field_event(
@@ -424,16 +446,92 @@ fn render_create_room_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) ->
                 ),
         )
         .child(mono_hairline_h())
-        .child(
+        .child({
+            let state = shell.state();
+            let invite_query = form.invites_input.read(cx).text().to_owned();
+            let selected_invites = form.selected_invite_user_ids.clone();
+            let excluded = build_people_exclude_set(state, selected_invites.clone());
+            let candidates = state.search_known_and_directory_people(
+                &invite_query,
+                selected_invites.clone(),
+                DEFAULT_PEOPLE_PICKER_LIMIT,
+            );
+            let direct_mxid = resolve_direct_mxid_candidate(&invite_query, &excluded, &candidates);
+            let picker_cfg = PeoplePickerViewConfig {
+                id_prefix: "room-create-invite",
+                section_title: "People · Known & Directory",
+                query: &invite_query,
+                is_directory_loading: state.user_search_loading,
+                max_list_height_px: 180.0,
+                direct_mxid_subtitle: "Invite Matrix ID on room creation",
+                empty_no_query_text: "Type a name or @user:server to invite people (optional).",
+                empty_with_query_text: "No matching people or directory hits.",
+            };
+            let picker_el = render_people_picker_results(
+                &picker_cfg,
+                &candidates,
+                direct_mxid,
+                |mxid, cx| {
+                    let uid = mxid.to_owned();
+                    mono_cta_button("room-create-invite-direct-btn", "Add", true)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.add_room_create_invite(uid.clone(), cx);
+                        }))
+                        .into_any_element()
+                },
+                |cand, idx, cx| {
+                    let uid = cand.user_id.clone();
+                    mono_cta_button(
+                        SharedString::from(format!("room-create-invite-add-{idx}")),
+                        "Add",
+                        true,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.add_room_create_invite(uid.clone(), cx);
+                    }))
+                    .into_any_element()
+                },
+                cx,
+            );
+
             div()
                 .flex()
                 .flex_col()
-                .gap(px(spacing::SPACE_1))
-                .child(mono_section_overline(
-                    "Invite User IDs (Optional, Comma-Separated)",
-                ))
-                .child(form.invites_input.clone()),
-        )
+                .gap(px(spacing::SPACE_2))
+                .child(mono_section_overline("Invite People (Optional)"))
+                .when(!selected_invites.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(spacing::SPACE_1))
+                            .children(selected_invites.into_iter().enumerate().map(|(idx, uid)| {
+                                let uid_for_remove = uid.clone();
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "room-create-invite-chip-{idx}"
+                                    )))
+                                    .cursor_pointer()
+                                    .px(px(spacing::SPACE_2))
+                                    .py(px(spacing::SPACE_MICRO))
+                                    .bg(mono_rgb(palette::BG_BASE))
+                                    .border_1()
+                                    .border_color(mono_rgb(palette::BORDER_STRONG))
+                                    .rounded(px(2.0))
+                                    .hover(|s| s.border_color(mono_rgb(palette::BORDER_BRIGHT)))
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::PURE_WHITE))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_room_create_invite(&uid_for_remove, cx);
+                                    }))
+                                    .child(SharedString::from(format!("{uid} ×")))
+                            })),
+                    )
+                })
+                .child(form.invites_input.clone())
+                .child(picker_el)
+        })
         .when_some(form.validation_error.clone(), |col, err_msg| {
             col.child(render_validation_error_box(err_msg))
         })

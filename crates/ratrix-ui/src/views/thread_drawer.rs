@@ -7,7 +7,10 @@ use ratrix_core::CoreCommand;
 use ratrix_theme::{borders, palette, spacing, typography};
 
 use crate::{
-    layouts::shared::{render_shortcode_autocomplete_popup, render_timeline_event_row},
+    layouts::shared::{
+        render_mention_autocomplete_popup, render_shortcode_autocomplete_popup,
+        render_timeline_event_row,
+    },
     shell::RatrixShell,
     style::{modal_scrim_bg, mono_composer_action, mono_cta_button, mono_ghost_button, mono_rgb},
     timeline_state::{classify_row_date_divider_in_slice, classify_row_grouping_with_divider},
@@ -83,6 +86,7 @@ pub fn render_thread_drawer(
     let thread_picker_open = shell.emoji_picker.open_target == Some(PickerTarget::Thread);
     let thread_autocomplete_popup = if !thread_picker_open {
         render_shortcode_autocomplete_popup(shell, PickerTarget::Thread, cx)
+            .or_else(|| render_mention_autocomplete_popup(shell, PickerTarget::Thread, cx))
     } else {
         None
     };

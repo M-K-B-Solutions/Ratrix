@@ -13,6 +13,7 @@ pub mod domain;
 pub mod image_pack;
 pub mod markdown;
 pub mod oauth_callback;
+pub mod people_search;
 pub mod protocol;
 pub mod session_envelope;
 pub mod soundboard_pack;
@@ -47,11 +48,11 @@ pub use cache::{
     DEFAULT_PRIVATE_RAM_MAX_BYTES, DEFAULT_PUBLIC_CACHE_MAX_MB, PUBLIC_CACHE_PRESETS_MB,
 };
 pub use domain::{
-    apply_power_levels_policy_update, can_user_pin_events, classify_member_role,
-    collect_recent_redactable_event_ids, compute_call_moderation_power_levels,
-    compute_room_settings_permissions, compute_space_settings_permissions, diff_pinned_events,
-    extract_mentioned_user_ids, extract_server_name_from_user_id, format_display_label,
-    format_pin_permission_error,
+    apply_power_levels_policy_update, body_contains_room_mention, can_user_pin_events,
+    classify_member_role, collect_recent_redactable_event_ids,
+    compute_call_moderation_power_levels, compute_room_settings_permissions,
+    compute_space_settings_permissions, diff_pinned_events, extract_mentioned_user_ids,
+    extract_server_name_from_user_id, format_display_label, format_pin_permission_error,
     format_typing_summary, format_user_facing_error, is_privileged_creator_power_level,
     merge_room_search_results, message_mentions_user, mxid_localpart, normalize_user_search_query,
     parse_custom_power_level, parse_matrix_join_target, parse_server_acl_patterns,
@@ -93,7 +94,8 @@ pub use image_pack::{
 };
 pub use markdown::{
     is_safe_https_url, parse_message_markdown, render_safe_matrix_html,
-    strip_matrix_reply_fallback, InlineSpan, MarkdownBlock, ParsedMessageBody,
+    render_safe_matrix_html_with_mentions, strip_matrix_reply_fallback, InlineSpan, MarkdownBlock,
+    ParsedMessageBody,
 };
 pub use oauth_callback::{
     build_monochrome_callback_html_response, build_plain_http_status_response,
@@ -101,6 +103,11 @@ pub use oauth_callback::{
     oauth_state_matches, parse_http_callback_request, resolve_oauth_client_uri, CallbackOutcome,
     CallbackParseResult, DEFAULT_OAUTH_CLIENT_URI, MAX_CALLBACK_REQUEST_BYTES, OAUTH_CALLBACK_PATH,
     OAUTH_CLIENT_NAME,
+};
+pub use people_search::{
+    build_people_exclude_set, collect_local_known_people, is_fuzzy_subsequence,
+    merge_and_rank_people_candidates, resolve_direct_mxid_candidate, PeopleCandidateSource,
+    PeopleSearchCandidate, DEFAULT_PEOPLE_PICKER_LIMIT,
 };
 pub use protocol::{
     BackendEffect, BackendEvent, CoreCommand, CoreEvent, LightboxMediaSource, ReduceOutcome,

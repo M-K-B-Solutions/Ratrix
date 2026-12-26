@@ -15,10 +15,7 @@ use crate::{
         power_levels_editor::{PowerLevelRowTarget, PowerLevelsEditorOwner},
         room_modal::{validate_create_room_form, validate_join_room_target},
         settings_modal::SettingsTab,
-        space_invite_modal::{
-            can_invite_to_space, diagnose_space_invite_manual_query,
-            resolve_space_invite_manual_mxid,
-        },
+        space_invite_modal::{can_invite_to_space, diagnose_space_invite_manual_query},
         space_modal::{validate_create_space_form_for_user, validate_join_space_input},
         space_settings_modal::{
             can_edit_space_profile, can_manage_space_children, is_space_settings_busy,
@@ -1481,9 +1478,106 @@ impl RatrixShell {
         self.user_profile_target = None;
         self.emoji_picker.open_target = None;
         self.room_modal_form.reset(cx);
+        self.reset_people_directory_search();
         self.active_modal = Some(ActiveModal::RoomManager);
         self.room_modal_form.focus_active_tab(window, cx);
         cx.notify();
+    }
+
+    /// Debounces live homeserver `/user_directory/search` requests across Start DM, Space Invite,
+    /// and Room Create / Invite modals so typing never floods the homeserver.
+    pub fn schedule_people_directory_search(&mut self, raw_query: &str, cx: &mut Context<Self>) {
+        self.people_search_debounce_gen = self.people_search_debounce_gen.wrapping_add(1);
+        let gen = self.people_search_debounce_gen;
+        let Some(query) =
+            crate::components::people_picker::should_dispatch_remote_people_search(raw_query)
+        else {
+            if !self.state.user_search_results.is_empty()
+                || !self.state.user_search_query.is_empty()
+            {
+                self.dispatch(CoreCommand::SearchUsers {
+                    query: String::new(),
+                    limit: 0,
+                });
+            }
+            return;
+        };
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            bg.timer(std::time::Duration::from_millis(
+                crate::components::people_picker::PEOPLE_SEARCH_DEBOUNCE_MS,
+            ))
+            .await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.people_search_debounce_gen != gen {
+                    return;
+                }
+                if shell.state.user_search_query != query {
+                    shell.dispatch(CoreCommand::SearchUsers {
+                        query,
+                        limit: ratrix_core::DEFAULT_USER_SEARCH_LIMIT,
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn reset_people_directory_search(&mut self) {
+        self.people_search_debounce_gen = self.people_search_debounce_gen.wrapping_add(1);
+        if !self.state.user_search_results.is_empty()
+            || !self.state.user_search_query.is_empty()
+            || self.state.user_search_loading
+        {
+            self.dispatch(CoreCommand::SearchUsers {
+                query: String::new(),
+                limit: 0,
+            });
+        }
+    }
+
+    pub fn add_room_create_invite(&mut self, user_id: String, cx: &mut Context<Self>) {
+        self.room_modal_form.add_invite_user_id(user_id);
+        self.room_modal_form
+            .invites_input
+            .update(cx, |inp, cx| inp.clear(cx));
+        self.reset_people_directory_search();
+        cx.notify();
+    }
+
+    pub fn remove_room_create_invite(&mut self, user_id: &str, cx: &mut Context<Self>) {
+        self.room_modal_form.remove_invite_user_id(user_id);
+        cx.notify();
+    }
+
+    pub fn submit_room_invite_picker_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self
+            .room_modal_form
+            .invites_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_owned();
+        if query.is_empty() {
+            self.submit_create_room_form(window, cx);
+            return;
+        }
+        if let Ok(valid_mxid) = ratrix_core::validate_matrix_user_id(&query) {
+            self.add_room_create_invite(valid_mxid, cx);
+            return;
+        }
+        let excluded: Vec<String> = self.room_modal_form.selected_invite_user_ids.clone();
+        let candidates = self.state.search_known_and_directory_people(
+            &query,
+            excluded,
+            ratrix_core::DEFAULT_PEOPLE_PICKER_LIMIT,
+        );
+        if let Some(first) = candidates.first() {
+            self.add_room_create_invite(first.user_id.clone(), cx);
+            return;
+        }
+        self.submit_create_room_form(window, cx);
     }
 
     pub fn submit_create_room_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1499,7 +1593,7 @@ impl RatrixShell {
             .read(cx)
             .text()
             .to_owned();
-        let (name, invite_user_ids) = match validate_create_room_form(&name_raw, &invites_raw) {
+        let (name, mut invite_user_ids) = match validate_create_room_form(&name_raw, &invites_raw) {
             Ok(valid) => valid,
             Err(err) => {
                 self.room_modal_form.validation_error = Some(err);
@@ -1507,6 +1601,11 @@ impl RatrixShell {
                 return;
             }
         };
+        for uid in &self.room_modal_form.selected_invite_user_ids {
+            if !invite_user_ids.iter().any(|existing| existing == uid) {
+                invite_user_ids.push(uid.clone());
+            }
+        }
         let parent_space_id = self
             .state
             .active_space()
@@ -1524,6 +1623,7 @@ impl RatrixShell {
             invite_user_ids,
         });
         self.room_modal_form.reset(cx);
+        self.reset_people_directory_search();
         self.close_modal(window, cx);
     }
 
@@ -1554,6 +1654,7 @@ impl RatrixShell {
         self.user_profile_target = None;
         self.emoji_picker.open_target = None;
         self.dm_modal_form.reset(cx);
+        self.reset_people_directory_search();
         self.active_modal = Some(ActiveModal::DirectMessage);
         self.dm_modal_form.focus_initial(window, cx);
         cx.notify();
@@ -1573,6 +1674,7 @@ impl RatrixShell {
             Ok(cmd) => {
                 self.dispatch(cmd);
                 self.dm_modal_form.reset(cx);
+                self.reset_people_directory_search();
                 self.close_modal(window, cx);
             }
             Err(_) => {
@@ -1583,12 +1685,24 @@ impl RatrixShell {
 
     pub fn submit_dm_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.dm_modal_form.query_input.read(cx).text().to_owned();
+        if ratrix_core::validate_matrix_user_id(&raw).is_err() {
+            let merged = self.state.search_known_and_directory_people(
+                &raw,
+                std::iter::empty(),
+                ratrix_core::DEFAULT_PEOPLE_PICKER_LIMIT,
+            );
+            if !raw.trim().is_empty() && merged.len() == 1 {
+                self.start_dm_with_user_id(merged[0].user_id.clone(), window, cx);
+                return;
+            }
+        }
         match self.dm_modal_form.logic.prepare_enter_submit(&raw) {
             Ok(cmd) => {
                 let starts_dm = matches!(cmd, CoreCommand::StartDirectMessage { .. });
                 self.dispatch(cmd);
                 if starts_dm {
                     self.dm_modal_form.reset(cx);
+                    self.reset_people_directory_search();
                     self.close_modal(window, cx);
                 } else {
                     cx.notify();
@@ -1610,6 +1724,7 @@ impl RatrixShell {
             Ok(cmd) => {
                 self.dispatch(cmd);
                 self.dm_modal_form.reset(cx);
+                self.reset_people_directory_search();
                 self.close_modal(window, cx);
             }
             Err(_) => {
@@ -1723,6 +1838,7 @@ impl RatrixShell {
         self.space_invite_form
             .search_input
             .update(cx, |input, cx| input.clear(cx));
+        self.reset_people_directory_search();
         self.active_modal = Some(ActiveModal::SpaceInvite);
         self.space_invite_form.focus_search(window, cx);
         if should_fetch {
@@ -1760,9 +1876,31 @@ impl RatrixShell {
             .read(cx)
             .text()
             .to_owned();
-        let candidates = self.state.known_space_invite_candidates(&space_id, &query);
+        let space_exclusions: Vec<String> = self
+            .state
+            .room_members_for(&space_id)
+            .map(|snap| {
+                snap.members
+                    .iter()
+                    .filter(|m| {
+                        matches!(
+                            m.membership,
+                            ratrix_core::RoomMemberMembership::Joined
+                                | ratrix_core::RoomMemberMembership::Invited
+                        )
+                    })
+                    .map(|m| m.user_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let excluded = ratrix_core::build_people_exclude_set(&self.state, space_exclusions.clone());
+        let candidates = self.state.search_known_and_directory_people(
+            &query,
+            space_exclusions,
+            ratrix_core::DEFAULT_PEOPLE_PICKER_LIMIT,
+        );
         if let Some(mxid) =
-            resolve_space_invite_manual_mxid(&self.state, &space_id, &query, &candidates)
+            ratrix_core::resolve_direct_mxid_candidate(&query, &excluded, &candidates)
         {
             self.invite_user_to_active_space(mxid.clone(), mxid, cx);
             return;
@@ -2894,6 +3032,9 @@ impl RatrixShell {
                 .is_some_and(|(_, c)| !c.is_empty())
             || self
                 .active_mention_autocomplete_candidates(PickerTarget::Main, cx)
+                .is_some_and(|(_, c)| !c.is_empty())
+            || self
+                .active_mention_autocomplete_candidates(PickerTarget::Thread, cx)
                 .is_some_and(|(_, c)| !c.is_empty());
 
         let ctx = EscapeContext {
@@ -2978,7 +3119,8 @@ impl RatrixShell {
             EscapeAction::DismissAutocomplete => {
                 let _ = self.dismiss_active_autocomplete(PickerTarget::Main, cx)
                     || self.dismiss_active_autocomplete(PickerTarget::Thread, cx)
-                    || self.dismiss_active_mention_autocomplete(cx);
+                    || self.dismiss_active_mention_autocomplete(PickerTarget::Main, cx)
+                    || self.dismiss_active_mention_autocomplete(PickerTarget::Thread, cx);
             }
             EscapeAction::CancelInlineEdit => {
                 self.inline_edit_target = None;

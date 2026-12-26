@@ -127,17 +127,23 @@ impl RatrixShell {
         cx.notify();
     }
 
-    pub(super) fn dismiss_active_mention_autocomplete(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some((trigger, candidates)) =
-            self.active_mention_autocomplete_candidates(PickerTarget::Main, cx)
+    pub(super) fn dismiss_active_mention_autocomplete(
+        &mut self,
+        target: PickerTarget,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((trigger, candidates)) = self.active_mention_autocomplete_candidates(target, cx)
         else {
             return false;
         };
         if candidates.is_empty() {
             return false;
         }
-        self.main_mention_autocomplete.dismissed_trigger =
-            Some((trigger.replace_range.start, trigger.query));
+        let ac = match target {
+            PickerTarget::Main => &mut self.main_mention_autocomplete,
+            PickerTarget::Thread => &mut self.thread_mention_autocomplete,
+        };
+        ac.dismissed_trigger = Some((trigger.replace_range.start, trigger.query));
         cx.notify();
         true
     }
@@ -147,9 +153,6 @@ impl RatrixShell {
         target: PickerTarget,
         cx: &App,
     ) -> Option<(MentionTrigger, Vec<MentionCandidate>)> {
-        if target != PickerTarget::Main {
-            return None;
-        }
         if self.active_autocomplete_candidates(target, cx).is_some() {
             return None;
         }
@@ -157,19 +160,31 @@ impl RatrixShell {
         if room_id.trim().is_empty() {
             return None;
         }
-        let input = self.composer_input.read(cx);
+        let (input_ent, ac) = match target {
+            PickerTarget::Main => (&self.composer_input, &self.main_mention_autocomplete),
+            PickerTarget::Thread => (
+                &self.thread_composer_input,
+                &self.thread_mention_autocomplete,
+            ),
+        };
+        let input = input_ent.read(cx);
         let trigger =
             extract_mention_trigger(input.text(), input.cursor_offset(), input.has_selection())?;
-        if let Some((ref start, ref q)) = self.main_mention_autocomplete.dismissed_trigger {
+        if let Some((ref start, ref q)) = ac.dismissed_trigger {
             if *start == trigger.replace_range.start && *q == trigger.query {
                 return None;
             }
         }
-        let timeline = self.state.main_timeline_for_active_room();
+        let timeline = match target {
+            PickerTarget::Main => self.state.main_timeline_for_active_room(),
+            PickerTarget::Thread => self.state.thread_timeline_for_active_room(),
+        };
         let collected = collect_mention_candidates(
             self.state.room_members_for(room_id),
+            self.state.active_room(),
             &timeline,
             self.state.auth.user_id(),
+            self.state.can_notify_room(room_id),
         );
         let candidates =
             rank_mention_candidates(&collected, &trigger.query, MAX_MENTION_CANDIDATES);
@@ -182,12 +197,12 @@ impl RatrixShell {
 
     pub fn accept_mention_autocomplete_candidate(
         &mut self,
+        target: PickerTarget,
         idx: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((trigger, candidates)) =
-            self.active_mention_autocomplete_candidates(PickerTarget::Main, cx)
+        let Some((trigger, candidates)) = self.active_mention_autocomplete_candidates(target, cx)
         else {
             return;
         };
@@ -195,12 +210,20 @@ impl RatrixShell {
             return;
         };
         let replacement = build_mention_replacement(&chosen.user_id);
-        self.composer_input.update(cx, |input, cx| {
+        let input_ent = match target {
+            PickerTarget::Main => self.composer_input.clone(),
+            PickerTarget::Thread => self.thread_composer_input.clone(),
+        };
+        input_ent.update(cx, |input, cx| {
             input.replace_byte_range(trigger.replace_range, &replacement, cx);
             input.focus(window, cx);
         });
-        self.main_mention_autocomplete.selected_idx = 0;
-        self.main_mention_autocomplete.dismissed_trigger = None;
+        let ac = match target {
+            PickerTarget::Main => &mut self.main_mention_autocomplete,
+            PickerTarget::Thread => &mut self.thread_mention_autocomplete,
+        };
+        ac.selected_idx = 0;
+        ac.dismissed_trigger = None;
         cx.notify();
     }
 
@@ -386,16 +409,12 @@ impl RatrixShell {
                         input.has_selection(),
                     )
                     .map(|t| (t.replace_range.start, t.query));
-                    let m_trig = if target == PickerTarget::Main {
-                        extract_mention_trigger(
-                            input.text(),
-                            input.cursor_offset(),
-                            input.has_selection(),
-                        )
-                        .map(|t| (t.replace_range.start, t.query))
-                    } else {
-                        None
-                    };
+                    let m_trig = extract_mention_trigger(
+                        input.text(),
+                        input.cursor_offset(),
+                        input.has_selection(),
+                    )
+                    .map(|t| (t.replace_range.start, t.query));
                     (sc_trig, m_trig)
                 };
                 if ac.dismissed_trigger != current_trig {
@@ -403,26 +422,28 @@ impl RatrixShell {
                 }
                 ac.selected_idx = 0;
 
-                if target == PickerTarget::Main {
-                    if self.main_mention_autocomplete.dismissed_trigger != current_mention_trig {
-                        self.main_mention_autocomplete.dismissed_trigger = None;
-                    }
-                    self.main_mention_autocomplete.selected_idx = 0;
-                    if current_mention_trig.is_some()
-                        && !self.state.active_room_id.trim().is_empty()
-                        && self
-                            .state
-                            .room_members_for(&self.state.active_room_id)
-                            .is_none()
-                        && self
-                            .composer_runtime
-                            .mention_members_fetched_rooms
-                            .insert(self.state.active_room_id.clone())
-                    {
-                        self.dispatch(CoreCommand::FetchRoomMembers {
-                            room_id: self.state.active_room_id.clone(),
-                        });
-                    }
+                let mention_ac = match target {
+                    PickerTarget::Main => &mut self.main_mention_autocomplete,
+                    PickerTarget::Thread => &mut self.thread_mention_autocomplete,
+                };
+                if mention_ac.dismissed_trigger != current_mention_trig {
+                    mention_ac.dismissed_trigger = None;
+                }
+                mention_ac.selected_idx = 0;
+                if current_mention_trig.is_some()
+                    && !self.state.active_room_id.trim().is_empty()
+                    && self
+                        .state
+                        .room_members_for(&self.state.active_room_id)
+                        .is_none()
+                    && self
+                        .composer_runtime
+                        .mention_members_fetched_rooms
+                        .insert(self.state.active_room_id.clone())
+                {
+                    self.dispatch(CoreCommand::FetchRoomMembers {
+                        room_id: self.state.active_room_id.clone(),
+                    });
                 }
                 cx.notify();
             }
@@ -438,10 +459,11 @@ impl RatrixShell {
                     .active_mention_autocomplete_candidates(target, cx)
                     .is_some()
                 {
-                    self.main_mention_autocomplete.selected_idx = self
-                        .main_mention_autocomplete
-                        .selected_idx
-                        .saturating_sub(1);
+                    let mention_ac = match target {
+                        PickerTarget::Main => &mut self.main_mention_autocomplete,
+                        PickerTarget::Thread => &mut self.thread_mention_autocomplete,
+                    };
+                    mention_ac.selected_idx = mention_ac.selected_idx.saturating_sub(1);
                     cx.notify();
                 } else {
                     let input_ent = match target {
@@ -468,9 +490,12 @@ impl RatrixShell {
                     self.active_mention_autocomplete_candidates(target, cx)
                 {
                     let count = candidates.len();
+                    let mention_ac = match target {
+                        PickerTarget::Main => &mut self.main_mention_autocomplete,
+                        PickerTarget::Thread => &mut self.thread_mention_autocomplete,
+                    };
                     if count > 0 {
-                        self.main_mention_autocomplete.selected_idx =
-                            (self.main_mention_autocomplete.selected_idx + 1).min(count - 1);
+                        mention_ac.selected_idx = (mention_ac.selected_idx + 1).min(count - 1);
                     }
                     cx.notify();
                 } else {
@@ -494,8 +519,11 @@ impl RatrixShell {
                     .active_mention_autocomplete_candidates(target, cx)
                     .is_some()
                 {
-                    let idx = self.main_mention_autocomplete.selected_idx;
-                    self.accept_mention_autocomplete_candidate(idx, window, cx);
+                    let idx = match target {
+                        PickerTarget::Main => self.main_mention_autocomplete.selected_idx,
+                        PickerTarget::Thread => self.thread_mention_autocomplete.selected_idx,
+                    };
+                    self.accept_mention_autocomplete_candidate(target, idx, window, cx);
                 }
             }
             InputEvent::Submit => {
@@ -511,8 +539,11 @@ impl RatrixShell {
                     .active_mention_autocomplete_candidates(target, cx)
                     .is_some()
                 {
-                    let idx = self.main_mention_autocomplete.selected_idx;
-                    self.accept_mention_autocomplete_candidate(idx, window, cx);
+                    let idx = match target {
+                        PickerTarget::Main => self.main_mention_autocomplete.selected_idx,
+                        PickerTarget::Thread => self.thread_mention_autocomplete.selected_idx,
+                    };
+                    self.accept_mention_autocomplete_candidate(target, idx, window, cx);
                     return;
                 }
                 match target {

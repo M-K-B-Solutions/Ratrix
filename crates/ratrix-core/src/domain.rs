@@ -2239,6 +2239,8 @@ pub struct RoomMembersSnapshot {
     pub call_member_level: i64,
     #[serde(default)]
     pub call_member_explicit: bool,
+    #[serde(default = "default_state_power_level")]
+    pub notifications_room: i64,
 }
 
 impl Default for RoomMembersSnapshot {
@@ -2259,6 +2261,7 @@ impl Default for RoomMembersSnapshot {
             space_child_event_level: 50,
             call_member_level: 50,
             call_member_explicit: false,
+            notifications_room: 50,
         }
     }
 }
@@ -2438,6 +2441,25 @@ impl RoomMembersSnapshot {
     #[inline]
     pub fn can_redact_others(&self) -> bool {
         self.is_local_privileged_creator() || self.local_power_level >= self.redact_level
+    }
+
+    /// Returns `true` if the local user has sufficient power level to trigger `@room` notifications
+    /// (`local_power_level >= notifications_room`).
+    #[inline]
+    pub fn can_notify_room(&self) -> bool {
+        self.is_local_privileged_creator() || self.local_power_level >= self.notifications_room
+    }
+
+    /// Returns `true` if `user_id` has sufficient power level to trigger `@room` notifications
+    /// in this room (`effective_pl >= notifications_room`).
+    #[inline]
+    pub fn can_user_notify_room(&self, user_id: &str) -> bool {
+        match self.members.iter().find(|m| m.user_id == user_id) {
+            Some(member) => {
+                member.is_privileged_creator() || member.power_level >= self.notifications_room
+            }
+            None => self.users_default >= self.notifications_room,
+        }
     }
 
     /// Returns `true` when `target` is silenced by power levels (`effective_pl < events_default`).
@@ -3241,6 +3263,29 @@ fn contains_at_mention_token(body_lower: &str, needle: &str) -> bool {
         if let Some(after_needle) = after_at.strip_prefix(&needle_lower) {
             let next_char = after_needle.chars().next();
             if next_char.is_none_or(|c| !is_mention_boundary_word_char(c)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if `body` contains a standalone `@room` mention token (case-insensitive),
+/// rejecting emails (`user@room.com`), words (`@roommate`), and full MXIDs (`@room:matrix.org`).
+pub fn body_contains_room_mention(body: &str) -> bool {
+    let body_lower = body.to_lowercase();
+    for (idx, ch) in body_lower.char_indices() {
+        if ch != '@' {
+            continue;
+        }
+        let prev_char = body_lower[..idx].chars().next_back();
+        if prev_char.is_some_and(is_mention_boundary_word_char) {
+            continue;
+        }
+        let after_at = &body_lower[idx + '@'.len_utf8()..];
+        if let Some(after_room) = after_at.strip_prefix("room") {
+            let next_char = after_room.chars().next();
+            if next_char.is_none_or(|c| !is_mention_boundary_word_char(c) && c != ':') {
                 return true;
             }
         }
@@ -4401,6 +4446,56 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn body_contains_room_mention_and_power_level_gating() {
+        assert!(body_contains_room_mention("@room deploy starting"));
+        assert!(body_contains_room_mention("Attention (@ROOM)!"));
+        assert!(!body_contains_room_mention("email user@room.com"));
+        assert!(!body_contains_room_mention("my @roommate is here"));
+        assert!(!body_contains_room_mention("ping @room:matrix.org"));
+
+        let regular = RoomMembersSnapshot {
+            local_power_level: 0,
+            notifications_room: 50,
+            members: vec![
+                RoomMemberItem {
+                    user_id: "@mod:hs".to_owned(),
+                    display_name: "Mod".to_owned(),
+                    avatar_url: None,
+                    membership: RoomMemberMembership::Joined,
+                    power_level: 50,
+                    role: RoomMemberRole::Moderator,
+                },
+                RoomMemberItem {
+                    user_id: "@user:hs".to_owned(),
+                    display_name: "User".to_owned(),
+                    avatar_url: None,
+                    membership: RoomMemberMembership::Joined,
+                    power_level: 0,
+                    role: RoomMemberRole::Member,
+                },
+            ],
+            ..RoomMembersSnapshot::default()
+        };
+        assert!(!regular.can_notify_room());
+        assert!(regular.can_user_notify_room("@mod:hs"));
+        assert!(!regular.can_user_notify_room("@user:hs"));
+
+        let moderator = RoomMembersSnapshot {
+            local_power_level: 50,
+            notifications_room: 50,
+            ..RoomMembersSnapshot::default()
+        };
+        assert!(moderator.can_notify_room());
+
+        let creator = RoomMembersSnapshot {
+            local_power_level: PRIVILEGED_CREATOR_POWER_LEVEL,
+            notifications_room: 100,
+            ..RoomMembersSnapshot::default()
+        };
+        assert!(creator.can_notify_room());
+    }
+
     fn make_timeline_item(
         event_id: &str,
         sender: &str,
@@ -4784,6 +4879,7 @@ mod tests {
             users_default: 0,
             power_levels_event_level: 100,
             space_child_event_level: 50,
+            notifications_room: 50,
             ..Default::default()
         };
 

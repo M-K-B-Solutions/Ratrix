@@ -139,10 +139,11 @@ use crate::{
     },
     cache::MAX_PUBLIC_SINGLE_ASSET_BYTES,
     domain::{
-        apply_power_levels_policy_update, can_user_pin_events, classify_member_role,
-        compute_call_moderation_power_levels, compute_room_settings_permissions,
-        compute_space_settings_permissions, diff_pinned_events, extract_mentioned_user_ids,
-        format_display_label, normalize_user_search_query, parse_matrix_join_target,
+        apply_power_levels_policy_update, body_contains_room_mention, can_user_pin_events,
+        classify_member_role, compute_call_moderation_power_levels,
+        compute_room_settings_permissions, compute_space_settings_permissions, diff_pinned_events,
+        extract_mentioned_user_ids, format_display_label, is_privileged_creator_power_level,
+        normalize_user_search_query, parse_matrix_join_target,
         sort_account_devices, sort_banned_members, sort_knocked_members, sort_room_members,
         validate_assignable_power_level, validate_join_rule_for_room_version,
         validate_matrix_user_id, validate_room_alias, validate_room_server_acl,
@@ -165,7 +166,7 @@ use crate::{
         extract_html_inline_emotes, parse_account_pack_rooms_json, parse_image_pack_json,
         serialize_image_pack_json, validate_mxc_uri, ImagePack,
     },
-    markdown::strip_matrix_reply_fallback,
+    markdown::{render_safe_matrix_html_with_mentions, strip_matrix_reply_fallback},
     oauth_callback::{
         build_monochrome_callback_html_response, build_plain_http_status_response,
         build_registered_loopback_uri, build_runtime_loopback_uri, is_browser_blocked_port,
@@ -5383,7 +5384,9 @@ impl MatrixBackend for MatrixSdkBackend {
                     .get_room(&parsed_room)
                     .ok_or_else(|| BackendError::RoomNotFound(req.room_id.clone()))?;
 
-                let base_content = match req.formatted_html.as_deref() {
+                let resolved_html =
+                    resolve_outbound_formatted_html(&req.body, req.formatted_html.as_deref());
+                let base_content = match resolved_html.as_deref() {
                     Some(html) => {
                         RoomMessageEventContentWithoutRelation::text_html(&req.body, html)
                     }
@@ -5424,7 +5427,7 @@ impl MatrixBackend for MatrixSdkBackend {
                                         "invalid root `{root_str}`: {e}"
                                     ))
                                 })?;
-                                let mut fallback = match req.formatted_html.as_deref() {
+                                let mut fallback = match resolved_html.as_deref() {
                                     Some(html) => {
                                         RoomMessageEventContent::text_html(&req.body, html)
                                     }
@@ -5451,18 +5454,15 @@ impl MatrixBackend for MatrixSdkBackend {
                         .await
                         .map_err(|e| BackendError::Protocol(e.to_string()))?
                     }
-                    (None, None) => match req.formatted_html.as_deref() {
+                    (None, None) => match resolved_html.as_deref() {
                         Some(html) => RoomMessageEventContent::text_html(&req.body, html),
                         None => RoomMessageEventContent::text_plain(&req.body),
                     },
                 };
 
-                let mentioned_ids: Vec<OwnedUserId> = extract_mentioned_user_ids(&req.body)
-                    .into_iter()
-                    .filter_map(|id| UserId::parse(&id).ok())
-                    .collect();
-                if !mentioned_ids.is_empty() {
-                    content = content.add_mentions(Mentions::with_user_ids(mentioned_ids));
+                let can_notify_room = room_can_notify_room(&room, client.user_id()).await;
+                if let Some(mentions) = build_outbound_mentions(&req.body, can_notify_room) {
+                    content = content.add_mentions(mentions);
                 }
 
                 let txn_id: &TransactionId = req.client_txn_id.as_str().into();
@@ -5731,12 +5731,18 @@ impl MatrixBackend for MatrixSdkBackend {
                 ))
             })?;
 
-            let base_content = match req.formatted_html.as_deref() {
+            let resolved_html =
+                resolve_outbound_formatted_html(&req.new_body, req.formatted_html.as_deref());
+            let mut base_content = match resolved_html.as_deref() {
                 Some(html) => {
                     RoomMessageEventContentWithoutRelation::text_html(&req.new_body, html)
                 }
                 None => RoomMessageEventContentWithoutRelation::text_plain(&req.new_body),
             };
+            let can_notify_room = room_can_notify_room(&room, client.user_id()).await;
+            if let Some(mentions) = build_outbound_mentions(&req.new_body, can_notify_room) {
+                base_content = base_content.add_mentions(mentions);
+            }
             let edit_content = room
                 .make_edit_event(&target_id, EditedContent::RoomMessage(base_content))
                 .await
@@ -12623,6 +12629,7 @@ async fn build_room_members_snapshot_inner(
         space_child_event_level,
         call_member_level,
         call_member_explicit,
+        notifications_room: i64::from(power_levels.notifications.room),
     })
 }
 
@@ -12998,11 +13005,90 @@ fn apply_canonical_alias_action(
     (next_canonical, next_alt, changed)
 }
 
+/// Builds Matrix `m.mentions` payload for outbound sends and edits, combining explicit
+/// `@user:server` user IDs with `@room` (strictly gated on `can_notify_room`).
+fn build_outbound_mentions(body: &str, can_notify_room: bool) -> Option<Mentions> {
+    let user_ids: Vec<OwnedUserId> = extract_mentioned_user_ids(body)
+        .into_iter()
+        .filter_map(|id| UserId::parse(&id).ok())
+        .collect();
+    let room_mention = can_notify_room && body_contains_room_mention(body);
+    if user_ids.is_empty() && !room_mention {
+        return None;
+    }
+    let mut mentions = if room_mention {
+        Mentions::with_room_mention()
+    } else {
+        Mentions::new()
+    };
+    if !user_ids.is_empty() {
+        mentions.user_ids.extend(user_ids);
+    }
+    Some(mentions)
+}
+
+/// Ensures outbound messages containing `@user:server` mentions emit standard Matrix HTML
+/// `matrix.to` pills even if the caller did not pre-render `formatted_html`.
+fn resolve_outbound_formatted_html(body: &str, formatted_html: Option<&str>) -> Option<String> {
+    if let Some(html) = formatted_html {
+        return Some(html.to_owned());
+    }
+    let empty_emotes = BTreeMap::new();
+    let empty_names = BTreeMap::new();
+    render_safe_matrix_html_with_mentions(body, &empty_emotes, &empty_names)
+}
+
+/// Checks whether the local user has sufficient power level to send `@room` notifications
+/// in `room` (`local_power_level >= notifications.room` or privileged creator).
+async fn room_can_notify_room(room: &Room, local_user_id: Option<&UserId>) -> bool {
+    let Some(me) = local_user_id else {
+        return false;
+    };
+    if room.is_direct().await.unwrap_or(false) {
+        return false;
+    }
+    let Ok(power_levels) = room.power_levels().await else {
+        return false;
+    };
+    let local_pl = user_power_level_to_i64(power_levels.for_user(me));
+    is_privileged_creator_power_level(local_pl)
+        || local_pl >= i64::from(power_levels.notifications.room)
+}
+
 #[cfg(test)]
 mod tests {
     use matrix_sdk::ruma::api::client::discovery::get_supported_versions;
 
     use super::*;
+
+    #[test]
+    fn outbound_mentions_gate_room_on_power_level_and_emit_html_fallback() {
+        let user_only = build_outbound_mentions("hi @alice:hs and @room", false)
+            .expect("explicit user mention present");
+        assert!(!user_only.room);
+        assert_eq!(user_only.user_ids.len(), 1);
+        assert!(user_only.user_ids.iter().any(|u| u.as_str() == "@alice:hs"));
+
+        let room_denied = build_outbound_mentions("@room wake up", false);
+        assert!(room_denied.is_none());
+
+        let room_allowed = build_outbound_mentions("@room and @bob:hs", true)
+            .expect("room + user mentions present");
+        assert!(room_allowed.room);
+        assert!(room_allowed
+            .user_ids
+            .iter()
+            .any(|u| u.as_str() == "@bob:hs"));
+
+        // Fallback HTML emits matrix.to pill when caller omits formatted_html.
+        let fallback_html = resolve_outbound_formatted_html("ping @alice:hs!", None)
+            .expect("fallback html generated");
+        assert_eq!(
+            fallback_html,
+            "ping <a href=\"https://matrix.to/#/@alice:hs\">@alice:hs</a>!"
+        );
+        assert_eq!(resolve_outbound_formatted_html("plain text", None), None);
+    }
 
     #[test]
     fn transport_mode_selects_native_sliding_sync_only_when_msc4186_advertised() {

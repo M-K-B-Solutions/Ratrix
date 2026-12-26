@@ -3,10 +3,13 @@
 
 use std::{collections::BTreeSet, ops::Range};
 
-use ratrix_core::{mxid_localpart, RoomMembersSnapshot, TimelineEventItem};
+use ratrix_core::{mxid_localpart, RoomItem, RoomMembersSnapshot, TimelineEventItem};
 
 /// Maximum candidates displayed simultaneously in the inline `@mention` autocomplete popup.
 pub const MAX_MENTION_CANDIDATES: usize = 8;
+
+/// Canonical `@room` mention identifier.
+pub const ROOM_MENTION_ID: &str = "@room";
 
 /// Active `@mention` token detected immediately before the composer caret.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,12 +20,20 @@ pub struct MentionTrigger {
     pub query: String,
 }
 
-/// Candidate user shown in the pure-monochrome `@mention` autocomplete popup.
+/// Candidate user (or `@room` broadcast) shown in the pure-monochrome `@mention` autocomplete popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MentionCandidate {
     pub user_id: String,
     pub display_name: String,
     pub localpart: String,
+}
+
+impl MentionCandidate {
+    /// Returns `true` when this candidate represents a `@room` broadcast mention.
+    #[inline]
+    pub fn is_room_mention(&self) -> bool {
+        self.user_id == ROOM_MENTION_ID
+    }
 }
 
 /// Extracts an active `@mention` trigger immediately left of `cursor_byte`.
@@ -73,13 +84,20 @@ pub fn extract_mention_trigger(
     })
 }
 
-/// Collects deduplicated mention candidates from `RoomMembersSnapshot` (preferred) and
-/// supplements with visible timeline senders (so mentions work even while `FetchRoomMembers`
-/// is in flight). Excludes `own_user_id`.
+/// Collects deduplicated mention candidates from:
+/// 1. `RoomMembersSnapshot` (preferred for authoritative display names),
+/// 2. Instant DM peer seeding from `room` topology metadata (`is_direct` + `dm_peer_mxid`),
+///    so `@` works immediately in DMs even before `FetchRoomMembers` completes,
+/// 3. Visible timeline senders, and
+/// 4. `@room` when `can_notify_room` is `true` (gated on `notifications.room` power level).
+///
+/// Excludes `own_user_id`.
 pub fn collect_mention_candidates(
     members: Option<&RoomMembersSnapshot>,
+    room: Option<&RoomItem>,
     timeline: &[&TimelineEventItem],
     own_user_id: Option<&str>,
+    can_notify_room: bool,
 ) -> Vec<MentionCandidate> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -107,6 +125,30 @@ pub fn collect_mention_candidates(
         }
     }
 
+    // Instant DM peer seeding from room topology metadata (works before FetchRoomMembers finishes).
+    if let Some(dm_room) = room.filter(|r| r.is_direct) {
+        if let Some(peer_mxid) = dm_room.dm_peer_mxid.as_deref().map(str::trim) {
+            if !peer_mxid.is_empty()
+                && own_user_id != Some(peer_mxid)
+                && seen.insert(peer_mxid.to_owned())
+            {
+                let localpart = mxid_localpart(peer_mxid).to_owned();
+                let room_name = dm_room.name.trim();
+                let display_name =
+                    if !room_name.is_empty() && room_name != dm_room.id && room_name != peer_mxid {
+                        room_name.to_owned()
+                    } else {
+                        localpart.clone()
+                    };
+                out.push(MentionCandidate {
+                    user_id: peer_mxid.to_owned(),
+                    display_name,
+                    localpart,
+                });
+            }
+        }
+    }
+
     for item in timeline {
         let uid = item.sender.trim();
         if uid.is_empty() || own_user_id == Some(uid) {
@@ -127,6 +169,17 @@ pub fn collect_mention_candidates(
             user_id: uid.to_owned(),
             display_name,
             localpart,
+        });
+    }
+
+    if can_notify_room
+        && !room.is_some_and(|r| r.is_direct)
+        && seen.insert(ROOM_MENTION_ID.to_owned())
+    {
+        out.push(MentionCandidate {
+            user_id: ROOM_MENTION_ID.to_owned(),
+            display_name: "Notify everyone in this room".to_owned(),
+            localpart: "room".to_owned(),
         });
     }
 
@@ -315,7 +368,7 @@ mod tests {
         let t3 = timeline_msg("$3", "@me:hs", Some("Myself"));
         let tl = [&t1, &t2, &t3];
 
-        let collected = collect_mention_candidates(Some(&snap), &tl, Some("@me:hs"));
+        let collected = collect_mention_candidates(Some(&snap), None, &tl, Some("@me:hs"), false);
         assert_eq!(
             collected,
             vec![
@@ -383,5 +436,63 @@ mod tests {
             vec!["@ali:hs", "@alice:hs", "@super_ali:hs"]
         );
         assert_eq!(build_mention_replacement("@alice:hs"), "@alice:hs ");
+    }
+
+    #[test]
+    fn instant_dm_peer_seeding_and_room_mention_gating() {
+        use ratrix_core::{RoomItem, RoomKind, SYNTHETIC_DM_SPACE_ID};
+
+        let dm_room = RoomItem {
+            id: "!dm:hs".to_owned(),
+            space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+            name: "Alice Wonder".to_owned(),
+            topic: String::new(),
+            kind: RoomKind::Text,
+            is_encrypted: true,
+            is_direct: true,
+            dm_peer_mxid: Some("@alice:hs".to_owned()),
+            is_invited: false,
+            unread_count: 0,
+            active_participants: 0,
+        };
+
+        // Even with members=None and empty timeline, DM peer is immediately seeded and @room is excluded in DMs.
+        let dm_cands = collect_mention_candidates(None, Some(&dm_room), &[], Some("@me:hs"), true);
+        assert_eq!(
+            dm_cands,
+            vec![MentionCandidate {
+                user_id: "@alice:hs".to_owned(),
+                display_name: "Alice Wonder".to_owned(),
+                localpart: "alice".to_owned(),
+            }]
+        );
+
+        let group_room = RoomItem {
+            id: "!grp:hs".to_owned(),
+            space_id: "!sp:hs".to_owned(),
+            name: "general".to_owned(),
+            topic: String::new(),
+            kind: RoomKind::Text,
+            is_encrypted: false,
+            is_direct: false,
+            dm_peer_mxid: None,
+            is_invited: false,
+            unread_count: 0,
+            active_participants: 0,
+        };
+
+        // @room is excluded when can_notify_room == false.
+        let denied =
+            collect_mention_candidates(None, Some(&group_room), &[], Some("@me:hs"), false);
+        assert!(denied.is_empty());
+
+        // @room is included when can_notify_room == true in non-DM room, and ranks first for `@ro`.
+        let allowed =
+            collect_mention_candidates(None, Some(&group_room), &[], Some("@me:hs"), true);
+        assert_eq!(allowed.len(), 1);
+        assert!(allowed[0].is_room_mention());
+        let ranked = rank_mention_candidates(&allowed, "ro", 8);
+        assert_eq!(ranked[0].user_id, "@room");
+        assert_eq!(build_mention_replacement(&ranked[0].user_id), "@room ");
     }
 }

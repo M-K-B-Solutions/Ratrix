@@ -40,7 +40,7 @@ use crate::{
     image_pack::{
         resolve_packs_for_room, validate_shortcode, ImagePack, ImagePackUsage, ResolvedRoomPacks,
     },
-    markdown::render_safe_matrix_html,
+    markdown::render_safe_matrix_html_with_mentions,
     protocol::{BackendEffect, BackendEvent, CoreCommand, CoreEvent, ReduceOutcome},
     soundboard_pack::{
         resolve_soundboard_for_room, validate_soundboard_audio_mime, ResolvedRoomSoundboard,
@@ -880,6 +880,84 @@ impl AppState {
         false
     }
 
+    /// Returns `true` when the local user has sufficient power level to trigger `@room`
+    /// notifications in `room_id` (`notifications.room`).
+    pub fn can_notify_room(&self, room_id: &str) -> bool {
+        if let Some(snap) = self.room_members.get(room_id) {
+            return snap.can_notify_room();
+        }
+        if let Some(snap) = self.room_settings.get(room_id) {
+            return is_privileged_creator_power_level(snap.local_power_level)
+                || snap.local_power_level >= snap.power_levels.notifications_room;
+        }
+        false
+    }
+
+    /// Returns `true` when `user_id` has sufficient power level to trigger `@room`
+    /// notifications in `room_id` (`notifications.room`).
+    pub fn can_user_notify_room(&self, room_id: &str, user_id: &str) -> bool {
+        if let Some(snap) = self.room_members.get(room_id) {
+            return snap.can_user_notify_room(user_id);
+        }
+        if let Some(snap) = self.room_settings.get(room_id) {
+            if self.auth.user_id() == Some(user_id) {
+                return is_privileged_creator_power_level(snap.local_power_level)
+                    || snap.local_power_level >= snap.power_levels.notifications_room;
+            }
+            return snap.power_levels.users_default >= snap.power_levels.notifications_room;
+        }
+        false
+    }
+
+    /// Resolves known `user_id -> display_name` mappings for `room_id` from room members,
+    /// DM peer topology metadata, and timeline senders for outbound HTML mention pills.
+    pub fn mention_display_names_for_room(&self, room_id: &str) -> BTreeMap<String, String> {
+        let mut names = BTreeMap::new();
+        if let Some(snap) = self.room_members.get(room_id) {
+            for m in &snap.members {
+                let uid = m.user_id.trim();
+                let dn = m.display_name.trim();
+                if !uid.is_empty() && !dn.is_empty() {
+                    names.insert(uid.to_owned(), dn.to_owned());
+                }
+            }
+        }
+        if let Some(room) = self.rooms.iter().find(|r| r.id == room_id) {
+            if room.is_direct {
+                if let Some(peer_mxid) = room.dm_peer_mxid.as_deref().map(str::trim) {
+                    if !peer_mxid.is_empty() && !names.contains_key(peer_mxid) {
+                        let room_name = room.name.trim();
+                        let label = if !room_name.is_empty()
+                            && room_name != room.id
+                            && room_name != peer_mxid
+                        {
+                            room_name.to_owned()
+                        } else {
+                            mxid_localpart(peer_mxid).to_owned()
+                        };
+                        names.insert(peer_mxid.to_owned(), label);
+                    }
+                }
+            }
+        }
+        if let Some(tl) = self.timelines.get(room_id) {
+            for item in tl.items.iter().rev() {
+                let uid = item.sender.trim();
+                if !uid.is_empty() && !names.contains_key(uid) {
+                    if let Some(dn) = item
+                        .sender_display_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        names.insert(uid.to_owned(), dn.to_owned());
+                    }
+                }
+            }
+        }
+        names
+    }
+
     fn mark_space_settings_busy(&mut self, space_id: &str) {
         if let Some(ref mut snap) = self.space_settings {
             if snap.space_id == space_id {
@@ -990,6 +1068,25 @@ impl AppState {
 
     pub fn is_user_ignored(&self, user_id: &str) -> bool {
         self.ignored_users.iter().any(|u| u == user_id)
+    }
+
+    /// Searches local known users (DMs, shared rooms/Spaces, timelines) combined with live
+    /// homeserver `/user_directory/search` results, deduplicated by MXID and fuzzy-ranked.
+    pub fn search_known_and_directory_people(
+        &self,
+        query: &str,
+        extra_excluded: impl IntoIterator<Item = String>,
+        limit: usize,
+    ) -> Vec<crate::people_search::PeopleSearchCandidate> {
+        let excluded = crate::people_search::build_people_exclude_set(self, extra_excluded);
+        let local = crate::people_search::collect_local_known_people(self, &excluded);
+        crate::people_search::merge_and_rank_people_candidates(
+            &local,
+            &self.user_search_results,
+            query,
+            &excluded,
+            limit,
+        )
     }
 
     /// Builds a deduplicated, filtered, and ranked list of known contacts to invite into
@@ -3638,7 +3735,12 @@ impl AppState {
 
                 let formatted_html = {
                     let resolved = self.resolved_packs_for_room(&room_id);
-                    render_safe_matrix_html(&body, &resolved.emoticons)
+                    let mention_names = self.mention_display_names_for_room(&room_id);
+                    render_safe_matrix_html_with_mentions(
+                        &body,
+                        &resolved.emoticons,
+                        &mention_names,
+                    )
                 };
                 let inline_emotes = self
                     .resolved_packs_for_room(&room_id)
@@ -3720,7 +3822,12 @@ impl AppState {
                 let (body, reply_to_event_id, thread_root_event_id, client_txn_id) = extracted;
                 let formatted_html = {
                     let resolved = self.resolved_packs_for_room(&room_id);
-                    render_safe_matrix_html(&body, &resolved.emoticons)
+                    let mention_names = self.mention_display_names_for_room(&room_id);
+                    render_safe_matrix_html_with_mentions(
+                        &body,
+                        &resolved.emoticons,
+                        &mention_names,
+                    )
                 };
                 if let Some(tl) = Self::timeline_mut_in(&mut self.timelines, &room_id) {
                     if let Some(item) = tl.items.iter_mut().find(|item| {
@@ -3782,7 +3889,12 @@ impl AppState {
                 }
                 let own_user = self.auth.user_id().map(str::to_owned);
                 let resolved = self.resolved_packs_for_room(&room_id);
-                let formatted_html = render_safe_matrix_html(&new_body, &resolved.emoticons);
+                let mention_names = self.mention_display_names_for_room(&room_id);
+                let formatted_html = render_safe_matrix_html_with_mentions(
+                    &new_body,
+                    &resolved.emoticons,
+                    &mention_names,
+                );
                 let inline_emotes: BTreeMap<String, String> = resolved
                     .emoticons
                     .into_iter()
@@ -16833,5 +16945,69 @@ mod tests {
         );
         // Second prune at same timestamp is a no-op
         assert!(!state.prune_expired_call_members(t_all_expired));
+    }
+
+    #[test]
+    fn send_and_edit_message_emit_escaped_matrix_to_mention_pills() {
+        let mut state = AppState {
+            auth: AuthState::LoggedIn(SessionMeta {
+                homeserver_url: "https://hs".to_owned(),
+                user_id: "@me:hs".to_owned(),
+                device_id: "DEV".to_owned(),
+                cross_signing_ready: true,
+            }),
+            rooms: Arc::new(vec![RoomItem {
+                id: "!dm:hs".to_owned(),
+                space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                name: "Alice <Dev>".to_owned(),
+                topic: String::new(),
+                kind: RoomKind::Text,
+                is_encrypted: true,
+                is_direct: true,
+                dm_peer_mxid: Some("@alice:hs".to_owned()),
+                is_invited: false,
+                unread_count: 0,
+                active_participants: 0,
+            }]),
+            ..AppState::default()
+        };
+
+        let send_outcome = state.reduce_command(CoreCommand::SendMessage {
+            room_id: "!dm:hs".to_owned(),
+            client_txn_id: "txn-1".to_owned(),
+            body: "Hi @alice:hs!".to_owned(),
+            reply_to_event_id: None,
+            thread_root_event_id: None,
+        });
+        let send_html = send_outcome
+            .effects
+            .iter()
+            .find_map(|eff| match eff {
+                BackendEffect::SendMessage { formatted_html, .. } => formatted_html.clone(),
+                _ => None,
+            })
+            .expect("send effect should include HTML mention pill");
+        assert_eq!(
+            send_html,
+            "Hi <a href=\"https://matrix.to/#/@alice:hs\">Alice &lt;Dev&gt;</a>!"
+        );
+
+        let edit_outcome = state.reduce_command(CoreCommand::EditMessage {
+            room_id: "!dm:hs".to_owned(),
+            target_event_id: "txn-1".to_owned(),
+            new_body: "Updated ping @alice:hs".to_owned(),
+        });
+        let edit_html = edit_outcome
+            .effects
+            .iter()
+            .find_map(|eff| match eff {
+                BackendEffect::EditMessage { formatted_html, .. } => formatted_html.clone(),
+                _ => None,
+            })
+            .expect("edit effect should include HTML mention pill");
+        assert_eq!(
+            edit_html,
+            "Updated ping <a href=\"https://matrix.to/#/@alice:hs\">Alice &lt;Dev&gt;</a>"
+        );
     }
 }

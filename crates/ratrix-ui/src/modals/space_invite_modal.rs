@@ -8,20 +8,22 @@ use gpui::{
     SharedString, Window,
 };
 use ratrix_core::{
-    validate_matrix_user_id, AppState, CoreCommand, RoomItem, RoomJoinRuleMode, RoomKind,
-    RoomMemberMembership, RoomMembersSnapshot, SpaceCascadeReport, SpaceInviteCandidate,
-    SpaceInviteCandidateSource,
+    build_people_exclude_set, resolve_direct_mxid_candidate, validate_matrix_user_id, AppState,
+    CoreCommand, RoomItem, RoomJoinRuleMode, RoomKind, RoomMemberMembership, RoomMembersSnapshot,
+    SpaceCascadeReport, SpaceInviteCandidate, DEFAULT_PEOPLE_PICKER_LIMIT,
 };
 use ratrix_theme::{palette, spacing, typography, SemanticHue};
 
 use crate::{
-    components::text_input::MonoTextInput,
+    components::{
+        people_picker::{render_people_picker_results, PeoplePickerViewConfig},
+        text_input::MonoTextInput,
+    },
     shell::RatrixShell,
     style::{
-        modal_scrim_bg, mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_hairline_h,
-        mono_modal_header, mono_rgb, mono_section_overline, mono_toggle_button, semantic_badge,
+        modal_scrim_bg, mono_cta_button, mono_ghost_button, mono_hairline_h, mono_modal_header,
+        mono_rgb, mono_section_overline, mono_toggle_button, semantic_badge,
     },
-    timeline_state::derive_monogram_initials,
 };
 
 /// Returns `true` when the Space header `[INVITE PEOPLE]` action should be enabled.
@@ -403,13 +405,114 @@ pub fn render_space_invite_modal(shell: &RatrixShell, cx: &mut Context<RatrixShe
     let members_snapshot = state.room_members_for(&space_id);
     let can_invite = can_invite_to_space(members_snapshot);
     let members_loading = state.loading_members_room_id.as_deref() == Some(space_id.as_str());
-    let candidates = state.known_space_invite_candidates(&space_id, &query);
-    let manual_mxid = resolve_space_invite_manual_mxid(state, &space_id, &query, &candidates);
+    let space_exclusions: Vec<String> = members_snapshot
+        .map(|snap| {
+            snap.members
+                .iter()
+                .filter(|m| {
+                    matches!(
+                        m.membership,
+                        RoomMemberMembership::Joined | RoomMemberMembership::Invited
+                    )
+                })
+                .map(|m| m.user_id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let excluded = build_people_exclude_set(state, space_exclusions.clone());
+    let candidates = state.search_known_and_directory_people(
+        &query,
+        space_exclusions,
+        DEFAULT_PEOPLE_PICKER_LIMIT,
+    );
+    let manual_mxid = resolve_direct_mxid_candidate(&query, &excluded, &candidates);
     let manual_hint = if manual_mxid.is_none() {
         diagnose_space_invite_manual_query(state, &space_id, &query)
     } else {
         None
     };
+    let section_title = if members_loading {
+        "PEOPLE · SYNCING SPACE MEMBERS..."
+    } else {
+        "PEOPLE · KNOWN & DIRECTORY"
+    };
+    let picker_cfg = PeoplePickerViewConfig {
+        id_prefix: "space-invite",
+        section_title,
+        query: &query,
+        is_directory_loading: state.user_search_loading,
+        max_list_height_px: 260.0,
+        direct_mxid_subtitle: "Direct Matrix ID invite",
+        empty_no_query_text:
+            "No known contacts left to invite. Type a name or full @user:server ID above.",
+        empty_with_query_text: "No matching friends, shared-room contacts, or directory hits.",
+    };
+    let people_picker_el = render_people_picker_results(
+        &picker_cfg,
+        &candidates,
+        manual_mxid,
+        |mxid, cx| {
+            let status = shell.space_invite_form.logic.status_for(mxid);
+            let clickable = can_invite && status.is_none();
+            let action_mxid = mxid.to_owned();
+            let action_label = mxid.to_owned();
+            match status {
+                Some(SpaceInviteUserStatus::Invited) => {
+                    semantic_badge("INVITED", SemanticHue::Ok).into_any_element()
+                }
+                _ => {
+                    let label = match status {
+                        Some(SpaceInviteUserStatus::Pending) => "INVITING...".to_owned(),
+                        _ => format!("[INVITE {mxid}]"),
+                    };
+                    mono_cta_button("space-invite-manual-mxid-btn", label, clickable)
+                        .when(clickable, |btn| {
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                this.invite_user_to_active_space(
+                                    action_mxid.clone(),
+                                    action_label.clone(),
+                                    cx,
+                                );
+                            }))
+                        })
+                        .into_any_element()
+                }
+            }
+        },
+        |cand, idx, cx| {
+            let status = shell.space_invite_form.logic.status_for(&cand.user_id);
+            let clickable = can_invite && status.is_none();
+            let user_id_action = cand.user_id.clone();
+            let display_name_action = cand.display_name.clone();
+            match status {
+                Some(SpaceInviteUserStatus::Invited) => {
+                    semantic_badge("INVITED", SemanticHue::Ok).into_any_element()
+                }
+                _ => {
+                    let btn_label = match status {
+                        Some(SpaceInviteUserStatus::Pending) => "INVITING...",
+                        _ => "[INVITE]",
+                    };
+                    mono_cta_button(
+                        SharedString::from(format!("space-invite-btn-{idx}")),
+                        btn_label,
+                        clickable,
+                    )
+                    .when(clickable, |btn| {
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            this.invite_user_to_active_space(
+                                user_id_action.clone(),
+                                display_name_action.clone(),
+                                cx,
+                            );
+                        }))
+                    })
+                    .into_any_element()
+                }
+            }
+        },
+        cx,
+    );
     let child_channels = collect_space_invite_child_channels(state, &space_id);
     let selected_children = &shell.space_invite_form.logic.selected_child_room_ids;
     let selected_child_count = selected_children.len();
@@ -506,10 +609,6 @@ pub fn render_space_invite_modal(shell: &RatrixShell, cx: &mut Context<RatrixShe
                                     .text_color(mono_rgb(palette::PURE_WHITE))
                                     .child(SharedString::from(format!("Error: {err}"))),
                             )
-                        })
-                        .when_some(manual_mxid, |col, mxid| {
-                            let status = shell.space_invite_form.logic.status_for(&mxid);
-                            col.child(render_manual_mxid_row(mxid, status, can_invite, cx))
                         })
                         .when_some(manual_hint, |col, hint| {
                             col.child(
@@ -667,59 +766,7 @@ pub fn render_space_invite_modal(shell: &RatrixShell, cx: &mut Context<RatrixShe
                             )
                         })
                         .child(mono_hairline_h())
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(mono_section_overline(if members_loading {
-                                    "KNOWN CONTACTS · SYNCING SPACE MEMBERS..."
-                                } else {
-                                    "KNOWN CONTACTS"
-                                }))
-                                .child(
-                                    div()
-                                        .font_family(typography::FONT_TABULAR_MONO)
-                                        .text_size(px(typography::TEXT_2XS))
-                                        .text_color(mono_rgb(palette::TEXT_MUTED))
-                                        .child(SharedString::from(format!(
-                                            "{} match{}",
-                                            candidates.len(),
-                                            if candidates.len() == 1 { "" } else { "es" }
-                                        ))),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("space-invite-candidates-list")
-                                .w_full()
-                                .max_h(px(280.0))
-                                .overflow_y_scroll()
-                                .border_1()
-                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                                .bg(mono_rgb(palette::BG_BASE))
-                                .flex()
-                                .flex_col()
-                                .when(candidates.is_empty(), |list| {
-                                    list.child(
-                                        div()
-                                            .p(px(spacing::SPACE_3))
-                                            .font_family(typography::FONT_TABULAR_MONO)
-                                            .text_size(px(typography::TEXT_XS))
-                                            .text_color(mono_rgb(palette::TEXT_MUTED))
-                                            .child(if query.trim().is_empty() {
-                                                "No known contacts left to invite. Type a full @user:server ID above."
-                                            } else {
-                                                "No matching friends or shared-room contacts."
-                                            }),
-                                    )
-                                })
-                                .children(candidates.into_iter().enumerate().map(|(idx, cand)| {
-                                    let status =
-                                        shell.space_invite_form.logic.status_for(&cand.user_id);
-                                    render_candidate_row(idx, cand, status, can_invite, cx)
-                                })),
-                        )
+                        .child(people_picker_el)
                         .when(!invited_rows.is_empty(), |col| {
                             col.child(mono_hairline_h())
                                 .child(mono_section_overline("INVITED THIS SESSION"))
@@ -739,184 +786,6 @@ pub fn render_space_invite_modal(shell: &RatrixShell, cx: &mut Context<RatrixShe
                         }),
                 ),
         )
-        .into_any_element()
-}
-
-fn render_manual_mxid_row(
-    mxid: String,
-    status: Option<SpaceInviteUserStatus>,
-    can_invite: bool,
-    cx: &mut Context<RatrixShell>,
-) -> AnyElement {
-    let action_mxid = mxid.clone();
-    let action_label = mxid.clone();
-    let label = match status {
-        Some(SpaceInviteUserStatus::Pending) => "INVITING...".to_owned(),
-        Some(SpaceInviteUserStatus::Invited) => "INVITED".to_owned(),
-        None => format!("[INVITE {mxid}]"),
-    };
-    let clickable = can_invite && status.is_none();
-
-    div()
-        .id("space-invite-manual-mxid-row")
-        .w_full()
-        .p(px(spacing::SPACE_2))
-        .border_1()
-        .border_color(mono_rgb(palette::BORDER_STRONG))
-        .bg(mono_rgb(palette::BG_BASE))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(spacing::SPACE_2))
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap(px(spacing::SPACE_MICRO))
-                .child(
-                    div()
-                        .font_family(typography::FONT_TABULAR_MONO)
-                        .text_size(px(typography::TEXT_2XS))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(mono_rgb(palette::TEXT_MUTED))
-                        .child("DIRECT MATRIX ID"),
-                )
-                .child(
-                    div()
-                        .font_family(typography::FONT_TABULAR_MONO)
-                        .text_size(px(typography::TEXT_XS))
-                        .text_color(mono_rgb(palette::PURE_WHITE))
-                        .truncate()
-                        .child(SharedString::from(mxid)),
-                ),
-        )
-        .child(match status {
-            Some(SpaceInviteUserStatus::Invited) => {
-                semantic_badge("INVITED", SemanticHue::Ok).into_any_element()
-            }
-            _ => mono_cta_button("space-invite-manual-mxid-btn", label, clickable)
-                .when(clickable, |btn| {
-                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                        this.invite_user_to_active_space(
-                            action_mxid.clone(),
-                            action_label.clone(),
-                            cx,
-                        );
-                    }))
-                })
-                .into_any_element(),
-        })
-        .into_any_element()
-}
-
-fn render_candidate_row(
-    idx: usize,
-    cand: SpaceInviteCandidate,
-    status: Option<SpaceInviteUserStatus>,
-    can_invite: bool,
-    cx: &mut Context<RatrixShell>,
-) -> AnyElement {
-    let initials = derive_monogram_initials(&cand.display_name);
-    let source_tag = match cand.source {
-        SpaceInviteCandidateSource::DmFriend => "[DM]",
-        SpaceInviteCandidateSource::SharedRoom => "[SHARED]",
-    };
-    let user_id_action = cand.user_id.clone();
-    let display_name_action = cand.display_name.clone();
-    let clickable = can_invite && status.is_none();
-    let btn_label = match status {
-        Some(SpaceInviteUserStatus::Pending) => "INVITING...",
-        Some(SpaceInviteUserStatus::Invited) => "INVITED",
-        None => "[INVITE]",
-    };
-
-    div()
-        .id(SharedString::from(format!("space-invite-candidate-{idx}")))
-        .py(px(spacing::SPACE_2))
-        .px(px(spacing::SPACE_2))
-        .border_b_1()
-        .border_color(mono_rgb(palette::BORDER_SUBTLE))
-        .hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(spacing::SPACE_2))
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .flex()
-                .items_center()
-                .gap(px(spacing::SPACE_2))
-                .child(mono_avatar_tile(initials, 28.0))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(spacing::SPACE_MICRO))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(spacing::SPACE_2))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .font_family(typography::FONT_TABULAR_MONO)
-                                        .text_size(px(typography::TEXT_SM))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(mono_rgb(palette::PURE_WHITE))
-                                        .truncate()
-                                        .child(SharedString::from(cand.display_name)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px(px(spacing::SPACE_1))
-                                        .border_1()
-                                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
-                                        .bg(mono_rgb(palette::BG_ELEVATED))
-                                        .font_family(typography::FONT_TABULAR_MONO)
-                                        .text_size(px(typography::TEXT_2XS))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(mono_rgb(palette::TEXT_MUTED))
-                                        .child(source_tag),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .font_family(typography::FONT_TABULAR_MONO)
-                                .text_size(px(typography::TEXT_XS))
-                                .text_color(mono_rgb(palette::TEXT_MUTED))
-                                .truncate()
-                                .child(SharedString::from(cand.user_id)),
-                        ),
-                ),
-        )
-        .child(match status {
-            Some(SpaceInviteUserStatus::Invited) => {
-                semantic_badge("INVITED", SemanticHue::Ok).into_any_element()
-            }
-            _ => mono_cta_button(
-                SharedString::from(format!("space-invite-btn-{idx}")),
-                btn_label,
-                clickable,
-            )
-            .when(clickable, |btn| {
-                btn.on_click(cx.listener(move |this, _, _, cx| {
-                    this.invite_user_to_active_space(
-                        user_id_action.clone(),
-                        display_name_action.clone(),
-                        cx,
-                    );
-                }))
-            })
-            .into_any_element(),
-        })
         .into_any_element()
 }
 
@@ -1016,7 +885,7 @@ mod tests {
             user_id: "@friend:matrix.org".to_owned(),
             display_name: "Friend".to_owned(),
             avatar_url: None,
-            source: SpaceInviteCandidateSource::DmFriend,
+            source: ratrix_core::SpaceInviteCandidateSource::DmFriend,
         }];
 
         assert_eq!(

@@ -629,20 +629,22 @@ pub fn render_shortcode_autocomplete_popup(
     )
 }
 
-/// Renders the sharp `0px` monochrome `@mention` inline autocomplete popup above the main composer.
+/// Renders the sharp `0px` monochrome `@mention` inline autocomplete popup above the main or thread composer.
 pub fn render_mention_autocomplete_popup(
     shell: &RatrixShell,
     target: PickerTarget,
     cx: &mut Context<RatrixShell>,
 ) -> Option<AnyElement> {
-    if target != PickerTarget::Main {
-        return None;
-    }
     let (_trigger, candidates) = shell.active_mention_autocomplete_candidates(target, cx)?;
-    let selected_idx = shell
-        .main_mention_autocomplete
-        .selected_idx
-        .min(candidates.len().saturating_sub(1));
+    let scope = match target {
+        PickerTarget::Main => "mn",
+        PickerTarget::Thread => "th",
+    };
+    let selected_idx = match target {
+        PickerTarget::Main => shell.main_mention_autocomplete.selected_idx,
+        PickerTarget::Thread => shell.thread_mention_autocomplete.selected_idx,
+    }
+    .min(candidates.len().saturating_sub(1));
 
     let mut rows = Vec::with_capacity(candidates.len());
     for (idx, cand) in candidates.into_iter().enumerate() {
@@ -666,11 +668,15 @@ pub fn render_mention_autocomplete_popup(
                 palette::BORDER_STRONG,
             )
         };
-        let initials = derive_monogram_initials(&cand.display_name);
+        let initials = if cand.is_room_mention() {
+            "@".to_owned()
+        } else {
+            derive_monogram_initials(&cand.display_name)
+        };
 
         rows.push(
             div()
-                .id(SharedString::from(format!("mention-ac-row-{idx}")))
+                .id(SharedString::from(format!("mention-ac-{scope}-row-{idx}")))
                 .cursor_pointer()
                 .px(px(spacing::SPACE_2))
                 .py(px(spacing::SPACE_1))
@@ -684,7 +690,7 @@ pub fn render_mention_autocomplete_popup(
                 .justify_between()
                 .gap(px(spacing::SPACE_2))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.accept_mention_autocomplete_candidate(idx, window, cx);
+                    this.accept_mention_autocomplete_candidate(target, idx, window, cx);
                 }))
                 .child(
                     div()

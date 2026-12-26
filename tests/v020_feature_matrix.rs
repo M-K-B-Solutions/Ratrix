@@ -1389,7 +1389,8 @@ async fn slice6_typing_read_receipts_and_mentions() {
     let text = "hello @bo";
     let trigger = extract_mention_trigger(text, text.len(), false).expect("mention trigger");
     assert_eq!(trigger.query, "bo");
-    let cands = collect_mention_candidates(Some(&members_snap), &[], Some("@alice:hs"));
+    let cands =
+        collect_mention_candidates(Some(&members_snap), None, &[], Some("@alice:hs"), false);
     let ranked = rank_mention_candidates(&cands, &trigger.query, 8);
     assert_eq!(ranked[0].user_id, "@bob:hs");
     assert_eq!(build_mention_replacement(&ranked[0].user_id), "@bob:hs ");
@@ -1401,7 +1402,10 @@ async fn slice6_typing_read_receipts_and_mentions() {
     );
     assert!(parts.contains(&MentionTextPart::Mention {
         text: "@alice:hs".to_owned(),
-        is_self: true
+        display_label: "@alice:hs".to_owned(),
+        resolved_user_id: Some("@alice:hs".to_owned()),
+        is_self: true,
+        is_room: false,
     }));
     assert!(!parts.iter().any(|p| matches!(
         p,

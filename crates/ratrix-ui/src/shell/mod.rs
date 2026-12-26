@@ -191,6 +191,7 @@ pub struct RatrixShell {
     pub pack_manager_form: PackManagerFormState,
     pub room_modal_form: RoomModalFormState,
     pub dm_modal_form: DmModalFormState,
+    pub people_search_debounce_gen: u64,
     pub create_space_form: CreateSpaceFormState,
     pub space_invite_form: SpaceInviteModalFormState,
     pub space_settings_form: SpaceSettingsModalState,
@@ -249,6 +250,7 @@ pub struct RatrixShell {
     pub main_autocomplete: AutocompleteState,
     pub main_mention_autocomplete: AutocompleteState,
     pub thread_autocomplete: AutocompleteState,
+    pub thread_mention_autocomplete: AutocompleteState,
     pub composer_input: Entity<MonoTextInput>,
     pub thread_composer_input: Entity<MonoTextInput>,
     pub staged_attachments: StagedAttachmentQueue,
@@ -664,7 +666,7 @@ impl RatrixShell {
             },
         ));
 
-        // Create / Join Room modal field subscriptions (Tab cycling & Enter submission)
+        // Create / Join Room modal field subscriptions (Tab cycling, debounced people search & Enter)
         let room_create_entities = [
             room_modal_form.room_name_input.clone(),
             room_modal_form.invites_input.clone(),
@@ -674,7 +676,19 @@ impl RatrixShell {
                 &ent,
                 window,
                 move |this, _, event: &InputEvent, window, cx| {
-                    if this
+                    if idx == 1 && *event == InputEvent::Changed {
+                        let q = this
+                            .room_modal_form
+                            .invites_input
+                            .read(cx)
+                            .text()
+                            .to_owned();
+                        this.room_modal_form.validation_error = None;
+                        this.schedule_people_directory_search(&q, cx);
+                        cx.notify();
+                    } else if idx == 1 && *event == InputEvent::Submit {
+                        this.submit_room_invite_picker_enter(window, cx);
+                    } else if this
                         .room_modal_form
                         .handle_create_field_event(idx, event, window, cx)
                     {
@@ -699,7 +713,7 @@ impl RatrixShell {
             },
         ));
 
-        // New Direct Message / User Search modal input subscription
+        // New Direct Message / Unified People Search modal input subscription
         let dm_query_ent = dm_modal_form.query_input.clone();
         subscriptions.push(cx.subscribe_in(
             &dm_query_ent,
@@ -707,6 +721,8 @@ impl RatrixShell {
             |this, _, event: &InputEvent, window, cx| {
                 if *event == InputEvent::Changed {
                     this.dm_modal_form.handle_query_event(event);
+                    let q = this.dm_modal_form.query_input.read(cx).text().to_owned();
+                    this.schedule_people_directory_search(&q, cx);
                     cx.notify();
                 } else if this.dm_modal_form.handle_query_event(event) {
                     this.submit_dm_enter(window, cx);
@@ -915,6 +931,13 @@ impl RatrixShell {
             |this, _, event: &InputEvent, _, cx| match event {
                 InputEvent::Changed => {
                     this.space_invite_form.logic.error = None;
+                    let q = this
+                        .space_invite_form
+                        .search_input
+                        .read(cx)
+                        .text()
+                        .to_owned();
+                    this.schedule_people_directory_search(&q, cx);
                     cx.notify();
                 }
                 InputEvent::Submit => {
@@ -1281,6 +1304,7 @@ impl RatrixShell {
             pack_manager_form,
             room_modal_form,
             dm_modal_form,
+            people_search_debounce_gen: 0,
             create_space_form,
             space_invite_form,
             space_settings_form,
@@ -1339,6 +1363,7 @@ impl RatrixShell {
             main_autocomplete: AutocompleteState::default(),
             main_mention_autocomplete: AutocompleteState::default(),
             thread_autocomplete: AutocompleteState::default(),
+            thread_mention_autocomplete: AutocompleteState::default(),
             composer_input,
             thread_composer_input,
             staged_attachments: StagedAttachmentQueue::default(),

@@ -8,7 +8,10 @@
 
 use std::collections::BTreeMap;
 
-use crate::image_pack::{validate_shortcode, ResolvedPackEntry};
+use crate::{
+    domain::validate_matrix_user_id,
+    image_pack::{validate_shortcode, ResolvedPackEntry},
+};
 
 const MAX_INLINE_DEPTH: usize = 4;
 
@@ -465,14 +468,30 @@ fn parse_delimited_italic(input: &str, start: usize) -> Option<(&str, usize)> {
 }
 
 /// Renders safe HTML (`org.matrix.custom.html`) for outbound messages containing
-/// supported Markdown formatting or MSC2545 custom emojis. Returns `None` for plain text.
+/// supported Markdown formatting, MSC2545 custom emojis, or `@user:server` mentions.
+/// Returns `None` for plain text with no rich formatting or user mentions.
 pub fn render_safe_matrix_html(
     body: &str,
     room_emoticons: &BTreeMap<String, ResolvedPackEntry>,
 ) -> Option<String> {
+    let empty_mentions = BTreeMap::new();
+    render_safe_matrix_html_with_mentions(body, room_emoticons, &empty_mentions)
+}
+
+/// Renders safe HTML (`org.matrix.custom.html`) for outbound messages, converting valid
+/// `@user:server` tokens outside code/links into standard Matrix mention pills:
+/// `<a href="https://matrix.to/#/@user:server">Display Name</a>` (HTML-escaped).
+///
+/// Returns `None` when the message has neither rich formatting/emotes nor user mentions.
+pub fn render_safe_matrix_html_with_mentions(
+    body: &str,
+    room_emoticons: &BTreeMap<String, ResolvedPackEntry>,
+    mention_display_names: &BTreeMap<String, String>,
+) -> Option<String> {
     let empty = BTreeMap::new();
     let parsed = parse_message_markdown(body, &empty, room_emoticons);
-    if !parsed.has_rich_formatting {
+    let has_mention_pill = blocks_contain_user_mention(&parsed.blocks);
+    if !parsed.has_rich_formatting && !has_mention_pill {
         return None;
     }
 
@@ -503,7 +522,7 @@ pub fn render_safe_matrix_html(
                 if parsed.blocks.len() > 1 {
                     html.push_str("<p>");
                 }
-                render_spans_html(&mut html, spans);
+                render_spans_html(&mut html, spans, mention_display_names);
                 if parsed.blocks.len() > 1 {
                     html.push_str("</p>");
                 }
@@ -513,7 +532,102 @@ pub fn render_safe_matrix_html(
     Some(html)
 }
 
-fn render_spans_html(out: &mut String, spans: &[InlineSpan]) {
+#[inline]
+fn is_html_mention_boundary_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '-'
+}
+
+#[inline]
+fn is_html_trailing_mention_punct(c: char) -> bool {
+    matches!(c, '.' | ',' | '!' | '?' | ')' | ']' | ';' | ':')
+}
+
+fn find_next_mxid_mention(text: &str, from: usize) -> Option<(usize, usize, String)> {
+    let mut cursor = from;
+    while cursor < text.len() {
+        let rel_at = text[cursor..].find('@')?;
+        let idx = cursor + rel_at;
+        let prev_char = text[..idx].chars().next_back();
+        if !prev_char.is_some_and(is_html_mention_boundary_word_char) {
+            let rest = &text[idx..];
+            let end_offset = rest
+                .char_indices()
+                .find(|&(_, c)| {
+                    c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'' | '`')
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(rest.len());
+            let mut candidate = &rest[..end_offset];
+            while let Some(last) = candidate.chars().next_back() {
+                if !is_html_trailing_mention_punct(last) {
+                    break;
+                }
+                if last == ']' && candidate.matches(']').count() <= candidate.matches('[').count() {
+                    break;
+                }
+                candidate = &candidate[..candidate.len() - last.len_utf8()];
+            }
+            if let Ok(valid) = validate_matrix_user_id(candidate) {
+                return Some((idx, idx + candidate.len(), valid));
+            }
+        }
+        cursor = idx + '@'.len_utf8();
+    }
+    None
+}
+
+fn spans_contain_user_mention(spans: &[InlineSpan]) -> bool {
+    spans.iter().any(|span| match span {
+        InlineSpan::Text(t) => find_next_mxid_mention(t, 0).is_some(),
+        InlineSpan::Bold(children) | InlineSpan::Italic(children) => {
+            spans_contain_user_mention(children)
+        }
+        InlineSpan::InlineCode(_) | InlineSpan::Link { .. } | InlineSpan::CustomEmoji { .. } => {
+            false
+        }
+    })
+}
+
+fn blocks_contain_user_mention(blocks: &[MarkdownBlock]) -> bool {
+    blocks.iter().any(|block| match block {
+        MarkdownBlock::Paragraph(spans) => spans_contain_user_mention(spans),
+        MarkdownBlock::CodeBlock { .. } => false,
+    })
+}
+
+fn push_text_with_mention_pills(
+    out: &mut String,
+    line: &str,
+    mention_display_names: &BTreeMap<String, String>,
+) {
+    let mut cursor = 0usize;
+    while let Some((start, end, user_id)) = find_next_mxid_mention(line, cursor) {
+        if start > cursor {
+            push_escaped_html(out, &line[cursor..start]);
+        }
+        let label = mention_display_names
+            .get(&user_id)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(user_id.as_str());
+        out.push_str("<a href=\"https://matrix.to/#/");
+        push_escaped_html(out, &user_id);
+        out.push_str("\">");
+        push_escaped_html(out, label);
+        out.push_str("</a>");
+        cursor = end;
+    }
+    if cursor < line.len() {
+        push_escaped_html(out, &line[cursor..]);
+    }
+}
+
+fn render_spans_html(
+    out: &mut String,
+    spans: &[InlineSpan],
+    mention_display_names: &BTreeMap<String, String>,
+) {
     for span in spans {
         match span {
             InlineSpan::Text(t) => {
@@ -521,17 +635,17 @@ fn render_spans_html(out: &mut String, spans: &[InlineSpan]) {
                     if line_idx > 0 {
                         out.push_str("<br />");
                     }
-                    push_escaped_html(out, line);
+                    push_text_with_mention_pills(out, line, mention_display_names);
                 }
             }
             InlineSpan::Bold(children) => {
                 out.push_str("<strong>");
-                render_spans_html(out, children);
+                render_spans_html(out, children, mention_display_names);
                 out.push_str("</strong>");
             }
             InlineSpan::Italic(children) => {
                 out.push_str("<em>");
-                render_spans_html(out, children);
+                render_spans_html(out, children, mention_display_names);
                 out.push_str("</em>");
             }
             InlineSpan::InlineCode(code) => {
@@ -720,5 +834,45 @@ mod tests {
 
         let normal_quote = "> user-authored quote\n\nStill kept";
         assert_eq!(strip_matrix_reply_fallback(normal_quote), normal_quote);
+    }
+
+    #[test]
+    fn outbound_mention_html_pills_escape_display_names_and_skip_code_and_emails() {
+        let empty_emotes = BTreeMap::new();
+        let names = BTreeMap::from([
+            ("@alice:hs".to_owned(), "Alice <Admin> & \"Co\"".to_owned()),
+            ("@bob:hs".to_owned(), "Bob".to_owned()),
+        ]);
+
+        let html = super::render_safe_matrix_html_with_mentions(
+            "Hey @alice:hs, check `@bob:hs` and email user@example.com; cc @carol:hs!",
+            &empty_emotes,
+            &names,
+        )
+        .expect("mentions should produce HTML");
+
+        assert_eq!(
+            html,
+            "Hey <a href=\"https://matrix.to/#/@alice:hs\">Alice &lt;Admin&gt; &amp; &quot;Co&quot;</a>, check <code>@bob:hs</code> and email user@example.com; cc <a href=\"https://matrix.to/#/@carol:hs\">@carol:hs</a>!"
+        );
+
+        // Plain text without mentions or markdown stays None.
+        assert_eq!(
+            super::render_safe_matrix_html_with_mentions(
+                "No mentions here user@example.com",
+                &empty_emotes,
+                &names
+            ),
+            None
+        );
+
+        // Fenced code blocks must not convert MXIDs into pills.
+        let fenced = super::render_safe_matrix_html_with_mentions(
+            "```\n@alice:hs\n```",
+            &empty_emotes,
+            &names,
+        )
+        .expect("fenced code produces html");
+        assert!(!fenced.contains("matrix.to"));
     }
 }
