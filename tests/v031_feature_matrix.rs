@@ -1221,6 +1221,8 @@ async fn v031_stage_collapse_fullscreen_resize_call_members_msc4075_and_ringtone
             device_id: "DEV_B".to_owned(),
             created_ts_ms: now_ms - 1_500,
             expires_ms: now_ms + 60_000,
+            display_name: None,
+            avatar_url: None,
         }],
     });
     let _ = call_state.reduce_backend_event(BackendEvent::IncomingCallNotification {
@@ -1278,12 +1280,16 @@ async fn v031_stage_collapse_fullscreen_resize_call_members_msc4075_and_ringtone
                 device_id: "DEV_B".to_owned(),
                 created_ts_ms: now_ms - 1_000,
                 expires_ms: now_ms + 60_000,
+                display_name: None,
+                avatar_url: None,
             },
             ActiveCallMember {
                 user_id: "@alice:hs".to_owned(),
                 device_id: "DEV_OTHER".to_owned(),
                 created_ts_ms: now_ms,
                 expires_ms: now_ms + 60_000,
+                display_name: None,
+                avatar_url: None,
             },
         ],
     });

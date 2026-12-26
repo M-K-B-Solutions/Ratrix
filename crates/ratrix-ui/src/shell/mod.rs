@@ -1405,8 +1405,18 @@ impl RatrixShell {
     }
 
     #[inline]
+    pub fn state_arc(&self) -> Arc<AppState> {
+        Arc::clone(&self.state)
+    }
+
+    #[inline]
     pub fn rtc_state(&self) -> &UiRtcState {
         &self.rtc_state
+    }
+
+    #[inline]
+    pub fn rtc_state_arc(&self) -> Arc<UiRtcState> {
+        Arc::clone(&self.rtc_state)
     }
 
     #[inline]

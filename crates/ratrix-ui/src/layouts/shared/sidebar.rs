@@ -4,11 +4,17 @@ use std::collections::{BTreeMap, HashMap};
 
 use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
 use ratrix_core::{CoreCommand, DmPeerStatus, PendingInvite, RoomItem, RoomKind};
-use ratrix_theme::{palette, spacing, typography};
+use ratrix_theme::{palette, semantic, spacing, typography};
 
 use crate::{
     shell::RatrixShell,
-    style::{mono_cta_button, mono_ghost_button, mono_rgb, mono_section_overline},
+    style::{mono_cta_button, mono_ghost_button, mono_rgb, mono_section_overline, semantic_rgb},
+    views::{
+        call_stage::{
+            cap_sidebar_call_participants, CallParticipantBadge, SIDEBAR_CALL_PARTICIPANT_CAP,
+        },
+        participant_mixer::render_sidebar_voice_participant_row,
+    },
 };
 
 /// Formats a room label with `# ` for non-DM text channels, `◈ ` for voice rooms,
@@ -328,4 +334,148 @@ pub(crate) fn render_pending_invites_section(
         Some(count_badge),
         rows,
     ))
+}
+
+/// Renders a crisp semantic-green active-call indicator + participant count badge for sidebar
+/// channel rows (Layouts A & B).
+pub(crate) fn render_sidebar_active_call_pill(count: usize) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .px(px(spacing::SPACE_1))
+        .py(px(1.0))
+        .bg(semantic_rgb(semantic::OK_BG))
+        .border_1()
+        .border_color(semantic_rgb(semantic::OK_BORDER))
+        .flex()
+        .items_center()
+        .gap(px(3.0))
+        .child(
+            div()
+                .font_family(typography::FONT_TABULAR_MONO)
+                .text_size(px(typography::TEXT_2XS))
+                .line_height(px(typography::LINE_HEIGHT_COMPACT))
+                .font_weight(FontWeight::BOLD)
+                .text_color(semantic_rgb(semantic::OK_FG))
+                .child(SharedString::from(format!("● {count}"))),
+        )
+        .into_any_element()
+}
+
+/// Renders a quick `[JOIN]` button on an active sidebar call channel row when the local user
+/// is not yet connected to any call.
+pub(crate) fn render_sidebar_quick_join_button(
+    id_prefix: &'static str,
+    room_id: &str,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let join_room_id = room_id.to_owned();
+    div()
+        .id(SharedString::from(format!(
+            "{id_prefix}-quick-join-{room_id}"
+        )))
+        .flex_shrink_0()
+        .cursor_pointer()
+        .px(px(spacing::SPACE_1))
+        .py(px(1.0))
+        .bg(semantic_rgb(semantic::OK_BG))
+        .border_1()
+        .border_color(semantic_rgb(semantic::OK_BORDER))
+        .text_color(semantic_rgb(semantic::OK_FG))
+        .hover(|s| {
+            s.bg(semantic_rgb(semantic::OK_BG_HOVER))
+                .border_color(semantic_rgb(semantic::OK_FG))
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.join_call_in_room(join_room_id.clone());
+        }))
+        .child(
+            div()
+                .font_family(typography::FONT_TABULAR_MONO)
+                .text_size(px(typography::TEXT_2XS))
+                .line_height(px(typography::LINE_HEIGHT_COMPACT))
+                .font_weight(FontWeight::BOLD)
+                .whitespace_nowrap()
+                .child("[JOIN]"),
+        )
+        .into_any_element()
+}
+
+/// Renders the Discord-style nested participant list directly underneath any sidebar channel
+/// (voice, text, or DM) with `>= 1` active call participants, capped at
+/// [`SIDEBAR_CALL_PARTICIPANT_CAP`] with a crisp `+N more` overflow pill.
+pub(crate) fn render_sidebar_nested_call_participants(
+    shell: &mut RatrixShell,
+    id_prefix: &'static str,
+    room_id: &str,
+    participants: &[CallParticipantBadge],
+    open_mixer_participant_id: Option<&str>,
+    compact: bool,
+    cx: &mut Context<RatrixShell>,
+) -> Option<AnyElement> {
+    if participants.is_empty() {
+        return None;
+    }
+    let (visible, overflow) =
+        cap_sidebar_call_participants(participants, SIDEBAR_CALL_PARTICIPANT_CAP);
+    let mut rows: Vec<AnyElement> = visible
+        .iter()
+        .map(|p| {
+            render_sidebar_voice_participant_row(
+                shell,
+                id_prefix,
+                room_id,
+                p,
+                open_mixer_participant_id == Some(p.key.as_str()),
+                compact,
+                cx,
+            )
+        })
+        .collect();
+    if overflow > 0 {
+        rows.push(
+            div()
+                .id(SharedString::from(format!(
+                    "{id_prefix}-call-overflow-{room_id}"
+                )))
+                .px(px(spacing::SPACE_1))
+                .py(px(1.0))
+                .child(
+                    div()
+                        .px(px(spacing::SPACE_1))
+                        .py(px(1.0))
+                        .bg(mono_rgb(palette::BG_BASE))
+                        .border_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .text_color(mono_rgb(palette::TEXT_MUTED))
+                        .child(SharedString::from(format!("+{overflow} more"))),
+                )
+                .into_any_element(),
+        );
+    }
+
+    Some(
+        div()
+            .pl(px(if compact {
+                spacing::SPACE_3
+            } else {
+                spacing::SPACE_4
+            }))
+            .pr(px(spacing::SPACE_1))
+            .py(px(if compact { 1.0 } else { 2.0 }))
+            .border_l_1()
+            .border_color(semantic_rgb(semantic::OK_BORDER))
+            .ml(px(if compact {
+                spacing::SPACE_2
+            } else {
+                spacing::SPACE_3
+            }))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .children(rows)
+            .into_any_element(),
+    )
 }

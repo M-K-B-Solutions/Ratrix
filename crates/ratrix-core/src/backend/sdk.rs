@@ -65,7 +65,6 @@ use matrix_sdk::{
             SupportedVersions,
         },
         events::{
-            call::member::{CallMemberEventContent, MembershipData},
             direct::{DirectEvent, DirectEventContent},
             fully_read::FullyReadEventContent,
             ignored_user_list::IgnoredUserListEventContent,
@@ -188,11 +187,30 @@ use crate::{
         sort_topology_rooms_by_space_order, SpaceOrderEntry,
     },
     state::{
-        deduplicate_active_call_members, ActiveCallMember, ActiveCallMemberCandidate,
-        CallNotificationType, INCOMING_CALL_DEFAULT_LIFETIME_MS, LEGACY_CALL_NOTIFY_EVENT_TYPE,
+        deduplicate_active_call_members, deduplicate_active_call_users_unfiltered,
+        ActiveCallMember, ActiveCallMemberCandidate, CallNotificationType,
+        INCOMING_CALL_DEFAULT_LIFETIME_MS, LEGACY_CALL_NOTIFY_EVENT_TYPE,
         MSC4075_RTC_NOTIFICATION_EVENT_TYPE, STABLE_RTC_NOTIFICATION_EVENT_TYPE,
     },
 };
+
+const CALL_MEMBER_MSC3401_EVENT_TYPE: &str = "org.matrix.msc3401.call.member";
+const CALL_MEMBER_STABLE_EVENT_TYPE: &str = "m.call.member";
+const RTC_MEMBER_EVENT_TYPE: &str = "m.rtc.member";
+const MSC4143_RTC_MEMBER_EVENT_TYPE: &str = "org.matrix.msc4143.rtc.member";
+const DEFAULT_CALL_MEMBER_EXPIRES_MS: u64 = 14_400_000;
+const DEFAULT_MATRIX_RTC_SLOT_ID: &str = "m.call";
+
+#[inline]
+fn is_call_member_state_event_type(ev_type: &str) -> bool {
+    matches!(
+        ev_type,
+        CALL_MEMBER_MSC3401_EVENT_TYPE
+            | CALL_MEMBER_STABLE_EVENT_TYPE
+            | RTC_MEMBER_EVENT_TYPE
+            | MSC4143_RTC_MEMBER_EVENT_TYPE
+    )
+}
 
 const VOICE_ROOM_CUSTOM_TYPE: &str = "org.matrix.msc3417.call";
 const SYNC_SHUTDOWN_GRACE_SECS: u64 = 3;
@@ -7724,10 +7742,8 @@ fn register_client_handlers(
                                     pack,
                                 })
                                 .await;
-                        } else if ev_type == "org.matrix.msc3401.call.member"
-                            || ev_type == "m.call.member"
-                        {
-                            let members = collect_active_call_members(&room).await;
+                        } else if is_call_member_state_event_type(ev_type) {
+                            let members = collect_active_call_members(&room, &maps).await;
                             let _ = evt_tx
                                 .send_async(BackendEvent::RoomCallMembersUpdated {
                                     room_id: room.room_id().to_string(),
@@ -8817,7 +8833,11 @@ fn build_native_sliding_sync_required_state() -> Vec<(StateEventType, String)> {
         (StateEventType::RoomMember, "$LAZY".to_owned()),
         (StateEventType::RoomMember, "$ME".to_owned()),
         (StateEventType::CallMember, "*".to_owned()),
-        (StateEventType::from("m.call.member"), "*".to_owned()),
+        (
+            StateEventType::from(CALL_MEMBER_STABLE_EVENT_TYPE),
+            "*".to_owned(),
+        ),
+        (StateEventType::from(RTC_MEMBER_EVENT_TYPE), "*".to_owned()),
         (StateEventType::from("m.room.image_pack"), "*".to_owned()),
         (
             StateEventType::from("im.ponies.room_emotes"),
@@ -9457,6 +9477,7 @@ async fn emit_topology_snapshot(
     let mut rooms = Vec::new();
     let mut seen_room_ids: HashSet<String> = HashSet::new();
     let mut dm_peer_statuses: BTreeMap<String, DmPeerStatus> = BTreeMap::new();
+    let mut active_call_members_by_room: BTreeMap<String, Vec<ActiveCallMember>> = BTreeMap::new();
     for room in &all_rooms {
         if room.is_space() {
             continue;
@@ -9582,7 +9603,12 @@ async fn emit_topology_snapshot(
             .or_else(|| pending_meta.and_then(|m| m.space_id))
             .unwrap_or_else(|| SYNTHETIC_DM_SPACE_ID.to_owned());
 
-        let active_participants = count_active_call_participants(room).await;
+        let room_call_members = collect_active_call_members(room, maps).await;
+        let active_participants =
+            deduplicate_active_call_users_unfiltered(&room_call_members).len();
+        if !room_call_members.is_empty() {
+            active_call_members_by_room.insert(room_id_str.clone(), room_call_members);
+        }
 
         rooms.push(RoomItem {
             id: room_id_str,
@@ -9650,6 +9676,11 @@ async fn emit_topology_snapshot(
         .send_async(BackendEvent::AvatarUrlsSynced {
             space_avatars,
             room_avatars,
+        })
+        .await;
+    let _ = evt_tx
+        .send_async(BackendEvent::ActiveCallMembersHydrated {
+            by_room: active_call_members_by_room,
         })
         .await;
     emit_pending_invites_snapshot(client, evt_tx).await;
@@ -9722,63 +9753,230 @@ async fn emit_pending_invites_snapshot(client: &Client, evt_tx: &flume::Sender<B
         .await;
 }
 
-fn extract_call_member_candidates(
-    sender: &str,
-    origin_ts_ms: u64,
-    content: &CallMemberEventContent,
-    out: &mut Vec<ActiveCallMemberCandidate>,
-) {
-    for m in content.memberships() {
-        let expires_ms = match m {
-            MembershipData::Legacy(data) => {
-                u64::try_from(data.expires.as_millis()).unwrap_or(14_400_000)
-            }
-            MembershipData::Session(data) => {
-                u64::try_from(data.expires.as_millis()).unwrap_or(14_400_000)
-            }
-            #[allow(unreachable_patterns)]
-            _ => 14_400_000,
-        };
-        out.push(ActiveCallMemberCandidate {
-            sender: sender.to_owned(),
-            device_id: m.device_id().to_string(),
-            is_room_call: m.is_room_call(),
-            origin_ts_ms,
-            client_created_ts_ms: m.created_ts().map(|t| u64::from(t.0)),
-            expires_ms,
-        });
+fn json_u64_lenient(val: &serde_json::Value) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        return Some(u);
+    }
+    let f = val.as_f64()?;
+    if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (u64::MAX as f64) {
+        Some(f as u64)
+    } else {
+        None
     }
 }
 
-async fn collect_active_call_members(room: &Room) -> Vec<ActiveCallMember> {
-    if room.state() != RoomState::Joined {
-        return Vec::new();
+fn parse_call_member_state_key_device_id(sender: &str, state_key: &str) -> Option<String> {
+    let trimmed_sender = sender.trim();
+    let trimmed_key = state_key.trim();
+    if trimmed_sender.is_empty() || trimmed_key.is_empty() {
+        return None;
     }
-    let mut candidates = Vec::new();
+    let without_prefix = trimmed_key
+        .strip_prefix('_')
+        .unwrap_or(trimmed_key)
+        .strip_prefix(trimmed_sender)?
+        .strip_prefix('_')?;
+    if without_prefix.is_empty() {
+        return None;
+    }
+    let candidate = without_prefix
+        .rsplit_once("_m.call")
+        .map(|(head, _)| head)
+        .unwrap_or_else(|| without_prefix.split('_').next().unwrap_or(without_prefix))
+        .trim();
+    (!candidate.is_empty() && candidate.trim() == candidate).then(|| candidate.to_owned())
+}
 
-    if let Ok(raw_members) = room
-        .get_state_events_static::<CallMemberEventContent>()
-        .await
-    {
-        for raw_ev in raw_members {
-            if let Ok(SyncOrStrippedState::Sync(sync_ev)) = raw_ev.deserialize() {
-                if let Some(original) = sync_ev.as_original() {
-                    extract_call_member_candidates(
-                        original.sender.as_str(),
-                        u64::from(original.origin_server_ts.0),
-                        &original.content,
-                        &mut candidates,
-                    );
+fn is_room_call_membership_entry(entry: &serde_json::Map<String, serde_json::Value>) -> bool {
+    if let Some(slot_id) = entry.get("slot_id").and_then(|v| v.as_str()) {
+        return slot_id.eq_ignore_ascii_case(DEFAULT_MATRIX_RTC_SLOT_ID);
+    }
+    let Some(app) = entry.get("application").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if app != "m.call" {
+        return false;
+    }
+    match entry.get("scope").and_then(|v| v.as_str()) {
+        Some("m.room") => true,
+        Some(_) => false,
+        None => match entry.get("call_id").and_then(|v| v.as_str()) {
+            None | Some("") => true,
+            Some(other) => other.eq_ignore_ascii_case(DEFAULT_MATRIX_RTC_SLOT_ID),
+        },
+    }
+}
+
+fn parse_call_member_entry_candidate(
+    sender: &str,
+    state_key: &str,
+    origin_ts_ms: u64,
+    entry: &serde_json::Map<String, serde_json::Value>,
+    out: &mut Vec<ActiveCallMemberCandidate>,
+) {
+    let is_room_call = is_room_call_membership_entry(entry);
+    let device_id = entry
+        .get("device_id")
+        .and_then(|v| v.as_str())
+        .filter(|d| !d.trim().is_empty() && d.trim() == *d)
+        .map(str::to_owned)
+        .or_else(|| {
+            entry
+                .get("member")
+                .and_then(|m| {
+                    m.get("claimed_device_id")
+                        .or_else(|| m.get("device_id"))
+                        .and_then(|v| v.as_str())
+                })
+                .filter(|d| !d.trim().is_empty() && d.trim() == *d)
+                .map(str::to_owned)
+        })
+        .or_else(|| parse_call_member_state_key_device_id(sender, state_key));
+    let Some(device_id) = device_id else {
+        return;
+    };
+
+    let client_created_ts_ms = entry.get("created_ts").and_then(json_u64_lenient);
+    let effective_ts = if origin_ts_ms > 0 {
+        origin_ts_ms
+    } else {
+        client_created_ts_ms.unwrap_or(0)
+    };
+    let expires_ms = if let Some(exp) = entry.get("expires").and_then(json_u64_lenient) {
+        exp
+    } else if let Some(exp_ts) = entry.get("expires_ts").and_then(json_u64_lenient) {
+        exp_ts.saturating_sub(effective_ts)
+    } else {
+        DEFAULT_CALL_MEMBER_EXPIRES_MS
+    };
+
+    out.push(ActiveCallMemberCandidate {
+        sender: sender.to_owned(),
+        device_id,
+        is_room_call,
+        origin_ts_ms,
+        client_created_ts_ms,
+        expires_ms,
+    });
+}
+
+/// Parses both legacy `memberships` arrays and MSC4143 per-device `org.matrix.msc3401.call.member`,
+/// `m.call.member`, `m.rtc.member`, and `org.matrix.msc4143.rtc.member` state event `content` JSON.
+/// Empty `{}` content (leave events) emits zero candidates.
+fn parse_call_member_state_event_candidates(
+    sender: &str,
+    state_key: &str,
+    origin_ts_ms: u64,
+    content: &serde_json::Value,
+    out: &mut Vec<ActiveCallMemberCandidate>,
+) {
+    let Some(obj) = content.as_object() else {
+        return;
+    };
+    if obj.is_empty() {
+        return;
+    }
+    if let Some(memberships) = obj.get("memberships").and_then(|v| v.as_array()) {
+        for item in memberships {
+            if let Some(entry) = item.as_object() {
+                parse_call_member_entry_candidate(sender, state_key, origin_ts_ms, entry, out);
+            }
+        }
+        return;
+    }
+    parse_call_member_entry_candidate(sender, state_key, origin_ts_ms, obj, out);
+}
+
+async fn resolve_call_member_profile_from_room(
+    room: &Room,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+    user_id: &str,
+) -> (Option<String>, Option<String>) {
+    let mut display_name: Option<String> = None;
+    let mut avatar_url: Option<String> = None;
+
+    if let Ok(parsed_uid) = UserId::parse(user_id) {
+        if let Ok(Some(member)) = room.get_member_no_sync(&parsed_uid).await {
+            display_name = member
+                .display_name()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != user_id)
+                .map(str::to_owned);
+            avatar_url = member
+                .avatar_url()
+                .map(|u| u.as_str().trim().to_owned())
+                .filter(|u| u.starts_with("mxc://"));
+        }
+
+        if display_name.is_none() || avatar_url.is_none() {
+            let info = room.clone_info();
+            if let Some(hero) = info.heroes().iter().find(|h| h.user_id == parsed_uid) {
+                if display_name.is_none() {
+                    display_name = hero
+                        .display_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != user_id)
+                        .map(str::to_owned);
+                }
+                if avatar_url.is_none() {
+                    avatar_url = hero
+                        .avatar_url
+                        .as_ref()
+                        .map(|u| u.as_str().trim().to_owned())
+                        .filter(|u| u.starts_with("mxc://"));
                 }
             }
         }
     }
 
-    if let Ok(raw_stable_events) = room
-        .get_state_events(StateEventType::from("m.call.member"))
-        .await
-    {
-        for raw_ev in raw_stable_events {
+    if display_name.is_none() {
+        display_name = lock_maps(maps)
+            .display_name_cache
+            .get(user_id)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && *s != user_id)
+            .map(str::to_owned);
+    }
+
+    if display_name.is_none() && room.is_direct().await.unwrap_or(false) {
+        let is_peer = room
+            .direct_targets()
+            .into_iter()
+            .any(|t| t.as_str() == user_id);
+        if is_peer {
+            if let Ok(room_name) = room.display_name().await {
+                let candidate = room_name.to_string();
+                let trimmed = candidate.trim();
+                if !trimmed.is_empty() && trimmed != user_id && !trimmed.starts_with('!') {
+                    display_name = Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+
+    (display_name, avatar_url)
+}
+
+async fn collect_active_call_members(
+    room: &Room,
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+) -> Vec<ActiveCallMember> {
+    if room.state() != RoomState::Joined {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+
+    for ev_type in [
+        CALL_MEMBER_MSC3401_EVENT_TYPE,
+        CALL_MEMBER_STABLE_EVENT_TYPE,
+        RTC_MEMBER_EVENT_TYPE,
+        MSC4143_RTC_MEMBER_EVENT_TYPE,
+    ] {
+        let Ok(raw_events) = room.get_state_events(StateEventType::from(ev_type)).await else {
+            continue;
+        };
+        for raw_ev in raw_events {
             let RawAnySyncOrStrippedState::Sync(raw) = raw_ev else {
                 continue;
             };
@@ -9788,26 +9986,42 @@ async fn collect_active_call_members(room: &Room) -> Vec<ActiveCallMember> {
             let Some(sender) = val.get("sender").and_then(|v| v.as_str()) else {
                 continue;
             };
+            let state_key = val.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
             let origin_ts_ms = val
                 .get("origin_server_ts")
-                .and_then(|v| v.as_u64())
+                .and_then(json_u64_lenient)
                 .unwrap_or(0);
             let Some(content_val) = val.get("content") else {
                 continue;
             };
-            let Ok(content) = serde_json::from_value::<CallMemberEventContent>(content_val.clone())
-            else {
-                continue;
-            };
-            extract_call_member_candidates(sender, origin_ts_ms, &content, &mut candidates);
+            parse_call_member_state_event_candidates(
+                sender,
+                state_key,
+                origin_ts_ms,
+                content_val,
+                &mut candidates,
+            );
         }
     }
 
-    deduplicate_active_call_members(&candidates, current_unix_ms())
-}
+    let mut members = deduplicate_active_call_members(&candidates, current_unix_ms());
+    if members.is_empty() {
+        return members;
+    }
 
-async fn count_active_call_participants(room: &Room) -> usize {
-    collect_active_call_members(room).await.len()
+    let mut resolved_profiles: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    for member in &mut members {
+        if !resolved_profiles.contains_key(&member.user_id) {
+            let profile = resolve_call_member_profile_from_room(room, maps, &member.user_id).await;
+            resolved_profiles.insert(member.user_id.clone(), profile);
+        }
+        if let Some((name, avatar)) = resolved_profiles.get(&member.user_id) {
+            member.display_name = name.clone();
+            member.avatar_url = avatar.clone();
+        }
+    }
+
+    members
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14506,5 +14720,104 @@ mod tests {
             map_sdk_history_visibility(HistoryVisibility::Joined),
             RoomHistoryVisibility::Joined
         );
+    }
+
+    #[test]
+    fn sliding_sync_required_state_includes_all_matrix_rtc_call_member_types() {
+        let required = build_native_sliding_sync_required_state();
+        for expected in [
+            (StateEventType::CallMember, "*".to_owned()),
+            (
+                StateEventType::from(CALL_MEMBER_STABLE_EVENT_TYPE),
+                "*".to_owned(),
+            ),
+            (StateEventType::from(RTC_MEMBER_EVENT_TYPE), "*".to_owned()),
+        ] {
+            assert!(
+                required.contains(&expected),
+                "Sliding Sync required_state missing MatrixRTC call.member state filter: {expected:?}"
+            );
+        }
+        assert!(is_call_member_state_event_type(
+            "org.matrix.msc3401.call.member"
+        ));
+        assert!(is_call_member_state_event_type("m.call.member"));
+        assert!(is_call_member_state_event_type("m.rtc.member"));
+        assert!(is_call_member_state_event_type(
+            "org.matrix.msc4143.rtc.member"
+        ));
+        assert!(!is_call_member_state_event_type("m.room.member"));
+    }
+
+    #[test]
+    fn parse_call_member_state_event_candidates_handles_legacy_msc4143_and_empty_leave() {
+        let now = 1_760_000_100_000_u64;
+        let mut out = Vec::new();
+
+        // 1. Legacy `memberships` array on org.matrix.msc3401.call.member
+        parse_call_member_state_event_candidates(
+            "@alice:hs",
+            "@alice:hs",
+            now - 5_000,
+            &serde_json::json!({
+                "memberships": [{
+                    "application": "m.call",
+                    "scope": "m.room",
+                    "device_id": "ADEV1",
+                    "created_ts": now - 5_000,
+                    "expires": 60_000
+                }]
+            }),
+            &mut out,
+        );
+
+        // 2. MSC4143 per-device m.call.member omitting `scope`, `expires`, and `focus_active`
+        //    (device_id inferred from state_key fallback)
+        parse_call_member_state_event_candidates(
+            "@bob:hs",
+            "_@bob:hs_BDEV2_m.call",
+            now - 3_000,
+            &serde_json::json!({
+                "application": "m.call",
+                "call_id": ""
+            }),
+            &mut out,
+        );
+
+        // 3. m.rtc.member using `slot_id: "m.call"`, `member.claimed_device_id`, and `expires_ts`
+        parse_call_member_state_event_candidates(
+            "@carol:hs",
+            "_@carol:hs_CDEV3_m.call",
+            now - 1_000,
+            &serde_json::json!({
+                "slot_id": "m.call",
+                "member": { "claimed_device_id": "CDEV3" },
+                "expires_ts": now + 119_000
+            }),
+            &mut out,
+        );
+
+        // 4. Empty `{}` leave event emits zero candidates
+        let before_leave = out.len();
+        parse_call_member_state_event_candidates(
+            "@dave:hs",
+            "_@dave:hs_DDEV_m.call",
+            now,
+            &serde_json::json!({}),
+            &mut out,
+        );
+        assert_eq!(out.len(), before_leave);
+
+        let deduped = deduplicate_active_call_members(&out, now);
+        assert_eq!(deduped.len(), 3);
+        assert_eq!(deduped[0].user_id, "@alice:hs");
+        assert_eq!(deduped[0].device_id, "ADEV1");
+        assert_eq!(deduped[0].expires_ms, 60_000);
+        assert_eq!(deduped[1].user_id, "@bob:hs");
+        assert_eq!(deduped[1].device_id, "BDEV2");
+        assert_eq!(deduped[1].expires_ms, DEFAULT_CALL_MEMBER_EXPIRES_MS);
+        assert_eq!(deduped[2].user_id, "@carol:hs");
+        assert_eq!(deduped[2].device_id, "CDEV3");
+        assert_eq!(deduped[2].expires_ms, 120_000);
     }
 }

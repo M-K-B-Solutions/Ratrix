@@ -565,3 +565,276 @@ fn compute_media_hover_bar_anchor_handles_standard_narrow_sticker_ultrawide_and_
         }
     );
 }
+
+#[test]
+fn discord_style_call_presence_projects_unjoined_joined_space_and_chat_banner_across_layouts() {
+    use crate::{
+        layouts::layout_c::collect_layout_c_live_call_chips,
+        rtc_bridge::{UiCallConnectionState, UiParticipantAudio, UiParticipantState, UiRtcState},
+        views::{
+            call_stage::{
+                cap_sidebar_call_participants, collect_room_call_participants,
+                resolve_chat_pane_active_call_banner, space_active_call_count,
+                SIDEBAR_CALL_PARTICIPANT_CAP,
+            },
+            participant_mixer::sidebar_participant_status_badges,
+        },
+    };
+    use ratrix_core::{
+        state::ActiveCallMember, AuthState, BackendEvent, SessionMeta, SpaceItem,
+        SYNTHETIC_DM_SPACE_ID,
+    };
+    use std::collections::BTreeMap;
+
+    let now = 1_760_000_100_000_u64;
+    let mut state = AppState::empty_logged_out();
+    state.auth = AuthState::LoggedIn(SessionMeta {
+        user_id: "@me:hs".to_owned(),
+        homeserver_url: "https://hs".to_owned(),
+        device_id: "ME_DEV".to_owned(),
+        cross_signing_ready: true,
+    });
+    let space_eng = SpaceItem {
+        id: "!space-eng:hs".to_owned(),
+        code: "EN".to_owned(),
+        name: "Engineering".to_owned(),
+        child_room_ids: vec!["!voice:hs".to_owned(), "!general:hs".to_owned()],
+        is_synthetic_dm_bucket: false,
+    };
+    let voice_room = RoomItem {
+        id: "!voice:hs".to_owned(),
+        space_id: "!space-eng:hs".to_owned(),
+        name: "studio-voice".to_owned(),
+        topic: String::new(),
+        kind: RoomKind::Voice,
+        is_direct: false,
+        dm_peer_mxid: None,
+        is_encrypted: true,
+        is_invited: false,
+        unread_count: 0,
+        active_participants: 0,
+    };
+    let text_room = RoomItem {
+        id: "!general:hs".to_owned(),
+        space_id: "!space-eng:hs".to_owned(),
+        name: "general".to_owned(),
+        topic: String::new(),
+        kind: RoomKind::Text,
+        is_direct: false,
+        dm_peer_mxid: None,
+        is_encrypted: true,
+        is_invited: false,
+        unread_count: 0,
+        active_participants: 0,
+    };
+    let dm_room = RoomItem {
+        id: "!dm:hs".to_owned(),
+        space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+        name: "Bob".to_owned(),
+        topic: String::new(),
+        kind: RoomKind::Text,
+        is_direct: true,
+        dm_peer_mxid: Some("@bob:hs".to_owned()),
+        is_encrypted: true,
+        is_invited: false,
+        unread_count: 0,
+        active_participants: 0,
+    };
+    state.reduce_backend_event(BackendEvent::TopologyUpdated {
+        spaces: vec![space_eng],
+        rooms: vec![voice_room, text_room, dm_room],
+        space_topics: BTreeMap::new(),
+        space_unjoined_rooms: BTreeMap::new(),
+        dm_peer_statuses: BTreeMap::new(),
+    });
+    state.active_room_id = "!general:hs".to_owned();
+
+    // Hydrate active calls in both voice channel (multi-device Alice + Bob) and text channel (Carol + Dave).
+    let mut by_room = BTreeMap::new();
+    by_room.insert(
+        "!voice:hs".to_owned(),
+        vec![
+            ActiveCallMember {
+                user_id: "@alice:hs".to_owned(),
+                device_id: "ADEV1".to_owned(),
+                created_ts_ms: now - 5_000,
+                expires_ms: 60_000,
+                display_name: Some("Alice".to_owned()),
+                avatar_url: Some("mxc://hs/alice".to_owned()),
+            },
+            ActiveCallMember {
+                user_id: "@alice:hs".to_owned(),
+                device_id: "ADEV2".to_owned(),
+                created_ts_ms: now - 4_000,
+                expires_ms: 60_000,
+                display_name: None,
+                avatar_url: None,
+            },
+            ActiveCallMember {
+                user_id: "@bob:hs".to_owned(),
+                device_id: "BDEV1".to_owned(),
+                created_ts_ms: now - 3_000,
+                expires_ms: 60_000,
+                display_name: None, // falls back to DM room name / localpart, never raw MXID
+                avatar_url: None,
+            },
+        ],
+    );
+    by_room.insert(
+        "!general:hs".to_owned(),
+        vec![
+            ActiveCallMember {
+                user_id: "@carol:hs".to_owned(),
+                device_id: "CDEV".to_owned(),
+                created_ts_ms: now - 2_000,
+                expires_ms: 60_000,
+                display_name: Some("Carol".to_owned()),
+                avatar_url: None,
+            },
+            ActiveCallMember {
+                user_id: "@dave:hs".to_owned(),
+                device_id: "DDEV".to_owned(),
+                created_ts_ms: now - 1_000,
+                expires_ms: 60_000,
+                display_name: Some("Dave".to_owned()),
+                avatar_url: None,
+            },
+        ],
+    );
+    state.reduce_backend_event(BackendEvent::ActiveCallMembersHydrated { by_room });
+
+    let idle_rtc = UiRtcState::default();
+
+    // 1. BEFORE JOINING (signaling-only): Layouts A & B get deduplicated participants for BOTH
+    //    voice and text channels, with human-readable names, avatars, and is_sfu_connected == false.
+    let voice_unjoined = collect_room_call_participants("!voice:hs", &state, &idle_rtc, false, now);
+    assert_eq!(voice_unjoined.len(), 2);
+    assert_eq!(voice_unjoined[0].display_name, "Alice");
+    assert_eq!(
+        voice_unjoined[0].avatar_url.as_deref(),
+        Some("mxc://hs/alice")
+    );
+    assert!(!voice_unjoined[0].is_sfu_connected);
+    assert!(!sidebar_participant_status_badges(&voice_unjoined[0]).has_any());
+    assert_eq!(voice_unjoined[1].display_name, "bob");
+    assert!(!voice_unjoined[1].display_name.starts_with('@'));
+
+    // Space rail aggregates both !voice:hs (2) + !general:hs (2) = 4 across !space-eng:hs.
+    let eng_space = state
+        .spaces
+        .iter()
+        .find(|s| s.id == "!space-eng:hs")
+        .unwrap();
+    assert_eq!(
+        space_active_call_count(eng_space, &state, &idle_rtc, now),
+        4
+    );
+
+    // Chat-pane active-call banner appears in text room !general:hs before joining.
+    let banner = resolve_chat_pane_active_call_banner(state.active_room(), &state, &idle_rtc, now)
+        .expect("banner visible in active text room with ongoing call");
+    assert_eq!(banner.participant_count, 2);
+    assert_eq!(banner.summary_text, "Carol, Dave in voice call (2)");
+    assert!(banner.can_join);
+    assert!(!banner.in_another_call);
+
+    // Layout C command strip produces live call chips for both rooms with participant previews.
+    let c_chips = collect_layout_c_live_call_chips(&state, &idle_rtc, now);
+    assert_eq!(c_chips.len(), 2);
+    assert!(c_chips[0].label.contains("studio-voice"));
+    assert!(c_chips[0].label.contains("Alice"));
+    assert!(c_chips[1].label.contains("Carol, Dave"));
+
+    // 2. AFTER JOINING !voice:hs: merges live SFU state (speaking/mute/LIVE) with signaling
+    //    WITHOUT creating duplicate rows for Alice or local user.
+    let mut joined_rtc = UiRtcState {
+        connection: UiCallConnectionState::Connected,
+        active_room_id: Some("!voice:hs".to_owned()),
+        local_participant_id: Some("@me:hs:ME_DEV".to_owned()),
+        mic_muted: false,
+        deafened: true,
+        ..UiRtcState::default()
+    };
+    joined_rtc.participants.insert(
+        "@alice:hs:ADEV1".to_owned(),
+        UiParticipantState {
+            participant_id: "@alice:hs:ADEV1".to_owned(),
+            user_id: "@alice:hs".to_owned(),
+            device_id: "ADEV1".to_owned(),
+            display_name: "Alice".to_owned(),
+            audio: UiParticipantAudio::default(),
+            is_speaking: true,
+            mic_muted_remotely: false,
+            has_screenshare_video: true,
+            screenshare_video_track_ids: vec!["TR_1".to_owned()],
+            screenshare_video_subscribed: true,
+            has_screenshare_audio: false,
+            screenshare_audio_track_ids: Vec::new(),
+            screenshare_audio_subscribed: false,
+            e2ee_key_installed: true,
+            testing_mic: false,
+        },
+    );
+
+    let voice_joined = collect_room_call_participants("!voice:hs", &state, &joined_rtc, false, now);
+    // Expected: Local (@me:hs, SFU), Alice (@alice:hs, SFU - NOT duplicated from signaling),
+    // Bob (@bob:hs, signaling-only peer not yet in SFU).
+    assert_eq!(voice_joined.len(), 3);
+    assert!(voice_joined[0].is_local);
+    assert!(voice_joined[0].is_sfu_connected);
+    assert!(sidebar_participant_status_badges(&voice_joined[0]).deafened);
+
+    assert_eq!(voice_joined[1].display_name, "Alice");
+    assert!(voice_joined[1].is_sfu_connected);
+    assert!(voice_joined[1].is_speaking);
+    assert!(voice_joined[1].is_sharing_screen);
+    assert_eq!(
+        voice_joined[1].avatar_url.as_deref(),
+        Some("mxc://hs/alice")
+    );
+    assert!(sidebar_participant_status_badges(&voice_joined[1]).live);
+
+    assert_eq!(voice_joined[2].user_id.as_deref(), Some("@bob:hs"));
+    assert!(!voice_joined[2].is_sfu_connected);
+
+    // Chat-pane banner in !voice:hs is hidden because local user IS in !voice:hs,
+    // while chat-pane banner in !general:hs disables Join because local user is in another call.
+    let voice_ref = state.rooms.iter().find(|r| r.id == "!voice:hs");
+    assert!(resolve_chat_pane_active_call_banner(voice_ref, &state, &joined_rtc, now).is_none());
+    let general_banner_while_busy =
+        resolve_chat_pane_active_call_banner(state.active_room(), &state, &joined_rtc, now)
+            .expect("banner remains visible in !general:hs");
+    assert!(!general_banner_while_busy.can_join);
+    assert!(general_banner_while_busy.in_another_call);
+
+    // 3. Large call capping (`SIDEBAR_CALL_PARTICIPANT_CAP` = 8 + `+N more` overflow)
+    let mut crowd = Vec::new();
+    for i in 0..11 {
+        crowd.push(ActiveCallMember {
+            user_id: format!("@u{i:02}:hs"),
+            device_id: format!("DEV{i}"),
+            created_ts_ms: now - 10_000 + i as u64,
+            expires_ms: 60_000,
+            display_name: Some(format!("User {i:02}")),
+            avatar_url: None,
+        });
+    }
+    state.reduce_backend_event(BackendEvent::RoomCallMembersUpdated {
+        room_id: "!general:hs".to_owned(),
+        members: crowd,
+    });
+    let crowd_badges = collect_room_call_participants("!general:hs", &state, &idle_rtc, false, now);
+    assert_eq!(crowd_badges.len(), 11);
+    let (visible, overflow) =
+        cap_sidebar_call_participants(&crowd_badges, SIDEBAR_CALL_PARTICIPANT_CAP);
+    assert_eq!(visible.len(), SIDEBAR_CALL_PARTICIPANT_CAP);
+    assert_eq!(overflow, 3);
+
+    let crowd_banner =
+        resolve_chat_pane_active_call_banner(state.active_room(), &state, &idle_rtc, now)
+            .expect("crowd banner");
+    assert_eq!(
+        crowd_banner.summary_text,
+        "User 00, User 01, User 02 +8 more in voice call (11)"
+    );
+}

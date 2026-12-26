@@ -4,20 +4,80 @@
 //! `Razor-thin top monospace status bar + command strip + optional pending invites strip + full-width active chat canvas`
 
 use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString, Window};
-use ratrix_core::{CoreCommand, PendingInvite};
-use ratrix_theme::{palette, spacing, typography};
+use ratrix_core::{state::current_unix_ms, AppState, CoreCommand, PendingInvite};
+use ratrix_theme::{palette, semantic, spacing, typography};
 
 use crate::{
     layouts::{
         layout_a::should_show_customize_space_button,
         shared::{
-            format_live_call_badge, format_room_label, render_room_chat_pane,
-            should_show_pending_invites, CallUiVisibility,
+            format_room_label, render_room_chat_pane, should_show_pending_invites, CallUiVisibility,
         },
     },
+    rtc_bridge::UiRtcState,
     shell::RatrixShell,
-    style::{mono_cta_button, mono_ghost_button, mono_rgb, mono_toggle_button},
+    style::{mono_cta_button, mono_ghost_button, mono_rgb, mono_toggle_button, semantic_rgb},
+    views::call_stage::{collect_room_call_participants, effective_room_call_count},
 };
+
+/// Descriptor for a compact active-call chip rendered in Layout C's top command strip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutCLiveCallChip {
+    pub room_id: String,
+    pub label: String,
+    pub count: usize,
+    pub is_local_call: bool,
+}
+
+/// Collects up to 3 active-call chips across all joined rooms (merging MatrixRTC signaling and
+/// live `rtc` state) for Layout C's command-first navigation strip.
+pub fn collect_layout_c_live_call_chips(
+    state: &AppState,
+    rtc: &UiRtcState,
+    now_ms: u64,
+) -> Vec<LayoutCLiveCallChip> {
+    let call_active = rtc.connection.is_active();
+    state
+        .rooms
+        .iter()
+        .filter(|r| !r.is_invited)
+        .filter_map(|r| {
+            let participants = collect_room_call_participants(&r.id, state, rtc, false, now_ms);
+            let count = effective_room_call_count(&r.id, state, rtc, now_ms);
+            if count == 0 {
+                return None;
+            }
+            let is_local_call = call_active && rtc.active_room_id.as_deref() == Some(r.id.as_str());
+            let names_preview = if participants.is_empty() {
+                String::new()
+            } else {
+                let shown: Vec<&str> = participants
+                    .iter()
+                    .take(2)
+                    .map(|p| p.display_name.as_str())
+                    .collect();
+                let rem = count.saturating_sub(shown.len());
+                if rem > 0 {
+                    format!(" · {} +{rem}", shown.join(", "))
+                } else {
+                    format!(" · {}", shown.join(", "))
+                }
+            };
+            let label = if r.id == state.active_room_id {
+                format!("● {count}{names_preview}")
+            } else {
+                format!("● {} ({count}){names_preview}", r.name)
+            };
+            Some(LayoutCLiveCallChip {
+                room_id: r.id.clone(),
+                label,
+                count,
+                is_local_call,
+            })
+        })
+        .take(3)
+        .collect()
+}
 
 fn render_layout_c_pending_invite_chip(
     invite: &PendingInvite,
@@ -156,22 +216,8 @@ pub fn render_layout_c(
         is_voice_room,
     );
     let stage_expanded = call_vis.call_stage_visible;
-    let live_call_chips: Vec<(String, String, String)> = state
-        .rooms
-        .iter()
-        .filter_map(|r| {
-            let count = state.active_call_member_count(&r.id);
-            format_live_call_badge(count).map(|badge| {
-                let label = if r.id == state.active_room_id {
-                    badge
-                } else {
-                    format!("{} {badge}", r.name)
-                };
-                (r.id.clone(), label, format!("layout-c-live-{}", r.id))
-            })
-        })
-        .take(3)
-        .collect();
+    let now_ms = current_unix_ms();
+    let live_call_chips = collect_layout_c_live_call_chips(state, rtc, now_ms);
 
     let pending_invite_chips: Vec<AnyElement> = if has_pending_invites {
         state
@@ -219,12 +265,66 @@ pub fn render_layout_c(
                                 .child(SharedString::from(breadcrumb)),
                         )
                         .when(!live_call_chips.is_empty(), |row| {
-                            row.children(live_call_chips.into_iter().map(|(rid, label, id)| {
-                                mono_toggle_button(SharedString::from(id), label, true)
+                            row.children(live_call_chips.into_iter().map(|chip| {
+                                let rid = chip.room_id.clone();
+                                let rid_join = chip.room_id.clone();
+                                let chip_id =
+                                    SharedString::from(format!("layout-c-live-{}", chip.room_id));
+                                let show_quick_join = !call_active && !chip.is_local_call;
+                                div()
                                     .flex_shrink_0()
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.dispatch(CoreCommand::SelectRoom(rid.clone()));
-                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(spacing::SPACE_MICRO))
+                                    .child(
+                                        div()
+                                            .id(chip_id)
+                                            .cursor_pointer()
+                                            .px(px(spacing::SPACE_2))
+                                            .py(px(1.0))
+                                            .bg(semantic_rgb(semantic::OK_BG))
+                                            .border_1()
+                                            .border_color(semantic_rgb(semantic::OK_BORDER))
+                                            .text_color(semantic_rgb(semantic::OK_FG))
+                                            .hover(|s| {
+                                                s.bg(semantic_rgb(semantic::OK_BG_HOVER))
+                                                    .border_color(semantic_rgb(semantic::OK_FG))
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                this.dispatch(CoreCommand::SelectRoom(rid.clone()));
+                                            }))
+                                            .child(
+                                                div()
+                                                    .font_family(typography::FONT_TABULAR_MONO)
+                                                    .text_size(px(typography::TEXT_2XS))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .whitespace_nowrap()
+                                                    .child(SharedString::from(chip.label)),
+                                            ),
+                                    )
+                                    .when(show_quick_join, |wrap| {
+                                        wrap.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "layout-c-live-join-{}",
+                                                    chip.room_id
+                                                )))
+                                                .cursor_pointer()
+                                                .px(px(spacing::SPACE_1))
+                                                .py(px(1.0))
+                                                .bg(mono_rgb(palette::PURE_WHITE))
+                                                .text_color(mono_rgb(palette::INVERT_FG))
+                                                .font_family(typography::FONT_TABULAR_MONO)
+                                                .text_size(px(typography::TEXT_2XS))
+                                                .font_weight(FontWeight::BOLD)
+                                                .whitespace_nowrap()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.join_call_in_room(rid_join.clone());
+                                                }))
+                                                .child("[JOIN]"),
+                                        )
+                                    })
                             }))
                         })
                         .when(total_unread > 0 || pending_invites_count > 0, |row| {

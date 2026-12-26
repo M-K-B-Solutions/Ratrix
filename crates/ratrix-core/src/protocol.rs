@@ -774,6 +774,9 @@ pub enum BackendEvent {
         room_id: String,
         members: Vec<ActiveCallMember>,
     },
+    ActiveCallMembersHydrated {
+        by_room: BTreeMap<String, Vec<ActiveCallMember>>,
+    },
     IncomingCallNotification {
         event_id: String,
         room_id: String,

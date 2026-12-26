@@ -4,17 +4,18 @@ use gpui::{
     div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent,
     MouseMoveEvent, SharedString, Window,
 };
-use ratrix_theme::{palette, spacing, typography};
+use ratrix_theme::{palette, semantic, spacing, typography};
 
 use crate::{
+    layouts::shared::render_avatar_or_monogram,
     rtc_bridge::{
         RtcViewBridge, RtcViewCommand, UiAudioStreamKind, UiParticipantState, UiRtcState,
         MAX_PARTICIPANT_VOL, MIN_PARTICIPANT_VOL,
     },
     shell::RatrixShell,
     style::{
-        mono_avatar_tile, mono_ghost_button, mono_hairline_h, mono_inline_audio_badge, mono_rgb,
-        mono_screenshare_audio_badge, mono_toggle_button,
+        mono_ghost_button, mono_hairline_h, mono_inline_audio_badge, mono_rgb,
+        mono_screenshare_audio_badge, mono_toggle_button, semantic_rgb,
     },
     views::call_stage::{
         clamp_context_menu_position, resolve_remote_video_watch_action, CallParticipantBadge,
@@ -710,6 +711,7 @@ pub fn render_participant_volume_mixer_popover(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SidebarParticipantStatusBadges {
     pub muted: bool,
+    pub deafened: bool,
     pub voice_override: bool,
     pub live: bool,
     pub audio: bool,
@@ -722,6 +724,7 @@ impl SidebarParticipantStatusBadges {
     #[inline]
     pub fn has_any(self) -> bool {
         self.muted
+            || self.deafened
             || self.voice_override
             || self.live
             || self.audio
@@ -740,17 +743,22 @@ impl SidebarParticipantStatusBadges {
 pub fn sidebar_participant_status_badges(
     badge: &CallParticipantBadge,
 ) -> SidebarParticipantStatusBadges {
+    if !badge.is_sfu_connected {
+        return SidebarParticipantStatusBadges::default();
+    }
     let watch_action = !badge.is_local
         && resolve_remote_video_watch_action(
             badge.video_track_id.as_deref(),
             badge.is_watching_screen,
         ) != RemoteVideoWatchAction::None;
+    let deafened = badge.is_local && badge.is_deafened;
     SidebarParticipantStatusBadges {
         muted: if badge.is_local {
-            badge.is_muted
+            badge.is_muted && !deafened
         } else {
             badge.mic_muted_remotely
         },
+        deafened,
         voice_override: !badge.is_local && badge.voice_override_badge.is_some(),
         live: badge.is_sharing_screen,
         audio: badge.is_sharing_screen && badge.has_screenshare_audio,
@@ -760,18 +768,23 @@ pub fn sidebar_participant_status_badges(
 }
 
 /// Left padding (px) that aligns second-line badges under the username after the presence dot
-/// and optional 18px avatar tile.
+/// and avatar tile.
 #[inline]
 fn sidebar_badge_indent_px(compact: bool) -> f32 {
     if compact {
-        10.0
+        26.0
     } else {
         32.0
     }
 }
 
 /// Shared sidebar voice participant row renderer for Layout A and Layout B.
+///
+/// Renders both live SFU participants (when the local user is in that room's call, with speaking
+/// highlight, mute/deaf/LIVE badges, and `[VOL]` mixer) and MatrixRTC signaling-only participants
+/// (when not yet joined, cleanly omitting `[VOL]`/mixer actions).
 pub fn render_sidebar_voice_participant_row(
+    shell: &mut RatrixShell,
     id_prefix: &'static str,
     room_id: &str,
     badge: &CallParticipantBadge,
@@ -779,17 +792,36 @@ pub fn render_sidebar_voice_participant_row(
     compact: bool,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
-    let dot = if badge.is_speaking { "●" } else { "○" };
+    let can_mix = badge.is_sfu_connected && !badge.is_local;
+    let (dot, dot_color) = if badge.is_sfu_connected {
+        if badge.is_speaking {
+            ("●", semantic_rgb(semantic::OK_FG))
+        } else {
+            ("○", mono_rgb(palette::TEXT_SECONDARY))
+        }
+    } else {
+        ("●", semantic_rgb(semantic::OK_FG))
+    };
     let text_col = if badge.is_speaking {
         palette::PURE_WHITE
+    } else if !badge.is_sfu_connected {
+        palette::TEXT_PRIMARY
     } else {
         palette::TEXT_SECONDARY
     };
+    let avatar_size = if compact { 14.0 } else { 18.0 };
+    let avatar_el = render_avatar_or_monogram(
+        shell,
+        SharedString::from(format!("{id_prefix}-voice-avatar-{room_id}-{}", badge.key)),
+        badge.avatar_url.as_deref(),
+        &badge.initials,
+        avatar_size,
+    );
     let pid_ctx = badge.key.clone();
     let pid_audio = badge.key.clone();
     let pid_vol = badge.key.clone();
     let pid_watch = badge.key.clone();
-    let watch_action = if badge.is_local {
+    let watch_action = if !can_mix {
         RemoteVideoWatchAction::None
     } else {
         resolve_remote_video_watch_action(badge.video_track_id.as_deref(), badge.is_watching_screen)
@@ -803,7 +835,7 @@ pub fn render_sidebar_voice_participant_row(
         )))
         .px(px(spacing::SPACE_1))
         .py(px(2.0))
-        .when(!badge.is_local, |row| {
+        .when(can_mix, |row| {
             row.hover(|s| s.bg(mono_rgb(palette::BG_HOVER)))
                 .on_mouse_down(
                     MouseButton::Right,
@@ -822,7 +854,7 @@ pub fn render_sidebar_voice_participant_row(
         .flex_col()
         .gap(px(spacing::SPACE_MICRO))
         .child(
-            // Line 1: presence dot + avatar + full username + pinned [VOL] button.
+            // Line 1: presence dot + avatar + full username + optional pinned [VOL] button.
             div()
                 .flex()
                 .items_center()
@@ -832,12 +864,10 @@ pub fn render_sidebar_voice_participant_row(
                         .flex_shrink_0()
                         .font_family(typography::FONT_TABULAR_MONO)
                         .text_size(px(typography::TEXT_2XS))
-                        .text_color(mono_rgb(text_col))
+                        .text_color(dot_color)
                         .child(dot),
                 )
-                .when(!compact, |row| {
-                    row.child(mono_avatar_tile(badge.initials.clone(), 18.0))
-                })
+                .child(avatar_el)
                 .child(
                     div()
                         .min_w_0()
@@ -853,7 +883,7 @@ pub fn render_sidebar_voice_participant_row(
                         .text_color(mono_rgb(text_col))
                         .child(SharedString::from(badge.display_name.clone())),
                 )
-                .when(!badge.is_local, |row| {
+                .when(can_mix, |row| {
                     row.child(
                         div().flex_shrink_0().child(
                             mono_toggle_button(
@@ -907,13 +937,33 @@ pub fn render_sidebar_voice_participant_row(
                                 .child("TESTING MIC"),
                         )
                     })
+                    .when(status_badges.deafened, |badges| {
+                        badges.child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(semantic_rgb(semantic::DANGER_FG))
+                                .child("DEAF"),
+                        )
+                    })
                     .when(status_badges.muted, |badges| {
                         badges.child(
                             div()
                                 .flex_shrink_0()
                                 .font_family(typography::FONT_TABULAR_MONO)
                                 .text_size(px(typography::TEXT_2XS))
-                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .font_weight(if badge.is_local {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if badge.is_local {
+                                    semantic_rgb(semantic::DANGER_FG)
+                                } else {
+                                    mono_rgb(palette::TEXT_MUTED)
+                                })
                                 .child("MUTED"),
                         )
                     })
@@ -1259,11 +1309,15 @@ mod tests {
     fn sidebar_participant_status_badges_gate_second_line_and_badge_visibility() {
         let base = CallParticipantBadge {
             key: "p-1".to_owned(),
+            user_id: Some("@alice:hs".to_owned()),
             display_name: "Alice".to_owned(),
             initials: "A".to_owned(),
+            avatar_url: None,
             is_local: false,
+            is_sfu_connected: true,
             is_speaking: false,
             is_muted: false,
+            is_deafened: false,
             mic_muted_remotely: false,
             voice_locally_muted: false,
             voice_override_badge: None,

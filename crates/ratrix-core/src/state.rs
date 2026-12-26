@@ -7,7 +7,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,15 @@ pub const MSC4075_RTC_NOTIFICATION_EVENT_TYPE: &str = "org.matrix.msc4075.rtc.no
 pub const STABLE_RTC_NOTIFICATION_EVENT_TYPE: &str = "m.rtc.notification";
 pub const LEGACY_CALL_NOTIFY_EVENT_TYPE: &str = "m.call.notify";
 
+/// Current wall-clock time as milliseconds since Unix epoch.
+#[inline]
+pub fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// MSC4075 notification delivery mode (`ring` for 1:1 DMs, `notification` for group rooms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CallNotificationType {
@@ -72,13 +81,25 @@ pub enum CallNotificationType {
     Notify,
 }
 
-/// Active deduplicated `m.call.member` / `org.matrix.msc3401.call.member` participant record.
+/// Active deduplicated `m.call.member` / `org.matrix.msc3401.call.member` / `m.rtc.member` participant record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveCallMember {
     pub user_id: String,
     pub device_id: String,
     pub created_ts_ms: u64,
     pub expires_ms: u64,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+}
+
+impl ActiveCallMember {
+    /// Returns `true` when this membership has not passed its `created_ts_ms + expires_ms` TTL.
+    #[inline]
+    pub fn is_live_at(&self, now_ms: u64) -> bool {
+        self.expires_ms > 0 && now_ms <= self.created_ts_ms.saturating_add(self.expires_ms)
+    }
 }
 
 /// Raw `m.call.member` membership candidate prior to validation and deduplication.
@@ -159,6 +180,8 @@ pub fn deduplicate_active_call_members(
                     device_id: device_id.to_owned(),
                     created_ts_ms: effective_ts,
                     expires_ms: cand.expires_ms,
+                    display_name: None,
+                    avatar_url: None,
                 },
             );
         }
@@ -172,6 +195,63 @@ pub fn deduplicate_active_call_members(
             .then_with(|| a.device_id.cmp(&b.device_id))
     });
     out
+}
+
+/// Deduplicates multi-device users into one deterministic [`ActiveCallMember`] per unique
+/// `user_id` without wall-clock expiry filtering (for pure deterministic reducers).
+pub fn deduplicate_active_call_users_unfiltered(
+    members: &[ActiveCallMember],
+) -> Vec<ActiveCallMember> {
+    let mut by_user: BTreeMap<String, ActiveCallMember> = BTreeMap::new();
+    for member in members {
+        let uid = member.user_id.trim();
+        if uid.is_empty() {
+            continue;
+        }
+        match by_user.get_mut(uid) {
+            Some(existing) => {
+                if member.created_ts_ms < existing.created_ts_ms {
+                    existing.created_ts_ms = member.created_ts_ms;
+                    existing.device_id = member.device_id.clone();
+                }
+                let existing_end = existing.created_ts_ms.saturating_add(existing.expires_ms);
+                let cand_end = member.created_ts_ms.saturating_add(member.expires_ms);
+                if cand_end > existing_end {
+                    existing.expires_ms = cand_end.saturating_sub(existing.created_ts_ms);
+                }
+                if existing.display_name.is_none() && member.display_name.is_some() {
+                    existing.display_name = member.display_name.clone();
+                }
+                if existing.avatar_url.is_none() && member.avatar_url.is_some() {
+                    existing.avatar_url = member.avatar_url.clone();
+                }
+            }
+            None => {
+                by_user.insert(uid.to_owned(), member.clone());
+            }
+        }
+    }
+    let mut out: Vec<ActiveCallMember> = by_user.into_values().collect();
+    out.sort_by(|a, b| {
+        a.created_ts_ms
+            .cmp(&b.created_ts_ms)
+            .then_with(|| a.user_id.cmp(&b.user_id))
+    });
+    out
+}
+
+/// Filters out expired call memberships at `now_ms` and deduplicates multi-device users into
+/// one deterministic [`ActiveCallMember`] per unique `user_id` (ordered by earliest join time).
+pub fn deduplicate_active_call_users(
+    members: &[ActiveCallMember],
+    now_ms: u64,
+) -> Vec<ActiveCallMember> {
+    let live: Vec<ActiveCallMember> = members
+        .iter()
+        .filter(|m| m.is_live_at(now_ms))
+        .cloned()
+        .collect();
+    deduplicate_active_call_users_unfiltered(&live)
 }
 
 /// Computes the MSC4075 expiration timestamp in ms, preferring `origin_server_ts` if
@@ -1388,11 +1468,26 @@ impl AppState {
         }
     }
 
-    /// Returns the number of live deduplicated call members in `room_id`, falling back to
-    /// `RoomItem::active_participants` from the latest topology snapshot.
-    pub fn active_call_member_count(&self, room_id: &str) -> usize {
+    /// Returns live, non-expired, per-user deduplicated MatrixRTC call participants in `room_id`
+    /// evaluated at `now_ms`.
+    pub fn active_call_users_at(&self, room_id: &str, now_ms: u64) -> Vec<ActiveCallMember> {
+        let Some(members) = self.active_call_members.get(room_id) else {
+            return Vec::new();
+        };
+        deduplicate_active_call_users(members, now_ms)
+    }
+
+    /// Returns live, non-expired, per-user deduplicated MatrixRTC call participants in `room_id`.
+    pub fn active_call_users(&self, room_id: &str) -> Vec<ActiveCallMember> {
+        self.active_call_users_at(room_id, current_unix_ms())
+    }
+
+    /// Returns the number of live, non-expired, per-user deduplicated call members in `room_id`
+    /// evaluated at `now_ms`, falling back to `RoomItem::active_participants` if `active_call_members`
+    /// has no record for `room_id`.
+    pub fn active_call_member_count_at(&self, room_id: &str, now_ms: u64) -> usize {
         if let Some(members) = self.active_call_members.get(room_id) {
-            members.len()
+            deduplicate_active_call_users(members, now_ms).len()
         } else {
             self.rooms
                 .iter()
@@ -1400,6 +1495,105 @@ impl AppState {
                 .map(|r| r.active_participants)
                 .unwrap_or(0)
         }
+    }
+
+    /// Returns the number of live deduplicated call users in `room_id`, falling back to
+    /// `RoomItem::active_participants` from the latest topology snapshot.
+    pub fn active_call_member_count(&self, room_id: &str) -> usize {
+        self.active_call_member_count_at(room_id, current_unix_ms())
+    }
+
+    /// Returns the total active call participant count across all joined child rooms of `space_id`
+    /// evaluated at `now_ms`.
+    pub fn space_active_call_user_count_at(&self, space_id: &str, now_ms: u64) -> usize {
+        let mut seen_rooms = BTreeSet::new();
+        let mut total = 0usize;
+        if let Some(space) = self.spaces.iter().find(|s| s.id == space_id) {
+            for child_id in &space.child_room_ids {
+                if let Some(room) = self
+                    .rooms
+                    .iter()
+                    .find(|r| &r.id == child_id && !r.is_invited)
+                {
+                    if seen_rooms.insert(room.id.as_str()) {
+                        total = total
+                            .saturating_add(self.active_call_member_count_at(&room.id, now_ms));
+                    }
+                }
+            }
+        }
+        for room in self.rooms.iter() {
+            if !room.is_invited && room.space_id == space_id && seen_rooms.insert(room.id.as_str())
+            {
+                total = total.saturating_add(self.active_call_member_count_at(&room.id, now_ms));
+            }
+        }
+        total
+    }
+
+    /// Returns `true` when any joined child room in `space_id` has an active call at `now_ms`.
+    #[inline]
+    pub fn space_has_active_call_at(&self, space_id: &str, now_ms: u64) -> bool {
+        self.space_active_call_user_count_at(space_id, now_ms) > 0
+    }
+
+    /// Returns `true` when any joined child room in `space_id` currently has an active call.
+    #[inline]
+    pub fn space_has_active_call(&self, space_id: &str) -> bool {
+        self.space_has_active_call_at(space_id, current_unix_ms())
+    }
+
+    /// Prunes expired `ActiveCallMember` entries (e.g., from peers that crashed without sending
+    /// an empty `{}` leave event) across all rooms and synchronizes `RoomItem::active_participants`.
+    /// Returns `true` if any state changed.
+    pub fn prune_expired_call_members(&mut self, now_ms: u64) -> bool {
+        if self.active_call_members.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut affected_rooms: Vec<(String, usize)> = Vec::new();
+        let mut empty_rooms: Vec<String> = Vec::new();
+
+        for (room_id, members) in &mut self.active_call_members {
+            let prev_len = members.len();
+            members.retain(|m| m.is_live_at(now_ms));
+            if members.len() != prev_len {
+                changed = true;
+                let unique_count = deduplicate_active_call_users(members, now_ms).len();
+                affected_rooms.push((room_id.clone(), unique_count));
+                if members.is_empty() {
+                    empty_rooms.push(room_id.clone());
+                }
+            }
+        }
+
+        for room_id in empty_rooms {
+            self.active_call_members.remove(&room_id);
+        }
+
+        if !affected_rooms.is_empty() {
+            let rooms = Arc::make_mut(&mut self.rooms);
+            for (room_id, count) in &affected_rooms {
+                if let Some(room) = rooms.iter_mut().find(|r| &r.id == room_id) {
+                    if room.active_participants != *count {
+                        room.active_participants = *count;
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(ref inc) = self.incoming_call {
+                let caller_still_live = self
+                    .active_call_members
+                    .get(&inc.room_id)
+                    .is_some_and(|m| m.iter().any(|p| p.user_id == inc.caller_user_id));
+                if affected_rooms.iter().any(|(rid, _)| rid == &inc.room_id) && !caller_still_live {
+                    self.incoming_call = None;
+                    changed = true;
+                }
+            }
+        }
+
+        changed
     }
 
     /// Clears `incoming_call` if its `expires_at_ms` deadline has passed at `now_ms`.
@@ -5232,7 +5426,10 @@ impl AppState {
                 }
                 for room in &mut rooms {
                     if let Some(members) = self.active_call_members.get(&room.id) {
-                        room.active_participants = room.active_participants.max(members.len());
+                        let live_users = deduplicate_active_call_users_unfiltered(members).len();
+                        if room.active_participants == 0 {
+                            room.active_participants = live_users;
+                        }
                     }
                     if room.id == self.active_room_id
                         && self
@@ -6997,12 +7194,13 @@ impl AppState {
                     }
                     changed = true;
                 }
+                let unique_count = deduplicate_active_call_users_unfiltered(&members).len();
                 if let Some(room) = Arc::make_mut(&mut self.rooms)
                     .iter_mut()
                     .find(|r| r.id == room_id)
                 {
-                    if room.active_participants != members.len() {
-                        room.active_participants = members.len();
+                    if room.active_participants != unique_count {
+                        room.active_participants = unique_count;
                         changed = true;
                     }
                 }
@@ -7014,6 +7212,72 @@ impl AppState {
                             || own_user_id
                                 .as_deref()
                                 .is_some_and(|me| members.iter().any(|m| m.user_id == me)))
+                });
+                if dismiss_incoming {
+                    self.incoming_call = None;
+                    changed = true;
+                }
+                if changed {
+                    ReduceOutcome::changed()
+                } else {
+                    ReduceOutcome::noop()
+                }
+            }
+            BackendEvent::ActiveCallMembersHydrated { by_room } => {
+                let joined_room_ids: BTreeSet<&str> = self
+                    .rooms
+                    .iter()
+                    .filter(|r| !r.is_invited && !self.leaving_room_ids.contains(&r.id))
+                    .map(|r| r.id.as_str())
+                    .collect();
+                let mut next_map: BTreeMap<String, Vec<ActiveCallMember>> = BTreeMap::new();
+                for (room_id, members) in by_room {
+                    if !joined_room_ids.is_empty() && !joined_room_ids.contains(room_id.as_str()) {
+                        continue;
+                    }
+                    if !members.is_empty() {
+                        next_map.insert(room_id, members);
+                    }
+                }
+                let mut changed = false;
+                if self.active_call_members != next_map {
+                    self.active_call_members = next_map;
+                    changed = true;
+                }
+                let mut room_counts_changed = false;
+                for room in self.rooms.iter() {
+                    let expected = self
+                        .active_call_members
+                        .get(&room.id)
+                        .map(|m| deduplicate_active_call_users_unfiltered(m).len())
+                        .unwrap_or(0);
+                    if room.active_participants != expected {
+                        room_counts_changed = true;
+                        break;
+                    }
+                }
+                if room_counts_changed {
+                    for room in Arc::make_mut(&mut self.rooms).iter_mut() {
+                        room.active_participants = self
+                            .active_call_members
+                            .get(&room.id)
+                            .map(|m| deduplicate_active_call_users_unfiltered(m).len())
+                            .unwrap_or(0);
+                    }
+                    changed = true;
+                }
+                let own_user_id = self.auth.user_id().map(str::to_owned);
+                let dismiss_incoming = self.incoming_call.as_ref().is_some_and(|inc| {
+                    let live_members = self
+                        .active_call_members
+                        .get(&inc.room_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    live_members.is_empty()
+                        || !live_members.iter().any(|m| m.user_id == inc.caller_user_id)
+                        || own_user_id
+                            .as_deref()
+                            .is_some_and(|me| live_members.iter().any(|m| m.user_id == me))
                 });
                 if dismiss_incoming {
                     self.incoming_call = None;
@@ -7447,9 +7711,31 @@ impl AppState {
         incoming
     }
 
-    /// Looks up the best known display name for `sender` from room timeline items, DM peer metadata,
-    /// or other rooms' cached timeline items.
+    /// Looks up the best known human-readable display name for `sender` from room member cache,
+    /// hydrated active call members, room timeline items, DM peer metadata, own account profile,
+    /// or other rooms' cached members/timelines.
     pub fn known_display_name_for_sender(&self, room_id: &str, sender: &str) -> Option<String> {
+        let non_mxid = |name: &str| -> Option<String> {
+            let trimmed = name.trim();
+            (!trimmed.is_empty() && trimmed != sender).then(|| trimmed.to_owned())
+        };
+        if let Some(name) = self.room_members.get(room_id).and_then(|snap| {
+            snap.members
+                .iter()
+                .find(|m| m.user_id == sender)
+                .and_then(|m| non_mxid(&m.display_name))
+        }) {
+            return Some(name);
+        }
+        if let Some(name) = self.active_call_members.get(room_id).and_then(|members| {
+            members
+                .iter()
+                .find(|m| m.user_id == sender)
+                .and_then(|m| m.display_name.as_deref())
+                .and_then(non_mxid)
+        }) {
+            return Some(name);
+        }
         if let Some(name) = self.timelines.get(room_id).and_then(|tl| {
             tl.items
                 .iter()
@@ -7461,11 +7747,36 @@ impl AppState {
         }
         if let Some(room) = self.rooms.iter().find(|r| r.id == room_id && r.is_direct) {
             if room.dm_peer_mxid.as_deref() == Some(sender) {
-                let trimmed = room.name.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_owned());
+                if let Some(name) = non_mxid(&room.name) {
+                    return Some(name);
                 }
             }
+        }
+        if self.auth.user_id() == Some(sender) {
+            if let Some(name) = self
+                .account_profile
+                .as_ref()
+                .and_then(|p| non_mxid(&p.display_name))
+            {
+                return Some(name);
+            }
+        }
+        if let Some(name) = self.room_members.values().find_map(|snap| {
+            snap.members
+                .iter()
+                .find(|m| m.user_id == sender)
+                .and_then(|m| non_mxid(&m.display_name))
+        }) {
+            return Some(name);
+        }
+        if let Some(name) = self.active_call_members.values().find_map(|members| {
+            members
+                .iter()
+                .find(|m| m.user_id == sender)
+                .and_then(|m| m.display_name.as_deref())
+                .and_then(non_mxid)
+        }) {
+            return Some(name);
         }
         self.timelines.values().find_map(|tl| {
             tl.items
@@ -7473,6 +7784,53 @@ impl AppState {
                 .rev()
                 .find(|i| i.sender == sender && i.sender_display_name.is_some())
                 .and_then(|i| i.sender_display_name.clone())
+        })
+    }
+
+    /// Looks up the best known `mxc://` avatar URL for `user_id` across room member cache,
+    /// hydrated active call members, own account profile, and other cached rooms.
+    pub fn known_avatar_url_for_user(&self, room_id: &str, user_id: &str) -> Option<&str> {
+        fn valid_mxc(url: Option<&str>) -> Option<&str> {
+            url.map(str::trim).filter(|u| u.starts_with("mxc://"))
+        }
+        if let Some(url) = self.room_members.get(room_id).and_then(|snap| {
+            snap.members
+                .iter()
+                .find(|m| m.user_id == user_id)
+                .and_then(|m| valid_mxc(m.avatar_url.as_deref()))
+        }) {
+            return Some(url);
+        }
+        if let Some(url) = self.active_call_members.get(room_id).and_then(|members| {
+            members
+                .iter()
+                .find(|m| m.user_id == user_id)
+                .and_then(|m| valid_mxc(m.avatar_url.as_deref()))
+        }) {
+            return Some(url);
+        }
+        if self.auth.user_id() == Some(user_id) {
+            if let Some(url) = self
+                .account_profile
+                .as_ref()
+                .and_then(|p| valid_mxc(p.avatar_url.as_deref()))
+            {
+                return Some(url);
+            }
+        }
+        if let Some(url) = self.room_members.values().find_map(|snap| {
+            snap.members
+                .iter()
+                .find(|m| m.user_id == user_id)
+                .and_then(|m| valid_mxc(m.avatar_url.as_deref()))
+        }) {
+            return Some(url);
+        }
+        self.active_call_members.values().find_map(|members| {
+            members
+                .iter()
+                .find(|m| m.user_id == user_id)
+                .and_then(|m| valid_mxc(m.avatar_url.as_deref()))
         })
     }
 
@@ -14168,12 +14526,16 @@ mod tests {
                     device_id: "BDEV".to_owned(),
                     created_ts_ms: now,
                     expires_ms: 60_000,
+                    display_name: None,
+                    avatar_url: None,
                 },
                 ActiveCallMember {
                     user_id: "@alice:hs".to_owned(),
                     device_id: "OTHER_OWN".to_owned(),
                     created_ts_ms: now + 500,
                     expires_ms: 60_000,
+                    display_name: None,
+                    avatar_url: None,
                 },
             ],
         });
@@ -15943,5 +16305,230 @@ mod tests {
             room_id: "!club:matrix.org".to_owned(),
         });
         assert!(!state.knocked_room_ids.contains("!club:matrix.org"));
+    }
+
+    #[test]
+    fn multi_room_active_call_hydration_dedup_leave_expiry_and_space_aggregation() {
+        use super::{deduplicate_active_call_users, ActiveCallMember};
+
+        let now = 1_760_000_100_000_u64;
+        let mut state = AppState::empty_logged_out();
+        state.auth = AuthState::LoggedIn(SessionMeta {
+            user_id: "@me:hs".to_owned(),
+            homeserver_url: "https://hs".to_owned(),
+            device_id: "ME_DEV".to_owned(),
+            cross_signing_ready: true,
+        });
+
+        let space_eng = SpaceItem {
+            id: "!space-eng:hs".to_owned(),
+            code: "EN".to_owned(),
+            name: "Engineering".to_owned(),
+            child_room_ids: vec!["!voice-a:hs".to_owned(), "!text-b:hs".to_owned()],
+            is_synthetic_dm_bucket: false,
+        };
+        let space_ops = SpaceItem {
+            id: "!space-ops:hs".to_owned(),
+            code: "OP".to_owned(),
+            name: "Ops".to_owned(),
+            child_room_ids: vec!["!voice-ops:hs".to_owned()],
+            is_synthetic_dm_bucket: false,
+        };
+
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![space_eng, space_ops],
+            rooms: vec![
+                RoomItem {
+                    id: "!voice-a:hs".to_owned(),
+                    space_id: "!space-eng:hs".to_owned(),
+                    name: "lounge".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Voice,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+                RoomItem {
+                    id: "!text-b:hs".to_owned(),
+                    space_id: "!space-eng:hs".to_owned(),
+                    name: "general".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+                RoomItem {
+                    id: "!voice-ops:hs".to_owned(),
+                    space_id: "!space-ops:hs".to_owned(),
+                    name: "war-room".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Voice,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+                RoomItem {
+                    id: "!dm-bob:hs".to_owned(),
+                    space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                    name: "Bob".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: true,
+                    dm_peer_mxid: Some("@bob:hs".to_owned()),
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                },
+            ],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+
+        // 1. Initial multi-room hydration across unopened rooms + multi-device user dedup.
+        let mut by_room = BTreeMap::new();
+        by_room.insert(
+            "!voice-a:hs".to_owned(),
+            vec![
+                ActiveCallMember {
+                    user_id: "@alice:hs".to_owned(),
+                    device_id: "ADEV1".to_owned(),
+                    created_ts_ms: now - 10_000,
+                    expires_ms: 60_000,
+                    display_name: Some("Alice".to_owned()),
+                    avatar_url: Some("mxc://hs/alice".to_owned()),
+                },
+                // Same user on a second device with shorter TTL -> deduplicates to 1 user
+                ActiveCallMember {
+                    user_id: "@alice:hs".to_owned(),
+                    device_id: "ADEV2".to_owned(),
+                    created_ts_ms: now - 5_000,
+                    expires_ms: 90_000,
+                    display_name: None,
+                    avatar_url: None,
+                },
+                // Short-lived crashed peer that will expire soon
+                ActiveCallMember {
+                    user_id: "@crashed:hs".to_owned(),
+                    device_id: "CDEV".to_owned(),
+                    created_ts_ms: now - 8_000,
+                    expires_ms: 15_000,
+                    display_name: Some("Crashed Peer".to_owned()),
+                    avatar_url: None,
+                },
+            ],
+        );
+        by_room.insert(
+            "!dm-bob:hs".to_owned(),
+            vec![ActiveCallMember {
+                user_id: "@bob:hs".to_owned(),
+                device_id: "BDEV".to_owned(),
+                created_ts_ms: now - 2_000,
+                expires_ms: 60_000,
+                display_name: Some("Bob".to_owned()),
+                avatar_url: Some("mxc://hs/bob".to_owned()),
+            }],
+        );
+        let hydrate_out =
+            state.reduce_backend_event(BackendEvent::ActiveCallMembersHydrated { by_room });
+        assert!(hydrate_out.state_changed);
+
+        // Multi-device dedup produces 2 unique users in !voice-a:hs (Alice + Crashed Peer)
+        let voice_users = state.active_call_users_at("!voice-a:hs", now);
+        assert_eq!(voice_users.len(), 2);
+        assert_eq!(voice_users[0].user_id, "@alice:hs");
+        assert_eq!(voice_users[0].display_name.as_deref(), Some("Alice"));
+        assert_eq!(voice_users[0].avatar_url.as_deref(), Some("mxc://hs/alice"));
+        assert_eq!(state.active_call_member_count_at("!voice-a:hs", now), 2);
+        assert_eq!(
+            state
+                .rooms
+                .iter()
+                .find(|r| r.id == "!voice-a:hs")
+                .unwrap()
+                .active_participants,
+            2
+        );
+
+        // Display name & avatar resolve for unopened rooms from hydrated call members
+        assert_eq!(
+            state
+                .known_display_name_for_sender("!voice-a:hs", "@alice:hs")
+                .as_deref(),
+            Some("Alice")
+        );
+        assert_eq!(
+            state.known_avatar_url_for_user("!voice-a:hs", "@alice:hs"),
+            Some("mxc://hs/alice")
+        );
+
+        // Space-level active-call aggregation
+        assert!(state.space_has_active_call_at("!space-eng:hs", now));
+        assert_eq!(
+            state.space_active_call_user_count_at("!space-eng:hs", now),
+            2
+        );
+        assert!(!state.space_has_active_call_at("!space-ops:hs", now));
+        assert!(state.space_has_active_call_at(SYNTHETIC_DM_SPACE_ID, now));
+        assert_eq!(
+            state.space_active_call_user_count_at(SYNTHETIC_DM_SPACE_ID, now),
+            1
+        );
+
+        // 2. Empty `{}` leave update in !dm-bob:hs immediately removes Bob & clears DM Space indicator
+        let leave_out = state.reduce_backend_event(BackendEvent::RoomCallMembersUpdated {
+            room_id: "!dm-bob:hs".to_owned(),
+            members: Vec::new(),
+        });
+        assert!(leave_out.state_changed);
+        assert_eq!(state.active_call_member_count_at("!dm-bob:hs", now), 0);
+        assert!(!state.space_has_active_call_at(SYNTHETIC_DM_SPACE_ID, now));
+
+        // 3. TTL expiry pruning: after Crashed Peer's TTL passes (now + 10_000 > created + 15_000),
+        //    prune_expired_call_members removes only the crashed peer and keeps Alice.
+        let t_after_crash = now + 10_000;
+        assert_eq!(
+            deduplicate_active_call_users(&state.active_call_members["!voice-a:hs"], t_after_crash)
+                .len(),
+            1
+        );
+        assert!(state.prune_expired_call_members(t_after_crash));
+        assert_eq!(
+            state.active_call_member_count_at("!voice-a:hs", t_after_crash),
+            1
+        );
+        assert_eq!(
+            state.space_active_call_user_count_at("!space-eng:hs", t_after_crash),
+            1
+        );
+
+        // 4. After Alice's longest device TTL also expires, pruning removes the room entry and
+        //    clears the Space active-call indicator completely.
+        let t_all_expired = now + 200_000;
+        assert!(state.prune_expired_call_members(t_all_expired));
+        assert!(!state.active_call_members.contains_key("!voice-a:hs"));
+        assert!(!state.space_has_active_call_at("!space-eng:hs", t_all_expired));
+        assert_eq!(
+            state
+                .rooms
+                .iter()
+                .find(|r| r.id == "!voice-a:hs")
+                .unwrap()
+                .active_participants,
+            0
+        );
+        // Second prune at same timestamp is a no-op
+        assert!(!state.prune_expired_call_members(t_all_expired));
     }
 }

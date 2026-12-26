@@ -210,6 +210,9 @@ pub async fn run_core_actor_with_sinks<B: MatrixBackend>(
     let mut pack_coord = PackCoordinator::default();
     let mut last_synced_drafts = state.room_drafts.clone();
     let mut last_synced_minimize_to_tray = state.system.minimize_to_tray_on_close;
+    let mut call_expiry_interval = tokio::time::interval(Duration::from_secs(15));
+    call_expiry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    call_expiry_interval.reset();
 
     tracing::info!(
         layout = state.layout.code(),
@@ -265,6 +268,16 @@ pub async fn run_core_actor_with_sinks<B: MatrixBackend>(
             }
             _ = effect_tasks.join_next(), if !effect_tasks.is_empty() => {
                 continue;
+            }
+            _ = call_expiry_interval.tick(), if !state.active_call_members.is_empty() || state.incoming_call.is_some() => {
+                let now_ms = crate::state::current_unix_ms();
+                let pruned_calls = state.prune_expired_call_members(now_ms);
+                let pruned_incoming = state.expire_incoming_call_if_needed(now_ms);
+                if pruned_calls || pruned_incoming {
+                    ReduceOutcome::changed()
+                } else {
+                    continue;
+                }
             }
             _ = wait_for_shutdown(&mut shutdown_rx) => {
                 tracing::info!("Shutdown signal received; draining ratrix-core actor");

@@ -6,7 +6,7 @@ use gpui::{
     div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent,
     SharedString, Window,
 };
-use ratrix_core::{mxid_localpart, LayoutMode};
+use ratrix_core::{mxid_localpart, AppState, LayoutMode, RoomItem, SpaceItem};
 use ratrix_theme::{borders, palette, semantic, spacing, typography};
 
 use crate::{
@@ -394,11 +394,15 @@ pub fn resolve_remote_video_watch_action(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallParticipantBadge {
     pub key: String,
+    pub user_id: Option<String>,
     pub display_name: String,
     pub initials: String,
+    pub avatar_url: Option<String>,
     pub is_local: bool,
+    pub is_sfu_connected: bool,
     pub is_speaking: bool,
     pub is_muted: bool,
+    pub is_deafened: bool,
     pub mic_muted_remotely: bool,
     pub voice_locally_muted: bool,
     pub voice_override_badge: Option<String>,
@@ -409,6 +413,52 @@ pub struct CallParticipantBadge {
     pub screenshare_audio_locally_muted: bool,
     pub screenshare_audio_badge: Option<String>,
     pub testing_mic: bool,
+}
+
+/// Default maximum number of nested participant rows rendered directly under a sidebar channel
+/// before collapsing the remainder into a `+N more` pill.
+pub const SIDEBAR_CALL_PARTICIPANT_CAP: usize = 8;
+
+/// Splits a call participant slice into the visible sidebar rows and the overflow count (`+N more`).
+#[inline]
+pub fn cap_sidebar_call_participants(
+    participants: &[CallParticipantBadge],
+    max_visible: usize,
+) -> (&[CallParticipantBadge], usize) {
+    if max_visible == 0 || participants.len() <= max_visible {
+        (participants, 0)
+    } else {
+        (
+            &participants[..max_visible],
+            participants.len() - max_visible,
+        )
+    }
+}
+
+fn resolve_call_participant_display_name(
+    state: &AppState,
+    room_id: &str,
+    user_id: &str,
+    hint: Option<&str>,
+) -> String {
+    if let Some(name) = hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != user_id)
+    {
+        return name.to_owned();
+    }
+    if let Some(name) = state.known_display_name_for_sender(room_id, user_id) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && trimmed != user_id {
+            return trimmed.to_owned();
+        }
+    }
+    let localpart = mxid_localpart(user_id).trim();
+    if !localpart.is_empty() {
+        localpart.to_owned()
+    } else {
+        user_id.to_owned()
+    }
 }
 
 pub fn collect_call_participants(
@@ -442,11 +492,15 @@ pub fn collect_call_participants(
 
     out.push(CallParticipantBadge {
         key: local_key,
+        user_id: local_user_id.map(str::to_owned),
         initials: derive_monogram_initials(&local_name),
         display_name: local_name,
+        avatar_url: None,
         is_local: true,
+        is_sfu_connected: true,
         is_speaking: local_speaking && !rtc.mic_muted && !rtc.local_testing_mic,
         is_muted: rtc.mic_muted || rtc.deafened,
+        is_deafened: rtc.deafened,
         mic_muted_remotely: rtc.mic_muted,
         voice_locally_muted: false,
         voice_override_badge: None,
@@ -483,11 +537,15 @@ pub fn collect_call_participants(
         let has_screen_audio = should_show_remote_screenshare_audio_badge(p);
         out.push(CallParticipantBadge {
             key: p.participant_id.clone(),
+            user_id: (!p.user_id.trim().is_empty()).then(|| p.user_id.clone()),
             initials: derive_monogram_initials(&name),
             display_name: name,
+            avatar_url: None,
             is_local: false,
+            is_sfu_connected: true,
             is_speaking: p.is_speaking && !p.testing_mic,
             is_muted: p.mic_muted_remotely || p.audio.voice_muted,
+            is_deafened: false,
             mic_muted_remotely: p.mic_muted_remotely,
             voice_locally_muted: p.voice_locally_muted(),
             voice_override_badge: format_remote_voice_override_badge(
@@ -509,6 +567,279 @@ pub fn collect_call_participants(
     }
 
     out
+}
+
+/// Unified call participant projection for any room (voice, text, or DM) across Layouts A, B, and C.
+///
+/// - When the local user is **not** connected to `room_id`'s call: projects deduplicated,
+///   non-expired MatrixRTC `active_call_members` (`is_sfu_connected = false`, one row per user).
+/// - When the local user **is** connected to `room_id`'s call: starts from live `ratrix-rtc` SFU
+///   participant state (`is_sfu_connected = true` with speaking, mute/deaf, and `LIVE` badges)
+///   enriched with cached avatars/display names, and merges any MatrixRTC signaling peers not yet
+///   present in the SFU without creating duplicate rows.
+pub fn collect_room_call_participants(
+    room_id: &str,
+    state: &AppState,
+    rtc: &UiRtcState,
+    local_speaking: bool,
+    now_ms: u64,
+) -> Vec<CallParticipantBadge> {
+    if room_id.trim().is_empty() {
+        return Vec::new();
+    }
+    let own_user_id = state.auth.user_id();
+    let signaling_users = state.active_call_users_at(room_id, now_ms);
+    let in_this_room_call =
+        rtc.connection.is_active() && rtc.active_room_id.as_deref() == Some(room_id);
+
+    if in_this_room_call {
+        let local_display_name = own_user_id
+            .map(|uid| resolve_call_participant_display_name(state, room_id, uid, None))
+            .unwrap_or_else(|| "You".to_owned());
+        let mut out = collect_call_participants(
+            room_id,
+            rtc,
+            own_user_id,
+            &local_display_name,
+            local_speaking,
+        );
+        let mut seen_users: HashSet<String> = HashSet::new();
+        for badge in &mut out {
+            if let Some(ref uid) = badge.user_id {
+                seen_users.insert(uid.clone());
+                let resolved_name = resolve_call_participant_display_name(
+                    state,
+                    room_id,
+                    uid,
+                    Some(&badge.display_name),
+                );
+                if resolved_name != badge.display_name {
+                    badge.display_name = resolved_name;
+                    badge.initials = derive_monogram_initials(&badge.display_name);
+                }
+                badge.avatar_url = state
+                    .known_avatar_url_for_user(room_id, uid)
+                    .map(str::to_owned);
+            }
+        }
+        if let Some(uid) = own_user_id {
+            seen_users.insert(uid.to_owned());
+        }
+
+        for member in signaling_users {
+            if !seen_users.insert(member.user_id.clone()) {
+                continue;
+            }
+            let display_name = resolve_call_participant_display_name(
+                state,
+                room_id,
+                &member.user_id,
+                member.display_name.as_deref(),
+            );
+            let avatar_url = member
+                .avatar_url
+                .clone()
+                .filter(|u| u.trim().starts_with("mxc://"))
+                .or_else(|| {
+                    state
+                        .known_avatar_url_for_user(room_id, &member.user_id)
+                        .map(str::to_owned)
+                });
+            let is_local = own_user_id == Some(member.user_id.as_str());
+            out.push(CallParticipantBadge {
+                key: format!("sig-{}", member.user_id),
+                user_id: Some(member.user_id),
+                initials: derive_monogram_initials(&display_name),
+                display_name,
+                avatar_url,
+                is_local,
+                is_sfu_connected: false,
+                is_speaking: false,
+                is_muted: false,
+                is_deafened: false,
+                mic_muted_remotely: false,
+                voice_locally_muted: false,
+                voice_override_badge: None,
+                is_sharing_screen: false,
+                video_track_id: None,
+                is_watching_screen: false,
+                has_screenshare_audio: false,
+                screenshare_audio_locally_muted: false,
+                screenshare_audio_badge: None,
+                testing_mic: false,
+            });
+        }
+        return out;
+    }
+
+    signaling_users
+        .into_iter()
+        .map(|member| {
+            let display_name = resolve_call_participant_display_name(
+                state,
+                room_id,
+                &member.user_id,
+                member.display_name.as_deref(),
+            );
+            let avatar_url = member
+                .avatar_url
+                .filter(|u| u.trim().starts_with("mxc://"))
+                .or_else(|| {
+                    state
+                        .known_avatar_url_for_user(room_id, &member.user_id)
+                        .map(str::to_owned)
+                });
+            let is_local = own_user_id == Some(member.user_id.as_str());
+            CallParticipantBadge {
+                key: format!("sig-{}", member.user_id),
+                user_id: Some(member.user_id),
+                initials: derive_monogram_initials(&display_name),
+                display_name,
+                avatar_url,
+                is_local,
+                is_sfu_connected: false,
+                is_speaking: false,
+                is_muted: false,
+                is_deafened: false,
+                mic_muted_remotely: false,
+                voice_locally_muted: false,
+                voice_override_badge: None,
+                is_sharing_screen: false,
+                video_track_id: None,
+                is_watching_screen: false,
+                has_screenshare_audio: false,
+                screenshare_audio_locally_muted: false,
+                screenshare_audio_badge: None,
+                testing_mic: false,
+            }
+        })
+        .collect()
+}
+
+/// Computes the effective live participant count for `room_id`, merging MatrixRTC signaling and
+/// the local user's active LiveKit SFU session without double-counting.
+pub fn effective_room_call_count(
+    room_id: &str,
+    state: &AppState,
+    rtc: &UiRtcState,
+    now_ms: u64,
+) -> usize {
+    let merged = collect_room_call_participants(room_id, state, rtc, false, now_ms);
+    if !merged.is_empty() {
+        return merged.len();
+    }
+    state.active_call_member_count_at(room_id, now_ms)
+}
+
+/// Computes the total active call participant count across all joined child rooms of `space`
+/// (including both MatrixRTC signaling and an active local `rtc` call).
+pub fn space_active_call_count(
+    space: &SpaceItem,
+    state: &AppState,
+    rtc: &UiRtcState,
+    now_ms: u64,
+) -> usize {
+    let mut seen_rooms: HashSet<&str> = HashSet::new();
+    let mut total = 0usize;
+    for child_id in &space.child_room_ids {
+        if let Some(room) = state
+            .rooms
+            .iter()
+            .find(|r| &r.id == child_id && !r.is_invited)
+        {
+            if seen_rooms.insert(room.id.as_str()) {
+                total =
+                    total.saturating_add(effective_room_call_count(&room.id, state, rtc, now_ms));
+            }
+        }
+    }
+    for room in state.rooms.iter() {
+        if !room.is_invited && room.space_id == space.id && seen_rooms.insert(room.id.as_str()) {
+            total = total.saturating_add(effective_room_call_count(&room.id, state, rtc, now_ms));
+        }
+    }
+    total
+}
+
+/// Projection for the compact non-intrusive active-call banner at the top of the chat pane
+/// when viewing a room with an ongoing call that the local user has not joined yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatPaneActiveCallBanner {
+    pub room_id: String,
+    pub participants: Vec<CallParticipantBadge>,
+    pub participant_count: usize,
+    pub summary_text: String,
+    pub can_join: bool,
+    pub in_another_call: bool,
+}
+
+/// Formats a concise participant summary such as `"Alice, Bob in voice call (2)"` or
+/// `"Alice, Bob, Carol +2 more in voice call (5)"`.
+pub fn format_active_call_participants_summary(
+    participants: &[CallParticipantBadge],
+    total_count: usize,
+) -> String {
+    let count = total_count.max(participants.len());
+    if participants.is_empty() {
+        return if count == 1 {
+            "1 person in voice call".to_owned()
+        } else {
+            format!("{count} people in voice call")
+        };
+    }
+    const MAX_NAMES: usize = 3;
+    let shown: Vec<&str> = participants
+        .iter()
+        .take(MAX_NAMES)
+        .map(|p| p.display_name.as_str())
+        .collect();
+    let remaining = count.saturating_sub(shown.len());
+    if remaining > 0 {
+        format!(
+            "{} +{remaining} more in voice call ({count})",
+            shown.join(", ")
+        )
+    } else {
+        format!("{} in voice call ({count})", shown.join(", "))
+    }
+}
+
+/// Resolves whether the chat pane should display an active-call banner for `room`.
+///
+/// Shown whenever `room` is a joined room with `>= 1` active call participants and the local
+/// user is **not** currently connected to that room's call.
+pub fn resolve_chat_pane_active_call_banner(
+    room: Option<&RoomItem>,
+    state: &AppState,
+    rtc: &UiRtcState,
+    now_ms: u64,
+) -> Option<ChatPaneActiveCallBanner> {
+    let room = room?;
+    if room.is_invited || room.id.trim().is_empty() {
+        return None;
+    }
+    let in_this_room_call =
+        rtc.connection.is_active() && rtc.active_room_id.as_deref() == Some(room.id.as_str());
+    if in_this_room_call {
+        return None;
+    }
+    let participants = collect_room_call_participants(&room.id, state, rtc, false, now_ms);
+    let participant_count = participants
+        .len()
+        .max(state.active_call_member_count_at(&room.id, now_ms));
+    if participant_count == 0 {
+        return None;
+    }
+    let summary_text = format_active_call_participants_summary(&participants, participant_count);
+    let in_another_call = rtc.connection.is_active();
+    Some(ChatPaneActiveCallBanner {
+        room_id: room.id.clone(),
+        participants,
+        participant_count,
+        summary_text,
+        can_join: !in_another_call,
+        in_another_call,
+    })
 }
 
 /// Renders a slim horizontal monochrome participant strip for audio-only calls in Layout A.

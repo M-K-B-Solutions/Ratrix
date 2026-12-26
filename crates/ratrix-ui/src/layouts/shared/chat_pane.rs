@@ -7,8 +7,9 @@ use gpui::{
     MouseButton, MouseDownEvent, SharedString, Window,
 };
 use ratrix_core::{
-    format_typing_summary, state::REMOTE_TYPING_EXPIRY_TTL, CoreCommand, DeliveryState, LayoutMode,
-    RoomKind,
+    format_typing_summary,
+    state::{current_unix_ms, REMOTE_TYPING_EXPIRY_TTL},
+    CoreCommand, DeliveryState, LayoutMode, RoomKind,
 };
 use ratrix_theme::{borders, palette, semantic, spacing, typography};
 
@@ -32,8 +33,8 @@ use crate::{
     },
     views::{
         call_stage::{
-            render_call_stage, render_compact_audio_call_bar, share_audio_toggle_label,
-            CallStagePresentation,
+            render_call_stage, render_compact_audio_call_bar, resolve_chat_pane_active_call_banner,
+            share_audio_toggle_label, CallStagePresentation,
         },
         emoji_picker::{render_emoji_picker_popover, PickerTarget},
         members_panel::{render_members_panel, MEMBERS_PANEL_WIDTH},
@@ -370,7 +371,7 @@ pub fn render_room_chat_pane(
     window: &Window,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
-    let state = shell.state();
+    let state = shell.state_arc();
     let active_room_id = state.active_room_id.clone();
     let focused_thread = state.active_thread_root_id.clone();
     let members_button_label = match state.room_members_for(&active_room_id) {
@@ -469,7 +470,7 @@ pub fn render_room_chat_pane(
         dm_peer_target_mxid
             .as_deref()
             .and_then(|peer_mxid| {
-                resolve_sender_avatar_url(state, &active_room_id, peer_mxid).map(str::to_owned)
+                resolve_sender_avatar_url(&state, &active_room_id, peer_mxid).map(str::to_owned)
             })
             .or_else(|| {
                 state
@@ -588,12 +589,13 @@ pub fn render_room_chat_pane(
     let has_reply_banner = reply_banner.is_some();
     let main_picker_open = shell.emoji_picker.open_target == Some(PickerTarget::Main);
 
-    let rtc_snapshot = shell.rtc_state().clone();
+    let rtc_snapshot = shell.rtc_state_arc();
+    let now_ms = current_unix_ms();
     let call_active = rtc_snapshot.connection.is_active();
     let active_call_member_count = if active_room_id.is_empty() {
         0
     } else {
-        state.active_call_member_count(&active_room_id)
+        state.active_call_member_count_at(&active_room_id, now_ms)
     };
     let stage_split_ratio = clamp_stage_split_ratio(shell.stage_split_ratio);
     let viewport_h_px = f32::from(window.viewport_size().height);
@@ -613,12 +615,113 @@ pub fn render_room_chat_pane(
         call_vis.call_stage_presentation
     };
     let call_room_label = resolve_call_room_display_name(
-        state,
+        &state,
         rtc_snapshot
             .active_room_id
             .as_deref()
             .filter(|_| call_active),
     );
+    let active_call_banner_data =
+        resolve_chat_pane_active_call_banner(state.active_room(), &state, &rtc_snapshot, now_ms);
+    let active_call_banner_el = if !compact_drawer_mode && !call_vis.show_top_voice_banner {
+        active_call_banner_data.as_ref().map(|banner| {
+            let join_room_id = banner.room_id.clone();
+            let avatar_chips: Vec<AnyElement> = banner
+                .participants
+                .iter()
+                .take(4)
+                .map(|p| {
+                    render_avatar_or_monogram(
+                        shell,
+                        SharedString::from(format!(
+                            "chat-call-banner-avatar-{}-{}",
+                            banner.room_id, p.key
+                        )),
+                        p.avatar_url.as_deref(),
+                        &p.initials,
+                        18.0,
+                    )
+                })
+                .collect();
+            div()
+                .id("chat-pane-active-call-banner")
+                .flex_shrink_0()
+                .w_full()
+                .px(px(spacing::SPACE_4))
+                .py(px(spacing::SPACE_2))
+                .bg(semantic_rgb(semantic::OK_BG))
+                .border_b_1()
+                .border_color(semantic_rgb(semantic::OK_BORDER))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spacing::SPACE_2))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(semantic_rgb(semantic::OK_FG))
+                                .child("●"),
+                        )
+                        .when(!avatar_chips.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .children(avatar_chips),
+                            )
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_XS))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(mono_rgb(palette::PURE_WHITE))
+                                .child(SharedString::from(banner.summary_text.clone())),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(spacing::SPACE_2))
+                        .child(if banner.can_join {
+                            mono_cta_button("chat-pane-active-call-join-btn", "[JOIN CALL]", true)
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    this.join_call_in_room(join_room_id.clone());
+                                }))
+                                .into_any_element()
+                        } else {
+                            mono_disabled_button(
+                                "chat-pane-active-call-join-btn",
+                                "In another call",
+                            )
+                            .into_any_element()
+                        }),
+                )
+                .into_any_element()
+        })
+    } else {
+        None
+    };
+    let top_voice_banner_idle_summary = active_call_banner_data
+        .as_ref()
+        .map(|b| format!("● {}", b.summary_text));
 
     let typing_summary = if !active_room_id.is_empty() && !is_invited {
         format_typing_summary(state.active_typing_users_at(
@@ -1033,6 +1136,16 @@ pub fn render_room_chat_pane(
                                             rtc_snapshot.connection.tag()
                                         )))
                                         .into_any_element()
+                                } else if let Some(ref idle_summary) = top_voice_banner_idle_summary {
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(typography::FONT_TABULAR_MONO)
+                                        .text_size(px(typography::TEXT_XS))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(semantic_rgb(semantic::OK_FG))
+                                        .child(SharedString::from(idle_summary.clone()))
+                                        .into_any_element()
                                 } else {
                                     div()
                                         .min_w_0()
@@ -1153,6 +1266,8 @@ pub fn render_room_chat_pane(
                 )
             },
         )
+        // Compact non-intrusive active-call banner when viewing a room with an ongoing call you haven't joined
+        .when_some(active_call_banner_el, |pane, banner| pane.child(banner))
         // Compact audio-only Call Bar (Layout A when audio-only call is active in this room)
         .when_some(compact_audio_bar_el, |pane, bar| pane.child(bar))
         .child({
