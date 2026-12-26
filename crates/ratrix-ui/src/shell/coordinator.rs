@@ -188,6 +188,7 @@ pub(super) fn should_mount_initial_main_viewport(
     stage_visible: bool,
     active_video_stream: Option<&(String, String)>,
     popped_out_stream_key: Option<&(String, String)>,
+    local_preview_watching: bool,
 ) -> bool {
     if !stage_visible {
         return false;
@@ -195,8 +196,10 @@ pub(super) fn should_mount_initial_main_viewport(
     let Some(key) = active_video_stream else {
         return false;
     };
-    !is_local_preview_stream_key(key)
-        && !should_show_popout_placeholder(Some(key), popped_out_stream_key)
+    if is_local_preview_stream_key(key) && !local_preview_watching {
+        return false;
+    }
+    !should_show_popout_placeholder(Some(key), popped_out_stream_key)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,6 +314,7 @@ pub(super) struct ForegroundCoordinator {
     pub(super) latest_mic_meter: UiMicMeter,
     pub(super) screenshare_audio_warning: ScreenshareAudioWarningState,
     pub(super) attached_video_streams: BTreeMap<(String, String), UiVideoFrameReceiver>,
+    pub(super) local_preview_watching: bool,
     pub(super) outgoing_ringing_room_id: Option<String>,
     pub(super) active_ringtone: Option<RingtoneKind>,
     pub(super) active_window: Option<WindowHandle<RatrixShell>>,
@@ -1032,6 +1036,7 @@ pub(super) fn open_or_focus_main_window(cx: &mut App, mut activation_token: Opti
             initial_rtc_state,
             initial_mic_meter,
             initial_video_streams,
+            initial_local_preview_watching,
             initial_popped_out_stream_key,
             preferred_active_video_stream,
             initial_settings_tab,
@@ -1059,6 +1064,7 @@ pub(super) fn open_or_focus_main_window(cx: &mut App, mut activation_token: Opti
                 },
                 coord.latest_mic_meter,
                 coord.attached_video_streams.clone(),
+                coord.local_preview_watching,
                 coord.popped_out_stream_key.clone(),
                 coord.preferred_active_video_stream.take(),
                 coord.initial_settings_tab.take(),
@@ -1084,6 +1090,7 @@ pub(super) fn open_or_focus_main_window(cx: &mut App, mut activation_token: Opti
                 initial_rtc_state,
                 initial_mic_meter,
                 &initial_video_streams,
+                initial_local_preview_watching,
                 initial_popped_out_stream_key,
                 preferred_active_video_stream,
                 ui_bridge,
@@ -1393,6 +1400,7 @@ pub fn run_app_with_updater(
             latest_mic_meter: options.initial_mic_meter,
             screenshare_audio_warning: ScreenshareAudioWarningState::default(),
             attached_video_streams: options.initial_video_streams,
+            local_preview_watching: true,
             outgoing_ringing_room_id: None,
             active_ringtone: None,
             active_window: None,
@@ -1739,12 +1747,14 @@ pub fn run_app_with_updater(
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
                                 if call_inactive {
                                     coord.attached_video_streams.clear();
+                                    coord.local_preview_watching = true;
                                     coord.viewport_aggregator.clear();
                                     coord.viewport_debounce_task = None;
                                 } else if next_rtc.active_screenshare.is_none() {
                                     coord
                                         .attached_video_streams
                                         .remove(&local_preview_stream_key());
+                                    coord.local_preview_watching = true;
                                 }
                                 coord.latest_rtc_state = Arc::clone(&next_rtc);
                                 coord.latest_telemetry = None;
@@ -1879,6 +1889,7 @@ pub fn run_app_with_updater(
                             let active_window = {
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
                                 coord.attached_video_streams.insert(key, frames.clone());
+                                coord.local_preview_watching = true;
                                 coord.maybe_emit_perf_state();
                                 coord.active_window
                             };
@@ -1895,6 +1906,7 @@ pub fn run_app_with_updater(
                             let (active_window, fallback) = {
                                 let coord = cx.global_mut::<ForegroundCoordinator>();
                                 coord.attached_video_streams.remove(&key);
+                                coord.local_preview_watching = true;
                                 let fb = coord
                                     .attached_video_streams
                                     .iter()

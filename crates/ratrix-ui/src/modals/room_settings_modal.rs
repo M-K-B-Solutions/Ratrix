@@ -1176,6 +1176,8 @@ pub fn render_room_settings_modal(
                             &room_id,
                             members_snapshot.as_ref(),
                             own_user_id.as_deref(),
+                            shell.state().loading_members_room_id.as_deref()
+                                == Some(room_id.as_str()),
                             cx,
                         ))
                         .into_any_element(),
@@ -1986,6 +1988,7 @@ fn render_warning_banner(msg: String) -> AnyElement {
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .font_family(typography::FONT_UI_SANS)
                 .text_size(px(typography::TEXT_2XS))
                 .text_color(mono_rgb(palette::TEXT_PRIMARY))
@@ -2009,6 +2012,7 @@ fn render_danger_banner(msg: String) -> AnyElement {
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .font_family(typography::FONT_TABULAR_MONO)
                 .text_size(px(typography::TEXT_2XS))
                 .text_color(mono_rgb(palette::PURE_WHITE))
@@ -2400,6 +2404,7 @@ fn render_permissions_and_bans_section(
     room_id: &str,
     members_snapshot: Option<&RoomMembersSnapshot>,
     own_user_id: Option<&str>,
+    is_members_busy: bool,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let rid_refresh = room_id.to_owned();
@@ -2488,19 +2493,36 @@ fn render_permissions_and_bans_section(
                         ),
                 )
                 .when(can_unban, |row| {
-                    row.child(
-                        mono_framed_action_button(
-                            SharedString::from(format!("room-settings-unban-{idx}")),
-                            "[UNBAN]",
+                    if is_members_busy {
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("room-settings-unban-{idx}")))
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_MICRO))
+                                .border_1()
+                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child("[UNBAN...]"),
                         )
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.dispatch(CoreCommand::UnbanUser {
-                                room_id: rid.clone(),
-                                user_id: uid.clone(),
-                                reason: None,
-                            });
-                        })),
-                    )
+                    } else {
+                        row.child(
+                            mono_framed_action_button(
+                                SharedString::from(format!("room-settings-unban-{idx}")),
+                                "[UNBAN]",
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, _| {
+                                    this.dispatch(CoreCommand::UnbanUser {
+                                        room_id: rid.clone(),
+                                        user_id: uid.clone(),
+                                        reason: None,
+                                    });
+                                },
+                            )),
+                        )
+                    }
                 })
                 .into_any_element()
         })
@@ -2510,8 +2532,12 @@ fn render_permissions_and_bans_section(
         .flex()
         .flex_col()
         .gap(px(spacing::SPACE_2))
-        .child(mono_section_overline("PERMISSIONS & BANNED USERS"))
+        .child(mono_section_overline("PERMISSIONS"))
         .child(render_readonly_field_box(&summary))
+        .child(mono_section_overline(format!(
+            "BANNED USERS ({})",
+            snap.banned_members.len()
+        )))
         .when(banned_rows.is_empty(), |col| {
             col.child(
                 div()

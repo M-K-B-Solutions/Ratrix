@@ -3290,7 +3290,7 @@ fn render_space_banned_section(
         .iter()
         .enumerate()
         .map(|(idx, banned): (usize, &BannedMemberItem)| {
-            let can_unban = snap.can_unban(own_user_id, banned) && !busy;
+            let can_unban = snap.can_unban(own_user_id, banned);
             let uid = banned.user_id.clone();
             let name = banned.display_name.clone();
             let sub = match banned.reason.as_deref() {
@@ -3332,23 +3332,40 @@ fn render_space_banned_section(
                         ),
                 )
                 .when(can_unban, |row| {
-                    row.child(
-                        mono_framed_action_button(
-                            SharedString::from(format!("space-unban-btn-{idx}")),
-                            "[UNBAN]",
+                    if busy {
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("space-unban-btn-{idx}")))
+                                .px(px(spacing::SPACE_2))
+                                .py(px(spacing::SPACE_MICRO))
+                                .border_1()
+                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child("[UNBAN...]"),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.space_settings_form.logic.pending_member_action =
-                                Some(PendingSpaceMemberAction::Moderate {
-                                    user_id: uid.clone(),
-                                    display_name: name.clone(),
-                                    action: SpaceModerationAction::Unban,
-                                    is_invited: false,
-                                    also_remove_recent_messages: false,
-                                });
-                            cx.notify();
-                        })),
-                    )
+                    } else {
+                        row.child(
+                            mono_framed_action_button(
+                                SharedString::from(format!("space-unban-btn-{idx}")),
+                                "[UNBAN]",
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.space_settings_form.logic.pending_member_action =
+                                        Some(PendingSpaceMemberAction::Moderate {
+                                            user_id: uid.clone(),
+                                            display_name: name.clone(),
+                                            action: SpaceModerationAction::Unban,
+                                            is_invited: false,
+                                            also_remove_recent_messages: false,
+                                        });
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    }
                 })
                 .into_any_element()
         })
@@ -3359,7 +3376,7 @@ fn render_space_banned_section(
         .flex_col()
         .gap(px(spacing::SPACE_1))
         .child(mono_section_overline(format!(
-            "BANNED USERS — {}",
+            "BANNED ({})",
             snap.banned_members.len()
         )))
         .child(
@@ -3699,6 +3716,7 @@ fn render_security_tab(
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .font_family(typography::FONT_UI_SANS)
                                 .text_size(px(typography::TEXT_2XS))
                                 .text_color(mono_rgb(palette::TEXT_PRIMARY))

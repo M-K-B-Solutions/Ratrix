@@ -289,6 +289,7 @@ impl RatrixShell {
         initial_rtc_state: Arc<UiRtcState>,
         initial_mic_meter: UiMicMeter,
         initial_video_streams: &BTreeMap<(String, String), UiVideoFrameReceiver>,
+        initial_local_preview_watching: bool,
         initial_popped_out_stream_key: Option<(String, String)>,
         preferred_active_video_stream: Option<(String, String)>,
         bridge: UiBridge,
@@ -1168,13 +1169,15 @@ impl RatrixShell {
             initial_stage_visible,
             active_video_stream.as_ref(),
             initial_popped_out_stream_key.as_ref(),
+            initial_local_preview_watching,
         ) {
             if let Some(key) = active_video_stream.as_ref() {
                 if let Some(rx) = initial_video_streams.get(key) {
                     video_viewport.update(cx, |vp, cx| {
                         vp.attach_stream(key.clone(), rx.clone(), Some(window), cx);
                     });
-                    report_main_viewport_visibility(Some(key.clone()), true, cx);
+                    let remote_key = (!is_local_preview_stream_key(key)).then(|| key.clone());
+                    report_main_viewport_visibility(remote_key.clone(), remote_key.is_some(), cx);
                 }
             }
         } else {
@@ -1217,14 +1220,20 @@ impl RatrixShell {
         let local_key = local_preview_stream_key();
         let mut local_preview = LocalPreviewUiState {
             attached: initial_video_streams.contains_key(&local_key),
+            watching: initial_local_preview_watching,
             ..Default::default()
         };
         if local_preview.attached {
+            let active_is_local = active_video_stream
+                .as_ref()
+                .is_some_and(is_local_preview_stream_key);
+            let local_popped_out = crate::views::stream_popout::should_show_popout_placeholder(
+                active_video_stream.as_ref(),
+                initial_popped_out_stream_key.as_ref(),
+            );
             let preview_enabled = local_preview.effective_backend_enabled(
-                active_video_stream
-                    .as_ref()
-                    .is_some_and(is_local_preview_stream_key),
-                initial_stage_visible,
+                active_is_local,
+                initial_stage_visible && !local_popped_out,
             );
             local_preview.last_dispatched_enabled = Some(preview_enabled);
             rtc_bridge.send(RtcViewCommand::SetLocalScreensharePreviewEnabled(

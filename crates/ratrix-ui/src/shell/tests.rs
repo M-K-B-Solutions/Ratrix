@@ -1480,22 +1480,120 @@ fn reopening_main_window_with_active_popout_preserves_popout_key_without_double_
     assert!(!should_mount_initial_main_viewport(
         true,
         selected.as_ref(),
-        Some(&popped_key)
+        Some(&popped_key),
+        true,
     ));
 
     // Selecting a different non-popped stream or docking back mounts the viewport normally.
     assert!(should_mount_initial_main_viewport(
         true,
         Some(&other_key),
-        Some(&popped_key)
+        Some(&popped_key),
+        true,
     ));
     let docked = select_initial_active_video_stream(&streams, Some(&other_key), None);
     assert_eq!(docked.as_ref(), Some(&other_key));
     assert!(should_mount_initial_main_viewport(
         true,
         docked.as_ref(),
-        None
+        None,
+        true,
     ));
+}
+
+#[test]
+fn local_screenshare_preview_restores_across_close_to_tray_cycles_and_respects_watching_preference()
+{
+    use std::collections::BTreeMap;
+
+    use crate::rtc_bridge::{
+        create_ui_video_slot, local_preview_stream_key, UiPixelFormat, UiVideoFrame,
+    };
+
+    use super::{
+        select_initial_active_video_stream, should_mount_initial_main_viewport, LocalPreviewUiState,
+    };
+
+    let local_key = local_preview_stream_key();
+    let (tx, coord_rx) = create_ui_video_slot();
+    let mut attached_streams = BTreeMap::new();
+    attached_streams.insert(local_key.clone(), coord_rx);
+
+    // 1. Reopening from tray with local screenshare active and watching=true mounts VideoViewport
+    //    and re-enables backend preview emission.
+    let selected = select_initial_active_video_stream(&attached_streams, None, None);
+    assert_eq!(selected.as_ref(), Some(&local_key));
+    assert!(should_mount_initial_main_viewport(
+        true,
+        selected.as_ref(),
+        None,
+        true,
+    ));
+    let preview_state_watching = LocalPreviewUiState {
+        attached: true,
+        watching: true,
+        ..Default::default()
+    };
+    assert!(preview_state_watching.effective_backend_enabled(true, true));
+
+    // 2. Reopening from tray when user hid local preview (watching=false) skips viewport mount
+    //    and keeps backend preview emission disabled.
+    assert!(!should_mount_initial_main_viewport(
+        true,
+        selected.as_ref(),
+        None,
+        false,
+    ));
+    let preview_state_hidden = LocalPreviewUiState {
+        attached: true,
+        watching: false,
+        ..Default::default()
+    };
+    assert!(!preview_state_hidden.effective_backend_enabled(true, true));
+
+    // 3. Reopening with Call Stage hidden or stream popped out skips main viewport mount.
+    assert!(!should_mount_initial_main_viewport(
+        false,
+        selected.as_ref(),
+        None,
+        true,
+    ));
+    assert!(!should_mount_initial_main_viewport(
+        true,
+        selected.as_ref(),
+        Some(&local_key),
+        true,
+    ));
+
+    // 4. Rapid close-to-tray -> reopen cycles: dropping old VideoViewport's cloned receiver and
+    //    clearing pending frames on tray hide never closes the coordinator's shared slot; a newly
+    //    mounted VideoViewport clone receives subsequent frames immediately.
+    let make_frame = |ts_us: u64| {
+        UiVideoFrame::new(
+            UiPixelFormat::Bgra,
+            4,
+            4,
+            [16, 0, 0],
+            vec![0xFFu8; 4 * 4 * 4],
+            ts_us,
+        )
+        .expect("valid 4x4 BGRA frame")
+    };
+    for cycle in 0..3u64 {
+        let vp_rx = attached_streams
+            .get(&local_key)
+            .expect("coordinator retains local preview slot")
+            .clone();
+        tx.send_latest(make_frame(100 + cycle))
+            .expect("slot remains open across tray cycles");
+        assert_eq!(
+            vp_rx.take_latest().map(|f| f.timestamp_us()),
+            Some(100 + cycle)
+        );
+        // Simulate close-to-tray teardown: viewport drops its receiver and backend clears pending.
+        drop(vp_rx);
+        tx.clear_pending();
+    }
 }
 
 #[test]

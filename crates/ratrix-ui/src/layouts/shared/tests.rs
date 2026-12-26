@@ -574,7 +574,7 @@ fn discord_style_call_presence_projects_unjoined_joined_space_and_chat_banner_ac
         views::{
             call_stage::{
                 cap_sidebar_call_participants, collect_room_call_participants,
-                resolve_chat_pane_active_call_banner, space_active_call_count,
+                effective_room_call_count, resolve_chat_pane_active_call_banner,
                 SIDEBAR_CALL_PARTICIPANT_CAP,
             },
             participant_mixer::sidebar_participant_status_badges,
@@ -719,15 +719,14 @@ fn discord_style_call_presence_projects_unjoined_joined_space_and_chat_banner_ac
     assert_eq!(voice_unjoined[1].display_name, "bob");
     assert!(!voice_unjoined[1].display_name.starts_with('@'));
 
-    // Space rail aggregates both !voice:hs (2) + !general:hs (2) = 4 across !space-eng:hs.
-    let eng_space = state
-        .spaces
-        .iter()
-        .find(|s| s.id == "!space-eng:hs")
-        .unwrap();
+    // Channel-level call counts stay intact for voice and text rooms (Space tiles show no call badges).
     assert_eq!(
-        space_active_call_count(eng_space, &state, &idle_rtc, now),
-        4
+        effective_room_call_count("!voice:hs", &state, &idle_rtc, now),
+        2
+    );
+    assert_eq!(
+        effective_room_call_count("!general:hs", &state, &idle_rtc, now),
+        2
     );
 
     // Chat-pane active-call banner appears in text room !general:hs before joining.

@@ -13,7 +13,7 @@ use ratrix_core::{
     state::current_unix_ms, CoreCommand, RoomItem, RoomJoinRuleMode, RoomKind,
     RoomNotificationMode, SpaceChildPreview, SpaceItem, SYNTHETIC_DM_SPACE_ID,
 };
-use ratrix_theme::{palette, semantic, spacing, typography};
+use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
     composer_state::should_show_room_draft_badge,
@@ -25,14 +25,9 @@ use crate::{
         render_sidebar_section, CallUiVisibility,
     },
     shell::RatrixShell,
-    style::{
-        mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb, mono_toggle_button,
-        semantic_rgb,
-    },
+    style::{mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb, mono_toggle_button},
     timeline_state::derive_monogram_initials,
-    views::call_stage::{
-        collect_room_call_participants, space_active_call_count, CallParticipantBadge,
-    },
+    views::call_stage::{collect_room_call_participants, CallParticipantBadge},
 };
 
 pub fn render_layout_a(
@@ -64,7 +59,6 @@ pub fn render_layout_a(
         is_synthetic_dm_bucket: bool,
         is_active: bool,
         has_attention: bool,
-        active_call_count: usize,
         avatar_url: Option<String>,
     }
 
@@ -83,7 +77,6 @@ pub fn render_layout_a(
                                     && state.room_notification_mode_for(&r.id)
                                         != RoomNotificationMode::Muted))
                     });
-                let active_call_count = space_active_call_count(space, &state, &rtc, now_ms);
                 let avatar_url = if space.is_synthetic_dm_bucket {
                     None
                 } else {
@@ -95,7 +88,6 @@ pub fn render_layout_a(
                     is_synthetic_dm_bucket: space.is_synthetic_dm_bucket,
                     is_active,
                     has_attention,
-                    active_call_count,
                     avatar_url,
                 }
             })
@@ -110,7 +102,6 @@ pub fn render_layout_a(
         is_synthetic_dm_bucket,
         is_active,
         has_attention,
-        active_call_count,
         avatar_url,
     } in space_specs
     {
@@ -173,17 +164,11 @@ pub fn render_layout_a(
                 el.border_2().border_color(mono_rgb(border_col))
             })
             .when(!is_active, |el| {
-                el.border_1()
-                    .border_color(if active_call_count > 0 {
-                        semantic_rgb(semantic::OK_BORDER)
-                    } else {
-                        mono_rgb(border_col)
-                    })
-                    .hover(|s| {
-                        s.bg(mono_rgb(palette::BG_HOVER))
-                            .text_color(mono_rgb(palette::PURE_WHITE))
-                            .border_color(mono_rgb(palette::BORDER_STRONG))
-                    })
+                el.border_1().border_color(mono_rgb(border_col)).hover(|s| {
+                    s.bg(mono_rgb(palette::BG_HOVER))
+                        .text_color(mono_rgb(palette::PURE_WHITE))
+                        .border_color(mono_rgb(palette::BORDER_STRONG))
+                })
             })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.dispatch(CoreCommand::SelectSpace(click_space_id.clone()));
@@ -226,27 +211,6 @@ pub fn render_layout_a(
                     )
                 },
             )
-            .when(active_call_count > 0, |tile| {
-                tile.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "layout-a-space-call-{space_id}"
-                        )))
-                        .absolute()
-                        .bottom(px(-4.0))
-                        .right(px(-4.0))
-                        .px(px(3.0))
-                        .bg(semantic_rgb(semantic::OK_BG))
-                        .border_1()
-                        .border_color(semantic_rgb(semantic::OK_BORDER))
-                        .text_color(semantic_rgb(semantic::OK_FG))
-                        .font_family(typography::FONT_TABULAR_MONO)
-                        .text_size(px(typography::TEXT_2XS))
-                        .line_height(px(11.0))
-                        .font_weight(FontWeight::BOLD)
-                        .child(SharedString::from(format!("●{active_call_count}"))),
-                )
-            })
             .into_any_element();
 
         if is_synthetic_dm_bucket {

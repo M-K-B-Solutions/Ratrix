@@ -14,7 +14,7 @@ use ratrix_core::{
     state::current_unix_ms, CoreCommand, RoomItem, RoomKind, RoomNotificationMode,
     SYNTHETIC_DM_SPACE_ID,
 };
-use ratrix_theme::{palette, semantic, spacing, typography};
+use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
     composer_state::should_show_room_draft_badge,
@@ -35,11 +35,9 @@ use crate::{
     },
     rtc_bridge::UiCallConnectionState,
     shell::RatrixShell,
-    style::{mono_avatar_tile, mono_rgb, mono_toggle_button, semantic_rgb},
+    style::{mono_avatar_tile, mono_rgb, mono_toggle_button},
     timeline_state::derive_monogram_initials,
-    views::call_stage::{
-        collect_room_call_participants, render_call_stage, space_active_call_count,
-    },
+    views::call_stage::{collect_room_call_participants, render_call_stage},
 };
 
 /// Returns `true` when Layout B should display the central Call Stage + collapsible drawer split,
@@ -83,38 +81,18 @@ pub fn render_layout_b(
     let direct_invite_count = count_direct_pending_invites(&state.pending_invites);
     let render_compact_space = |space: &ratrix_core::SpaceItem| -> AnyElement {
         let is_active = space.id == active_space_id;
-        let active_call_count = space_active_call_count(space, &state, &rtc, now_ms);
         let space_id = space.id.clone();
         let label = if space.is_synthetic_dm_bucket && direct_invite_count > 0 {
             format!("{} [{direct_invite_count}]", space.code)
         } else {
             space.code.clone()
         };
-        let mut btn = mono_toggle_button(
+        mono_toggle_button(
             SharedString::from(format!("layout-b-space-{}", space.id)),
             label,
             is_active,
-        );
-        if active_call_count > 0 {
-            btn = btn
-                .when(!is_active, |el| {
-                    el.border_color(semantic_rgb(semantic::OK_BORDER))
-                })
-                .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "layout-b-space-call-{}",
-                            space.id
-                        )))
-                        .ml(px(3.0))
-                        .font_family(typography::FONT_TABULAR_MONO)
-                        .text_size(px(typography::TEXT_2XS))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(semantic_rgb(semantic::OK_FG))
-                        .child(SharedString::from(format!("●{active_call_count}"))),
-                );
-        }
-        btn.on_click(cx.listener(move |this, _, _, _| {
+        )
+        .on_click(cx.listener(move |this, _, _, _| {
             this.dispatch(CoreCommand::SelectSpace(space_id.clone()));
         }))
         .into_any_element()

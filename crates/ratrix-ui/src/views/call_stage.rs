@@ -6,7 +6,7 @@ use gpui::{
     div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent,
     SharedString, Window,
 };
-use ratrix_core::{mxid_localpart, AppState, LayoutMode, RoomItem, SpaceItem};
+use ratrix_core::{mxid_localpart, AppState, LayoutMode, RoomItem};
 use ratrix_theme::{borders, palette, semantic, spacing, typography};
 
 use crate::{
@@ -729,36 +729,6 @@ pub fn effective_room_call_count(
         return merged.len();
     }
     state.active_call_member_count_at(room_id, now_ms)
-}
-
-/// Computes the total active call participant count across all joined child rooms of `space`
-/// (including both MatrixRTC signaling and an active local `rtc` call).
-pub fn space_active_call_count(
-    space: &SpaceItem,
-    state: &AppState,
-    rtc: &UiRtcState,
-    now_ms: u64,
-) -> usize {
-    let mut seen_rooms: HashSet<&str> = HashSet::new();
-    let mut total = 0usize;
-    for child_id in &space.child_room_ids {
-        if let Some(room) = state
-            .rooms
-            .iter()
-            .find(|r| &r.id == child_id && !r.is_invited)
-        {
-            if seen_rooms.insert(room.id.as_str()) {
-                total =
-                    total.saturating_add(effective_room_call_count(&room.id, state, rtc, now_ms));
-            }
-        }
-    }
-    for room in state.rooms.iter() {
-        if !room.is_invited && room.space_id == space.id && seen_rooms.insert(room.id.as_str()) {
-            total = total.saturating_add(effective_room_call_count(&room.id, state, rtc, now_ms));
-        }
-    }
-    total
 }
 
 /// Projection for the compact non-intrusive active-call banner at the top of the chat pane

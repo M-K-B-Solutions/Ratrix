@@ -583,6 +583,7 @@ pub fn render_members_panel(
                             snap_ref,
                             &active_room_id,
                             own_user_id.as_deref(),
+                            is_loading,
                             cx,
                         ));
                     }
@@ -925,10 +926,11 @@ fn render_banned_section(
     snap: &RoomMembersSnapshot,
     room_id: &str,
     own_user_id: Option<&str>,
+    is_busy: bool,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let mut section = div().flex().flex_col().gap(px(spacing::SPACE_1)).child(
-        mono_section_overline(format!("BANNED — {}", snap.banned_members.len()))
+        mono_section_overline(format!("BANNED ({})", snap.banned_members.len()))
             .px(px(spacing::SPACE_1)),
     );
 
@@ -936,11 +938,7 @@ fn render_banned_section(
         let can_unban = snap.can_unban(own_user_id, banned);
         let rid = room_id.to_owned();
         let uid = banned.user_id.clone();
-        let sub = banned
-            .reason
-            .as_deref()
-            .unwrap_or_else(|| extract_mxid_localpart(&banned.user_id))
-            .to_owned();
+        let reason_line = banned.reason.as_deref().map(|r| format!("Reason: {r}"));
         section = section.child(
             div()
                 .id(SharedString::from(format!("member-banned-row-{ix}")))
@@ -975,24 +973,52 @@ fn render_banned_section(
                                 .font_family(typography::FONT_TABULAR_MONO)
                                 .text_size(px(typography::TEXT_2XS))
                                 .text_color(mono_rgb(palette::TEXT_MUTED))
-                                .child(SharedString::from(sub)),
-                        ),
+                                .child(SharedString::from(banned.user_id.clone())),
+                        )
+                        .when_some(reason_line, |col, reason| {
+                            col.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(typography::FONT_TABULAR_MONO)
+                                    .text_size(px(typography::TEXT_2XS))
+                                    .text_color(mono_rgb(palette::TEXT_MUTED))
+                                    .child(SharedString::from(reason)),
+                            )
+                        }),
                 )
                 .when(can_unban, |row| {
-                    row.child(
-                        mono_framed_action_button(
-                            SharedString::from(format!("member-unban-btn-{ix}")),
-                            "UNBAN",
+                    if is_busy {
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("member-unban-btn-{ix}")))
+                                .px(px(spacing::SPACE_1))
+                                .py(px(spacing::SPACE_MICRO))
+                                .border_1()
+                                .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::TEXT_MUTED))
+                                .child("[UNBAN...]"),
                         )
-                        .px(px(spacing::SPACE_1))
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.dispatch(CoreCommand::UnbanUser {
-                                room_id: rid.clone(),
-                                user_id: uid.clone(),
-                                reason: None,
-                            });
-                        })),
-                    )
+                    } else {
+                        row.child(
+                            mono_framed_action_button(
+                                SharedString::from(format!("member-unban-btn-{ix}")),
+                                "[UNBAN]",
+                            )
+                            .px(px(spacing::SPACE_1))
+                            .on_click(cx.listener(
+                                move |this, _, _, _| {
+                                    this.dispatch(CoreCommand::UnbanUser {
+                                        room_id: rid.clone(),
+                                        user_id: uid.clone(),
+                                        reason: None,
+                                    });
+                                },
+                            )),
+                        )
+                    }
                 }),
         );
     }
@@ -2056,5 +2082,49 @@ mod tests {
         assert!(p2.can_approve);
         assert!(p2.can_deny);
         assert!(p2.can_ban);
+    }
+
+    #[test]
+    fn banned_members_permission_gating_and_grouping_with_active_members() {
+        use ratrix_core::BannedMemberItem;
+
+        let banned_user = BannedMemberItem {
+            user_id: "@spammer:m.org".to_owned(),
+            display_name: "Spammer".to_owned(),
+            avatar_url: None,
+            reason: Some("Repeated spam".to_owned()),
+            power_level: 0,
+        };
+        let joined_member = RoomMemberItem {
+            user_id: "@alice:m.org".to_owned(),
+            display_name: "Alice".to_owned(),
+            avatar_url: None,
+            membership: RoomMemberMembership::Joined,
+            power_level: 50,
+            role: RoomMemberRole::Moderator,
+        };
+
+        let mod_snap = RoomMembersSnapshot {
+            members: vec![joined_member.clone()],
+            banned_members: vec![banned_user.clone()],
+            local_power_level: 50,
+            ban_level: 50,
+            kick_level: 50,
+            ..Default::default()
+        };
+        let grouped = group_room_members(&mod_snap.members);
+        assert_eq!(grouped.moderators.len(), 1);
+        assert_eq!(mod_snap.banned_members.len(), 1);
+        assert!(mod_snap.can_unban(Some("@alice:m.org"), &banned_user));
+
+        let regular_snap = RoomMembersSnapshot {
+            members: vec![joined_member],
+            banned_members: vec![banned_user.clone()],
+            local_power_level: 0,
+            ban_level: 50,
+            kick_level: 50,
+            ..Default::default()
+        };
+        assert!(!regular_snap.can_unban(Some("@regular:m.org"), &banned_user));
     }
 }

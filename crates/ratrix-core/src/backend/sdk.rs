@@ -8152,13 +8152,15 @@ fn register_client_handlers(
                     let membership_changed = prev_membership != Some(&ev.content.membership);
                     let touches_knock = ev.content.membership == MembershipState::Knock
                         || prev_membership == Some(&MembershipState::Knock);
+                    let touches_ban = ev.content.membership == MembershipState::Ban
+                        || prev_membership == Some(&MembershipState::Ban);
 
                     if room.is_space() {
                         if is_own_member && (membership_changed || touches_knock) {
                             notify_topology_refresh(&maps);
                         }
                         if room.state() == RoomState::Joined
-                            && (membership_changed || touches_knock)
+                            && (membership_changed || touches_knock || touches_ban)
                         {
                             let client_bg = client.clone();
                             let room_bg = room.clone();
@@ -8201,7 +8203,9 @@ fn register_client_handlers(
                     if should_refresh || (is_own_member && touches_knock) {
                         notify_topology_refresh(&maps);
                     }
-                    if room.state() == RoomState::Joined && (membership_changed || touches_knock) {
+                    if room.state() == RoomState::Joined
+                        && (membership_changed || touches_knock || touches_ban)
+                    {
                         let client_bg = client.clone();
                         let room_bg = room.clone();
                         let evt_bg = evt_tx.clone();
@@ -12306,10 +12310,19 @@ async fn build_room_members_snapshot_inner(
             .map_err(|e| BackendError::Protocol(e.to_string()))?
     };
 
-    let raw_banned = room
-        .members_no_sync(RoomMemberships::BAN)
-        .await
-        .unwrap_or_default();
+    let raw_banned = if sync_from_server {
+        match room.members(RoomMemberships::BAN).await {
+            Ok(banned) => banned,
+            Err(_) => room
+                .members_no_sync(RoomMemberships::BAN)
+                .await
+                .unwrap_or_default(),
+        }
+    } else {
+        room.members_no_sync(RoomMemberships::BAN)
+            .await
+            .unwrap_or_default()
+    };
     let raw_knocked = room
         .members_no_sync(RoomMemberships::KNOCK)
         .await

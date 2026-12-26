@@ -2800,19 +2800,26 @@ impl AppState {
                 room_id,
                 user_id,
                 reason,
-            } => self.reduce_moderation_command(
-                "unban_user",
-                "You cannot unban yourself.",
-                "Unbanning user...",
-                room_id,
-                user_id,
-                reason,
-                |room_id, user_id, reason| BackendEffect::UnbanUser {
+            } => {
+                let target_room = room_id.trim().to_owned();
+                let outcome = self.reduce_moderation_command(
+                    "unban_user",
+                    "You cannot unban yourself.",
+                    "Unbanning user...",
                     room_id,
                     user_id,
                     reason,
-                },
-            ),
+                    |room_id, user_id, reason| BackendEffect::UnbanUser {
+                        room_id,
+                        user_id,
+                        reason,
+                    },
+                );
+                if !outcome.effects.is_empty() && !target_room.is_empty() {
+                    self.loading_members_room_id = Some(target_room);
+                }
+                outcome
+            }
             CoreCommand::SetUserPowerLevel {
                 room_id,
                 user_id,
@@ -11488,6 +11495,95 @@ mod tests {
         state.reduce_backend_event(BackendEvent::LoggedOut);
         assert!(state.room_members.is_empty());
         assert!(state.loading_members_room_id.is_none());
+    }
+
+    #[test]
+    fn unban_user_tracks_busy_state_and_live_refresh_clears_banned_entry() {
+        use crate::{BannedMemberItem, RoomMembersSnapshot};
+
+        let mut state = AppState::empty_logged_out();
+        state.auth = AuthState::LoggedIn(SessionMeta {
+            user_id: "@admin:matrix.org".to_owned(),
+            homeserver_url: "https://matrix.org".to_owned(),
+            device_id: "DEV".to_owned(),
+            cross_signing_ready: true,
+        });
+
+        let banned_bob = BannedMemberItem {
+            user_id: "@bob:matrix.org".to_owned(),
+            display_name: "Bob".to_owned(),
+            avatar_url: None,
+            reason: Some("Spam".to_owned()),
+            power_level: 0,
+        };
+        let initial_snap = RoomMembersSnapshot {
+            banned_members: vec![banned_bob],
+            local_power_level: 100,
+            ban_level: 50,
+            ..RoomMembersSnapshot::default()
+        };
+        state.reduce_backend_event(BackendEvent::RoomMembersUpdated {
+            room_id: "!r1:matrix.org".to_owned(),
+            snapshot: initial_snap,
+        });
+        assert_eq!(
+            state
+                .room_members_for("!r1:matrix.org")
+                .unwrap()
+                .banned_members
+                .len(),
+            1
+        );
+
+        // Dispatching UnbanUser marks loading_members_room_id busy and emits BackendEffect::UnbanUser.
+        let out = state.reduce_command(CoreCommand::UnbanUser {
+            room_id: "!r1:matrix.org".to_owned(),
+            user_id: "@bob:matrix.org".to_owned(),
+            reason: None,
+        });
+        assert_eq!(
+            state.loading_members_room_id.as_deref(),
+            Some("!r1:matrix.org")
+        );
+        assert!(out.effects.iter().any(|e| matches!(
+            e,
+            BackendEffect::UnbanUser { room_id, user_id, .. }
+            if room_id == "!r1:matrix.org" && user_id == "@bob:matrix.org"
+        )));
+
+        // Error clears busy state and records room_settings_last_error.
+        state.reduce_backend_event(BackendEvent::Error {
+            scope: "unban_user".to_owned(),
+            message: "M_FORBIDDEN".to_owned(),
+        });
+        assert!(state.loading_members_room_id.is_none());
+        assert!(state.room_settings_last_error.is_some());
+
+        // Retry succeeds: live RoomMembersUpdated removes banned user and clears busy state.
+        let _ = state.reduce_command(CoreCommand::UnbanUser {
+            room_id: "!r1:matrix.org".to_owned(),
+            user_id: "@bob:matrix.org".to_owned(),
+            reason: None,
+        });
+        assert_eq!(
+            state.loading_members_room_id.as_deref(),
+            Some("!r1:matrix.org")
+        );
+        state.reduce_backend_event(BackendEvent::RoomMembersUpdated {
+            room_id: "!r1:matrix.org".to_owned(),
+            snapshot: RoomMembersSnapshot {
+                banned_members: Vec::new(),
+                local_power_level: 100,
+                ban_level: 50,
+                ..RoomMembersSnapshot::default()
+            },
+        });
+        assert!(state.loading_members_room_id.is_none());
+        assert!(state
+            .room_members_for("!r1:matrix.org")
+            .unwrap()
+            .banned_members
+            .is_empty());
     }
 
     #[test]

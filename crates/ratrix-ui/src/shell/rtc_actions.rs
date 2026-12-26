@@ -893,9 +893,14 @@ impl RatrixShell {
             .active_video_stream
             .as_ref()
             .is_some_and(is_local_preview_stream_key);
-        let eff = self
-            .local_preview
-            .effective_backend_enabled(active_is_local, self.is_call_stage_currently_visible());
+        let local_popped_out = crate::views::stream_popout::should_show_popout_placeholder(
+            self.active_video_stream.as_ref(),
+            self.popped_out_stream_key.as_ref(),
+        );
+        let eff = self.local_preview.effective_backend_enabled(
+            active_is_local,
+            self.is_call_stage_currently_visible() && !local_popped_out,
+        );
         if self.local_preview.last_dispatched_enabled != Some(eff) {
             self.local_preview.last_dispatched_enabled = Some(eff);
             self.dispatch_rtc(RtcViewCommand::SetLocalScreensharePreviewEnabled(eff));
@@ -1017,6 +1022,10 @@ impl RatrixShell {
     ) {
         let prev_watching = self.local_preview.watching;
         self.local_preview.set_watching(watching);
+        if cx.has_global::<ForegroundCoordinator>() {
+            cx.global_mut::<ForegroundCoordinator>()
+                .local_preview_watching = watching;
+        }
         if prev_watching != watching {
             tracing::info!(
                 watching,
@@ -1159,6 +1168,10 @@ impl RatrixShell {
             if is_local_preview_stream_key(&key) {
                 let prev_watching = self.local_preview.watching;
                 self.local_preview.set_watching(true);
+                if cx.has_global::<ForegroundCoordinator>() {
+                    cx.global_mut::<ForegroundCoordinator>()
+                        .local_preview_watching = true;
+                }
                 if !prev_watching {
                     tracing::info!(
                         watching = true,
