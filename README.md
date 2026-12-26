@@ -34,12 +34,12 @@
 
 ## What Works Today
 
-- **Encrypted Messaging & Spaces:** Matrix rooms, DMs, Spaces (with MSC1772 channel ordering), threads, replies, reactions, edits, redactions, encrypted file/image attachments, and `16 kHz` WAV voice notes via `matrix-sdk` (`vodozemac` Olm/Megolm). Uses MSC4186 Sliding Sync when supported by the homeserver (for faster warm startup), with `/sync` v2 fallback.
-- **Composer, Search & Room Management:** Per-room message drafts, `Ctrl+V` clipboard image paste, file drag-and-drop staging, `@mention` autocomplete, typing indicators, read receipts, in-room search (`Ctrl+F`), pinned messages, inline audio playback (`WAV`, `FLAC`, `Ogg Opus`, `Ogg Vorbis`, `MP3`), member list, kick/ban, and room/Space settings.
-- **Auth, Verification & Local Cache:** OAuth 2.0 / MAS browser login and username/password login, interactive SAS emoji/decimal verification, Secret Storage (4S) key backup/restore/reset, cross-signing device status, and active session management. Session state is stored in an encrypted SQLite database; private room media uses an OS-keyring-encrypted disk cache or an optional RAM-only mode.
+- **Encrypted Messaging & Spaces:** Matrix rooms, DMs, Spaces (with MSC1772 channel ordering, `restricted` join rules, live `m.space.child`/`m.space.parent` sync, and Space invites), threads, replies, reactions, edits, redactions, encrypted file/image attachments, zoomable Image Lightbox, and `16 kHz` WAV voice notes via `matrix-sdk` (`vodozemac` Olm/Megolm). Uses MSC4186 Sliding Sync when supported by the homeserver (for faster warm startup), with `/sync` v2 fallback.
+- **Composer, Search, Moderation & Security:** Per-room message drafts, `Ctrl+V` clipboard image paste, file drag-and-drop staging, `@mention` autocomplete, typing indicators, smart read receipts, in-room search (`Ctrl+F`), pinned messages, inline audio playback (`WAV`, `FLAC`, `Ogg Opus`, `Ogg Vorbis`, `MP3`), granular `m.room.power_levels` editor, PL Mute/Unmute, bulk redaction, pending invite revocation, ban/unban list (with Space cascade unban), ignore/unignore, `history_visibility`, `guest_access`, `knock`/`knock_restricted` join requests, and `m.room.server_acl` with self-lockout protection.
+- **Avatars, Auth, Verification & Local Cache:** Built-in universal avatar converter (`PNG`, `JPEG`, `WebP`, `BMP`, `ICO`, `TGA`, `PNM`, `QOI`, `SVG`, animated `GIF`/`WebP`) with live previews and `mxc://` avatar rendering across profiles, rooms, Spaces, and sidebars; OAuth 2.0 / MAS browser login and username/password login, interactive SAS emoji/decimal verification, Secret Storage (4S) key backup/restore/reset, cross-signing device status, and active session management. Session state is stored in an encrypted SQLite database; private room media uses an OS-keyring-encrypted disk cache or an optional RAM-only mode.
 - **Custom Emojis & Stickers:** MSC2545 image packs with Space inheritance, `:shortcode:` autocomplete, picker, and pack manager.
-- **MatrixRTC Voice, Screenshare & Soundboard:** Group voice and screenshare calls via MatrixRTC and LiveKit with per-participant 256-bit AES-GCM media encryption and key ratcheting on peer departure (requires homeserver MatrixRTC + LiveKit SFU / `lk-jwt-service` support). Includes PipeWire audio I/O, XDG Desktop Portal screensharing with system audio capture, per-participant/per-stream (`0%–200%`) volume mixing, `Studio / Pure` and `Balanced` voice profiles, VAD / Open Mic / Push-to-Talk, NVIDIA NVENC H.264 when proprietary NVIDIA drivers are present, software H.264/VP8/VP9 fallback, and an MSC4577 encrypted soundboard.
-- **Interface:** Monochrome dark GPUI interface with three switchable layouts (3-pane default, voice-first call stage with chat drawer, minimal command-first), `Ctrl+K` quick switcher, `F11` call-stage fullscreen, D-Bus notifications, and an optional system tray icon.
+- **MatrixRTC Voice, Screenshare, Active Call Presence & Soundboard:** Group voice and screenshare calls via MatrixRTC and LiveKit with per-participant 256-bit AES-GCM media encryption and key ratcheting on peer departure (requires homeserver MatrixRTC + LiveKit SFU / `lk-jwt-service` support), plus Discord-style active call participant lists and `[JOIN CALL]` indicators across rooms. Includes native PipeWire / WASAPI audio I/O, XDG Desktop Portal / WGC screensharing with isolated app/system audio capture, pop-out screenshare window, per-participant/per-stream (`0%–200%`) volume mixing, `Balanced` (48 kHz WebRTC AEC3 default) and `Studio / Pure` voice profiles, RNNoise + Auto-VAD / Open Mic / Push-to-Talk, runtime-loaded NVIDIA NVENC (Linux & Windows) and Windows Media Foundation H.264 hardware encoders with automatic software fallback, and an MSC4577 encrypted soundboard.
+- **Interface & Updates:** Monochrome dark GPUI interface with restrained semantic accents, three switchable layouts (3-pane default, voice-first call stage with chat drawer, minimal command-first), `Ctrl+K` quick switcher, `F11` call-stage fullscreen, D-Bus / Windows toast notifications, optional system tray icon with VRAM reclamation on close-to-tray, and a fail-closed Ed25519 + SHA-256 in-app updater (Windows Installer, Linux standalone binary, and Linux AppImage with deferred `[RESTART NOW]`).
 
 ---
 
@@ -48,7 +48,7 @@
 - **Linux first, Windows new (`x86_64` only):** Linux is the primary, most tested platform. Windows (`WGC` + `WASAPI`) support is new and has had far less real-world testing; Windows builds ship starting with `v0.4.0`. macOS is not supported.
 - **Early beta:** Expect UI and protocol edge cases, incomplete polish, and occasional regressions.
 - **Portal & PipeWire dependencies:** Screenshare and global Push-to-Talk depend on `xdg-desktop-portal` (and a compositor backend supporting `ScreenCast` / `GlobalShortcuts`) alongside PipeWire (`pipewire` + `wireplumber`).
-- **Hardware video encoding:** Currently supports **NVIDIA NVENC (H.264)** via proprietary NVIDIA drivers only. AMD/Intel GPUs and `nouveau` fall back to CPU software encoding (`OpenH264` / `libvpx`).
+- **Hardware video encoding:** Supports runtime-loaded **NVIDIA NVENC** (Linux & Windows) and **Windows Media Foundation H.264** (Intel QSV / AMD VCN on Windows), with automatic CPU software fallback (`OpenH264` / `libvpx`) when hardware encoding is unavailable or fails at runtime. Linux AMD/Intel GPUs without VA-API H.264 and `nouveau` fall back cleanly to software encoding.
 - **No legacy 1:1 Matrix VoIP:** Voice and screenshare calls require MatrixRTC (`m.call.member` + LiveKit SFU / `lk-jwt-service`); legacy `m.call.invite` 1:1 calling is not implemented.
 - **System tray availability:** Minimize-to-tray uses StatusNotifierItem and requires a desktop/compositor tray host (for example, default GNOME requires an AppIndicator extension).
 - **Not security audited:** Ratrix has not undergone a third-party cryptographic or security audit (see [SECURITY.md](SECURITY.md)).
@@ -80,17 +80,18 @@ Rough ballpark measured on a Linux (Wayland + PipeWire + NVIDIA) test machine:
 
 Works on **Arch Linux / CachyOS** and other `x86_64` Linux distributions:
 
-1. Download `ratrix-v0.4.11-x86_64-linux.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
+1. Download `ratrix-v0.4.12-x86_64-linux.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
 2. Verify the archive checksum:
    ```bash
    sha256sum -c SHA256SUMS.txt
    ```
 3. Extract and install into `~/.local/bin/ratrix`, `~/.local/share/applications/dev.ratrix.Ratrix.desktop`, and `~/.local/share/icons/hicolor/`:
    ```bash
-   tar -xzf ratrix-v0.4.11-x86_64-linux.tar.gz
-   cd ratrix-v0.4.11-x86_64-linux
+   tar -xzf ratrix-v0.4.12-x86_64-linux.tar.gz
+   cd ratrix-v0.4.12-x86_64-linux
    ./assets/linux/install.sh
    ```
+   Future updates can be downloaded, verified, and applied directly in-app from `Settings -> General` with `[RESTART NOW]`.
 4. To remove the user-local installation later:
    ```bash
    ./assets/linux/install.sh --uninstall
@@ -98,12 +99,12 @@ Works on **Arch Linux / CachyOS** and other `x86_64` Linux distributions:
 
 ### AppImage (`x86_64`)
 
-1. Download `Ratrix-v0.4.11-x86_64.AppImage` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
-2. Verify the checksum (optional), make it executable, and run it (uses your system's Vulkan/Mesa/NVIDIA, PipeWire, and ALSA libraries):
+1. Download `Ratrix-v0.4.12-x86_64.AppImage` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases).
+2. Verify the checksum (optional), make it executable, and run it (uses your system's Vulkan/Mesa/NVIDIA, PipeWire, and ALSA libraries, and supports signed in-app updates with `[RESTART NOW]`):
    ```bash
    sha256sum -c --ignore-missing SHA256SUMS.txt
-   chmod +x Ratrix-v0.4.11-x86_64.AppImage
-   ./Ratrix-v0.4.11-x86_64.AppImage
+   chmod +x Ratrix-v0.4.12-x86_64.AppImage
+   ./Ratrix-v0.4.12-x86_64.AppImage
    ```
 
 ### Ubuntu / Debian (`apt` + direct `.deb`)
@@ -122,7 +123,7 @@ EOF
 sudo apt update && sudo apt install ratrix
 ```
 
-Or download `ratrix_0.4.11_amd64.deb` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo apt install ./ratrix_0.4.11_amd64.deb`.
+Or download `ratrix_0.4.12_amd64.deb` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo apt install ./ratrix_0.4.12_amd64.deb`.
 
 ### Fedora (`dnf` + direct `.rpm`)
 
@@ -131,7 +132,7 @@ sudo dnf config-manager addrepo --from-repofile=https://m-k-b-solutions.github.i
 sudo dnf install ratrix
 ```
 
-Or download `ratrix-0.4.11-1.x86_64.rpm` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo dnf install ./ratrix-0.4.11-1.x86_64.rpm`.
+Or download `ratrix-0.4.12-1.x86_64.rpm` from [GitHub Releases](https://github.com/M-K-B-Solutions/Ratrix/releases) and run `sudo dnf install ./ratrix-0.4.12-1.x86_64.rpm`.
 
 ---
 

@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.12] - 2026-12-26
+
+Close-to-tray and post-call resource reclamation, in-app Linux standalone & AppImage updater with deferred restart, Space management overhaul, Element-parity moderation and security controls, universal avatar converter and real `mxc://` avatar rendering, and Discord-style active call presence.
+
+### Added
+- **In-App Linux Standalone & AppImage Updater (`ae1f6fa`, `6c162c1`):** Extended the fail-closed Ed25519 + streaming SHA-256 in-app updater to Linux standalone binaries and AppImages with atomic swap, rollback, automatic pruning of stale `.bak` and older staged update directories, and a zero-error deferred `[RESTART NOW]` button (`PostExitUpdateAction::RelaunchExecutable`) after `_instance_lock` release.
+- **Element-Parity Moderation & Permissions (`5c8e4b0`, `b950736`, `082cbfc`):** Added a granular `m.room.power_levels` editor in Room & Space Settings covering core thresholds, room/Space state overrides, Room v12+ creator invariants, synced `call.member` thresholds, role presets with an inline `[CUSTOM]` power-level input (preserved across sync ticks and focus), and an Announcement/Read-Only toggle; added standard Matrix PL Mute/Unmute (`events_default - 1`) with composer gating and `MUTED` badges, bulk Remove Recent Messages (`m.room.redaction`), Revoke Pending Invite, Ignore/Unignore, and a full `BANNED (N)` list + `[UNBAN]` UI (including Space cascade unban).
+- **Element-Parity Security & Privacy (`29bd027`):** Added `m.room.history_visibility`, `m.room.guest_access`, `knock` & `knock_restricted` join rules with room-version gating (`v7+` / `v10+`), a moderator Join Requests queue (`[APPROVE]` / `[DENY]` / `[BAN]`) paired with a requester `[ASK TO JOIN]` flow, and an `m.room.server_acl` editor with strict self-lockout protection enforced across UI, Core, and SDK.
+- **Universal Avatar Converter & Real Avatar Rendering (`593c4a6`):** Added magic-byte format sniffing (`PNG`, `JPEG`/`JFIF`, `WebP`, `BMP`, `ICO`, `TGA`, `PNM`, `QOI`, `SVG` via `resvg`, plus animated `GIF` and animated `WebP`), Cover/Contain framing, Keep Animation vs. Static Frame toggle, live square/circle previews, automatic size/dimension budgeting (`<= 2 MiB`), Linux portal `file://` URI decoding, GPUI texture cache invalidation, and real `mxc://` avatar rendering across Account/Space/Room Settings, Profile Modal, Sidebar, and Composer/Pack thumbnails.
+- **Discord-Style Active Call Presence (`37ed695`, `0798b55`, `b950736`):** Added multi-room MatrixRTC hydration and live sync (`org.matrix.msc3401.call.member`, `m.call.member`, `m.rtc.member`), multi-device deduplication, 15 s idle-free TTL expiry pruning, nested active-call participant rows + live counts under channels (Layouts A/B), Layout C live call chips, and a chat-pane active-call `[JOIN CALL]` banner (keeping Space rail tiles clean).
+- **Close-to-Tray Resource Benchmark Harness (`98a1d2c`):** Added `scripts/perf_tray_probe.py` and `scripts/tests/test_perf_tray_probe.py` for repeatable close-to-tray RSS/VRAM/FD regression benchmarking.
+
+### Changed
+- **Teardown, Memory & Tray Resource Reclamation (`760f32b`, `762b301`, `d0df768`, PR #6):** Stopped removed `kSendOnly` video send transceivers immediately on unpublish, suspended NVENC on `target_bps == 0` with lazy resume, emitted pooled `NV12Buffer` directly from NVDEC (fixing `VideoFrameBuffer::buffer_type()` discriminant mismatch), released the shared Linux `WgpuContext` when the last window closes to tray while preserving `compositor_gpu` on hybrid laptops, added delayed heap trims (`malloc_trim(0)` and call-safe Windows working-set trimming), and reclaimed post-call, post-share, and stream-watching resources.
+
+### Fixed
+- **Space Management Overhaul (`b474209`):** Fixed Sliding Sync required state (`m.room.power_levels`, `m.room.join_rules`, `m.space.parent`), preserved Space members across topology updates, fixed clean `{"via": []}` channel unlinking, wired `restricted` join rules for Space channels, improved Space invite flows, and fixed live `m.space.child` / `m.space.parent` synchronization.
+- **Tray Reopen, Attachments & Cross-Feature Stability (`d0df768`, `0798b55`, `b950736`):** Fixed media cache attachment recovery after close-to-tray, pop-out close tracking races, local screenshare preview recovery after close-to-tray -> reopen, and cross-feature interactions across moderation, security, avatar rendering, and active call presence.
+
 ## [0.4.11] - 2026-12-25
 
 Windows Media Foundation H.264 hardware encoder and media pipeline hardening, screenshare encode offload with SIMD scaling and remote viewport reporting, post-ring AEC3 alignment with PipeWire 2048-quantum and stereo-fold parity, Windows 10 loopback banner, and pre-redesign modularization.
@@ -477,7 +496,18 @@ First public beta release of Ratrix — a pure-Rust, monochrome Matrix & MatrixR
 - **Packaging:** Arch Linux AUR (`ratrix-bin`) packaging is planned post-beta.
 - **Audit Status:** `v0.1.0-beta` has not undergone a formal third-party cryptographic audit (see [SECURITY.md](SECURITY.md)).
 
-[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.12...HEAD
+[0.4.12]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.11...v0.4.12
+[0.4.11]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.10...v0.4.11
+[0.4.10]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.9...v0.4.10
+[0.4.9]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.8...v0.4.9
+[0.4.8]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.7...v0.4.8
+[0.4.7]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.6...v0.4.7
+[0.4.6]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.5...v0.4.6
+[0.4.5]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.4...v0.4.5
+[0.4.4]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.3...v0.4.4
+[0.4.3]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.2...v0.4.3
+[0.4.2]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/M-K-B-Solutions/Ratrix/compare/v0.3.2...v0.3.3

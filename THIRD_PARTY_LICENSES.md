@@ -6,7 +6,7 @@ The workspace enforces zero `GPL`-only, `AGPL`-only, or `LGPL`-only crates in it
 
 ## Core SDK & Platform Dependencies
 
-In the modernized `Cargo.lock` dependency graph (`1,040` resolved packages: `7` workspace crates and `1,033` third-party crates), the primary UI, Matrix, and WebRTC/LiveKit SDK crates are:
+In the modernized `Cargo.lock` dependency graph (`1,042` resolved packages: `7` workspace crates and `1,035` third-party crates), the primary UI, Matrix, and WebRTC/LiveKit SDK crates are:
 
 | Crate | Version | SPDX License | Upstream Repository |
 | :--- | :--- | :--- | :--- |
@@ -14,7 +14,7 @@ In the modernized `Cargo.lock` dependency graph (`1,040` resolved packages: `7` 
 | `gpui_platform` | `0.3.0` | `Apache-2.0` | https://github.com/zed-industries/gpui |
 | `wgpu` | `31.0.1` | `MIT OR Apache-2.0` | https://github.com/gfx-rs/wgpu |
 | `taffy` | `0.16.1` | `MIT` | https://github.com/DioxusLabs/taffy |
-| `matrix-sdk` | `0.20.0` | `Apache-2.0` | https://github.com/matrix-org/matrix-rust-sdk |
+| `matrix-sdk` | `0.20.1` | `Apache-2.0` | https://github.com/matrix-org/matrix-rust-sdk |
 | `ruma` | `0.18.0` | `MIT` | https://github.com/ruma/ruma |
 | `livekit` | `0.13.0` | `Apache-2.0` | https://github.com/livekit/rust-sdks |
 | `libwebrtc` | `0.5.0` | `Apache-2.0` | https://github.com/livekit/rust-sdks |
@@ -28,13 +28,14 @@ These crates replace their crates.io releases via `[patch.crates-io]` in the wor
 
 | Crate | Version | SPDX License | Upstream Repository | Ratrix change |
 | :--- | :--- | :--- | :--- | :--- |
-| `gpui_renderer_wgpu` | `0.3.0` | `Apache-2.0` | https://github.com/zed-industries/gpui | Linux: Vulkan-only wgpu instance first, upstream Vulkan+GL path as fallback (`vendor/gpui_renderer_wgpu`) |
-| `gpui_platform_linux` | `0.3.0` | `Apache-2.0` | https://github.com/zed-industries/gpui | Background `Worker` pool capped at 4 threads (`vendor/gpui_platform_linux`) |
+| `gpui_renderer_wgpu` | `0.3.0` | `Apache-2.0` | https://github.com/zed-industries/gpui | Linux: Vulkan-first wgpu backend selection, direct video texture upload & idle-expiring pool, deterministic atlas worker join (`vendor/gpui_renderer_wgpu`) |
+| `gpui_platform_linux` | `0.3.0` | `Apache-2.0` | https://github.com/zed-industries/gpui | Background `Worker` pool cap, Wayland `xdg_activation_v1` handoff, X11 `WM_CLASS`, and tray `WgpuContext` release (`vendor/gpui_platform_linux`) |
+| `webrtc-sys` | `0.4.0` | `Apache-2.0` | https://github.com/livekit/rust-sdks | Lazy CUDA/NVENC/NVDEC, Windows MFT H.264, HW->SW fallback, VA-API RC, 48 kHz APM, NVENC suspend, direct NV12 (`vendor/webrtc-sys`) |
 | `webrtc-sys-build` | `0.3.22` | `Apache-2.0` | https://github.com/livekit/rust-sdks | Linux: isolates `libwebrtc.a` PipeWire stubs from system `libpipewire-0.3` (`vendor/webrtc-sys-build`) |
 
 ## Transitive `MPL-2.0` / `MPL-2.0+` Dependencies
 
-Under the Mozilla Public License 2.0, modifications to MPL-licensed files remain subject to `MPL-2.0` and their upstream source remains accessible. The following transitive `MPL-2.0` / `MPL-2.0+` crates are present in the locked dependency graph (`1,040` resolved packages):
+Under the Mozilla Public License 2.0, modifications to MPL-licensed files remain subject to `MPL-2.0` and their upstream source remains accessible. The following transitive `MPL-2.0` / `MPL-2.0+` crates are present in the locked dependency graph (`1,042` resolved packages):
 
 | Crate | Version | SPDX License | Upstream Repository |
 | :--- | :--- | :--- | :--- |
@@ -43,7 +44,7 @@ Under the Mozilla Public License 2.0, modifications to MPL-licensed files remain
 | `dwrote` | `0.11.5` | `MPL-2.0` | https://github.com/servo/dwrote-rs |
 | `eyeball` | `0.8.8` | `MPL-2.0` | https://github.com/jplatte/eyeball |
 | `eyeball-im` | `0.9.1` | `MPL-2.0` | https://codeberg.org/jplatte/eyeball |
-| `imbl` | `7.0.2` | `MPL-2.0+` | https://github.com/jneem/imbl |
+| `imbl` | `7.1.0` | `MPL-2.0+` | https://github.com/jneem/imbl |
 | `imbl-sized-chunks` | `0.2.0` | `MPL-2.0+` | https://github.com/jneem/imbl-sized-chunks |
 | `option-ext` | `0.2.0` | `MPL-2.0` | https://github.com/soc/option-ext.git |
 | `readlock` | `0.1.11` | `MPL-2.0` | https://codeberg.org/jplatte/readlock |

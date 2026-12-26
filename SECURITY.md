@@ -2,7 +2,7 @@
 
 ## Beta Security Disclaimer
 
-Ratrix `v0.4.1` is a solo open-source release covering Linux (Wayland/X11 + PipeWire) and native Windows (WGC + WASAPI). **It has not yet undergone a formal third-party cryptographic or security audit.** While Ratrix delegates core Matrix cryptography and transport primitives to audited upstream libraries (`matrix-sdk`, `vodozemac`, `rustls`, `livekit`) and enforces strict validation boundaries in application code, please evaluate your threat model accordingly before relying on it for high-risk communications.
+Ratrix `v0.4.x` is a solo open-source release covering Linux (Wayland/X11 + PipeWire) and native Windows (WGC + WASAPI). **It has not yet undergone a formal third-party cryptographic or security audit.** While Ratrix delegates core Matrix cryptography and transport primitives to audited upstream libraries (`matrix-sdk`, `vodozemac`, `rustls`, `livekit`) and enforces strict validation boundaries in application code, please evaluate your threat model accordingly before relying on it for high-risk communications.
 
 ---
 
@@ -19,13 +19,13 @@ Ratrix is engineered around defense-in-depth and strict separation between UI re
 - **Encrypted Session Persistence (`SessionEnvelopeV2`):** Persisted session envelopes (`ratrix_session.enc`) are encrypted with `StoreCipher` (`XChaCha20-Poly1305` + `200,000`-iteration `PBKDF2-HMAC-SHA256`), protected by an OS-keyring passphrase (`secret-service` / `kwallet` on Linux), and written atomically via sequence-numbered temporary files with `0600` permissions and `fsync` before `rename`.
 - **Secret Redaction in Diagnostics:** Token, credential, OpenID, SFU, and media-key structs implement custom redacted `Debug` formatting (`[REDACTED]`), and `scripts/perf_profile.py` scrubs bearer tokens and credentials from captured logs.
 - **Memory-Safety Boundary (`unsafe_code = "forbid"`):** The workspace enables `unsafe_code = "forbid"` in root `Cargo.toml` for `ratrix`, `ratrix-core`, `ratrix-rtc`, `ratrix-theme`, `ratrix-ui`, and `tests`. Only `ratrix-media` overrides this to `unsafe_code = "deny"` for bounded OS/FFI hardware probing (`VA-API`, `NVENC`) and explicit glibc `malloc_trim(0)` heap reclamation.
-- **Signed In-App Updates (Fail-Closed Ed25519 + SHA-256):** When built with `RATRIX_RELEASE_PUBLIC_KEY_B64` pinned, in-app updates (Windows Installer, Windows Portable, Linux AppImage) verify `SHA256SUMS.txt.sig` with `ed25519-dalek::VerifyingKey::verify_strict`, restrict download and redirect URLs to trusted HTTPS GitHub hosts, verify streamed SHA-256 digests, and re-verify the staged file digest right before apply (TOCTOU protection). Builds without a pinned signing key fail closed and direct users to manual download.
+- **Signed In-App Updates (Fail-Closed Ed25519 + SHA-256):** When built with `RATRIX_RELEASE_PUBLIC_KEY_B64` pinned, in-app updates (Windows Installer, Windows Portable, Linux Standalone binary, Linux AppImage) verify `SHA256SUMS.txt.sig` with `ed25519-dalek::VerifyingKey::verify_strict`, restrict download and redirect URLs to trusted HTTPS GitHub hosts, verify streamed SHA-256 digests, and re-verify the staged file digest right before apply (TOCTOU protection). Builds without a pinned signing key fail closed and direct users to manual download.
 
 ---
 
-## Dependency Security Notes (`v0.4.1`)
+## Dependency Security Notes (`v0.4.x`)
 
-- **Bundled SQLite (`libsqlite3-sys 0.39.1`):** Ratrix enables `matrix-sdk`'s `bundled-sqlite` feature in root `Cargo.toml`, so SQLite is compiled directly into the binary rather than linked dynamically against a host `libsqlite3.so`. Locked builds resolve `libsqlite3-sys 0.39.1` via `matrix-sdk-sqlite 0.20.0` (updating past `0.38.2` / `RUSTSEC-2026-0459`). Keep Ratrix itself updated to pick up SQLite security fixes.
+- **Bundled SQLite (`libsqlite3-sys 0.39.1`):** Ratrix enables `matrix-sdk`'s `bundled-sqlite` feature in root `Cargo.toml`, so SQLite is compiled directly into the binary rather than linked dynamically against a host `libsqlite3.so`. Locked builds resolve `libsqlite3-sys 0.39.1` via `matrix-sdk-sqlite 0.20.1` (updating past `0.38.2` / `RUSTSEC-2026-0459`). Keep Ratrix itself updated to pick up SQLite security fixes.
 - **Eliminated `grid` (`CVE-2026-42199`):** Upgrading to `gpui 0.3.0` and `taffy 0.16.1` completely removed the `grid` crate from `Cargo.lock`.
 
 ---
