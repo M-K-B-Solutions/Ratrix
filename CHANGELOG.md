@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 Close-to-tray and post-call resource reclamation, in-app Linux standalone & AppImage updater with deferred restart, Space management overhaul, Element-parity moderation and security controls, universal avatar converter and real `mxc://` avatar rendering, and Discord-style active call presence.
 
+### Special Thanks
+
+Huge thanks to [@o-qn](https://github.com/o-qn) for major performance, memory, and close-to-tray resource optimizations shipped in this release (#6).
+
 ### Added
 - **In-App Linux Standalone & AppImage Updater (`ae1f6fa`, `6c162c1`):** Extended the fail-closed Ed25519 + streaming SHA-256 in-app updater to Linux standalone binaries and AppImages with atomic swap, rollback, automatic pruning of stale `.bak` and older staged update directories, and a zero-error deferred `[RESTART NOW]` button (`PostExitUpdateAction::RelaunchExecutable`) after `_instance_lock` release.
 - **Element-Parity Moderation & Permissions (`5c8e4b0`, `b950736`, `082cbfc`):** Added a granular `m.room.power_levels` editor in Room & Space Settings covering core thresholds, room/Space state overrides, Room v12+ creator invariants, synced `call.member` thresholds, role presets with an inline `[CUSTOM]` power-level input (preserved across sync ticks and focus), and an Announcement/Read-Only toggle; added standard Matrix PL Mute/Unmute (`events_default - 1`) with composer gating and `MUTED` badges, bulk Remove Recent Messages (`m.room.redaction`), Revoke Pending Invite, Ignore/Unignore, and a full `BANNED (N)` list + `[UNBAN]` UI (including Space cascade unban).
