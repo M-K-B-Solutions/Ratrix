@@ -7029,6 +7029,18 @@ impl AppState {
                         }
                     }
                 }
+                // Also propagate the updated local avatar & display name into cached active
+                // call participant entries so sidebar/banner presence never displays stale avatars.
+                for members in self.active_call_members.values_mut() {
+                    for member in members.iter_mut() {
+                        if member.user_id == updated_uid {
+                            member.avatar_url = updated_avatar.clone();
+                            if !updated_name.trim().is_empty() {
+                                member.display_name = Some(updated_name.clone());
+                            }
+                        }
+                    }
+                }
                 if matches!(
                     self.pending_action_status.as_deref(),
                     Some("Updating display name..." | "Updating avatar...")
@@ -15944,6 +15956,7 @@ mod tests {
         assert!(state.account_avatar_last_error.is_some());
 
         // 3. AccountProfileUpdated clears error and propagates new avatar_url into room_members
+        //    and active_call_members so sidebar/banner call presence never shows stale avatars.
         Arc::make_mut(&mut state.room_members).insert(
             "!r1:matrix.org".to_owned(),
             Arc::new(RoomMembersSnapshot {
@@ -15958,6 +15971,17 @@ mod tests {
                 }],
                 ..RoomMembersSnapshot::default()
             }),
+        );
+        state.active_call_members.insert(
+            "!r1:matrix.org".to_owned(),
+            vec![super::ActiveCallMember {
+                user_id: "@alice:matrix.org".to_owned(),
+                device_id: "DEV1".to_owned(),
+                created_ts_ms: 1_760_000_000_000,
+                expires_ms: 60_000,
+                display_name: Some("Alice Old".to_owned()),
+                avatar_url: Some("mxc://matrix.org/old_avatar".to_owned()),
+            }],
         );
         state.reduce_backend_event(BackendEvent::AccountProfileUpdated {
             profile: AccountProfileSnapshot {
@@ -15976,6 +16000,18 @@ mod tests {
         assert_eq!(
             state.room_members_for("!r1:matrix.org").unwrap().members[0].display_name,
             "Alice New"
+        );
+        assert_eq!(
+            state.active_call_members["!r1:matrix.org"][0]
+                .avatar_url
+                .as_deref(),
+            Some("mxc://matrix.org/new_gif_avatar")
+        );
+        assert_eq!(
+            state.active_call_members["!r1:matrix.org"][0]
+                .display_name
+                .as_deref(),
+            Some("Alice New")
         );
 
         // 4. UpdateRoomAvatarBytes + RoomSettingsUpdated updates room_avatars map

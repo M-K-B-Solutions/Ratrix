@@ -648,6 +648,25 @@ impl RatrixShell {
                 self.ensure_media_requested(new_url);
             }
         }
+        if !self.state.active_call_members.is_empty() {
+            let call_avatar_urls: Vec<String> = self
+                .state
+                .active_call_members
+                .iter()
+                .flat_map(|(room_id, members)| {
+                    members.iter().filter_map(|m| {
+                        m.avatar_url
+                            .as_deref()
+                            .or_else(|| self.state.known_avatar_url_for_user(room_id, &m.user_id))
+                            .filter(|u| u.starts_with("mxc://"))
+                            .map(str::to_owned)
+                    })
+                })
+                .collect();
+            for url in call_avatar_urls {
+                self.ensure_media_requested(&url);
+            }
+        }
         if should_refetch_members_on_room_switch(
             room_changed,
             self.members_panel_open,

@@ -10,9 +10,8 @@ use gpui::{
     MouseButton, MouseDownEvent, ObjectFit, SharedString, Window,
 };
 use ratrix_core::{
-    mxid_localpart, state::current_unix_ms, CoreCommand, RoomItem, RoomJoinRuleMode, RoomKind,
-    RoomNotificationMode,
-    SpaceChildPreview, SpaceItem, SYNTHETIC_DM_SPACE_ID,
+    state::current_unix_ms, CoreCommand, RoomItem, RoomJoinRuleMode, RoomKind,
+    RoomNotificationMode, SpaceChildPreview, SpaceItem, SYNTHETIC_DM_SPACE_ID,
 };
 use ratrix_theme::{palette, semantic, spacing, typography};
 
@@ -59,7 +58,17 @@ pub fn render_layout_a(
     let show_customize_space =
         should_show_customize_space_button(&active_space_id, state.active_space());
 
-    let space_specs: Vec<(String, String, bool, bool, bool, usize, Option<String>)> = {
+    struct SpaceTileSpec {
+        space_id: String,
+        code: String,
+        is_synthetic_dm_bucket: bool,
+        is_active: bool,
+        has_attention: bool,
+        active_call_count: usize,
+        avatar_url: Option<String>,
+    }
+
+    let space_specs: Vec<SpaceTileSpec> = {
         let (dm_spaces, regular_spaces) = partition_space_rail(&state.spaces);
         dm_spaces
             .into_iter()
@@ -80,22 +89,22 @@ pub fn render_layout_a(
                 } else {
                     state.space_avatar_url(&space.id).map(str::to_owned)
                 };
-                (
-                    space.id.clone(),
-                    space.code.clone(),
-                    space.is_synthetic_dm_bucket,
+                SpaceTileSpec {
+                    space_id: space.id.clone(),
+                    code: space.code.clone(),
+                    is_synthetic_dm_bucket: space.is_synthetic_dm_bucket,
                     is_active,
                     has_attention,
                     active_call_count,
                     avatar_url,
-                )
+                }
             })
             .collect()
     };
 
     let mut dm_space_tiles: Vec<AnyElement> = Vec::new();
     let mut regular_space_tiles: Vec<AnyElement> = Vec::new();
-    for (
+    for SpaceTileSpec {
         space_id,
         code,
         is_synthetic_dm_bucket,
@@ -103,7 +112,7 @@ pub fn render_layout_a(
         has_attention,
         active_call_count,
         avatar_url,
-    ) in space_specs
+    } in space_specs
     {
         let (bg, fg, border_col) = if is_active {
             (
@@ -246,7 +255,6 @@ pub fn render_layout_a(
             regular_space_tiles.push(tile);
         }
     }
-    let state = shell.state();
     let has_dm_bucket = !dm_space_tiles.is_empty();
     let create_space_tile = render_create_space_tile(create_space_modal_open, cx);
 
