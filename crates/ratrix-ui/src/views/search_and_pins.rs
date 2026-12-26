@@ -399,6 +399,7 @@ pub fn render_pinned_messages_popover(
     let is_loading = state.loading_pinned_room_id.as_deref() == Some(room_id.as_str());
     let pin_count = snapshot.as_ref().map_or(0, |s| s.pinned_event_ids.len());
     let can_pin = snapshot.as_ref().is_some_and(|s| s.can_pin);
+    let pin_error = state.pin_error_for(&room_id).map(str::to_owned);
 
     let (raw_x, raw_y) = popover.anchor_pos;
     let viewport = window.viewport_size();
@@ -498,6 +499,22 @@ pub fn render_pinned_messages_popover(
                                     )),
                             ),
                     )
+                    // Inline error notice when pinning/unpinning fails (e.g. restrictive power levels)
+                    .when_some(pin_error, |card, err| {
+                        card.child(
+                            div()
+                                .flex_shrink_0()
+                                .p(px(spacing::SPACE_2))
+                                .bg(mono_rgb(palette::BG_BASE))
+                                .border_b_1()
+                                .border_color(mono_rgb(palette::BORDER_BRIGHT))
+                                .border_l_2()
+                                .font_family(typography::FONT_TABULAR_MONO)
+                                .text_size(px(typography::TEXT_2XS))
+                                .text_color(mono_rgb(palette::PURE_WHITE))
+                                .child(SharedString::from(err)),
+                        )
+                    })
                     // Inline jump notice when pinned item is older than loaded timeline
                     .when_some(popover.jump_notice.clone(), |card, notice| {
                         card.child(

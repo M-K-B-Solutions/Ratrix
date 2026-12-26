@@ -140,7 +140,7 @@ use crate::{
     cache::MAX_PUBLIC_SINGLE_ASSET_BYTES,
     domain::{
         apply_power_levels_policy_update, can_user_pin_events, classify_member_role,
-        compute_room_settings_permissions, compute_space_settings_permissions,
+        compute_room_settings_permissions, compute_space_settings_permissions, diff_pinned_events,
         extract_mentioned_user_ids, format_display_label, normalize_user_search_query,
         parse_matrix_join_target, sort_account_devices, sort_banned_members, sort_knocked_members,
         sort_room_members, validate_assignable_power_level, validate_join_rule_for_room_version,
@@ -8101,12 +8101,52 @@ fn register_client_handlers(
         let maps = Arc::clone(maps);
         let evt_tx = evt_tx.clone();
         client.add_event_handler(
-            move |_ev: OriginalSyncRoomPinnedEventsEvent, room: Room, client: Client| {
+            move |ev: OriginalSyncRoomPinnedEventsEvent, room: Room, client: Client| {
                 let maps = Arc::clone(&maps);
                 let evt_tx = evt_tx.clone();
                 async move {
+                    let prev_ids: Vec<String> = ev
+                        .unsigned
+                        .prev_content
+                        .as_ref()
+                        .and_then(|c| c.pinned.as_ref())
+                        .map(|p| p.iter().map(ToString::to_string).collect())
+                        .unwrap_or_default();
+                    let next_ids: Vec<String> =
+                        ev.content.pinned.iter().map(ToString::to_string).collect();
+                    let diff = diff_pinned_events(&prev_ids, &next_ids);
+                    let state_event_id = ev.event_id.to_string();
+                    let sender = ev.sender.clone();
+                    let timestamp_ms = u64::from(ev.origin_server_ts.0);
+
                     tokio::spawn(async move {
                         let room_id = room.room_id().to_string();
+                        if !diff.added.is_empty() {
+                            let mut display_cache = HashMap::new();
+                            let sender_display_name = resolve_member_display_name_cached(
+                                Some(&room),
+                                &sender,
+                                &mut display_cache,
+                                &maps,
+                            )
+                            .await;
+                            let notice_items = build_pin_notice_timeline_items(
+                                &room_id,
+                                &state_event_id,
+                                sender.as_str(),
+                                sender_display_name,
+                                timestamp_ms,
+                                &diff.added,
+                            );
+                            let _ = evt_tx
+                                .send_async(BackendEvent::TimelineDiff {
+                                    room_id: room_id.clone(),
+                                    items: notice_items,
+                                    prepend_history: false,
+                                    has_more_back: None,
+                                })
+                                .await;
+                        }
                         if let Ok(snapshot) =
                             fetch_pinned_snapshot_for_room(&client, &room, &maps).await
                         {
@@ -8818,6 +8858,39 @@ async fn run_legacy_sync_v2_loop(
     }
 }
 
+fn build_pin_notice_timeline_items(
+    room_id: &str,
+    state_event_id: &str,
+    sender: &str,
+    sender_display_name: Option<String>,
+    timestamp_ms: u64,
+    added_event_ids: &[String],
+) -> Vec<TimelineEventItem> {
+    let formatted_time = format_utc_hms(timestamp_ms);
+    added_event_ids
+        .iter()
+        .map(|target_event_id| TimelineEventItem {
+            event_id: format!("{state_event_id}:pin:{target_event_id}"),
+            room_id: room_id.to_owned(),
+            sender: sender.to_owned(),
+            sender_display_name: sender_display_name.clone(),
+            timestamp_ms,
+            formatted_time: formatted_time.clone(),
+            payload: TimelinePayload::SystemPinNotice {
+                target_event_id: target_event_id.clone(),
+            },
+            in_reply_to: None,
+            thread_root_id: None,
+            thread_summary: None,
+            reactions: Vec::new(),
+            is_encrypted: false,
+            delivery: DeliveryState::Sent,
+            is_edited: false,
+            latest_edit_ts_ms: None,
+        })
+        .collect()
+}
+
 fn build_native_sliding_sync_required_state() -> Vec<(StateEventType, String)> {
     vec![
         (StateEventType::RoomEncryption, String::new()),
@@ -8833,6 +8906,7 @@ fn build_native_sliding_sync_required_state() -> Vec<(StateEventType, String)> {
         (StateEventType::RoomServerAcl, String::new()),
         (StateEventType::RoomCanonicalAlias, String::new()),
         (StateEventType::RoomPowerLevels, String::new()),
+        (StateEventType::RoomPinnedEvents, String::new()),
         (StateEventType::RoomTombstone, String::new()),
         (StateEventType::RoomMember, "$LAZY".to_owned()),
         (StateEventType::RoomMember, "$ME".to_owned()),
@@ -14760,6 +14834,38 @@ mod tests {
             "org.matrix.msc4143.rtc.member"
         ));
         assert!(!is_call_member_state_event_type("m.room.member"));
+    }
+
+    #[test]
+    fn sliding_sync_required_state_includes_room_pinned_events() {
+        let required = build_native_sliding_sync_required_state();
+        assert!(
+            required.contains(&(StateEventType::RoomPinnedEvents, String::new())),
+            "Sliding Sync required_state must include RoomPinnedEvents with empty state key"
+        );
+    }
+
+    #[test]
+    fn build_pin_notice_timeline_items_creates_structured_notices() {
+        let items = build_pin_notice_timeline_items(
+            "!dm:hs",
+            "$state-pin-1",
+            "@alice:hs",
+            Some("Alice".to_owned()),
+            1_700_000_000_000,
+            &["$target-1".to_owned(), "$target-2".to_owned()],
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].event_id, "$state-pin-1:pin:$target-1");
+        assert_eq!(items[0].room_id, "!dm:hs");
+        assert_eq!(items[0].display_sender(), "Alice");
+        assert_eq!(
+            items[0].payload,
+            TimelinePayload::SystemPinNotice {
+                target_event_id: "$target-1".to_owned(),
+            }
+        );
+        assert_eq!(items[1].event_id, "$state-pin-1:pin:$target-2");
     }
 
     #[test]

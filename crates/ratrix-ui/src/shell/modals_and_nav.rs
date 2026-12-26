@@ -576,6 +576,7 @@ impl RatrixShell {
         }
         let items = self.state.main_timeline_for_active_room();
         if resolve_timeline_jump_target_index(&items, event_id).is_some() {
+            self.pending_jump_event = None;
             self.highlighted_event_id = Some((room_id.to_owned(), event_id.to_owned()));
             self.highlight_generation = self.highlight_generation.wrapping_add(1);
             let generation = self.highlight_generation;
@@ -609,14 +610,36 @@ impl RatrixShell {
             .detach();
             cx.notify();
         } else {
-            let notice =
-                "Older message not in loaded history yet — load more history to jump.".to_owned();
-            if close_pinned_on_found {
-                if let Some(pop) = self.pinned_popover.as_mut() {
-                    pop.jump_notice = Some(notice);
+            let can_paginate = self
+                .state
+                .timelines
+                .get(room_id)
+                .is_some_and(|tl| tl.has_more_back && !tl.loading_back);
+            if can_paginate {
+                self.pending_jump_event = Some((room_id.to_owned(), event_id.to_owned()));
+                self.dispatch(CoreCommand::PaginateBack {
+                    room_id: room_id.to_owned(),
+                    limit: 50,
+                });
+                let notice = "Loading older history to jump to message...".to_owned();
+                if close_pinned_on_found {
+                    if let Some(pop) = self.pinned_popover.as_mut() {
+                        pop.jump_notice = Some(notice);
+                    }
+                } else {
+                    self.search_jump_notice = Some(notice);
                 }
             } else {
-                self.search_jump_notice = Some(notice);
+                self.pending_jump_event = None;
+                let notice = "Older message not in loaded history yet — load more history to jump."
+                    .to_owned();
+                if close_pinned_on_found {
+                    if let Some(pop) = self.pinned_popover.as_mut() {
+                        pop.jump_notice = Some(notice);
+                    }
+                } else {
+                    self.search_jump_notice = Some(notice);
+                }
             }
             cx.notify();
         }

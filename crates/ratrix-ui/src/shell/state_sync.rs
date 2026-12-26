@@ -17,7 +17,8 @@ use crate::{
         compute_row_date_dividers, compute_row_groupings_with_dividers,
         compute_row_groupings_with_dividers_and_unread, compute_timeline_sync_ops,
         format_read_receipts_summary, reconcile_timeline_scroll_anchor,
-        resolve_unread_divider_target_index, should_show_unread_divider_before,
+        resolve_timeline_jump_target_index, resolve_unread_divider_target_index,
+        should_show_unread_divider_before,
         TimelineRowFingerprint, TimelineRowGrouping, TimelineScrollAnchorAction, TimelineSyncOp,
     },
     views::call_stage::CallStageOverride,
@@ -311,6 +312,7 @@ impl RatrixShell {
             self.member_action_popover = None;
             self.pinned_popover = None;
             self.highlighted_event_id = None;
+            self.pending_jump_event = None;
             self.highlight_generation = self.highlight_generation.wrapping_add(1);
             self.search_jump_notice = None;
             self.search_debounce_generation = self.search_debounce_generation.wrapping_add(1);
@@ -711,6 +713,27 @@ impl RatrixShell {
             self.drop_lightbox_state(Some(window), cx);
         }
         self.sync_timeline_lists();
+        if let Some((jump_room, jump_ev)) = self.pending_jump_event.clone() {
+            if self.state.active_room_id == jump_room {
+                let items = self.state.main_timeline_for_active_room();
+                if resolve_timeline_jump_target_index(&items, &jump_ev).is_some() {
+                    self.jump_to_timeline_event(&jump_room, &jump_ev, true, cx);
+                } else if self
+                    .state
+                    .timelines
+                    .get(&jump_room)
+                    .is_some_and(|tl| !tl.loading_back && !tl.has_more_back)
+                {
+                    self.pending_jump_event = None;
+                    if let Some(pop) = self.pinned_popover.as_mut() {
+                        pop.jump_notice =
+                            Some("Target pinned message was not found in history.".to_owned());
+                    }
+                }
+            } else {
+                self.pending_jump_event = None;
+            }
+        }
         if should_flush_after_drawer_open || !now_drawer_collapsed {
             self.schedule_auto_mark_room_read(cx);
         }
@@ -808,6 +831,7 @@ impl RatrixShell {
             self.search_debounce_generation = self.search_debounce_generation.wrapping_add(1);
             self.pinned_popover = None;
             self.highlighted_event_id = None;
+            self.pending_jump_event = None;
             self.highlight_generation = self.highlight_generation.wrapping_add(1);
             self.search_input.update(cx, |inp, cx| inp.clear(cx));
             self.room_modal_form.reset(cx);

@@ -654,7 +654,9 @@ pub fn extract_copyable_message_text(msg: &TimelineEventItem) -> Option<String> 
         TimelinePayload::Text { body, .. } => Some(body.clone()),
         TimelinePayload::Sticker(meta) => Some(meta.body.clone()),
         TimelinePayload::Attachment(meta) => Some(meta.filename.clone()),
-        TimelinePayload::UnableToDecrypt { .. } | TimelinePayload::Redacted => None,
+        TimelinePayload::UnableToDecrypt { .. }
+        | TimelinePayload::SystemPinNotice { .. }
+        | TimelinePayload::Redacted => None,
     }
 }
 

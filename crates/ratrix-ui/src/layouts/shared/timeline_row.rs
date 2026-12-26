@@ -166,6 +166,85 @@ pub(super) fn render_timeline_event_row_inner(
         && !msg.event_id.trim().is_empty();
 
     let is_ignored_sender = shell.state().is_user_ignored(&msg.sender);
+    if let TimelinePayload::SystemPinNotice { target_event_id } = &msg.payload {
+        let jump_room = msg.room_id.clone();
+        let jump_ev = target_event_id.clone();
+        let label = format!("{} pinned a message", msg.display_sender());
+        let ts = msg.formatted_time.clone();
+        return div()
+            .id(SharedString::from(format!(
+                "pin-notice-{}-{}",
+                msg.event_id, target_event_id
+            )))
+            .w_full()
+            .px(px(spacing::SPACE_4))
+            .py(px(spacing::SPACE_1))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(spacing::SPACE_2))
+            .bg(mono_rgb(palette::BG_BASE))
+            .border_l_2()
+            .border_color(mono_rgb(palette::BORDER_SUBTLE))
+            .hover(|s| {
+                s.bg(mono_rgb(palette::BG_ELEVATED))
+                    .border_color(mono_rgb(palette::BORDER_BRIGHT))
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.jump_to_timeline_event(&jump_room, &jump_ev, false, cx);
+            }))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(spacing::SPACE_2))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(spacing::SPACE_1))
+                            .border_1()
+                            .border_color(mono_rgb(palette::BORDER_STRONG))
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                            .child("PIN"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(typography::FONT_UI_SANS)
+                            .text_size(px(typography::TEXT_XS))
+                            .text_color(mono_rgb(palette::TEXT_SECONDARY))
+                            .child(SharedString::from(label)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(spacing::SPACE_2))
+                    .child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::PURE_WHITE))
+                            .child("JUMP →"),
+                    )
+                    .child(
+                        div()
+                            .font_family(typography::FONT_TABULAR_MONO)
+                            .text_size(px(typography::TEXT_2XS))
+                            .text_color(mono_rgb(palette::TEXT_MUTED))
+                            .child(SharedString::from(ts)),
+                    ),
+            )
+            .into_any_element();
+    }
     let is_redacted = matches!(msg.payload, TimelinePayload::Redacted);
     let hide_ignored = is_ignored_sender && !is_redacted;
 
@@ -229,6 +308,7 @@ pub(super) fn render_timeline_event_row_inner(
         &msg.event_id,
         matches!(msg.payload, TimelinePayload::Redacted),
     );
+    let pending_pin_state = shell.state().pending_pin_for(&msg.room_id, &msg.event_id);
     let recovery_incomplete = shell.state().recovery_state == RecoveryState::Incomplete;
 
     let mut media_rendered_width_px: Option<f32> = None;
@@ -807,6 +887,7 @@ pub(super) fn render_timeline_event_row_inner(
                     })
                     .into_any_element()
             }
+            TimelinePayload::SystemPinNotice { .. } => div().into_any_element(),
             TimelinePayload::Redacted => div()
                 .font_family(typography::FONT_TABULAR_MONO)
                 .text_size(px(typography::TEXT_XS))
@@ -1583,12 +1664,16 @@ pub(super) fn render_timeline_event_row_inner(
                 )
             })
             .when_some(pin_toggle_state, |actions, currently_pinned| {
-                let label = if currently_pinned { "Unpin" } else { "Pin" };
+                let label = format_pin_action_label(currently_pinned, pending_pin_state);
+                let is_pending = pending_pin_state.is_some();
                 let room_id = room_for_pin.clone();
                 let event_id = ev_for_pin.clone();
                 actions.child(
                     mono_inline_action(format!("act-pin-{scope_prefix}-{}", msg.event_id), label)
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if is_pending {
+                                return;
+                            }
                             if currently_pinned {
                                 this.dispatch(CoreCommand::UnpinMessage {
                                     room_id: room_id.clone(),
@@ -1777,5 +1862,30 @@ pub(super) fn render_timeline_event_row_inner(
             .into_any_element()
     } else {
         wrapped
+    }
+}
+
+pub(crate) fn format_pin_action_label(
+    currently_pinned: bool,
+    pending: Option<bool>,
+) -> &'static str {
+    match pending {
+        Some(true) => "Pinning...",
+        Some(false) => "Unpinning...",
+        None if currently_pinned => "Unpin",
+        None => "Pin",
+    }
+}
+
+#[cfg(test)]
+mod pin_row_tests {
+    use super::format_pin_action_label;
+
+    #[test]
+    fn format_pin_action_label_reflects_optimistic_pending_state() {
+        assert_eq!(format_pin_action_label(false, None), "Pin");
+        assert_eq!(format_pin_action_label(true, None), "Unpin");
+        assert_eq!(format_pin_action_label(false, Some(true)), "Pinning...");
+        assert_eq!(format_pin_action_label(true, Some(false)), "Unpinning...");
     }
 }

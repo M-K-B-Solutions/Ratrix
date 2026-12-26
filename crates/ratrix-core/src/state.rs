@@ -378,6 +378,10 @@ pub struct AppState {
     pub room_pinned_messages: Arc<BTreeMap<String, Arc<RoomPinnedSnapshot>>>,
     #[serde(default)]
     pub loading_pinned_room_id: Option<String>,
+    #[serde(skip)]
+    pub pending_pin_ops: BTreeMap<(String, String), bool>,
+    #[serde(skip)]
+    pub room_pin_errors: BTreeMap<String, String>,
     #[serde(default)]
     pub room_notification_modes: BTreeMap<String, RoomNotificationMode>,
     #[serde(default)]
@@ -493,6 +497,8 @@ impl AppState {
             room_search: None,
             room_pinned_messages: Arc::new(BTreeMap::new()),
             loading_pinned_room_id: None,
+            pending_pin_ops: BTreeMap::new(),
+            room_pin_errors: BTreeMap::new(),
             room_notification_modes: BTreeMap::new(),
             room_drafts: BTreeMap::new(),
             account_profile: None,
@@ -738,6 +744,8 @@ impl AppState {
             room_search: None,
             room_pinned_messages: Arc::new(BTreeMap::new()),
             loading_pinned_room_id: None,
+            pending_pin_ops: BTreeMap::new(),
+            room_pin_errors: BTreeMap::new(),
             room_notification_modes: BTreeMap::new(),
             room_drafts: BTreeMap::new(),
             account_profile: None,
@@ -955,6 +963,18 @@ impl AppState {
 
     pub fn room_pinned_for(&self, room_id: &str) -> Option<&RoomPinnedSnapshot> {
         self.room_pinned_messages.get(room_id).map(Arc::as_ref)
+    }
+
+    /// Returns `Some(true)` while pinning, `Some(false)` while unpinning, or `None` when idle.
+    pub fn pending_pin_for(&self, room_id: &str, event_id: &str) -> Option<bool> {
+        self.pending_pin_ops
+            .get(&(room_id.to_owned(), event_id.to_owned()))
+            .copied()
+    }
+
+    /// Returns any inline pin/unpin error notice for `room_id`.
+    pub fn pin_error_for(&self, room_id: &str) -> Option<&str> {
+        self.room_pin_errors.get(room_id).map(String::as_str)
     }
 
     pub fn room_notification_mode_for(&self, room_id: &str) -> RoomNotificationMode {
@@ -2547,6 +2567,9 @@ impl AppState {
                 self.typing_users.remove(&trimmed_room_id);
                 Arc::make_mut(&mut self.room_read_states).remove(&trimmed_room_id);
                 Arc::make_mut(&mut self.room_pinned_messages).remove(&trimmed_room_id);
+                self.pending_pin_ops
+                    .retain(|(r, _), _| r != &trimmed_room_id);
+                self.room_pin_errors.remove(&trimmed_room_id);
                 self.room_notification_modes.remove(&trimmed_room_id);
                 self.room_drafts.remove(&trimmed_room_id);
                 if self.loading_pinned_room_id.as_deref() == Some(trimmed_room_id.as_str()) {
@@ -4076,6 +4099,9 @@ impl AppState {
                     );
                 }
                 self.last_error = None;
+                self.room_pin_errors.remove(&trimmed_room_id);
+                self.pending_pin_ops
+                    .insert((trimmed_room_id.clone(), trimmed_event_id.clone()), true);
                 self.set_pending_action_status("Pinning message...");
                 ReduceOutcome::with_effect(
                     true,
@@ -4098,6 +4124,9 @@ impl AppState {
                     );
                 }
                 self.last_error = None;
+                self.room_pin_errors.remove(&trimmed_room_id);
+                self.pending_pin_ops
+                    .insert((trimmed_room_id.clone(), trimmed_event_id.clone()), false);
                 self.set_pending_action_status("Unpinning message...");
                 ReduceOutcome::with_effect(
                     true,
@@ -5018,6 +5047,8 @@ impl AppState {
                 self.room_search = None;
                 Arc::make_mut(&mut self.room_pinned_messages).clear();
                 self.loading_pinned_room_id = None;
+                self.pending_pin_ops.clear();
+                self.room_pin_errors.clear();
                 self.room_notification_modes.clear();
                 // Preserve persisted `room_drafts` across session restore / establishment.
                 self.account_profile = None;
@@ -5128,6 +5159,8 @@ impl AppState {
                 self.room_search = None;
                 Arc::make_mut(&mut self.room_pinned_messages).clear();
                 self.loading_pinned_room_id = None;
+                self.pending_pin_ops.clear();
+                self.room_pin_errors.clear();
                 self.room_notification_modes.clear();
                 self.room_lru.clear();
                 self.evicted_timeline_rooms.clear();
@@ -5313,6 +5346,10 @@ impl AppState {
 
                 let prev_pinned_len = self.room_pinned_messages.len();
                 Arc::make_mut(&mut self.room_pinned_messages)
+                    .retain(|room_id, _| active_room_ids.contains(room_id.as_str()));
+                self.pending_pin_ops
+                    .retain(|(room_id, _), _| active_room_ids.contains(room_id.as_str()));
+                self.room_pin_errors
                     .retain(|room_id, _| active_room_ids.contains(room_id.as_str()));
                 let pinned_pruned = self.room_pinned_messages.len() != prev_pinned_len;
 
@@ -6223,7 +6260,9 @@ impl AppState {
                     for item in &items {
                         if matches!(
                             item.payload,
-                            TimelinePayload::UnableToDecrypt { .. } | TimelinePayload::Redacted
+                            TimelinePayload::UnableToDecrypt { .. }
+                                | TimelinePayload::SystemPinNotice { .. }
+                                | TimelinePayload::Redacted
                         ) {
                             continue;
                         }
@@ -6244,9 +6283,9 @@ impl AppState {
                             TimelinePayload::Text { body, .. } => body.as_str(),
                             TimelinePayload::Sticker(meta) => meta.body.as_str(),
                             TimelinePayload::Attachment(meta) => meta.filename.as_str(),
-                            TimelinePayload::UnableToDecrypt { .. } | TimelinePayload::Redacted => {
-                                ""
-                            }
+                            TimelinePayload::UnableToDecrypt { .. }
+                            | TimelinePayload::SystemPinNotice { .. }
+                            | TimelinePayload::Redacted => "",
                         };
                         if is_remote
                             && is_newly_visible
@@ -6993,6 +7032,8 @@ impl AppState {
             BackendEvent::RoomPinnedMessagesUpdated { room_id, snapshot } => {
                 Arc::make_mut(&mut self.room_pinned_messages)
                     .insert(room_id.clone(), Arc::new(snapshot));
+                self.pending_pin_ops.retain(|(r, _), _| r != &room_id);
+                self.room_pin_errors.remove(&room_id);
                 if self.loading_pinned_room_id.as_deref() == Some(room_id.as_str()) {
                     self.loading_pinned_room_id = None;
                 }
@@ -7474,6 +7515,26 @@ impl AppState {
                     }
                 } else if scope == "fetch_pinned_messages" {
                     self.loading_pinned_room_id = None;
+                } else if scope == "pin_message" || scope == "unpin_message" {
+                    let is_pin = scope == "pin_message";
+                    let friendly = crate::domain::format_pin_permission_error(is_pin, &message);
+                    let mut failed_rooms = Vec::new();
+                    self.pending_pin_ops.retain(|(r, _), desired_pin| {
+                        if *desired_pin == is_pin {
+                            if !failed_rooms.contains(r) {
+                                failed_rooms.push(r.clone());
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if failed_rooms.is_empty() && !self.active_room_id.trim().is_empty() {
+                        failed_rooms.push(self.active_room_id.clone());
+                    }
+                    for r in failed_rooms {
+                        self.room_pin_errors.insert(r, friendly.clone());
+                    }
                 } else if scope == "fetch_account_devices" {
                     self.loading_account_devices = false;
                 } else if scope == "update_own_avatar" {
@@ -12309,6 +12370,34 @@ mod tests {
             .room_pinned_for("!r1:hs")
             .expect("pinned")
             .is_pinned("$e1"));
+
+        // Pending pin state is recorded on command and cleared on permission error with inline notice.
+        state.reduce_command(CoreCommand::PinMessage {
+            room_id: "!r1:hs".to_owned(),
+            event_id: "$e2".to_owned(),
+        });
+        assert_eq!(state.pending_pin_for("!r1:hs", "$e2"), Some(true));
+        state.reduce_backend_event(BackendEvent::Error {
+            scope: "pin_message".to_owned(),
+            message: "M_FORBIDDEN: not enough power level".to_owned(),
+        });
+        assert_eq!(state.pending_pin_for("!r1:hs", "$e2"), None);
+        let err = state.pin_error_for("!r1:hs").expect("inline pin error");
+        assert!(err.contains("m.room.power_levels"));
+        assert!(err.contains("m.room.pinned_events"));
+
+        // Successful pinned update clears the inline error and pending state.
+        state.reduce_command(CoreCommand::UnpinMessage {
+            room_id: "!r1:hs".to_owned(),
+            event_id: "$e1".to_owned(),
+        });
+        assert_eq!(state.pending_pin_for("!r1:hs", "$e1"), Some(false));
+        state.reduce_backend_event(BackendEvent::RoomPinnedMessagesUpdated {
+            room_id: "!r1:hs".to_owned(),
+            snapshot: crate::domain::RoomPinnedSnapshot::default(),
+        });
+        assert_eq!(state.pending_pin_for("!r1:hs", "$e1"), None);
+        assert_eq!(state.pin_error_for("!r1:hs"), None);
 
         // Cache second room, then prune via LeaveRoom and TopologyUpdated.
         state.reduce_backend_event(BackendEvent::RoomPinnedMessagesUpdated {

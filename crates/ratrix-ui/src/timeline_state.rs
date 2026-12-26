@@ -384,7 +384,9 @@ pub fn classify_row_grouping_with_divider(
     let is_plain_or_media = |p: &TimelinePayload| {
         !matches!(
             p,
-            TimelinePayload::Redacted | TimelinePayload::UnableToDecrypt { .. }
+            TimelinePayload::Redacted
+                | TimelinePayload::UnableToDecrypt { .. }
+                | TimelinePayload::SystemPinNotice { .. }
         )
     };
 

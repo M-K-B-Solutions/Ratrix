@@ -1427,6 +1427,9 @@ pub enum TimelinePayload {
     UnableToDecrypt {
         session_id: Option<String>,
     },
+    SystemPinNotice {
+        target_event_id: String,
+    },
     Redacted,
 }
 
@@ -1444,6 +1447,7 @@ impl TimelinePayload {
             Self::Sticker(meta) => format!("[sticker: {}]", meta.body),
             Self::Attachment(meta) => format!("[attachment: {}]", meta.filename),
             Self::UnableToDecrypt { .. } => "[encrypted message]".to_owned(),
+            Self::SystemPinNotice { .. } => "pinned a message".to_owned(),
             Self::Redacted => "[redacted]".to_owned(),
         }
     }
@@ -3025,6 +3029,68 @@ pub fn can_user_pin_events(local_power_level: i64, pinned_events_level: i64) -> 
     local_power_level >= pinned_events_level
 }
 
+/// Diff between previous and updated `m.room.pinned_events` `content.pinned` lists.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PinnedEventsDiff {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+/// Diffs `prev_pinned` against `next_pinned` while deduplicating and preserving order.
+///
+/// Reordering the same set of event IDs produces an empty diff (`added` and `removed` empty).
+pub fn diff_pinned_events(prev_pinned: &[String], next_pinned: &[String]) -> PinnedEventsDiff {
+    let mut prev_set = std::collections::BTreeSet::new();
+    let mut prev_ordered = Vec::new();
+    for id in prev_pinned {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && prev_set.insert(trimmed) {
+            prev_ordered.push(trimmed);
+        }
+    }
+
+    let mut next_set = std::collections::BTreeSet::new();
+    let mut added = Vec::new();
+    for id in next_pinned {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && next_set.insert(trimmed) && !prev_set.contains(trimmed) {
+            added.push(trimmed.to_owned());
+        }
+    }
+
+    let mut removed = Vec::new();
+    for id in prev_ordered {
+        if !next_set.contains(id) {
+            removed.push(id.to_owned());
+        }
+    }
+
+    PinnedEventsDiff { added, removed }
+}
+
+/// Formats a pin/unpin failure into a clear inline notice when caused by restrictive `m.room.power_levels`.
+pub fn format_pin_permission_error(is_pin: bool, raw_error: &str) -> String {
+    let trimmed = raw_error.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let is_permission_denied = lower.contains("m_forbidden")
+        || lower.contains("forbidden")
+        || lower.contains("power level")
+        || lower.contains("not enough power")
+        || lower.contains("403")
+        || lower.contains("permission");
+    if is_permission_denied {
+        let verb = if is_pin { "pin" } else { "unpin" };
+        format!(
+            "Cannot {verb} message: room power levels (m.room.power_levels) restrict m.room.pinned_events."
+        )
+    } else if trimmed.is_empty() {
+        let verb = if is_pin { "pin" } else { "unpin" };
+        format!("Failed to {verb} message.")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// Searches already-loaded timeline messages in `room_id` for all whitespace-separated
 /// case-insensitive tokens in `query`, ordered newest-first and capped at `limit`.
 pub fn search_timeline_messages(
@@ -3050,7 +3116,9 @@ pub fn search_timeline_messages(
             TimelinePayload::Text { body, .. } => body.as_str(),
             TimelinePayload::Sticker(meta) => meta.body.as_str(),
             TimelinePayload::Attachment(meta) => meta.filename.as_str(),
-            TimelinePayload::UnableToDecrypt { .. } | TimelinePayload::Redacted => continue,
+            TimelinePayload::UnableToDecrypt { .. }
+            | TimelinePayload::SystemPinNotice { .. }
+            | TimelinePayload::Redacted => continue,
         };
 
         let sender_display_name = msg.display_sender();
@@ -4201,6 +4269,46 @@ mod tests {
         };
         assert!(snap.is_pinned("$e1"));
         assert!(!snap.is_pinned("$e999"));
+    }
+
+    #[test]
+    fn diff_pinned_events_detects_adds_removes_and_noops() {
+        // Added pins only.
+        let added = diff_pinned_events(&["$e1".to_owned()], &["$e1".to_owned(), "$e2".to_owned()]);
+        assert_eq!(added.added, vec!["$e2".to_owned()]);
+        assert!(added.removed.is_empty());
+
+        // Removed pins only.
+        let removed =
+            diff_pinned_events(&["$e1".to_owned(), "$e2".to_owned()], &["$e2".to_owned()]);
+        assert!(removed.added.is_empty());
+        assert_eq!(removed.removed, vec!["$e1".to_owned()]);
+
+        // Reordered same set is a no-op.
+        let noop = diff_pinned_events(
+            &["$e1".to_owned(), "$e2".to_owned(), "$e2".to_owned()],
+            &["$e2".to_owned(), "$e1".to_owned()],
+        );
+        assert!(noop.added.is_empty());
+        assert!(noop.removed.is_empty());
+    }
+
+    #[test]
+    fn format_pin_permission_error_explains_power_levels() {
+        let msg = format_pin_permission_error(
+            true,
+            "M_FORBIDDEN: You don't have permission to post that event",
+        );
+        assert!(msg.contains("m.room.power_levels"));
+        assert!(msg.contains("m.room.pinned_events"));
+
+        let unpin_msg = format_pin_permission_error(false, "403 Forbidden: power level too low");
+        assert!(unpin_msg.contains("Cannot unpin message"));
+
+        assert_eq!(
+            format_pin_permission_error(true, "network timeout"),
+            "network timeout"
+        );
     }
 
     #[test]
