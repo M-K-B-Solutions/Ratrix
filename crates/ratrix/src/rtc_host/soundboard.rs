@@ -92,7 +92,9 @@ impl DecodedClipLru {
 
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+        self.entries.shrink_to_fit();
         self.order.clear();
+        self.order.shrink_to_fit();
         self.total_bytes = 0;
     }
 }

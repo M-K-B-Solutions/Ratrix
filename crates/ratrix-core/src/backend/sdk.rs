@@ -678,6 +678,26 @@ impl SdkRuntimeMaps {
         self.space_hierarchy_order.clear();
     }
 
+    /// Clears and shrinks only safely reconstructible lookup caches for close-to-tray trimming.
+    ///
+    /// Preserves `media_sources` / `media_source_order` (already capped metadata needed to
+    /// re-download attachments, voice notes, and encrypted images after `TrimForTray` wipes the
+    /// private RAM cache without re-fetching timelines), plus UTD tracking, reaction maps,
+    /// verification flows, optimistic space/room overlays, pack sync markers, and watcher abort
+    /// handles so active sync and E2EE are undisturbed.
+    fn trim_transient_caches(&mut self) {
+        self.display_name_cache.clear();
+        self.display_name_cache.shrink_to_fit();
+        self.member_display_name_cache.clear();
+        self.member_display_name_cache.shrink_to_fit();
+        self.member_display_name_order.clear();
+        self.member_display_name_order.shrink_to_fit();
+        self.space_hierarchy_cache.clear();
+        self.space_hierarchy_cache.shrink_to_fit();
+        self.space_hierarchy_order.clear();
+        self.space_hierarchy_order.shrink_to_fit();
+    }
+
     fn record_pending_space_child(
         &mut self,
         space_id: String,
@@ -1921,6 +1941,17 @@ impl MatrixSdkBackend {
 }
 
 impl MatrixBackend for MatrixSdkBackend {
+    async fn trim_transient_caches(&self) {
+        let maps = {
+            let guard = self.active.read().await;
+            guard.as_ref().map(|active| Arc::clone(&active.maps))
+        };
+        if let Some(maps) = maps {
+            let mut guard = maps.lock().unwrap_or_else(|e| e.into_inner());
+            guard.trim_transient_caches();
+        }
+    }
+
     async fn discover_homeserver_auth(
         &self,
         input: &str,
@@ -12436,5 +12467,54 @@ mod tests {
             "!space{}:hs",
             MAX_SPACE_HIERARCHY_CACHE_ENTRIES + 7
         )));
+    }
+
+    #[test]
+    fn trim_transient_caches_clears_reconstructible_maps_and_preserves_sync_state() {
+        let mut maps = SdkRuntimeMaps::default();
+        let now = Instant::now();
+        maps.record_media_source(
+            "!r:hs".to_owned(),
+            "$ev1".to_owned(),
+            CachedMediaEntry {
+                filename: "file.bin".to_owned(),
+                mime_type: "application/octet-stream".to_owned(),
+                source: MediaSource::Plain("mxc://example.org/id".into()),
+            },
+        );
+        maps.record_member_display_name("!r:hs", "@alice:hs", Some("Alice".to_owned()), now);
+        maps.set_cached_space_hierarchy(
+            "!space:hs".to_owned(),
+            Vec::new(),
+            now + Duration::from_secs(60),
+        );
+        let dummy_raw = Raw::<OriginalSyncRoomEncryptedEvent>::from_json_string("{}".to_owned())
+            .expect("dummy raw");
+        maps.record_utd(CachedUtdEvent {
+            room_id: "!r:hs".to_owned(),
+            event_id: "$utd1".to_owned(),
+            session_id: Some("sess1".to_owned()),
+            raw: dummy_raw,
+        });
+        maps.synced_pack_rooms.insert("!r:hs".to_owned());
+
+        maps.trim_transient_caches();
+
+        // `media_sources` must remain intact so attachments/voice notes/inline images can still
+        // be re-downloaded after close-to-tray wipes the private RAM cache.
+        assert_eq!(maps.media_sources.len(), 1);
+        assert_eq!(maps.media_source_order.len(), 1);
+        assert!(maps
+            .media_sources
+            .contains_key(&("!r:hs".to_owned(), "$ev1".to_owned())));
+        assert!(maps.display_name_cache.is_empty());
+        assert!(maps.member_display_name_cache.is_empty());
+        assert!(maps.member_display_name_order.is_empty());
+        assert!(maps.space_hierarchy_cache.is_empty());
+        assert!(maps.space_hierarchy_order.is_empty());
+        // Sync & E2EE state must remain intact.
+        assert_eq!(maps.utd_events.len(), 1);
+        assert_eq!(maps.utd_order.len(), 1);
+        assert!(maps.synced_pack_rooms.contains("!r:hs"));
     }
 }

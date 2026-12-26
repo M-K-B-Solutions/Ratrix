@@ -1314,6 +1314,95 @@ fn main_close_to_tray_keeps_popout_alive_clears_active_window_by_id_and_marks_tr
     assert!(quit_plan.quit_app);
     assert!(!quit_plan.publish_tray_hidden);
     assert!(!quit_plan.wipe_private_ram_cache);
+    assert!(!quit_plan.enter_tray_idle);
+}
+
+#[test]
+fn resolve_window_closed_enter_tray_idle_handles_internal_popout_and_opening_guard() {
+    use super::{resolve_window_closed_by_id, PopoutCloseDisposition};
+    use std::collections::HashSet;
+
+    let main_id = gpui::WindowId::from(10u64);
+    let popout_id = gpui::WindowId::from(20u64);
+    let mut internal_popouts = HashSet::new();
+
+    // Main closes to tray with no popout open -> enters tray idle immediately.
+    let main_only = resolve_window_closed_by_id(
+        main_id,
+        Some(main_id),
+        None,
+        None,
+        &mut internal_popouts,
+        false,
+        true,
+        true,
+        false,
+    );
+    assert!(main_only.enter_tray_idle);
+
+    // Main closes to tray while a popout window is still open -> stays active for popout.
+    let main_with_popout = resolve_window_closed_by_id(
+        main_id,
+        Some(main_id),
+        Some(popout_id),
+        Some(("@bob:hs".to_owned(), "TR_1".to_owned())),
+        &mut internal_popouts,
+        false,
+        true,
+        true,
+        false,
+    );
+    assert!(!main_with_popout.enter_tray_idle);
+
+    // Internal popout close (`close_popout_window_internally` already cleared `popout_window`)
+    // while main is hidden in tray -> must still enter tray idle.
+    internal_popouts.insert(popout_id);
+    let internal_last = resolve_window_closed_by_id(
+        popout_id,
+        None,
+        None,
+        Some(("@bob:hs".to_owned(), "TR_1".to_owned())),
+        &mut internal_popouts,
+        false,
+        true,
+        true,
+        false,
+    );
+    assert_eq!(
+        internal_last.popout_disposition,
+        PopoutCloseDisposition::Internal
+    );
+    assert!(internal_last.enter_tray_idle);
+    assert!(!internal_last.quit_app);
+
+    // Closing main or internal popout while `open_or_focus_main_window` is in progress must NOT
+    // trigger a spurious tray pause.
+    internal_popouts.insert(popout_id);
+    let internal_while_opening = resolve_window_closed_by_id(
+        popout_id,
+        None,
+        None,
+        None,
+        &mut internal_popouts,
+        true,
+        true,
+        true,
+        false,
+    );
+    assert!(!internal_while_opening.enter_tray_idle);
+
+    let main_while_opening = resolve_window_closed_by_id(
+        main_id,
+        Some(main_id),
+        None,
+        None,
+        &mut internal_popouts,
+        true,
+        true,
+        true,
+        false,
+    );
+    assert!(!main_while_opening.enter_tray_idle);
 }
 
 #[test]

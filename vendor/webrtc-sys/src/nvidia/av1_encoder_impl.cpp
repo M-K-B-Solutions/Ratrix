@@ -107,18 +107,7 @@ int32_t NvidiaAV1EncoderImpl::InitEncode(
   }
 
   // RATRIX PATCH (v0.4.1): each encoder instance owns a CudaContext
-  // reference from InitEncode() until Release().
-  if (!cuda_context_) {
-    auto* ctx = livekit_ffi::CudaContext::GetInstance();
-    if (!ctx->Initialize()) {
-      RTC_LOG(LS_ERROR) << "Failed to initialize CUDA context.";
-      ReportError();
-      return WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
-    }
-    cuda_context_ = ctx;
-    cu_context_ = cuda_context_->GetContext();
-  }
-
+  // reference from InitEncode() until Release() (or SuspendGpuResources()).
   codec_ = *inst;
   sent_decodable_keyframe_ = false;
   cached_sequence_header_obu_.clear();
@@ -132,13 +121,6 @@ int32_t NvidiaAV1EncoderImpl::InitEncode(
     codec_.simulcastStream[0].height = codec_.height;
   }
 
-  const size_t new_capacity =
-      CalcBufferSize(VideoType::kI420, codec_.width, codec_.height);
-  encoded_image_.SetEncodedData(EncodedImageBuffer::Create(new_capacity));
-  encoded_image_._encodedWidth = codec_.width;
-  encoded_image_._encodedHeight = codec_.height;
-  encoded_image_.set_size(0);
-
   configuration_.sending = false;
   configuration_.frame_dropping_on = codec_.GetFrameDropEnabled();
   configuration_.key_frame_interval =
@@ -151,10 +133,47 @@ int32_t NvidiaAV1EncoderImpl::InitEncode(
   configuration_.target_bps = codec_.startBitrate * 1000;
   configuration_.max_bps = codec_.maxBitrate * 1000;
 
-  const CUresult result = cuCtxSetCurrent(cu_context_);
-  if (result != CUDA_SUCCESS) {
+  int32_t create_ret = CreateAndConfigureEncoder();
+  if (create_ret != WEBRTC_VIDEO_CODEC_OK) {
     ReportError();
     Release();
+    return create_ret;
+  }
+
+  RTC_LOG(LS_INFO) << "NVIDIA AV1 NVENC initialized: " << codec_.width << "x"
+                   << codec_.height << " @ " << codec_.maxFramerate
+                   << "fps, target_bps=" << configuration_.target_bps;
+
+  ReportInit();
+
+  SimulcastRateAllocator init_allocator(env_, codec_);
+  VideoBitrateAllocation allocation =
+      init_allocator.Allocate(VideoBitrateAllocationParameters(
+          DataRate::KilobitsPerSec(codec_.startBitrate), codec_.maxFramerate));
+  SetRates(RateControlParameters(allocation, codec_.maxFramerate));
+  return WEBRTC_VIDEO_CODEC_OK;
+}
+
+int32_t NvidiaAV1EncoderImpl::CreateAndConfigureEncoder() {
+  if (!cuda_context_) {
+    auto* ctx = livekit_ffi::CudaContext::GetInstance();
+    if (!ctx->Initialize()) {
+      RTC_LOG(LS_ERROR) << "Failed to initialize CUDA context.";
+      return WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
+    }
+    cuda_context_ = ctx;
+    cu_context_ = cuda_context_->GetContext();
+  }
+
+  const size_t new_capacity =
+      CalcBufferSize(VideoType::kI420, codec_.width, codec_.height);
+  encoded_image_.SetEncodedData(EncodedImageBuffer::Create(new_capacity));
+  encoded_image_._encodedWidth = codec_.width;
+  encoded_image_._encodedHeight = codec_.height;
+  encoded_image_.set_size(0);
+
+  const CUresult result = cuCtxSetCurrent(cu_context_);
+  if (result != CUDA_SUCCESS) {
     return WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
   }
 
@@ -167,8 +186,6 @@ int32_t NvidiaAV1EncoderImpl::InitEncode(
     }
   } catch (const NVENCException& e) {
     RTC_LOG(LS_ERROR) << "Failed Initialize NvEncoder " << e.what();
-    ReportError();
-    Release();
     return WEBRTC_VIDEO_CODEC_ERROR;
   }
 
@@ -218,23 +235,59 @@ int32_t NvidiaAV1EncoderImpl::InitEncode(
     encoder_->CreateEncoder(&nv_initialize_params_);
   } catch (const NVENCException& e) {
     RTC_LOG(LS_ERROR) << "Failed Initialize NvEncoder " << e.what();
-    ReportError();
-    Release();
     return WEBRTC_VIDEO_CODEC_ERROR;
   }
-
-  RTC_LOG(LS_INFO) << "NVIDIA AV1 NVENC initialized: " << codec_.width << "x"
-                   << codec_.height << " @ " << codec_.maxFramerate
-                   << "fps, target_bps=" << configuration_.target_bps;
-
-  ReportInit();
-
-  SimulcastRateAllocator init_allocator(env_, codec_);
-  VideoBitrateAllocation allocation =
-      init_allocator.Allocate(VideoBitrateAllocationParameters(
-          DataRate::KilobitsPerSec(codec_.startBitrate), codec_.maxFramerate));
-  SetRates(RateControlParameters(allocation, codec_.maxFramerate));
   return WEBRTC_VIDEO_CODEC_OK;
+}
+
+void NvidiaAV1EncoderImpl::SuspendGpuResources() {
+  if (!encoder_ && !cu_scaled_array_ && !cuda_context_) {
+    suspended_ = true;
+    return;
+  }
+  if (cu_context_ != nullptr) {
+    cuCtxSetCurrent(cu_context_);
+  }
+  if (encoder_) {
+    encoder_->DestroyEncoder();
+    encoder_.reset();
+  }
+  if (cu_scaled_array_) {
+    cuArrayDestroy(cu_scaled_array_);
+    cu_scaled_array_ = nullptr;
+  }
+  encoded_image_.ClearEncodedData();
+  sent_decodable_keyframe_ = false;
+  cached_sequence_header_obu_.clear();
+  svc_controller_ = ScalableVideoControllerNoLayering();
+  if (cuda_context_) {
+    RTC_LOG(LS_INFO) << "NvidiaAV1EncoderImpl::SuspendGpuResources: releasing "
+                        "NVENC session and CUDA context ref at target_bps=0.";
+    cuda_context_->Shutdown();
+    cuda_context_ = nullptr;
+    cu_context_ = nullptr;
+  }
+  suspended_ = true;
+  configuration_.key_frame_request = true;
+}
+
+bool NvidiaAV1EncoderImpl::ResumeGpuResources() {
+  sent_decodable_keyframe_ = false;
+  cached_sequence_header_obu_.clear();
+  svc_controller_ = ScalableVideoControllerNoLayering();
+  if (CreateAndConfigureEncoder() != WEBRTC_VIDEO_CODEC_OK) {
+    ReportError();
+    Release();
+    return false;
+  }
+  suspended_ = false;
+  configuration_.key_frame_request = true;
+  RTC_LOG(LS_INFO) << "NvidiaAV1EncoderImpl::ResumeGpuResources: recreated "
+                      "NVENC session "
+                   << codec_.width << "x" << codec_.height
+                   << " @ " << configuration_.max_frame_rate
+                   << "fps, target_bps=" << configuration_.target_bps;
+  return true;
 }
 
 int32_t NvidiaAV1EncoderImpl::RegisterEncodeCompleteCallback(
@@ -246,6 +299,10 @@ int32_t NvidiaAV1EncoderImpl::RegisterEncodeCompleteCallback(
 int32_t NvidiaAV1EncoderImpl::Release() {
   // RATRIX PATCH (v0.4.1): destroy every CUDA/NVENC object while the CUDA
   // context is still alive, then release this instance's CudaContext ref.
+  suspended_ = false;
+  if (cu_context_ != nullptr) {
+    cuCtxSetCurrent(cu_context_);
+  }
   if (encoder_) {
     encoder_->DestroyEncoder();
     encoder_ = nullptr;
@@ -254,6 +311,9 @@ int32_t NvidiaAV1EncoderImpl::Release() {
     cuArrayDestroy(cu_scaled_array_);
     cu_scaled_array_ = nullptr;
   }
+  encoded_image_.ClearEncodedData();
+  sent_decodable_keyframe_ = false;
+  cached_sequence_header_obu_.clear();
   if (cuda_context_) {
     RTC_LOG(LS_INFO) << "NvidiaAV1EncoderImpl::Release: releasing CUDA "
                         "context ref.";
@@ -268,6 +328,9 @@ int32_t NvidiaAV1EncoderImpl::Encode(
     const VideoFrame& input_frame,
     const std::vector<VideoFrameType>* frame_types) {
   if (!encoder_) {
+    if (suspended_ && !configuration_.sending) {
+      return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
+    }
     ReportError();
     return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
   }
@@ -462,26 +525,51 @@ VideoEncoder::EncoderInfo NvidiaAV1EncoderImpl::GetEncoderInfo() const {
 
 void NvidiaAV1EncoderImpl::SetRates(
     const RateControlParameters& parameters) {
-  if (!encoder_) {
+  if (!encoder_ && !suspended_) {
     RTC_LOG(LS_WARNING) << "SetRates() while uninitialized.";
     return;
   }
 
-  if (!std::isfinite(parameters.framerate_fps) ||
-      parameters.framerate_fps < 1.0) {
-    RTC_LOG(LS_WARNING) << "Invalid frame rate: " << parameters.framerate_fps;
-    return;
-  }
-
+  // Handle target_bps == 0 before cuCtxSetCurrent so repeated pauses on an
+  // already-suspended encoder (cu_context_ == nullptr) succeed idempotently.
   const uint32_t target_bps = parameters.bitrate.get_sum_bps();
   if (target_bps == 0) {
     configuration_.SetStreamState(false);
+    SuspendGpuResources();
     return;
   }
 
+  double framerate_fps = parameters.framerate_fps;
+  if (!std::isfinite(framerate_fps) || framerate_fps <= 0.0) {
+    const uint32_t fallback_fps = std::max<uint32_t>(codec_.maxFramerate, 1);
+    RTC_LOG(LS_WARNING) << "Invalid frame rate " << parameters.framerate_fps
+                        << "; using " << fallback_fps << " fps.";
+    framerate_fps = static_cast<double>(fallback_fps);
+  }
+
   const uint32_t frame_rate = static_cast<uint32_t>(std::clamp(
-      std::round(parameters.framerate_fps), 1.0,
+      std::round(framerate_fps), 1.0,
       static_cast<double>(std::numeric_limits<uint32_t>::max())));
+
+  if (suspended_) {
+    codec_.maxFramerate = frame_rate;
+    codec_.maxBitrate = target_bps / 1000;
+    configuration_.target_bps = target_bps;
+    configuration_.max_frame_rate = frame_rate;
+    if (!ResumeGpuResources()) {
+      return;
+    }
+    configuration_.SetStreamState(true);
+    return;
+  }
+
+  const CUresult ctx_result = cuCtxSetCurrent(cu_context_);
+  if (ctx_result != CUDA_SUCCESS) {
+    RTC_LOG(LS_WARNING) << "SetRates(): cuCtxSetCurrent failed: "
+                        << static_cast<int>(ctx_result);
+    return;
+  }
+
   try {
     if (!encoder_->SetRates(frame_rate, target_bps)) {
       RTC_LOG(LS_WARNING) << "Failed to reconfigure NVENC rates: encoder is "

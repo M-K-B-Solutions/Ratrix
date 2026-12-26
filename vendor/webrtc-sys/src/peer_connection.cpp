@@ -221,9 +221,43 @@ std::shared_ptr<RtpSender> PeerConnection::add_track(
 }
 
 void PeerConnection::remove_track(std::shared_ptr<RtpSender> sender) const {
-  auto error = peer_connection_->RemoveTrackOrError(sender->rtc_sender());
+  auto rtc_sender = sender ? sender->rtc_sender() : nullptr;
+  // RATRIX PATCH (v0.4.9): LiveKit creates a new kSendOnly video transceiver on
+  // every publish_track() and never reuses removed video senders. In Unified
+  // Plan, RemoveTrackOrError() alone only marks the transceiver inactive without
+  // reliably tearing down VideoSendStream / VideoStreamEncoder / NVENC / CUDA
+  // until PeerConnection::Close(). Stopping the removed kSendOnly video
+  // transceiver frees the encoder, threads, and VRAM immediately on unpublish.
+  webrtc::scoped_refptr<webrtc::RtpTransceiverInterface> stop_video_transceiver;
+  if (rtc_sender && rtc_sender->media_type() == webrtc::MediaType::VIDEO) {
+    for (const auto& transceiver : peer_connection_->GetTransceivers()) {
+      if (transceiver && transceiver->sender() == rtc_sender &&
+          !transceiver->stopped() &&
+          transceiver->direction() ==
+              webrtc::RtpTransceiverDirection::kSendOnly) {
+        stop_video_transceiver = transceiver;
+        break;
+      }
+    }
+  }
+
+  auto error = peer_connection_->RemoveTrackOrError(rtc_sender);
   if (!error.ok())
     throw BridgeException(serialize_error(to_error(error)));
+
+  if (stop_video_transceiver && !stop_video_transceiver->stopped()) {
+    auto stop_error = stop_video_transceiver->StopStandard();
+    if (!stop_error.ok()) {
+      RTC_LOG(LS_WARNING)
+          << "PeerConnection::remove_track: StopStandard() failed on removed "
+             "kSendOnly video transceiver: "
+          << stop_error.message();
+    } else {
+      RTC_LOG(LS_INFO)
+          << "PeerConnection::remove_track: stopped removed kSendOnly video "
+             "transceiver to release encoder/GPU resources.";
+    }
+  }
 }
 
 void PeerConnection::get_stats(

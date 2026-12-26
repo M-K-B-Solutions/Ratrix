@@ -50,6 +50,16 @@ pub(super) fn clear_portal_restore_token(selection: &StdMutex<CaptureSelectionSt
     guard.reuse_restore_token_once = false;
 }
 
+/// Clears and shrinks cached capture/audio target discovery lists while preserving user-selected IDs.
+pub(super) fn clear_discovered_targets(selection: &StdMutex<CaptureSelectionState>) {
+    let mut guard = lock_unpoisoned(selection);
+    guard.capture_targets.clear();
+    guard.capture_targets.shrink_to_fit();
+    guard.audio_targets.clear();
+    guard.audio_targets.shrink_to_fit();
+    guard.targets_discovered = false;
+}
+
 #[inline]
 pub(super) fn needs_lazy_target_discovery(selection: &StdMutex<CaptureSelectionState>) -> bool {
     !lock_unpoisoned(selection).targets_discovered

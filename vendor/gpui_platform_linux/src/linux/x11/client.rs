@@ -274,6 +274,15 @@ impl X11ClientStatePtr {
             state.cursor_hidden_window = None;
         }
         state.cursor_styles.remove(&x_window);
+        // RATRIX PATCH (v0.4.9): drop the shared Vulkan WgpuContext when hidden in tray
+        // (no open windows remain) and drop it strictly after releasing the RefCell borrow.
+        let dropped_gpu = crate::linux::gpu_lifecycle::should_release_gpu_context_on_window_drop(
+            state.windows.len(),
+        )
+        .then(|| state.gpu_context.borrow_mut().take())
+        .flatten();
+        drop(state);
+        drop(dropped_gpu);
     }
 
     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
@@ -1713,7 +1722,9 @@ impl X11Client {
         let atoms = state.atoms;
         let scale_factor = state.scale_factor;
         let appearance = state.common.borrow().appearance;
-        let compositor_gpu = state.compositor_gpu.take();
+        // RATRIX PATCH: copy `compositor_gpu` instead of `.take()` so reopening from tray
+        // recreates `WgpuContext` with the original compositor GPU hint on hybrid laptops.
+        let compositor_gpu = state.compositor_gpu;
         let supports_xinput_gestures = state.supports_xinput_gestures;
         let is_bgr = state
             .resource_database

@@ -26,7 +26,27 @@ VideoFrameBuffer::VideoFrameBuffer(
     : buffer_(std::move(buffer)) {}
 
 VideoFrameBufferType VideoFrameBuffer::buffer_type() const {
-  return static_cast<VideoFrameBufferType>(buffer_->type());
+  // RATRIX PATCH (v0.4.9): WebRTC's VideoFrameBuffer::Type has kI210 (6) and
+  // kI410 (7) before kNV12 (8), whereas livekit_ffi::VideoFrameBufferType puts
+  // NV12 at 6. A raw static_cast returned 8 for kNV12 and panicked in Rust.
+  switch (buffer_->type()) {
+    case webrtc::VideoFrameBuffer::Type::kNative:
+      return VideoFrameBufferType::Native;
+    case webrtc::VideoFrameBuffer::Type::kI420:
+      return VideoFrameBufferType::I420;
+    case webrtc::VideoFrameBuffer::Type::kI420A:
+      return VideoFrameBufferType::I420A;
+    case webrtc::VideoFrameBuffer::Type::kI422:
+      return VideoFrameBufferType::I422;
+    case webrtc::VideoFrameBuffer::Type::kI444:
+      return VideoFrameBufferType::I444;
+    case webrtc::VideoFrameBuffer::Type::kI010:
+      return VideoFrameBufferType::I010;
+    case webrtc::VideoFrameBuffer::Type::kNV12:
+      return VideoFrameBufferType::NV12;
+    default:
+      return VideoFrameBufferType::Native;
+  }
 }
 
 unsigned int VideoFrameBuffer::width() const {

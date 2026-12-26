@@ -13,6 +13,9 @@ mod worker_pool;
 #[path = "../vendor/gpui_platform_linux/src/linux/activation_token.rs"]
 mod activation_token;
 
+#[path = "../vendor/gpui_platform_linux/src/linux/gpu_lifecycle.rs"]
+mod gpu_lifecycle;
+
 #[path = "../vendor/gpui_platform_linux/src/linux/x11/wm_class.rs"]
 mod x11_wm_class;
 
@@ -142,5 +145,29 @@ fn x11_wm_class_is_emitted_on_create_and_flushed_on_set_app_id() {
     assert!(
         patch_doc.contains("format_wm_class_property"),
         "RATRIX_PATCH.md must document the X11 WM_CLASS patch"
+    );
+}
+
+#[test]
+fn linux_clients_preserve_compositor_gpu_across_tray_restore() {
+    let crate_root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../vendor/gpui_platform_linux");
+    let wayland_client = std::fs::read_to_string(crate_root.join("src/linux/wayland/client.rs"))
+        .expect("read wayland client.rs");
+    let x11_client = std::fs::read_to_string(crate_root.join("src/linux/x11/client.rs"))
+        .expect("read x11 client.rs");
+    assert!(
+        !wayland_client.contains("state.compositor_gpu.take()"),
+        "WaylandClient::open_window must copy state.compositor_gpu instead of .take()"
+    );
+    assert!(
+        !x11_client.contains("state.compositor_gpu.take()"),
+        "X11Client::open_window must copy state.compositor_gpu instead of .take()"
+    );
+    let patch_doc =
+        std::fs::read_to_string(crate_root.join("RATRIX_PATCH.md")).expect("read RATRIX_PATCH.md");
+    assert!(
+        patch_doc.contains("compositor_gpu"),
+        "RATRIX_PATCH.md must document preserving compositor_gpu across tray restore"
     );
 }

@@ -95,7 +95,8 @@ pub use voice_note::{
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    configure_glibc_arena_limit, reclaim_os_heap_memory, set_x11_window_always_on_top,
+    configure_glibc_arena_limit, reclaim_idle_process_memory, reclaim_os_heap_memory,
+    set_x11_window_always_on_top,
     start_audio_device_watcher as start_platform_audio_device_watcher,
     LinuxAppAudioCapture as PlatformAppAudioCapture, LinuxGlobalPtt as PlatformGlobalPtt,
     LinuxHardwareProbe as PlatformHardwareProbe, LinuxScreenCapture as PlatformScreenCapture,
@@ -103,16 +104,11 @@ pub use linux::{
 
 #[cfg(target_os = "windows")]
 pub use windows::{
-    set_win32_window_always_on_top,
+    reclaim_idle_process_memory, reclaim_os_heap_memory, set_win32_window_always_on_top,
     start_audio_device_watcher as start_platform_audio_device_watcher,
     WindowsAppAudioCapture as PlatformAppAudioCapture, WindowsGlobalPtt as PlatformGlobalPtt,
     WindowsHardwareProbe as PlatformHardwareProbe, WindowsScreenCapture as PlatformScreenCapture,
 };
-
-/// Zero-cost no-op on Windows (heap reclamation via `malloc_trim(0)` is Linux glibc-only).
-#[cfg(target_os = "windows")]
-#[inline]
-pub fn reclaim_os_heap_memory() {}
 
 /// Zero-cost no-op on Windows (glibc `mallopt(M_ARENA_MAX, 2)` is Linux GNU-only).
 #[cfg(target_os = "windows")]

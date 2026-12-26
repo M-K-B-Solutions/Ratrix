@@ -46,6 +46,9 @@ pub enum CoreCommand {
     /// Wipes only the in-memory `RamOnly` private attachment LRU (e.g. when hiding window to tray)
     /// without removing `EncryptedAtRest` disk blobs or OS keyring keys.
     WipePrivateRamCache,
+    /// Wipes the in-memory private RAM cache and clears/shrinks safely reconstructible backend
+    /// lookup caches when the last window closes to the system tray.
+    TrimForTray,
     SelectSpace(String),
     SelectRoom(String),
     SelectThread(Option<String>),
@@ -1061,6 +1064,7 @@ pub enum BackendEffect {
     ClearPublicCache,
     WipePrivateCache,
     WipePrivateRamCache,
+    TrimForTray,
     SendCallNotification {
         room_id: String,
         notification_type: CallNotificationType,

@@ -1,6 +1,7 @@
 mod activation_token; // RATRIX PATCH: thread-safe external xdg_activation_v1 token handoff.
 mod dispatcher;
 mod display_connection;
+mod gpu_lifecycle; // RATRIX PATCH (v0.4.9): drop shared WgpuContext when last window closes.
 mod headless;
 mod keyboard;
 mod platform;

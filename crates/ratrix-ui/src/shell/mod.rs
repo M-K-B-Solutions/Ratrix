@@ -1103,14 +1103,16 @@ impl RatrixShell {
             ..Default::default()
         };
         if local_preview.attached {
-            local_preview.last_dispatched_enabled = Some(
-                local_preview.effective_backend_enabled(
-                    active_video_stream
-                        .as_ref()
-                        .is_some_and(is_local_preview_stream_key),
-                    initial_stage_visible,
-                ),
+            let preview_enabled = local_preview.effective_backend_enabled(
+                active_video_stream
+                    .as_ref()
+                    .is_some_and(is_local_preview_stream_key),
+                initial_stage_visible,
             );
+            local_preview.last_dispatched_enabled = Some(preview_enabled);
+            rtc_bridge.send(RtcViewCommand::SetLocalScreensharePreviewEnabled(
+                preview_enabled,
+            ));
         }
 
         let mut draft_sync = DraftSyncTracker::default();

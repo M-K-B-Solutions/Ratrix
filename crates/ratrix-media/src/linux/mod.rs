@@ -11,7 +11,9 @@ pub mod probe;
 pub mod window_ops;
 
 pub use audio_watch::start_audio_device_watcher;
-pub use memory::{configure_glibc_arena_limit, reclaim_os_heap_memory};
+pub use memory::{
+    configure_glibc_arena_limit, reclaim_idle_process_memory, reclaim_os_heap_memory,
+};
 pub use pipewire_audio::{
     build_pw_audio_enum_format_pod, build_pw_audio_properties, pw_reopen_backoff_ms,
     resolve_pw_target_node_name, start_pipewire_audio_output, start_pipewire_mic_capture,

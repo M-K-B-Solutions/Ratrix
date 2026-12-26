@@ -392,6 +392,64 @@ hardware H.264 decoder failures on both Linux and Windows:
     routing (`Hardware` -> MFT, `Auto` -> NVENC -> MFT), AV1/`PreEncoded` non-wrapping, `apm.cpp`
     48 kHz processing and error-code guards, `MftAnnexBSpsPpsCache`, and VA-API RC helper math.
 
+## NVENC suspension at `target_bps == 0`, stopped video send transceivers & direct NVDEC `NV12Buffer` output
+
+### NVENC H.264 / H.265 / AV1 suspend & resume
+
+- `livekit`'s `unpublish_track()` removes the sender via `PeerConnection::remove_track()`, which in
+  WebRTC Unified Plan keeps the `VideoEncoder` instance alive and calls `SetRates(target_bps = 0)`
+  until `PeerConnection::Close()` on `LeaveCall`. Previously that left `NvEncoderCuda`,
+  `encoded_image_` buffers, and the encoder's `CudaContext` reference pinned for the rest of the
+  call (~367 MiB VRAM, ~180 MiB RSS, +19 `/dev/nvidia*` FDs, +17 CUDA threads).
+- `src/nvidia/h264_encoder_impl.{h,cpp}`, `src/nvidia/h265_encoder_impl.{h,cpp}`,
+  `src/nvidia/av1_encoder_impl.{h,cpp}`:
+  - Extracted `CreateAndConfigureEncoder()` (shared by `InitEncode()` and `ResumeGpuResources()`).
+  - Added `SuspendGpuResources()` called on `target_bps == 0` (checked before `cuCtxSetCurrent`
+    so repeated pauses on an already-suspended encoder are idempotent). Destroys `encoder_`,
+    `cu_scaled_array_`, clears `encoded_image_` buffer, releases `cuda_context_->Shutdown()`, marks
+    `suspended_ = true`, and sets `configuration_.key_frame_request = true` (AV1 also resets
+    `sent_decodable_keyframe_`, `cached_sequence_header_obu_`, and `svc_controller_`).
+  - Added `ResumeGpuResources()` called lazily on `SetRates(target_bps > 0)` while `suspended_`,
+    updating `codec_` / `configuration_` rate/fps first and forcing a keyframe on resume.
+  - `Encode()` returns `WEBRTC_VIDEO_CODEC_NO_OUTPUT` when `!encoder_ && suspended_ &&
+    !configuration_.sending` so trailing queued frames never look like an uninitialized failure.
+  - H.265 `Encode()` now guards `!frame_types->empty()` before indexing `(*frame_types)[0]`; H.265
+    and AV1 `SetRates()` now call `cuCtxSetCurrent(cu_context_)` before live reconfiguration and
+    fall back to `codec_.maxFramerate` for non-positive/non-finite frame rates, matching H.264.
+  - `Release()` resets `suspended_ = false` and clears `encoded_image_` data (plus AV1's keyframe
+    state and cached sequence header OBU).
+
+### Stop removed `kSendOnly` video transceivers immediately on unpublish
+
+- `src/peer_connection.cpp` (`PeerConnection::remove_track`):
+  - LiveKit's `create_sender_for_pc()` allocates a fresh `kSendOnly` video transceiver on every
+    `publish_track()` and never reuses removed video senders, while `finish_unpublish()` only calls
+    `RemoveTrackOrError()`. In Unified Plan, leaving that transceiver non-stopped kept
+    `VideoSendStream`, `VideoStreamEncoder`, `VideoEncoderQueue`, and the encoder's GPU context
+    alive until `PeerConnection::Close()` (~371 MiB VRAM, ~173 MiB RSS, +19 `/dev/nvidia*` FDs,
+    +9 threads pinned after `StopScreenshare`).
+  - After `RemoveTrackOrError()` succeeds for a video sender, `remove_track()` now calls
+    `StopStandard()` on the matching non-stopped `kSendOnly` video transceiver (audio and
+    `RecvOnly`/`SendRecv` transceivers are untouched). Applies across both Linux/CUDA and
+    Windows/non-CUDA builds so NVENC, VA-API, MediaFoundation, and software encoders release
+    immediately on `StopScreenshare`.
+
+### NVDEC direct `NV12Buffer` output
+
+- `src/nvidia/h264_decoder_impl.cpp` and `src/nvidia/h265_decoder_impl.cpp`:
+  - Emits pooled `webrtc::NV12Buffer` via `buffer_pool_.CreateNV12Buffer(width, height)` and
+    `libyuv::NV12Copy(...)` instead of converting every frame on CPU via `libyuv::NV12ToI420`.
+    Both `livekit_transport.rs` (`as_nv12()`) and `VideoViewport` (`yuv_nv12_to_bgra`) already
+    consume NV12 natively end-to-end.
+  - Guards null `nv12_buffer` allocation and non-zero `libyuv::NV12Copy` return values by logging
+    and skipping the frame instead of dereferencing or forwarding corrupted pixels.
+- `src/video_frame_buffer.cpp`:
+  - Fixed an upstream discriminant mismatch in `VideoFrameBuffer::buffer_type()`: WebRTC defines
+    `kI210` (6) and `kI410` (7) before `kNV12` (8), while `livekit_ffi::VideoFrameBufferType`
+    omits those two and places `NV12` at 6. Replaced the raw `static_cast` with an explicit
+    `switch` (falling back to `Native` for unmapped formats so Rust safely calls `ToI420()`).
+    This also protects non-CUDA builds whenever WebRTC delivers NV12 buffers.
+
 ## Windows / non-CUDA builds
 
 All modified `src/nvidia/*` files are compiled only under `USE_NVIDIA_VIDEO_CODEC` (Linux and
