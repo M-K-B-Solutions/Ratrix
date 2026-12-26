@@ -238,6 +238,10 @@ pub struct AppState {
     #[serde(default)]
     pub space_topics: BTreeMap<String, String>,
     #[serde(default)]
+    pub space_avatars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub room_avatars: BTreeMap<String, String>,
+    #[serde(default)]
     pub space_unjoined_rooms: BTreeMap<String, Vec<SpaceChildPreview>>,
     #[serde(default)]
     pub space_settings: Option<SpaceSettingsSnapshot>,
@@ -294,6 +298,8 @@ pub struct AppState {
     pub room_drafts: BTreeMap<String, RoomDraft>,
     #[serde(default)]
     pub account_profile: Option<AccountProfileSnapshot>,
+    #[serde(default)]
+    pub account_avatar_last_error: Option<String>,
     #[serde(default)]
     pub account_devices: Vec<AccountDeviceItem>,
     #[serde(default)]
@@ -371,6 +377,8 @@ impl AppState {
             recovery_banner_dismissed: false,
             spaces: Arc::new(Vec::new()),
             space_topics: BTreeMap::new(),
+            space_avatars: BTreeMap::new(),
+            room_avatars: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
             space_settings: None,
             last_space_cascade_report: None,
@@ -400,6 +408,7 @@ impl AppState {
             room_notification_modes: BTreeMap::new(),
             room_drafts: BTreeMap::new(),
             account_profile: None,
+            account_avatar_last_error: None,
             account_devices: Vec::new(),
             loading_account_devices: false,
             ignored_users: Vec::new(),
@@ -611,6 +620,8 @@ impl AppState {
             recovery_banner_dismissed: false,
             spaces: Arc::new(spaces),
             space_topics: BTreeMap::new(),
+            space_avatars: BTreeMap::new(),
+            room_avatars: BTreeMap::new(),
             space_unjoined_rooms: BTreeMap::new(),
             space_settings: None,
             last_space_cascade_report: None,
@@ -640,6 +651,7 @@ impl AppState {
             room_notification_modes: BTreeMap::new(),
             room_drafts: BTreeMap::new(),
             account_profile: None,
+            account_avatar_last_error: None,
             account_devices: Vec::new(),
             loading_account_devices: false,
             ignored_users: Vec::new(),
@@ -707,6 +719,22 @@ impl AppState {
 
     pub fn space_topic(&self, space_id: &str) -> Option<&str> {
         self.space_topics.get(space_id).map(String::as_str)
+    }
+
+    pub fn space_avatar_url(&self, space_id: &str) -> Option<&str> {
+        self.space_settings_for(space_id)
+            .and_then(|s| s.avatar_url.as_deref())
+            .or_else(|| self.space_avatars.get(space_id).map(String::as_str))
+            .map(str::trim)
+            .filter(|u| u.starts_with("mxc://"))
+    }
+
+    pub fn room_avatar_url(&self, room_id: &str) -> Option<&str> {
+        self.room_settings_for(room_id)
+            .and_then(|s| s.avatar_url.as_deref())
+            .or_else(|| self.room_avatars.get(room_id).map(String::as_str))
+            .map(str::trim)
+            .filter(|u| u.starts_with("mxc://"))
     }
 
     pub fn dm_peer_status(&self, room_id: &str) -> Option<DmPeerStatus> {
@@ -1955,10 +1983,10 @@ impl AppState {
                 if !trimmed_mime.is_empty()
                     && !matches!(
                         trimmed_mime.as_str(),
-                        "image/png" | "image/jpeg" | "image/jpg" | "image/webp"
+                        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
                     )
                 {
-                    let err = "Space avatar must be a PNG, JPEG, or WebP image.".to_owned();
+                    let err = "Space avatar must be a PNG, JPEG, WebP, or GIF image.".to_owned();
                     self.set_space_settings_error(&trimmed_space_id, err.clone());
                     return self.reject_invalid_input("update_space_avatar", err);
                 }
@@ -2859,12 +2887,53 @@ impl AppState {
                     );
                 }
                 self.last_error = None;
+                self.room_settings_last_error = None;
                 self.set_pending_action_status("Updating room avatar...");
                 ReduceOutcome::with_effect(
                     true,
                     BackendEffect::SetRoomAvatar {
                         room_id: trimmed_room_id,
                         file_path: trimmed_path,
+                    },
+                )
+            }
+            CoreCommand::UpdateRoomAvatarBytes {
+                room_id,
+                data,
+                mime_type,
+            } => {
+                let trimmed_room_id = room_id.trim().to_owned();
+                if trimmed_room_id.is_empty() {
+                    return self
+                        .reject_invalid_input("set_room_avatar", "Room ID cannot be empty.");
+                }
+                let sniffed_mime = match validate_space_avatar_bytes(&data) {
+                    Ok(mime) => mime,
+                    Err(err) => {
+                        self.room_settings_last_error = Some(err.clone());
+                        return self.reject_invalid_input("set_room_avatar", err);
+                    }
+                };
+                let trimmed_mime = mime_type.trim().to_ascii_lowercase();
+                if !trimmed_mime.is_empty()
+                    && !matches!(
+                        trimmed_mime.as_str(),
+                        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
+                    )
+                {
+                    let err = "Room avatar must be a PNG, JPEG, WebP, or GIF image.".to_owned();
+                    self.room_settings_last_error = Some(err.clone());
+                    return self.reject_invalid_input("set_room_avatar", err);
+                }
+                self.last_error = None;
+                self.room_settings_last_error = None;
+                self.set_pending_action_status("Updating room avatar...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::UpdateRoomAvatarBytes {
+                        room_id: trimmed_room_id,
+                        data,
+                        mime_type: sniffed_mime.to_owned(),
                     },
                 )
             }
@@ -3698,10 +3767,41 @@ impl AppState {
                     );
                 }
                 self.last_error = None;
+                self.account_avatar_last_error = None;
                 self.set_pending_action_status("Updating avatar...");
                 ReduceOutcome::with_effect(
                     true,
                     BackendEffect::UpdateOwnAvatar { file_path: trimmed },
+                )
+            }
+            CoreCommand::UpdateOwnAvatarBytes { data, mime_type } => {
+                let sniffed_mime = match validate_space_avatar_bytes(&data) {
+                    Ok(mime) => mime,
+                    Err(err) => {
+                        self.account_avatar_last_error = Some(err.clone());
+                        return self.reject_invalid_input("update_own_avatar", err);
+                    }
+                };
+                let trimmed_mime = mime_type.trim().to_ascii_lowercase();
+                if !trimmed_mime.is_empty()
+                    && !matches!(
+                        trimmed_mime.as_str(),
+                        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
+                    )
+                {
+                    let err = "Account avatar must be a PNG, JPEG, WebP, or GIF image.".to_owned();
+                    self.account_avatar_last_error = Some(err.clone());
+                    return self.reject_invalid_input("update_own_avatar", err);
+                }
+                self.last_error = None;
+                self.account_avatar_last_error = None;
+                self.set_pending_action_status("Updating avatar...");
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::UpdateOwnAvatarBytes {
+                        data,
+                        mime_type: sniffed_mime.to_owned(),
+                    },
                 )
             }
             CoreCommand::FetchAccountDevices => {
@@ -4471,6 +4571,8 @@ impl AppState {
                 self.active_verification = None;
                 Arc::make_mut(&mut self.spaces).clear();
                 self.space_topics.clear();
+                self.space_avatars.clear();
+                self.room_avatars.clear();
                 self.space_unjoined_rooms.clear();
                 self.space_settings = None;
                 self.last_space_cascade_report = None;
@@ -4501,6 +4603,7 @@ impl AppState {
                 self.room_notification_modes.clear();
                 // Preserve persisted `room_drafts` across session restore / establishment.
                 self.account_profile = None;
+                self.account_avatar_last_error = None;
                 self.account_devices.clear();
                 self.loading_account_devices = false;
                 self.ignored_users.clear();
@@ -4610,6 +4713,7 @@ impl AppState {
                 self.evicted_timeline_rooms.clear();
                 // Preserve persisted `room_drafts` when login/restore fails so drafts on disk are never wiped.
                 self.account_profile = None;
+                self.account_avatar_last_error = None;
                 self.account_devices.clear();
                 self.loading_account_devices = false;
                 self.ignored_users.clear();
@@ -5237,9 +5341,37 @@ impl AppState {
                 self.reconcile_loading_toast();
                 ReduceOutcome::changed()
             }
+            BackendEvent::AvatarUrlsSynced {
+                space_avatars,
+                room_avatars,
+            } => {
+                let mut changed = false;
+                if self.space_avatars != space_avatars {
+                    self.space_avatars = space_avatars;
+                    changed = true;
+                }
+                if self.room_avatars != room_avatars {
+                    self.room_avatars = room_avatars;
+                    changed = true;
+                }
+                ReduceOutcome {
+                    state_changed: changed,
+                    effects: Vec::new(),
+                    edge_events: Vec::new(),
+                }
+            }
             BackendEvent::SpaceSettingsLoaded(mut snapshot) => {
                 snapshot.busy = false;
                 snapshot.last_error = None;
+                if let Some(ref url) = snapshot.avatar_url {
+                    let trimmed = url.trim();
+                    if trimmed.starts_with("mxc://") {
+                        self.space_avatars
+                            .insert(snapshot.space_id.clone(), trimmed.to_owned());
+                    }
+                } else {
+                    self.space_avatars.remove(&snapshot.space_id);
+                }
                 self.space_settings = Some(snapshot);
                 self.pending_action_status = None;
                 self.last_error = None;
@@ -5247,6 +5379,15 @@ impl AppState {
                 ReduceOutcome::changed()
             }
             BackendEvent::RoomSettingsUpdated { room_id, snapshot } => {
+                if let Some(ref url) = snapshot.avatar_url {
+                    let trimmed = url.trim();
+                    if trimmed.starts_with("mxc://") {
+                        self.room_avatars
+                            .insert(room_id.clone(), trimmed.to_owned());
+                    }
+                } else {
+                    self.room_avatars.remove(&room_id);
+                }
                 Arc::make_mut(&mut self.room_settings).insert(room_id.clone(), Arc::new(snapshot));
                 if self.loading_room_settings_id.as_deref() == Some(room_id.as_str()) {
                     self.loading_room_settings_id = None;
@@ -6405,7 +6546,28 @@ impl AppState {
                 ReduceOutcome::changed()
             }
             BackendEvent::AccountProfileUpdated { profile } => {
+                let updated_uid = profile.user_id.clone();
+                let updated_avatar = profile.avatar_url.clone();
+                let updated_name = profile.display_name.clone();
                 self.account_profile = Some(profile);
+                self.account_avatar_last_error = None;
+                // Propagate the updated local avatar & display name into cached room member
+                // snapshots so timelines, members panels, and user profile modals refresh
+                // immediately without restarting or re-fetching every room.
+                let room_members_map = Arc::make_mut(&mut self.room_members);
+                for snap_arc in room_members_map.values_mut() {
+                    if snap_arc.members.iter().any(|m| m.user_id == updated_uid) {
+                        let snap = Arc::make_mut(snap_arc);
+                        for member in &mut snap.members {
+                            if member.user_id == updated_uid {
+                                member.avatar_url = updated_avatar.clone();
+                                if !updated_name.trim().is_empty() {
+                                    member.display_name = updated_name.clone();
+                                }
+                            }
+                        }
+                    }
+                }
                 if matches!(
                     self.pending_action_status.as_deref(),
                     Some("Updating display name..." | "Updating avatar...")
@@ -6757,6 +6919,8 @@ impl AppState {
                     self.loading_pinned_room_id = None;
                 } else if scope == "fetch_account_devices" {
                     self.loading_account_devices = false;
+                } else if scope == "update_own_avatar" {
+                    self.account_avatar_last_error = Some(formatted.clone());
                 }
                 self.leaving_room_ids.clear();
                 self.pending_action_status = None;
@@ -15075,5 +15239,150 @@ mod tests {
         assert!(!matches!(tl[0].payload, TimelinePayload::Redacted));
         state.reduce_command(CoreCommand::DismissBulkRedactReport);
         assert!(state.last_bulk_redact_report.is_none());
+    }
+
+    #[test]
+    fn avatar_bytes_commands_and_post_upload_state_propagation() {
+        use crate::domain::{
+            RoomJoinRuleMode, RoomMemberMembership, RoomMembersSnapshot, RoomPowerLevelsPolicy,
+            RoomSettingsSnapshot,
+        };
+        let mut state = AppState::empty_logged_out();
+        let gif_bytes = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".to_vec();
+
+        // 1. UpdateOwnAvatarBytes accepts animated GIF bytes and emits effect
+        let own_out = state.reduce_command(CoreCommand::UpdateOwnAvatarBytes {
+            data: gif_bytes.clone(),
+            mime_type: "image/gif".to_owned(),
+        });
+        assert_eq!(
+            own_out.effects,
+            vec![BackendEffect::UpdateOwnAvatarBytes {
+                data: gif_bytes.clone(),
+                mime_type: "image/gif".to_owned(),
+            }]
+        );
+        assert!(state.account_avatar_last_error.is_none());
+
+        // 2. UpdateOwnAvatarBytes rejects invalid bytes and records account_avatar_last_error
+        let bad_own = state.reduce_command(CoreCommand::UpdateOwnAvatarBytes {
+            data: b"not-an-image".to_vec(),
+            mime_type: "image/png".to_owned(),
+        });
+        assert!(bad_own.effects.is_empty());
+        assert!(state.account_avatar_last_error.is_some());
+
+        // 3. AccountProfileUpdated clears error and propagates new avatar_url into room_members
+        Arc::make_mut(&mut state.room_members).insert(
+            "!r1:matrix.org".to_owned(),
+            Arc::new(RoomMembersSnapshot {
+                local_power_level: 100,
+                members: vec![crate::domain::RoomMemberItem {
+                    user_id: "@alice:matrix.org".to_owned(),
+                    display_name: "Alice Old".to_owned(),
+                    avatar_url: Some("mxc://matrix.org/old_avatar".to_owned()),
+                    power_level: 100,
+                    role: crate::domain::RoomMemberRole::Admin,
+                    membership: RoomMemberMembership::Joined,
+                }],
+                ..RoomMembersSnapshot::default()
+            }),
+        );
+        state.reduce_backend_event(BackendEvent::AccountProfileUpdated {
+            profile: AccountProfileSnapshot {
+                user_id: "@alice:matrix.org".to_owned(),
+                display_name: "Alice New".to_owned(),
+                avatar_url: Some("mxc://matrix.org/new_gif_avatar".to_owned()),
+            },
+        });
+        assert!(state.account_avatar_last_error.is_none());
+        assert_eq!(
+            state.room_members_for("!r1:matrix.org").unwrap().members[0]
+                .avatar_url
+                .as_deref(),
+            Some("mxc://matrix.org/new_gif_avatar")
+        );
+        assert_eq!(
+            state.room_members_for("!r1:matrix.org").unwrap().members[0].display_name,
+            "Alice New"
+        );
+
+        // 4. UpdateRoomAvatarBytes + RoomSettingsUpdated updates room_avatars map
+        let room_out = state.reduce_command(CoreCommand::UpdateRoomAvatarBytes {
+            room_id: "!r1:matrix.org".to_owned(),
+            data: gif_bytes.clone(),
+            mime_type: "image/gif".to_owned(),
+        });
+        assert_eq!(
+            room_out.effects,
+            vec![BackendEffect::UpdateRoomAvatarBytes {
+                room_id: "!r1:matrix.org".to_owned(),
+                data: gif_bytes.clone(),
+                mime_type: "image/gif".to_owned(),
+            }]
+        );
+        state.reduce_backend_event(BackendEvent::RoomSettingsUpdated {
+            room_id: "!r1:matrix.org".to_owned(),
+            snapshot: RoomSettingsSnapshot {
+                room_id: "!r1:matrix.org".to_owned(),
+                name: "General".to_owned(),
+                topic: String::new(),
+                avatar_url: Some("mxc://matrix.org/room_av2".to_owned()),
+                join_rule: RoomJoinRuleMode::Invite,
+                canonical_alias: None,
+                alt_aliases: Vec::new(),
+                is_encrypted: true,
+                local_power_level: 100,
+                power_levels: RoomPowerLevelsPolicy::default(),
+                permissions: crate::domain::RoomSettingsPermissions::default(),
+            },
+        });
+        assert_eq!(
+            state.room_avatar_url("!r1:matrix.org"),
+            Some("mxc://matrix.org/room_av2")
+        );
+
+        // 5. UpdateSpaceAvatar accepts GIF bytes and SpaceSettingsLoaded updates space_avatars
+        let sp_out = state.reduce_command(CoreCommand::UpdateSpaceAvatar {
+            space_id: "!sp1:matrix.org".to_owned(),
+            data: gif_bytes.clone(),
+            mime_type: "image/gif".to_owned(),
+        });
+        assert_eq!(
+            sp_out.effects,
+            vec![BackendEffect::UpdateSpaceAvatar {
+                space_id: "!sp1:matrix.org".to_owned(),
+                data: gif_bytes,
+                mime_type: "image/gif".to_owned(),
+            }]
+        );
+        state.reduce_backend_event(BackendEvent::SpaceSettingsLoaded(SpaceSettingsSnapshot {
+            space_id: "!sp1:matrix.org".to_owned(),
+            name: "HQ".to_owned(),
+            topic: String::new(),
+            avatar_url: Some("mxc://matrix.org/space_av2".to_owned()),
+            can_edit_profile: true,
+            can_manage_children: true,
+            can_edit_power_levels: true,
+            local_power_level: 100,
+            power_levels: RoomPowerLevelsPolicy::default(),
+            children: Vec::new(),
+            busy: false,
+            last_error: None,
+        }));
+        assert_eq!(
+            state.space_avatar_url("!sp1:matrix.org"),
+            Some("mxc://matrix.org/space_av2")
+        );
+
+        // 6. Backend error for update_own_avatar populates account_avatar_last_error
+        state.reduce_backend_event(BackendEvent::Error {
+            scope: "update_own_avatar".to_owned(),
+            message: "M_TOO_LARGE".to_owned(),
+        });
+        assert!(state
+            .account_avatar_last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("M_TOO_LARGE")));
     }
 }

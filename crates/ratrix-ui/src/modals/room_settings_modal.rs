@@ -12,15 +12,18 @@ use ratrix_core::{
 use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
-    components::text_input::{InputEvent, MonoTextInput},
+    components::{
+        avatar_converter::{render_avatar_converter_panel, AvatarConverterState, AvatarTarget},
+        text_input::{InputEvent, MonoTextInput},
+    },
+    layouts::shared::render_avatar_or_monogram,
     modals::power_levels_editor::{
         render_power_levels_editor, PowerLevelsEditorOwner, PowerLevelsEditorState,
     },
     shell::RatrixShell,
     style::{
-        modal_scrim_bg, mono_avatar_tile, mono_cta_button, mono_framed_action_button,
-        mono_ghost_button, mono_hairline_h, mono_modal_header, mono_rgb, mono_section_overline,
-        mono_toggle_button,
+        modal_scrim_bg, mono_cta_button, mono_framed_action_button, mono_ghost_button,
+        mono_hairline_h, mono_modal_header, mono_rgb, mono_section_overline, mono_toggle_button,
     },
     views::account_settings::format_room_notification_mode_long,
 };
@@ -497,6 +500,7 @@ impl RoomSettingsFormState {
 /// Interactive GPUI modal state for Room Settings.
 pub struct RoomSettingsModalState {
     pub logic: RoomSettingsFormState,
+    pub avatar_converter: AvatarConverterState,
     pub name_input: Entity<MonoTextInput>,
     pub topic_input: Entity<MonoTextInput>,
     pub restricted_space_input: Entity<MonoTextInput>,
@@ -508,6 +512,7 @@ impl RoomSettingsModalState {
     pub fn new(cx: &mut Context<RatrixShell>) -> Self {
         Self {
             logic: RoomSettingsFormState::default(),
+            avatar_converter: AvatarConverterState::new(),
             name_input: cx.new(|cx| MonoTextInput::new("Room name", false, true, cx)),
             topic_input: cx.new(|cx| MonoTextInput::new("Optional room topic", false, true, cx)),
             restricted_space_input: cx
@@ -526,6 +531,7 @@ impl RoomSettingsModalState {
         spaces: &[SpaceItem],
         cx: &mut Context<RatrixShell>,
     ) {
+        self.avatar_converter.clear(None, cx);
         let (name, topic, restricted_space_id) =
             self.logic.open_for_room(room_id, room, snapshot, spaces);
         self.name_input.update(cx, |inp, cx| inp.set_text(name, cx));
@@ -567,6 +573,7 @@ impl RoomSettingsModalState {
 
     pub fn reset(&mut self, cx: &mut Context<RatrixShell>) {
         self.logic.reset();
+        self.avatar_converter.clear(None, cx);
         self.name_input.update(cx, |inp, cx| inp.clear(cx));
         self.topic_input.update(cx, |inp, cx| inp.clear(cx));
         self.restricted_space_input
@@ -605,27 +612,32 @@ impl RoomSettingsModalState {
 }
 
 pub fn render_room_settings_modal(
-    shell: &RatrixShell,
+    shell: &mut RatrixShell,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
-    let state = shell.state();
-    let form = &shell.room_settings_form;
-    let room_id = form.logic.room_id.clone();
-    let room = state.rooms.iter().find(|r| r.id == room_id);
-    let snapshot = state.room_settings_for(&room_id);
-    let is_loading = state.loading_room_settings_id.as_deref() == Some(room_id.as_str());
+    let room_id = shell.room_settings_form.logic.room_id.clone();
+    let room = shell
+        .state()
+        .rooms
+        .iter()
+        .find(|r| r.id == room_id)
+        .cloned();
+    let snapshot = shell.state().room_settings_for(&room_id).cloned();
+    let is_loading = shell.state().loading_room_settings_id.as_deref() == Some(room_id.as_str());
 
     let display_name = snapshot
+        .as_ref()
         .map(|s| s.name.clone())
         .filter(|n| !n.trim().is_empty())
-        .or_else(|| room.map(|r| r.name.clone()))
-        .unwrap_or_else(|| form.logic.initial_name.clone());
+        .or_else(|| room.as_ref().map(|r| r.name.clone()))
+        .unwrap_or_else(|| shell.room_settings_form.logic.initial_name.clone());
     let display_topic = snapshot
+        .as_ref()
         .map(|s| s.topic.clone())
-        .or_else(|| room.map(|r| r.topic.clone()))
-        .unwrap_or_else(|| form.logic.initial_topic.clone());
+        .or_else(|| room.as_ref().map(|r| r.topic.clone()))
+        .unwrap_or_else(|| shell.room_settings_form.logic.initial_topic.clone());
 
-    let prefix = match room.map(|r| (r.is_direct, r.kind)) {
+    let prefix = match room.as_ref().map(|r| (r.is_direct, r.kind)) {
         Some((true, _)) => "@",
         Some((false, RoomKind::Voice)) => "◈",
         _ => "#",
@@ -636,33 +648,48 @@ pub fn render_room_settings_modal(
         format!("{prefix} {display_name}")
     };
 
-    let permissions = snapshot.map(|s| s.permissions.clone()).unwrap_or_default();
+    let permissions = snapshot
+        .as_ref()
+        .map(|s| s.permissions.clone())
+        .unwrap_or_default();
     let is_encrypted = snapshot
+        .as_ref()
         .map(|s| s.is_encrypted)
-        .or_else(|| room.map(|r| r.is_encrypted))
+        .or_else(|| room.as_ref().map(|r| r.is_encrypted))
         .unwrap_or(false);
     let current_join_rule = snapshot
+        .as_ref()
         .map(|s| s.join_rule.clone())
         .unwrap_or(RoomJoinRuleMode::Invite);
-    let avatar_url = snapshot.and_then(|s| s.avatar_url.clone());
-    let canonical_alias = snapshot.and_then(|s| s.canonical_alias.clone());
-    let alt_aliases = snapshot.map(|s| s.alt_aliases.clone()).unwrap_or_default();
+    let avatar_url = snapshot
+        .as_ref()
+        .and_then(|s| s.avatar_url.clone())
+        .or_else(|| shell.state().room_avatar_url(&room_id).map(str::to_owned));
+    let canonical_alias = snapshot.as_ref().and_then(|s| s.canonical_alias.clone());
+    let alt_aliases = snapshot
+        .as_ref()
+        .map(|s| s.alt_aliases.clone())
+        .unwrap_or_default();
 
-    let real_spaces: Vec<&SpaceItem> = state
+    let real_spaces: Vec<SpaceItem> = shell
+        .state()
         .spaces
         .iter()
         .filter(|s| !s.is_synthetic_dm_bucket && s.id != SYNTHETIC_DM_SPACE_ID)
+        .cloned()
         .collect();
+    let real_space_refs: Vec<&SpaceItem> = real_spaces.iter().collect();
 
     let avatar_monogram = SpaceItem::derive_code(&display_name);
-    let notification_mode = state.room_notification_mode_for(&room_id);
-    let server_error = state.room_settings_last_error.clone();
-    let members_snapshot = state.room_members_for(&room_id);
-    let own_user_id = state.auth.user_id();
-    let active_tab = form.logic.active_tab;
+    let notification_mode = shell.state().room_notification_mode_for(&room_id);
+    let server_error = shell.state().room_settings_last_error.clone();
+    let members_snapshot = shell.state().room_members_for(&room_id).cloned();
+    let own_user_id = shell.state().auth.user_id().map(str::to_owned);
+    let active_tab = shell.room_settings_form.logic.active_tab;
     let local_power_level = snapshot
+        .as_ref()
         .map(|s| s.local_power_level)
-        .or_else(|| members_snapshot.map(|m| m.local_power_level))
+        .or_else(|| members_snapshot.as_ref().map(|m| m.local_power_level))
         .unwrap_or(0);
     let tab_buttons: Vec<AnyElement> = RoomSettingsTab::ALL
         .into_iter()
@@ -761,58 +788,63 @@ pub fn render_room_settings_modal(
                     )
                 })
                 .child(match active_tab {
-                    RoomSettingsTab::General => div()
-                        .p(px(spacing::SPACE_4))
-                        .flex()
-                        .flex_col()
-                        .gap(px(spacing::SPACE_3))
-                        // 1. Profile Section (Avatar, Name, Topic)
-                        .child(render_profile_section(
-                            form,
+                    RoomSettingsTab::General => {
+                        let profile_section = render_profile_section(
+                            shell,
+                            &room_id,
                             &permissions,
                             &display_name,
                             &display_topic,
                             avatar_monogram,
                             avatar_url.as_deref(),
                             cx,
-                        ))
-                        .child(mono_hairline_h())
-                        // 2. Notifications Section (Available to all joined members)
-                        .child(render_notifications_section(
-                            &room_id,
-                            notification_mode,
-                            cx,
-                        ))
-                        .child(mono_hairline_h())
-                        // 3. Access / Join Rules Section
-                        .child(render_join_rules_section(
-                            form,
-                            &permissions,
-                            &current_join_rule,
-                            &real_spaces,
-                            cx,
-                        ))
-                        .child(mono_hairline_h())
-                        // 4. Room Aliases Section
-                        .child(render_aliases_section(
-                            form,
-                            &permissions,
-                            canonical_alias.as_deref(),
-                            &alt_aliases,
-                            cx,
-                        ))
-                        .child(mono_hairline_h())
-                        // 5. Encryption (E2EE) Section
-                        .child(render_encryption_section(
-                            form,
-                            &permissions,
-                            is_encrypted,
-                            cx,
-                        ))
-                        .child(mono_hairline_h())
-                        // 6. Danger Zone (Two-Step Leave Room)
-                        .child(render_danger_zone_section(form, cx))
-                        .into_any_element(),
+                        );
+                        let form = &shell.room_settings_form;
+                        div()
+                            .p(px(spacing::SPACE_4))
+                            .flex()
+                            .flex_col()
+                            .gap(px(spacing::SPACE_3))
+                            // 1. Profile Section (Avatar, Name, Topic)
+                            .child(profile_section)
+                            .child(mono_hairline_h())
+                            // 2. Notifications Section (Available to all joined members)
+                            .child(render_notifications_section(
+                                &room_id,
+                                notification_mode,
+                                cx,
+                            ))
+                            .child(mono_hairline_h())
+                            // 3. Access / Join Rules Section
+                            .child(render_join_rules_section(
+                                form,
+                                &permissions,
+                                &current_join_rule,
+                                &real_space_refs,
+                                cx,
+                            ))
+                            .child(mono_hairline_h())
+                            // 4. Room Aliases Section
+                            .child(render_aliases_section(
+                                form,
+                                &permissions,
+                                canonical_alias.as_deref(),
+                                &alt_aliases,
+                                cx,
+                            ))
+                            .child(mono_hairline_h())
+                            // 5. Encryption (E2EE) Section
+                            .child(render_encryption_section(
+                                form,
+                                &permissions,
+                                is_encrypted,
+                                cx,
+                            ))
+                            .child(mono_hairline_h())
+                            // 6. Danger Zone (Two-Step Leave Room)
+                            .child(render_danger_zone_section(form, cx))
+                            .into_any_element()
+                    }
                     RoomSettingsTab::Permissions => div()
                         .p(px(spacing::SPACE_4))
                         .flex()
@@ -820,8 +852,8 @@ pub fn render_room_settings_modal(
                         .gap(px(spacing::SPACE_3))
                         .child(render_power_levels_editor(
                             PowerLevelsEditorOwner::RoomSettings,
-                            &form.logic.power_levels_editor,
-                            &form.custom_policy_pl_input,
+                            &shell.room_settings_form.logic.power_levels_editor,
+                            &shell.room_settings_form.custom_policy_pl_input,
                             local_power_level,
                             is_loading,
                             cx,
@@ -829,8 +861,8 @@ pub fn render_room_settings_modal(
                         .child(mono_hairline_h())
                         .child(render_permissions_and_bans_section(
                             &room_id,
-                            members_snapshot,
-                            own_user_id,
+                            members_snapshot.as_ref(),
+                            own_user_id.as_deref(),
                             cx,
                         ))
                         .into_any_element(),
@@ -894,7 +926,8 @@ fn render_notifications_section(
 
 #[allow(clippy::too_many_arguments)]
 fn render_profile_section(
-    form: &RoomSettingsModalState,
+    shell: &mut RatrixShell,
+    room_id: &str,
     permissions: &RoomSettingsPermissions,
     display_name: &str,
     display_topic: &str,
@@ -906,8 +939,23 @@ fn render_profile_section(
     let avatar_subtitle = if let Some(url) = avatar_url {
         format!("Active: {url}")
     } else {
-        "PNG, JPEG, or WebP (max 8 MiB)".to_owned()
+        "PNG, JPEG, GIF, WebP, BMP, ICO, TGA, PNM, QOI, or SVG".to_owned()
     };
+    let avatar_el = render_avatar_or_monogram(
+        shell,
+        SharedString::from(format!("room-settings-avatar-{room_id}")),
+        avatar_url,
+        &avatar_monogram,
+        36.0,
+    );
+    let form = &shell.room_settings_form;
+    let converter_panel = render_avatar_converter_panel(
+        AvatarTarget::Room(room_id.to_owned()),
+        &form.avatar_converter,
+        permissions.can_edit_avatar,
+        false,
+        cx,
+    );
 
     div()
         .flex()
@@ -932,7 +980,7 @@ fn render_profile_section(
                         .flex()
                         .items_center()
                         .gap(px(spacing::SPACE_2))
-                        .child(mono_avatar_tile(avatar_monogram, 36.0))
+                        .child(avatar_el)
                         .child(
                             div()
                                 .min_w_0()
@@ -982,6 +1030,7 @@ fn render_profile_section(
                     )
                 }),
         )
+        .when_some(converter_panel, |col, panel| col.child(panel))
         .when_some(form.logic.avatar_notice.clone(), |col, notice| {
             col.child(render_status_notice_box(notice))
         })

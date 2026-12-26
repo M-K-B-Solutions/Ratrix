@@ -1017,17 +1017,17 @@ fn is_valid_server_name(server: &str) -> bool {
     }
 }
 
-/// Validates raw Space avatar image bytes by size cap and strict magic-byte sniffing.
+/// Validates raw avatar image bytes by size cap and strict magic-byte sniffing.
 ///
-/// Never relies on filename extensions: accepts only PNG, JPEG, and WebP payloads
-/// up to [`MAX_SPACE_AVATAR_BYTES`] and returns the verified canonical MIME type.
+/// Never relies on filename extensions: accepts only Matrix-compatible PNG, JPEG, WebP, and GIF
+/// payloads up to [`MAX_SPACE_AVATAR_BYTES`] and returns the verified canonical MIME type.
 pub fn validate_space_avatar_bytes(bytes: &[u8]) -> Result<&'static str, String> {
     if bytes.is_empty() {
-        return Err("Space avatar image cannot be empty.".to_owned());
+        return Err("Avatar image cannot be empty.".to_owned());
     }
     if bytes.len() > MAX_SPACE_AVATAR_BYTES {
         return Err(format!(
-            "Space avatar image must be {} MiB or smaller.",
+            "Avatar image must be {} MiB or smaller.",
             MAX_SPACE_AVATAR_BYTES / (1024 * 1024)
         ));
     }
@@ -1040,7 +1040,10 @@ pub fn validate_space_avatar_bytes(bytes: &[u8]) -> Result<&'static str, String>
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Ok("image/webp");
     }
-    Err("Space avatar must be a valid PNG, JPEG, or WebP image.".to_owned())
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Ok("image/gif");
+    }
+    Err("Avatar must be a valid PNG, JPEG, WebP, or GIF image.".to_owned())
 }
 
 /// Validates, trims, skips blank entries, and deduplicates a list of Matrix User IDs
@@ -2975,6 +2978,12 @@ mod tests {
         let webp = b"RIFF\x24\x00\x00\x00WEBPVP8 ";
         assert_eq!(validate_space_avatar_bytes(webp), Ok("image/webp"));
 
+        let gif89 = b"GIF89a\x01\x00\x01\x00";
+        assert_eq!(validate_space_avatar_bytes(gif89), Ok("image/gif"));
+
+        let gif87 = b"GIF87a\x01\x00\x01\x00";
+        assert_eq!(validate_space_avatar_bytes(gif87), Ok("image/gif"));
+
         let mut max_png = vec![0u8; MAX_SPACE_AVATAR_BYTES];
         max_png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
         assert_eq!(validate_space_avatar_bytes(&max_png), Ok("image/png"));
@@ -2988,14 +2997,13 @@ mod tests {
         for bad in [
             b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".as_slice(),
             b"plain text disguised as image".as_slice(),
-            b"GIF89a\x01\x00\x01\x00".as_slice(),
             b"RIFF\x24\x00\x00\x00WAVEfmt ".as_slice(),
             b"RIFF1234".as_slice(),
             &[0xFF, 0xD8],
         ] {
             assert!(
                 validate_space_avatar_bytes(bad).is_err(),
-                "expected non-PNG/JPEG/WebP payload to be rejected"
+                "expected non-PNG/JPEG/WebP/GIF payload to be rejected"
             );
         }
     }

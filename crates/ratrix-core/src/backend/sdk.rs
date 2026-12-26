@@ -2906,10 +2906,12 @@ impl MatrixBackend for MatrixSdkBackend {
         } else {
             let lower = mime_type.trim().to_ascii_lowercase();
             match lower.as_str() {
-                "image/png" | "image/jpeg" | "image/jpg" | "image/webp" => sniffed_mime,
+                "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif" => {
+                    sniffed_mime
+                }
                 _ => {
                     return Err(BackendError::InvalidInput(
-                        "Space avatar must be a PNG, JPEG, or WebP image.".to_owned(),
+                        "Space avatar must be a PNG, JPEG, WebP, or GIF image.".to_owned(),
                     ));
                 }
             }
@@ -4614,6 +4616,58 @@ impl MatrixBackend for MatrixSdkBackend {
                 .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
 
             room.upload_avatar(&mime, bytes, None)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+
+            emit_topology_snapshot(&client, &maps, &evt_tx).await;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn update_room_avatar_bytes(
+        &self,
+        room_id: &str,
+        data: Vec<u8>,
+        mime_type: String,
+    ) -> Result<(), BackendError> {
+        let room_id_owned = room_id.trim().to_owned();
+        if room_id_owned.is_empty() {
+            return Err(BackendError::InvalidInput(
+                "room_id cannot be empty".to_owned(),
+            ));
+        }
+        let sniffed_mime =
+            validate_space_avatar_bytes(&data).map_err(BackendError::InvalidInput)?;
+        let effective_mime = if mime_type.trim().is_empty() {
+            sniffed_mime
+        } else {
+            let lower = mime_type.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif" => {
+                    sniffed_mime
+                }
+                _ => {
+                    return Err(BackendError::InvalidInput(
+                        "Room avatar must be a PNG, JPEG, WebP, or GIF image.".to_owned(),
+                    ));
+                }
+            }
+        };
+        let mime: Mime = effective_mime.parse().map_err(|e| {
+            BackendError::InvalidInput(format!("invalid avatar MIME `{effective_mime}`: {e}"))
+        })?;
+
+        self.with_client(|client, maps, evt_tx, _hs| async move {
+            let parsed = RoomId::parse(&room_id_owned).map_err(|e| {
+                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+            })?;
+            let room = client
+                .get_room(&parsed)
+                .filter(|r| r.state() == RoomState::Joined)
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+
+            room.upload_avatar(&mime, data, None)
                 .await
                 .map_err(|e| BackendError::Protocol(e.to_string()))?;
 
@@ -6451,6 +6505,42 @@ impl MatrixBackend for MatrixSdkBackend {
             client
                 .account()
                 .upload_avatar(&mime, bytes)
+                .await
+                .map_err(|e| BackendError::Protocol(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn update_own_avatar_bytes(
+        &self,
+        data: Vec<u8>,
+        mime_type: String,
+    ) -> Result<(), BackendError> {
+        let sniffed_mime =
+            validate_space_avatar_bytes(&data).map_err(BackendError::InvalidInput)?;
+        let effective_mime = if mime_type.trim().is_empty() {
+            sniffed_mime
+        } else {
+            let lower = mime_type.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif" => {
+                    sniffed_mime
+                }
+                _ => {
+                    return Err(BackendError::InvalidInput(
+                        "Account avatar must be a PNG, JPEG, WebP, or GIF image.".to_owned(),
+                    ));
+                }
+            }
+        };
+        let mime: Mime = effective_mime.parse().map_err(|e| {
+            BackendError::InvalidInput(format!("invalid avatar MIME `{effective_mime}`: {e}"))
+        })?;
+        self.with_client(|client, _maps, _evt_tx, _hs| async move {
+            client
+                .account()
+                .upload_avatar(&mime, data)
                 .await
                 .map_err(|e| BackendError::Protocol(e.to_string()))?;
             Ok(())
@@ -9021,6 +9111,8 @@ async fn emit_topology_snapshot(
     let all_rooms = client.rooms();
     let mut spaces = Vec::new();
     let mut space_topics: BTreeMap<String, String> = BTreeMap::new();
+    let mut space_avatars: BTreeMap<String, String> = BTreeMap::new();
+    let mut room_avatars: BTreeMap<String, String> = BTreeMap::new();
     let mut space_unjoined_rooms: BTreeMap<String, Vec<SpaceChildPreview>> = BTreeMap::new();
     let mut child_to_parent: HashMap<OwnedRoomId, String> = HashMap::new();
     let mut child_orders: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
@@ -9031,6 +9123,12 @@ async fn emit_topology_snapshot(
         if room.state() == RoomState::Joined && room.is_space() {
             let space_id_str = room.room_id().to_string();
             seen_space_ids.insert(space_id_str.clone());
+            if let Some(av) = room.avatar_url() {
+                let s = av.to_string();
+                if s.starts_with("mxc://") {
+                    space_avatars.insert(space_id_str.clone(), s);
+                }
+            }
             let synced_name = room
                 .name()
                 .map(|n| n.trim().to_owned())
@@ -9157,6 +9255,12 @@ async fn emit_topology_snapshot(
 
         let room_id_str = room.room_id().to_string();
         seen_room_ids.insert(room_id_str.clone());
+        if let Some(av) = room.avatar_url() {
+            let s = av.to_string();
+            if s.starts_with("mxc://") {
+                room_avatars.insert(room_id_str.clone(), s);
+            }
+        }
         let topic = room.topic().unwrap_or_default();
         let synced_is_direct = room.is_direct().await.unwrap_or(false);
         let synced_targets: Vec<String> = if synced_is_direct {
@@ -9322,6 +9426,12 @@ async fn emit_topology_snapshot(
             space_topics,
             space_unjoined_rooms,
             dm_peer_statuses,
+        })
+        .await;
+    let _ = evt_tx
+        .send_async(BackendEvent::AvatarUrlsSynced {
+            space_avatars,
+            room_avatars,
         })
         .await;
     emit_pending_invites_snapshot(client, evt_tx).await;
@@ -11987,16 +12097,18 @@ async fn build_space_settings_snapshot(
 }
 
 fn read_and_validate_space_avatar(path: &Path) -> Result<(Vec<u8>, &'static str), BackendError> {
-    let file = std::fs::File::open(path).map_err(|e| {
+    let normalized =
+        crate::avatar_convert::normalize_local_pathbuf(path).map_err(BackendError::InvalidInput)?;
+    let file = std::fs::File::open(&normalized).map_err(|e| {
         BackendError::InvalidInput(format!(
-            "Could not read Space avatar `{}`: {e}",
-            path.display()
+            "Could not read avatar `{}`: {e}",
+            normalized.display()
         ))
     })?;
     if let Ok(meta) = file.metadata() {
         if meta.len() > MAX_SPACE_AVATAR_BYTES as u64 {
             return Err(BackendError::InvalidInput(format!(
-                "Space avatar image must be {} MiB or smaller.",
+                "Avatar image must be {} MiB or smaller.",
                 MAX_SPACE_AVATAR_BYTES / (1024 * 1024)
             )));
         }
@@ -12006,8 +12118,8 @@ fn read_and_validate_space_avatar(path: &Path) -> Result<(Vec<u8>, &'static str)
         .read_to_end(&mut bytes)
         .map_err(|e| {
             BackendError::InvalidInput(format!(
-                "Could not read Space avatar `{}`: {e}",
-                path.display()
+                "Could not read avatar `{}`: {e}",
+                normalized.display()
             ))
         })?;
     let mime_str = validate_space_avatar_bytes(&bytes).map_err(BackendError::InvalidInput)?;

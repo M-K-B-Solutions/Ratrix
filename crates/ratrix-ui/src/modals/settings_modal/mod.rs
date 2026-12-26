@@ -204,10 +204,11 @@ pub fn security_sas_fallback_spec(
     }
 }
 
-pub fn render_settings_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyElement {
-    let state = shell.state();
+pub fn render_settings_modal(shell: &mut RatrixShell, cx: &mut Context<RatrixShell>) -> AnyElement {
     let active_tab = shell.settings_tab;
-    let is_logged_in = state.auth.session().is_some();
+    let is_logged_in = shell.state().auth.session().is_some();
+    let cache_settings = shell.state().cache;
+    let cache_stats = shell.state().cache_stats;
 
     let tab_buttons: Vec<AnyElement> = SettingsTab::ALL
         .into_iter()
@@ -259,9 +260,7 @@ pub fn render_settings_modal(shell: &RatrixShell, cx: &mut Context<RatrixShell>)
         SettingsTab::General => render_general_tab(shell, cx),
         SettingsTab::GraphicsEncoding => render_graphics_encoding_tab(shell, cx),
         SettingsTab::Audio => render_audio_tab(shell, cx),
-        SettingsTab::PrivacyCache => {
-            render_privacy_cache_section(state.cache, state.cache_stats, cx)
-        }
+        SettingsTab::PrivacyCache => render_privacy_cache_section(cache_settings, cache_stats, cx),
         SettingsTab::Account => render_account_tab(shell, cx),
         SettingsTab::Security => render_security_tab(shell, cx),
     };

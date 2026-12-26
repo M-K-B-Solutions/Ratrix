@@ -6,8 +6,8 @@
 use std::collections::HashSet;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent,
-    SharedString, Window,
+    div, img, prelude::*, px, AnyElement, ClickEvent, Context, FontWeight, ImageSource,
+    MouseButton, MouseDownEvent, ObjectFit, SharedString, Window,
 };
 use ratrix_core::{
     mxid_localpart, CoreCommand, RoomItem, RoomKind, RoomNotificationMode, SpaceChildPreview,
@@ -53,23 +53,44 @@ pub fn render_layout_a(
     let show_customize_space =
         should_show_customize_space_button(&active_space_id, state.active_space());
 
-    let space_has_attention = |space: &SpaceItem| -> bool {
-        (space.is_synthetic_dm_bucket && has_pending_invites)
-            || state.rooms.iter().any(|r| {
-                r.space_id == space.id
-                    && (r.is_invited
-                        || (r.unread_count > 0
-                            && state.room_notification_mode_for(&r.id)
-                                != RoomNotificationMode::Muted))
+    let space_specs: Vec<(String, String, bool, bool, bool, Option<String>)> = {
+        let state = shell.state();
+        let (dm_spaces, regular_spaces) = partition_space_rail(&state.spaces);
+        dm_spaces
+            .into_iter()
+            .chain(regular_spaces)
+            .map(|space| {
+                let is_active = space.id == active_space_id;
+                let has_attention = (space.is_synthetic_dm_bucket && has_pending_invites)
+                    || state.rooms.iter().any(|r| {
+                        r.space_id == space.id
+                            && (r.is_invited
+                                || (r.unread_count > 0
+                                    && state.room_notification_mode_for(&r.id)
+                                        != RoomNotificationMode::Muted))
+                    });
+                let avatar_url = if space.is_synthetic_dm_bucket {
+                    None
+                } else {
+                    state.space_avatar_url(&space.id).map(str::to_owned)
+                };
+                (
+                    space.id.clone(),
+                    space.code.clone(),
+                    space.is_synthetic_dm_bucket,
+                    is_active,
+                    has_attention,
+                    avatar_url,
+                )
             })
+            .collect()
     };
 
-    let render_space_tile = |space: &SpaceItem| -> AnyElement {
-        let is_active = space.id == active_space_id;
-        let has_attention = space_has_attention(space);
-        let space_id = space.id.clone();
-        let code = space.code.clone();
-
+    let mut dm_space_tiles: Vec<AnyElement> = Vec::new();
+    let mut regular_space_tiles: Vec<AnyElement> = Vec::new();
+    for (space_id, code, is_synthetic_dm_bucket, is_active, has_attention, avatar_url) in
+        space_specs
+    {
         let (bg, fg, border_col) = if is_active {
             (
                 palette::PURE_WHITE,
@@ -84,8 +105,37 @@ pub fn render_layout_a(
             )
         };
 
-        div()
-            .id(SharedString::from(format!("layout-a-space-{}", space.id)))
+        let tile_content: AnyElement = if let Some(ref mxc_uri) = avatar_url {
+            shell.ensure_media_requested(mxc_uri);
+            if let crate::media_assets::MediaAssetView::Ready(render_img) =
+                shell.media_assets.lookup(mxc_uri)
+            {
+                img(ImageSource::Render(render_img.clone()))
+                    .id(SharedString::from(format!("layout-a-space-av-{space_id}")))
+                    .w_full()
+                    .h_full()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element()
+            } else {
+                div()
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_SM))
+                    .font_weight(FontWeight::BOLD)
+                    .child(code)
+                    .into_any_element()
+            }
+        } else {
+            div()
+                .font_family(typography::FONT_TABULAR_MONO)
+                .text_size(px(typography::TEXT_SM))
+                .font_weight(FontWeight::BOLD)
+                .child(code)
+                .into_any_element()
+        };
+
+        let click_space_id = space_id.clone();
+        let tile = div()
+            .id(SharedString::from(format!("layout-a-space-{space_id}")))
             .relative()
             .cursor_pointer()
             .w(px(spacing::SPACE_TILE_SIZE))
@@ -107,39 +157,30 @@ pub fn render_layout_a(
                 })
             })
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.dispatch(CoreCommand::SelectSpace(space_id.clone()));
+                this.dispatch(CoreCommand::SelectSpace(click_space_id.clone()));
                 this.composer_input
                     .update(cx, |input, cx| input.focus(window, cx));
             }))
-            .child(
-                div()
-                    .font_family(typography::FONT_TABULAR_MONO)
-                    .text_size(px(typography::TEXT_SM))
-                    .font_weight(FontWeight::BOLD)
-                    .child(code),
-            )
+            .child(tile_content)
+            .when(is_synthetic_dm_bucket && direct_invite_count > 0, |tile| {
+                tile.child(
+                    div()
+                        .id("layout-a-dm-invite-badge")
+                        .absolute()
+                        .top(px(-4.0))
+                        .right(px(-4.0))
+                        .px(px(3.0))
+                        .bg(mono_rgb(palette::PURE_WHITE))
+                        .text_color(mono_rgb(palette::INVERT_FG))
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .line_height(px(11.0))
+                        .font_weight(FontWeight::BOLD)
+                        .child(SharedString::from(direct_invite_count.to_string())),
+                )
+            })
             .when(
-                space.is_synthetic_dm_bucket && direct_invite_count > 0,
-                |tile| {
-                    tile.child(
-                        div()
-                            .id("layout-a-dm-invite-badge")
-                            .absolute()
-                            .top(px(-4.0))
-                            .right(px(-4.0))
-                            .px(px(3.0))
-                            .bg(mono_rgb(palette::PURE_WHITE))
-                            .text_color(mono_rgb(palette::INVERT_FG))
-                            .font_family(typography::FONT_TABULAR_MONO)
-                            .text_size(px(typography::TEXT_2XS))
-                            .line_height(px(11.0))
-                            .font_weight(FontWeight::BOLD)
-                            .child(SharedString::from(direct_invite_count.to_string())),
-                    )
-                },
-            )
-            .when(
-                has_attention && !(space.is_synthetic_dm_bucket && direct_invite_count > 0),
+                has_attention && !(is_synthetic_dm_bucket && direct_invite_count > 0),
                 |tile| {
                     tile.child(
                         div()
@@ -156,13 +197,15 @@ pub fn render_layout_a(
                     )
                 },
             )
-            .into_any_element()
-    };
+            .into_any_element();
 
-    let (dm_spaces, regular_spaces) = partition_space_rail(&state.spaces);
-    let dm_space_tiles: Vec<AnyElement> = dm_spaces.into_iter().map(render_space_tile).collect();
-    let regular_space_tiles: Vec<AnyElement> =
-        regular_spaces.into_iter().map(render_space_tile).collect();
+        if is_synthetic_dm_bucket {
+            dm_space_tiles.push(tile);
+        } else {
+            regular_space_tiles.push(tile);
+        }
+    }
+    let state = shell.state();
     let has_dm_bucket = !dm_space_tiles.is_empty();
     let create_space_tile = render_create_space_tile(create_space_modal_open, cx);
 

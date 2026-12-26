@@ -658,12 +658,26 @@ impl RatrixShell {
         cx: &mut Context<Self>,
     ) {
         if self.staged_attachments.remove(room_id, attachment_id) {
+            let key = format!("staged::{attachment_id}");
+            self.private_image_assets
+                .evict_where(|k| k == key, None, cx);
             cx.notify();
         }
     }
 
     pub fn clear_staged_attachments(&mut self, room_id: &str, cx: &mut Context<Self>) {
+        let removed_ids: Vec<String> = self
+            .staged_attachments
+            .for_room(room_id)
+            .iter()
+            .map(|a| format!("staged::{}", a.id))
+            .collect();
         if self.staged_attachments.clear_room(room_id) {
+            self.private_image_assets.evict_where(
+                |k| removed_ids.iter().any(|id| id == k),
+                None,
+                cx,
+            );
             cx.notify();
         }
     }
@@ -714,7 +728,34 @@ impl RatrixShell {
         if target_room.trim().is_empty() || attachments.is_empty() {
             return;
         }
+        let image_previews_to_decode: Vec<(String, Arc<[u8]>)> = attachments
+            .iter()
+            .filter(|a| a.is_image)
+            .map(|a| (format!("staged::{}", a.id), Arc::clone(&a.data)))
+            .collect();
         self.staged_attachments.add(&target_room, attachments);
+        for (cache_key, data) in image_previews_to_decode {
+            self.private_image_assets.mark_decoding(&cache_key);
+            let bg = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| {
+                let res = bg
+                    .spawn(async move { decode_bytes_to_render_image(&data, 128) })
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    if let Ok((render_img, approx_bytes)) = res {
+                        shell.private_image_assets.insert_ready(
+                            cache_key,
+                            render_img,
+                            approx_bytes,
+                            None,
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -864,20 +905,34 @@ impl RatrixShell {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select PNG, WebP, GIF, or JPEG for image pack".into()),
+            prompt: Some("Select image for pack".into()),
         });
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths_rx.await else {
-                return;
+            let paths = match paths_rx.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) => return,
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.pack_manager_form.validation_error =
+                            Some(format!("File picker failed: {err}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(_) => return,
             };
-            let Some(path) = paths.into_iter().next() else {
+            let Some(raw_path) = paths.into_iter().next() else {
                 return;
             };
             let res = bg
                 .spawn(async move {
+                    let path = ratrix_core::normalize_local_pathbuf(&raw_path)?;
                     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
                     let (width, height, mime_type) = probe_image_dimensions(&bytes)?;
+                    let preview = decode_bytes_to_render_image(&bytes, 128)
+                        .ok()
+                        .map(|(img, _)| img);
                     let filename = path
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -903,6 +958,7 @@ impl RatrixShell {
                             bytes: Arc::from(bytes),
                             width,
                             height,
+                            preview,
                         },
                         stem,
                     ))
@@ -912,6 +968,7 @@ impl RatrixShell {
             let _ = this.update(cx, |shell, cx| {
                 match res {
                     Ok((staged, stem)) => {
+                        shell.pack_manager_form.clear_staged_file(None, cx);
                         shell.pack_manager_form.staged_file = Some(staged);
                         shell.pack_manager_form.validation_error = None;
                         if shell
@@ -974,7 +1031,7 @@ impl RatrixShell {
             return;
         }
         self.pack_manager_form.validation_error = None;
-        self.pack_manager_form.staged_file = None;
+        self.pack_manager_form.clear_staged_file(None, cx);
         self.pack_manager_form
             .upload_shortcode_input
             .update(cx, |i, cx| i.clear(cx));
@@ -1417,6 +1474,9 @@ impl RatrixShell {
         self.scroll_main_timeline_to_bottom(cx);
 
         for item in staged {
+            let key = format!("staged::{}", item.id);
+            self.private_image_assets
+                .evict_where(|k| k == key, None, cx);
             self.dispatch(item.into_send_command(room_id.clone(), None));
         }
 
@@ -1485,15 +1545,25 @@ impl RatrixShell {
         let bg = cx.background_executor().clone();
 
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths_rx.await else {
-                return;
+            let paths = match paths_rx.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) => return,
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.composer_error_notice = Some(format!("File picker failed: {err}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(_) => return,
             };
-            let Some(path) = paths.into_iter().next() else {
+            let Some(raw_path) = paths.into_iter().next() else {
                 return;
             };
 
             let read_res = bg
                 .spawn(async move {
+                    let path = ratrix_core::normalize_local_pathbuf(&raw_path)?;
                     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
                     let filename = path
                         .file_name()
@@ -1507,6 +1577,7 @@ impl RatrixShell {
 
             let _ = this.update(cx, |shell, cx| match read_res {
                 Ok((filename, mime_type, bytes)) => {
+                    shell.composer_error_notice = None;
                     shell.stop_local_typing(cx);
                     shell.dispatch(CoreCommand::SendAttachment {
                         room_id,
@@ -1515,9 +1586,13 @@ impl RatrixShell {
                         bytes,
                         thread_root_event_id,
                     });
+                    cx.notify();
                 }
                 Err(err) => {
                     tracing::warn!(%err, "Failed to read attachment from disk");
+                    shell.composer_error_notice =
+                        Some(format!("Failed reading selected file: {err}"));
+                    cx.notify();
                 }
             });
         })

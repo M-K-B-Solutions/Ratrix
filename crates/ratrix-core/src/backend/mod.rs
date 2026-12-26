@@ -582,6 +582,15 @@ pub trait MatrixBackend: Send + Sync + 'static {
         file_path: PathBuf,
     ) -> impl Future<Output = Result<(), BackendError>> + Send;
 
+    fn update_room_avatar_bytes(
+        &self,
+        _room_id: &str,
+        _data: Vec<u8>,
+        _mime_type: String,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
     fn update_room_join_rule(
         &self,
         room_id: &str,
@@ -841,6 +850,14 @@ pub trait MatrixBackend: Send + Sync + 'static {
     fn update_own_avatar(
         &self,
         _file_path: PathBuf,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
+    fn update_own_avatar_bytes(
+        &self,
+        _data: Vec<u8>,
+        _mime_type: String,
     ) -> impl Future<Output = Result<(), BackendError>> + Send {
         async { Err(BackendError::NotAuthenticated) }
     }

@@ -8,7 +8,9 @@ use ratrix_core::{
 };
 
 use crate::{
+    components::avatar_converter::{AvatarConverterState, AvatarTarget},
     desktop_bridge::DesktopCommand,
+    media_assets::decode_avatar_preview_pair,
     modals::{
         power_levels_editor::{PowerLevelRowTarget, PowerLevelsEditorOwner},
         room_modal::{validate_create_room_form, validate_join_room_target},
@@ -951,37 +953,270 @@ impl RatrixShell {
         cx.notify();
     }
 
-    pub fn pick_own_avatar(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.state.auth, AuthState::LoggedIn(_)) {
+    fn avatar_converter_mut(&mut self, target: &AvatarTarget) -> &mut AvatarConverterState {
+        match target {
+            AvatarTarget::Account => &mut self.account_settings_form.avatar_converter,
+            AvatarTarget::Space(_) => &mut self.space_settings_form.avatar_converter,
+            AvatarTarget::Room(_) => &mut self.room_settings_form.avatar_converter,
+        }
+    }
+
+    fn is_avatar_target_still_valid(&self, target: &AvatarTarget) -> bool {
+        match target {
+            AvatarTarget::Account => matches!(self.state.auth, AuthState::LoggedIn(_)),
+            AvatarTarget::Space(space_id) => {
+                self.space_settings_form.logic.space_id == *space_id
+                    && self
+                        .state
+                        .spaces
+                        .iter()
+                        .any(|s| s.id == *space_id && !s.is_synthetic_dm_bucket)
+            }
+            AvatarTarget::Room(room_id) => {
+                self.room_settings_form.logic.room_id == *room_id
+                    && self
+                        .state
+                        .rooms
+                        .iter()
+                        .any(|r| r.id == *room_id && !r.is_invited)
+            }
+        }
+    }
+
+    pub fn pick_avatar_for_target(&mut self, target: AvatarTarget, cx: &mut Context<Self>) {
+        if !self.is_avatar_target_still_valid(&target) {
             return;
         }
         let paths_rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select account avatar image (PNG, JPEG, or WebP)".into()),
+            prompt: Some("Select image or GIF for avatar".into()),
         });
+        let bg = cx.background_executor().clone();
 
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths_rx.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let file_path = path.to_string_lossy().into_owned();
-
-            let _ = this.update(cx, |shell, cx| {
-                if !matches!(shell.state.auth, AuthState::LoggedIn(_)) {
+            let paths = match paths_rx.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) => return,
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell
+                            .avatar_converter_mut(&target)
+                            .set_error(format!("File picker failed: {err}"));
+                        cx.notify();
+                    });
                     return;
                 }
-                shell.dispatch(CoreCommand::UpdateOwnAvatar { file_path });
-                shell.account_settings_form.profile.avatar_notice =
-                    Some("Avatar update sent.".to_owned());
+                Err(_) => return,
+            };
+            let Some(raw_path) = paths.into_iter().next() else {
+                return;
+            };
+
+            let read_res = bg
+                .spawn(async move {
+                    let normalized = ratrix_core::normalize_local_pathbuf(&raw_path)?;
+                    let meta = std::fs::metadata(&normalized).map_err(|e| {
+                        format!("Could not inspect `{}`: {e}", normalized.display())
+                    })?;
+                    if !meta.is_file() {
+                        return Err(format!("`{}` is not a regular file.", normalized.display()));
+                    }
+                    if meta.len() == 0 {
+                        return Err("Selected image file is empty (0 bytes).".to_owned());
+                    }
+                    if meta.len() > ratrix_core::MAX_AVATAR_INPUT_BYTES as u64 {
+                        return Err(format!(
+                            "Selected image exceeds the {} MiB maximum input size.",
+                            ratrix_core::MAX_AVATAR_INPUT_BYTES / (1024 * 1024)
+                        ));
+                    }
+                    let bytes = std::fs::read(&normalized)
+                        .map_err(|e| format!("Could not read `{}`: {e}", normalized.display()))?;
+                    let filename = normalized
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| normalized.display().to_string());
+                    Ok::<_, String>((filename, Arc::<[u8]>::from(bytes)))
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                if !shell.is_avatar_target_still_valid(&target) {
+                    return;
+                }
+                match read_res {
+                    Ok((filename, raw_bytes)) => {
+                        let conv = shell.avatar_converter_mut(&target);
+                        conv.source_filename = Some(filename);
+                        conv.source_bytes = Some(raw_bytes);
+                        conv.error = None;
+                        conv.notice = None;
+                        shell.run_avatar_conversion(target, cx);
+                    }
+                    Err(err) => {
+                        shell.avatar_converter_mut(&target).set_error(err);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn run_avatar_conversion(&mut self, target: AvatarTarget, cx: &mut Context<Self>) {
+        let (raw_bytes, options, gen) = {
+            let conv = self.avatar_converter_mut(&target);
+            let Some(bytes) = conv.source_bytes.clone() else {
+                return;
+            };
+            conv.generation = conv.generation.wrapping_add(1);
+            conv.converting = true;
+            conv.error = None;
+            conv.notice = None;
+            (bytes, conv.options, conv.generation)
+        };
+        cx.notify();
+
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let result = bg
+                .spawn(async move {
+                    let converted = ratrix_core::convert_avatar_bytes(&raw_bytes, options)?;
+                    let (square, circle) = decode_avatar_preview_pair(&converted.bytes, 128)?;
+                    Ok::<_, String>((converted, square, circle))
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                if !shell.is_avatar_target_still_valid(&target) {
+                    return;
+                }
+                if shell.avatar_converter_mut(&target).generation != gen {
+                    if let Ok((_, square, circle)) = result {
+                        cx.drop_image(square, None);
+                        cx.drop_image(circle, None);
+                    }
+                    return;
+                }
+                match result {
+                    Ok((converted, square, circle)) => {
+                        shell
+                            .avatar_converter_mut(&target)
+                            .set_converted_result(converted, square, circle, None, cx);
+                    }
+                    Err(err) => {
+                        shell.avatar_converter_mut(&target).set_error(err);
+                    }
+                }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub fn set_avatar_converter_crop_mode(
+        &mut self,
+        target: AvatarTarget,
+        mode: ratrix_core::AvatarCropMode,
+        _window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = {
+            let conv = self.avatar_converter_mut(&target);
+            if conv.options.crop_mode == mode {
+                false
+            } else {
+                conv.options.crop_mode = mode;
+                true
+            }
+        };
+        if changed {
+            self.run_avatar_conversion(target, cx);
+        }
+    }
+
+    pub fn set_avatar_converter_preserve_animation(
+        &mut self,
+        target: AvatarTarget,
+        preserve: bool,
+        _window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = {
+            let conv = self.avatar_converter_mut(&target);
+            if conv.options.preserve_animation == preserve {
+                false
+            } else {
+                conv.options.preserve_animation = preserve;
+                true
+            }
+        };
+        if changed {
+            self.run_avatar_conversion(target, cx);
+        }
+    }
+
+    pub fn clear_avatar_converter(
+        &mut self,
+        target: AvatarTarget,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.avatar_converter_mut(&target).clear(window, cx);
+        cx.notify();
+    }
+
+    pub fn apply_converted_avatar(&mut self, target: AvatarTarget, cx: &mut Context<Self>) {
+        if !self.is_avatar_target_still_valid(&target) {
+            return;
+        }
+        let payload = {
+            let conv = self.avatar_converter_mut(&target);
+            if conv.converting || conv.uploading {
+                return;
+            }
+            let Some(converted) = conv.converted.as_ref() else {
+                conv.set_error("Select and convert an image first.".to_owned());
+                cx.notify();
+                return;
+            };
+            let out = (converted.bytes.clone(), converted.mime_type.clone());
+            conv.mark_uploading();
+            out
+        };
+        let (data, mime_type) = payload;
+        match target {
+            AvatarTarget::Account => {
+                self.account_settings_form.profile.avatar_notice = None;
+                self.dispatch(CoreCommand::UpdateOwnAvatarBytes { data, mime_type });
+            }
+            AvatarTarget::Space(space_id) => {
+                self.space_settings_form.logic.profile_error = None;
+                self.space_settings_form.logic.avatar_notice = None;
+                self.dispatch(CoreCommand::UpdateSpaceAvatar {
+                    space_id,
+                    data,
+                    mime_type,
+                });
+            }
+            AvatarTarget::Room(room_id) => {
+                self.room_settings_form.logic.avatar_notice = None;
+                self.dispatch(CoreCommand::UpdateRoomAvatarBytes {
+                    room_id,
+                    data,
+                    mime_type,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn pick_own_avatar(&mut self, cx: &mut Context<Self>) {
+        self.pick_avatar_for_target(AvatarTarget::Account, cx);
     }
 
     pub fn arm_device_revoke(
@@ -1617,43 +1852,7 @@ impl RatrixShell {
         {
             return;
         }
-        let paths_rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Select Space avatar image (PNG, JPEG, or WebP)".into()),
-        });
-
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths_rx.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-
-            let _ = this.update(cx, |shell, cx| {
-                let space_still_exists = shell
-                    .state
-                    .spaces
-                    .iter()
-                    .any(|s| s.id == space_id && !s.is_synthetic_dm_bucket);
-                if !space_still_exists {
-                    return;
-                }
-                shell.dispatch_desktop(DesktopCommand::ReadSpaceAvatarFile {
-                    space_id: space_id.clone(),
-                    path,
-                });
-                if shell.space_settings_form.logic.space_id == space_id {
-                    shell.space_settings_form.logic.profile_error = None;
-                    shell.space_settings_form.logic.avatar_notice =
-                        Some("Reading selected avatar image...".to_owned());
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.pick_avatar_for_target(AvatarTarget::Space(space_id), cx);
     }
 
     pub fn confirm_leave_space_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2283,43 +2482,7 @@ impl RatrixShell {
         if room_id.trim().is_empty() {
             return;
         }
-        let paths_rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Select Room avatar image (PNG, JPEG, or WebP)".into()),
-        });
-
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths_rx.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let file_path = path.to_string_lossy().into_owned();
-
-            let _ = this.update(cx, |shell, cx| {
-                let room_still_exists = shell
-                    .state
-                    .rooms
-                    .iter()
-                    .any(|r| r.id == room_id && !r.is_invited);
-                if !room_still_exists {
-                    return;
-                }
-                shell.dispatch(CoreCommand::SetRoomAvatar {
-                    room_id: room_id.clone(),
-                    file_path,
-                });
-                if shell.room_settings_form.logic.room_id == room_id {
-                    shell.room_settings_form.logic.avatar_notice =
-                        Some("Room avatar update sent.".to_owned());
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.pick_avatar_for_target(AvatarTarget::Room(room_id), cx);
     }
 
     pub fn submit_room_settings_join_rule(&mut self, cx: &mut Context<Self>) {
@@ -2467,6 +2630,9 @@ impl RatrixShell {
             }
             Some(ActiveModal::RoomSettings) => {
                 self.room_settings_form.reset(cx);
+            }
+            Some(ActiveModal::PackManager) => {
+                self.pack_manager_form.clear_staged_file(None, cx);
             }
             Some(ActiveModal::Verification)
                 if self.state.active_verification.as_ref().is_some_and(|v| {

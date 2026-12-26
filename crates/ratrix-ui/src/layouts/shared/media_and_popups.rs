@@ -170,35 +170,53 @@ pub(super) fn clamp_sticker_box(
 
 /// Renders the persistent bottom local user / mic / deafen control bar.
 pub fn render_bottom_user_bar(
-    shell: &RatrixShell,
+    shell: &mut RatrixShell,
     id_prefix: &'static str,
     vis: CallUiVisibility,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
-    let state = shell.state();
     let rtc = shell.rtc_state();
     let mic_muted = rtc.mic_muted;
     let deafened = rtc.deafened;
     let call_active = rtc.connection.is_active();
     let is_sharing = rtc.active_screenshare.is_some();
     let active_call_room_id = rtc.active_room_id.clone();
-    let call_room_label = resolve_call_room_display_name(state, active_call_room_id.as_deref());
+    let call_room_label =
+        resolve_call_room_display_name(shell.state(), active_call_room_id.as_deref());
     let dock_status_label = docked_voice_status_label(&rtc.connection);
     let rtt_label = rtc
         .telemetry
         .rtt_ms
         .map_or_else(|| "--ms".to_owned(), |ms| format!("{ms}ms"));
+    let call_conn_hue = call_connection_semantic_hue(&rtc.connection);
+    let call_quality_hue =
+        classify_call_quality(rtc.telemetry.rtt_ms, rtc.telemetry.packet_loss_pct).semantic_hue();
+    let local_screenshare_audio_active = rtc.local_screenshare_audio_active;
     let voice_details_open = shell.voice_details_popover.is_some();
-    let own_mxid = state.auth.user_id().map(str::to_owned);
+    let own_mxid = shell.state().auth.user_id().map(str::to_owned);
     let handle_str = own_mxid
         .as_deref()
         .and_then(|uid| {
-            state
-                .known_display_name_for_sender(&state.active_room_id, uid)
+            shell
+                .state()
+                .known_display_name_for_sender(&shell.state().active_room_id, uid)
                 .or_else(|| Some(ratrix_core::mxid_localpart(uid).to_owned()))
         })
         .unwrap_or_else(|| "local".to_owned());
+    let own_avatar_url = own_mxid
+        .as_deref()
+        .and_then(|uid| {
+            resolve_sender_avatar_url(shell.state(), &shell.state().active_room_id, uid)
+        })
+        .map(str::to_owned);
     let own_initials = derive_monogram_initials(&handle_str);
+    let own_avatar_el = render_avatar_or_monogram(
+        shell,
+        SharedString::from(format!("{id_prefix}-local-user-avatar")),
+        own_avatar_url.as_deref(),
+        &own_initials,
+        28.0,
+    );
     let profile_mxid = own_mxid.clone();
     let profile_name = handle_str.clone();
 
@@ -245,18 +263,14 @@ pub fn render_bottom_user_bar(
                                     .text_size(px(typography::TEXT_2XS))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(
-                                        call_connection_semantic_hue(&rtc.connection)
+                                        call_conn_hue
                                             .map(|hue| semantic_rgb(semantic::tone(hue).fg))
                                             .unwrap_or_else(|| mono_rgb(palette::TEXT_MUTED)),
                                     )
                                     .child(dock_status_label),
                             )
                             .child({
-                                let quality_hue = classify_call_quality(
-                                    rtc.telemetry.rtt_ms,
-                                    rtc.telemetry.packet_loss_pct,
-                                )
-                                .semantic_hue();
+                                let quality_hue = call_quality_hue;
                                 let ping_btn = div()
                                     .id(SharedString::from(format!(
                                         "{id_prefix}-voice-dock-ping-btn"
@@ -403,8 +417,8 @@ pub fn render_bottom_user_bar(
                                 SharedString::from(format!(
                                     "{id_prefix}-voice-dock-share-audio-btn"
                                 )),
-                                share_audio_toggle_label(rtc.local_screenshare_audio_active),
-                                rtc.local_screenshare_audio_active,
+                                share_audio_toggle_label(local_screenshare_audio_active),
+                                local_screenshare_audio_active,
                             )
                             .w_full()
                             .on_click(cx.listener(|this, _, _, _| {
@@ -445,7 +459,7 @@ pub fn render_bottom_user_bar(
                                     );
                                 }))
                         })
-                        .child(mono_avatar_tile(own_initials, 28.0))
+                        .child(own_avatar_el)
                         .child(
                             div()
                                 .min_w_0()

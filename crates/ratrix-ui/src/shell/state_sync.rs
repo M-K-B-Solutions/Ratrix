@@ -46,7 +46,16 @@ impl RatrixShell {
         self.recovery_key_revealed = false;
         self.recovery_reset_confirm.cancel();
         self.recovery_key_input.update(cx, |inp, cx| inp.clear(cx));
-        self.account_settings_form.reset(cx);
+        self.account_settings_form
+            .reset_with_window(window.as_deref_mut(), cx);
+        self.space_settings_form
+            .avatar_converter
+            .clear(window.as_deref_mut(), cx);
+        self.room_settings_form
+            .avatar_converter
+            .clear(window.as_deref_mut(), cx);
+        self.pack_manager_form
+            .clear_staged_file(window.as_deref_mut(), cx);
         self.video_viewport.update(cx, |vp, cx| {
             vp.clear_stream(window, cx);
         });
@@ -245,6 +254,23 @@ impl RatrixShell {
     ) {
         let was_logged_in = matches!(self.state.auth, AuthState::LoggedIn(_));
         let is_logged_in = matches!(next_state.auth, AuthState::LoggedIn(_));
+        let prev_own_avatar = self
+            .state
+            .account_profile
+            .as_ref()
+            .and_then(|p| p.avatar_url.clone());
+        let open_space_id = self.space_settings_form.logic.space_id.clone();
+        let prev_space_avatar = (!open_space_id.is_empty())
+            .then(|| {
+                self.state
+                    .space_avatar_url(&open_space_id)
+                    .map(str::to_owned)
+            })
+            .flatten();
+        let open_room_id = self.room_settings_form.logic.room_id.clone();
+        let prev_room_avatar = (!open_room_id.is_empty())
+            .then(|| self.state.room_avatar_url(&open_room_id).map(str::to_owned))
+            .flatten();
         let private_cache_wiped = (self.state.cache_stats.private_ram_bytes_used > 0
             && next_state.cache_stats.private_ram_bytes_used == 0)
             || (self.state.cache_stats.private_disk_bytes_used > 0
@@ -468,6 +494,34 @@ impl RatrixShell {
             {
                 self.space_settings_form
                     .hydrate_from_snapshot(&snapshot, cx);
+                if let Some(ref err) = snapshot.last_error {
+                    if self.space_settings_form.avatar_converter.uploading {
+                        self.space_settings_form
+                            .avatar_converter
+                            .set_error(err.clone());
+                    }
+                } else if !snapshot.busy && self.space_settings_form.avatar_converter.uploading {
+                    self.space_settings_form
+                        .avatar_converter
+                        .mark_upload_succeeded(Some(window), cx);
+                }
+            }
+        }
+        if !open_space_id.is_empty() {
+            let next_space_avatar = self
+                .state
+                .space_avatar_url(&open_space_id)
+                .map(str::to_owned);
+            if next_space_avatar != prev_space_avatar {
+                if let Some(ref old_url) = prev_space_avatar {
+                    self.media_assets
+                        .evict_where(|k| k == old_url, Some(window), cx);
+                }
+                if let Some(ref new_url) = next_space_avatar {
+                    self.media_assets
+                        .evict_where(|k| k == new_url, Some(window), cx);
+                    self.ensure_media_requested(new_url);
+                }
             }
         }
         if self.active_modal == Some(ActiveModal::RoomSettings) {
@@ -483,8 +537,13 @@ impl RatrixShell {
                 self.active_modal = None;
                 self.restore_workspace_focus(window, cx);
             } else {
-                if self.state.room_settings_last_error.is_some() {
+                if let Some(ref err) = self.state.room_settings_last_error {
                     self.room_settings_form.logic.on_server_error();
+                    if self.room_settings_form.avatar_converter.uploading {
+                        self.room_settings_form
+                            .avatar_converter
+                            .set_error(err.clone());
+                    }
                 }
                 if let Some(snapshot) = self.state.room_settings_for(&target_room_id).cloned() {
                     let room = self.state.rooms.iter().find(|r| r.id == target_room_id);
@@ -495,6 +554,29 @@ impl RatrixShell {
                         &fallback_space_id,
                         cx,
                     );
+                    if self.state.room_settings_last_error.is_none()
+                        && self.state.pending_action_status.as_deref()
+                            != Some("Updating room avatar...")
+                        && self.room_settings_form.avatar_converter.uploading
+                    {
+                        self.room_settings_form
+                            .avatar_converter
+                            .mark_upload_succeeded(Some(window), cx);
+                    }
+                }
+            }
+        }
+        if !open_room_id.is_empty() {
+            let next_room_avatar = self.state.room_avatar_url(&open_room_id).map(str::to_owned);
+            if next_room_avatar != prev_room_avatar {
+                if let Some(ref old_url) = prev_room_avatar {
+                    self.media_assets
+                        .evict_where(|k| k == old_url, Some(window), cx);
+                }
+                if let Some(ref new_url) = next_room_avatar {
+                    self.media_assets
+                        .evict_where(|k| k == new_url, Some(window), cx);
+                    self.ensure_media_requested(new_url);
                 }
             }
         }
@@ -526,9 +608,44 @@ impl RatrixShell {
         if self.active_modal == Some(ActiveModal::Settings)
             && self.settings_tab == SettingsTab::Account
         {
+            if let Some(ref err) = self.state.account_avatar_last_error {
+                self.account_settings_form.profile.avatar_notice = None;
+                if self.account_settings_form.avatar_converter.uploading
+                    || self.account_settings_form.avatar_converter.error.as_deref()
+                        != Some(err.as_str())
+                {
+                    self.account_settings_form
+                        .avatar_converter
+                        .set_error(err.clone());
+                }
+            }
             if let Some(profile) = self.state.account_profile.clone() {
                 self.account_settings_form
                     .hydrate_from_profile(&profile, cx);
+                if self.state.account_avatar_last_error.is_none()
+                    && self.state.pending_action_status.as_deref() != Some("Updating avatar...")
+                    && self.account_settings_form.avatar_converter.uploading
+                {
+                    self.account_settings_form
+                        .avatar_converter
+                        .mark_upload_succeeded(Some(window), cx);
+                }
+            }
+        }
+        let next_own_avatar = self
+            .state
+            .account_profile
+            .as_ref()
+            .and_then(|p| p.avatar_url.clone());
+        if next_own_avatar != prev_own_avatar {
+            if let Some(ref old_url) = prev_own_avatar {
+                self.media_assets
+                    .evict_where(|k| k == old_url, Some(window), cx);
+            }
+            if let Some(ref new_url) = next_own_avatar {
+                self.media_assets
+                    .evict_where(|k| k == new_url, Some(window), cx);
+                self.ensure_media_requested(new_url);
             }
         }
         if should_refetch_members_on_room_switch(
@@ -560,9 +677,14 @@ impl RatrixShell {
                 Some(format!("{}\u{001F}", self.state.active_room_id))
             };
             self.private_image_assets.evict_where(
-                |key| match active_prefix.as_deref() {
-                    Some(prefix) => !key.starts_with(prefix),
-                    None => true,
+                |key| {
+                    if key.starts_with("staged::") {
+                        return false;
+                    }
+                    match active_prefix.as_deref() {
+                        Some(prefix) => !key.starts_with(prefix),
+                        None => true,
+                    }
                 },
                 Some(window),
                 cx,

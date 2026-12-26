@@ -18,9 +18,11 @@ use crate::{
 
 use super::*;
 
-pub(super) fn render_account_tab(shell: &RatrixShell, cx: &mut Context<RatrixShell>) -> AnyElement {
-    let state = shell.state();
-    let Some(meta) = state.auth.session().cloned() else {
+pub(super) fn render_account_tab(
+    shell: &mut RatrixShell,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let Some(meta) = shell.state().auth.session().cloned() else {
         return div().into_any_element();
     };
     let (cross_tag, cross_color) = if meta.cross_signing_ready {
@@ -29,11 +31,15 @@ pub(super) fn render_account_tab(shell: &RatrixShell, cx: &mut Context<RatrixShe
         ("Cross-Signing Missing", semantic_rgb(semantic::WARN_FG))
     };
 
+    let profile_section = render_account_profile_section(shell, cx);
+    let devices_section = render_account_devices_section(shell, cx);
+    let ignored_section = render_ignored_users_section(shell, cx);
+
     div()
         .flex()
         .flex_col()
         .gap(px(spacing::SPACE_4))
-        .child(render_account_profile_section(shell, cx))
+        .child(profile_section)
         .child(mono_hairline_h())
         .child(
             div()
@@ -95,9 +101,9 @@ pub(super) fn render_account_tab(shell: &RatrixShell, cx: &mut Context<RatrixShe
                 ),
         )
         .child(mono_hairline_h())
-        .child(render_account_devices_section(shell, cx))
+        .child(devices_section)
         .child(mono_hairline_h())
-        .child(render_ignored_users_section(shell, cx))
+        .child(ignored_section)
         .into_any_element()
 }
 

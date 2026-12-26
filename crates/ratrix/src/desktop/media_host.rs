@@ -670,20 +670,22 @@ async fn play_audio_task_with_device<D: LocalAudioDevice>(
     }
 }
 
-/// Reads and validates a local Space avatar image file (PNG, JPEG, or WebP, max 8 MiB).
+/// Reads and validates a local avatar image file (PNG, JPEG, WebP, or GIF, max 8 MiB),
+/// normalizing `file://` portal URIs first.
 pub fn read_and_validate_space_avatar_file(
     path: &std::path::Path,
 ) -> Result<(Vec<u8>, String), String> {
-    let meta = std::fs::metadata(path)
+    let normalized = ratrix_core::normalize_local_pathbuf(path)?;
+    let meta = std::fs::metadata(&normalized)
         .map_err(|e| format!("Failed to inspect selected avatar file: {e}"))?;
     if meta.len() > ratrix_core::MAX_SPACE_AVATAR_BYTES as u64 {
         return Err(format!(
-            "Space avatar image must be {} MiB or smaller.",
+            "Avatar image must be {} MiB or smaller.",
             ratrix_core::MAX_SPACE_AVATAR_BYTES / (1024 * 1024)
         ));
     }
-    let bytes =
-        std::fs::read(path).map_err(|e| format!("Failed to read selected avatar file: {e}"))?;
+    let bytes = std::fs::read(&normalized)
+        .map_err(|e| format!("Failed to read selected avatar file: {e}"))?;
     let mime_type = ratrix_core::validate_space_avatar_bytes(&bytes)?;
     Ok((bytes, mime_type.to_owned()))
 }
@@ -757,7 +759,14 @@ pub fn stage_dropped_paths_sync(paths: Vec<PathBuf>) -> (Vec<StagedAttachment>, 
         ));
     }
 
-    for path in paths.into_iter().take(MAX_DROPPED_ATTACHMENTS_PER_BATCH) {
+    for raw_path in paths.into_iter().take(MAX_DROPPED_ATTACHMENTS_PER_BATCH) {
+        let path = match ratrix_core::normalize_local_pathbuf(&raw_path) {
+            Ok(p) => p,
+            Err(err) => {
+                errors.push(err);
+                continue;
+            }
+        };
         let display_name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1224,5 +1233,30 @@ mod tests {
         for abort in &abort_handles {
             assert!(abort.is_finished());
         }
+    }
+
+    #[test]
+    fn space_avatar_and_dropped_paths_decode_percent_encoded_file_uris() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spaced = dir.path().join("my avatar pic.png");
+        std::fs::write(&spaced, TINY_1X1_PNG).expect("write png");
+        let raw_str = spaced.to_string_lossy().replace('\\', "/");
+        let uri_str = format!(
+            "file://{}{}",
+            if raw_str.starts_with('/') { "" } else { "/" },
+            raw_str.replace(' ', "%20")
+        );
+        let uri_path = std::path::PathBuf::from(&uri_str);
+
+        let (bytes, mime) =
+            super::read_and_validate_space_avatar_file(&uri_path).expect("read via file:// uri");
+        assert_eq!(bytes, TINY_1X1_PNG);
+        assert_eq!(mime, "image/png");
+
+        let (staged, errors) = super::stage_dropped_paths_sync(vec![uri_path]);
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].filename, "my avatar pic.png");
+        assert!(staged[0].is_image);
     }
 }

@@ -13,15 +13,19 @@ use ratrix_core::{
 use ratrix_theme::{palette, spacing, typography, SemanticHue};
 
 use crate::{
-    components::text_input::{InputEvent, MonoTextInput},
+    components::{
+        avatar_converter::{render_avatar_converter_panel, AvatarConverterState, AvatarTarget},
+        text_input::{InputEvent, MonoTextInput},
+    },
+    layouts::shared::render_avatar_or_monogram,
     modals::power_levels_editor::{
         render_power_levels_editor, PowerLevelsEditorOwner, PowerLevelsEditorState,
     },
     shell::RatrixShell,
     style::{
-        modal_scrim_bg, mono_avatar_tile, mono_cta_button, mono_framed_action_button,
-        mono_ghost_button, mono_hairline_h, mono_modal_header, mono_rgb, mono_section_overline,
-        mono_toggle_button, semantic_badge,
+        modal_scrim_bg, mono_cta_button, mono_framed_action_button, mono_ghost_button,
+        mono_hairline_h, mono_modal_header, mono_rgb, mono_section_overline, mono_toggle_button,
+        semantic_badge,
     },
     views::members_panel::group_room_members,
 };
@@ -724,6 +728,7 @@ impl SpaceSettingsFormState {
 /// Interactive GPUI modal state for `SpaceSettingsModal`.
 pub struct SpaceSettingsModalState {
     pub logic: SpaceSettingsFormState,
+    pub avatar_converter: AvatarConverterState,
     pub name_input: Entity<MonoTextInput>,
     pub topic_input: Entity<MonoTextInput>,
     pub new_channel_name_input: Entity<MonoTextInput>,
@@ -737,6 +742,7 @@ impl SpaceSettingsModalState {
     pub fn new(cx: &mut Context<RatrixShell>) -> Self {
         Self {
             logic: SpaceSettingsFormState::default(),
+            avatar_converter: AvatarConverterState::new(),
             name_input: cx.new(|cx| MonoTextInput::new("Space name", false, true, cx)),
             topic_input: cx.new(|cx| MonoTextInput::new("Optional Space topic", false, true, cx)),
             new_channel_name_input: cx
@@ -760,6 +766,7 @@ impl SpaceSettingsModalState {
         snapshot: Option<&SpaceSettingsSnapshot>,
         cx: &mut Context<RatrixShell>,
     ) {
+        self.avatar_converter.clear(None, cx);
         let (name, topic) =
             self.logic
                 .open_for_space(space_id, initial_tab, space, space_topic, snapshot);
@@ -810,6 +817,7 @@ impl SpaceSettingsModalState {
 
     pub fn reset(&mut self, cx: &mut Context<RatrixShell>) {
         self.logic.reset();
+        self.avatar_converter.clear(None, cx);
         self.name_input.update(cx, |inp, cx| inp.clear(cx));
         self.topic_input.update(cx, |inp, cx| inp.clear(cx));
         self.new_channel_name_input
@@ -878,37 +886,46 @@ impl SpaceSettingsModalState {
 }
 
 pub fn render_space_settings_modal(
-    shell: &RatrixShell,
+    shell: &mut RatrixShell,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
-    let state = shell.state();
-    let form = &shell.space_settings_form;
-    let space_id = form.logic.space_id.clone();
-    let space = state.spaces.iter().find(|s| s.id == space_id);
-    let snapshot = state.space_settings_for(&space_id);
-    let busy = is_space_settings_busy(snapshot);
-    let can_edit_profile = snapshot.is_some_and(|s| s.can_edit_profile);
-    let can_manage_children = snapshot.is_some_and(|s| s.can_manage_children);
-    let last_error = snapshot.and_then(|s| s.last_error.clone());
+    let space_id = shell.space_settings_form.logic.space_id.clone();
+    let space = shell
+        .state()
+        .spaces
+        .iter()
+        .find(|s| s.id == space_id)
+        .cloned();
+    let snapshot = shell.state().space_settings_for(&space_id).cloned();
+    let busy = is_space_settings_busy(snapshot.as_ref());
+    let can_edit_profile = snapshot.as_ref().is_some_and(|s| s.can_edit_profile);
+    let can_manage_children = snapshot.as_ref().is_some_and(|s| s.can_manage_children);
+    let last_error = snapshot.as_ref().and_then(|s| s.last_error.clone());
 
     let display_name = snapshot
+        .as_ref()
         .map(|s| s.name.clone())
         .filter(|n| !n.trim().is_empty())
-        .or_else(|| space.map(|s| s.name.clone()))
-        .unwrap_or_else(|| form.logic.initial_name.clone());
+        .or_else(|| space.as_ref().map(|s| s.name.clone()))
+        .unwrap_or_else(|| shell.space_settings_form.logic.initial_name.clone());
     let display_topic = snapshot
+        .as_ref()
         .map(|s| s.topic.clone())
-        .or_else(|| state.space_topic(&space_id).map(str::to_owned))
-        .unwrap_or_else(|| form.logic.initial_topic.clone());
-    let avatar_url = snapshot.and_then(|s| s.avatar_url.clone());
+        .or_else(|| shell.state().space_topic(&space_id).map(str::to_owned))
+        .unwrap_or_else(|| shell.space_settings_form.logic.initial_topic.clone());
+    let avatar_url = snapshot
+        .as_ref()
+        .and_then(|s| s.avatar_url.clone())
+        .or_else(|| shell.state().space_avatar_url(&space_id).map(str::to_owned));
     let space_code = space
+        .as_ref()
         .map(|s| s.code.clone())
         .unwrap_or_else(|| SpaceItem::derive_code(&display_name));
-    let children_count = snapshot.map_or(0, |s| s.children.len());
-    let members_snapshot = state.room_members_for(&space_id);
-    let members_count = members_snapshot.map_or(0, |s| s.members.len());
+    let children_count = snapshot.as_ref().map_or(0, |s| s.children.len());
+    let members_snapshot = shell.state().room_members_for(&space_id).cloned();
+    let members_count = members_snapshot.as_ref().map_or(0, |s| s.members.len());
 
-    let active_tab = form.logic.active_tab;
+    let active_tab = shell.space_settings_form.logic.active_tab;
     let nav_items: Vec<AnyElement> = SpaceSettingsTab::ALL
         .into_iter()
         .map(|tab| {
@@ -958,8 +975,9 @@ pub fn render_space_settings_modal(
 
     let tab_body = match active_tab {
         SpaceSettingsTab::Profile => render_profile_tab(
-            form,
-            snapshot,
+            shell,
+            &space_id,
+            snapshot.as_ref(),
             &display_name,
             &display_topic,
             space_code,
@@ -968,19 +986,31 @@ pub fn render_space_settings_modal(
             busy,
             cx,
         ),
-        SpaceSettingsTab::Channels => {
-            render_channels_tab(shell, form, snapshot, can_manage_children, busy, cx)
-        }
-        SpaceSettingsTab::Members => render_members_tab(shell, form, members_snapshot, busy, cx),
+        SpaceSettingsTab::Channels => render_channels_tab(
+            shell,
+            &shell.space_settings_form,
+            snapshot.as_ref(),
+            can_manage_children,
+            busy,
+            cx,
+        ),
+        SpaceSettingsTab::Members => render_members_tab(
+            shell,
+            &shell.space_settings_form,
+            members_snapshot.as_ref(),
+            busy,
+            cx,
+        ),
         SpaceSettingsTab::Permissions => {
             let local_pl = snapshot
+                .as_ref()
                 .map(|s| s.local_power_level)
-                .or_else(|| members_snapshot.map(|m| m.local_power_level))
+                .or_else(|| members_snapshot.as_ref().map(|m| m.local_power_level))
                 .unwrap_or(0);
             render_power_levels_editor(
                 PowerLevelsEditorOwner::SpaceSettings,
-                &form.logic.power_levels_editor,
-                &form.custom_policy_pl_input,
+                &shell.space_settings_form.logic.power_levels_editor,
+                &shell.space_settings_form.custom_policy_pl_input,
                 local_pl,
                 busy,
                 cx,
@@ -1151,7 +1181,8 @@ pub fn render_space_settings_modal(
 
 #[allow(clippy::too_many_arguments)]
 fn render_profile_tab(
-    form: &SpaceSettingsModalState,
+    shell: &mut RatrixShell,
+    space_id: &str,
     snapshot: Option<&SpaceSettingsSnapshot>,
     display_name: &str,
     display_topic: &str,
@@ -1164,7 +1195,22 @@ fn render_profile_tab(
     let can_save = can_edit_space_profile(snapshot);
     let avatar_subtitle = avatar_url
         .map(|url| format!("Active: {url}"))
-        .unwrap_or_else(|| "PNG, JPEG, or WebP (max 8 MiB)".to_owned());
+        .unwrap_or_else(|| "PNG, JPEG, GIF, WebP, BMP, ICO, TGA, PNM, QOI, or SVG".to_owned());
+    let avatar_el = render_avatar_or_monogram(
+        shell,
+        SharedString::from(format!("space-settings-avatar-{space_id}")),
+        avatar_url,
+        &space_code,
+        40.0,
+    );
+    let form = &shell.space_settings_form;
+    let converter_panel = render_avatar_converter_panel(
+        AvatarTarget::Space(space_id.to_owned()),
+        &form.avatar_converter,
+        can_edit_profile,
+        busy,
+        cx,
+    );
 
     div()
         .flex()
@@ -1188,7 +1234,7 @@ fn render_profile_tab(
                         .flex()
                         .items_center()
                         .gap(px(spacing::SPACE_2))
-                        .child(mono_avatar_tile(space_code, 40.0))
+                        .child(avatar_el)
                         .child(
                             div()
                                 .min_w_0()
@@ -1244,6 +1290,7 @@ fn render_profile_tab(
                     })
                 }),
         )
+        .when_some(converter_panel, |col, panel| col.child(panel))
         .when_some(form.logic.avatar_notice.clone(), |col, notice| {
             col.child(render_status_notice_box(notice))
         })

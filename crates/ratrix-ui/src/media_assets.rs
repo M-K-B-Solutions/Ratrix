@@ -366,6 +366,11 @@ pub fn probe_image_dimensions(bytes: &[u8]) -> Result<(u32, u32, String), String
         ImageFormat::Jpeg => "image/jpeg",
         ImageFormat::Gif => "image/gif",
         ImageFormat::WebP => "image/webp",
+        ImageFormat::Bmp => "image/bmp",
+        ImageFormat::Ico => "image/x-icon",
+        ImageFormat::Tga => "image/x-tga",
+        ImageFormat::Pnm => "image/x-portable-anymap",
+        ImageFormat::Qoi => "image/qoi",
         _ => {
             return Err("Unsupported image format (use PNG, JPEG, GIF, or WebP).".to_owned());
         }
@@ -484,6 +489,91 @@ fn resize_and_swizzle_rgba(rgba: RgbaImage, max_edge_px: u32) -> Frame {
     let resized = downscale_if_needed(rgba, max_edge_px);
     let bgra = rgba_to_bgra(resized);
     Frame::new(bgra)
+}
+
+/// Decodes a converted avatar payload (`PNG`, `JPEG`, or animated `GIF`) into a paired
+/// `(square_render_image, circular_masked_render_image)` for live preview inside the Avatar
+/// Converter mini-tool while keeping GPUI container borders strictly `0px` monochrome.
+pub fn decode_avatar_preview_pair(
+    bytes: &[u8],
+    edge_px: u32,
+) -> Result<(Arc<RenderImage>, Arc<RenderImage>), String> {
+    let target = edge_px.clamp(32, 256);
+    let reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Avatar preview header probe failed: {e}"))?;
+    let format = reader
+        .format()
+        .ok_or_else(|| "Avatar preview has unrecognized format.".to_owned())?;
+
+    let mut square_frames: Vec<Frame> = match format {
+        ImageFormat::Gif => {
+            let decoder = GifDecoder::new(Cursor::new(bytes))
+                .map_err(|e| format!("Avatar GIF preview decode failed: {e}"))?;
+            let mut out = Vec::new();
+            for frame_res in decoder.into_frames().take(MAX_ANIMATION_FRAMES) {
+                let frame =
+                    frame_res.map_err(|e| format!("Avatar GIF preview frame failed: {e}"))?;
+                let delay = frame.delay();
+                let resized = downscale_if_needed(frame.into_buffer(), target);
+                let frame_bgra = Frame::from_parts(rgba_to_bgra(resized), 0, 0, delay);
+                if !push_frame_within_cap(&mut out, frame_bgra, MAX_SINGLE_ANIMATION_BYTES) {
+                    break;
+                }
+            }
+            out
+        }
+        _ => {
+            let rgba = image::load_from_memory_with_format(bytes, format)
+                .map_err(|e| format!("Avatar preview decode failed: {e}"))?
+                .into_rgba8();
+            let resized = downscale_if_needed(rgba, target);
+            vec![Frame::new(rgba_to_bgra(resized))]
+        }
+    };
+
+    if square_frames.is_empty() {
+        return Err("Avatar preview contained zero frames.".to_owned());
+    }
+
+    let circle_frames: Vec<Frame> = square_frames
+        .iter()
+        .map(|frame| {
+            let mut masked = frame.buffer().clone();
+            apply_circular_alpha_mask(&mut masked);
+            Frame::from_parts(masked, 0, 0, frame.delay())
+        })
+        .collect();
+
+    Ok((
+        Arc::new(RenderImage::new(std::mem::take(&mut square_frames))),
+        Arc::new(RenderImage::new(circle_frames)),
+    ))
+}
+
+/// Applies an antialiased circular alpha mask in-place to an RGBA/BGRA image buffer so circular
+/// avatar previews render crisply inside sharp `0px` monochrome frames.
+fn apply_circular_alpha_mask(img: &mut RgbaImage) {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return;
+    }
+    let cx = (w as f32) * 0.5;
+    let cy = (h as f32) * 0.5;
+    let radius = (w.min(h) as f32) * 0.5 - 0.5;
+    let inner = (radius - 1.0).max(0.0);
+
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let dx = (x as f32 + 0.5) - cx;
+        let dy = (y as f32 + 0.5) - cy;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist >= radius {
+            px.0[3] = 0;
+        } else if dist > inner {
+            let coverage = (radius - dist).clamp(0.0, 1.0);
+            px.0[3] = ((f32::from(px.0[3]) * coverage).round()) as u8;
+        }
+    }
 }
 
 fn downscale_if_needed(rgba: RgbaImage, max_edge_px: u32) -> RgbaImage {
@@ -883,5 +973,45 @@ mod tests {
         assert_eq!(cache.total_bytes(), 0);
         assert!(cache.is_empty());
         assert_eq!(dropped.len(), 2);
+    }
+
+    #[test]
+    fn decode_avatar_preview_pair_masks_circle_and_preserves_gif_animation() {
+        // 1. Static opaque PNG -> square stays opaque at corners, circle masks corners to alpha 0
+        let png = encode_test_png(64, 64, 240, 120, 40, 255);
+        let (sq, circ) = decode_avatar_preview_pair(&png, 64).expect("preview pair png");
+        assert_eq!(sq.frame_count(), 1);
+        assert_eq!(circ.frame_count(), 1);
+        let sq_bytes = sq.as_bytes(0).expect("sq bytes");
+        let circ_bytes = circ.as_bytes(0).expect("circ bytes");
+        // Corner (0,0): opaque in square (BGRA: 40,120,240,255), transparent in circle (alpha=0)
+        assert_eq!(&sq_bytes[0..4], &[40, 120, 240, 255]);
+        assert_eq!(circ_bytes[3], 0);
+        // Center (32,32): opaque in both
+        let center_offset = (32 * 64 + 32) * 4;
+        assert_eq!(sq_bytes[center_offset + 3], 255);
+        assert_eq!(circ_bytes[center_offset + 3], 255);
+
+        // 2. Animated 3-frame GIF -> both square and circular previews retain all 3 frames
+        let mut gif_buf = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif_buf);
+            let frames = (0..3)
+                .map(|i| {
+                    Frame::from_parts(
+                        RgbaImage::from_pixel(32, 32, Rgba([i * 70, 100, 200, 255])),
+                        0,
+                        0,
+                        image::Delay::from_numer_denom_ms(60, 1),
+                    )
+                })
+                .collect::<Vec<_>>();
+            enc.encode_frames(frames).expect("encode gif");
+        }
+        let (anim_sq, anim_circ) =
+            decode_avatar_preview_pair(&gif_buf, 64).expect("preview pair gif");
+        assert_eq!(anim_sq.frame_count(), 3);
+        assert_eq!(anim_circ.frame_count(), 3);
+        assert_eq!(anim_circ.as_bytes(2).expect("frame 2")[3], 0);
     }
 }

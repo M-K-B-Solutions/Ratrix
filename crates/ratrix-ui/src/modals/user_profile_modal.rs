@@ -13,11 +13,12 @@ use ratrix_core::{
 use ratrix_theme::{palette, spacing, typography, SemanticHue};
 
 use crate::{
+    layouts::shared::{render_avatar_or_monogram, resolve_sender_avatar_url},
     shell::RatrixShell,
     style::{
-        modal_scrim_bg, mono_avatar_tile, mono_cta_button, mono_framed_action_button,
-        mono_ghost_button, mono_hairline_h, mono_modal_header, mono_rgb, mono_section_overline,
-        mono_toggle_button, semantic_badge,
+        modal_scrim_bg, mono_cta_button, mono_framed_action_button, mono_ghost_button,
+        mono_hairline_h, mono_modal_header, mono_rgb, mono_section_overline, mono_toggle_button,
+        semantic_badge,
     },
     timeline_state::derive_monogram_initials,
 };
@@ -313,7 +314,7 @@ impl UserProfileModerationPermissions {
 
 /// Renders the sharp monochrome User Profile Card overlay.
 pub fn render_user_profile_modal(
-    shell: &RatrixShell,
+    shell: &mut RatrixShell,
     profile: &UserProfileTarget,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
@@ -336,6 +337,19 @@ pub fn render_user_profile_modal(
     let uid_for_actions = profile.user_id.clone();
     let display_name_for_prompt = profile.display_name.clone();
     let pending_action = profile.pending_action;
+    let resolved_avatar_url = resolve_sender_avatar_url(
+        shell.state(),
+        profile.room_id.as_deref().unwrap_or(""),
+        &profile.user_id,
+    )
+    .map(str::to_owned);
+    let avatar_el = render_avatar_or_monogram(
+        shell,
+        SharedString::from(format!("user-profile-avatar-{}", profile.user_id)),
+        resolved_avatar_url.as_deref(),
+        &initials,
+        48.0,
+    );
 
     div()
         .id("user-profile-modal-backdrop")
@@ -380,10 +394,7 @@ pub fn render_user_profile_modal(
                         .flex()
                         .items_center()
                         .gap(px(spacing::SPACE_3))
-                        .child(
-                            mono_avatar_tile(initials, 48.0)
-                                .border_color(mono_rgb(palette::BORDER_STRONG)),
-                        )
+                        .child(avatar_el)
                         .child(
                             div()
                                 .flex_1()

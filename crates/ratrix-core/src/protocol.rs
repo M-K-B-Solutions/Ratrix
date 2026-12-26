@@ -245,6 +245,11 @@ pub enum CoreCommand {
         room_id: String,
         file_path: String,
     },
+    UpdateRoomAvatarBytes {
+        room_id: String,
+        data: Vec<u8>,
+        mime_type: String,
+    },
     UpdateRoomJoinRule {
         room_id: String,
         join_rule: RoomJoinRuleMode,
@@ -371,6 +376,10 @@ pub enum CoreCommand {
     },
     UpdateOwnAvatar {
         file_path: String,
+    },
+    UpdateOwnAvatarBytes {
+        data: Vec<u8>,
+        mime_type: String,
     },
     FetchAccountDevices,
     DeleteAccountDevice {
@@ -545,6 +554,10 @@ pub enum BackendEvent {
         space_topics: BTreeMap<String, String>,
         space_unjoined_rooms: BTreeMap<String, Vec<SpaceChildPreview>>,
         dm_peer_statuses: BTreeMap<String, DmPeerStatus>,
+    },
+    AvatarUrlsSynced {
+        space_avatars: BTreeMap<String, String>,
+        room_avatars: BTreeMap<String, String>,
     },
     SpaceHierarchyUpdated {
         space_id: String,
@@ -933,6 +946,11 @@ pub enum BackendEffect {
         room_id: String,
         file_path: String,
     },
+    UpdateRoomAvatarBytes {
+        room_id: String,
+        data: Vec<u8>,
+        mime_type: String,
+    },
     UpdateRoomJoinRule {
         room_id: String,
         join_rule: RoomJoinRuleMode,
@@ -1084,6 +1102,10 @@ pub enum BackendEffect {
     },
     UpdateOwnAvatar {
         file_path: String,
+    },
+    UpdateOwnAvatarBytes {
+        data: Vec<u8>,
+        mime_type: String,
     },
     FetchAccountDevices,
     DeleteAccountDevice {

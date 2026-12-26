@@ -100,6 +100,7 @@ fn render_composer_error_banner(err_msg: String, cx: &mut Context<RatrixShell>) 
 }
 
 fn render_staged_attachments_tray(
+    shell: &mut RatrixShell,
     room_id: &str,
     items: &[StagedAttachment],
     cx: &mut Context<RatrixShell>,
@@ -117,6 +118,49 @@ fn render_staged_attachments_tray(
                 Some(dims) => format!("{dims} · {size_label}"),
                 None => size_label,
             };
+            let staged_thumb_key = format!("staged::{}", item.id);
+            let leading_preview: AnyElement = if item.is_image {
+                if let crate::media_assets::MediaAssetView::Ready(render_img) =
+                    shell.private_image_assets.lookup(&staged_thumb_key)
+                {
+                    div()
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .flex_shrink_0()
+                        .bg(mono_rgb(palette::BG_VOID))
+                        .border_1()
+                        .border_color(mono_rgb(palette::BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            gpui::img(gpui::ImageSource::Render(render_img.clone()))
+                                .id(SharedString::from(format!("staged-thumb-{}", item.id)))
+                                .w(px(30.0))
+                                .h(px(30.0))
+                                .object_fit(gpui::ObjectFit::Cover),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_shrink_0()
+                        .font_family(typography::FONT_TABULAR_MONO)
+                        .text_size(px(typography::TEXT_2XS))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(mono_rgb(palette::PURE_WHITE))
+                        .child(kind_badge)
+                        .into_any_element()
+                }
+            } else {
+                div()
+                    .flex_shrink_0()
+                    .font_family(typography::FONT_TABULAR_MONO)
+                    .text_size(px(typography::TEXT_2XS))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(mono_rgb(palette::PURE_WHITE))
+                    .child(kind_badge)
+                    .into_any_element()
+            };
 
             div()
                 .id(SharedString::from(format!("staged-card-{}", item.id)))
@@ -129,15 +173,7 @@ fn render_staged_attachments_tray(
                 .items_center()
                 .gap(px(spacing::SPACE_2))
                 .max_w(px(280.0))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font_family(typography::FONT_TABULAR_MONO)
-                        .text_size(px(typography::TEXT_2XS))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(mono_rgb(palette::PURE_WHITE))
-                        .child(kind_badge),
-                )
+                .child(leading_preview)
                 .child(
                     div()
                         .min_w_0()
@@ -636,6 +672,8 @@ pub fn render_room_chat_pane(
     };
     let compact_audio_bar_el = matches!(stage_presentation, CallStagePresentation::CompactAudioBar)
         .then(|| render_compact_audio_call_bar(shell, cx));
+    let staged_tray_el = (!staged_items.is_empty())
+        .then(|| render_staged_attachments_tray(shell, &active_room_id, &staged_items, cx));
 
     let viewing_call_room =
         call_active && rtc_snapshot.active_room_id.as_deref() == Some(active_room_id.as_str());
@@ -1576,13 +1614,7 @@ pub fn render_room_chat_pane(
                             .when_some(composer_error, |shell_box, err_msg| {
                                 shell_box.child(render_composer_error_banner(err_msg, cx))
                             })
-                            .when(!staged_items.is_empty(), |shell_box| {
-                                shell_box.child(render_staged_attachments_tray(
-                                    &active_room_id,
-                                    &staged_items,
-                                    cx,
-                                ))
-                            })
+                            .when_some(staged_tray_el, |shell_box, tray| shell_box.child(tray))
                             .child(if let Some(recording) = active_voice_recording {
                                 render_voice_note_recording_bar(
                                     &recording,

@@ -181,8 +181,8 @@ impl Render for RatrixShell {
             (is_logged_in && self.encoder_rack_open).then(|| render_encoder_rack_overlay(self, cx));
         let user_profile_overlay = self
             .user_profile_target
-            .as_ref()
-            .map(|profile| render_user_profile_modal(self, profile, cx));
+            .clone()
+            .map(|profile| render_user_profile_modal(self, &profile, cx));
         let local_preview_ctx_overlay = render_local_preview_context_menu(self, window, cx);
         let remote_stream_ctx_overlay = render_remote_stream_context_menu(self, window, cx);
         let sidebar_room_ctx_overlay = render_sidebar_room_context_menu(self, window, cx);

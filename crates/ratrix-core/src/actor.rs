@@ -1778,6 +1778,28 @@ fn spawn_backend_effect<B: MatrixBackend>(
                     }
                 }
             }
+            BackendEffect::UpdateRoomAvatarBytes {
+                room_id,
+                data,
+                mime_type,
+            } => {
+                match backend
+                    .update_room_avatar_bytes(&room_id, data, mime_type)
+                    .await
+                {
+                    Ok(()) => {
+                        refresh_and_emit_room_settings(backend.as_ref(), &evt_tx, room_id).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "set_room_avatar".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
             BackendEffect::UpdateRoomJoinRule { room_id, join_rule } => {
                 match backend.update_room_join_rule(&room_id, join_rule).await {
                     Ok(()) => {
@@ -3015,6 +3037,21 @@ fn spawn_backend_effect<B: MatrixBackend>(
             }
             BackendEffect::UpdateOwnAvatar { file_path } => {
                 match backend.update_own_avatar(PathBuf::from(file_path)).await {
+                    Ok(()) => {
+                        refresh_and_emit_account_profile(backend.as_ref(), &evt_tx).await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::Error {
+                                scope: "update_own_avatar".to_owned(),
+                                message: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            BackendEffect::UpdateOwnAvatarBytes { data, mime_type } => {
+                match backend.update_own_avatar_bytes(data, mime_type).await {
                     Ok(()) => {
                         refresh_and_emit_account_profile(backend.as_ref(), &evt_tx).await;
                     }

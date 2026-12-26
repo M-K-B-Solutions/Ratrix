@@ -7,7 +7,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, Entity, FontWeight, MouseButton, SharedString, Window,
+    div, img, prelude::*, px, AnyElement, App, Context, Entity, FontWeight, ImageSource,
+    MouseButton, ObjectFit, RenderImage, SharedString, Window,
 };
 use ratrix_core::{validate_shortcode, CoreCommand, ImagePackUsage, PackScope};
 use ratrix_theme::{palette, spacing, typography};
@@ -24,13 +25,14 @@ use crate::{
 };
 
 /// Staged local image file validated off-thread before uploading to Matrix media repo.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StagedPackImage {
     pub filename: String,
     pub mime_type: String,
     pub bytes: Arc<[u8]>,
     pub width: u32,
     pub height: u32,
+    pub preview: Option<Arc<RenderImage>>,
 }
 
 /// Interactive state for the Pack Manager modal.
@@ -75,6 +77,14 @@ impl PackManagerFormState {
     pub fn focus_initial(&self, window: &mut Window, cx: &mut gpui::App) {
         self.upload_shortcode_input
             .update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    pub fn clear_staged_file(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        if let Some(staged) = self.staged_file.take() {
+            if let Some(preview) = staged.preview {
+                cx.drop_image(preview, window);
+            }
+        }
     }
 }
 
@@ -742,20 +752,63 @@ pub fn render_pack_manager_modal(
                                         )
                                         .child(
                                             div()
-                                                .font_family(typography::FONT_TABULAR_MONO)
-                                                .text_size(px(typography::TEXT_XS))
-                                                .text_color(mono_rgb(palette::TEXT_SECONDARY))
-                                                .overflow_hidden()
-                                                .child(SharedString::from(match &staged_file {
-                                                    Some(f) => format!(
-                                                        "{} ({}x{}, {})",
-                                                        f.filename,
-                                                        f.width,
-                                                        f.height,
-                                                        format_byte_size(f.bytes.len() as u64)
-                                                    ),
-                                                    None => "No file staged".to_owned(),
-                                                })),
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(spacing::SPACE_2))
+                                                .min_w_0()
+                                                .when_some(
+                                                    staged_file
+                                                        .as_ref()
+                                                        .and_then(|f| f.preview.clone()),
+                                                    |row, preview_img| {
+                                                        row.child(
+                                                            div()
+                                                                .w(px(36.0))
+                                                                .h(px(36.0))
+                                                                .flex_shrink_0()
+                                                                .bg(mono_rgb(palette::BG_BASE))
+                                                                .border_1()
+                                                                .border_color(mono_rgb(
+                                                                    palette::BORDER_STRONG,
+                                                                ))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(
+                                                                    img(ImageSource::Render(
+                                                                        preview_img,
+                                                                    ))
+                                                                    .id("pm-staged-preview-img")
+                                                                    .w(px(34.0))
+                                                                    .h(px(34.0))
+                                                                    .object_fit(ObjectFit::Contain),
+                                                                ),
+                                                        )
+                                                    },
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(typography::FONT_TABULAR_MONO)
+                                                        .text_size(px(typography::TEXT_XS))
+                                                        .text_color(mono_rgb(
+                                                            palette::TEXT_SECONDARY,
+                                                        ))
+                                                        .overflow_hidden()
+                                                        .child(SharedString::from(
+                                                            match &staged_file {
+                                                                Some(f) => format!(
+                                                                    "{} ({}x{}, {})",
+                                                                    f.filename,
+                                                                    f.width,
+                                                                    f.height,
+                                                                    format_byte_size(
+                                                                        f.bytes.len() as u64
+                                                                    )
+                                                                ),
+                                                                None => "No file staged".to_owned(),
+                                                            },
+                                                        )),
+                                                ),
                                         ),
                                 )
                                 .child(

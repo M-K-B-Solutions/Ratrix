@@ -1,6 +1,8 @@
 //! Settings → Account sections: Profile Editor, Active Sessions/Devices, and Ignored Users.
 
-use gpui::{div, prelude::*, px, AnyElement, App, Context, Entity, FontWeight, SharedString};
+use gpui::{
+    div, prelude::*, px, AnyElement, App, Context, Entity, FontWeight, SharedString, Window,
+};
 use ratrix_core::{
     validate_matrix_user_id, AccountDeviceItem, AccountProfileSnapshot, CoreCommand,
     RoomNotificationMode, SecretString,
@@ -8,10 +10,14 @@ use ratrix_core::{
 use ratrix_theme::{palette, spacing, typography};
 
 use crate::{
-    components::text_input::MonoTextInput,
+    components::{
+        avatar_converter::{render_avatar_converter_panel, AvatarConverterState, AvatarTarget},
+        text_input::MonoTextInput,
+    },
+    layouts::shared::render_avatar_or_monogram,
     shell::RatrixShell,
     style::{
-        mono_avatar_tile, mono_cta_button, mono_framed_action_button, mono_ghost_button, mono_rgb,
+        mono_cta_button, mono_framed_action_button, mono_ghost_button, mono_rgb,
         mono_section_overline,
     },
     timeline_state::{civil_from_days, derive_monogram_initials},
@@ -243,6 +249,7 @@ impl DeviceRevokeState {
 /// Interactive GPUI state for the Settings → Account sections (Profile, Devices, Ignored Users).
 pub struct AccountSettingsState {
     pub profile: AccountProfileFormState,
+    pub avatar_converter: AvatarConverterState,
     pub device_revoke: DeviceRevokeState,
     pub ignore_user_error: Option<String>,
     pub ignore_user_notice: Option<String>,
@@ -255,6 +262,7 @@ impl AccountSettingsState {
     pub fn new(cx: &mut Context<RatrixShell>) -> Self {
         Self {
             profile: AccountProfileFormState::default(),
+            avatar_converter: AvatarConverterState::new(),
             device_revoke: DeviceRevokeState::default(),
             ignore_user_error: None,
             ignore_user_notice: None,
@@ -292,7 +300,13 @@ impl AccountSettingsState {
 
     /// Resets all Account Settings form state and clears/zeroizes all inputs.
     pub fn reset(&mut self, cx: &mut App) {
+        self.reset_with_window(None, cx);
+    }
+
+    /// Resets all Account Settings form state, freeing any converter GPU preview handles.
+    pub fn reset_with_window(&mut self, window: Option<&mut Window>, cx: &mut App) {
         self.profile.reset();
+        self.avatar_converter.clear(window, cx);
         self.device_revoke.reset();
         self.ignore_user_error = None;
         self.ignore_user_notice = None;
@@ -305,31 +319,61 @@ impl AccountSettingsState {
 
 /// Renders Settings → Account Section A: Profile (Avatar + Display Name).
 pub fn render_account_profile_section(
-    shell: &RatrixShell,
+    shell: &mut RatrixShell,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
-    let state = shell.state();
-    let Some(meta) = state.auth.session() else {
+    let Some(meta) = shell.state().auth.session().cloned() else {
         return div().into_any_element();
     };
-    let form = &shell.account_settings_form;
-    let profile = state.account_profile.as_ref();
+    let profile = shell.state().account_profile.clone();
+    let initial_display_name = shell
+        .account_settings_form
+        .profile
+        .initial_display_name
+        .clone();
+    let avatar_notice = shell.account_settings_form.profile.avatar_notice.clone();
+    let display_name_error = shell
+        .account_settings_form
+        .profile
+        .display_name_error
+        .clone();
+    let display_name_notice = shell
+        .account_settings_form
+        .profile
+        .display_name_notice
+        .clone();
+    let display_name_input = shell.account_settings_form.display_name_input.clone();
 
     let display_name = profile
+        .as_ref()
         .map(|p| p.display_name.as_str())
         .filter(|n| !n.trim().is_empty())
         .or_else(|| {
-            (!form.profile.initial_display_name.trim().is_empty())
-                .then_some(form.profile.initial_display_name.as_str())
+            (!initial_display_name.trim().is_empty()).then_some(initial_display_name.as_str())
         })
-        .unwrap_or(meta.user_id.as_str());
-    let avatar_url = profile.and_then(|p| p.avatar_url.as_deref());
-    let avatar_subtitle = if let Some(url) = avatar_url {
+        .unwrap_or(meta.user_id.as_str())
+        .to_owned();
+    let avatar_url = profile.as_ref().and_then(|p| p.avatar_url.clone());
+    let avatar_subtitle = if let Some(ref url) = avatar_url {
         format!("Avatar: {url}")
     } else {
-        "PNG, JPEG, or WebP".to_owned()
+        "PNG, JPEG, GIF, WebP, BMP, ICO, TGA, PNM, QOI, or SVG".to_owned()
     };
-    let monogram = derive_monogram_initials(display_name);
+    let monogram = derive_monogram_initials(&display_name);
+    let avatar_el = render_avatar_or_monogram(
+        shell,
+        SharedString::from("account-settings-avatar-img"),
+        avatar_url.as_deref(),
+        &monogram,
+        40.0,
+    );
+    let converter_panel = render_avatar_converter_panel(
+        AvatarTarget::Account,
+        &shell.account_settings_form.avatar_converter,
+        true,
+        false,
+        cx,
+    );
 
     div()
         .flex()
@@ -353,7 +397,7 @@ pub fn render_account_profile_section(
                         .flex()
                         .items_center()
                         .gap(px(spacing::SPACE_2))
-                        .child(mono_avatar_tile(monogram, 40.0))
+                        .child(avatar_el)
                         .child(
                             div()
                                 .min_w_0()
@@ -368,7 +412,7 @@ pub fn render_account_profile_section(
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(mono_rgb(palette::PURE_WHITE))
                                         .truncate()
-                                        .child(SharedString::from(display_name.to_owned())),
+                                        .child(SharedString::from(display_name)),
                                 )
                                 .child(
                                     div()
@@ -396,7 +440,8 @@ pub fn render_account_profile_section(
                         })),
                 ),
         )
-        .when_some(form.profile.avatar_notice.clone(), |col, notice| {
+        .when_some(converter_panel, |col, panel| col.child(panel))
+        .when_some(avatar_notice, |col, notice| {
             col.child(render_inline_status_banner(notice, false))
         })
         .child(
@@ -404,12 +449,7 @@ pub fn render_account_profile_section(
                 .flex()
                 .items_center()
                 .gap(px(spacing::SPACE_2))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(form.display_name_input.clone()),
-                )
+                .child(div().flex_1().min_w_0().child(display_name_input))
                 .child(
                     mono_cta_button("account-save-display-name-btn", "[SAVE DISPLAY NAME]", true)
                         .flex_shrink_0()
@@ -418,10 +458,10 @@ pub fn render_account_profile_section(
                         })),
                 ),
         )
-        .when_some(form.profile.display_name_error.clone(), |col, err| {
+        .when_some(display_name_error, |col, err| {
             col.child(render_inline_status_banner(err, true))
         })
-        .when_some(form.profile.display_name_notice.clone(), |col, notice| {
+        .when_some(display_name_notice, |col, notice| {
             col.child(render_inline_status_banner(notice, false))
         })
         .into_any_element()

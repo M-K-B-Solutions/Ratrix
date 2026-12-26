@@ -6,6 +6,7 @@ compile_error!("Ratrix targets Linux and Windows desktop platforms only.");
 
 pub mod actor;
 pub mod arc_serde;
+pub mod avatar_convert;
 pub mod backend;
 pub mod cache;
 pub mod domain;
@@ -22,6 +23,13 @@ pub use actor::{
     create_bridge, run_core_actor, run_core_actor_with_cache,
     run_core_actor_with_cache_and_draft_sink, run_core_actor_with_sinks, CoreWorkerEndpoints,
     UiBridge, BACKEND_EVENT_CAPACITY, BOUNDED_CHANNEL_CAPACITY,
+};
+pub use avatar_convert::{
+    convert_avatar_bytes, convert_avatar_file, frame_square_rgba, normalize_local_file_path,
+    normalize_local_pathbuf, sniff_avatar_format, AvatarConvertOptions, AvatarCropMode,
+    ConvertedAvatar, DetectedAvatarFormat, DEFAULT_ANIMATED_AVATAR_SIZE,
+    DEFAULT_MAX_AVATAR_OUTPUT_BYTES, DEFAULT_STATIC_AVATAR_SIZE, MAX_ANIMATED_AVATAR_FRAMES,
+    MAX_AVATAR_INPUT_BYTES, MAX_AVATAR_SOURCE_DIMENSION, MAX_AVATAR_SOURCE_PIXELS,
 };
 #[cfg(feature = "sdk")]
 pub use backend::MatrixSdkBackend;
