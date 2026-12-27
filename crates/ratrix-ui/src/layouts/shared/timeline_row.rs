@@ -2035,10 +2035,25 @@ mod mention_highlight_tests {
         );
 
         // Redacted messages never highlight.
-        let mut redacted = direct_mxid;
+        let mut redacted = direct_mxid.clone();
         redacted.payload = TimelinePayload::Redacted;
         assert_eq!(
             classify_timeline_mention_highlight(&redacted, Some("@alice:hs"), Some("Alice"), true),
+            MentionRowHighlight::None
+        );
+
+        // System pin notices never highlight.
+        let mut pin_notice = direct_mxid;
+        pin_notice.payload = TimelinePayload::SystemPinNotice {
+            target_event_id: "$target".to_owned(),
+        };
+        assert_eq!(
+            classify_timeline_mention_highlight(
+                &pin_notice,
+                Some("@alice:hs"),
+                Some("Alice"),
+                true
+            ),
             MentionRowHighlight::None
         );
     }

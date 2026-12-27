@@ -18,8 +18,8 @@ use crate::{
         compute_row_groupings_with_dividers_and_unread, compute_timeline_sync_ops,
         format_read_receipts_summary, reconcile_timeline_scroll_anchor,
         resolve_timeline_jump_target_index, resolve_unread_divider_target_index,
-        should_show_unread_divider_before,
-        TimelineRowFingerprint, TimelineRowGrouping, TimelineScrollAnchorAction, TimelineSyncOp,
+        should_show_unread_divider_before, TimelineRowFingerprint, TimelineRowGrouping,
+        TimelineScrollAnchorAction, TimelineSyncOp,
     },
     views::call_stage::CallStageOverride,
 };
@@ -831,6 +831,7 @@ impl RatrixShell {
             self.search_panel_open = false;
             self.search_jump_notice = None;
             self.search_debounce_generation = self.search_debounce_generation.wrapping_add(1);
+            self.people_search_debounce_gen = self.people_search_debounce_gen.wrapping_add(1);
             self.pinned_popover = None;
             self.highlighted_event_id = None;
             self.pending_jump_event = None;
