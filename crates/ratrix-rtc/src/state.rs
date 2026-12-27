@@ -131,6 +131,9 @@ pub struct RtcState {
     pub deafened: bool,
     pub mic_muted_before_deafen: Option<bool>,
     pub call_join_blocked_rooms: BTreeSet<String>,
+    /// Rooms where the local user is currently server-muted (`local_power_level < events_default`),
+    /// persisted across idle/cold-join so `JoinCall` enforces `mic_force_muted_by_room` from frame 0.
+    pub call_muted_rooms: BTreeSet<String>,
     pub voice_profile: VoiceProfile,
     pub voice_input_mode: VoiceInputMode,
     pub ptt_pressed: bool,
@@ -162,6 +165,7 @@ impl RtcState {
             deafened: false,
             mic_muted_before_deafen: None,
             call_join_blocked_rooms: BTreeSet::new(),
+            call_muted_rooms: BTreeSet::new(),
             voice_profile: VoiceProfile::default(),
             voice_input_mode: VoiceInputMode::default(),
             ptt_pressed: false,
@@ -917,7 +921,7 @@ impl RtcState {
                 RtcReduceOutcome::noop()
             }
             RtcInternalEvent::PttStateChanged(pressed) => {
-                let effective = pressed && !self.deafened;
+                let effective = pressed && !self.deafened && !self.mic_force_muted_by_room;
                 if self.ptt_pressed == effective {
                     return RtcReduceOutcome::noop();
                 }
@@ -1006,15 +1010,23 @@ impl RtcState {
             );
         }
 
+        let force_muted = self.call_muted_rooms.contains(trimmed);
         self.connection = CallConnectionState::DiscoveringFocus;
         self.active_room_id = Some(trimmed.to_owned());
         self.active_focus = None;
         self.local_participant_id = None;
+        self.mic_force_muted_by_room = force_muted;
+        if force_muted {
+            self.mic_muted = true;
+            self.ptt_pressed = false;
+            self.call_notice = Some(CALL_MUTED_BY_MODERATOR_NOTICE.to_owned());
+        } else {
+            self.call_notice = None;
+        }
         self.participants.clear();
         self.active_screenshare = None;
         self.local_screenshare_audio_active = false;
         self.local_testing_mic = false;
-        self.call_notice = None;
         self.pending_takeover_prompt = None;
         self.mic_unavailable_warning = None;
         self.last_error = None;
@@ -1271,10 +1283,11 @@ impl RtcState {
                     return RtcReduceOutcome::noop();
                 }
                 let blocked_changed = self.call_join_blocked_rooms.remove(trimmed);
+                let muted_changed = self.call_muted_rooms.remove(trimmed);
                 let in_target_call =
                     self.connection.is_active() && self.active_room_id.as_deref() == Some(trimmed);
                 if !in_target_call {
-                    return if blocked_changed {
+                    return if blocked_changed || muted_changed {
                         RtcReduceOutcome::changed()
                     } else {
                         RtcReduceOutcome::noop()
@@ -1289,6 +1302,43 @@ impl RtcState {
                     Some(r) => format!("{base} ({r})"),
                     None => base.to_owned(),
                 };
+                self.reset_to_idle();
+                self.call_notice = Some(notice.clone());
+                RtcReduceOutcome::with_effect(
+                    true,
+                    RtcEffect::ForceDisconnectCall {
+                        room_id: trimmed.to_owned(),
+                        notice,
+                    },
+                )
+            }
+            RtcRoomModerationEvent::CallMembershipRedacted {
+                room_id,
+                moderator_id,
+                reason,
+            } => {
+                let trimmed = room_id.trim();
+                if trimmed.is_empty() {
+                    return RtcReduceOutcome::noop();
+                }
+                let in_target_call =
+                    self.connection.is_active() && self.active_room_id.as_deref() == Some(trimmed);
+                if !in_target_call {
+                    return RtcReduceOutcome::noop();
+                }
+                let moderator = moderator_id.trim();
+                let base = if moderator.is_empty() {
+                    "Disconnected from call by a moderator".to_owned()
+                } else {
+                    format!("Disconnected from call by {moderator}")
+                };
+                let notice =
+                    match reason.as_deref().map(str::trim).filter(|s| {
+                        !s.is_empty() && !s.eq_ignore_ascii_case("Disconnected from call")
+                    }) {
+                        Some(r) => format!("{base} ({r})"),
+                        None => base,
+                    };
                 self.reset_to_idle();
                 self.call_notice = Some(notice.clone());
                 RtcReduceOutcome::with_effect(
@@ -1318,6 +1368,12 @@ impl RtcState {
                 } else {
                     self.call_join_blocked_rooms.remove(trimmed)
                 };
+                let muted_room_changed = if !can_speak {
+                    self.call_muted_rooms.insert(trimmed.to_owned())
+                } else {
+                    self.call_muted_rooms.remove(trimmed)
+                };
+                state_changed |= muted_room_changed;
 
                 let in_target_call =
                     self.connection.is_active() && self.active_room_id.as_deref() == Some(trimmed);
@@ -2254,5 +2310,135 @@ mod tests {
         assert!(!creator_out.state_changed);
         assert_eq!(s.connection, CallConnectionState::Connected);
         assert!(!s.mic_force_muted_by_room);
+    }
+
+    #[test]
+    fn call_membership_redacted_triggers_force_disconnect_and_preserves_rejoin() {
+        use crate::protocol::RtcRoomModerationEvent;
+
+        let mut s = test_state();
+        let _ = s.reduce_command(RtcCommand::JoinCall {
+            room_id: "!general:hs".to_owned(),
+        });
+        s.reduce_internal_event(RtcInternalEvent::TransportConnected {
+            room_id: "!general:hs".to_owned(),
+            local_participant_id: "p-local".to_owned(),
+            e2ee_status: CallE2eeStatus::Unencrypted,
+        });
+        assert_eq!(s.connection, CallConnectionState::Connected);
+
+        // Redaction for an unrelated room is ignored.
+        let other = s.reduce_command(RtcCommand::EnforceRoomModeration(
+            RtcRoomModerationEvent::CallMembershipRedacted {
+                room_id: "!other:hs".to_owned(),
+                moderator_id: "@mod:hs".to_owned(),
+                reason: Some("Disconnected from call".to_owned()),
+            },
+        ));
+        assert!(!other.state_changed);
+        assert!(other.effects.is_empty());
+        assert_eq!(s.connection, CallConnectionState::Connected);
+
+        // External redaction of local active call.member disconnects immediately with notice.
+        let out = s.reduce_command(RtcCommand::EnforceRoomModeration(
+            RtcRoomModerationEvent::CallMembershipRedacted {
+                room_id: "!general:hs".to_owned(),
+                moderator_id: "@mod:hs".to_owned(),
+                reason: Some("Disconnected from call".to_owned()),
+            },
+        ));
+        assert_eq!(s.connection, CallConnectionState::Idle);
+        assert_eq!(
+            s.call_notice.as_deref(),
+            Some("Disconnected from call by @mod:hs")
+        );
+        assert!(matches!(
+            out.effects.as_slice(),
+            [RtcEffect::ForceDisconnectCall { room_id, notice }]
+                if room_id == "!general:hs" && notice == "Disconnected from call by @mod:hs"
+        ));
+
+        // Crucially, redaction disconnect does NOT lock the user out of rejoining later.
+        assert!(!s.call_join_blocked_rooms.contains("!general:hs"));
+        let rejoin = s.reduce_command(RtcCommand::JoinCall {
+            room_id: "!general:hs".to_owned(),
+        });
+        assert_eq!(s.connection, CallConnectionState::DiscoveringFocus);
+        assert!(matches!(
+            rejoin.effects.as_slice(),
+            [RtcEffect::JoinRoomCall { room_id, .. }] if room_id == "!general:hs"
+        ));
+    }
+
+    #[test]
+    fn cold_join_into_server_muted_room_enforces_force_mute_from_first_frame() {
+        use crate::protocol::RtcRoomModerationEvent;
+
+        let mut s = test_state();
+        assert!(!s.mic_muted);
+        assert!(!s.mic_force_muted_by_room);
+
+        // Hydrate server-muted power levels while still IDLE (before JoinCall).
+        let hydrate = s.reduce_command(RtcCommand::EnforceRoomModeration(
+            RtcRoomModerationEvent::PowerLevelsUpdated {
+                room_id: "!voice:hs".to_owned(),
+                local_power_level: -1,
+                events_default: 0,
+                call_member_level: -1,
+            },
+        ));
+        assert!(hydrate.state_changed);
+        assert!(s.call_muted_rooms.contains("!voice:hs"));
+        assert!(!s.call_join_blocked_rooms.contains("!voice:hs"));
+
+        // Cold-join MUST set mic_force_muted_by_room = true and mic_muted = true IMMEDIATELY
+        // (before TransportConnected / mic track publish).
+        let join_out = s.reduce_command(RtcCommand::JoinCall {
+            room_id: "!voice:hs".to_owned(),
+        });
+        assert_eq!(s.connection, CallConnectionState::DiscoveringFocus);
+        assert!(s.mic_force_muted_by_room);
+        assert!(s.mic_muted);
+        assert!(!s.ptt_pressed);
+        assert_eq!(
+            s.call_notice.as_deref(),
+            Some(CALL_MUTED_BY_MODERATOR_NOTICE)
+        );
+        assert!(matches!(
+            join_out.effects.as_slice(),
+            [RtcEffect::JoinRoomCall { room_id, .. }] if room_id == "!voice:hs"
+        ));
+
+        // Unmute, software PTT, OS global PTT, and deafen/undeafen cannot bypass server-mute.
+        assert!(s
+            .reduce_command(RtcCommand::SetMicMuted(false))
+            .effects
+            .is_empty());
+        assert!(s.mic_muted);
+        assert!(s
+            .reduce_command(RtcCommand::SetPttPressed(true))
+            .effects
+            .is_empty());
+        assert!(!s.ptt_pressed);
+        assert!(
+            !s.reduce_internal_event(RtcInternalEvent::PttStateChanged(true))
+                .state_changed
+        );
+        assert!(!s.ptt_pressed);
+
+        let _ = s.reduce_command(RtcCommand::SetDeafened(true));
+        let _ = s.reduce_command(RtcCommand::SetDeafened(false));
+        assert!(!s.deafened);
+        assert!(s.mic_muted);
+        assert!(s.mic_force_muted_by_room);
+
+        // Leaving the muted room and joining an unmuted room clears mic_force_muted_by_room.
+        let _ = s.reduce_command(RtcCommand::LeaveCall);
+        assert!(!s.mic_force_muted_by_room);
+        let _ = s.reduce_command(RtcCommand::JoinCall {
+            room_id: "!other:hs".to_owned(),
+        });
+        assert!(!s.mic_force_muted_by_room);
+        assert!(s.call_notice.is_none());
     }
 }

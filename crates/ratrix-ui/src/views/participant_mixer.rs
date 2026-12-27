@@ -4,7 +4,7 @@ use gpui::{
     div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent,
     MouseMoveEvent, SharedString, Window,
 };
-use ratrix_core::{RoomKind, RoomMembersSnapshot};
+use ratrix_core::{CallPowerLevelModerationAction, RoomMembersSnapshot};
 use ratrix_theme::{palette, semantic, spacing, typography};
 
 use crate::{
@@ -37,7 +37,6 @@ pub const PARTICIPANT_MIXER_MODERATION_EXTRA_HEIGHT: f32 = 58.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CallParticipantModerationPermissions {
     pub can_disconnect: bool,
-    pub disconnect_uses_kick: bool,
     pub can_mute_in_call: bool,
     pub can_unmute_in_call: bool,
 }
@@ -50,14 +49,17 @@ impl CallParticipantModerationPermissions {
 }
 
 /// Resolves permission-gated call moderation actions for `target_user_id` strictly from
-/// `RoomMembersSnapshot`, enforcing Room v12+ creator immutability and hiding all controls
-/// when the local user lacks permission or the target cannot be verified in the snapshot.
+/// `RoomMembersSnapshot`, enforcing 1:1 DM exclusion (S4) and Room v12+ creator immutability,
+/// and hiding all controls when the local user lacks permission or the target cannot be verified.
 pub fn resolve_call_participant_moderation_permissions(
     snapshot: Option<&RoomMembersSnapshot>,
     local_user_id: Option<&str>,
     target_user_id: &str,
-    is_voice_channel: bool,
+    is_direct: bool,
 ) -> CallParticipantModerationPermissions {
+    if is_direct {
+        return CallParticipantModerationPermissions::default();
+    }
     let (Some(snap), Some(local_uid)) = (snapshot, local_user_id) else {
         return CallParticipantModerationPermissions::default();
     };
@@ -72,19 +74,15 @@ pub fn resolve_call_participant_moderation_permissions(
         return CallParticipantModerationPermissions::default();
     }
 
-    let disconnect_strategy =
-        snap.resolve_call_disconnect_strategy(Some(local_uid), target, is_voice_channel);
-    let can_disconnect = disconnect_strategy.is_some();
-    let disconnect_uses_kick = matches!(
-        disconnect_strategy,
-        Some(ratrix_core::CallDisconnectStrategy::KickFromVoiceChannel { .. })
-    );
-    let can_mute_in_call = snap.can_mute_in_call(Some(local_uid), target);
-    let can_unmute_in_call = !can_mute_in_call && snap.can_unmute_member(Some(local_uid), target);
+    let can_disconnect = snap
+        .resolve_call_disconnect_strategy(Some(local_uid), target, is_direct)
+        .is_some();
+    let mute_action = snap.resolve_call_mute_action(Some(local_uid), target, is_direct);
+    let can_mute_in_call = mute_action == Some(CallPowerLevelModerationAction::MuteInCall);
+    let can_unmute_in_call = mute_action == Some(CallPowerLevelModerationAction::UnmuteInCall);
 
     CallParticipantModerationPermissions {
         can_disconnect,
-        disconnect_uses_kick,
         can_mute_in_call,
         can_unmute_in_call,
     }
@@ -582,13 +580,13 @@ pub fn render_participant_volume_mixer_popover(
     }
 
     let active_call_room_id = rtc.active_room_id.clone();
-    let is_voice_channel = active_call_room_id.as_deref().is_some_and(|rid| {
+    let is_direct = active_call_room_id.as_deref().is_some_and(|rid| {
         shell
             .state()
             .rooms
             .iter()
             .find(|r| r.id == rid)
-            .is_some_and(|r| r.kind == RoomKind::Voice)
+            .is_some_and(|r| r.is_direct)
     });
     let room_members_snap = active_call_room_id
         .as_deref()
@@ -597,7 +595,7 @@ pub fn render_participant_volume_mixer_popover(
         room_members_snap,
         own_user_id,
         &participant.user_id,
-        is_voice_channel,
+        is_direct,
     );
 
     let show_stream = should_show_screenshare_audio_row(participant);
@@ -1634,7 +1632,7 @@ mod tests {
             None,
             Some("@admin:hs"),
             "@bob:hs",
-            true
+            false
         )
         .has_any());
 
@@ -1643,6 +1641,7 @@ mod tests {
             members: vec![regular.clone(), creator.clone()],
             local_power_level: 0,
             kick_level: 50,
+            redact_level: 50,
             power_levels_event_level: 100,
             call_member_level: 0,
             call_member_explicit: true,
@@ -1652,43 +1651,37 @@ mod tests {
             Some(&regular_snap),
             Some("@alice:hs"),
             "@bob:hs",
-            true
+            false
         )
         .has_any());
 
-        // Voice-channel mod (can_kick, cannot change PL) -> disconnect via kick only.
+        // Moderator (can_redact, cannot change PL) in non-DM room -> call-only disconnect only.
         let mod_snap = RoomMembersSnapshot {
             members: vec![regular.clone(), creator.clone()],
             local_power_level: 50,
             kick_level: 50,
+            redact_level: 50,
             power_levels_event_level: 100,
             call_member_level: 0,
             call_member_explicit: true,
             ..Default::default()
         };
-        let mod_voice = resolve_call_participant_moderation_permissions(
+        let mod_non_dm = resolve_call_participant_moderation_permissions(
             Some(&mod_snap),
             Some("@mod:hs"),
             "@bob:hs",
-            true,
+            false,
         );
-        assert!(mod_voice.can_disconnect);
-        assert!(mod_voice.disconnect_uses_kick);
-        assert!(!mod_voice.can_mute_in_call);
-        // In a text room, that same mod gets zero controls (no text-room kick, no PL edit).
-        assert!(!resolve_call_participant_moderation_permissions(
-            Some(&mod_snap),
-            Some("@mod:hs"),
-            "@bob:hs",
-            false
-        )
-        .has_any());
+        assert!(mod_non_dm.can_disconnect);
+        assert!(!mod_non_dm.can_mute_in_call);
+        assert!(!mod_non_dm.can_unmute_in_call);
 
-        // Admin in text room -> disconnect via PL drop + mute in call; muted target shows unmute.
+        // Admin in non-DM room -> call-only disconnect + mute in call; muted target shows unmute.
         let admin_snap = RoomMembersSnapshot {
             members: vec![regular.clone(), muted_regular.clone(), creator.clone()],
             local_power_level: 100,
             kick_level: 50,
+            redact_level: 50,
             power_levels_event_level: 100,
             events_default: 0,
             users_default: 0,
@@ -1696,16 +1689,15 @@ mod tests {
             call_member_explicit: true,
             ..Default::default()
         };
-        let admin_text = resolve_call_participant_moderation_permissions(
+        let admin_non_dm = resolve_call_participant_moderation_permissions(
             Some(&admin_snap),
             Some("@admin:hs"),
             "@bob:hs",
             false,
         );
-        assert!(admin_text.can_disconnect);
-        assert!(!admin_text.disconnect_uses_kick);
-        assert!(admin_text.can_mute_in_call);
-        assert!(!admin_text.can_unmute_in_call);
+        assert!(admin_non_dm.can_disconnect);
+        assert!(admin_non_dm.can_mute_in_call);
+        assert!(!admin_non_dm.can_unmute_in_call);
 
         let admin_muted = resolve_call_participant_moderation_permissions(
             Some(&admin_snap),
@@ -1717,14 +1709,23 @@ mod tests {
         assert!(!admin_muted.can_mute_in_call);
         assert!(admin_muted.can_unmute_in_call);
 
-        // Room v12+ creator target -> completely hidden even for PL 100 admin.
+        // S4: 1:1 DM (`is_direct == true`) -> completely hidden even for PL 100 admin.
         assert!(!resolve_call_participant_moderation_permissions(
             Some(&admin_snap),
             Some("@admin:hs"),
-            "@creator:hs",
+            "@bob:hs",
             true
         )
         .has_any());
+        assert!(!resolve_call_participant_moderation_permissions(
+            Some(&admin_snap),
+            Some("@admin:hs"),
+            "@muted:hs",
+            true
+        )
+        .has_any());
+
+        // Room v12+ creator target -> completely hidden even for PL 100 admin.
         assert!(!resolve_call_participant_moderation_permissions(
             Some(&admin_snap),
             Some("@admin:hs"),

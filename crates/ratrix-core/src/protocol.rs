@@ -230,6 +230,11 @@ pub enum CoreCommand {
         user_id: String,
         action: CallPowerLevelModerationAction,
     },
+    DisconnectCallParticipant {
+        room_id: String,
+        user_id: String,
+        reason: String,
+    },
     RedactUserRecentMessages {
         room_id: String,
         user_id: String,
@@ -639,6 +644,17 @@ pub enum BackendEvent {
         banned: bool,
         reason: Option<String>,
     },
+    LocalCallForceDisconnected {
+        room_id: String,
+        moderator_id: String,
+        reason: Option<String>,
+    },
+    LocalRoomPowerLevelsUpdated {
+        room_id: String,
+        local_power_level: i64,
+        events_default: i64,
+        call_member_level: i64,
+    },
     RoomSettingsUpdated {
         room_id: String,
         snapshot: RoomSettingsSnapshot,
@@ -997,6 +1013,11 @@ pub enum BackendEffect {
         room_id: String,
         user_id: String,
         action: CallPowerLevelModerationAction,
+    },
+    DisconnectCallParticipant {
+        room_id: String,
+        user_id: String,
+        reason: String,
     },
     RedactUserRecentMessages {
         room_id: String,

@@ -486,6 +486,15 @@ pub trait MatrixBackend: Send + Sync + 'static {
         async { Err(BackendError::NotAuthenticated) }
     }
 
+    fn disconnect_call_participant(
+        &self,
+        _room_id: &str,
+        _user_id: &str,
+        _reason: &str,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async { Err(BackendError::NotAuthenticated) }
+    }
+
     fn redact_user_recent_messages(
         &self,
         room_id: &str,

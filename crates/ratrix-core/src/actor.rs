@@ -432,6 +432,30 @@ fn reduce_actor_backend_event(
                     reason: reason.clone(),
                 });
             }
+            BackendEvent::LocalCallForceDisconnected {
+                room_id,
+                moderator_id,
+                reason,
+            } => {
+                let _ = sink.try_send(LocalCallModerationUpdate::CallMembershipRedacted {
+                    room_id: room_id.clone(),
+                    moderator_id: moderator_id.clone(),
+                    reason: reason.clone(),
+                });
+            }
+            BackendEvent::LocalRoomPowerLevelsUpdated {
+                room_id,
+                local_power_level,
+                events_default,
+                call_member_level,
+            } => {
+                let _ = sink.try_send(LocalCallModerationUpdate::PowerLevelsUpdated {
+                    room_id: room_id.clone(),
+                    local_power_level: *local_power_level,
+                    events_default: *events_default,
+                    call_member_level: *call_member_level,
+                });
+            }
             BackendEvent::RoomMembersUpdated { room_id, snapshot } => {
                 let _ = sink.try_send(LocalCallModerationUpdate::PowerLevelsUpdated {
                     room_id: room_id.clone(),
@@ -1838,6 +1862,23 @@ fn spawn_backend_effect<B: MatrixBackend>(
                             })
                             .await;
                     }
+                }
+            }
+            BackendEffect::DisconnectCallParticipant {
+                room_id,
+                user_id,
+                reason,
+            } => {
+                if let Err(err) = backend
+                    .disconnect_call_participant(&room_id, &user_id, &reason)
+                    .await
+                {
+                    let _ = evt_tx
+                        .send_async(BackendEvent::Error {
+                            scope: "disconnect_call_participant".to_owned(),
+                            message: err.to_string(),
+                        })
+                        .await;
                 }
             }
             BackendEffect::RedactUserRecentMessages {
@@ -8454,6 +8495,49 @@ mod tests {
                 room_id: "!voice:hs".to_owned(),
                 banned: true,
                 reason: Some("Removed by moderator".to_owned()),
+            }
+        );
+
+        let _ = reduce_actor_backend_event(
+            &mut state,
+            BackendEvent::LocalCallForceDisconnected {
+                room_id: "!general:hs".to_owned(),
+                moderator_id: "@mod:hs".to_owned(),
+                reason: Some("Disconnected from call".to_owned()),
+            },
+            &mut pack_coord,
+            &mut suppress_draft_sink,
+            Some(&tx),
+        );
+        assert_eq!(
+            rx.try_recv().expect("CallMembershipRedacted forwarded"),
+            LocalCallModerationUpdate::CallMembershipRedacted {
+                room_id: "!general:hs".to_owned(),
+                moderator_id: "@mod:hs".to_owned(),
+                reason: Some("Disconnected from call".to_owned()),
+            }
+        );
+
+        let _ = reduce_actor_backend_event(
+            &mut state,
+            BackendEvent::LocalRoomPowerLevelsUpdated {
+                room_id: "!cold:hs".to_owned(),
+                local_power_level: -1,
+                events_default: 0,
+                call_member_level: -1,
+            },
+            &mut pack_coord,
+            &mut suppress_draft_sink,
+            Some(&tx),
+        );
+        assert_eq!(
+            rx.try_recv()
+                .expect("cold-join PowerLevelsUpdated forwarded"),
+            LocalCallModerationUpdate::PowerLevelsUpdated {
+                room_id: "!cold:hs".to_owned(),
+                local_power_level: -1,
+                events_default: 0,
+                call_member_level: -1,
             }
         );
     }

@@ -101,6 +101,39 @@ pub(super) fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Hydrates `(local_power_level, events_default, call_member_level)` for `room_id` from
+/// `cached_room_power_levels`, falling back to `matrix_backend.local_room_call_power_levels`
+/// so cold-join / restart calls ALWAYS enforce server-mute before outbound mic publishing.
+async fn hydrate_room_power_levels_for_join(
+    matrix_backend: &MatrixSdkBackend,
+    cached_room_power_levels: &mut HashMap<String, (i64, i64, i64)>,
+    room_id: &str,
+) -> Option<(i64, i64, i64)> {
+    if let Some(&pl) = cached_room_power_levels.get(room_id) {
+        return Some(pl);
+    }
+    let pl = matrix_backend.local_room_call_power_levels(room_id).await?;
+    cached_room_power_levels.insert(room_id.to_owned(), pl);
+    Some(pl)
+}
+
+/// Cleans up Wayland portal restore tokens and capture target state on call teardown or
+/// screenshare end so `ForceDisconnectCall` never leaks a stale portal restore token (S6).
+fn cleanup_capture_selection_on_state_transition(
+    was_active: bool,
+    is_active: bool,
+    active_screenshare_is_none: bool,
+    selection: &StdMutex<CaptureSelectionState>,
+) {
+    if was_active && !is_active {
+        clear_portal_restore_token(selection);
+        clear_synthetic_capture(selection);
+        clear_discovered_targets(selection);
+    } else if active_screenshare_is_none {
+        clear_portal_restore_token(selection);
+    }
+}
+
 /// Drains any pending room-draft or tray-close watch updates into `prefs`, returning whether
 /// `prefs` changed and needs persistence.
 fn drain_watched_prefs(
@@ -426,21 +459,24 @@ async fn run_rtc_host_loop(
                                 overrides: prefs.rtc_volume_overrides(),
                             });
                         }
-                        rtc_bridge.send(RtcCommand::JoinCall {
-                            room_id: room_id.clone(),
-                        });
-                        if let Some(&(local_power_level, events_default, call_member_level)) =
-                            cached_room_power_levels.get(&room_id)
+                        if let Some((local_power_level, events_default, call_member_level)) =
+                            hydrate_room_power_levels_for_join(
+                                &matrix_backend,
+                                &mut cached_room_power_levels,
+                                &room_id,
+                            )
+                            .await
                         {
                             rtc_bridge.send(RtcCommand::EnforceRoomModeration(
                                 RtcRoomModerationEvent::PowerLevelsUpdated {
-                                    room_id,
+                                    room_id: room_id.clone(),
                                     local_power_level,
                                     events_default,
                                     call_member_level,
                                 },
                             ));
                         }
+                        rtc_bridge.send(RtcCommand::JoinCall { room_id });
                         sync_host_ptt_session(
                             prefs.voice_input_mode,
                             true,
@@ -467,21 +503,24 @@ async fn run_rtc_host_loop(
                                 overrides: prefs.rtc_volume_overrides(),
                             });
                         }
-                        rtc_bridge.send(RtcCommand::ForceJoinCall {
-                            room_id: room_id.clone(),
-                        });
-                        if let Some(&(local_power_level, events_default, call_member_level)) =
-                            cached_room_power_levels.get(&room_id)
+                        if let Some((local_power_level, events_default, call_member_level)) =
+                            hydrate_room_power_levels_for_join(
+                                &matrix_backend,
+                                &mut cached_room_power_levels,
+                                &room_id,
+                            )
+                            .await
                         {
                             rtc_bridge.send(RtcCommand::EnforceRoomModeration(
                                 RtcRoomModerationEvent::PowerLevelsUpdated {
-                                    room_id,
+                                    room_id: room_id.clone(),
                                     local_power_level,
                                     events_default,
                                     call_member_level,
                                 },
                             ));
                         }
+                        rtc_bridge.send(RtcCommand::ForceJoinCall { room_id });
                         sync_host_ptt_session(
                             prefs.voice_input_mode,
                             true,
@@ -1328,12 +1367,16 @@ async fn run_rtc_host_loop(
                             }
                         }
 
+                        cleanup_capture_selection_on_state_transition(
+                            was_active,
+                            ui_state.connection.is_active(),
+                            ui_state.active_screenshare.is_none(),
+                            &selection,
+                        );
                         if was_active && !ui_state.connection.is_active() {
                             idle_mic_loopback_enabled.store(false, Ordering::Release);
                             ui_state.mic_test_loopback = false;
                             ui_state.local_testing_mic = false;
-                            clear_synthetic_capture(&selection);
-                            clear_discovered_targets(&selection);
                             soundboard_lru.clear();
                             abort_all_video_forwarders(&mut video_forwarders);
                             abort_local_preview_forwarder(
@@ -1343,14 +1386,13 @@ async fn run_rtc_host_loop(
                             if idle_mic_task.is_none() {
                                 stop_host_ptt(&mut ptt_session, &mut ui_state.ptt_config).await;
                             }
-                        } else if ui_state.active_screenshare.is_none() {
-                            clear_portal_restore_token(&selection);
-                            if local_preview_forwarder.is_some() {
-                                abort_local_preview_forwarder(
-                                    &mut local_preview_forwarder,
-                                    Some(&endpoints.evt_tx),
-                                );
-                            }
+                        } else if ui_state.active_screenshare.is_none()
+                            && local_preview_forwarder.is_some()
+                        {
+                            abort_local_preview_forwarder(
+                                &mut local_preview_forwarder,
+                                Some(&endpoints.evt_tx),
+                            );
                         }
                         let _ = endpoints.evt_tx.send_async(RtcViewEvent::StateChanged(Arc::new(ui_state.clone()))).await;
                     }
@@ -1740,6 +1782,19 @@ async fn run_rtc_host_loop(
                             RtcRoomModerationEvent::MembershipRevoked {
                                 room_id,
                                 banned,
+                                reason,
+                            },
+                        ));
+                    }
+                    Ok(LocalCallModerationUpdate::CallMembershipRedacted {
+                        room_id,
+                        moderator_id,
+                        reason,
+                    }) => {
+                        rtc_bridge.send(RtcCommand::EnforceRoomModeration(
+                            RtcRoomModerationEvent::CallMembershipRedacted {
+                                room_id,
+                                moderator_id,
                                 reason,
                             },
                         ));

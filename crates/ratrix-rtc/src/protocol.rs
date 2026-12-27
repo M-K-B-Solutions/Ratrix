@@ -69,6 +69,12 @@ pub enum RtcRoomModerationEvent {
         banned: bool,
         reason: Option<String>,
     },
+    /// Another user redacted or cleared the local user's active MatrixRTC `call.member` state event.
+    CallMembershipRedacted {
+        room_id: String,
+        moderator_id: String,
+        reason: Option<String>,
+    },
     /// Authoritative local power levels updated in `room_id`.
     PowerLevelsUpdated {
         room_id: String,

@@ -930,6 +930,39 @@ fn portal_restore_token_cleared_on_fresh_start_and_stop_but_preserved_for_update
 }
 
 #[test]
+fn force_disconnect_transition_always_clears_wayland_portal_restore_token() {
+    let selection = Arc::new(StdMutex::new(CaptureSelectionState {
+        restore_token: Some("tok-wayland-portal-secret".to_owned()),
+        reuse_restore_token_once: true,
+        ..Default::default()
+    }));
+
+    // Simulate ForceDisconnectCall while a screenshare was active (`was_active = true`,
+    // `is_active = false`): previously skipped `clear_portal_restore_token` in `else if` (S6).
+    cleanup_capture_selection_on_state_transition(true, false, true, &selection);
+    {
+        let guard = lock_unpoisoned(&selection);
+        assert!(
+            guard.restore_token.is_none(),
+            "ForceDisconnectCall must clear Wayland portal restore_token"
+        );
+        assert!(
+            !guard.reuse_restore_token_once,
+            "ForceDisconnectCall must clear reuse_restore_token_once"
+        );
+    }
+
+    // Also verify when active_screenshare_is_none is false during an abrupt inactive transition.
+    {
+        let mut guard = lock_unpoisoned(&selection);
+        guard.restore_token = Some("tok-wayland-2".to_owned());
+        guard.reuse_restore_token_once = true;
+    }
+    cleanup_capture_selection_on_state_transition(true, false, false, &selection);
+    assert!(lock_unpoisoned(&selection).restore_token.is_none());
+}
+
+#[test]
 fn convert_local_preview_frame_with_pool_reuses_buffers_across_formats_and_drops_cleanly() {
     let pool = LocalPreviewBufferPool::new();
 

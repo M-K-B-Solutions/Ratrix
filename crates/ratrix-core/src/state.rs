@@ -929,6 +929,39 @@ impl AppState {
     }
 
     /// Returns `true` when the local user can redact messages sent by others in `room_id`.
+    /// Returns `true` only when `room_id` is a joined 1:1 DM where the local user still
+    /// holds active room membership and permission to send regular room messages.
+    pub fn can_send_call_summary(&self, room_id: &str) -> bool {
+        let trimmed = room_id.trim();
+        if trimmed.is_empty()
+            || !matches!(self.auth, AuthState::LoggedIn(_))
+            || self.leaving_room_ids.contains(trimmed)
+        {
+            return false;
+        }
+        let Some(room) = self.rooms.iter().find(|r| r.id == trimmed) else {
+            return false;
+        };
+        if !room.is_direct || room.is_invited {
+            return false;
+        }
+        if let Some(snap) = self.room_members.get(trimmed) {
+            if !snap.can_local_send_messages() {
+                return false;
+            }
+            if let Some(local_uid) = self.auth.user_id() {
+                if !snap.members.is_empty()
+                    && !snap.members.iter().any(|m| {
+                        m.user_id == local_uid && m.membership == RoomMemberMembership::Joined
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     pub fn can_redact_others_in_room(&self, room_id: &str) -> bool {
         if let Some(snap) = self.room_members.get(room_id) {
             return snap.can_redact_others();
@@ -3130,6 +3163,17 @@ impl AppState {
                         "Room ID cannot be empty.",
                     );
                 }
+                if self
+                    .rooms
+                    .iter()
+                    .find(|r| r.id == trimmed_room_id)
+                    .is_some_and(|r| r.is_direct)
+                {
+                    return self.reject_invalid_input(
+                        "moderate_call_power_level",
+                        "Call moderation is not available in direct messages.",
+                    );
+                }
                 let trimmed_user_id = match validate_matrix_user_id(&user_id) {
                     Ok(uid) => uid,
                     Err(reason) => {
@@ -3147,9 +3191,6 @@ impl AppState {
                     if let Some(target) = snap.members.iter().find(|m| m.user_id == trimmed_user_id)
                     {
                         let allowed = match action {
-                            CallPowerLevelModerationAction::DisconnectFromCall => {
-                                snap.can_disconnect_via_power_level(local_uid, target)
-                            }
                             CallPowerLevelModerationAction::MuteInCall => {
                                 snap.can_mute_in_call(local_uid, target)
                             }
@@ -3175,9 +3216,6 @@ impl AppState {
                 }
                 self.last_error = None;
                 self.set_pending_action_status(match action {
-                    CallPowerLevelModerationAction::DisconnectFromCall => {
-                        "Disconnecting participant..."
-                    }
                     CallPowerLevelModerationAction::MuteInCall => "Muting participant in call...",
                     CallPowerLevelModerationAction::UnmuteInCall => {
                         "Unmuting participant in call..."
@@ -3189,6 +3227,79 @@ impl AppState {
                         room_id: trimmed_room_id,
                         user_id: trimmed_user_id,
                         action,
+                    },
+                )
+            }
+            CoreCommand::DisconnectCallParticipant {
+                room_id,
+                user_id,
+                reason,
+            } => {
+                let trimmed_room_id = room_id.trim().to_owned();
+                if trimmed_room_id.is_empty() || trimmed_room_id == SYNTHETIC_DM_SPACE_ID {
+                    return self.reject_invalid_input(
+                        "disconnect_call_participant",
+                        "Room ID cannot be empty.",
+                    );
+                }
+                if self
+                    .rooms
+                    .iter()
+                    .find(|r| r.id == trimmed_room_id)
+                    .is_some_and(|r| r.is_direct)
+                {
+                    return self.reject_invalid_input(
+                        "disconnect_call_participant",
+                        "Call moderation is not available in direct messages.",
+                    );
+                }
+                let trimmed_user_id = match validate_matrix_user_id(&user_id) {
+                    Ok(uid) => uid,
+                    Err(reason) => {
+                        return self.reject_invalid_input("disconnect_call_participant", reason);
+                    }
+                };
+                let local_uid = self.auth.user_id();
+                if local_uid == Some(trimmed_user_id.as_str()) {
+                    return self.reject_invalid_input(
+                        "disconnect_call_participant",
+                        "You cannot disconnect yourself from a call via moderation.",
+                    );
+                }
+                if let Some(snap) = self.room_members.get(&trimmed_room_id) {
+                    if let Some(target) = snap.members.iter().find(|m| m.user_id == trimmed_user_id)
+                    {
+                        if !snap.can_redact(local_uid, target) {
+                            return self.reject_invalid_input(
+                                "disconnect_call_participant",
+                                "You do not have permission to disconnect this participant.",
+                            );
+                        }
+                    } else if !snap.can_redact_others() {
+                        return self.reject_invalid_input(
+                            "disconnect_call_participant",
+                            format!(
+                                "You need power level {} or higher to disconnect call participants.",
+                                snap.redact_level
+                            ),
+                        );
+                    }
+                }
+                let clean_reason = {
+                    let t = reason.trim();
+                    if t.is_empty() {
+                        crate::domain::CALL_DISCONNECT_REASON.to_owned()
+                    } else {
+                        t.to_owned()
+                    }
+                };
+                self.last_error = None;
+                ReduceOutcome::with_effect(
+                    true,
+                    BackendEffect::DisconnectCallParticipant {
+                        room_id: trimmed_room_id,
+                        user_id: trimmed_user_id,
+                        reason: clean_reason,
                     },
                 )
             }
@@ -5307,7 +5418,7 @@ impl AppState {
                 caller_mxid,
             } => {
                 let trimmed_room = room_id.trim().to_owned();
-                if trimmed_room.is_empty() || !matches!(self.auth, AuthState::LoggedIn(_)) {
+                if !self.can_send_call_summary(&trimmed_room) {
                     return ReduceOutcome::noop();
                 }
                 let bumped = self.bump_room_activity_ts(&trimmed_room, current_unix_ms());
@@ -6262,9 +6373,16 @@ impl AppState {
                 ReduceOutcome::changed()
             }
             BackendEvent::LocalRoomMembershipRevoked { room_id, .. } => {
-                Arc::make_mut(&mut self.room_members).remove(&room_id);
+                let trimmed = room_id.trim();
+                if !trimmed.is_empty() {
+                    Arc::make_mut(&mut self.room_members).remove(trimmed);
+                    self.leaving_room_ids.insert(trimmed.to_owned());
+                    Arc::make_mut(&mut self.rooms).retain(|r| r.id != trimmed);
+                }
                 ReduceOutcome::changed()
             }
+            BackendEvent::LocalCallForceDisconnected { .. }
+            | BackendEvent::LocalRoomPowerLevelsUpdated { .. } => ReduceOutcome::noop(),
             BackendEvent::RoomSettingsUpdated { room_id, snapshot } => {
                 if let Some(ref url) = snapshot.avatar_url {
                     let trimmed = url.trim();
@@ -17657,5 +17775,176 @@ mod tests {
             edit_html,
             "Updated ping <a href=\"https://matrix.to/#/@alice:hs\">Alice &lt;Dev&gt;</a>"
         );
+    }
+
+    #[test]
+    fn disconnect_call_participant_and_send_call_summary_moderation_guards() {
+        use crate::domain::{
+            CallPowerLevelModerationAction, RoomMemberItem, RoomMemberMembership, RoomMemberRole,
+            RoomMembersSnapshot, PRIVILEGED_CREATOR_POWER_LEVEL,
+        };
+
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            homeserver_url: "https://hs".to_owned(),
+            user_id: "@mod:hs".to_owned(),
+            device_id: "MODDEV".to_owned(),
+            cross_signing_ready: false,
+        }));
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![SpaceItem {
+                id: "!space:hs".to_owned(),
+                code: "TM".to_owned(),
+                name: "Team".to_owned(),
+                child_room_ids: vec!["!voice:hs".to_owned()],
+                is_synthetic_dm_bucket: false,
+            }],
+            rooms: vec![
+                RoomItem {
+                    id: "!voice:hs".to_owned(),
+                    space_id: "!space:hs".to_owned(),
+                    name: "Voice".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Voice,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: false,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                    last_activity_ts: None,
+                },
+                RoomItem {
+                    id: "!dm:hs".to_owned(),
+                    space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                    name: "Bob".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: true,
+                    dm_peer_mxid: Some("@bob:hs".to_owned()),
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                    last_activity_ts: None,
+                },
+            ],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+
+        let snap = RoomMembersSnapshot {
+            members: vec![
+                RoomMemberItem {
+                    user_id: "@mod:hs".to_owned(),
+                    display_name: "Mod".to_owned(),
+                    avatar_url: None,
+                    membership: RoomMemberMembership::Joined,
+                    power_level: 50,
+                    role: RoomMemberRole::Moderator,
+                },
+                RoomMemberItem {
+                    user_id: "@bob:hs".to_owned(),
+                    display_name: "Bob".to_owned(),
+                    avatar_url: None,
+                    membership: RoomMemberMembership::Joined,
+                    power_level: 0,
+                    role: RoomMemberRole::Member,
+                },
+                RoomMemberItem {
+                    user_id: "@creator:hs".to_owned(),
+                    display_name: "Creator".to_owned(),
+                    avatar_url: None,
+                    membership: RoomMemberMembership::Joined,
+                    power_level: PRIVILEGED_CREATOR_POWER_LEVEL,
+                    role: RoomMemberRole::Admin,
+                },
+            ],
+            local_power_level: 50,
+            redact_level: 50,
+            events_default: 0,
+            ..Default::default()
+        };
+        state.reduce_backend_event(BackendEvent::RoomMembersUpdated {
+            room_id: "!voice:hs".to_owned(),
+            snapshot: snap.clone(),
+        });
+        state.reduce_backend_event(BackendEvent::RoomMembersUpdated {
+            room_id: "!dm:hs".to_owned(),
+            snapshot: snap,
+        });
+
+        // 1. Valid call-only disconnect in non-DM emits DisconnectCallParticipant (never KickUser/PL).
+        let ok = state.reduce_command(CoreCommand::DisconnectCallParticipant {
+            room_id: "!voice:hs".to_owned(),
+            user_id: "@bob:hs".to_owned(),
+            reason: "Disconnected from call".to_owned(),
+        });
+        assert_eq!(
+            ok.effects,
+            vec![BackendEffect::DisconnectCallParticipant {
+                room_id: "!voice:hs".to_owned(),
+                user_id: "@bob:hs".to_owned(),
+                reason: "Disconnected from call".to_owned(),
+            }]
+        );
+
+        // 2. S4: DM rooms reject DisconnectCallParticipant and ModerateCallPowerLevel.
+        let dm_disc = state.reduce_command(CoreCommand::DisconnectCallParticipant {
+            room_id: "!dm:hs".to_owned(),
+            user_id: "@bob:hs".to_owned(),
+            reason: "Disconnected from call".to_owned(),
+        });
+        assert!(dm_disc.effects.is_empty());
+
+        let dm_mute = state.reduce_command(CoreCommand::ModerateCallPowerLevel {
+            room_id: "!dm:hs".to_owned(),
+            user_id: "@bob:hs".to_owned(),
+            action: CallPowerLevelModerationAction::MuteInCall,
+        });
+        assert!(dm_mute.effects.is_empty());
+
+        // 3. Room v12+ creator cannot be disconnected.
+        let creator_disc = state.reduce_command(CoreCommand::DisconnectCallParticipant {
+            room_id: "!voice:hs".to_owned(),
+            user_id: "@creator:hs".to_owned(),
+            reason: "Disconnected from call".to_owned(),
+        });
+        assert!(creator_disc.effects.is_empty());
+
+        // 4. S7: SendCallSummary fires ONLY for joined DMs with send permission, never non-DMs or revoked rooms.
+        assert!(!state.can_send_call_summary("!voice:hs"));
+        let non_dm_summary = state.reduce_command(CoreCommand::SendCallSummary {
+            room_id: "!voice:hs".to_owned(),
+            duration_secs: 42,
+            caller_mxid: "@mod:hs".to_owned(),
+        });
+        assert!(non_dm_summary.effects.is_empty());
+
+        assert!(state.can_send_call_summary("!dm:hs"));
+        let dm_summary = state.reduce_command(CoreCommand::SendCallSummary {
+            room_id: "!dm:hs".to_owned(),
+            duration_secs: 42,
+            caller_mxid: "@mod:hs".to_owned(),
+        });
+        assert!(matches!(
+            dm_summary.effects.as_slice(),
+            [BackendEffect::SendCallSummary { room_id, duration_secs: 42, .. }] if room_id == "!dm:hs"
+        ));
+
+        // Revoking membership immediately blocks SendCallSummary (prevents spurious M_FORBIDDEN).
+        state.reduce_backend_event(BackendEvent::LocalRoomMembershipRevoked {
+            room_id: "!dm:hs".to_owned(),
+            banned: false,
+            reason: None,
+        });
+        assert!(!state.can_send_call_summary("!dm:hs"));
+        let revoked_summary = state.reduce_command(CoreCommand::SendCallSummary {
+            room_id: "!dm:hs".to_owned(),
+            duration_secs: 42,
+            caller_mxid: "@mod:hs".to_owned(),
+        });
+        assert!(revoked_summary.effects.is_empty());
     }
 }

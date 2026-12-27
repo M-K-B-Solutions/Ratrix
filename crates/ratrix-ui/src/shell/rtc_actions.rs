@@ -7,8 +7,8 @@ use std::{
 
 use gpui::{App, Context, PathPromptOptions, Window};
 use ratrix_core::{
-    sniff_audio_mime, state::CallNotificationType, validate_soundboard_audio_mime, AuthState,
-    CallDisconnectStrategy, CallPowerLevelModerationAction, CoreCommand, LayoutMode, RoomKind,
+    sniff_audio_mime, state::CallNotificationType, validate_soundboard_audio_mime, AppState,
+    AuthState, CallDisconnectStrategy, CallPowerLevelModerationAction, CoreCommand, LayoutMode,
     MAX_SOUNDBOARD_UPLOAD_BYTES,
 };
 
@@ -40,6 +40,17 @@ use crate::{
 };
 
 use super::*;
+
+/// Returns `true` only when a call summary message should be dispatched for `room_id`:
+/// strictly 1:1 DMs (`room.is_direct == true`) where the local user was not force-disconnected
+/// and still has room membership and message-send permission (S7).
+pub(crate) fn should_dispatch_call_summary(
+    state: &AppState,
+    room_id: &str,
+    force_disconnected: bool,
+) -> bool {
+    !force_disconnected && state.can_send_call_summary(room_id)
+}
 
 impl RatrixShell {
     pub fn join_call_in_room(&mut self, room_id: String) {
@@ -803,11 +814,13 @@ impl RatrixShell {
                 .take()
                 .or_else(|| self.state.auth.user_id().map(str::to_owned))
                 .unwrap_or_default();
-            self.dispatch(CoreCommand::SendCallSummary {
-                room_id,
-                duration_secs: started.elapsed().as_secs(),
-                caller_mxid,
-            });
+            if should_dispatch_call_summary(&self.state, &room_id, false) {
+                self.dispatch(CoreCommand::SendCallSummary {
+                    room_id,
+                    duration_secs: started.elapsed().as_secs(),
+                    caller_mxid,
+                });
+            }
         } else {
             self.call_starter_mxid = None;
         }
@@ -1053,32 +1066,23 @@ impl RatrixShell {
         let Some(target) = snap.members.iter().find(|m| m.user_id == target_user_id) else {
             return;
         };
-        let is_voice_channel = self
+        let is_direct = self
             .state
             .rooms
             .iter()
             .find(|r| r.id == room_id)
-            .is_some_and(|r| r.kind == RoomKind::Voice);
-        let Some(strategy) = snap.resolve_call_disconnect_strategy(
-            self.state.auth.user_id(),
-            target,
-            is_voice_channel,
-        ) else {
+            .is_some_and(|r| r.is_direct);
+        let Some(strategy) =
+            snap.resolve_call_disconnect_strategy(self.state.auth.user_id(), target, is_direct)
+        else {
             return;
         };
         match strategy {
-            CallDisconnectStrategy::KickFromVoiceChannel { reason } => {
-                self.dispatch(CoreCommand::KickUser {
+            CallDisconnectStrategy::RedactCallMembership { reason } => {
+                self.dispatch(CoreCommand::DisconnectCallParticipant {
                     room_id,
                     user_id: target_user_id,
-                    reason: Some(reason),
-                });
-            }
-            CallDisconnectStrategy::DropPowerLevelBelowCallMember { .. } => {
-                self.dispatch(CoreCommand::ModerateCallPowerLevel {
-                    room_id,
-                    user_id: target_user_id,
-                    action: CallPowerLevelModerationAction::DisconnectFromCall,
+                    reason,
                 });
             }
         }
@@ -1098,23 +1102,25 @@ impl RatrixShell {
         let Some(target) = snap.members.iter().find(|m| m.user_id == target_user_id) else {
             return;
         };
+        let is_direct = self
+            .state
+            .rooms
+            .iter()
+            .find(|r| r.id == room_id)
+            .is_some_and(|r| r.is_direct);
         let local_uid = self.state.auth.user_id();
-        let allowed = if mute {
-            snap.can_mute_in_call(local_uid, target)
+        let expected_action = if mute {
+            CallPowerLevelModerationAction::MuteInCall
         } else {
-            snap.can_unmute_member(local_uid, target)
+            CallPowerLevelModerationAction::UnmuteInCall
         };
-        if !allowed {
+        if snap.resolve_call_mute_action(local_uid, target, is_direct) != Some(expected_action) {
             return;
         }
         self.dispatch(CoreCommand::ModerateCallPowerLevel {
             room_id,
             user_id: target_user_id,
-            action: if mute {
-                CallPowerLevelModerationAction::MuteInCall
-            } else {
-                CallPowerLevelModerationAction::UnmuteInCall
-            },
+            action: expected_action,
         });
         self.close_participant_volume_mixer(cx);
     }
@@ -1542,11 +1548,14 @@ impl RatrixShell {
                     .take()
                     .or_else(|| self.state.auth.user_id().map(str::to_owned))
                     .unwrap_or_default();
-                self.dispatch(CoreCommand::SendCallSummary {
-                    room_id,
-                    duration_secs: started.elapsed().as_secs(),
-                    caller_mxid,
-                });
+                let force_disconnected = next_rtc.call_notice.is_some();
+                if should_dispatch_call_summary(&self.state, &room_id, force_disconnected) {
+                    self.dispatch(CoreCommand::SendCallSummary {
+                        room_id,
+                        duration_secs: started.elapsed().as_secs(),
+                        caller_mxid,
+                    });
+                }
             } else {
                 self.call_starter_mxid = None;
             }
@@ -1972,5 +1981,144 @@ impl RatrixShell {
         self.sync_local_preview_backend_flag();
         self.report_main_viewport_state(cx);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use ratrix_core::{
+        AppState, BackendEvent, RoomItem, RoomKind, RoomMemberItem, RoomMemberMembership,
+        RoomMemberRole, RoomMembersSnapshot, SessionMeta, SpaceItem, SYNTHETIC_DM_SPACE_ID,
+    };
+
+    use super::should_dispatch_call_summary;
+
+    fn seeded_state() -> AppState {
+        let mut state = AppState::empty_logged_out();
+        state.reduce_backend_event(BackendEvent::SessionEstablished(SessionMeta {
+            homeserver_url: "https://hs".to_owned(),
+            user_id: "@alice:hs".to_owned(),
+            device_id: "DEV1".to_owned(),
+            cross_signing_ready: false,
+        }));
+        state.reduce_backend_event(BackendEvent::TopologyUpdated {
+            spaces: vec![SpaceItem {
+                id: "!space:hs".to_owned(),
+                code: "TM".to_owned(),
+                name: "Team".to_owned(),
+                child_room_ids: vec!["!voice:hs".to_owned(), "!general:hs".to_owned()],
+                is_synthetic_dm_bucket: false,
+            }],
+            rooms: vec![
+                RoomItem {
+                    id: "!dm:hs".to_owned(),
+                    space_id: SYNTHETIC_DM_SPACE_ID.to_owned(),
+                    name: "Bob".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: true,
+                    dm_peer_mxid: Some("@bob:hs".to_owned()),
+                    is_encrypted: true,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                    last_activity_ts: None,
+                },
+                RoomItem {
+                    id: "!voice:hs".to_owned(),
+                    space_id: "!space:hs".to_owned(),
+                    name: "Voice".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Voice,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: false,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                    last_activity_ts: None,
+                },
+                RoomItem {
+                    id: "!general:hs".to_owned(),
+                    space_id: "!space:hs".to_owned(),
+                    name: "general".to_owned(),
+                    topic: String::new(),
+                    kind: RoomKind::Text,
+                    is_direct: false,
+                    dm_peer_mxid: None,
+                    is_encrypted: false,
+                    is_invited: false,
+                    unread_count: 0,
+                    active_participants: 0,
+                    last_activity_ts: None,
+                },
+            ],
+            space_topics: BTreeMap::new(),
+            space_unjoined_rooms: BTreeMap::new(),
+            dm_peer_statuses: BTreeMap::new(),
+        });
+        state
+    }
+
+    #[test]
+    fn send_call_summary_only_fires_for_joined_dm_normal_disconnect() {
+        let mut state = seeded_state();
+
+        // 1. Normal disconnect in a joined 1:1 DM -> allowed.
+        assert!(should_dispatch_call_summary(&state, "!dm:hs", false));
+
+        // 2. Non-DM Space voice channel and group text room -> skipped (S7).
+        assert!(!should_dispatch_call_summary(&state, "!voice:hs", false));
+        assert!(!should_dispatch_call_summary(&state, "!general:hs", false));
+
+        // 3. Force-disconnected (kick/ban/call-redaction) -> skipped even in DM (S7).
+        assert!(!should_dispatch_call_summary(&state, "!dm:hs", true));
+
+        // 4. Local user lacks send permission (`local_power_level < events_default`) -> skipped.
+        state.reduce_backend_event(BackendEvent::RoomMembersUpdated {
+            room_id: "!dm:hs".to_owned(),
+            snapshot: RoomMembersSnapshot {
+                members: vec![RoomMemberItem {
+                    user_id: "@alice:hs".to_owned(),
+                    display_name: "Alice".to_owned(),
+                    avatar_url: None,
+                    membership: RoomMemberMembership::Joined,
+                    power_level: -1,
+                    role: RoomMemberRole::Member,
+                }],
+                local_power_level: -1,
+                events_default: 0,
+                ..Default::default()
+            },
+        });
+        assert!(!should_dispatch_call_summary(&state, "!dm:hs", false));
+
+        // 5. Restored send permission -> allowed again; revoking membership -> skipped.
+        state.reduce_backend_event(BackendEvent::RoomMembersUpdated {
+            room_id: "!dm:hs".to_owned(),
+            snapshot: RoomMembersSnapshot {
+                members: vec![RoomMemberItem {
+                    user_id: "@alice:hs".to_owned(),
+                    display_name: "Alice".to_owned(),
+                    avatar_url: None,
+                    membership: RoomMemberMembership::Joined,
+                    power_level: 0,
+                    role: RoomMemberRole::Member,
+                }],
+                local_power_level: 0,
+                events_default: 0,
+                ..Default::default()
+            },
+        });
+        assert!(should_dispatch_call_summary(&state, "!dm:hs", false));
+
+        state.reduce_backend_event(BackendEvent::LocalRoomMembershipRevoked {
+            room_id: "!dm:hs".to_owned(),
+            banned: false,
+            reason: None,
+        });
+        assert!(!should_dispatch_call_summary(&state, "!dm:hs", false));
     }
 }

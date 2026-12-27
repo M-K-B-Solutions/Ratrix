@@ -219,6 +219,8 @@ fn is_call_member_state_event_type(ev_type: &str) -> bool {
 const VOICE_ROOM_CUSTOM_TYPE: &str = "org.matrix.msc3417.call";
 const SYNC_SHUTDOWN_GRACE_SECS: u64 = 3;
 const MAX_CACHED_UTD_EVENTS: usize = 512;
+const MAX_KNOWN_CALL_MEMBER_EVENTS: usize = 1024;
+const MAX_EMITTED_ROOM_POWER_LEVELS: usize = 2048;
 const OAUTH_LOGIN_TIMEOUT_SECS: u64 = 300;
 const MAX_CONCURRENT_OAUTH_CALLBACK_CONNS: usize = 16;
 const PUBLIC_MEDIA_DOWNLOAD_TIMEOUT_SECS: u64 = 15;
@@ -721,6 +723,13 @@ struct SdkRuntimeMaps {
     in_flight_room_members_no_sync: InFlightRoomSet,
     /// Coalesces redundant sync-triggered `build_space_settings_snapshot` spawns per space.
     in_flight_space_settings_sync: InFlightRoomSet,
+    /// Bounded index `(room_id, event_id) -> state_key` of known active MatrixRTC `call.member`
+    /// state events so live `m.room.redaction` events can immediately detect force-disconnects
+    /// and clear ghost participants from the sidebar without extra network queries.
+    known_call_member_events: HashMap<(String, String), String>,
+    /// Last emitted `(local_power_level, events_default, call_member_level)` per room so initial
+    /// sync / topology refreshes hydrate `rtc_host` without redundant channel traffic.
+    emitted_room_power_levels: HashMap<String, (i64, i64, i64)>,
     /// Bounded proof map `(room_id, peer_mxid) -> observed_at` for peers proven joined via invite
     /// acceptance or live message while `m.room.member` state lags.
     observed_dm_peer_joined: HashMap<(String, String), Instant>,
@@ -2190,6 +2199,32 @@ impl MatrixSdkBackend {
     pub async fn sdk_client(&self) -> Option<Client> {
         let guard = self.active.read().await;
         guard.as_ref().map(|active| active.client.clone())
+    }
+
+    /// Reads the local user's authoritative call power-level tuple
+    /// `(local_power_level, events_default, call_member_level)` for `room_id`, consulting the
+    /// `matrix-sdk` local store first and querying the homeserver `m.room.power_levels` state
+    /// event if not yet cached. Used by `rtc_host` before enabling outbound mic publishing on
+    /// cold-join so server-muted users cannot bypass their mute on restart/first join.
+    pub async fn local_room_call_power_levels(&self, room_id: &str) -> Option<(i64, i64, i64)> {
+        let trimmed = room_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let parsed = RoomId::parse(trimmed).ok()?;
+        let (client, maps) = {
+            let guard = self.active.read().await;
+            let active = guard.as_ref()?;
+            (active.client.clone(), Arc::clone(&active.maps))
+        };
+        let me = client.user_id()?;
+        let room = client
+            .get_room(&parsed)
+            .filter(|r| r.state() == RoomState::Joined && !r.is_space())?;
+        let power_levels = fetch_authoritative_power_levels(&client, &room).await;
+        let tuple = extract_room_call_power_levels_tuple(&power_levels, me);
+        record_emitted_room_power_levels(&maps, trimmed, tuple);
+        Some(tuple)
     }
 
     async fn wait_for_active_e2ee_init(&self) -> Result<(), BackendError> {
@@ -4059,6 +4094,7 @@ impl MatrixBackend for MatrixSdkBackend {
                 guard.remove_pending_created_room(&room_id_owned);
                 guard.remove_pending_direct_room(&room_id_owned);
                 guard.clear_dm_peer_proven_joined_for_room(&room_id_owned);
+                guard.emitted_room_power_levels.remove(&room_id_owned);
                 guard.invalidate_all_space_hierarchies();
             }
             emit_topology_snapshot(&client, &maps, &evt_tx).await;
@@ -4675,7 +4711,145 @@ impl MatrixBackend for MatrixSdkBackend {
                 .get_room(&parsed_room)
                 .filter(|r| r.state() == RoomState::Joined)
                 .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+            if room.is_direct().await.unwrap_or(false) {
+                return Err(BackendError::Forbidden(
+                    "Call moderation is not available in direct messages.".to_owned(),
+                ));
+            }
             apply_call_moderation_power_level_to_room(&client, &room, &parsed_user, action).await
+        })
+        .await
+    }
+
+    async fn disconnect_call_participant(
+        &self,
+        room_id: &str,
+        user_id: &str,
+        reason: &str,
+    ) -> Result<(), BackendError> {
+        let (parsed_room, parsed_user) = parse_room_and_user_ids(room_id, user_id)?;
+        let room_id_owned = parsed_room.to_string();
+        let clean_reason = {
+            let trimmed = reason.trim();
+            if trimmed.is_empty() {
+                crate::domain::CALL_DISCONNECT_REASON.to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        self.with_client(|client, maps, evt_tx, _hs| async move {
+            let me = client.user_id().ok_or(BackendError::NotAuthenticated)?;
+            if me == parsed_user {
+                return Err(BackendError::InvalidInput(
+                    "You cannot disconnect yourself from a call via moderation.".to_owned(),
+                ));
+            }
+            let room = client
+                .get_room(&parsed_room)
+                .filter(|r| r.state() == RoomState::Joined && !r.is_space())
+                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+            if room.is_direct().await.unwrap_or(false) {
+                return Err(BackendError::Forbidden(
+                    "Call moderation is not available in direct messages.".to_owned(),
+                ));
+            }
+
+            let power_levels = fetch_authoritative_power_levels(&client, &room).await;
+            let target_pl_raw = power_levels.for_user(&parsed_user);
+            if matches!(target_pl_raw, UserPowerLevel::Infinite) {
+                return Err(BackendError::Forbidden(
+                    "Room creator cannot be disconnected from a call.".to_owned(),
+                ));
+            }
+            let local_i64 = user_power_level_to_i64(power_levels.for_user(me));
+            let target_i64 = user_power_level_to_i64(target_pl_raw);
+            let redact_level = i64::from(power_levels.redact);
+            if local_i64 < redact_level {
+                return Err(BackendError::Forbidden(format!(
+                    "You need power level {redact_level} or higher to disconnect call participants."
+                )));
+            }
+            if local_i64 <= target_i64 {
+                return Err(BackendError::Forbidden(
+                    "You cannot disconnect a participant with equal or higher permissions."
+                        .to_owned(),
+                ));
+            }
+
+            let mut raw_vals = Vec::new();
+            for ev_type in [
+                CALL_MEMBER_MSC3401_EVENT_TYPE,
+                CALL_MEMBER_STABLE_EVENT_TYPE,
+                RTC_MEMBER_EVENT_TYPE,
+                MSC4143_RTC_MEMBER_EVENT_TYPE,
+            ] {
+                let Ok(raw_events) = room.get_state_events(StateEventType::from(ev_type)).await
+                else {
+                    continue;
+                };
+                for raw_ev in raw_events {
+                    let RawAnySyncOrStrippedState::Sync(raw) = raw_ev else {
+                        continue;
+                    };
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.json().get()) {
+                        raw_vals.push(val);
+                    }
+                }
+            }
+
+            let target_event_ids =
+                collect_active_call_member_event_ids_for_user(&raw_vals, parsed_user.as_str());
+            if target_event_ids.is_empty() {
+                return Ok(());
+            }
+
+            let mut redacted_any = false;
+            let mut first_err: Option<String> = None;
+            let mut redacted_ids: HashSet<String> = HashSet::new();
+            for raw_eid in &target_event_ids {
+                match EventId::parse(raw_eid) {
+                    Ok(eid) => match room.redact(&eid, Some(&clean_reason), None).await {
+                        Ok(_) => {
+                            redacted_any = true;
+                            redacted_ids.insert(raw_eid.clone());
+                        }
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err.to_string());
+                            }
+                        }
+                    },
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(format!("invalid event_id `{raw_eid}`: {err}"));
+                        }
+                    }
+                }
+            }
+
+            if !redacted_any {
+                return Err(BackendError::Protocol(first_err.unwrap_or_else(|| {
+                    "Failed to redact call membership state event.".to_owned()
+                })));
+            }
+
+            {
+                let mut guard = lock_maps(&maps);
+                for eid in &redacted_ids {
+                    guard
+                        .known_call_member_events
+                        .remove(&(room_id_owned.clone(), eid.clone()));
+                }
+            }
+            let mut members = collect_active_call_members(&room, &maps).await;
+            members.retain(|m| !m.user_id.eq_ignore_ascii_case(parsed_user.as_str()));
+            let _ = evt_tx
+                .send_async(BackendEvent::RoomCallMembersUpdated {
+                    room_id: room_id_owned,
+                    members,
+                })
+                .await;
+            Ok(())
         })
         .await
     }
@@ -5328,6 +5502,21 @@ impl MatrixBackend for MatrixSdkBackend {
             let room = client
                 .get_room(&parsed)
                 .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+            if room.state() == RoomState::Joined && !room.is_space() {
+                if let (Some(me), Ok(pl)) = (client.user_id(), room.power_levels().await) {
+                    let tuple = extract_room_call_power_levels_tuple(&pl, me);
+                    if record_emitted_room_power_levels(&maps, &room_id_owned, tuple) {
+                        let _ = evt_tx
+                            .send_async(BackendEvent::LocalRoomPowerLevelsUpdated {
+                                room_id: room_id_owned.clone(),
+                                local_power_level: tuple.0,
+                                events_default: tuple.1,
+                                call_member_level: tuple.2,
+                            })
+                            .await;
+                    }
+                }
+            }
 
             let mut opts = MessagesOptions::backward();
             opts.limit = limit.into();
@@ -7445,9 +7634,31 @@ impl MatrixBackend for MatrixSdkBackend {
         let caller_owned = caller_mxid.trim().to_owned();
         let content = build_call_summary_message_content(duration_secs, &caller_owned);
         self.with_client(|client, _maps, _evt_tx, _hs| async move {
-            let room = client
+            let Some(me) = client.user_id() else {
+                return Ok(());
+            };
+            let Some(room) = client
                 .get_room(&parsed_room)
-                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+                .filter(|r| r.state() == RoomState::Joined && !r.is_space())
+            else {
+                return Ok(());
+            };
+            // S7: Call summaries are only emitted for joined 1:1 DMs where the local user
+            // still has permission to send `m.room.message` events.
+            if !room.is_direct().await.unwrap_or(false) {
+                return Ok(());
+            }
+            if let Ok(power_levels) = room.power_levels().await {
+                let local_i64 = user_power_level_to_i64(power_levels.for_user(me));
+                let msg_level = power_levels
+                    .events
+                    .get(&TimelineEventType::RoomMessage)
+                    .map(|v| i64::from(*v))
+                    .unwrap_or_else(|| i64::from(power_levels.events_default));
+                if !is_privileged_creator_power_level(local_i64) && local_i64 < msg_level {
+                    return Ok(());
+                }
+            }
             room.send_raw("m.room.message", content)
                 .await
                 .map_err(|e| {
@@ -7932,7 +8143,7 @@ fn register_client_handlers(
         );
     }
 
-    // 3. Redactions (both message redactions and reaction removals)
+    // 3. Redactions (message redactions, reaction removals, and MatrixRTC call.member disconnects)
     {
         let maps = Arc::clone(maps);
         let evt_tx = evt_tx.clone();
@@ -7946,6 +8157,47 @@ fn register_client_handlers(
                     };
                     let room_id = room.room_id().to_string();
                     let redacted_str = redacted_id.to_string();
+
+                    let mut redacted_call_member_state_key = {
+                        let mut guard = lock_maps(&maps);
+                        guard
+                            .known_call_member_events
+                            .remove(&(room_id.clone(), redacted_str.clone()))
+                    };
+                    if redacted_call_member_state_key.is_none() {
+                        redacted_call_member_state_key =
+                            find_call_member_state_key_by_event_id(&room, &redacted_str).await;
+                    }
+
+                    if let Some(state_key) = redacted_call_member_state_key {
+                        if let Some(me) = client.user_id() {
+                            if ev.sender.as_str() != me.as_str()
+                                && call_member_state_key_belongs_to_user(&state_key, me.as_str())
+                            {
+                                let reason = ev
+                                    .content
+                                    .reason
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned);
+                                let _ = evt_tx
+                                    .send_async(BackendEvent::LocalCallForceDisconnected {
+                                        room_id: room_id.clone(),
+                                        moderator_id: ev.sender.to_string(),
+                                        reason,
+                                    })
+                                    .await;
+                            }
+                        }
+                        let members = collect_active_call_members(&room, &maps).await;
+                        let _ = evt_tx
+                            .send_async(BackendEvent::RoomCallMembersUpdated {
+                                room_id: room_id.clone(),
+                                members,
+                            })
+                            .await;
+                    }
 
                     let removed_reaction = {
                         let mut guard = lock_maps(&maps);
@@ -8161,10 +8413,46 @@ fn register_client_handlers(
                                 })
                                 .await;
                         } else if is_call_member_state_event_type(ev_type) {
+                            let room_id_str = room.room_id().to_string();
+                            if let Some(event_id) = val.get("event_id").and_then(|v| v.as_str()) {
+                                let state_key =
+                                    val.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
+                                let content_is_empty =
+                                    val.get("content").is_none_or(is_empty_call_member_content);
+                                let mut guard = lock_maps(&maps);
+                                if content_is_empty {
+                                    guard
+                                        .known_call_member_events
+                                        .remove(&(room_id_str.clone(), event_id.to_owned()));
+                                } else {
+                                    if guard.known_call_member_events.len()
+                                        >= MAX_KNOWN_CALL_MEMBER_EVENTS
+                                    {
+                                        guard.known_call_member_events.clear();
+                                    }
+                                    guard.known_call_member_events.insert(
+                                        (room_id_str.clone(), event_id.to_owned()),
+                                        state_key.to_owned(),
+                                    );
+                                }
+                            }
+                            if let Some(me) = client.user_id() {
+                                if let Some((moderator_id, reason)) =
+                                    detect_external_call_member_removal(&val, me.as_str())
+                                {
+                                    let _ = evt_tx
+                                        .send_async(BackendEvent::LocalCallForceDisconnected {
+                                            room_id: room_id_str.clone(),
+                                            moderator_id,
+                                            reason,
+                                        })
+                                        .await;
+                                }
+                            }
                             let members = collect_active_call_members(&room, &maps).await;
                             let _ = evt_tx
                                 .send_async(BackendEvent::RoomCallMembersUpdated {
-                                    room_id: room.room_id().to_string(),
+                                    room_id: room_id_str,
                                     members,
                                 })
                                 .await;
@@ -8223,6 +8511,29 @@ fn register_client_handlers(
                                 let room_bg = room.clone();
                                 tokio::spawn(async move {
                                     let room_id = room_bg.room_id().to_string();
+                                    if !room_bg.is_space() {
+                                        if let Some(me) = client_bg.user_id() {
+                                            let pl = fetch_authoritative_power_levels(
+                                                &client_bg, &room_bg,
+                                            )
+                                            .await;
+                                            let tuple =
+                                                extract_room_call_power_levels_tuple(&pl, me);
+                                            record_emitted_room_power_levels(
+                                                &maps_bg, &room_id, tuple,
+                                            );
+                                            let _ = evt_bg
+                                                .send_async(
+                                                    BackendEvent::LocalRoomPowerLevelsUpdated {
+                                                        room_id: room_id.clone(),
+                                                        local_power_level: tuple.0,
+                                                        events_default: tuple.1,
+                                                        call_member_level: tuple.2,
+                                                    },
+                                                )
+                                                .await;
+                                        }
+                                    }
                                     if let Some(_members_guard) = members_guard {
                                         if let Ok(members_snap) =
                                             build_room_members_snapshot_no_sync(
@@ -10177,6 +10488,20 @@ async fn emit_topology_snapshot(
             .or_else(|| pending_meta.and_then(|m| m.space_id))
             .unwrap_or_else(|| SYNTHETIC_DM_SPACE_ID.to_owned());
 
+        if let (Some(me), Ok(pl)) = (client.user_id(), room.power_levels().await) {
+            let tuple = extract_room_call_power_levels_tuple(&pl, me);
+            if record_emitted_room_power_levels(maps, &room_id_str, tuple) {
+                let _ = evt_tx
+                    .send_async(BackendEvent::LocalRoomPowerLevelsUpdated {
+                        room_id: room_id_str.clone(),
+                        local_power_level: tuple.0,
+                        events_default: tuple.1,
+                        call_member_level: tuple.2,
+                    })
+                    .await;
+            }
+        }
+
         let room_call_members = collect_active_call_members(room, maps).await;
         let active_participants =
             deduplicate_active_call_users_unfiltered(&room_call_members).len();
@@ -10363,6 +10688,204 @@ fn parse_call_member_state_key_device_id(sender: &str, state_key: &str) -> Optio
     (!candidate.is_empty() && candidate.trim() == candidate).then(|| candidate.to_owned())
 }
 
+/// Returns `true` if a MatrixRTC `call.member` `state_key` belongs to `user_id` across both
+/// legacy (`@user:hs`) and MSC4143 per-device (`_@user:hs_DEV`, `_@user:hs_DEV_m.call`,
+/// `@user:hs_DEV`) formats without prefix-colliding on other MXIDs.
+fn call_member_state_key_belongs_to_user(state_key: &str, user_id: &str) -> bool {
+    let trimmed_key = state_key.trim();
+    let trimmed_uid = user_id.trim();
+    if trimmed_key.is_empty() || trimmed_uid.is_empty() {
+        return false;
+    }
+    let stripped = trimmed_key.strip_prefix('_').unwrap_or(trimmed_key);
+    if stripped == trimmed_uid {
+        return true;
+    }
+    stripped
+        .strip_prefix(trimmed_uid)
+        .is_some_and(|rest| rest.starts_with('_'))
+}
+
+/// Returns `true` when a `call.member` state event's `content` represents an inactive/redacted
+/// membership (`{}`, non-object, or `{"memberships": []}`).
+fn is_empty_call_member_content(content: &serde_json::Value) -> bool {
+    let Some(obj) = content.as_object() else {
+        return true;
+    };
+    if obj.is_empty() {
+        return true;
+    }
+    if obj.len() == 1 {
+        if let Some(arr) = obj.get("memberships").and_then(|v| v.as_array()) {
+            return arr.is_empty();
+        }
+    }
+    false
+}
+
+/// Collects deduplicated `event_id`s of active (non-empty) MatrixRTC `call.member` state events
+/// belonging to `target_user_id` from raw room state event JSON values.
+fn collect_active_call_member_event_ids_for_user(
+    raw_events: &[serde_json::Value],
+    target_user_id: &str,
+) -> Vec<String> {
+    let target = target_user_id.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for val in raw_events {
+        let state_key = val.get("state_key").and_then(|v| v.as_str()).unwrap_or("");
+        if !call_member_state_key_belongs_to_user(state_key, target) {
+            continue;
+        }
+        let Some(content) = val.get("content") else {
+            continue;
+        };
+        if is_empty_call_member_content(content) {
+            continue;
+        }
+        let Some(eid) = val
+            .get("event_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if seen.insert(eid.to_owned()) {
+            out.push(eid.to_owned());
+        }
+    }
+    out
+}
+
+/// Detects when a synced MatrixRTC `call.member` state event belonging to `local_user_id`
+/// was redacted or overwritten with empty content `{}` by **another** user (`sender != local_user_id`).
+/// Returns `Some((moderator_id, reason))`, or `None` for normal self-disconnect / self-redaction.
+fn detect_external_call_member_removal(
+    ev_json: &serde_json::Value,
+    local_user_id: &str,
+) -> Option<(String, Option<String>)> {
+    let ev_type = ev_json.get("type").and_then(|v| v.as_str())?;
+    if !is_call_member_state_event_type(ev_type) {
+        return None;
+    }
+    let state_key = ev_json.get("state_key").and_then(|v| v.as_str())?;
+    if !call_member_state_key_belongs_to_user(state_key, local_user_id) {
+        return None;
+    }
+    if ev_json
+        .get("content")
+        .is_some_and(|c| !is_empty_call_member_content(c))
+    {
+        return None;
+    }
+    if let Some(rb) = ev_json
+        .get("unsigned")
+        .and_then(|u| u.get("redacted_because"))
+    {
+        let mod_id = rb
+            .get("sender")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        if mod_id == local_user_id {
+            return None;
+        }
+        let reason = rb
+            .get("content")
+            .and_then(|c| c.get("reason"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        return Some((mod_id.to_owned(), reason));
+    }
+    let sender = ev_json
+        .get("sender")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if sender == local_user_id {
+        return None;
+    }
+    Some((sender.to_owned(), None))
+}
+
+async fn find_call_member_state_key_by_event_id(room: &Room, event_id: &str) -> Option<String> {
+    for ev_type in [
+        CALL_MEMBER_MSC3401_EVENT_TYPE,
+        CALL_MEMBER_STABLE_EVENT_TYPE,
+        RTC_MEMBER_EVENT_TYPE,
+        MSC4143_RTC_MEMBER_EVENT_TYPE,
+    ] {
+        let Ok(raw_events) = room.get_state_events(StateEventType::from(ev_type)).await else {
+            continue;
+        };
+        for raw_ev in raw_events {
+            let RawAnySyncOrStrippedState::Sync(raw) = raw_ev else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.json().get()) else {
+                continue;
+            };
+            if val.get("event_id").and_then(|v| v.as_str()) == Some(event_id) {
+                return val
+                    .get("state_key")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+            }
+        }
+    }
+    None
+}
+
+fn extract_room_call_power_levels_tuple(
+    power_levels: &RoomPowerLevels,
+    me: &UserId,
+) -> (i64, i64, i64) {
+    let local_power_level = user_power_level_to_i64(power_levels.for_user(me));
+    let events_default = i64::from(power_levels.events_default);
+    let call_member_level = power_levels
+        .events
+        .get(&TimelineEventType::from(CALL_MEMBER_STABLE_EVENT_TYPE))
+        .or_else(|| {
+            power_levels
+                .events
+                .get(&TimelineEventType::from(CALL_MEMBER_MSC3401_EVENT_TYPE))
+        })
+        .or_else(|| {
+            power_levels
+                .events
+                .get(&TimelineEventType::from(RTC_MEMBER_EVENT_TYPE))
+        })
+        .map(|v| i64::from(*v))
+        .unwrap_or_else(|| i64::from(power_levels.state_default));
+    (local_power_level, events_default, call_member_level)
+}
+
+fn record_emitted_room_power_levels(
+    maps: &Arc<StdMutex<SdkRuntimeMaps>>,
+    room_id: &str,
+    tuple: (i64, i64, i64),
+) -> bool {
+    let mut guard = lock_maps(maps);
+    if guard.emitted_room_power_levels.get(room_id) == Some(&tuple) {
+        return false;
+    }
+    if guard.emitted_room_power_levels.len() >= MAX_EMITTED_ROOM_POWER_LEVELS
+        && !guard.emitted_room_power_levels.contains_key(room_id)
+    {
+        guard.emitted_room_power_levels.clear();
+    }
+    guard
+        .emitted_room_power_levels
+        .insert(room_id.to_owned(), tuple);
+    true
+}
+
 fn is_room_call_membership_entry(entry: &serde_json::Map<String, serde_json::Value>) -> bool {
     if let Some(slot_id) = entry.get("slot_id").and_then(|v| v.as_str()) {
         return slot_id.eq_ignore_ascii_case(DEFAULT_MATRIX_RTC_SLOT_ID);
@@ -10541,7 +11064,9 @@ async fn collect_active_call_members(
     if room.state() != RoomState::Joined {
         return Vec::new();
     }
+    let room_id_str = room.room_id().to_string();
     let mut candidates = Vec::new();
+    let mut active_event_keys: Vec<(String, String)> = Vec::new();
 
     for ev_type in [
         CALL_MEMBER_MSC3401_EVENT_TYPE,
@@ -10570,6 +11095,11 @@ async fn collect_active_call_members(
             let Some(content_val) = val.get("content") else {
                 continue;
             };
+            if !is_empty_call_member_content(content_val) {
+                if let Some(event_id) = val.get("event_id").and_then(|v| v.as_str()) {
+                    active_event_keys.push((event_id.to_owned(), state_key.to_owned()));
+                }
+            }
             parse_call_member_state_event_candidates(
                 sender,
                 state_key,
@@ -10577,6 +11107,23 @@ async fn collect_active_call_members(
                 content_val,
                 &mut candidates,
             );
+        }
+    }
+
+    {
+        let mut guard = lock_maps(maps);
+        guard
+            .known_call_member_events
+            .retain(|(rid, _), _| rid != &room_id_str);
+        if guard.known_call_member_events.len() + active_event_keys.len()
+            > MAX_KNOWN_CALL_MEMBER_EVENTS
+        {
+            guard.known_call_member_events.clear();
+        }
+        for (event_id, state_key) in active_event_keys {
+            guard
+                .known_call_member_events
+                .insert((room_id_str.clone(), event_id), state_key);
         }
     }
 
@@ -16057,5 +16604,151 @@ mod tests {
         let ok_res = sf.run(room, || async { Ok("recovered".to_owned()) }).await;
         assert_eq!(ok_res.unwrap(), "recovered");
         assert_eq!(sf.len(), 0);
+    }
+
+    #[test]
+    fn call_member_redaction_matching_and_external_force_disconnect_detection() {
+        // 1. State key matching handles legacy + MSC4143 formats without MXID prefix collisions.
+        assert!(call_member_state_key_belongs_to_user("@bob:hs", "@bob:hs"));
+        assert!(call_member_state_key_belongs_to_user(
+            "_@bob:hs_DEV1",
+            "@bob:hs"
+        ));
+        assert!(call_member_state_key_belongs_to_user(
+            "_@bob:hs_DEV1_m.call",
+            "@bob:hs"
+        ));
+        assert!(call_member_state_key_belongs_to_user(
+            "@bob:hs_DEV1",
+            "@bob:hs"
+        ));
+        assert!(!call_member_state_key_belongs_to_user(
+            "_@bob:hs2_DEV1",
+            "@bob:hs"
+        ));
+        assert!(!call_member_state_key_belongs_to_user(
+            "_@bob_jr:hs_DEV1",
+            "@bob:hs"
+        ));
+        assert!(!call_member_state_key_belongs_to_user("", "@bob:hs"));
+
+        // 2. Collecting active call.member event IDs for a target skips empty/left events and other users.
+        let raw_events = vec![
+            serde_json::json!({
+                "type": CALL_MEMBER_MSC3401_EVENT_TYPE,
+                "event_id": "$ev-bob-1",
+                "sender": "@bob:hs",
+                "state_key": "_@bob:hs_DEV1_m.call",
+                "content": { "application": "m.call", "device_id": "DEV1" }
+            }),
+            serde_json::json!({
+                "type": CALL_MEMBER_STABLE_EVENT_TYPE,
+                "event_id": "$ev-bob-left",
+                "sender": "@bob:hs",
+                "state_key": "_@bob:hs_DEV2_m.call",
+                "content": {}
+            }),
+            serde_json::json!({
+                "type": RTC_MEMBER_EVENT_TYPE,
+                "event_id": "$ev-bob-legacy-empty",
+                "sender": "@bob:hs",
+                "state_key": "@bob:hs",
+                "content": { "memberships": [] }
+            }),
+            serde_json::json!({
+                "type": CALL_MEMBER_MSC3401_EVENT_TYPE,
+                "event_id": "$ev-bob-3",
+                "sender": "@bob:hs",
+                "state_key": "_@bob:hs_DEV3",
+                "content": { "application": "m.call", "device_id": "DEV3" }
+            }),
+            serde_json::json!({
+                "type": CALL_MEMBER_MSC3401_EVENT_TYPE,
+                "event_id": "$ev-alice-1",
+                "sender": "@alice:hs",
+                "state_key": "_@alice:hs_DEV1_m.call",
+                "content": { "application": "m.call", "device_id": "DEV1" }
+            }),
+        ];
+        assert_eq!(
+            collect_active_call_member_event_ids_for_user(&raw_events, "@bob:hs"),
+            vec!["$ev-bob-1".to_owned(), "$ev-bob-3".to_owned()]
+        );
+
+        // 3. External redaction of local user's active call.member triggers force-disconnect.
+        let external_redaction = serde_json::json!({
+            "type": CALL_MEMBER_MSC3401_EVENT_TYPE,
+            "event_id": "$ev-bob-1",
+            "sender": "@bob:hs",
+            "state_key": "_@bob:hs_DEV1_m.call",
+            "content": {},
+            "unsigned": {
+                "redacted_because": {
+                    "sender": "@mod:hs",
+                    "content": { "reason": "Disconnected from call" }
+                }
+            }
+        });
+        assert_eq!(
+            detect_external_call_member_removal(&external_redaction, "@bob:hs"),
+            Some((
+                "@mod:hs".to_owned(),
+                Some("Disconnected from call".to_owned())
+            ))
+        );
+
+        // 4. External empty-content state replacement triggers force-disconnect.
+        let external_empty_replace = serde_json::json!({
+            "type": CALL_MEMBER_STABLE_EVENT_TYPE,
+            "event_id": "$ev-bob-2",
+            "sender": "@mod:hs",
+            "state_key": "_@bob:hs_DEV1_m.call",
+            "content": {}
+        });
+        assert_eq!(
+            detect_external_call_member_removal(&external_empty_replace, "@bob:hs"),
+            Some(("@mod:hs".to_owned(), None))
+        );
+
+        // 5. Self-redaction and normal self-leave MUST be ignored (no false force-disconnect).
+        let self_redaction = serde_json::json!({
+            "type": CALL_MEMBER_MSC3401_EVENT_TYPE,
+            "event_id": "$ev-bob-self",
+            "sender": "@bob:hs",
+            "state_key": "_@bob:hs_DEV1_m.call",
+            "content": {},
+            "unsigned": {
+                "redacted_because": {
+                    "sender": "@bob:hs",
+                    "content": { "reason": "Left call" }
+                }
+            }
+        });
+        assert_eq!(
+            detect_external_call_member_removal(&self_redaction, "@bob:hs"),
+            None
+        );
+
+        let self_leave = serde_json::json!({
+            "type": CALL_MEMBER_MSC3401_EVENT_TYPE,
+            "event_id": "$ev-bob-leave",
+            "sender": "@bob:hs",
+            "state_key": "_@bob:hs_DEV1_m.call",
+            "content": {}
+        });
+        assert_eq!(
+            detect_external_call_member_removal(&self_leave, "@bob:hs"),
+            None
+        );
+
+        // 6. Non-empty active call.member or another user's state key is ignored.
+        assert_eq!(
+            detect_external_call_member_removal(&raw_events[0], "@bob:hs"),
+            None
+        );
+        assert_eq!(
+            detect_external_call_member_removal(&external_redaction, "@alice:hs"),
+            None
+        );
     }
 }

@@ -729,7 +729,9 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                             if let Err(err) = republish_mic_track(
                                                 rt,
                                                 profile,
-                                                state.mic_muted || state.deafened,
+                                                state.mic_muted
+                                                    || state.mic_force_muted_by_room
+                                                    || state.deafened,
                                             )
                                             .await
                                             {
@@ -768,7 +770,15 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                                                         if let Some(session) = rt.session.as_mut() {
                                                             match session.publish_microphone(state.voice_profile).await {
                                                                 Ok(sfu_tx) => {
-                                                                    if state.mic_muted || state.deafened {
+                                                                    let effective_muted = state.mic_muted
+                                                                        || state.mic_force_muted_by_room
+                                                                        || state.deafened;
+                                                                    *lock_unpoisoned(&mute_deafen) = (
+                                                                        state.mic_muted
+                                                                            || state.mic_force_muted_by_room,
+                                                                        state.deafened,
+                                                                    );
+                                                                    if effective_muted {
                                                                         let _ = session.set_microphone_muted(true).await;
                                                                     }
                                                                     *lock_unpoisoned(&rt.mic_sfu_tx_slot) = Some(sfu_tx);
@@ -1396,7 +1406,8 @@ pub async fn run_rtc_actor<S, J, T, A, H, P, C>(
                         PttEvent::BindingChanged { .. } => None,
                     };
                     if let Some(pressed) = pressed_opt {
-                        let effective = pressed && !state.deafened;
+                        let effective =
+                            pressed && !state.deafened && !state.mic_force_muted_by_room;
                         lock_unpoisoned(&voice_gate).set_ptt_pressed(effective, now_ms());
                         let out = state.reduce_internal_event(RtcInternalEvent::PttStateChanged(effective));
                         let _ = emit_state_and_errors(&endpoints.evt_tx, &state, out.state_changed, &out.edge_events).await;
@@ -1777,7 +1788,10 @@ where
             send_pending_local_keys(room_id, &mut key_ring, signalling).await;
         }
 
-        *lock_unpoisoned(mute_deafen) = (state.mic_muted, state.deafened);
+        *lock_unpoisoned(mute_deafen) = (
+            state.mic_muted || state.mic_force_muted_by_room,
+            state.deafened,
+        );
         sync_mixer_gains(state, shared_mixer);
         if state.deafened {
             lock_unpoisoned(voice_gate).set_ptt_pressed(false, now_ms());
@@ -1856,7 +1870,7 @@ where
                 cleanup_mic = mic_session;
                 let session_ref = cleanup_session.as_mut().ok_or(RtcError::NotConnected)?;
                 let mic_sfu_tx = session_ref.publish_microphone(voice_profile).await?;
-                if state.mic_muted || state.deafened {
+                if state.mic_muted || state.mic_force_muted_by_room || state.deafened {
                     let _ = session_ref.set_microphone_muted(true).await;
                 }
                 let sfu_slot = Arc::new(StdMutex::new(Some(mic_sfu_tx)));
@@ -2613,8 +2627,12 @@ async fn handle_transport_event<S: MatrixRtcSignalling>(
             let out = state.reduce_internal_event(RtcInternalEvent::TransportReconnected);
             let _ = emit_state_and_errors(evt_tx, state, out.state_changed, &out.edge_events).await;
             if let Some(profile) = rt.pending_mic_profile_republish.take() {
-                if let Err(err) =
-                    republish_mic_track(rt, profile, state.mic_muted || state.deafened).await
+                if let Err(err) = republish_mic_track(
+                    rt,
+                    profile,
+                    state.mic_muted || state.mic_force_muted_by_room || state.deafened,
+                )
+                .await
                 {
                     let _ = evt_tx
                         .send_async(RtcEvent::ErrorOccurred {
