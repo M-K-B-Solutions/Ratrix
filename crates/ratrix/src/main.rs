@@ -73,6 +73,13 @@ const SHUTDOWN_PRE_CORE_BUDGET: Duration = Duration::from_secs(3);
 const SHUTDOWN_CMD_SEND_TIMEOUT: Duration = Duration::from_millis(250);
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Background Tokio runtime worker & blocking pool limits.
+/// Capping blocking threads at 6 with a 2 s keep-alive prevents SQLite/startup bursts from
+/// spawning 16 idle blocking threads (`+15–20 MB` dirty stacks/TLS during active voice calls).
+const BG_RUNTIME_WORKER_THREADS: usize = 2;
+const BG_RUNTIME_MAX_BLOCKING_THREADS: usize = 6;
+const BG_RUNTIME_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(2);
+
 fn send_shutdown_bounded<T>(tx: &flume::Sender<T>, cmd: T, subsystem: &str) {
     match tx.send_timeout(cmd, SHUTDOWN_CMD_SEND_TIMEOUT) {
         Ok(()) => {}
@@ -264,9 +271,9 @@ fn main() {
         resolve_active_startup_gpu_id(&rtc_prefs, &hardware_caps, applied_linux_dev_id);
 
     let bg_runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(16)
-        .thread_keep_alive(std::time::Duration::from_secs(5))
+        .worker_threads(BG_RUNTIME_WORKER_THREADS)
+        .max_blocking_threads(BG_RUNTIME_MAX_BLOCKING_THREADS)
+        .thread_keep_alive(BG_RUNTIME_THREAD_KEEP_ALIVE)
         .thread_name("ratrix-tokio-bg")
         .enable_all()
         .build()
@@ -486,6 +493,12 @@ mod windows_resource;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bg_runtime_blocking_pool_constants_are_capped() {
+        assert_eq!(BG_RUNTIME_MAX_BLOCKING_THREADS, 6);
+        assert_eq!(BG_RUNTIME_THREAD_KEEP_ALIVE, Duration::from_secs(2));
+    }
 
     #[test]
     fn cli_version_flags_return_print_version_without_launching_gui() {

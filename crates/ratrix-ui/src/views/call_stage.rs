@@ -1,10 +1,15 @@
 //! Full-bleed `#000000` Call Stage, Live Telemetry HUD, and Call Control Strip (`SPEC.md` §4.4 & §5.4).
 
-use std::collections::HashSet;
+use std::{
+    cell::RefCell,
+    collections::{hash_map::DefaultHasher, HashMap, HashSet},
+    hash::{Hash, Hasher},
+    sync::{Arc, Weak},
+};
 
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent,
-    SharedString, Window,
+    div, prelude::*, px, relative, AnyElement, Context, FontWeight, MouseButton, MouseDownEvent,
+    SharedString, StyleRefinement, Window,
 };
 use ratrix_core::{mxid_localpart, AppState, LayoutMode, RoomItem};
 use ratrix_theme::{borders, palette, semantic, spacing, typography};
@@ -714,6 +719,281 @@ pub fn collect_room_call_participants(
             }
         })
         .collect()
+}
+
+/// Maximum number of per-room call participant slices retained in [`RoomCallParticipantsCache`].
+const ROOM_CALL_PARTICIPANTS_CACHE_MAX_ROOMS: usize = 256;
+
+/// Computes a deterministic, zero-allocation fingerprint over all state/RTC fields that can
+/// change `collect_room_call_participants` for any room.
+fn compute_call_participants_fingerprint(
+    state: &AppState,
+    rtc: &UiRtcState,
+    local_speaking: bool,
+    now_ms: u64,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    state.auth.user_id().hash(&mut h);
+    local_speaking.hash(&mut h);
+    std::mem::discriminant(&rtc.connection).hash(&mut h);
+    rtc.active_room_id.hash(&mut h);
+    rtc.mic_muted.hash(&mut h);
+    rtc.deafened.hash(&mut h);
+    rtc.active_screenshare.is_some().hash(&mut h);
+    rtc.local_screenshare_audio_active.hash(&mut h);
+    rtc.participants.len().hash(&mut h);
+    for (key, p) in &rtc.participants {
+        key.hash(&mut h);
+        p.participant_id.hash(&mut h);
+        p.user_id.hash(&mut h);
+        p.display_name.hash(&mut h);
+        p.is_speaking.hash(&mut h);
+        p.mic_muted_remotely.hash(&mut h);
+        p.voice_locally_muted().hash(&mut h);
+        p.voice_gain().to_bits().hash(&mut h);
+        p.has_screenshare_video.hash(&mut h);
+        p.screenshare_video_track_ids.hash(&mut h);
+        p.screenshare_video_subscribed.hash(&mut h);
+        p.has_screenshare_audio.hash(&mut h);
+        p.screenshare_audio_subscribed.hash(&mut h);
+        p.screenshare_audio_locally_muted().hash(&mut h);
+        p.screenshare_audio_gain().to_bits().hash(&mut h);
+        p.testing_mic.hash(&mut h);
+        if let Some(ref active_rid) = rtc.active_room_id {
+            state
+                .known_display_name_for_sender(active_rid, &p.participant_id)
+                .hash(&mut h);
+            state
+                .known_avatar_url_for_user(active_rid, &p.participant_id)
+                .hash(&mut h);
+        }
+    }
+    state.active_call_members.len().hash(&mut h);
+    for (rid, members) in &state.active_call_members {
+        rid.hash(&mut h);
+        for m in members {
+            if m.is_live_at(now_ms) {
+                m.user_id.hash(&mut h);
+                m.display_name.hash(&mut h);
+                m.avatar_url.hash(&mut h);
+                state
+                    .known_display_name_for_sender(rid, &m.user_id)
+                    .hash(&mut h);
+                state
+                    .known_avatar_url_for_user(rid, &m.user_id)
+                    .hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+/// Revision-keyed memoization cache for per-room `collect_room_call_participants` projections.
+///
+/// Rooms with no active signaling members and not hosting the active RTC call return an empty
+/// shared slice with zero allocations and zero map insertions.
+pub struct RoomCallParticipantsCache {
+    revision: u64,
+    hits: u64,
+    misses: u64,
+    last_fingerprint: Option<u64>,
+    last_state_weak: Weak<AppState>,
+    last_rtc_weak: Weak<UiRtcState>,
+    last_local_speaking: bool,
+    last_expiry_bucket: u64,
+    empty: Arc<[CallParticipantBadge]>,
+    by_room: HashMap<String, Arc<[CallParticipantBadge]>>,
+}
+
+impl Default for RoomCallParticipantsCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RoomCallParticipantsCache {
+    pub fn new() -> Self {
+        Self {
+            revision: 0,
+            hits: 0,
+            misses: 0,
+            last_fingerprint: None,
+            last_state_weak: Weak::new(),
+            last_rtc_weak: Weak::new(),
+            last_local_speaking: false,
+            last_expiry_bucket: 0,
+            empty: Arc::from([]),
+            by_room: HashMap::new(),
+        }
+    }
+
+    /// Monotonic revision incremented only when call participant inputs actually change.
+    #[inline]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    #[inline]
+    pub const fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    #[inline]
+    pub const fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    pub fn clear(&mut self) {
+        self.last_fingerprint = None;
+        self.last_state_weak = Weak::new();
+        self.last_rtc_weak = Weak::new();
+        self.last_local_speaking = false;
+        self.last_expiry_bucket = 0;
+        self.by_room.clear();
+    }
+
+    fn sync_revision_for_arc(
+        &mut self,
+        state: &Arc<AppState>,
+        rtc: &Arc<UiRtcState>,
+        local_speaking: bool,
+        now_ms: u64,
+    ) {
+        let expiry_bucket = if state.active_call_members.is_empty() {
+            0
+        } else {
+            now_ms / 1_000
+        };
+        if self.last_fingerprint.is_some()
+            && self.last_local_speaking == local_speaking
+            && self.last_expiry_bucket == expiry_bucket
+            && self.last_state_weak.strong_count() > 0
+            && self.last_rtc_weak.strong_count() > 0
+            && std::ptr::eq(self.last_state_weak.as_ptr(), Arc::as_ptr(state))
+            && std::ptr::eq(self.last_rtc_weak.as_ptr(), Arc::as_ptr(rtc))
+        {
+            return;
+        }
+        self.sync_revision(state, rtc, local_speaking, now_ms);
+        self.last_state_weak = Arc::downgrade(state);
+        self.last_rtc_weak = Arc::downgrade(rtc);
+        self.last_local_speaking = local_speaking;
+        self.last_expiry_bucket = expiry_bucket;
+    }
+
+    fn sync_revision(
+        &mut self,
+        state: &AppState,
+        rtc: &UiRtcState,
+        local_speaking: bool,
+        now_ms: u64,
+    ) {
+        let fp = compute_call_participants_fingerprint(state, rtc, local_speaking, now_ms);
+        if self.last_fingerprint != Some(fp) {
+            self.last_fingerprint = Some(fp);
+            self.revision = self.revision.wrapping_add(1);
+            self.by_room.clear();
+        }
+    }
+
+    /// Returns memoized participants for `room_id` using the O(1) `Weak` pointer fast path.
+    pub fn get_or_compute_for_arc(
+        &mut self,
+        room_id: &str,
+        state: &Arc<AppState>,
+        rtc: &Arc<UiRtcState>,
+        local_speaking: bool,
+        now_ms: u64,
+    ) -> Arc<[CallParticipantBadge]> {
+        self.sync_revision_for_arc(state, rtc, local_speaking, now_ms);
+        self.lookup_or_populate(room_id, state, rtc, local_speaking, now_ms)
+    }
+
+    /// Returns memoized participants for `room_id`, invalidating immediately when signaling,
+    /// RTC participants, speaking state, or profile metadata change.
+    pub fn get_or_compute(
+        &mut self,
+        room_id: &str,
+        state: &AppState,
+        rtc: &UiRtcState,
+        local_speaking: bool,
+        now_ms: u64,
+    ) -> Arc<[CallParticipantBadge]> {
+        self.sync_revision(state, rtc, local_speaking, now_ms);
+        self.lookup_or_populate(room_id, state, rtc, local_speaking, now_ms)
+    }
+
+    fn lookup_or_populate(
+        &mut self,
+        room_id: &str,
+        state: &AppState,
+        rtc: &UiRtcState,
+        local_speaking: bool,
+        now_ms: u64,
+    ) -> Arc<[CallParticipantBadge]> {
+        if room_id.trim().is_empty() {
+            self.hits += 1;
+            return Arc::clone(&self.empty);
+        }
+        let in_this_room_call =
+            rtc.connection.is_active() && rtc.active_room_id.as_deref() == Some(room_id);
+        let has_signaling_entry = state
+            .active_call_members
+            .get(room_id)
+            .is_some_and(|list| !list.is_empty());
+        if !in_this_room_call && !has_signaling_entry {
+            self.hits += 1;
+            return Arc::clone(&self.empty);
+        }
+        if let Some(cached) = self.by_room.get(room_id) {
+            self.hits += 1;
+            return Arc::clone(cached);
+        }
+        self.misses += 1;
+        let computed: Arc<[CallParticipantBadge]> =
+            collect_room_call_participants(room_id, state, rtc, local_speaking, now_ms).into();
+        if self.by_room.len() >= ROOM_CALL_PARTICIPANTS_CACHE_MAX_ROOMS {
+            self.by_room.clear();
+        }
+        self.by_room
+            .insert(room_id.to_owned(), Arc::clone(&computed));
+        computed
+    }
+}
+
+thread_local! {
+    static ROOM_CALL_PARTICIPANTS_CACHE: RefCell<RoomCallParticipantsCache> =
+        RefCell::new(RoomCallParticipantsCache::new());
+}
+
+/// Returns memoized call participants for `room_id` on the GPUI foreground thread.
+pub(crate) fn cached_room_call_participants(
+    room_id: &str,
+    state: &Arc<AppState>,
+    rtc: &Arc<UiRtcState>,
+    local_speaking: bool,
+    now_ms: u64,
+) -> Arc<[CallParticipantBadge]> {
+    ROOM_CALL_PARTICIPANTS_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .get_or_compute_for_arc(room_id, state, rtc, local_speaking, now_ms)
+    })
+}
+
+/// Releases any retained `Weak` state references and cached participant slices on logout/teardown.
+pub(crate) fn clear_room_call_participants_cache() {
+    ROOM_CALL_PARTICIPANTS_CACHE.with(|cache| {
+        cache.borrow_mut().clear();
+    });
+}
+
+/// Definite full-bleed layout style for `VideoViewport` when mounted via GPUI 0.3 `Entity::cached`.
+fn video_viewport_cached_style() -> StyleRefinement {
+    let mut style = StyleRefinement::default();
+    style.size.width = Some(relative(1.0).into());
+    style.size.height = Some(relative(1.0).into());
+    style
 }
 
 /// Computes the effective live participant count for `room_id`, merging MatrixRTC signaling and
@@ -1503,7 +1783,12 @@ pub fn render_call_stage(
                     }
                 }),
             )
-            .child(shell.video_viewport.clone())
+            .child(
+                shell
+                    .video_viewport
+                    .clone()
+                    .cached(video_viewport_cached_style()),
+            )
             .when(is_local_preview, |canvas| {
                 canvas
                     .on_mouse_down(
@@ -3896,5 +4181,97 @@ mod tests {
             }),
         );
         assert!(can_local_join_call_in_room(&app, &rtc, "!room:hs"));
+    }
+
+    #[test]
+    fn room_call_participants_cache_hits_on_unchanged_revision_and_invalidates_immediately() {
+        use std::sync::Arc;
+
+        use ratrix_core::{state::ActiveCallMember, AppState, AuthState, SessionMeta};
+
+        use super::RoomCallParticipantsCache;
+        use crate::rtc_bridge::{UiCallConnectionState, UiParticipantAudio, UiParticipantState};
+
+        let mut cache = RoomCallParticipantsCache::new();
+        let mut app = AppState::empty_logged_out();
+        app.auth = AuthState::LoggedIn(SessionMeta {
+            user_id: "@me:hs".to_owned(),
+            homeserver_url: "https://hs".to_owned(),
+            device_id: "DEVME".to_owned(),
+            cross_signing_ready: true,
+        });
+        app.active_call_members.insert(
+            "!voice:hs".to_owned(),
+            vec![ActiveCallMember {
+                user_id: "@alice:hs".to_owned(),
+                device_id: "DEVA".to_owned(),
+                display_name: Some("Alice".to_owned()),
+                avatar_url: None,
+                created_ts_ms: 10_000,
+                expires_ms: 60_000,
+            }],
+        );
+
+        let app_arc = Arc::new(app.clone());
+        let rtc_arc = Arc::new(UiRtcState::default());
+
+        // Empty room hits the zero-allocation fast path without missing.
+        let empty = cache.get_or_compute_for_arc("!quiet:hs", &app_arc, &rtc_arc, false, 15_000);
+        assert!(empty.is_empty());
+        assert_eq!(cache.misses(), 0);
+        assert_eq!(cache.hits(), 1);
+
+        // Active room computes once, then subsequent 60 Hz reads hit cache with same Arc.
+        let first = cache.get_or_compute_for_arc("!voice:hs", &app_arc, &rtc_arc, false, 15_000);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].display_name, "Alice");
+        assert_eq!(cache.misses(), 1);
+        let rev1 = cache.revision();
+
+        let second = cache.get_or_compute_for_arc("!voice:hs", &app_arc, &rtc_arc, false, 15_016);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.revision(), rev1);
+
+        // Adding a live SFU participant immediately invalidates and increments revision.
+        let mut rtc_joined = UiRtcState {
+            connection: UiCallConnectionState::Connected,
+            active_room_id: Some("!voice:hs".to_owned()),
+            ..Default::default()
+        };
+        rtc_joined.participants.insert(
+            "@bob:hs".to_owned(),
+            UiParticipantState {
+                participant_id: "@bob:hs".to_owned(),
+                user_id: "@bob:hs".to_owned(),
+                device_id: "DEVB".to_owned(),
+                display_name: "Bob".to_owned(),
+                audio: UiParticipantAudio::default(),
+                is_speaking: true,
+                mic_muted_remotely: false,
+                has_screenshare_video: false,
+                screenshare_video_track_ids: Vec::new(),
+                screenshare_video_subscribed: false,
+                has_screenshare_audio: false,
+                screenshare_audio_track_ids: Vec::new(),
+                screenshare_audio_subscribed: false,
+                e2ee_key_installed: true,
+                testing_mic: false,
+            },
+        );
+        let rtc_joined_arc = Arc::new(rtc_joined);
+        let third =
+            cache.get_or_compute_for_arc("!voice:hs", &app_arc, &rtc_joined_arc, false, 15_032);
+        assert!(cache.revision() > rev1);
+        assert_eq!(cache.misses(), 2);
+        // Local user + Bob (SFU) + Alice (signaling) = 3 participants.
+        assert_eq!(third.len(), 3);
+
+        // Toggling local_speaking invalidates immediately.
+        let rev_before_speak = cache.revision();
+        let fourth =
+            cache.get_or_compute_for_arc("!voice:hs", &app_arc, &rtc_joined_arc, true, 15_048);
+        assert!(cache.revision() > rev_before_speak);
+        assert!(fourth.iter().any(|p| p.is_local && p.is_speaking));
     }
 }

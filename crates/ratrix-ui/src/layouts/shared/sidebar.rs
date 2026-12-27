@@ -82,20 +82,21 @@ pub fn dedupe_dm_rooms_by_peer<'a>(
     };
 
     let mut out: Vec<&'a RoomItem> = Vec::new();
-    let mut best_index_by_peer: HashMap<&'a str, usize> = HashMap::new();
+    let mut best_index_by_peer: Option<HashMap<&'a str, usize>> = None;
 
     for room in rooms {
         if room.is_direct {
             if let Some(peer) = room.dm_peer_mxid.as_deref() {
                 let peer_key = peer.trim();
                 if !peer_key.is_empty() {
-                    if let Some(&idx) = best_index_by_peer.get(peer_key) {
+                    let map = best_index_by_peer.get_or_insert_with(HashMap::new);
+                    if let Some(&idx) = map.get(peer_key) {
                         if rank(room) > rank(out[idx]) {
                             out[idx] = room;
                         }
                         continue;
                     }
-                    best_index_by_peer.insert(peer_key, out.len());
+                    map.insert(peer_key, out.len());
                 }
             }
         }
@@ -116,7 +117,10 @@ pub fn sort_dm_rooms_three_tier<'a>(
     incoming_call: Option<&IncomingCallState>,
     active_call_counts: impl Fn(&str) -> usize,
 ) -> Vec<&'a RoomItem> {
-    let mut non_dms: Vec<&'a RoomItem> = Vec::new();
+    if !rooms.iter().any(|r| r.is_direct) {
+        return rooms;
+    }
+    let mut non_dms: Vec<&'a RoomItem> = Vec::with_capacity(rooms.len());
     let mut dms: Vec<&'a RoomItem> = Vec::new();
     for room in rooms {
         if room.is_direct {
@@ -126,9 +130,14 @@ pub fn sort_dm_rooms_three_tier<'a>(
         }
     }
 
-    dms.sort_by(|a, b| {
-        let tier_and_key =
-            |room: &&'a RoomItem| -> (u8, std::cmp::Reverse<u64>, std::cmp::Reverse<u32>, &'a str) {
+    if dms.len() > 1 {
+        dms.sort_by(|a, b| {
+            let tier_and_key = |room: &&'a RoomItem| -> (
+                u8,
+                std::cmp::Reverse<u64>,
+                std::cmp::Reverse<u32>,
+                &'a str,
+            ) {
                 if let Some(inc) = incoming_call.filter(|inc| inc.room_id == room.id) {
                     return (
                         0,
@@ -153,8 +162,9 @@ pub fn sort_dm_rooms_three_tier<'a>(
                     room.id.as_str(),
                 )
             };
-        tier_and_key(a).cmp(&tier_and_key(b))
-    });
+            tier_and_key(a).cmp(&tier_and_key(b))
+        });
+    }
 
     non_dms.extend(dms);
     non_dms

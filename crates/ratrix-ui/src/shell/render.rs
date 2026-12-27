@@ -11,7 +11,7 @@ use ratrix_theme::{palette, semantic, spacing, typography};
 
 use crate::{
     layouts::{
-        layout_a::render_layout_a,
+        layout_a::{clear_sidebar_room_list_cache, render_layout_a},
         layout_b::render_layout_b,
         layout_c::render_layout_c,
         shared::{
@@ -45,7 +45,8 @@ use crate::{
     },
     views::{
         call_stage::{
-            render_call_stage, render_local_preview_context_menu, render_remote_stream_context_menu,
+            clear_room_call_participants_cache, render_call_stage,
+            render_local_preview_context_menu, render_remote_stream_context_menu,
         },
         encoder_rack::render_encoder_rack_overlay,
         login_view::render_login_screen,
@@ -61,7 +62,15 @@ impl Render for RatrixShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.telemetry_slot.flush(&mut self.rtc_state);
         let is_logged_in = matches!(self.state.auth, AuthState::LoggedIn(_));
-        let layout_label = format!("Layout {}", self.state.layout.code());
+        if !is_logged_in {
+            clear_sidebar_room_list_cache();
+            clear_room_call_participants_cache();
+        }
+        let layout_label = match self.state.layout {
+            LayoutMode::LayoutA => "Layout A",
+            LayoutMode::LayoutB => "Layout B",
+            LayoutMode::LayoutC => "Layout C",
+        };
         let (sync_label, sync_color) = match self.state.sync {
             SyncLifecycle::Offline => ("Offline", mono_rgb(palette::TEXT_MUTED)),
             SyncLifecycle::Connecting => ("Connecting", semantic_rgb(semantic::WARN_FG)),
@@ -358,7 +367,7 @@ impl Render for RatrixShell {
                                         .font_family(typography::FONT_TABULAR_MONO)
                                         .text_size(px(typography::TEXT_XS))
                                         .text_color(mono_rgb(palette::TEXT_MUTED))
-                                        .child(SharedString::from(layout_label)),
+                                        .child(layout_label),
                                 )
                                 .child(
                                     div()

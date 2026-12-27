@@ -3,14 +3,21 @@
 //! Structure:
 //! `[Narrow Space Icon Rail (56px)] | [Room & Voice Tree + Bottom User Bar (240px)] | [Wide Main Chat Pane]`
 
-use std::collections::HashSet;
+use std::{
+    cell::RefCell,
+    collections::{hash_map::DefaultHasher, BTreeMap, HashMap, HashSet},
+    hash::{Hash, Hasher},
+    sync::{Arc, Weak},
+};
 
 use gpui::{
-    div, img, prelude::*, px, AnyElement, ClickEvent, Context, FontWeight, ImageSource,
-    MouseButton, MouseDownEvent, ObjectFit, SharedString, Window,
+    div, img, prelude::*, px, relative, AnyElement, ClickEvent, Context, Entity, EntityId,
+    FontWeight, ImageSource, MouseButton, MouseDownEvent, ObjectFit, SharedString, StyleRefinement,
+    WeakEntity, Window,
 };
 use ratrix_core::{
-    state::current_unix_ms, CoreCommand, RoomItem, RoomJoinRuleMode, RoomKind,
+    state::{current_unix_ms, IncomingCallState},
+    AppState, CoreCommand, DmPeerStatus, PendingInvite, RoomItem, RoomJoinRuleMode, RoomKind,
     RoomNotificationMode, SpaceChildPreview, SpaceItem, SYNTHETIC_DM_SPACE_ID,
 };
 use ratrix_theme::{palette, spacing, typography};
@@ -25,15 +32,358 @@ use crate::{
         render_sidebar_quick_switcher_trigger, render_sidebar_section, sort_dm_rooms_three_tier,
         CallUiVisibility,
     },
+    rtc_bridge::UiRtcState,
     shell::RatrixShell,
     style::{mono_avatar_tile, mono_cta_button, mono_ghost_button, mono_rgb, mono_toggle_button},
     timeline_state::derive_monogram_initials,
-    views::call_stage::{collect_room_call_participants, CallParticipantBadge},
+    views::call_stage::{
+        cached_room_call_participants, clear_room_call_participants_cache, CallParticipantBadge,
+    },
 };
+
+/// Computes a deterministic, zero-allocation content fingerprint covering every input that
+/// affects `ordered_rooms_for_space`, `dedupe_dm_rooms_by_peer`, and `sort_dm_rooms_three_tier`.
+#[allow(clippy::too_many_arguments)]
+fn compute_sidebar_room_list_fingerprint(
+    active_space_id: &str,
+    active_space: Option<&SpaceItem>,
+    is_dm_view: bool,
+    rooms: &[RoomItem],
+    pending_invites: &[PendingInvite],
+    dm_peer_statuses: &BTreeMap<String, DmPeerStatus>,
+    incoming_call: Option<&IncomingCallState>,
+    call_active: bool,
+    active_call_room_id: Option<&str>,
+    active_call_count: &impl Fn(&str) -> usize,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    active_space_id.hash(&mut h);
+    is_dm_view.hash(&mut h);
+    if let Some(space) = active_space {
+        space.id.hash(&mut h);
+        space.is_synthetic_dm_bucket.hash(&mut h);
+        space.child_room_ids.len().hash(&mut h);
+        for child_id in &space.child_room_ids {
+            child_id.hash(&mut h);
+        }
+    } else {
+        0_u8.hash(&mut h);
+    }
+    rooms.len().hash(&mut h);
+    for room in rooms {
+        room.id.hash(&mut h);
+        room.space_id.hash(&mut h);
+        room.is_direct.hash(&mut h);
+        room.dm_peer_mxid.hash(&mut h);
+        room.is_invited.hash(&mut h);
+        room.unread_count.hash(&mut h);
+        room.last_activity_ts.hash(&mut h);
+        room.active_participants.hash(&mut h);
+        active_call_count(&room.id).hash(&mut h);
+    }
+    pending_invites.len().hash(&mut h);
+    for inv in pending_invites {
+        inv.room_id.hash(&mut h);
+    }
+    dm_peer_statuses.len().hash(&mut h);
+    for (rid, status) in dm_peer_statuses {
+        rid.hash(&mut h);
+        std::mem::discriminant(status).hash(&mut h);
+    }
+    if let Some(inc) = incoming_call {
+        1_u8.hash(&mut h);
+        inc.room_id.hash(&mut h);
+        inc.received_ts_ms.hash(&mut h);
+    } else {
+        0_u8.hash(&mut h);
+    }
+    call_active.hash(&mut h);
+    active_call_room_id.hash(&mut h);
+    h.finish()
+}
+
+/// Revision-keyed memoization cache for the sidebar room list pipeline
+/// (`ordered_rooms_for_space` -> `dedupe_dm_rooms_by_peer` -> `sort_dm_rooms_three_tier`).
+///
+/// Stores indices into `state.rooms` inside an `Arc<[usize]>` so 60 Hz video frames perform
+/// O(1) ABA-safe `Weak` pointer checks with zero `Vec` allocations and zero re-sorting.
+#[derive(Default)]
+pub struct SidebarRoomListCache {
+    revision: u64,
+    hits: u64,
+    misses: u64,
+    last_fingerprint: Option<u64>,
+    last_state_weak: Weak<AppState>,
+    last_rtc_weak: Weak<UiRtcState>,
+    last_expiry_bucket: u64,
+    cached_indices: Arc<[usize]>,
+}
+
+impl SidebarRoomListCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Monotonic revision incremented only when the cached room ordering is recomputed.
+    #[inline]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    #[inline]
+    pub const fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    #[inline]
+    pub const fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    pub fn clear(&mut self) {
+        self.last_fingerprint = None;
+        self.last_state_weak = Weak::new();
+        self.last_rtc_weak = Weak::new();
+        self.last_expiry_bucket = 0;
+        self.cached_indices = Arc::from([]);
+    }
+
+    /// Resolves memoized indices into `state.rooms` using an O(1) ABA-safe `Weak` pointer
+    /// fast-path before falling back to a zero-allocation content fingerprint check.
+    pub fn resolve_indices_for_arc(
+        &mut self,
+        state: &Arc<AppState>,
+        rtc: &Arc<UiRtcState>,
+        active_space_id: &str,
+        is_dm_view: bool,
+        now_ms: u64,
+    ) -> Arc<[usize]> {
+        let expiry_bucket = if state.active_call_members.is_empty() {
+            0
+        } else {
+            now_ms / 1_000
+        };
+        if self.last_fingerprint.is_some()
+            && self.last_expiry_bucket == expiry_bucket
+            && self.last_state_weak.strong_count() > 0
+            && self.last_rtc_weak.strong_count() > 0
+            && std::ptr::eq(self.last_state_weak.as_ptr(), Arc::as_ptr(state))
+            && std::ptr::eq(self.last_rtc_weak.as_ptr(), Arc::as_ptr(rtc))
+        {
+            self.hits += 1;
+            return Arc::clone(&self.cached_indices);
+        }
+
+        let call_active = rtc.connection.is_active();
+        let active_call_room_id = rtc.active_room_id.as_deref();
+        let indices = self.resolve_indices(
+            active_space_id,
+            state.active_space(),
+            is_dm_view,
+            &state.rooms,
+            &state.pending_invites,
+            &state.dm_peer_statuses,
+            state.incoming_call.as_ref(),
+            call_active,
+            active_call_room_id,
+            |rid| {
+                let live = state.active_call_member_count_at(rid, now_ms);
+                if call_active && active_call_room_id == Some(rid) {
+                    live.max(1)
+                } else {
+                    live
+                }
+            },
+        );
+        self.last_state_weak = Arc::downgrade(state);
+        self.last_rtc_weak = Arc::downgrade(rtc);
+        self.last_expiry_bucket = expiry_bucket;
+        indices
+    }
+
+    /// Resolves memoized indices into `rooms`, recomputing only when the deterministic
+    /// content fingerprint changes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_indices(
+        &mut self,
+        active_space_id: &str,
+        active_space: Option<&SpaceItem>,
+        is_dm_view: bool,
+        rooms: &[RoomItem],
+        pending_invites: &[PendingInvite],
+        dm_peer_statuses: &BTreeMap<String, DmPeerStatus>,
+        incoming_call: Option<&IncomingCallState>,
+        call_active: bool,
+        active_call_room_id: Option<&str>,
+        active_call_count: impl Fn(&str) -> usize,
+    ) -> Arc<[usize]> {
+        let fingerprint = compute_sidebar_room_list_fingerprint(
+            active_space_id,
+            active_space,
+            is_dm_view,
+            rooms,
+            pending_invites,
+            dm_peer_statuses,
+            incoming_call,
+            call_active,
+            active_call_room_id,
+            &active_call_count,
+        );
+        if self.last_fingerprint == Some(fingerprint) {
+            self.hits += 1;
+            return Arc::clone(&self.cached_indices);
+        }
+
+        self.misses += 1;
+        self.revision = self.revision.wrapping_add(1);
+        self.last_fingerprint = Some(fingerprint);
+
+        let pending_invite_ids: HashSet<&str> = pending_invites
+            .iter()
+            .map(|inv| inv.room_id.as_str())
+            .collect();
+        let ordered = sort_dm_rooms_three_tier(
+            dedupe_dm_rooms_by_peer(
+                ordered_rooms_for_space(active_space_id, active_space, rooms, is_dm_view)
+                    .into_iter()
+                    .filter(|r| !(r.is_invited && pending_invite_ids.contains(r.id.as_str()))),
+                dm_peer_statuses,
+            ),
+            incoming_call,
+            &active_call_count,
+        );
+        let base_ptr = rooms.as_ptr() as usize;
+        let stride = std::mem::size_of::<RoomItem>();
+        let indices: Vec<usize> = ordered
+            .into_iter()
+            .filter_map(|room| {
+                let ptr = (room as *const RoomItem) as usize;
+                if stride > 0 && ptr >= base_ptr {
+                    let idx = (ptr - base_ptr) / stride;
+                    if idx < rooms.len() {
+                        return Some(idx);
+                    }
+                }
+                rooms.iter().position(|r| r.id == room.id)
+            })
+            .collect();
+        self.cached_indices = Arc::from(indices);
+        Arc::clone(&self.cached_indices)
+    }
+}
+
+/// Cached GPUI 0.3 view wrapping Layout A's non-focused Space Rail + Room Tree + Bottom User Bar.
+///
+/// Subscribes to `RatrixShell` via `cx.observe` so `VideoViewport` 60 Hz `cx.notify()` ticks
+/// never dirty or rebuild this subtree.
+struct CachedLayoutASidebar {
+    shell: WeakEntity<RatrixShell>,
+}
+
+impl gpui::Render for CachedLayoutASidebar {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(shell) = self.shell.upgrade() else {
+            return div().into_any_element();
+        };
+        shell.update(cx, |shell, shell_cx| {
+            render_layout_a_sidebar_contents(shell, shell_cx)
+        })
+    }
+}
+
+fn layout_a_sidebar_cached_style() -> StyleRefinement {
+    let mut style = StyleRefinement {
+        flex_shrink: Some(0.0),
+        ..Default::default()
+    };
+    style.size.width = Some(px(spacing::SPACE_RAIL_WIDTH + spacing::ROOM_TREE_WIDTH).into());
+    style.size.height = Some(relative(1.0).into());
+    style
+}
+
+thread_local! {
+    static SIDEBAR_ROOM_LIST_CACHE: RefCell<SidebarRoomListCache> =
+        RefCell::new(SidebarRoomListCache::new());
+    static LAYOUT_A_CACHED_SIDEBARS: RefCell<HashMap<EntityId, Entity<CachedLayoutASidebar>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Returns memoized room indices for the active Space sidebar on the GPUI foreground thread.
+pub(crate) fn cached_sidebar_room_indices(
+    state: &Arc<AppState>,
+    rtc: &Arc<UiRtcState>,
+    active_space_id: &str,
+    is_dm_view: bool,
+    now_ms: u64,
+) -> Arc<[usize]> {
+    SIDEBAR_ROOM_LIST_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .resolve_indices_for_arc(state, rtc, active_space_id, is_dm_view, now_ms)
+    })
+}
+
+/// Releases any retained `Weak` state references and cached indices on logout or shell teardown.
+pub(crate) fn clear_sidebar_room_list_cache() {
+    SIDEBAR_ROOM_LIST_CACHE.with(|cache| {
+        cache.borrow_mut().clear();
+    });
+}
+
+fn get_or_create_layout_a_sidebar(cx: &mut Context<RatrixShell>) -> Entity<CachedLayoutASidebar> {
+    let shell_id = cx.entity_id();
+    if let Some(existing) =
+        LAYOUT_A_CACHED_SIDEBARS.with(|map| map.borrow().get(&shell_id).cloned())
+    {
+        return existing;
+    }
+    let shell_entity = cx.entity();
+    let shell_weak = shell_entity.downgrade();
+    let sidebar = cx.new(move |sidebar_cx| {
+        sidebar_cx
+            .observe(&shell_entity, |_, _, cx| {
+                cx.notify();
+            })
+            .detach();
+        CachedLayoutASidebar { shell: shell_weak }
+    });
+    LAYOUT_A_CACHED_SIDEBARS.with(|map| {
+        map.borrow_mut().insert(shell_id, sidebar.clone());
+    });
+    cx.on_release(move |_, _| {
+        LAYOUT_A_CACHED_SIDEBARS.with(|map| {
+            map.borrow_mut().remove(&shell_id);
+        });
+        clear_sidebar_room_list_cache();
+        clear_room_call_participants_cache();
+    })
+    .detach();
+    sidebar
+}
 
 pub fn render_layout_a(
     shell: &mut RatrixShell,
     window: &Window,
+    cx: &mut Context<RatrixShell>,
+) -> AnyElement {
+    let cached_sidebar = get_or_create_layout_a_sidebar(cx);
+    // Keep main chat pane (and focused composer input) uncached so GPUI focus/IME nodes stay intact.
+    let main_chat_pane = render_room_chat_pane(shell, false, window, cx);
+
+    div()
+        .flex()
+        .flex_row()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .w_full()
+        .child(cached_sidebar.cached(layout_a_sidebar_cached_style()))
+        .child(main_chat_pane)
+        .into_any_element()
+}
+
+fn render_layout_a_sidebar_contents(
+    shell: &mut RatrixShell,
     cx: &mut Context<RatrixShell>,
 ) -> AnyElement {
     let state = shell.state_arc();
@@ -240,34 +590,11 @@ pub fn render_layout_a(
     let pending_invites_section =
         render_pending_invites_section(&state.pending_invites, "layout-a", cx);
 
-    let pending_invite_ids: HashSet<&str> = state
-        .pending_invites
+    let cached_indices =
+        cached_sidebar_room_indices(&state, &rtc, &active_space_id, is_dm_view, now_ms);
+    let active_space_rooms = cached_indices
         .iter()
-        .map(|inv| inv.room_id.as_str())
-        .collect();
-    let active_space_rooms = sort_dm_rooms_three_tier(
-        dedupe_dm_rooms_by_peer(
-            ordered_rooms_for_space(
-                &active_space_id,
-                state.active_space(),
-                &state.rooms,
-                is_dm_view,
-            )
-            .into_iter()
-            .filter(|r| !(r.is_invited && pending_invite_ids.contains(r.id.as_str()))),
-            &state.dm_peer_statuses,
-        ),
-        state.incoming_call.as_ref(),
-        |rid| {
-            let live = state.active_call_member_count_at(rid, now_ms);
-            if call_active && active_call_room_id.as_deref() == Some(rid) {
-                live.max(1)
-            } else {
-                live
-            }
-        },
-    )
-    .into_iter();
+        .filter_map(|&idx| state.rooms.get(idx));
 
     let unjoined_previews = state.unjoined_rooms_for_space(&active_space_id);
     let section_specs = partition_sidebar_sections_with_unjoined(
@@ -305,7 +632,7 @@ pub fn render_layout_a(
                                 room.is_invited,
                                 state.room_draft_for(&room.id),
                             );
-                            let participants = collect_room_call_participants(
+                            let participants = cached_room_call_participants(
                                 &room.id,
                                 &state,
                                 &rtc,
@@ -399,15 +726,11 @@ pub fn render_layout_a(
     );
     let bottom_bar = render_bottom_user_bar(shell, "layout-a", call_vis, cx);
     let quick_switcher_open = shell.is_quick_jump_open();
-    let main_chat_pane = render_room_chat_pane(shell, false, window, cx);
 
     div()
         .flex()
         .flex_row()
-        .flex_1()
-        .min_w_0()
-        .min_h_0()
-        .w_full()
+        .size_full()
         // Pane 1: Narrow Space Rail (non-scrolling outer shell with dedicated inner scrollable Space list)
         .child(
             div()
@@ -528,8 +851,6 @@ pub fn render_layout_a(
                 )
                 .child(bottom_bar),
         )
-        // Pane 3: Wide Main Chat / Room Pane
-        .child(main_chat_pane)
         .into_any_element()
 }
 
@@ -1667,5 +1988,182 @@ mod tests {
             "Ratrix"
         );
         assert_eq!(resolve_sidebar_space_title("", None), "Spaces");
+    }
+
+    #[test]
+    fn sidebar_room_list_cache_hits_on_unchanged_revision_and_invalidates_on_dm_changes() {
+        use std::{collections::BTreeMap, sync::Arc};
+
+        use ratrix_core::{
+            state::{ActiveCallMember, CallNotificationType, IncomingCallState},
+            AppState, DmPeerStatus,
+        };
+
+        use super::SidebarRoomListCache;
+        use crate::rtc_bridge::{UiCallConnectionState, UiRtcState};
+
+        let mut cache = SidebarRoomListCache::new();
+        let mut state = AppState::empty_logged_out();
+        let dm_space = make_space(SYNTHETIC_DM_SPACE_ID, "DIRECT & UNGROUPED", "DM", true);
+        state.spaces = Arc::new(vec![dm_space]);
+        state.active_space_id = SYNTHETIC_DM_SPACE_ID.to_owned();
+
+        let mut dm_alice = make_room("Alice", RoomKind::Text, true, false);
+        dm_alice.id = "!dm-alice:hs".to_owned();
+        dm_alice.space_id = SYNTHETIC_DM_SPACE_ID.to_owned();
+        dm_alice.dm_peer_mxid = Some("@alice:hs".to_owned());
+        dm_alice.last_activity_ts = Some(1_000);
+
+        let mut dm_bob = make_room("Bob", RoomKind::Text, true, false);
+        dm_bob.id = "!dm-bob:hs".to_owned();
+        dm_bob.space_id = SYNTHETIC_DM_SPACE_ID.to_owned();
+        dm_bob.dm_peer_mxid = Some("@bob:hs".to_owned());
+        dm_bob.last_activity_ts = Some(2_000);
+
+        // Duplicate invited DM for Bob should be deduped in favor of joined dm_bob.
+        let mut dm_bob_dup = make_room("Bob (dup)", RoomKind::Text, true, true);
+        dm_bob_dup.id = "!dm-bob-dup:hs".to_owned();
+        dm_bob_dup.space_id = SYNTHETIC_DM_SPACE_ID.to_owned();
+        dm_bob_dup.dm_peer_mxid = Some("@bob:hs".to_owned());
+
+        state.rooms = Arc::new(vec![dm_alice, dm_bob, dm_bob_dup]);
+        state.dm_peer_statuses = BTreeMap::from([
+            ("!dm-alice:hs".to_owned(), DmPeerStatus::Joined),
+            ("!dm-bob:hs".to_owned(), DmPeerStatus::Joined),
+        ]);
+
+        let state_arc = Arc::new(state.clone());
+        let rtc_arc = Arc::new(UiRtcState::default());
+
+        // First call computes & caches: Bob (ts=2000) before Alice (ts=1000), dup removed.
+        let idx1 =
+            cache.resolve_indices_for_arc(&state_arc, &rtc_arc, SYNTHETIC_DM_SPACE_ID, true, 5_000);
+        let ids1: Vec<&str> = idx1
+            .iter()
+            .map(|&i| state_arc.rooms[i].id.as_str())
+            .collect();
+        assert_eq!(ids1, vec!["!dm-bob:hs", "!dm-alice:hs"]);
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 0);
+        let rev1 = cache.revision();
+
+        // Repeated 60 Hz calls with identical Arcs hit the O(1) fast path.
+        let idx2 =
+            cache.resolve_indices_for_arc(&state_arc, &rtc_arc, SYNTHETIC_DM_SPACE_ID, true, 5_016);
+        assert!(Arc::ptr_eq(&idx1, &idx2));
+        assert_eq!(cache.misses(), 1);
+        assert_eq!(cache.hits(), 1);
+        assert_eq!(cache.revision(), rev1);
+
+        // 1. Incoming ring on Alice immediately invalidates and promotes Alice to Tier 0.
+        let mut state_ring = state.clone();
+        state_ring.incoming_call = Some(IncomingCallState {
+            event_id: "$ring-evt:hs".to_owned(),
+            room_id: "!dm-alice:hs".to_owned(),
+            room_name: "Alice".to_owned(),
+            is_direct: true,
+            caller_user_id: "@alice:hs".to_owned(),
+            caller_display_name: "Alice".to_owned(),
+            notification_type: CallNotificationType::Ring,
+            received_ts_ms: 6_000,
+            expires_at_ms: 66_000,
+            silenced: false,
+        });
+        let state_ring_arc = Arc::new(state_ring);
+        let idx_ring = cache.resolve_indices_for_arc(
+            &state_ring_arc,
+            &rtc_arc,
+            SYNTHETIC_DM_SPACE_ID,
+            true,
+            6_000,
+        );
+        let ids_ring: Vec<&str> = idx_ring
+            .iter()
+            .map(|&i| state_ring_arc.rooms[i].id.as_str())
+            .collect();
+        assert_eq!(ids_ring, vec!["!dm-alice:hs", "!dm-bob:hs"]);
+        assert_eq!(cache.misses(), 2);
+        assert!(cache.revision() > rev1);
+
+        // 2. Updating last_activity_ts on Alice (without ring) invalidates and re-sorts.
+        let mut state_ts = state.clone();
+        Arc::make_mut(&mut state_ts.rooms)[0].last_activity_ts = Some(9_000);
+        let state_ts_arc = Arc::new(state_ts);
+        let rev_before_ts = cache.revision();
+        let idx_ts = cache.resolve_indices_for_arc(
+            &state_ts_arc,
+            &rtc_arc,
+            SYNTHETIC_DM_SPACE_ID,
+            true,
+            7_000,
+        );
+        let ids_ts: Vec<&str> = idx_ts
+            .iter()
+            .map(|&i| state_ts_arc.rooms[i].id.as_str())
+            .collect();
+        assert_eq!(ids_ts, vec!["!dm-alice:hs", "!dm-bob:hs"]);
+        assert!(cache.revision() > rev_before_ts);
+
+        // 3. Adding a new room invalidates immediately.
+        let mut state_added = state.clone();
+        let mut dm_carol = make_room("Carol", RoomKind::Text, true, false);
+        dm_carol.id = "!dm-carol:hs".to_owned();
+        dm_carol.space_id = SYNTHETIC_DM_SPACE_ID.to_owned();
+        dm_carol.dm_peer_mxid = Some("@carol:hs".to_owned());
+        dm_carol.last_activity_ts = Some(5_000);
+        Arc::make_mut(&mut state_added.rooms).push(dm_carol);
+        let state_added_arc = Arc::new(state_added);
+        let rev_before_add = cache.revision();
+        let idx_added = cache.resolve_indices_for_arc(
+            &state_added_arc,
+            &rtc_arc,
+            SYNTHETIC_DM_SPACE_ID,
+            true,
+            8_000,
+        );
+        let ids_added: Vec<&str> = idx_added
+            .iter()
+            .map(|&i| state_added_arc.rooms[i].id.as_str())
+            .collect();
+        assert_eq!(
+            ids_added,
+            vec!["!dm-carol:hs", "!dm-bob:hs", "!dm-alice:hs"]
+        );
+        assert!(cache.revision() > rev_before_add);
+
+        // 4. Active call participants on Alice promote Alice to Tier 1 and invalidate.
+        let mut state_call = state.clone();
+        state_call.active_call_members.insert(
+            "!dm-alice:hs".to_owned(),
+            vec![ActiveCallMember {
+                user_id: "@alice:hs".to_owned(),
+                device_id: "DEV1".to_owned(),
+                display_name: Some("Alice".to_owned()),
+                avatar_url: None,
+                created_ts_ms: 8_500,
+                expires_ms: 60_000,
+            }],
+        );
+        let state_call_arc = Arc::new(state_call);
+        let rtc_active = UiRtcState {
+            connection: UiCallConnectionState::Connected,
+            active_room_id: Some("!dm-alice:hs".to_owned()),
+            ..Default::default()
+        };
+        let rtc_active_arc = Arc::new(rtc_active);
+        let rev_before_call = cache.revision();
+        let idx_call = cache.resolve_indices_for_arc(
+            &state_call_arc,
+            &rtc_active_arc,
+            SYNTHETIC_DM_SPACE_ID,
+            true,
+            9_000,
+        );
+        let ids_call: Vec<&str> = idx_call
+            .iter()
+            .map(|&i| state_call_arc.rooms[i].id.as_str())
+            .collect();
+        assert_eq!(ids_call, vec!["!dm-alice:hs", "!dm-bob:hs"]);
+        assert!(cache.revision() > rev_before_call);
     }
 }

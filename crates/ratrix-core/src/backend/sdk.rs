@@ -499,6 +499,192 @@ impl UtdRetryTracker {
     }
 }
 
+/// Maximum number of concurrent per-room entries tracked by an in-flight sync coalescer.
+const MAX_IN_FLIGHT_ROOM_TASKS: usize = 256;
+
+/// Bounded per-room in-flight deduplication set with RAII remove-on-drop guards.
+///
+/// Prevents rapid sync event bursts from spawning redundant duplicate SQLite/network queries
+/// against `matrix-sdk-sqlite`'s deadpool for the same room.
+#[derive(Default, Clone)]
+struct InFlightRoomSet {
+    in_flight: Arc<StdMutex<HashSet<OwnedRoomId>>>,
+}
+
+impl InFlightRoomSet {
+    fn try_acquire(&self, room_id: OwnedRoomId) -> Option<InFlightRoomGuard> {
+        let mut guard = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.contains(&room_id) || guard.len() >= MAX_IN_FLIGHT_ROOM_TASKS {
+            return None;
+        }
+        guard.insert(room_id.clone());
+        Some(InFlightRoomGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            room_id,
+        })
+    }
+
+    fn clear(&self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+}
+
+/// RAII guard that removes `room_id` from [`InFlightRoomSet`] on drop (even on early return,
+/// error, or task cancellation/panic).
+struct InFlightRoomGuard {
+    in_flight: Arc<StdMutex<HashSet<OwnedRoomId>>>,
+    room_id: OwnedRoomId,
+}
+
+impl Drop for InFlightRoomGuard {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.room_id);
+    }
+}
+
+type SingleflightTx<T> = watch::Sender<Option<Result<T, BackendError>>>;
+type SingleflightRx<T> = watch::Receiver<Option<Result<T, BackendError>>>;
+
+/// Bounded per-room singleflight coalescer for request/response queries (`fetch_room_members`,
+/// `fetch_pinned_messages`, `fetch_space_settings`).
+///
+/// Concurrent callers for the same `OwnedRoomId` await the leader's result instead of issuing
+/// duplicate SQLite/network queries. An RAII guard guarantees slot release on early return,
+/// error, or cancellation.
+struct InFlightRoomSingleflight<T: Clone + Send + Sync + 'static> {
+    in_flight: Arc<StdMutex<HashMap<OwnedRoomId, SingleflightTx<T>>>>,
+}
+
+impl<T: Clone + Send + Sync + 'static> Default for InFlightRoomSingleflight<T> {
+    fn default() -> Self {
+        Self {
+            in_flight: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> Clone for InFlightRoomSingleflight<T> {
+    fn clone(&self) -> Self {
+        Self {
+            in_flight: Arc::clone(&self.in_flight),
+        }
+    }
+}
+
+enum SingleflightSlot<T: Clone + Send + Sync + 'static> {
+    Leader(InFlightSingleflightGuard<T>),
+    Follower(SingleflightRx<T>),
+}
+
+struct InFlightSingleflightGuard<T: Clone + Send + Sync + 'static> {
+    in_flight: Arc<StdMutex<HashMap<OwnedRoomId, SingleflightTx<T>>>>,
+    room_id: OwnedRoomId,
+    tx: Option<SingleflightTx<T>>,
+    registered: bool,
+}
+
+impl<T: Clone + Send + Sync + 'static> InFlightSingleflightGuard<T> {
+    fn finish(mut self, result: Result<T, BackendError>) -> Result<T, BackendError> {
+        if self.registered {
+            self.in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&self.room_id);
+            self.registered = false;
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result.clone()));
+        }
+        result
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> Drop for InFlightSingleflightGuard<T> {
+    fn drop(&mut self) {
+        if self.registered {
+            self.in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&self.room_id);
+            self.registered = false;
+        }
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> InFlightRoomSingleflight<T> {
+    fn acquire(&self, room_id: OwnedRoomId) -> SingleflightSlot<T> {
+        let mut guard = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing_tx) = guard.get(&room_id) {
+            return SingleflightSlot::Follower(existing_tx.subscribe());
+        }
+        let (tx, _rx) = watch::channel(None);
+        let registered = if guard.len() < MAX_IN_FLIGHT_ROOM_TASKS {
+            guard.insert(room_id.clone(), tx.clone());
+            true
+        } else {
+            false
+        };
+        SingleflightSlot::Leader(InFlightSingleflightGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            room_id,
+            tx: Some(tx),
+            registered,
+        })
+    }
+
+    async fn run<F, Fut>(&self, room_id: OwnedRoomId, work: F) -> Result<T, BackendError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, BackendError>>,
+    {
+        match self.acquire(room_id) {
+            SingleflightSlot::Leader(guard) => {
+                let res = work().await;
+                guard.finish(res)
+            }
+            SingleflightSlot::Follower(mut rx) => loop {
+                if let Some(res) = rx.borrow().clone() {
+                    return res;
+                }
+                if rx.changed().await.is_err() {
+                    return Err(BackendError::Protocol(
+                        "in-flight room request cancelled".to_owned(),
+                    ));
+                }
+            },
+        }
+    }
+
+    fn clear(&self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+}
+
 #[derive(Default)]
 struct SdkRuntimeMaps {
     ver_requests: HashMap<String, VerificationRequest>,
@@ -531,6 +717,10 @@ struct SdkRuntimeMaps {
     /// Optimistic 1:1 DM metadata bridging `start_direct_message` / direct `accept_invite`
     /// until `m.direct` echoes back into `room.is_direct()`.
     pending_direct_rooms: HashMap<String, PendingDirectRoomMeta>,
+    /// Coalesces redundant sync-triggered `build_room_members_snapshot_no_sync` spawns per room.
+    in_flight_room_members_no_sync: InFlightRoomSet,
+    /// Coalesces redundant sync-triggered `build_space_settings_snapshot` spawns per space.
+    in_flight_space_settings_sync: InFlightRoomSet,
     /// Bounded proof map `(room_id, peer_mxid) -> observed_at` for peers proven joined via invite
     /// acceptance or live message while `m.room.member` state lags.
     observed_dm_peer_joined: HashMap<(String, String), Instant>,
@@ -1067,6 +1257,8 @@ impl ActiveSdkSession {
         let _ = self.sync_shutdown_tx.send(true);
         {
             let mut guard = lock_maps(&self.maps);
+            guard.in_flight_room_members_no_sync.clear();
+            guard.in_flight_space_settings_sync.clear();
             for handle in guard.watcher_aborts.drain(..) {
                 handle.abort();
             }
@@ -1091,6 +1283,8 @@ impl Drop for ActiveSdkSession {
             join.abort();
         }
         let mut guard = lock_maps(&self.maps);
+        guard.in_flight_room_members_no_sync.clear();
+        guard.in_flight_space_settings_sync.clear();
         for handle in guard.watcher_aborts.drain(..) {
             handle.abort();
         }
@@ -1105,6 +1299,17 @@ pub struct MatrixSdkBackend {
     pending_oauth: Arc<RwLock<Option<PendingOAuthState>>>,
     oauth_generation: Arc<AtomicU64>,
     typing_debounce: Arc<StdMutex<HashMap<String, (bool, Instant)>>>,
+    in_flight_fetch_room_members: InFlightRoomSingleflight<RoomMembersSnapshot>,
+    in_flight_fetch_pinned_messages: InFlightRoomSingleflight<RoomPinnedSnapshot>,
+    in_flight_fetch_space_settings: InFlightRoomSingleflight<SpaceSettingsSnapshot>,
+}
+
+impl MatrixSdkBackend {
+    fn clear_in_flight_coalescers(&self) {
+        self.in_flight_fetch_room_members.clear();
+        self.in_flight_fetch_pinned_messages.clear();
+        self.in_flight_fetch_space_settings.clear();
+    }
 }
 
 fn map_sdk_recovery_state(state: SdkRecoveryState) -> RecoveryState {
@@ -1969,6 +2174,7 @@ impl MatrixSdkBackend {
     }
 
     async fn stop_existing_session(&self) {
+        self.clear_in_flight_coalescers();
         let prev = {
             let mut guard = self.active.write().await;
             guard.take()
@@ -2498,6 +2704,7 @@ impl MatrixBackend for MatrixSdkBackend {
 
     async fn logout(&self) -> Result<(), BackendError> {
         let _ = self.cancel_oauth_login().await;
+        self.clear_in_flight_coalescers();
         self.typing_debounce
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2537,6 +2744,7 @@ impl MatrixBackend for MatrixSdkBackend {
     }
 
     async fn shutdown(&self) -> Result<(), BackendError> {
+        self.clear_in_flight_coalescers();
         self.typing_debounce
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2902,17 +3110,21 @@ impl MatrixBackend for MatrixSdkBackend {
                 "invalid space_id for Space settings".to_owned(),
             ));
         }
-        self.with_client(|client, maps, _evt_tx, _hs| async move {
-            let parsed = RoomId::parse(&space_id_owned).map_err(|e| {
-                BackendError::InvalidInput(format!("invalid space_id `{space_id_owned}`: {e}"))
-            })?;
-            let space_room = client
-                .get_room(&parsed)
-                .filter(|r| r.state() == RoomState::Joined && r.is_space())
-                .ok_or_else(|| BackendError::RoomNotFound(space_id_owned.clone()))?;
-            Ok(build_space_settings_snapshot(&client, &maps, &space_room).await)
-        })
-        .await
+        let parsed = RoomId::parse(&space_id_owned).map_err(|e| {
+            BackendError::InvalidInput(format!("invalid space_id `{space_id_owned}`: {e}"))
+        })?;
+        self.in_flight_fetch_space_settings
+            .run(parsed.clone(), || async move {
+                self.with_client(|client, maps, _evt_tx, _hs| async move {
+                    let space_room = client
+                        .get_room(&parsed)
+                        .filter(|r| r.state() == RoomState::Joined && r.is_space())
+                        .ok_or_else(|| BackendError::RoomNotFound(space_id_owned.clone()))?;
+                    Ok(build_space_settings_snapshot(&client, &maps, &space_room).await)
+                })
+                .await
+            })
+            .await
     }
 
     async fn update_space_avatar(
@@ -4063,16 +4275,20 @@ impl MatrixBackend for MatrixSdkBackend {
                 "room_id cannot be empty".to_owned(),
             ));
         }
-        self.with_client(|client, _maps, _evt_tx, _hs| async move {
-            let parsed = RoomId::parse(&room_id_owned).map_err(|e| {
-                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
-            })?;
-            let room = client
-                .get_room(&parsed)
-                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
-            build_room_members_snapshot(&client, &room).await
-        })
-        .await
+        let parsed = RoomId::parse(&room_id_owned).map_err(|e| {
+            BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+        })?;
+        self.in_flight_fetch_room_members
+            .run(parsed.clone(), || async move {
+                self.with_client(|client, _maps, _evt_tx, _hs| async move {
+                    let room = client
+                        .get_room(&parsed)
+                        .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+                    build_room_members_snapshot(&client, &room).await
+                })
+                .await
+            })
+            .await
     }
 
     async fn refresh_dm_peer_status(&self, room_id: &str) {
@@ -6641,17 +6857,21 @@ impl MatrixBackend for MatrixSdkBackend {
             ));
         }
 
-        self.with_client(|client, maps, _evt_tx, _hs| async move {
-            let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
-                BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
-            })?;
-            let room = client
-                .get_room(&parsed_room)
-                .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
+        let parsed_room = RoomId::parse(&room_id_owned).map_err(|e| {
+            BackendError::InvalidInput(format!("invalid room_id `{room_id_owned}`: {e}"))
+        })?;
+        self.in_flight_fetch_pinned_messages
+            .run(parsed_room.clone(), || async move {
+                self.with_client(|client, maps, _evt_tx, _hs| async move {
+                    let room = client
+                        .get_room(&parsed_room)
+                        .ok_or_else(|| BackendError::RoomNotFound(room_id_owned.clone()))?;
 
-            fetch_pinned_snapshot_for_room(&client, &room, &maps).await
-        })
-        .await
+                    fetch_pinned_snapshot_for_room(&client, &room, &maps).await
+                })
+                .await
+            })
+            .await
     }
 
     async fn pin_message(&self, room_id: &str, event_id: &str) -> Result<(), BackendError> {
@@ -7960,40 +8180,16 @@ fn register_client_handlers(
                             }
                             notify_topology_refresh(&maps);
                             if room.is_space() && room.state() == RoomState::Joined {
-                                let maps_bg = Arc::clone(&maps);
-                                let evt_bg = evt_tx.clone();
-                                let client_bg = client.clone();
-                                let room_bg = room.clone();
-                                tokio::spawn(async move {
-                                    let snap = build_space_settings_snapshot(
-                                        &client_bg, &maps_bg, &room_bg,
-                                    )
-                                    .await;
-                                    let _ = evt_bg
-                                        .send_async(BackendEvent::SpaceSettingsLoaded(snap))
-                                        .await;
-                                });
-                            }
-                        } else if ev_type == "m.room.power_levels" {
-                            if room.state() == RoomState::Joined {
-                                let maps_bg = Arc::clone(&maps);
-                                let evt_bg = evt_tx.clone();
-                                let client_bg = client.clone();
-                                let room_bg = room.clone();
-                                tokio::spawn(async move {
-                                    let room_id = room_bg.room_id().to_string();
-                                    if let Ok(members_snap) =
-                                        build_room_members_snapshot_no_sync(&client_bg, &room_bg)
-                                            .await
-                                    {
-                                        let _ = evt_bg
-                                            .send_async(BackendEvent::RoomMembersUpdated {
-                                                room_id: room_id.clone(),
-                                                snapshot: members_snap,
-                                            })
-                                            .await;
-                                    }
-                                    if room_bg.is_space() {
+                                let space_guard = lock_maps(&maps)
+                                    .in_flight_space_settings_sync
+                                    .try_acquire(room.room_id().to_owned());
+                                if let Some(_space_guard) = space_guard {
+                                    let maps_bg = Arc::clone(&maps);
+                                    let evt_bg = evt_tx.clone();
+                                    let client_bg = client.clone();
+                                    let room_bg = room.clone();
+                                    tokio::spawn(async move {
+                                        let _guard = _space_guard;
                                         let snap = build_space_settings_snapshot(
                                             &client_bg, &maps_bg, &room_bg,
                                         )
@@ -8001,6 +8197,57 @@ fn register_client_handlers(
                                         let _ = evt_bg
                                             .send_async(BackendEvent::SpaceSettingsLoaded(snap))
                                             .await;
+                                    });
+                                }
+                            }
+                        } else if ev_type == "m.room.power_levels" {
+                            if room.state() == RoomState::Joined {
+                                let owned_room_id = room.room_id().to_owned();
+                                let (members_guard, space_guard) = {
+                                    let guard = lock_maps(&maps);
+                                    let mg = guard
+                                        .in_flight_room_members_no_sync
+                                        .try_acquire(owned_room_id.clone());
+                                    let sg = if room.is_space() {
+                                        guard
+                                            .in_flight_space_settings_sync
+                                            .try_acquire(owned_room_id)
+                                    } else {
+                                        None
+                                    };
+                                    (mg, sg)
+                                };
+                                let maps_bg = Arc::clone(&maps);
+                                let evt_bg = evt_tx.clone();
+                                let client_bg = client.clone();
+                                let room_bg = room.clone();
+                                tokio::spawn(async move {
+                                    let room_id = room_bg.room_id().to_string();
+                                    if let Some(_members_guard) = members_guard {
+                                        if let Ok(members_snap) =
+                                            build_room_members_snapshot_no_sync(
+                                                &client_bg, &room_bg,
+                                            )
+                                            .await
+                                        {
+                                            let _ = evt_bg
+                                                .send_async(BackendEvent::RoomMembersUpdated {
+                                                    room_id: room_id.clone(),
+                                                    snapshot: members_snap,
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                    if room_bg.is_space() {
+                                        if let Some(_space_guard) = space_guard {
+                                            let snap = build_space_settings_snapshot(
+                                                &client_bg, &maps_bg, &room_bg,
+                                            )
+                                            .await;
+                                            let _ = evt_bg
+                                                .send_async(BackendEvent::SpaceSettingsLoaded(snap))
+                                                .await;
+                                        }
                                     } else {
                                         let snap =
                                             build_room_settings_snapshot(&client_bg, &room_bg)
@@ -8028,21 +8275,32 @@ fn register_client_handlers(
                         ) {
                             notify_topology_refresh(&maps);
                             if room.state() == RoomState::Joined {
-                                let maps_bg = Arc::clone(&maps);
-                                let evt_bg = evt_tx.clone();
-                                let client_bg = client.clone();
-                                let room_bg = room.clone();
-                                tokio::spawn(async move {
-                                    let room_id = room_bg.room_id().to_string();
-                                    if room_bg.is_space() {
-                                        let snap = build_space_settings_snapshot(
-                                            &client_bg, &maps_bg, &room_bg,
-                                        )
-                                        .await;
-                                        let _ = evt_bg
-                                            .send_async(BackendEvent::SpaceSettingsLoaded(snap))
+                                if room.is_space() {
+                                    let space_guard = lock_maps(&maps)
+                                        .in_flight_space_settings_sync
+                                        .try_acquire(room.room_id().to_owned());
+                                    if let Some(_space_guard) = space_guard {
+                                        let maps_bg = Arc::clone(&maps);
+                                        let evt_bg = evt_tx.clone();
+                                        let client_bg = client.clone();
+                                        let room_bg = room.clone();
+                                        tokio::spawn(async move {
+                                            let _guard = _space_guard;
+                                            let snap = build_space_settings_snapshot(
+                                                &client_bg, &maps_bg, &room_bg,
+                                            )
                                             .await;
-                                    } else {
+                                            let _ = evt_bg
+                                                .send_async(BackendEvent::SpaceSettingsLoaded(snap))
+                                                .await;
+                                        });
+                                    }
+                                } else {
+                                    let evt_bg = evt_tx.clone();
+                                    let client_bg = client.clone();
+                                    let room_bg = room.clone();
+                                    tokio::spawn(async move {
+                                        let room_id = room_bg.room_id().to_string();
                                         let snap =
                                             build_room_settings_snapshot(&client_bg, &room_bg)
                                                 .await;
@@ -8052,8 +8310,8 @@ fn register_client_handlers(
                                                 snapshot: snap,
                                             })
                                             .await;
-                                    }
-                                });
+                                    });
+                                }
                             }
                         }
                     }
@@ -8427,21 +8685,28 @@ fn register_client_handlers(
                         if room.state() == RoomState::Joined
                             && (membership_changed || touches_knock || touches_ban)
                         {
-                            let client_bg = client.clone();
-                            let room_bg = room.clone();
-                            let evt_bg = evt_tx.clone();
-                            tokio::spawn(async move {
-                                if let Ok(snapshot) =
-                                    build_room_members_snapshot_no_sync(&client_bg, &room_bg).await
-                                {
-                                    let _ = evt_bg
-                                        .send_async(BackendEvent::RoomMembersUpdated {
-                                            room_id: room_id_str,
-                                            snapshot,
-                                        })
-                                        .await;
-                                }
-                            });
+                            let members_guard = lock_maps(&maps)
+                                .in_flight_room_members_no_sync
+                                .try_acquire(room.room_id().to_owned());
+                            if let Some(_members_guard) = members_guard {
+                                let client_bg = client.clone();
+                                let room_bg = room.clone();
+                                let evt_bg = evt_tx.clone();
+                                tokio::spawn(async move {
+                                    let _guard = _members_guard;
+                                    if let Ok(snapshot) =
+                                        build_room_members_snapshot_no_sync(&client_bg, &room_bg)
+                                            .await
+                                    {
+                                        let _ = evt_bg
+                                            .send_async(BackendEvent::RoomMembersUpdated {
+                                                room_id: room_id_str,
+                                                snapshot,
+                                            })
+                                            .await;
+                                    }
+                                });
+                            }
                         }
                         return;
                     }
@@ -8471,21 +8736,27 @@ fn register_client_handlers(
                     if room.state() == RoomState::Joined
                         && (membership_changed || touches_knock || touches_ban)
                     {
-                        let client_bg = client.clone();
-                        let room_bg = room.clone();
-                        let evt_bg = evt_tx.clone();
-                        tokio::spawn(async move {
-                            if let Ok(snapshot) =
-                                build_room_members_snapshot_no_sync(&client_bg, &room_bg).await
-                            {
-                                let _ = evt_bg
-                                    .send_async(BackendEvent::RoomMembersUpdated {
-                                        room_id: room_id_str,
-                                        snapshot,
-                                    })
-                                    .await;
-                            }
-                        });
+                        let members_guard = lock_maps(&maps)
+                            .in_flight_room_members_no_sync
+                            .try_acquire(room.room_id().to_owned());
+                        if let Some(_members_guard) = members_guard {
+                            let client_bg = client.clone();
+                            let room_bg = room.clone();
+                            let evt_bg = evt_tx.clone();
+                            tokio::spawn(async move {
+                                let _guard = _members_guard;
+                                if let Ok(snapshot) =
+                                    build_room_members_snapshot_no_sync(&client_bg, &room_bg).await
+                                {
+                                    let _ = evt_bg
+                                        .send_async(BackendEvent::RoomMembersUpdated {
+                                            room_id: room_id_str,
+                                            snapshot,
+                                        })
+                                        .await;
+                                }
+                            });
+                        }
                     }
                 }
             },
@@ -15683,5 +15954,108 @@ mod tests {
         assert_eq!(deduped[2].user_id, "@carol:hs");
         assert_eq!(deduped[2].device_id, "CDEV3");
         assert_eq!(deduped[2].expires_ms, 120_000);
+    }
+
+    #[test]
+    fn in_flight_room_set_deduplicates_and_releases_via_raii_guard_on_early_return() {
+        let set = InFlightRoomSet::default();
+        let room_a = RoomId::parse("!room-a:example.org").expect("valid room_a");
+        let room_b = RoomId::parse("!room-b:example.org").expect("valid room_b");
+
+        // Simulates an early error return while holding the RAII guard.
+        fn run_with_early_err(
+            set: &InFlightRoomSet,
+            room: OwnedRoomId,
+        ) -> Result<(), &'static str> {
+            let _guard = set.try_acquire(room.clone()).expect("first acquire");
+            // Concurrent duplicate for the same room is rejected while guard is live.
+            assert!(set.try_acquire(room).is_none());
+            Err("simulated early error")
+        }
+
+        assert_eq!(
+            run_with_early_err(&set, room_a.clone()),
+            Err("simulated early error")
+        );
+        assert_eq!(set.len(), 0);
+
+        // Slot is immediately re-acquirable after RAII drop.
+        let guard_a = set
+            .try_acquire(room_a.clone())
+            .expect("re-acquire after drop");
+        assert!(set.try_acquire(room_a.clone()).is_none());
+        // Independent rooms acquire concurrently without blocking each other.
+        let guard_b = set.try_acquire(room_b.clone()).expect("acquire room_b");
+        assert_eq!(set.len(), 2);
+
+        // Logout / clear resets the set cleanly.
+        set.clear();
+        assert_eq!(set.len(), 0);
+        drop(guard_a);
+        drop(guard_b);
+        assert_eq!(set.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn in_flight_singleflight_coalesces_concurrent_room_queries_and_releases_on_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sf: InFlightRoomSingleflight<String> = InFlightRoomSingleflight::default();
+        let room = RoomId::parse("!coalesce:example.org").expect("valid room");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+
+        let sf1 = sf.clone();
+        let room1 = room.clone();
+        let calls1 = Arc::clone(&calls);
+        let gate1 = Arc::clone(&gate);
+        let t1 = tokio::spawn(async move {
+            sf1.run(room1, || async move {
+                calls1.fetch_add(1, Ordering::SeqCst);
+                gate1.notified().await;
+                Ok("snapshot-v1".to_owned())
+            })
+            .await
+        });
+
+        // Wait briefly for t1 to register as leader.
+        tokio::task::yield_now().await;
+        while sf.len() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let sf2 = sf.clone();
+        let room2 = room.clone();
+        let calls2 = Arc::clone(&calls);
+        let t2 = tokio::spawn(async move {
+            sf2.run(room2, || async move {
+                calls2.fetch_add(1, Ordering::SeqCst);
+                Ok("should-not-run".to_owned())
+            })
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        gate.notify_one();
+
+        let (r1, r2) = tokio::join!(t1, t2);
+        assert_eq!(r1.unwrap().unwrap(), "snapshot-v1");
+        assert_eq!(r2.unwrap().unwrap(), "snapshot-v1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(sf.len(), 0);
+
+        // Error path also releases the slot via RAII guard.
+        let err_res = sf
+            .run(room.clone(), || async {
+                Err(BackendError::Protocol("boom".to_owned()))
+            })
+            .await;
+        assert!(err_res.is_err());
+        assert_eq!(sf.len(), 0);
+
+        // Subsequent call runs fresh after error release.
+        let ok_res = sf.run(room, || async { Ok("recovered".to_owned()) }).await;
+        assert_eq!(ok_res.unwrap(), "recovered");
+        assert_eq!(sf.len(), 0);
     }
 }
