@@ -109,6 +109,7 @@ DEFAULT_THRESHOLDS: Dict[str, Any] = {
     "private_dirty_abs_warn_mb": 7.5,
     "private_dirty_pct_reg": 15.0,
     "private_dirty_pct_warn": 7.5,
+    "private_total_shift_max_mb": 15.0,
     "pss_abs_reg_mb": 25.0,
     "pss_abs_warn_mb": 15.0,
     "pss_pct_reg": 15.0,
@@ -176,6 +177,9 @@ SMAPS_ROLLUP_EXTRA_KEYS: Tuple[str, ...] = (
     "pss_file_mb",
     "file_pmd_mapped_mb",
     "anon_huge_pages_mb",
+)
+DIRTY_BUCKET_KEYS: Tuple[str, ...] = tuple(
+    field for _bucket, field in mem_probe.DIRTY_SUB_BUCKETS
 )
 _SMAPS_ROLLUP_LINE_RE = re.compile(r"^\s*([A-Za-z_]+):\s+(\d+)\s+kB\b")
 
@@ -419,14 +423,16 @@ def read_proc_smaps_rollup_metrics(pid: int) -> Dict[str, Optional[float]]:
 
 
 def compute_smaps_phase_metrics(maps: Sequence[Dict[str, Any]]) -> Dict[str, float]:
-    """Derive heap, anon, and PipeWire memfd RSS MiB from ratrix_mem_probe.parse_smaps()."""
+    """Derive heap, anon, PipeWire memfd RSS, and Private_Dirty sub-buckets (MiB) from parse_smaps()."""
     buckets, _top = mem_probe.summarize_mappings(maps)
     pw_memfd_kib = sum(int(m.get("Rss", 0)) for m in maps if is_pipewire_memfd_name(str(m.get("path", ""))))
-    return {
+    out: Dict[str, float] = {
         "heap_mb": round(buckets["heap"]["Rss"] / 1024.0, 2),
         "anon_mb": round(buckets["anon"]["Rss"] / 1024.0, 2),
         "pipewire_memfd_mb": round(pw_memfd_kib / 1024.0, 2),
     }
+    out.update(mem_probe.summarize_dirty_buckets_mb(buckets))
+    return out
 
 
 def detect_binary_markers(
@@ -570,6 +576,7 @@ def summarize_phase_samples(
         "anon_huge_pages_mb": {"end": _round_opt(_last_known(anon_huge_vals))},
         "heap_mb": {"end": _round_opt(end_smaps.get("heap_mb"))},
         "anon_mb": {"end": _round_opt(end_smaps.get("anon_mb"))},
+        **{k: {"end": _round_opt(end_smaps.get(k))} for k in DIRTY_BUCKET_KEYS},
         "vram_mb": {
             "avg": _mean_opt(vram_vals),
             "max": _round_opt(_max_opt(vram_vals)),
@@ -2328,7 +2335,10 @@ def compare_reports(
             None,
         )
         pss_is_pass = pss_row is not None and pss_row["status"] == "PASS"
-        pd_is_pass = pd_row is not None and pd_row["status"] == "PASS"
+        pd_is_pass = pd_row is not None and (
+            pd_row["status"] == "PASS"
+            or (pd_row["status"] == "INFO" and pd_row.get("note") == "priv-clean-shift")
+        )
         shared_clean_delta = (
             float(c_shared_clean) - float(b_shared_clean)
             if (b_shared_clean is not None and c_shared_clean is not None)
@@ -2378,6 +2388,41 @@ def compare_reports(
             if pss_file_delta >= excess_rss:
                 r["status"] = "WARN"
                 r["note"] = "file-cache-only"
+
+    def _maybe_downgrade_private_dirty_clean_shift(
+        section_rows: List[Dict[str, Any]],
+        b_pd: Optional[float],
+        c_pd: Optional[float],
+        b_pc: Optional[float],
+        c_pc: Optional[float],
+    ) -> None:
+        if b_pd is None or c_pd is None or b_pc is None or c_pc is None:
+            return
+        pd_row = next(
+            (r for r in section_rows if r["metric"] in ("private_dirty_mb.end", "private_dirty_mb")),
+            None,
+        )
+        if pd_row is None or pd_row["status"] not in ("WARN", "REGRESSION"):
+            return
+        pss_row = next(
+            (r for r in section_rows if r["metric"] in ("pss_mb.end", "pss_mb")),
+            None,
+        )
+        hpa_row = next(
+            (r for r in section_rows if r["metric"] == "heap_plus_anon_mb"),
+            None,
+        )
+        if (
+            pss_row is None
+            or hpa_row is None
+            or pss_row["status"] != "PASS"
+            or hpa_row["status"] != "PASS"
+        ):
+            return
+        total_priv_delta = (float(c_pd) + float(c_pc)) - (float(b_pd) + float(b_pc))
+        if total_priv_delta <= float(th.get("private_total_shift_max_mb", 15.0)):
+            pd_row["status"] = "INFO"
+            pd_row["note"] = "priv-clean-shift"
 
     def _maybe_downgrade_allocator_split(section_rows: List[Dict[str, Any]]) -> None:
         hpa_row = next(
@@ -2591,6 +2636,13 @@ def compare_reports(
         )
         phase_rows.append(add_row(spec.name, "heap_plus_anon_mb", "MB", b_hpa, c_hpa, hpa_st))
 
+        _maybe_downgrade_private_dirty_clean_shift(
+            phase_rows,
+            _nested_get(bp, "private_dirty_mb", "end"),
+            _nested_get(cp, "private_dirty_mb", "end"),
+            _nested_get(bp, "private_clean_mb", "end"),
+            _nested_get(cp, "private_clean_mb", "end"),
+        )
         _maybe_downgrade_file_cache_rss(
             phase_rows,
             b_pss_end,
@@ -2613,6 +2665,18 @@ def compare_reports(
             add_row(
                 spec.name,
                 f"{info_key}.end",
+                "MB",
+                bv,
+                cv,
+                "N/A" if (bv is None or cv is None) else "INFO",
+            )
+        # Informational Private_Dirty sub-bucket rows (optional on older baselines).
+        for dirty_key in DIRTY_BUCKET_KEYS:
+            bv = _nested_get(bp, dirty_key, "end")
+            cv = _nested_get(cp, dirty_key, "end")
+            add_row(
+                spec.name,
+                f"{dirty_key}.end",
                 "MB",
                 bv,
                 cv,
@@ -2775,7 +2839,9 @@ def format_comparison_markdown(diff: Dict[str, Any]) -> str:
         f"(WARN `> +{th['pss_pct_warn']:.0f}%` and `> +{th['pss_abs_warn_mb']:.0f} MB`), "
         f"`heap_plus_anon_mb` `> +{th['heap_plus_anon_pct_reg']:.0f}%` and `> +{th['heap_plus_anon_abs_reg_mb']:.0f} MB` "
         f"(WARN `> +{th['heap_plus_anon_pct_warn']:.0f}%` and `> +{th['heap_plus_anon_abs_warn_mb']:.0f} MB`), "
-        f"Private_Dirty `> +{th['private_dirty_abs_reg_mb']:.0f} MB` (or `> +{th['private_dirty_pct_reg']:.0f}%` on phases), "
+        f"Private_Dirty `> +{th['private_dirty_abs_reg_mb']:.0f} MB` (or `> +{th['private_dirty_pct_reg']:.0f}%` on phases; "
+        "downgraded to `INFO` as `priv-clean-shift` when `pss_mb` and `heap_plus_anon_mb` are `PASS` and "
+        f"`private_dirty_mb + private_clean_mb` delta `<= +{th['private_total_shift_max_mb']:.0f} MB`), "
         f"VRAM `> +{th['vram_abs_reg_mb']:.0f} MB` (tray teardown `closed_to_tray` `vram_mb.max > {th['tray_vram_max_reg_mb']:.1f} MB` -> `REGRESSION`), "
         f"Threads `> +{th['threads_reg']}`, "
         f"Idle CPU `> +{th['cpu_idle_reg_pp']:.1f}%`, "
@@ -2920,6 +2986,30 @@ def format_report_markdown(
             f"| {rn(pss.get('avg'))}/{rn(pss.get('max'))}/{rn(pss.get('end'))} "
             f"| {rn(pc_end)} | {rn(sc_end)} | {rn(pf_end)} "
             f"| {rn(fpm_end)} | {rn(ahp_end)} | {rn(hpa)} |"
+        )
+
+    lines.extend([
+        "",
+        "## `Private_Dirty` Sub-Buckets (Informational, MiB at phase end)",
+        "",
+        "| # | Phase | gpu_drm | memfd_shm | shared_lib | stack | binary_other |",
+        "| ---: | --- | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    for spec in PHASES:
+        p = phases.get(spec.name)
+        if spec.is_shutdown:
+            continue
+        if not p or p.get("status") != "completed":
+            lines.append(f"| {spec.index} | `{spec.name}` | skipped | - | - | - | - |")
+            continue
+
+        def dn(v: Optional[float]) -> str:
+            return "N/A" if v is None else f"{v:.2f}"
+
+        lines.append(
+            f"| {spec.index} | `{spec.name}` "
+            + " ".join(f"| {dn(_nested_get(p, k, 'end'))}" for k in DIRTY_BUCKET_KEYS)
+            + " |"
         )
 
     lines.extend([
@@ -4046,7 +4136,16 @@ def run_self_test() -> int:
     check(
         "smaps phase metrics via mem_probe.parse_smaps",
         lambda: compute_smaps_phase_metrics(mem_probe.parse_smaps(smaps_fixture)),
-        {"heap_mb": 20.0, "anon_mb": 10.0, "pipewire_memfd_mb": 8.0},
+        {
+            "heap_mb": 20.0,
+            "anon_mb": 10.0,
+            "pipewire_memfd_mb": 8.0,
+            "gpu_drm_dirty_mb": 0.0,
+            "memfd_shm_dirty_mb": 0.0,
+            "shared_lib_dirty_mb": 0.0,
+            "stack_dirty_mb": 0.0,
+            "binary_other_dirty_mb": 0.0,
+        },
     )
 
     rollup_full_fixture = (
@@ -5050,6 +5149,49 @@ def run_self_test() -> int:
         check(
             "compare: real pss_mb jump keeps RSS REGRESSION",
             lambda: (pss_row["status"], pss_diff["overall"]),
+            ("REGRESSION", "REGRESSION"),
+        )
+
+        # Kernel PrivClean -> PrivDirty shift with flat total private + passing PSS/HPA downgrades to INFO.
+        shift_base = _make_synthetic_report("shift-base", idle_rss=200.0)
+        shift_base["phases"]["logged_in_idle"]["private_dirty_mb"] = {"avg": 60.0, "max": 61.0, "end": 60.0}
+        shift_base["phases"]["logged_in_idle"]["private_clean_mb"] = {"end": 50.0}
+        shift_base["phases"]["logged_in_idle"]["pss_mb"] = {"avg": 130.0, "max": 131.0, "end": 130.0}
+        shift_base["phases"]["logged_in_idle"]["heap_mb"] = {"end": 25.0}
+        shift_base["phases"]["logged_in_idle"]["anon_mb"] = {"end": 35.0}
+
+        shift_cur = _make_synthetic_report("shift-cur", idle_rss=200.0)
+        shift_cur["phases"]["logged_in_idle"]["private_dirty_mb"] = {"avg": 92.0, "max": 93.0, "end": 92.0}
+        shift_cur["phases"]["logged_in_idle"]["private_clean_mb"] = {"end": 20.0}
+        shift_cur["phases"]["logged_in_idle"]["pss_mb"] = {"avg": 132.0, "max": 133.0, "end": 132.0}
+        shift_cur["phases"]["logged_in_idle"]["heap_mb"] = {"end": 25.0}
+        shift_cur["phases"]["logged_in_idle"]["anon_mb"] = {"end": 36.0}
+        shift_diff = compare_reports(shift_base, shift_cur)
+        shift_pd_row = next(
+            r for r in shift_diff["rows"]
+            if r["section"] == "logged_in_idle" and r["metric"] == "private_dirty_mb.end"
+        )
+        check(
+            "compare: PrivClean->PrivDirty shift downgrades to INFO (priv-clean-shift)",
+            lambda: (shift_pd_row["status"], shift_pd_row.get("note"), shift_diff["overall"]),
+            ("INFO", "priv-clean-shift", "PASS"),
+        )
+
+        # Real Private_Dirty growth where total private increases > +15 MB stays REGRESSION.
+        leak_cur = _make_synthetic_report("leak-cur", idle_rss=200.0)
+        leak_cur["phases"]["logged_in_idle"]["private_dirty_mb"] = {"avg": 92.0, "max": 93.0, "end": 92.0}
+        leak_cur["phases"]["logged_in_idle"]["private_clean_mb"] = {"end": 48.0}
+        leak_cur["phases"]["logged_in_idle"]["pss_mb"] = {"avg": 132.0, "max": 133.0, "end": 132.0}
+        leak_cur["phases"]["logged_in_idle"]["heap_mb"] = {"end": 25.0}
+        leak_cur["phases"]["logged_in_idle"]["anon_mb"] = {"end": 36.0}
+        leak_diff = compare_reports(shift_base, leak_cur)
+        leak_pd_row = next(
+            r for r in leak_diff["rows"]
+            if r["section"] == "logged_in_idle" and r["metric"] == "private_dirty_mb.end"
+        )
+        check(
+            "compare: real Private_Dirty growth (total private > +15 MB) stays REGRESSION",
+            lambda: (leak_pd_row["status"], leak_diff["overall"]),
             ("REGRESSION", "REGRESSION"),
         )
 

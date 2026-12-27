@@ -548,6 +548,141 @@ class TestBackwardCompatibleCompare(unittest.TestCase):
         )
         self.assertEqual(clean_row["status"], "PASS")
 
+    def test_priv_clean_shift_downgrades_and_allows_rss_downgrade(self) -> None:
+        base = pb._make_synthetic_report("v0.4.13", idle_rss=200.0)
+        p_base = base["phases"]["logged_in_idle"]
+        p_base["private_dirty_mb"] = {"avg": 60.0, "max": 61.0, "end": 60.0}
+        p_base["private_clean_mb"] = {"end": 55.0}
+        p_base["pss_mb"] = {"avg": 130.0, "max": 131.0, "end": 130.0}
+        p_base["pss_file_mb"] = {"end": 25.0}
+        p_base["shared_clean_mb"] = {"end": 40.0}
+        p_base["file_pmd_mapped_mb"] = {"end": 8.0}
+        p_base["heap_mb"] = {"end": 25.0}
+        p_base["anon_mb"] = {"end": 35.0}
+
+        # PrivDirty jumps +34 MB while PrivClean drops -32 MB (total private delta +2 MB <= +15 MB),
+        # PSS and heap_plus_anon both PASS, and shared_clean + file_pmd explain RSS jump.
+        cur = pb._make_synthetic_report("v0.4.14-shift", idle_rss=240.0)
+        p_cur = cur["phases"]["logged_in_idle"]
+        p_cur["private_dirty_mb"] = {"avg": 94.0, "max": 95.0, "end": 94.0}
+        p_cur["private_clean_mb"] = {"end": 23.0}
+        p_cur["pss_mb"] = {"avg": 133.0, "max": 134.0, "end": 133.0}
+        p_cur["pss_file_mb"] = {"end": 28.0}
+        p_cur["shared_clean_mb"] = {"end": 62.0}
+        p_cur["file_pmd_mapped_mb"] = {"end": 18.0}
+        p_cur["heap_mb"] = {"end": 26.0}
+        p_cur["anon_mb"] = {"end": 36.0}
+
+        diff = pb.compare_reports(base, cur)
+        self.assertEqual(diff["overall"], "PASS")
+        self.assertEqual(diff["regression_count"], 0)
+        pd_row = next(
+            r for r in diff["rows"]
+            if r["section"] == "logged_in_idle" and r["metric"] == "private_dirty_mb.end"
+        )
+        self.assertEqual(pd_row["status"], "INFO")
+        self.assertEqual(pd_row.get("note"), "priv-clean-shift")
+        rss_row = next(
+            r for r in diff["rows"]
+            if r["section"] == "logged_in_idle" and r["metric"] == "rss_mb.end"
+        )
+        self.assertEqual(rss_row["status"], "INFO")
+        self.assertEqual(rss_row.get("note"), "shared-mapping-noise")
+
+        with tempfile.TemporaryDirectory(prefix="ratrix-pcs-pass-") as td:
+            bp = Path(td) / "base.json"
+            cp = Path(td) / "cur.json"
+            bp.write_text(pb.serialize_report(base), encoding="utf-8")
+            cp.write_text(pb.serialize_report(cur), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = pb.run_diff(str(bp), str(cp), fail_on_regression=True)
+            self.assertEqual(rc, 0)
+
+    def test_real_private_dirty_leak_stays_regression(self) -> None:
+        base = pb._make_synthetic_report("v0.4.13", idle_rss=200.0)
+        p_base = base["phases"]["logged_in_idle"]
+        p_base["private_dirty_mb"] = {"avg": 60.0, "max": 61.0, "end": 60.0}
+        p_base["private_clean_mb"] = {"end": 55.0}
+        p_base["pss_mb"] = {"avg": 130.0, "max": 131.0, "end": 130.0}
+        p_base["heap_mb"] = {"end": 25.0}
+        p_base["anon_mb"] = {"end": 35.0}
+
+        # Case 1: total private memory grows > +15 MB (PrivClean stays flat).
+        cur_total = pb._make_synthetic_report("v0.4.14-total-leak", idle_rss=200.0)
+        pt = cur_total["phases"]["logged_in_idle"]
+        pt["private_dirty_mb"] = {"avg": 90.0, "max": 91.0, "end": 90.0}
+        pt["private_clean_mb"] = {"end": 50.0}
+        pt["pss_mb"] = {"avg": 133.0, "max": 134.0, "end": 133.0}
+        pt["heap_mb"] = {"end": 25.0}
+        pt["anon_mb"] = {"end": 35.0}
+
+        # Case 2: heap_plus_anon_mb regresses even though total private is flat.
+        cur_hpa = pb._make_synthetic_report("v0.4.14-hpa-leak", idle_rss=200.0)
+        ph = cur_hpa["phases"]["logged_in_idle"]
+        ph["private_dirty_mb"] = {"avg": 90.0, "max": 91.0, "end": 90.0}
+        ph["private_clean_mb"] = {"end": 25.0}
+        ph["pss_mb"] = {"avg": 133.0, "max": 134.0, "end": 133.0}
+        ph["heap_mb"] = {"end": 42.0}
+        ph["anon_mb"] = {"end": 46.0}
+
+        # Case 3: pss_mb regresses even though total private is flat.
+        cur_pss = pb._make_synthetic_report("v0.4.14-pss-leak", idle_rss=200.0)
+        pp = cur_pss["phases"]["logged_in_idle"]
+        pp["private_dirty_mb"] = {"avg": 90.0, "max": 91.0, "end": 90.0}
+        pp["private_clean_mb"] = {"end": 25.0}
+        pp["pss_mb"] = {"avg": 162.0, "max": 163.0, "end": 162.0}
+        pp["heap_mb"] = {"end": 25.0}
+        pp["anon_mb"] = {"end": 35.0}
+
+        with tempfile.TemporaryDirectory(prefix="ratrix-pcs-fail-") as td:
+            bp = Path(td) / "base.json"
+            bp.write_text(pb.serialize_report(base), encoding="utf-8")
+            for name, rep in (("total", cur_total), ("hpa", cur_hpa), ("pss", cur_pss)):
+                diff = pb.compare_reports(base, rep)
+                pd_row = next(
+                    r for r in diff["rows"]
+                    if r["section"] == "logged_in_idle" and r["metric"] == "private_dirty_mb.end"
+                )
+                self.assertEqual(pd_row["status"], "REGRESSION", f"{name} must stay REGRESSION")
+                self.assertIsNone(pd_row.get("note"))
+                self.assertEqual(diff["overall"], "REGRESSION")
+                cp = Path(td) / f"{name}.json"
+                cp.write_text(pb.serialize_report(rep), encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = pb.run_diff(str(bp), str(cp), fail_on_regression=True)
+                self.assertNotEqual(rc, 0, f"{name} must fail --fail-on-regression")
+
+    def test_dirty_sub_buckets_backward_compatible_with_older_baseline(self) -> None:
+        base_old = pb._make_synthetic_report("v0.4.12-no-dirty-buckets", idle_rss=195.0)
+        for p in base_old["phases"].values():
+            if isinstance(p, dict):
+                for key in pb.DIRTY_BUCKET_KEYS:
+                    p.pop(key, None)
+
+        cur_new = pb._make_synthetic_report("v0.4.14-with-dirty-buckets", idle_rss=195.0)
+        cur_p = cur_new["phases"]["logged_in_idle"]
+        cur_p["gpu_drm_dirty_mb"] = {"end": 12.5}
+        cur_p["memfd_shm_dirty_mb"] = {"end": 3.25}
+        cur_p["shared_lib_dirty_mb"] = {"end": 8.0}
+        cur_p["stack_dirty_mb"] = {"end": 1.5}
+        cur_p["binary_other_dirty_mb"] = {"end": 4.75}
+
+        diff = pb.compare_reports(base_old, cur_new)
+        self.assertEqual(diff["overall"], "PASS")
+        self.assertEqual(diff["regression_count"], 0)
+        for key in pb.DIRTY_BUCKET_KEYS:
+            row = next(
+                r for r in diff["rows"]
+                if r["section"] == "logged_in_idle" and r["metric"] == f"{key}.end"
+            )
+            self.assertEqual(row["status"], "N/A")
+            self.assertIsNone(row["base"])
+            self.assertIsNotNone(row["current"])
+
+        md = pb.format_report_markdown(cur_new, comparison=diff)
+        self.assertIn("`Private_Dirty` Sub-Buckets", md)
+        self.assertIn("12.50", md)
+
 
 class TestAutoControllerEndToEnd(unittest.TestCase):
     def _run_simulated_auto(

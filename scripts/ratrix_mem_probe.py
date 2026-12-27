@@ -28,6 +28,13 @@ BUCKETS = (
     "heap", "anon", "stack", "memfd_shm",
     "gpu_drm", "shared_libs", "sqlite_db", "binary_other",
 )
+DIRTY_SUB_BUCKETS: Tuple[Tuple[str, str], ...] = (
+    ("gpu_drm", "gpu_drm_dirty_mb"),
+    ("memfd_shm", "memfd_shm_dirty_mb"),
+    ("shared_libs", "shared_lib_dirty_mb"),
+    ("stack", "stack_dirty_mb"),
+    ("binary_other", "binary_other_dirty_mb"),
+)
 
 
 class ProbeError(RuntimeError):
@@ -108,6 +115,16 @@ def summarize_mappings(
             merged[k] += m[k]
     top = sorted(by_path.values(), key=lambda m: (-m["Pss"], m["path"]))[:10]
     return buckets, top
+
+
+def summarize_dirty_buckets_mb(
+    buckets: Dict[str, Dict[str, int]],
+) -> Dict[str, float]:
+    """Return informational Private_Dirty sub-buckets in MiB from summarize_mappings()."""
+    return {
+        field: round(buckets.get(bucket, {}).get("Private_Dirty", 0) / 1024.0, 2)
+        for bucket, field in DIRTY_SUB_BUCKETS
+    }
 
 
 def parse_stat(text: str) -> Tuple[int, int]:
@@ -944,6 +961,17 @@ def run_self_test() -> int:
     check("smaps: memfd", lambda: buckets()["memfd_shm"]["Pss"], 300)
     check("smaps: sqlite", lambda: buckets()["sqlite_db"]["Pss"], 16)
     check("smaps: binary", lambda: buckets()["binary_other"]["Rss"], 1000)
+    check(
+        "smaps: dirty sub-buckets in MiB",
+        lambda: summarize_dirty_buckets_mb(buckets()),
+        {
+            "gpu_drm_dirty_mb": 0.0,
+            "memfd_shm_dirty_mb": 0.02,
+            "shared_lib_dirty_mb": 0.01,
+            "stack_dirty_mb": 0.13,
+            "binary_other_dirty_mb": 0.01,
+        },
+    )
     check(
         "smaps: buckets conserve total Rss",
         lambda: sum(b["Rss"] for b in buckets().values()),
